@@ -308,6 +308,34 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 		t.Fatalf("the re-keyed account could not publish: %d %s", w.Code, w.Body)
 	}
 
+	// A genesis must pin the invitation's fingerprint: a server-made owner key with its own
+	// self-signed chain does not stand in, even beside the trusted key.
+	fakeOwner := must(vaultclient.GenerateIdentity())
+	fakeGenesis := must(must(vaultclient.NewSession(aliceID, org, fakeOwner)).CreateVault())
+	fakeChain := must(vaultclient.RegisterRecovery(org, aliceID, fakeOwner, must(vaultclient.GenerateRecoveryKey())))
+	if _, err := bobSession.VerifyHistory(vaultclient.HistoryInput{
+		Invite: vaultclient.Invitation{Vault: fakeGenesis.Vault, Owner: owner}, Records: []vault.Record{fakeGenesis},
+		Keys: map[string]vaultclient.MemberKey{aliceID: aliceKey.PublicKey()}, Recovery: map[string][]vaultclient.RecoveryRecord{aliceID: {fakeChain.Record}},
+	}); err == nil {
+		t.Fatal("a genesis pinning another owner key verified")
+	}
+
+	// Rotation wraps only to keys the log pins, whatever the directory claims.
+	conflicting := map[string]vaultclient.MemberKey{aliceID: keys[aliceID], bobID: carolKey.PublicKey(), carolID: keys[carolID]}
+	if err := f.open(aliceSession, alice, id, owner, conflicting, chains()); err != nil {
+		t.Fatal(err)
+	}
+	rotated := must(aliceSession.ChangeMembership(vaultclient.MembershipChange{Action: "remove", Target: pin(carolID, carolKey.PublicKey())}))
+	bobWrap, _ := rotated.State.Member(bobID)
+	opens := func(id *vaultclient.Identity) bool {
+		identity := must(age.ParseHybridIdentity(secretOf(id)))
+		_, err := age.Decrypt(bytes.NewReader(bobWrap.Wrap), identity)
+		return err == nil
+	}
+	if opens(carolKey) || !opens(bobNew) {
+		t.Fatal("rotation wrapped Bob's vault key to an unpinned directory key")
+	}
+
 	// Another org's active account sees neither the chain nor a copy.
 	db := testdb.Open(t, cfg.Database)
 	otherOrg := uuid.NewString()

@@ -70,7 +70,7 @@ func (in HistoryInput) replaced(user, from, to string) bool {
 type verifiedHistory struct {
 	head    vault.Head
 	records []vault.Record
-	keys    map[string]MemberKey
+	keys    map[string]MemberKey // by fingerprint, each pinned by a verified record
 }
 
 type openVault struct {
@@ -89,7 +89,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		return verifiedHistory{}, refusal
 	}
 	genesis := in.Records[0]
-	if _, ok := in.key(genesis.Signer, in.Invite.Owner.Fingerprint); genesis.Signer != in.Invite.Owner.User || !ok {
+	if genesis.Signer != in.Invite.Owner.User || len(genesis.State.Members) == 0 || genesis.State.Members[0].Fingerprint != in.Invite.Owner.Fingerprint {
 		return verifiedHistory{}, errors.New("The vault owner fingerprint does not match the invitation")
 	}
 	for user, chain := range in.Recovery {
@@ -103,6 +103,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	}
 	var before *vault.Record
 	recipients := make(map[string]bool)
+	pinned := make(map[string]MemberKey) // only keys matching a signed fingerprint, by fingerprint
 	for i := range in.Records {
 		record := &in.Records[i]
 		// The signer's key is the one the record pins for them (their new key for a self-rekey).
@@ -134,11 +135,12 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 			if !found || !vault.ValidRecipient(key.Recipient) {
 				return verifiedHistory{}, errors.New("A vault member fingerprint does not match the signed record")
 			}
+			pinned[m.Fingerprint] = key
 		}
 		before = record
 	}
 	current := in.Records[len(in.Records)-1]
-	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, in.Keys}, nil
+	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, pinned}, nil
 }
 
 func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
@@ -255,7 +257,7 @@ func (b *Session) rotate(state *vault.State) error {
 		return err
 	}
 	for i, m := range state.Members {
-		recipient, err := age.ParseHybridRecipient(b.active.keys[m.User].Recipient)
+		recipient, err := age.ParseHybridRecipient(b.active.keys[m.Fingerprint].Recipient)
 		if err != nil {
 			return err
 		}

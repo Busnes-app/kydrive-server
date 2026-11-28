@@ -194,7 +194,7 @@ func (b *Session) Rekey(target MemberPin, key MemberKey, replacement *Identity) 
 	}
 	keys := b.active.keys
 	b.active.keys = maps.Clone(keys)
-	b.active.keys[target.User] = key
+	b.active.keys[target.Fingerprint] = key
 	err := b.rotate(&record.State)
 	b.active.keys = keys
 	if err != nil {
