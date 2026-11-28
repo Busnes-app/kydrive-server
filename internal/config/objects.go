@@ -20,11 +20,12 @@ type ObjectStorageConfig struct {
 	AccessKey string
 	SecretKey string `json:"-"`
 	PathStyle bool
+	Prefix    string // KYDRIVE_S3_PREFIX, default "kydrive"
 }
 
 func (o ObjectStorageConfig) Configured() bool { return o.Endpoint != "" }
 func (o ObjectStorageConfig) S3() objects.S3Config {
-	return objects.S3Config{Endpoint: o.Endpoint, Region: o.Region, Bucket: o.Bucket, AccessKey: o.AccessKey, SecretKey: o.SecretKey, PathStyle: o.PathStyle}
+	return objects.S3Config{Endpoint: o.Endpoint, Region: o.Region, Bucket: o.Bucket, AccessKey: o.AccessKey, SecretKey: o.SecretKey, PathStyle: o.PathStyle, Prefix: o.Prefix}
 }
 
 const MaxCells = 32
@@ -50,7 +51,7 @@ func hostedStorage(multi bool) ([]string, ObjectStorageConfig, error) {
 	var o ObjectStorageConfig
 	rawCells := getEnv("KY_CELLS", "")
 	configured := false
-	for _, name := range []string{"ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY", "SECRET_KEY", "SECRET_KEY_FILE", "PATH_STYLE"} {
+	for _, name := range []string{"ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY", "SECRET_KEY", "SECRET_KEY_FILE", "PATH_STYLE", "PREFIX"} {
 		configured = configured || getEnv("KYDRIVE_S3_"+name, "") != ""
 	}
 	if getEnv("KY_REGION", "") != "" {
@@ -88,6 +89,14 @@ func hostedStorage(multi bool) ([]string, ObjectStorageConfig, error) {
 			return nil, o, errors.New("KYDRIVE_S3_SECRET_KEY: conflicting secret sources")
 		}
 		o.SecretKey = secret
+	}
+	// Unset means "kydrive"; a set value, even empty, must be one valid segment.
+	var set bool
+	if o.Prefix, set = os.LookupEnv("KYDRIVE_S3_PREFIX"); !set {
+		o.Prefix = objects.DefaultAppPrefix
+	}
+	if !objects.ValidAppPrefix(o.Prefix) {
+		return nil, o, errors.New("KYDRIVE_S3_PREFIX must be one key segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
 	}
 	if err := objects.ValidateS3(o.S3()); err != nil {
 		return nil, o, fmt.Errorf("KYDRIVE_S3_*: %w", err)
