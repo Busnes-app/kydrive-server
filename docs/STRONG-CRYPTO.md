@@ -35,7 +35,7 @@ key, separated by product and field labels. Only checks are stored, never values
 | TLS pin identity key (Ed25519) | 32-byte seed created once in `data/identity.key`, or `KYDRIVE_IDENTITY_KEY_FILE` (absolute path); sealed in every backup capsule | No size is selectable. A wrong-length file is refused at startup, never overwritten. Never rotated: linked apps hold its public half. |
 | Vault relay session | Domain-separated HMAC-SHA256 under the configured KyDrive session secret. | Uses the existing session secret floor. The bearer expires in at most one minute. |
 | Vault control plane | Hybrid Ed25519 and ML-DSA-65 signatures for membership records, publisher receipts, and witness checkpoints. Public age recipients use ML-KEM-768 with X25519. | Fixed formats. Separate publisher and witness signing keys each use two 32-byte seeds. |
-| Generated tokens | Session, service, device, sharing-link and guest tokens 256 random bits; app passwords and agent tokens 160; stored as SHA-256 hashes | Not operator-supplied. |
+| Generated tokens | Session, service, device, sharing-link and guest tokens 256 random bits; stored as SHA-256 hashes | Not operator-supplied. |
 
 `KY_SCIM_TOKEN` (default 24 random bytes) and `KY_KYSIGNON_SECRET` are bearer
 credentials presented to or by a peer, not keys KyDrive computes with; generate
@@ -91,7 +91,7 @@ ssl_protocols TLSv1.2 TLSv1.3;
 ssl_ciphers 'DEFAULT@SECLEVEL=2';
 ```
 
-`GODEBUG` does not configure the proxy, browsers, WebDAV clients or the desktop
+`GODEBUG` does not configure the proxy, browsers or the desktop
 client. Check the edge before rollout.
 
 ## Out of scope
@@ -111,7 +111,7 @@ with their own key and TLS policy. This guide makes no claim about them:
   `rest:https://` use Restic's TLS client and repository crypto. It inherits
   `GODEBUG`, but its behavior under it is Restic's.
 - **Reverse proxies** in front of KyDrive and Euro-Office, and their certificates.
-- **Browsers, WebDAV clients and the desktop client.**
+- **Browsers and the desktop client.**
 - **PostgreSQL**: the drive opens on it (single-tenant, no backups or content search yet). The
   DSN's `sslmode` sets its TLS; use `verify-full` for a server on another host. SQLite is the
   default.

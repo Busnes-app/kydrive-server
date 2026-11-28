@@ -334,3 +334,19 @@ func (s *Server) deviceIdentity(ctx context.Context, u *store.User) (map[string]
 	}
 	return out, nil
 }
+
+// credentialActor refuses dedicated installer administrators, who never reach drive content,
+// on the routes managing a user's own linked computers.
+func (s *Server) credentialActor(w http.ResponseWriter, r *http.Request) (string, bool) {
+	user := s.driveUser(r)
+	dedicated, err := s.store.InstallerAdministrator(r.Context(), user.ID)
+	if err != nil {
+		s.writeError(w, 500, "Administrator separation unavailable")
+		return "", false
+	}
+	if dedicated {
+		s.writeError(w, 403, "Installer administrators cannot hold drive credentials")
+		return "", false
+	}
+	return user.ID, true
+}

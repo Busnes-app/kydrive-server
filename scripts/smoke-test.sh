@@ -217,16 +217,15 @@ redeem() { # redeem <code> [publicKey]: body, then the status code
 }
 bearer() { curl -s -w ' %{http_code}' -H "Authorization: Bearer $TOKEN" "$@"; }
 sha256hex() { openssl dgst -sha256 -r | cut -d' ' -f1; }
-signed() { # signed <method> <path> [depth]: a bodiless request signed with the device key
+signed() { # signed <method> <path>: a bodiless request signed with the device key
   local date nonce headers body sig
   date="$(($(date +%s%N) / 1000000))"
   nonce="$(head -c 16 /dev/urandom | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
-  headers="$(printf '%s' "${3:+depth:$3
-}" | sha256hex)"
+  headers="$(printf '' | sha256hex)"
   body="$(printf '' | sha256hex)"
   sig="$(printf '%s' "kydrive-request-v1|$ORIGIN|$1|$2|$date|$nonce|$headers|$body" | openssl dgst -sha256 -sign "$WORK/device.pem" | openssl base64 -A)"
   curl -s -w ' %{http_code}' -X "$1" -H "Authorization: Bearer $TOKEN" -H "KyDrive-Date: $date" -H "KyDrive-Nonce: $nonce" \
-    -H "KyDrive-Content-SHA256: $body" -H "KyDrive-Signature: $sig" ${3:+-H "Depth: $3"} "$BASE$2"
+    -H "KyDrive-Content-SHA256: $body" -H "KyDrive-Signature: $sig" "$BASE$2"
 }
 check "device approval requires CSRF" \
   "$(status -b "$WORK/cookies" -H 'Content-Type: application/json' -d '{}' -X POST "$BASE/api/devices/approve")" "403"
@@ -241,7 +240,6 @@ contains "code, verifier and key redeem a device token" "$TOKEN_OUT" '"token":"k
 TOKEN="$(printf %s "$TOKEN_OUT" | sed -n 's/.*"token":"\(kyd_[A-Za-z0-9_-]*\)".*/\1/p')"
 contains "reused code refused" "$(redeem "$CODE" "$DEVICE_KEY")" ' 400'
 contains "signed device request reads /api/drive/workspaces" "$(signed GET /api/drive/workspaces)" ' 200'
-contains "signed device request lists /dav/" "$(signed PROPFIND /dav/ 1)" ' 207'
 contains "device token alone is refused" "$(bearer "$BASE/api/drive/workspaces")" ' 401'
 check "device token is no admin credential" "$(status -H "Authorization: Bearer $TOKEN" "$BASE/api/drive/status")" "401"
 check "admin locks the wipe policy" \
@@ -251,28 +249,11 @@ DEVICE_ID="$(curl -s -b "$WORK/cookies" "$BASE/api/devices" | sed -n 's/.*"id":"
 contains "a locked policy overrides wipe=false" \
   "$(curl -s -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X DELETE "$BASE/api/devices/$DEVICE_ID?wipe=false")" '"wipe":true'
 contains "revoked token is told to wipe on the API" "$(signed GET /api/drive/workspaces)" '{"error":"device_revoked","wipe":true}'
-contains "revoked token is told to wipe on /dav/" "$(signed PROPFIND /dav/ 0)" '{"error":"device_revoked","wipe":true}'
 
-echo "==> AI agents (MCP)"
-mcp() { # mcp <json-rpc body> [curl args]: body, then the status code
-  local body="$1"; shift
-  curl -s -w ' %{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$body" "$@" "$BASE/mcp"
-}
-LIST_TOOLS='{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-contains "agent skill is served" "$(curl -s "$BASE/agent/skills/kydrive/SKILL.md")" 'name: kydrive'
-contains "mcp refuses no credentials" "$(mcp "$LIST_TOOLS")" ' 401'
-AGENT_OUT="$(curl -s -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -X POST \
-  -d '{"name":"Smoke agent","scope":"mcp:read"}' "$BASE/api/auth/app-passwords")"
-contains "agent token created" "$AGENT_OUT" '"password":"kya_'
-AGENT="$(printf %s "$AGENT_OUT" | sed -n 's/.*"password":"\(kya_[a-z2-7]*\)".*/\1/p')"
-AGENT_ID="$(printf %s "$AGENT_OUT" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-contains "agent token lists the tools" "$(mcp "$LIST_TOOLS" -H "Authorization: Bearer $AGENT")" '"read_file"'
-contains "agent token calls a tool" \
-  "$(mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_folder","arguments":{"path":"/"}}}' -H "Authorization: Bearer $AGENT")" '"entries"'
-contains "mcp refuses a browser origin" "$(mcp "$LIST_TOOLS" -H "Authorization: Bearer $AGENT" -H "Origin: $BASE")" ' 403'
-check "agent token is no WebDAV password" "$(status -u "admin:$AGENT" -X PROPFIND -H 'Depth: 0' "$BASE/dav/")" "401"
-check "agent token revoked" "$(status -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X DELETE "$BASE/api/auth/app-passwords/$AGENT_ID")" "204"
-contains "revoked agent token refused" "$(mcp "$LIST_TOOLS" -H "Authorization: Bearer $AGENT")" ' 401'
+echo "==> Retired integrations"
+for route in "GET /dav/" "PROPFIND /dav/" "POST /mcp" "GET /agent/skills/kydrive/SKILL.md" "GET /api/auth/app-passwords"; do
+  check "$route answers 404" "$(status -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X "${route%% *}" "$BASE${route#* }")" "404"
+done
 check "logout succeeds" "$(status -b "$WORK/cookies" -c "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X POST "$BASE/api/auth/logout")" "200"
 contains "session dead after logout" "$(curl -s -b "$WORK/cookies" "$BASE/api/auth/me")" '"authenticated":false' 
 stop_server

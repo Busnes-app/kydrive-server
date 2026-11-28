@@ -19,12 +19,12 @@ func TestDirectoryDisableEndsCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, password, err := st.Drive().CreateAppPassword(ctx, u.ID, "Laptop")
+	ws, err := st.Drive().EnsurePersonalWorkspace(ctx, u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, token, err := st.Drive().CreateAgentToken(ctx, u.ID, "Agent", drive.ScopeMCPWrite, "", "")
-	if err != nil {
+	const token = "svc_directory_disable_test_token_0123456789"
+	if _, err = st.Drive().CreateServiceToken(ctx, u.ID, ws, "Robot", "editor", token); err != nil {
 		t.Fatal(err)
 	}
 	for _, active := range []bool{false, true} {
@@ -32,11 +32,8 @@ func TestDirectoryDisableEndsCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if id, err := st.Drive().AppPasswordUser(ctx, "bob@example.com", password); err == nil {
-		t.Fatalf("WebDAV password revived for %s", id)
-	}
-	if id, _, err := st.Drive().AgentTokenUser(ctx, token, time.Now()); err == nil {
-		t.Fatalf("agent token revived for %s", id)
+	if id, _, err := st.Drive().ServiceToken(ctx, token); err == nil {
+		t.Fatalf("service token revived for %s", id)
 	}
 }
 
@@ -52,16 +49,12 @@ func TestRevokeDirectoryCredentials(t *testing.T) {
 	if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "mfa", UserID: u.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, "", false); err != nil {
 		t.Fatal(err)
 	}
-	_, password, err := st.Drive().CreateAppPassword(ctx, u.ID, "Laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, token, err := st.Drive().CreateAgentToken(ctx, u.ID, "Agent", drive.ScopeMCPWrite, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ws, err := st.Drive().EnsurePersonalWorkspace(ctx, u.ID)
 	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "svc_directory_mfa_reset_test_token_0123456789"
+	if _, err = st.Drive().CreateServiceToken(ctx, u.ID, ws, "Robot", "editor", token); err != nil {
 		t.Fatal(err)
 	}
 	f, err := st.Drive().Publish(ctx, u.ID, drive.File{Workspace: ws, Name: "notes.docx"}, drive.Version{Blob: "blob", Size: 4, Digest: strings.Repeat("a", 64), Sealed: true}, 0)
@@ -88,11 +81,8 @@ func TestRevokeDirectoryCredentials(t *testing.T) {
 	if _, err := st.Sessions().GetSession(ctx, "mfa"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("session kept", err)
 	}
-	if id, err := st.Drive().AppPasswordUser(ctx, "carol@example.com", password); err == nil {
-		t.Fatalf("WebDAV password kept for %s", id)
-	}
-	if id, _, err := st.Drive().AgentTokenUser(ctx, token, time.Now()); err == nil {
-		t.Fatalf("agent token kept for %s", id)
+	if id, _, err := st.Drive().ServiceToken(ctx, token); err == nil {
+		t.Fatalf("service token kept for %s", id)
 	}
 	if got, _ := st.Users().GetUserByID(ctx, u.ID); got.Status != "active" {
 		t.Fatalf("account disabled: %+v", got)

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
@@ -117,10 +116,6 @@ func TestDeleteWorkspace(t *testing.T) {
 	must(err)
 	_, err = d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-delete-workspace")
 	must(err)
-	_, scoped, err := d.CreateAgentToken(ctx, "worker", "Scoped agent", drive.ScopeMCPRead, w.ID, "")
-	must(err)
-	_, anywhere, err := d.CreateAgentToken(ctx, "worker", "Agent", drive.ScopeMCPRead, "", "")
-	must(err)
 
 	if err := deleteEmpty(d, ctx, "worker", w.ID); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("non-admin deleted a workspace: %v", err)
@@ -157,12 +152,6 @@ func TestDeleteWorkspace(t *testing.T) {
 	if _, _, err := d.ServiceToken(ctx, "svc-delete-workspace"); err == nil {
 		t.Fatal("service token survived")
 	}
-	if _, _, err := d.AgentTokenUser(ctx, scoped, time.Now()); err == nil {
-		t.Fatal("agent token scoped to the workspace survived")
-	}
-	if _, _, err := d.AgentTokenUser(ctx, anywhere, time.Now()); err != nil {
-		t.Fatalf("unscoped agent token revoked: %v", err)
-	}
 	if _, err := d.OpenLink(ctx, "stranger", link); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("organisation link: %v", err)
 	}
@@ -194,7 +183,7 @@ func TestDeleteWorkspace(t *testing.T) {
 	// Deleting again changes nothing and records nothing.
 	must(deleteEmpty(d, ctx, "admin", w.ID))
 	got := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" links=2 shares=1 grants=1 service_tokens=1 agent_tokens=1`
+	want := w.ID + ` name="Organization" links=2 shares=1 grants=1 service_tokens=1`
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("delete events %q, want [%q]", got, want)
 	}

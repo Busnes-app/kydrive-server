@@ -196,7 +196,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
 
   const folderActions = (d: Folder): MenuEntry[] => [
     { label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => setParent(d.id) },
-    { label: 'Download zip', icon: <Download size={16} />, href: `/api/drive/folders/${d.id}/zip` },
     ...(canShare ? [{ label: 'Share', icon: <Share2 size={16} />, onSelect: () => setSharing({ kind: 'folder', id: d.id, name: d.name }) }] : []),
     ...(canEdit ? ['separator' as const,
       { label: 'Rename', icon: <PenLine size={16} />, onSelect: () => setDialog({ mode: 'rename', item: { kind: 'folder', folder: d } }) },

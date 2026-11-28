@@ -43,8 +43,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	must(err)
 	_, err = d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-recoverable")
 	must(err)
-	_, scoped, err := d.CreateAgentToken(ctx, "worker", "Scoped agent", drive.ScopeMCPRead, w.ID, "")
-	must(err)
 	session, err := d.EditorSession(ctx, "worker", f.ID)
 	must(err)
 
@@ -99,9 +97,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 	if _, _, err := d.ServiceToken(ctx, "svc-recoverable"); err == nil {
 		t.Fatal("service token survived")
-	}
-	if _, _, err := d.AgentTokenUser(ctx, scoped, time.Now()); err == nil {
-		t.Fatal("scoped agent token survived")
 	}
 	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_editor_sessions WHERE id=? AND revoked=false`, session.ID); n != 0 {
 		t.Fatal("editor session still open")
@@ -164,7 +159,7 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 
 	del := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=2 service_tokens=1 agent_tokens=1 editor_sessions=1`
+	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=2 service_tokens=1 editor_sessions=1`
 	if len(del) != 1 || del[0] != want {
 		t.Fatalf("delete events %q, want [%q]", del, want)
 	}
@@ -241,7 +236,7 @@ func TestPurgeDeletedWorkspaces(t *testing.T) {
 		t.Fatalf("still listed: %v %v", gone, err)
 	}
 	got := events(t, d, "workspace.purged")
-	want := w.ID + ` name="Organization" versions=2 files=2 folders=1 links=0 shares=1 grants=1 service_tokens=0 agent_tokens=0`
+	want := w.ID + ` name="Organization" versions=2 files=2 folders=1 links=0 shares=1 grants=1 service_tokens=0`
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("purge events %q, want [%q]", got, want)
 	}

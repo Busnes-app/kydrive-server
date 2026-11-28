@@ -20,7 +20,7 @@ export function OwnPassword({ local }: { local: boolean }) {
   }
   return <section className="panel" aria-labelledby="own-password-heading">
     <h2 id="own-password-heading">Password</h2>
-    <p>Changing your password signs you out everywhere and ends your app passwords, AI agent and service tokens and linked computers. Use at least 12 characters.</p>
+    <p>Changing your password signs you out everywhere and ends your service tokens and linked computers. Use at least 12 characters.</p>
     <form className="form" onSubmit={e => { e.preventDefault(); void submit(); }}>
       <div className="field"><label htmlFor="own-current-password">Current password</label>
         <input id="own-current-password" type="password" autoComplete="current-password" required maxLength={1024} value={current} onChange={e => setCurrent(e.target.value)} /></div>

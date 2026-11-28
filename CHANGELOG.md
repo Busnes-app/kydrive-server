@@ -8,6 +8,12 @@ Interface and behaviour changes, newest first.
   encrypted copy of their vault key, fetch their own copy, rotate the recovery key, and replace
   their vault key with a recovery-signed request. Managers re-add a replaced member with a
   `rekey` record. Attempts are rate-limited and audited. Drive schema 36.
+- **Removed: WebDAV, app passwords, MCP, agent tokens and folder zips** (whole-drive E2E
+  decisions 3A, 5A, 14A). `/dav/`, `/mcp`, `/agent/skills/kydrive/SKILL.md`,
+  `/api/auth/app-passwords` and `GET /api/drive/folders/{id}/zip` answer 404, and
+  Settings → Phones & apps lists linked computers only. `KYDRIVE_MAX_ZIP_SIZE` is gone; the
+  personal export keeps a fixed 10 GiB cap. The `drive_app_passwords` and `shared_dav_locks`
+  tables stay, unused, until a later schema version drops them.
 
 - **Native vault protocol.** A signed linked device can read its vault account and
   organization scope. The native client and browser staging fixture share the signed

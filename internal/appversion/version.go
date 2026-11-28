@@ -18,8 +18,8 @@ var line string
 // -ldflags "-X github.com/Busnes-app/kydrive-server/internal/appversion.release=X.Y.Z[.N]".
 var release string
 
-// String is the version reported in capsule manifests, status responses, the MCP
-// server and --version.
+// String is the version reported in capsule manifests, status responses and
+// --version.
 func String() string {
 	if release != "" {
 		return release

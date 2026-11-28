@@ -9,7 +9,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
 
-// Content searches are limited per user, web and MCP together; name searches and other users
+// Content searches are limited per user; name searches and other users
 // are not affected.
 func TestContentSearchIsRateLimited(t *testing.T) {
 	w := newSearchWorld(t)
@@ -29,14 +29,5 @@ func TestContentSearchIsRateLimited(t *testing.T) {
 	}
 	if rec := do(t, w.srv, "GET", "/api/drive/search?q=conf*", w.bob); rec.Code != http.StatusOK {
 		t.Fatalf("another user: %d", rec.Code)
-	}
-	// The same budget covers alice's agents.
-	_, tok := mcpToken(t, w, drive.ScopeMCPRead)
-	cs := agent(t, w.srv, tok)
-	if msg := callTool(t, cs, "search_files", map[string]any{"query": "conf*"}, nil); msg != api.MCPSearchRateForTest {
-		t.Fatalf("mcp: %q", msg)
-	}
-	if msg := callTool(t, cs, "search_files", map[string]any{"query": "notes", "in": "names"}, nil); msg != "" {
-		t.Fatalf("mcp names only: %q", msg)
 	}
 }

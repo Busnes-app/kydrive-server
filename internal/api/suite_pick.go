@@ -24,7 +24,7 @@ const pickMaxFiles = 20
 
 var pickMime = regexp.MustCompile(`^[a-z0-9]+/[a-z0-9.+-]+$`)
 
-// pickType is the media type KyDrive serves f.Name as (WebDAV, MCP), without parameters, or ""
+// pickType is the media type KyDrive serves f.Name as, without parameters, or ""
 // when unknown or not plain enough for a receiver to put on a header or iCalendar line.
 func pickType(name string) string {
 	t, _, err := mime.ParseMediaType(mime.TypeByExtension(path.Ext(name)))

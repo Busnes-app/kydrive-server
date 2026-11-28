@@ -164,7 +164,7 @@ func TestExportOnlySessionAndPersonalArchive(t *testing.T) {
 	}
 	for _, path := range []string{
 		"/api/drive/workspaces/" + ws + "/uploads", "/api/drive/workspaces/" + ws + "/tokens",
-		"/api/drive/files/" + file.ID + "/editor", "/api/auth/app-passwords", "/api/devices/approve", "/api/auth/step-up", "/api/export",
+		"/api/drive/files/" + file.ID + "/editor", "/api/devices/approve", "/api/auth/step-up", "/api/export",
 	} {
 		if w := send(t, m.srv, "POST", path, `{}`, cookie, ""); w.Code < 400 {
 			t.Errorf("POST %s: %d %s", path, w.Code, w.Body)
@@ -175,11 +175,11 @@ func TestExportOnlySessionAndPersonalArchive(t *testing.T) {
 	if missing.Code != foreign.Code || missing.Body.String() != foreign.Body.String() {
 		t.Fatal("wrong-org ID answered differently from missing")
 	}
-	m.cfg.Drive.MaxZipSize = 1
+	api.SetMaxExportForTest(m.srv, 1)
 	if w := do(t, m.srv, "GET", "/api/export", cookie); w.Code != 413 {
 		t.Fatalf("export cap: %d", w.Code)
 	}
-	m.cfg.Drive.MaxZipSize = 1 << 30
+	api.SetMaxExportForTest(m.srv, 1<<30)
 	if w := send(t, m.srv, "POST", "/api/auth/logout", `{}`, cookie, ""); w.Code != 200 {
 		t.Fatalf("logout: %d %s", w.Code, w.Body)
 	}

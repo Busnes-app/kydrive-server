@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
 
@@ -124,62 +123,5 @@ func TestSearchTypeFilter(t *testing.T) {
 		if rec := do(t, w.srv, "GET", "/api/drive/search?"+query, w.alice); rec.Code != 400 || strings.Contains(rec.Body.String(), "bad_type") {
 			t.Errorf("%s: %d %s", query, rec.Code, rec.Body.String())
 		}
-	}
-}
-
-func TestMCPSearchFilesType(t *testing.T) {
-	w := newSearchWorld(t)
-	ctx := context.Background()
-	inner, err := w.st.Drive().AddFolder(ctx, "usr_alice", w.team, "", "Inner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.put(t, "usr_alice", drive.File{Workspace: w.team, Name: "outside.pdf"}, []byte("x"))
-	w.put(t, "usr_alice", drive.File{Workspace: w.team, Parent: inner.ID, Name: "inside.pdf"}, []byte("x"))
-	w.put(t, "usr_alice", drive.File{Workspace: w.team, Parent: inner.ID, Name: "inside.md"}, []byte("okapimarker"))
-	w.put(t, "usr_bob", drive.File{Workspace: w.bobMine, Name: "bob.pdf"}, []byte("x"))
-	w.index(t)
-	type result struct {
-		Results []struct{ Path, Kind string } `json:"results"`
-	}
-	paths := func(r result) string {
-		var out []string
-		for _, h := range r.Results {
-			out = append(out, h.Path)
-		}
-		slices.Sort(out)
-		return fmt.Sprint(out)
-	}
-	_, tok := mcpToken(t, w, drive.ScopeMCPRead)
-	cs := agent(t, w.srv, tok)
-	var r result
-	if msg := callTool(t, cs, "search_files", map[string]any{"type": "pdfs"}, &r); msg != "" || paths(r) != "[/Team/Inner/inside.pdf /Team/outside.pdf]" {
-		t.Fatalf("pdfs: %+v %s", r, msg)
-	}
-	r = result{}
-	if msg := callTool(t, cs, "search_files", map[string]any{"query": "okapimarker", "type": "pdfs"}, &r); msg != "" || len(r.Results) != 0 {
-		t.Fatalf("content pdfs: %+v %s", r, msg)
-	}
-	r = result{}
-	if msg := callTool(t, cs, "search_files", map[string]any{"query": "okapimarker", "type": "documents"}, &r); msg != "" || paths(r) != "[/Team/Inner/inside.md]" {
-		t.Fatalf("content documents: %+v %s", r, msg)
-	}
-	r = result{}
-	if msg := callTool(t, cs, "search_files", map[string]any{"type": "folders"}, &r); msg != "" || paths(r) != "[/Team/Inner]" {
-		t.Fatalf("folders: %+v %s", r, msg)
-	}
-	if msg := callTool(t, cs, "search_files", map[string]any{"query": "inside", "type": "pdf"}, nil); msg != api.MCPSearchTypeForTest {
-		t.Fatalf("bad type: %q", msg)
-	}
-	if msg := callTool(t, cs, "search_files", map[string]any{}, nil); !strings.Contains(msg, "2 to 100") {
-		t.Fatalf("no query, no type: %q", msg)
-	}
-	_, limited, err := w.st.Drive().CreateAgentToken(ctx, "usr_alice", "limited", drive.ScopeMCPRead, w.team, inner.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r = result{}
-	if msg := callTool(t, agent(t, w.srv, limited), "search_files", map[string]any{"type": "pdfs"}, &r); msg != "" || paths(r) != "[/inside.pdf]" {
-		t.Fatalf("folder-limited agent: %+v %s", r, msg)
 	}
 }

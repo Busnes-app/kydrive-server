@@ -196,67 +196,6 @@ func TestCrossOrgResumableUpload(t *testing.T) {
 	}
 }
 
-func TestCrossOrgDAV(t *testing.T) {
-	m := setupMultiServer(t)
-	if _, err := m.db.Exec(`UPDATE drive_workspaces SET name='BTeam' WHERE id=?`, m.ids["org-b"]["workspace"]); err != nil {
-		t.Fatal(err)
-	}
-	secret := map[string]string{}
-	for _, user := range []string{"a1", "b1"} {
-		_, pass, err := m.st.Drive().CreateAppPassword(t.Context(), user, "Laptop")
-		if err != nil {
-			t.Fatal(err)
-		}
-		secret[user] = pass
-	}
-	request := func(user, method, path, body string, headers ...string) *httptest.ResponseRecorder {
-		return davRequest(m.srv, method, "/dav/"+path, user, secret[user], strings.NewReader(body), headers...)
-	}
-	const path = "/Plans/plan.txt"
-	control := request("b1", "GET", "BTeam"+path, "")
-	requireStatus(t, control, 200)
-	if control.Body.String() != "secret plan of org-b" {
-		t.Fatal("wrong DAV fixture")
-	}
-	list := request("a1", "PROPFIND", "", "", "Depth", "1")
-	requireStatus(t, list, 207)
-	if !strings.Contains(list.Body.String(), "/dav/Team/") || strings.Contains(list.Body.String(), "BTeam") {
-		t.Fatal("DAV root lists the wrong workspaces")
-	}
-	before := m.orgBState(t)
-	for _, method := range []string{"GET", "HEAD", "PROPFIND", "PUT", "DELETE", "COPY", "MOVE"} {
-		t.Run(method, func(t *testing.T) {
-			call := func(ws string) *httptest.ResponseRecorder {
-				switch method {
-				case "COPY", "MOVE":
-					return request("a1", method, "Team"+path, "", "Destination", "/dav/"+ws+"/copy.txt")
-				case "PROPFIND":
-					return request("a1", method, ws+path, "", "Depth", "0")
-				case "PUT":
-					return request("a1", method, ws+path, "revised")
-				default:
-					return request("a1", method, ws+path, "")
-				}
-			}
-			foreign, missing := call("BTeam"), call("MissingTeam")
-			sameOrgResponse(t, foreign, missing)
-			switch missing.Code {
-			case 403, 404, 405, 409:
-			default:
-				t.Fatalf("unexpected DAV response %d", missing.Code)
-			}
-		})
-	}
-	if m.orgBState(t) != before {
-		t.Fatal("DAV changed org B")
-	}
-	again := request("b1", "GET", "BTeam"+path, "")
-	requireStatus(t, again, 200)
-	if !bytes.Equal(again.Body.Bytes(), control.Body.Bytes()) {
-		t.Fatal("DAV changed file contents")
-	}
-}
-
 func TestCrossOrgSearch(t *testing.T) {
 	t.Setenv("KYDRIVE_CONTENT_SEARCH", "true")
 	m := setupMultiServer(t)

@@ -3,14 +3,20 @@ package api
 import (
 	"archive/zip"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
+
+// maxExport bounds a personal export's file bytes (413 above it).
+const maxExport = 10 << 30
 
 // driveExport exports only the signed-in member's personal workspace. This is deliberately
 // separate from ordinary Drive routes, whose org-active checks stay closed during deletion.
 func (s *Server) driveExport(w http.ResponseWriter, r *http.Request) {
-	out, err := s.store.Drive().PersonalExport(r.Context(), s.driveUser(r).ID, s.config.Drive.MaxZipSize)
+	out, err := s.store.Drive().PersonalExport(r.Context(), s.driveUser(r).ID, s.maxExport)
 	if err != nil {
 		s.driveError(w, err)
 		return
@@ -38,4 +44,18 @@ func (s *Server) driveExport(w http.ResponseWriter, r *http.Request) {
 	if err = z.Close(); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (s *Server) zipEntry(z *zip.Writer, e drive.ZipEntry) error {
+	out, err := z.CreateHeader(&zip.FileHeader{Name: e.Path, Method: zip.Store, Modified: e.Modified})
+	if err != nil || e.Blob == "" {
+		return err
+	}
+	in, err := drive.OpenBlob(s.blobRoot(), e.Blob, e.Keys, e.Sealed, e.Size)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	_, err = io.Copy(out, in)
+	return err
 }

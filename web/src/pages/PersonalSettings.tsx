@@ -1,6 +1,5 @@
 import React from 'react';
 import { Appearance } from './Appearance';
-import { AppPasswords } from './AppPasswords';
 import { Devices } from './Devices';
 import { KyPostSwitch } from './KyPost';
 import { OwnPassword } from './OwnPassword';
@@ -28,7 +27,7 @@ export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, use
   const named = user.display_name && ![user.username.toLowerCase(), role.toLowerCase()].includes(user.display_name.toLowerCase());
   const intro = {
     account: `Signed in as ${named ? `${user.display_name} (${user.username})` : user.username}, ${role === 'Administrator' ? 'an administrator' : 'an everyday account'}.`,
-    devices: 'App passwords for phones, apps and AI agents, and the computers linked to your account.',
+    devices: 'The phones and computers linked to your account.',
     appearance: 'Pick a palette and how it handles light and dark. Match system switches with your device’s setting; Light or Dark keeps one. Your choice applies straight away and is saved in this browser only.',
     files: 'How KyDrive opens your files, and what KyPost may do with them.',
   }[open.id];
@@ -42,7 +41,7 @@ export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, use
       <section className={open.id === 'appearance' ? undefined : 'stack settings-panel'} aria-label={open.label}>
         <p className="settings-intro">{intro}</p>
         {open.id === 'account' && <OwnPassword local={user.sso_provider === 'local'} />}
-        {open.id === 'devices' && <><AppPasswords /><Devices /></>}
+        {open.id === 'devices' && <Devices />}
         {open.id === 'appearance' && <Appearance />}
         {open.id === 'files' && <div className="account-preferences">
           <label className="app-preference"><input type="checkbox" checked={openInNewTab} onChange={e => onOpenInNewTabChange(e.target.checked)} />Open files in a new tab</label>

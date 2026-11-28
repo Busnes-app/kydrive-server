@@ -31,7 +31,7 @@ export function DeletedWorkspaces({ onRestored }: { onRestored: () => void }) {
   }, []);
   useEffect(() => { load().catch(e => setMessage(e instanceof Error ? e.message : 'Deleted workspaces unavailable')); }, [load]);
   async function restore(d: Deleted) {
-    if (!await confirm({ title: `Restore ${d.name}?`, body: `${d.name} returns with its files, folders, versions and trash. Its group permissions and shares apply again; links, service tokens and AI agent tokens revoked by the delete stay revoked.`, confirm: 'Restore workspace' })) return;
+    if (!await confirm({ title: `Restore ${d.name}?`, body: `${d.name} returns with its files, folders, versions and trash. Its group permissions and shares apply again; links and service tokens revoked by the delete stay revoked.`, confirm: 'Restore workspace' })) return;
     setBusy(true); setMessage('');
     try {
       await change(`/api/drive/workspaces/${encodeURIComponent(d.id)}/restore`, 'POST', {});

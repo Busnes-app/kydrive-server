@@ -95,7 +95,7 @@ it('keeps Settings behind the footer gear, with a tab and an address per section
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === '/api/auth/me') return Response.json({ authenticated: true, user: { ...admin, sso_provider: 'local' } });
-    return Response.json(url.startsWith('/api/drive/workspaces') || url.startsWith('/api/auth/app-passwords') || url.startsWith('/api/devices') ? [] : {});
+    return Response.json(url.startsWith('/api/drive/workspaces') || url.startsWith('/api/devices') ? [] : {});
   }));
   render(<App />);
   const nav = await screen.findByRole('navigation', { name: 'Primary' });
@@ -123,7 +123,7 @@ it('sends the old Account and Appearance addresses to their Settings section', a
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/api/auth/me') return Response.json({ authenticated: true, user: admin });
-      return Response.json(url.startsWith('/api/drive/workspaces') || url.startsWith('/api/auth/app-passwords') || url.startsWith('/api/devices') ? [] : {});
+      return Response.json(url.startsWith('/api/drive/workspaces') || url.startsWith('/api/devices') ? [] : {});
     }));
     render(<App />);
     const tabs = await screen.findByRole('navigation', { name: 'Settings sections' });
