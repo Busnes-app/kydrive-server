@@ -282,8 +282,7 @@ func runServer() {
 		Handler:      srv,
 		ReadTimeout:  cfg.Server.ReadTimeout,
 		WriteTimeout: cfg.Server.WriteTimeout,
-		// Clients send a few KB of headers; the default 1 MB only feeds per-header work such as
-		// WebDAV If lists.
+		// Clients send a few KB of headers; the default 1 MB only feeds per-header work.
 		MaxHeaderBytes: 64 << 10,
 	}
 

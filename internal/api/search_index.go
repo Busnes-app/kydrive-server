@@ -37,7 +37,7 @@ const (
 	kindText       = "text"
 )
 
-// Content searches one user may run, web and MCP together: plenty for typing, too few to time
+// Content searches one user may run: plenty for typing, too few to time
 // prefix searches into telling what other users' files hold (docs/RECOVERY-AND-ENCRYPTION.md).
 const (
 	searchesPerMinute = 60

@@ -79,7 +79,7 @@ func (d *signer) request(method, target string, body []byte, headers ...string) 
 	return r
 }
 
-// deviceSigners holds every device the tests link, by token, so send and davRequest sign for it.
+// deviceSigners holds every device the tests link, by token, so send signs for it.
 var deviceSigners sync.Map
 
 // redeemDevice redeems a link code with a fresh key, as every client does, and registers it.
@@ -166,9 +166,6 @@ func TestSignedDeviceRequests(t *testing.T) {
 	// The token alone, as a thief holding it would send it, authorises nothing.
 	expect(send(t, srv, "GET", "/api/drive/workspaces", "", nil, d.token), 401, "token without signature")
 	expect(send(t, srv, "GET", "/api/drive/device", "", nil, d.token), 401, "account without signature")
-	bare := httptest.NewRequest("PROPFIND", "/dav/", nil)
-	bare.Header.Set("Authorization", "Bearer "+d.token)
-	expect(serve(srv, bare), 401, "DAV without signature")
 
 	// A captured request cannot be replayed.
 	r := d.request("GET", "/api/drive/workspaces", nil)
@@ -183,22 +180,18 @@ func TestSignedDeviceRequests(t *testing.T) {
 	r = d.request("POST", "/api/drive/workspaces/"+w.ID+"/folders", folder)
 	r.Body = io.NopCloser(strings.NewReader(`{"name":"Other","parent":""}`))
 	expect(serve(srv, r), 401, "other body")
-	r = d.request("PROPFIND", "/dav/", nil, "Depth", "0")
-	r.Header.Set("Depth", "1")
-	expect(serve(srv, r), 401, "other Depth")
-	expect(serve(srv, d.request("PROPFIND", "/dav/", nil, "Depth", "1")), 207, "signed DAV")
+	r = d.request("GET", "/api/drive/workspaces", nil, "If-None-Match", `"a"`)
+	r.Header.Set("If-None-Match", `"b"`)
+	expect(serve(srv, r), 401, "other If-None-Match")
+	expect(serve(srv, d.request("GET", "/api/drive/workspaces", nil, "If-None-Match", `"b"`)), 200, "signed If-None-Match")
 	// A signed header sent twice is refused: the handler would act on the first field only.
-	expect(serve(srv, d.request("MKCOL", "/dav/Team/Src/", nil)), 201, "signed MKCOL")
-	r = httptest.NewRequest("MOVE", "/dav/Team/Src/", nil)
-	r.Header.Set("Destination", "/dav/Team/Other/,/dav/Team/Dst/")
+	r = httptest.NewRequest("GET", "/api/drive/workspaces", nil)
+	r.Header.Set("If-None-Match", `"a","b"`)
 	d.sign(r, nil)
-	r.Header.Del("Destination")
-	r.Header.Add("Destination", "/dav/Team/Other/")
-	r.Header.Add("Destination", "/dav/Team/Dst/")
-	expect(serve(srv, r), 401, "split Destination")
-	if got := serve(srv, d.request("PROPFIND", "/dav/Team/Src/", nil, "Depth", "0")); got.Code != 207 {
-		t.Fatalf("refused MOVE changed files: %d %s", got.Code, got.Body.String())
-	}
+	r.Header.Del("If-None-Match")
+	r.Header.Add("If-None-Match", `"a"`)
+	r.Header.Add("If-None-Match", `"b"`)
+	expect(serve(srv, r), 401, "split If-None-Match")
 	old := &signer{key: d.key, token: d.token, origin: origin, now: func() time.Time { return time.Now().Add(-6 * time.Minute) }}
 	expect(serve(srv, old.request("GET", "/api/drive/workspaces", nil)), 401, "stale date")
 	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -222,13 +215,6 @@ func TestSignedDeviceRequests(t *testing.T) {
 		t.Fatalf("tampered upload published: %s", list.Body.String())
 	}
 	expect(serve(srv, d.request("POST", target, big)), 201, "signed upload")
-	r = d.request("PUT", "/dav/Team/dav.bin", big)
-	r.Body = io.NopCloser(bytes.NewReader(tampered))
-	if got := serve(srv, r); got.Code < 400 {
-		t.Fatalf("tampered DAV upload accepted: %d %s", got.Code, got.Body.String())
-	}
-	expect(serve(srv, d.request("GET", "/dav/Team/dav.bin", nil)), 404, "tampered DAV upload published")
-	expect(serve(srv, d.request("PUT", "/dav/Team/dav.bin", big)), 201, "signed DAV upload")
 
 	// Unlinking itself is signed too.
 	expect(send(t, srv, "DELETE", "/api/devices/self", "", nil, d.token), 401, "unsigned unlink")
@@ -354,7 +340,6 @@ func TestSignedDeviceRequestsHybrid(t *testing.T) {
 
 	expect(serve(srv, d.request("GET", "/api/drive/workspaces", nil)), 200, "hybrid signed list")
 	expect(serve(srv, d.request("GET", "/api/drive/device", nil)), 200, "hybrid signed account")
-	expect(serve(srv, d.request("PROPFIND", "/dav/", nil, "Depth", "1")), 207, "hybrid signed DAV")
 	folder := []byte(`{"name":"PQSynced","parent":""}`)
 	expect(serve(srv, d.request("POST", "/api/drive/workspaces/"+w.ID+"/folders", folder)), 201, "hybrid signed write")
 

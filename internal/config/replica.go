@@ -61,7 +61,6 @@ func ReplicaFingerprint(c *Config) map[string]string {
 		"KYDRIVE_TENANCY":                  c.Database.Tenancy,
 		"KYDRIVE_STAFF_ORG":                c.Database.StaffOrg,
 		"KYDRIVE_MAX_FILE_SIZE":            strconv.FormatInt(c.Drive.MaxFileSize, 10),
-		"KYDRIVE_MAX_ZIP_SIZE":             strconv.FormatInt(c.Drive.MaxZipSize, 10),
 		"KYDRIVE_CONTENT_SEARCH":           b(c.Drive.ContentSearch),
 	}
 

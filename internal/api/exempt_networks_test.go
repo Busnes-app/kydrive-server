@@ -14,7 +14,6 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/api"
-	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -227,56 +226,6 @@ func TestExemptNetworkKeepsTheStepUpAccountWindow(t *testing.T) {
 	}
 }
 
-// WebDAV app-password failures from the office skip the per-client window but keep the
-// per-account one; device tokens, which have no account window, keep the per-client one.
-func TestExemptNetworkWebDAV(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
-	loginAs(t, srv, st, "hal", "user")
-	_, secret, err := st.Drive().CreateAppPassword(context.Background(), "usr_hal", "Laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dav := func(peer, user, pass, bearer string) int {
-		r := httptest.NewRequest("PROPFIND", "/dav/", nil)
-		r.Header.Set("Depth", "0")
-		r.RemoteAddr = peer
-		if bearer != "" {
-			r.Header.Set("Authorization", "Bearer "+bearer)
-		} else {
-			r.SetBasicAuth(user, pass)
-		}
-		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, r)
-		return w.Code
-	}
-	for i := 1; i <= 30; i++ {
-		if code := dav(officePeer, fmt.Sprintf("stale%d", i%3), "wrong", ""); code != http.StatusUnauthorized {
-			t.Fatalf("office app-password failure %d answered %d, want 401", i, code)
-		}
-	}
-	for i := 1; i <= 20; i++ {
-		dav(outsidePeer, fmt.Sprintf("stale%d", i%3), "wrong", "")
-	}
-	if code := dav(outsidePeer, "hal", secret, ""); code != http.StatusTooManyRequests {
-		t.Fatalf("outside after 20 failures answered %d, want 429", code)
-	}
-	// Per account: ten wrong guesses at hal from the office shut hal's window there.
-	for i := 1; i <= 10; i++ {
-		dav(officePeer, "hal", "wrong", "")
-	}
-	if code := dav(officePeer, "hal", secret, ""); code != http.StatusUnauthorized {
-		t.Fatalf("hal's exhausted window from the office answered %d, want 401", code)
-	}
-	// Device tokens from the office keep the per-client window.
-	for i := 1; i <= 20; i++ {
-		dav(officePeer, "", "", "kyd_wrong")
-	}
-	if code := dav(officePeer, "", "", "kyd_wrong"); code != http.StatusTooManyRequests {
-		t.Fatalf("office device-token guess 21 answered %d, want 429", code)
-	}
-}
-
 // An admin's list takes effect at once, is stored canonically, audited, counted, and still
 // there after a restart; the environment's list stays alongside it.
 func TestAdminSetsExemptNetworks(t *testing.T) {
@@ -395,22 +344,11 @@ func TestUnreadableStoredExemptNetworksAreDropped(t *testing.T) {
 	}
 }
 
-// davBasic sends one WebDAV PROPFIND with an app password from peer.
-func davBasic(srv *api.Server, peer, user, pass string) int {
-	r := httptest.NewRequest("PROPFIND", "/dav/", nil)
-	r.Header.Set("Depth", "0")
-	r.RemoteAddr = peer
-	r.SetBasicAuth(user, pass)
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, r)
-	return w.Code
-}
-
-// The two limits whose callers pick the account name, sign-in and WebDAV, each let an office
-// mint at most officeBudget keys a minute; over a 15-minute account window that must stay
+// The limit whose callers pick the account name, sign-in, lets an office mint at most
+// officeBudget keys a minute; over a 15-minute account window that must stay
 // well under the limiter's capacity, or office traffic could evict live account windows.
 func TestOfficeBudgetFitsTheLimiter(t *testing.T) {
-	if minted := 2 * api.OfficeBudgetForTest * 15; minted > api.AttemptsCapForTest*2/3 {
+	if minted := api.OfficeBudgetForTest * 15; minted > api.AttemptsCapForTest*2/3 {
 		t.Fatalf("office traffic can mint %d keys in 15 minutes, against a cap of %d", minted, api.AttemptsCapForTest)
 	}
 }
@@ -441,100 +379,6 @@ func TestOfficeBudgetFallsBackToThePerIPLimit(t *testing.T) {
 	w := exemptCall(t, srv, "GET", "/api/settings/rate-limit-networks", "", "192.0.2.1:1234", "", admin)
 	if _, _, exempted := networksStatus(t, w); exempted != float64(api.OfficeBudgetForTest) {
 		t.Fatalf("exempted = %v, want %d", exempted, api.OfficeBudgetForTest)
-	}
-}
-
-// WebDAV app-password failures from the office draw on their own shared budget and then meet
-// the per-client window; a second office address keeps its own window.
-func TestOfficeDAVBudgetFallsBackToThePerIPLimit(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, _, _ := setupTestServer(t)
-	holdClock(srv)
-	n := api.OfficeBudgetForTest + 20
-	for i := 1; i <= n; i++ {
-		if code := davBasic(srv, officePeer, fmt.Sprintf("stale%d", i), "wrong"); code != http.StatusUnauthorized {
-			t.Fatalf("office failure %d answered %d, want 401", i, code)
-		}
-	}
-	if code := davBasic(srv, officePeer, "stale0", "wrong"); code != http.StatusTooManyRequests {
-		t.Fatalf("office failure %d answered %d, want 429", n+1, code)
-	}
-	if code := davBasic(srv, "203.0.113.77:41000", "stale0", "wrong"); code != http.StatusUnauthorized {
-		t.Fatalf("a second office address answered %d, want its own window's 401", code)
-	}
-}
-
-// Office WebDAV failures under more distinct usernames than the limiter holds cannot evict a
-// live sign-in window: an account exhausted from the office stays shut there.
-func TestOfficeAccountChurnKeepsLiveLoginWindows(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
-	createLocalUser(t, st, "carol", "SuperSecretPass123!")
-	try := func(pass string) int {
-		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"carol","password":"`+pass+`"}`, officePeer, "", nil).Code
-	}
-	for i := 0; i < 10; i++ {
-		try("WrongPass123!")
-	}
-	for i := 0; i <= api.AttemptsCapForTest; i++ {
-		davBasic(srv, officePeer, fmt.Sprintf("churn%d", i), "wrong")
-	}
-	if keys := len(api.AttemptKeysForTest(srv)); keys > api.OfficeBudgetForTest+100 {
-		t.Fatalf("office churn left %d limiter keys", keys)
-	}
-	if code := try("SuperSecretPass123!"); code != http.StatusUnauthorized {
-		t.Fatalf("carol's exhausted window answered %d after the churn, want 401", code)
-	}
-}
-
-// A lookup that fails for a reason other than a wrong password (a cancelled request, a store
-// error) refunds its reservations and must leave no key behind: otherwise an office client
-// could cancel its way through more distinct names than the limiter holds and evict a live
-// sign-in window.
-func TestRefundedOfficeDAVLookupsLeaveNoKeys(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
-	createLocalUser(t, st, "carol", "SuperSecretPass123!")
-	try := func(pass string) int {
-		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"carol","password":"`+pass+`"}`, officePeer, "", nil).Code
-	}
-	for i := 0; i < 10; i++ {
-		try("WrongPass123!")
-	}
-	before := len(api.AttemptKeysForTest(srv))
-	api.SetAppPasswordCheckForTest(srv, func(context.Context, string, string) (string, error) {
-		return "", context.Canceled
-	})
-	for i := 0; i <= api.AttemptsCapForTest; i++ {
-		davBasic(srv, officePeer, fmt.Sprintf("gone%d", i), "wrong")
-	}
-	if after := len(api.AttemptKeysForTest(srv)); after != before {
-		t.Fatalf("refunded lookups left %d limiter keys, want none", after-before)
-	}
-	if code := try("SuperSecretPass123!"); code != http.StatusUnauthorized {
-		t.Fatalf("carol's exhausted window answered %d after the churn, want 401", code)
-	}
-}
-
-// Concurrent wrong guesses at one account from the office reserve their place in the account
-// window before the lookup: no more than ten reach verification, however they interleave.
-func TestConcurrentOfficeDAVGuessesCannotOutrunTheAccountWindow(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, _, _ := setupTestServer(t)
-	var checks atomic.Int64
-	api.SetAppPasswordCheckForTest(srv, func(context.Context, string, string) (string, error) {
-		checks.Add(1)
-		time.Sleep(20 * time.Millisecond) // widen the window a check-then-record limiter loses
-		return "", drive.ErrDenied
-	})
-	var wg sync.WaitGroup
-	for i := 0; i < 40; i++ {
-		wg.Add(1)
-		go func() { defer wg.Done(); davBasic(srv, officePeer, "hal", "wrong") }()
-	}
-	wg.Wait()
-	if n := checks.Load(); n > 10 {
-		t.Fatalf("%d concurrent guesses reached verification, want at most 10", n)
 	}
 }
 

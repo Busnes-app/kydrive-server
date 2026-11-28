@@ -27,6 +27,9 @@ func SetRecoveryClientForTest(s *Server, p recoveryClient) { s.recovery = p }
 // SetStoreForTest replaces the handlers' store, so a test can break one write. Test-only.
 func SetStoreForTest(s *Server, st store.Store) { s.store = st }
 
+// SetMaxExportForTest replaces the personal export cap. Test-only.
+func SetMaxExportForTest(s *Server, n int64) { s.maxExport = n }
+
 // AttemptsCapForTest is the limiter's hard bound on distinct keys.
 const AttemptsCapForTest = attemptsCap
 
@@ -58,32 +61,11 @@ func RegisterDetachedForTest(s *Server) func() {
 	return s.detached.done
 }
 
-// SetClockForTest replaces the server's clock (agent tokens, step-up, rate-limit windows), so a
+// SetClockForTest replaces the server's clock (step-up, rate-limit windows), so a
 // test can age a token or hold a window still. Test-only.
 func SetClockForTest(s *Server, now func() time.Time) { s.now = now }
 
-// Tool errors and limits the MCP tests compare against. Test-only.
 const (
-	MCPReadOnlyForTest   = msgReadOnly
-	MCPBadPathForTest    = msgBadPath
-	MCPNotFoundForTest   = msgNotFound
-	MCPDeniedForTest     = msgDenied
-	MCPExistsForTest     = msgExists
-	MCPReplaceForTest    = msgReplace
-	MCPChangedForTest    = msgChanged
-	MCPNotTextForTest    = msgNotText
-	MCPTooLargeForTest   = msgTooLarge
-	MCPFixedForTest      = msgFixed
-	MCPRootGoneForTest   = msgRootGone
-	MCPReadLimitForTest  = mcpReadLimit
-	MCPWriteLimitForTest = mcpWriteLimit
-	MCPListLimitForTest  = mcpListLimit
-	MCPReadNoticeForTest = readNotice
-	MCPNoPDFForTest      = msgNoPDF
-	MCPDamagedForTest    = msgDamaged
-	MCPSearchInForTest   = msgSearchIn
-	MCPSearchTypeForTest = msgSearchType
-	MCPSearchRateForTest = msgSearchRate
 	// SearchesPerMinuteForTest is one user's content search budget per minute.
 	SearchesPerMinuteForTest = searchesPerMinute
 )
@@ -101,11 +83,6 @@ func TextRootForTest(s *Server) string { return s.textRoot().(objects.Local).Roo
 
 // OfficeBudgetForTest is the shared office budget per per-IP limit.
 const OfficeBudgetForTest = officeBudget
-
-// SetAppPasswordCheckForTest replaces the WebDAV app-password lookup. Test-only.
-func SetAppPasswordCheckForTest(s *Server, check func(ctx context.Context, username, secret string) (string, error)) {
-	s.appPasswordUser = check
-}
 
 // SetKyPostForTest pairs KyPost (source "environment" or "kyidentity"); an empty url unpairs.
 func SetKyPostForTest(s *Server, url string, secret []byte, source string) {

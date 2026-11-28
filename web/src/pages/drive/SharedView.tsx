@@ -98,7 +98,7 @@ export function SharedView({ openInNewTab, start }: { openInNewTab: boolean; sta
   </tr>;
   const folderRow = (id: string, name: string, detail: string, place: Omit<Place, 'id' | 'name'>, inside?: Folder) => <tr key={id}>
     <td><span className="drive-name-cell"><FolderIcon /><span className="drive-name-text"><button className="drive-file-name btn-link" onClick={() => open({ id, name, ...place })}>{name}</button><span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td>
-    <td className="col-actions"><Menu label={`Actions for folder ${name}`} items={[{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => open({ id, name, ...place }) }, { label: 'Download zip', icon: <Download size={16} />, href: `/api/drive/folders/${id}/zip` },
+    <td className="col-actions"><Menu label={`Actions for folder ${name}`} items={[{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => open({ id, name, ...place }) },
       ...(inside ? editing(inside.name, () => setRenaming({ kind: 'folder', folder: inside }), () => change(`/api/drive/folders/${inside.id}/trash`, 'PUT', { trashed: true })) : [])]} /></td>
   </tr>;
   const open = (p: Place) => { setError(''); setPath([...path, p]); };

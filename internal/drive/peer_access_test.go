@@ -21,13 +21,13 @@ var (
 		"Ticket", "TicketUpload", "Upload", "IssueViewTicket", "StoreViewCopy", "ViewTicket",
 	}
 	peerRefused = []string{
-		"AddFolder", "ApproveLink", "ApprovePhone", "AppPasswords", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
-		"CopyFile", "CreateAgentToken", "CreateAppPassword", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
+		"AddFolder", "ApproveLink", "ApprovePhone", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
+		"CopyFile", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
 		"DeletedWorkspaces", "Devices", "EditorSession", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
-		"FolderTree", "Folders", "Grant", "Grants", "GuestLinks", "Handover", "Leavers", "Links", "Lookup", "MoveFile", "MoveFolder",
+		"Folders", "Grant", "Grants", "GuestLinks", "Handover", "Leavers", "Links", "Lookup", "MoveFile", "MoveFolder",
 		"OpenLink", "People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
-		"RevokeAppPassword", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "Search", "SearchContent", "SearchFolder", "SearchFolderContent",
-		"SetAgentScope", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
+		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "Search", "SearchContent", "SearchFolder", "SearchFolderContent",
+		"SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
 		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "Colleagues", "RecordPicks", "SetPeerGuestSetting",
 		"ViewCopy", "CloseViewCopy",
 	}
@@ -42,8 +42,8 @@ var (
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"DeleteVaultFile", "VaultDeletions", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "OrgKeys", "PublishSearch", "SearchDue", "SearchEnqueue", "SearchPointer", "SetOrgPurger", "StorageOrgs",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "AgentTokenUser", "AppPasswordUser", "ApplyRetention", "CallbackActor", "CloseEditor", "DeferRevocation", "DeviceUser", "EditorDownload",
-		"ExpireAgentTokens", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView", "IndexChanges", "IndexFile", "IndexFiles",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor", "DeferRevocation", "DeviceUser", "EditorDownload",
+		"ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView", "IndexChanges", "IndexFile", "IndexFiles",
 		"MarkDropped", "OperatorHandover", "OperatorLeavers", "PendingRevocations", "PruneChanges", "PruneDevices", "PublishEditor",
 		"PurgeDeletedWorkspaces", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors",
 		"RevokeUserEditorsBefore", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
@@ -139,14 +139,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pw, _, err := d.CreateAppPassword(ctx, "worker", "Laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	agent, _, err := d.CreateAgentToken(ctx, "worker", "Agent", drive.ScopeMCPRead, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	svc, err := d.CreateServiceToken(ctx, "worker", e.shared, "Robot", "reader", "svc-peer-access-test")
 	if err != nil {
 		t.Fatal(err)
@@ -167,8 +159,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			_, err := d.ApproveLink(c, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 			return err
 		},
-		"AppPasswords": func(c context.Context) error { _, err := d.AppPasswords(c, "worker"); return err },
-		"Authorize":    func(c context.Context) error { return d.Authorize(c, "worker", e.home, 1) },
+		"Authorize": func(c context.Context) error { return d.Authorize(c, "worker", e.home, 1) },
 		"AuthorizeItem": func(c context.Context) error {
 			return d.AuthorizeItem(c, "worker", e.home, e.attachments, e.mail.ID, 1)
 		},
@@ -184,14 +175,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"Children": func(c context.Context) error { _, _, err := d.Children(c, "worker", e.home, e.attachments); return err },
 		"CopyFile": func(c context.Context) error {
 			_, err := d.CopyFile(c, "worker", e.mail.ID, drive.Location{Workspace: e.home, Parent: e.attachments, Name: name("copy")})
-			return err
-		},
-		"CreateAgentToken": func(c context.Context) error {
-			_, _, err := d.CreateAgentToken(c, "worker", name("Agent"), drive.ScopeMCPWrite, e.home, e.attachments)
-			return err
-		},
-		"CreateAppPassword": func(c context.Context) error {
-			_, _, err := d.CreateAppPassword(c, "worker", name("Phone"))
 			return err
 		},
 		"CreateGuestLink": func(c context.Context) error {
@@ -225,7 +208,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			return err
 		},
 		"FolderPath": func(c context.Context) error { _, err := d.FolderPath(c, "worker", e.home, e.attachments); return err },
-		"FolderTree": func(c context.Context) error { _, _, err := d.FolderTree(c, "worker", e.attachments); return err },
 		"Folders":    func(c context.Context) error { _, err := d.Folders(c, "worker", e.home, false); return err },
 		"Grant":      func(c context.Context) error { return d.Grant(c, "worker", e.shared, "team", "manager") },
 		"Grants":     func(c context.Context) error { _, err := d.Grants(c, "worker", e.shared); return err },
@@ -302,7 +284,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			}
 			return d.RestoreWorkspace(c, "admin", x.ID)
 		},
-		"RevokeAppPassword":  func(c context.Context) error { return d.RevokeAppPassword(c, "worker", pw.ID) },
 		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false) },
 		"RevokeLink":         func(c context.Context) error { return d.RevokeLink(c, "worker", orgLink.ID) },
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },
@@ -319,7 +300,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			_, _, err := d.SearchFolderContent(c, "worker", e.home, e.attachments, "mail", "", 10, nil)
 			return err
 		},
-		"SetAgentScope":   func(c context.Context) error { return d.SetAgentScope(c, "worker", agent.ID, drive.ScopeMCPWrite) },
 		"SetEditorsShare": func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },
 		"SetFolderTrash": func(c context.Context) error {
 			x, err := d.AddFolder(ctx, "worker", e.home, e.attachments, name("t"))

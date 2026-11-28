@@ -19,7 +19,7 @@ import (
 
 // Viewing copies (docs/KYPOST.md "Viewing copies"): one mail attachment KyPost sends for one
 // person to read in Euro-Office's view mode. A copy is not a file: no folder, share, link,
-// search, change row, WebDAV, MCP or sync ever sees it. It counts against My files' quota
+// search, change row or sync ever sees it. It counts against My files' quota
 // from the moment its ticket is issued, and it is gone at ViewLife.
 const (
 	ViewLife          = 24 * time.Hour

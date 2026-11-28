@@ -189,16 +189,8 @@ test('the trash has a title and the Settings sections have the app layout', asyn
   expect(box.x - main.x).toBeGreaterThanOrEqual(testInfo.project.use.viewport.width < 720 ? 12 : 32);
   await sections.getByRole('link', { name: 'Files' }).click();
   await expect(page.getByLabel('Open files in a new tab')).toBeVisible();
-  // Each Kind choice is one card with the radio beside its label, not stacked above it.
   await sections.getByRole('link', { name: 'Phones & apps' }).click();
-  for (const label of [/^File manager or office app/, /^AI agent/]) {
-    const choice = page.locator('label.choice').filter({ hasText: label });
-    const radio = await choice.locator('input[type=radio]').boundingBox();
-    const title = await choice.locator('b').boundingBox();
-    expect(radio.x + radio.width).toBeLessThanOrEqual(title.x);
-    expect(Math.abs((radio.y + radio.height / 2) - (title.y + title.height / 2))).toBeLessThan(14);
-  }
-  await expect(page.locator('fieldset.choice-group')).toHaveCSS('border-top-width', '0px');
+  await expect(page.getByRole('region', { name: 'Phones & apps' })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('account.png'), fullPage: true });
   expect(await fits(page)).toBe(true);
 });

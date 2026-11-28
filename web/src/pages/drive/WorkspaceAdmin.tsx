@@ -36,7 +36,7 @@ export function WorkspaceAdmin({ workspace, onRenamed, onDeleted }: { workspace:
       setTyped(''); setAsking({ days });
       return;
     }
-    if (!await confirm({ title: `Delete ${workspace.name}?`, body: `${workspace.name} is empty, so it is removed for good at once. Its group permissions, shares, links, service tokens and AI agent tokens limited to it stop working. Only a backup can bring it back.`, confirm: 'Delete workspace', danger: true })) return;
+    if (!await confirm({ title: `Delete ${workspace.name}?`, body: `${workspace.name} is empty, so it is removed for good at once. Its group permissions, shares, links and service tokens stop working. Only a backup can bring it back.`, confirm: 'Delete workspace', danger: true })) return;
     if (await act(() => remove(`/api/drive/workspaces/${workspace.id}`), () => `${workspace.name} gained files or has an upload in progress. Reload and try again.`)) onDeleted();
   }
   async function deleteRecoverably() {
@@ -61,7 +61,7 @@ export function WorkspaceAdmin({ workspace, onRenamed, onDeleted }: { workspace:
       footer={<><button type="button" className="btn-secondary" onClick={() => setAsking(null)}>Cancel</button><button type="submit" className="btn-danger" disabled={typed !== workspace.name}>Delete workspace</button></>}>
       <p>{workspace.name} leaves everyone’s sidebar now. Its members, people it is shared with and linked computers lose access at once.</p>
       <p><strong>What happens to the files:</strong> its {workspace.items === undefined ? '' : `${workspace.items} `}files and folders, their versions and its trash are kept {keptFor(asking.days)}. Until then an administrator can restore it from Workspaces → Deleted workspaces; after that they are permanently deleted.</p>
-      <p>Its links, service tokens and AI agent tokens limited to it stop working for good, even after a restore. Backups taken earlier keep it until their own retention ends.</p>
+      <p>Its links and service tokens stop working for good, even after a restore. Backups taken earlier keep it until their own retention ends.</p>
       <label className="field"><span>Type <strong>{workspace.name}</strong> to confirm</span><input autoFocus autoComplete="off" spellCheck={false} value={typed} onChange={e => setTyped(e.target.value)} /></label>
     </Dialog>}
   </section>;

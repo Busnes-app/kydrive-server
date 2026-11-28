@@ -222,7 +222,7 @@ length 400 `size_mismatch`; unknown, spent or expired 404 `not_found`; switch of
 201 `{"view_url":"https://drive.example/view.html?copy=<id>","expires":"<RFC 3339>"}`.
 
 The copy (`drive_view_copies`, schema 24; sealed bytes in `<data>/view/`) is not a file: no
-folder, share, link, guest link, search, change feed, WebDAV, MCP or sync sees it, and bulk
+folder, share, link, guest link, search, change feed or sync sees it, and bulk
 backups skip it. Only its owner's browser sign-in opens it (`/view.html`, then
 `POST /api/drive/view-copies/{id}/editor`; service, device and peer contexts refused; another
 person 404). Euro-Office gets view mode with edit, download, print, comment, review and form

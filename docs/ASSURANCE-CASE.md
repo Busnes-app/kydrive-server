@@ -10,13 +10,14 @@ repository root.
 
 ## What KyDrive must protect
 
-KyDrive is the suite's file drive: personal and shared workspaces, sharing, versions, WebDAV, an
-MCP endpoint for AI agents, desktop sync and Euro-Office editing. Its security requirements:
+KyDrive is the suite's file drive: personal and shared workspaces, sharing, versions, desktop sync
+and Euro-Office editing. WebDAV, app passwords and the MCP endpoint for AI agents were removed
+(whole-drive E2E decisions 3A and 5A). Its security requirements:
 
-1. **Only the right person or client gets in.** Passwords, second factors, sessions, app
-   passwords, device tokens and agent tokens cannot be guessed, replayed or used outside the
+1. **Only the right person or client gets in.** Passwords, second factors, sessions, device
+   tokens and service tokens cannot be guessed, replayed or used outside the
    surface they were issued for.
-2. **Every file operation is authorized against current grants.** A user, service, device, agent or
+2. **Every file operation is authorized against current grants.** A user, service, device or
    editor session reaches only the workspaces and items its grants allow at the moment of the
    request; administration does not bypass content grants.
 3. **Stored files never run in the app's origin.** User content is served so that a browser will
@@ -34,9 +35,9 @@ MCP endpoint for AI agents, desktop sync and Euro-Office editing. Its security r
 |---|---|---|
 | Anonymous internet client | Send any request through the TLS proxy | Take over an account, guess passwords, exhaust resources |
 | Signed-in user | Use their own session, upload any file | Read or change workspaces they hold no grant on, reach admin functions |
-| Hostile web page in a user's browser | Make the browser send requests | Act through the user's session, or obtain an agent token |
-| Uploaded file content | Be opened in the browser, previewed, or read by an AI agent | Run script in KyDrive's origin, or steer an agent |
-| Holder of a leaked app password, device or agent token | Call the surface it was issued for | Use it on another surface or beyond its scope |
+| Hostile web page in a user's browser | Make the browser send requests | Act through the user's session, or obtain a device credential |
+| Uploaded file content | Be opened in the browser or previewed | Run script in KyDrive's origin |
+| Holder of a leaked device or service token | Call the surface it was issued for | Use it on another surface or beyond its scope |
 | Forged directory or editor traffic | Send webhook, SCIM or editor callback requests | Create or elevate accounts, inject a document version |
 | Someone with a copy of the data directory or a backup | Read the database and blob files | Read files and names, recover credentials |
 
@@ -50,15 +51,13 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 1. **Browser → TLS proxy → KyDrive.** KyDrive serves HTTP behind a proxy. `auth.ClientIP` honours
    `X-Forwarded-For` only from peers in `KY_TRUSTED_PROXIES` and ignores `X-Real-IP`; rate limits
    and session binding both use it (`internal/auth`).
-2. **Credential surfaces.** Session cookies authenticate the web app; HTTP Basic app passwords only
-   `/dav/`; device tokens (`kyd_`) only `/api/drive/*` and `/dav/`; agent tokens (`kya_`) only
-   `/mcp`. A device that enrolled a P-256 key when it linked must sign every request (method, URI,
+2. **Credential surfaces.** Session cookies authenticate the web app; device tokens (`kyd_`) and
+   service tokens only `/api/drive/*`; nothing reads HTTP Basic credentials. A device that enrolled a P-256 key when it linked must sign every request (method, URI,
    state-changing headers, body digest, date, nonce), so its token alone authorises nothing and a
    captured request cannot be replayed (`internal/api/devicesig.go`). A pinning app learns the
    server's Ed25519 identity key over its pinned link and repins after a certificate renewal only
    to a leaf that key signed for this host (`GET /api/devices/tls-pin`, `internal/api/tls_pin.go`),
-   so an interceptor holding a certificate the device trusts cannot take over the pin. `/mcp` refuses any request carrying an `Origin` header, so a web page cannot use it
-   (`internal/api/mcp.go`).
+   so an interceptor holding a certificate the device trusts cannot take over the pin.
 3. **KyIdentity → KyDrive.** OIDC sign-in with PKCE `S256` and verified ID tokens; SCIM with a
    bearer token; a directory webhook that must carry a valid `syncauth` HMAC-SHA256 signature
    over its timestamp, event type, event ID and body, with the timestamp within five minutes,
@@ -85,16 +84,15 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 
 ## Secure design principles applied
 
-- **Least privilege.** Each token type works on one surface. Agent tokens are read-only by
-  default, may be limited to one folder, and can only trash, never purge. The container drops all
+- **Least privilege.** Each token type works on one surface; a service token reaches one
+  workspace and a device token only syncs. The container drops all
   capabilities, forbids privilege escalation and runs read-only as uid 1000 (`Dockerfile`,
   `docker-compose.yml`).
 - **Fail-safe defaults.** Privileged routes are registered wrapped in `s.requireAdmin` in one place;
   CORS allows only the exact `KY_APP_URL` origin and never `*`. Subcommands refuse a missing key or
   database rather than create one.
-- **Complete mediation.** Current user status and group memberships are read on every operation;
-  WebDAV builds one file system per request and lets the drive store authorize each call
-  (`internal/dav`).
+- **Complete mediation.** Current user status and group memberships are read on every operation,
+  inside the drive store's own transactions (`internal/drive`).
 - **Economy of mechanism.** One HKDF-SHA256 key derivation and one AES-256-GCM helper
   (`internal/crypto`); OIDC and OAuth come from `coreos/go-oidc` and `golang.org/x/oauth2`, SCIM
   parsing from `elimity-com/scim`, passwords from `ky-primitives/password`.
@@ -103,21 +101,21 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 - **Open design.** Only published algorithms: AES-256-GCM, HKDF-SHA256, HMAC-SHA256, SHA-256, Ed25519,
   Argon2id through `ky-primitives/password`, OIDC with PKCE.
 - **Psychological acceptability.** Startup and the Recovery screen warn when the deployment key
-  lives in the data directory; the agent token page shows the access it grants.
+  lives in the data directory; the Share dialog names who gets access and at what role.
 
 ## Common weaknesses and how they are countered
 
 | Weakness | Counter | Where |
 |---|---|---|
 | Broken authentication, credential stuffing | Passwords of at least 12 characters, hashed by `ky-primitives/password`; per-client and per-account limits (10 per 15 minutes for one username from one client, an IPv6 one by its /64, answered like a wrong password so nobody can lock the owner out from elsewhere); one answer for unknown, inactive and wrong-password attempts | `internal/auth/policy.go`, `internal/api/auth_handlers.go` |
-| Rate-limit allowlist abused or mistyped | Office networks (`KY_RATE_LIMIT_EXEMPT_NETWORKS` plus the admin setting) skip only the per-address sign-in, step-up, password-change and WebDAV app-password windows; per-account windows, the CAPTCHA and every other limit still run. The match uses `ClientIP`, so an untrusted peer's `X-Forwarded-For` claims nothing. Ranges broader than /16 or /48 and loopback are refused; only administrators change the list and each change is audited. Listed networks share one office budget per limit (200 a minute), then meet the per-address window, so office traffic cannot mint enough account keys to evict live account windows; per-account windows are reserved before verification | `internal/api/settings_handlers.go`, `internal/api/exempt_networks_test.go`, `ky-primitives/netallow` |
+| Rate-limit allowlist abused or mistyped | Office networks (`KY_RATE_LIMIT_EXEMPT_NETWORKS` plus the admin setting) skip only the per-address sign-in, step-up and password-change windows; per-account windows, the CAPTCHA and every other limit still run. The match uses `ClientIP`, so an untrusted peer's `X-Forwarded-For` claims nothing. Ranges broader than /16 or /48 and loopback are refused; only administrators change the list and each change is audited. Listed networks share one office budget per limit (200 a minute), then meet the per-address window, so office traffic cannot mint enough account keys to evict live account windows; per-account windows are reserved before verification | `internal/api/settings_handlers.go`, `internal/api/exempt_networks_test.go`, `ky-primitives/netallow` |
 | Undersized signing and verification keys | Session and webhook HMAC secrets need 16 bytes, the editor JWT secret 32, the deployment key exactly 32; OIDC JWKS RSA keys need 2048 bits; `GODEBUG=fips140=on` limits outbound TLS chains to RSA-2048+/P-256+ | `internal/config/key_strength_test.go`, `internal/sso/strong_crypto_test.go`, [STRONG-CRYPTO.md](STRONG-CRYPTO.md) |
 | Restricted export login used for ordinary access | A verified `export_only` ID-token claim issues a distinct, one-hour session only for an existing same-org active member in a fresh, enabled `deletion_scheduled` org. Authentication permits only personal export, self and logout; the archive selects only My files, with trash and every retained version, without a client-selected org/workspace. Ordinary credential and content checks still require active orgs. Logout, erasure, expiry or a lifecycle change stop the export | `internal/auth/session.go`, `internal/api/export.go`, `internal/drive/export.go`, `TestExportOnlySessionAndPersonalArchive`, `TestExportOnlyAdmissionAndLifecycle`, `TestSingleTenantIgnoresExportOnlyClaim` |
 | Session theft from storage | Only the SHA-256 of the session token is stored; cookies are `HttpOnly`, `SameSite=Lax`, `__Host-` prefixed with `Secure` | `internal/auth/session.go`, `internal/store/sqlstore.go` |
-| CSRF | Token is `HMAC-SHA256(session secret, "ky-csrf:" + session token)`, recomputed on each check, so a planted cookie is worthless; `TestAgentTokenWritesRefuseForgedCrossSiteRequests` | `internal/auth/session.go` (`ValidateCSRF`), `internal/api/browser_origin_test.go` |
+| CSRF | Token is `HMAC-SHA256(session secret, "ky-csrf:" + session token)`, recomputed on each check, so a planted cookie is worthless; `TestCSRFTokenIsBoundToTheSession`, `TestCrossSiteWritesAreRefused` | `internal/auth/session.go` (`ValidateCSRF`), `internal/api/hardening_test.go` |
 | Cross-origin data theft | CORS reflects only the configured origin; `TestCORSNeverGrantsAnotherOrigin` walks the source | `internal/api/server.go`, `internal/api/browser_origin_test.go` |
 | Broken access control | Admin routes wrapped in `requireAdmin` and pinned by `TestPrivilegedEndpointsRequireAdmin`; drive operations authorize against live grants | `internal/api/server.go`, `internal/api/authz_test.go`, `internal/drive` |
-| Stored XSS through uploaded files | Downloads are `attachment`; WebDAV `GET` adds `Content-Security-Policy: sandbox; default-src 'none'`; previews carry a sandbox CSP; the app CSP has `script-src 'self'` and `frame-ancestors 'none'`; no `dangerouslySetInnerHTML` in `web/src` | `internal/api/drive_handlers.go`, `internal/dav/serve.go`, `internal/api/drive_preview.go`, `internal/api/server.go` |
+| Stored XSS through uploaded files | Downloads are `attachment`; previews carry a sandbox CSP; the app CSP has `script-src 'self'` and `frame-ancestors 'none'`; no `dangerouslySetInnerHTML` in `web/src` | `internal/api/drive_handlers.go`, `internal/api/drive_preview.go`, `internal/api/server.go` |
 | Path traversal | Disk paths are generated blob IDs, never user filenames | `internal/drive` |
 | SQL injection | `database/sql` with parameters; formatted statements are the PostgreSQL migration lock, built from a constant, and `migrate-postgres`, whose table and column names come from `migrationTables` and the database catalogue and are quoted | `internal/store/migrations/migrations.go`, `internal/store/migrate_postgres.go` |
 | Session outliving its identity-provider login | Back-channel logout token verified (signature, issuer, audience, expiry, `iat`, logout event, no nonce, `logout+jwt` when typed) before ending every session of its `sid`, or of its subject issued before it; the `sid` or the subject's cutoff is fenced so an in-flight callback cannot revive it; editor sessions record the login that opened them and are revoked with it even after its browser session expired; SSO sessions, MFA challenges and editor sessions from before the upgrade, which carry no such binding, are ended once by the migration | `internal/sso/backchannel.go`, `internal/store/sqlstore.go`, `internal/drive/sessions.go`, `TestVerifyLogoutToken`, `TestBackchannelLogoutEndsTheSSOLogin`, `TestBackchannelLogoutRevokesEditorsOfPrunedSessions`, `TestBackchannelMigrationEndsUnboundSSOLogins`, `TestLoginSchemaRevokesUnboundDirectoryEditors` |
@@ -152,8 +150,6 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 - **The TLS pin identity key lives in the data directory by default** and in every backup. Anyone
   who copies it can sign a pin for their own leaf; they still need a certificate the device's
   system trust accepts and a position on the network.
-- **AI agents may follow instructions in file contents.** The README says to give write access only
-  when everyone who can message the agent is trusted.
 - **No govulncheck in CI.** Known Go vulnerabilities are caught by Dependabot alerts, not by a
   reachability scan on each pull request.
 - **No independent security audit** has been done.

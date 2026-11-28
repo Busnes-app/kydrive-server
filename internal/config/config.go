@@ -44,11 +44,10 @@ type VaultConfig struct {
 	BrowserOrigin string
 }
 
-// DriveConfig bounds resumable uploads and folder zip downloads, in bytes. ContentSearch
+// DriveConfig bounds resumable uploads, in bytes. ContentSearch
 // (KYDRIVE_CONTENT_SEARCH, default on) runs the search index worker and matches file contents.
 type DriveConfig struct {
 	MaxFileSize   int64 `json:"max_file_size"`
-	MaxZipSize    int64 `json:"max_zip_size"`
 	ContentSearch bool  `json:"content_search"`
 	// KyPostURL (KYDRIVE_KYPOST_URL, https://host) and KyPostSecret (KYDRIVE_KYPOST_SECRET_FILE,
 	// at least 32 bytes) pair KyPost from the environment; empty leaves pairing to KyIdentity.
@@ -373,10 +372,6 @@ func load(existing bool) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxZip, err := getEnvSize("KYDRIVE_MAX_ZIP_SIZE", 10<<30)
-	if err != nil {
-		return nil, err
-	}
 	issuer := getEnv("KY_KYSIGNON_ISSUER", "")
 	if multi && !multiTenantBuild {
 		return nil, fmt.Errorf("KYDRIVE_TENANCY=multi is not available in this release")
@@ -462,7 +457,7 @@ func load(existing bool) (*Config, error) {
 			SecretKey:     getEnv("KY_CAPTCHA_SECRET_KEY", ""),
 			DifficultyPoW: envInt("KY_CAPTCHA_POW_DIFFICULTY", 100000),
 		},
-		Drive: DriveConfig{MaxFileSize: maxFile, MaxZipSize: maxZip, ContentSearch: envBool("KYDRIVE_CONTENT_SEARCH", true)},
+		Drive: DriveConfig{MaxFileSize: maxFile, ContentSearch: envBool("KYDRIVE_CONTENT_SEARCH", true)},
 	}
 
 	if len(invalid) > 0 {

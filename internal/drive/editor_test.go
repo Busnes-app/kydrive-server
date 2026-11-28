@@ -625,11 +625,6 @@ func TestCredentialsNeedALiveLogin(t *testing.T) {
 			_, _, err := d.CreateGuestLink(ctx, "worker", "folder", folder.ID, inDays(1), "", false, week)
 			return err
 		},
-		"app password": func(ctx context.Context) error { _, _, err := d.CreateAppPassword(ctx, "worker", "laptop"); return err },
-		"agent token": func(ctx context.Context) error {
-			_, _, err := d.CreateAgentToken(ctx, "worker", "agent", "mcp:read", "", "")
-			return err
-		},
 		"service token": func(ctx context.Context) error {
 			_, err := d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-"+time.Now().String())
 			return err
@@ -649,8 +644,8 @@ func TestCredentialsNeedALiveLogin(t *testing.T) {
 	}
 }
 
-// A password reset or replacement ends the credentials that outlive a password: WebDAV
-// passwords, agent tokens, service tokens and linked computers stop at once, as sessions do.
+// A password reset or replacement ends the credentials that outlive a password: service
+// tokens and linked computers stop at once, as sessions do.
 func TestPasswordChangeRevokesCredentials(t *testing.T) {
 	ctx := context.Background()
 	for name, change := range map[string]func(store.Store) error{
@@ -665,14 +660,6 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 			st, w, _ := fixture(t)
 			d := st.Drive()
 			managers(t, d, w)
-			_, secret, err := d.CreateAppPassword(ctx, "worker", "laptop")
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, agent, err := d.CreateAgentToken(ctx, "worker", "agent", "mcp:read", "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
 			code, err := d.ApproveLink(ctx, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 			if err != nil {
 				t.Fatal(err)
@@ -687,9 +674,6 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 			if err = drive.ExecSQL(ctx, d, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used) VALUES('dev','worker','pc','linux',?,'2026-01-01',?)`, drive.TokenHash(token), time.Now().Unix()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = d.AppPasswordUser(ctx, "worker", secret); err != nil {
-				t.Fatal(err)
-			}
 			if _, _, err = d.ServiceToken(ctx, "service-secret"); err != nil {
 				t.Fatal(err)
 			}
@@ -698,12 +682,6 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 			}
 			if err = change(st); err != nil {
 				t.Fatal(err)
-			}
-			if _, err = d.AppPasswordUser(ctx, "worker", secret); !errors.Is(err, drive.ErrDenied) {
-				t.Fatalf("WebDAV password survived: %v", err)
-			}
-			if _, _, err = d.AgentTokenUser(ctx, agent, time.Now()); !errors.Is(err, drive.ErrDenied) {
-				t.Fatalf("agent token survived: %v", err)
 			}
 			if _, _, err = d.RedeemLink(ctx, code, verifier, devKey); !errors.Is(err, drive.ErrDenied) {
 				t.Fatalf("a computer link approved before the reset was redeemed after it: %v", err)

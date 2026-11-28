@@ -12,8 +12,7 @@ import (
 
 // nameFree refuses a shared workspace name already used by another shared workspace of org,
 // ignoring case, deleted ones included until purged so a restore cannot collide; except is the
-// workspace being renamed. Every My files shares one name and is exempt, and no shared workspace may take it:
-// WebDAV, MCP and agent folder limits name each user's own as /My files.
+// workspace being renamed. Every My files shares one name and is exempt, and no shared workspace may take it.
 func nameFree(ctx context.Context, tx *sql.Tx, org, name, except string) error {
 	if strings.EqualFold(strings.TrimSpace(name), "My files") {
 		return fmt.Errorf("%w: My files is the name of each person's own files", ErrConflict)
@@ -82,7 +81,7 @@ type DeletedWorkspace struct {
 //     An upload in progress refuses it (ErrConflict).
 //   - Holding items: confirm must be its exact name, else ErrConflict. It is deleted
 //     recoverably: every grant and share lapses (they come back on restore), and its links,
-//     service tokens, AI agent tokens limited to it and editor sessions are revoked for good.
+//     service tokens and editor sessions are revoked for good.
 //     Its files stay until RestoreWorkspace or PurgeDeletedWorkspaces.
 func (s *Store) DeleteWorkspace(ctx context.Context, user, workspace, confirm string) (recoverable bool, err error) {
 	if err := s.singleTenant(); err != nil {
@@ -177,14 +176,13 @@ func restoreWorkspace(ctx context.Context, tx *sql.Tx, workspace string) (string
 	return name, err
 }
 
-// archiveWorkspace deletes a shared workspace recoverably: its links, service tokens, rooted
-// agent tokens and editor sessions are revoked for good, grants and shares lapse, items stay.
+// archiveWorkspace deletes a shared workspace recoverably: its links, service tokens and
+// editor sessions are revoked for good, grants and shares lapse, items stay.
 // It returns the revoked counts for the caller's event.
 func archiveWorkspace(ctx context.Context, tx *sql.Tx, actor, workspace string, now time.Time) (string, error) {
 	counts, err := run(ctx, tx, workspace, []step{
 		{"links", `UPDATE drive_links SET revoked=1 WHERE workspace=? AND revoked=0`},
 		{"service_tokens", `UPDATE drive_service_tokens SET revoked=true WHERE workspace=? AND revoked=false`},
-		{"agent_tokens", `DELETE FROM drive_app_passwords WHERE root_workspace=?`},
 		{"editor_sessions", `UPDATE drive_editor_sessions SET revoked=true WHERE revoked=false AND file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
 		{"", `UPDATE drive_editor_documents SET closed=true WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
 		{"", `UPDATE drive_files SET editor_epoch=editor_epoch+1 WHERE workspace=?`},
@@ -325,7 +323,6 @@ func removeWorkspace(ctx context.Context, tx *sql.Tx, workspace string) (string,
 		{"shares", `DELETE FROM drive_shares WHERE workspace=?`},
 		{"grants", `DELETE FROM drive_grants WHERE workspace=?`},
 		{"service_tokens", `UPDATE drive_service_tokens SET revoked=true WHERE workspace=? AND revoked=false`},
-		{"agent_tokens", `DELETE FROM drive_app_passwords WHERE root_workspace=?`},
 		{"", `DELETE FROM drive_changes WHERE workspace=?`},
 		{"", `DELETE FROM drive_change_floor WHERE workspace=?`},
 		{"", `DELETE FROM drive_workspaces WHERE id=?`},

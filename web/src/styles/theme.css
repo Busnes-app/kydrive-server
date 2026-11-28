@@ -198,14 +198,6 @@ legend { font-size: .82rem; font-weight: 600; color: var(--ink-strong); margin-b
 .check { display: flex; align-items: flex-start; gap: .6rem; font-size: .9rem; color: var(--ink-strong); cursor: pointer; }
 .check input { margin-top: .2rem; }
 .check small { display: block; color: var(--ink); font-size: .82rem; }
-.choice-group { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .6rem; }
-.choice-group legend { grid-column: 1 / -1; }
-.choice { display: flex; align-items: flex-start; gap: .65rem; padding: .7rem .9rem; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--panel); cursor: pointer; font-size: .9rem; color: var(--ink-strong); }
-.choice:hover { background: var(--panel-hover); }
-.choice:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
-.choice input { margin-top: .2rem; }
-.choice b { display: block; font-weight: 600; }
-.choice small { display: block; color: var(--ink); font-size: .82rem; font-weight: 400; }
 
 .theme-selector { width: auto; max-width: 100%; min-height: 2.25rem; padding: .35rem .6rem; font-size: .85rem; }
 
