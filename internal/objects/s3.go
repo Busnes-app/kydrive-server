@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -35,14 +36,28 @@ type S3Config struct {
 	Bucket    string
 	AccessKey string
 	SecretKey string
-	PathStyle bool // the bucket in the path, not the host name (MinIO and most self-hosted services)
+	PathStyle bool   // the bucket in the path, not the host name (MinIO and most self-hosted services)
+	Prefix    string // the app's first key segment (KYDRIVE_S3_PREFIX); every key is under it
+}
+
+// DefaultAppPrefix is KyDrive's first object-key segment (KYDRIVE_S3_PREFIX).
+const DefaultAppPrefix = "kydrive"
+
+// appPrefix is one key segment, so no app's prefix can sit inside another app's keys.
+var appPrefix = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// ValidAppPrefix reports whether app is a per-app key prefix: one nonempty segment, no slash
+// and no "..". Apps sharing a bucket keep every key, list and purge under "<app>/".
+func ValidAppPrefix(app string) bool {
+	return appPrefix.MatchString(app) && !strings.Contains(app, "..")
 }
 
 // Bucket is one S3-compatible bucket. Its Stores and Trees share one client, each under its own
-// key prefix.
+// key prefix, and every key, list and purge is under the app prefix ("<app>/").
 type Bucket struct {
 	c      *s3.Client
 	bucket string
+	app    string // ends in "/"
 	spool  string
 }
 
@@ -62,7 +77,7 @@ func NewBucket(cfg S3Config, spool string) (*Bucket, error) {
 	if err := os.MkdirAll(spool, 0700); err != nil {
 		return nil, err
 	}
-	return &Bucket{c: c, bucket: cfg.Bucket, spool: spool}, nil
+	return &Bucket{c: c, bucket: cfg.Bucket, app: cfg.Prefix + "/", spool: spool}, nil
 }
 
 func loopback(host string) bool {
@@ -71,10 +86,10 @@ func loopback(host string) bool {
 }
 
 // Store is the Store of the objects whose keys start with prefix, which ends in "/".
-func (b *Bucket) Store(prefix string) Store { return s3Store{b, prefix} }
+func (b *Bucket) Store(prefix string) Store { return s3Store{b, b.app + prefix} }
 
 // Tree is the Tree whose Subs are the "directories" under prefix.
-func (b *Bucket) Tree(prefix string) Tree { return s3Tree{b, prefix} }
+func (b *Bucket) Tree(prefix string) Tree { return s3Tree{b, b.app + prefix} }
 
 type s3Store struct {
 	b      *Bucket
@@ -369,6 +384,9 @@ func ValidateS3(cfg S3Config) error {
 	if u.Scheme != "https" && !(u.Scheme == "http" && loopback(u.Hostname())) {
 		return errors.New("S3 endpoint must use https (http only on a loopback host)")
 	}
+	if !ValidAppPrefix(cfg.Prefix) {
+		return errors.New("S3 key prefix must be one segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
+	}
 	if cfg.Region == "" || cfg.Bucket == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
 		return errors.New("S3 needs a region, a bucket, an access key ID and a secret key")
 	}
@@ -378,13 +396,15 @@ func ValidateS3(cfg S3Config) error {
 	return nil
 }
 
-// PurgePrefix erases every accessible version and delete marker under an org prefix.
+// PurgePrefix erases every accessible version and delete marker under an org prefix, inside
+// the app prefix.
 // Start each page from the beginning: deleting versions can invalidate a provider's cursor.
 // Provider-managed backup copies and incomplete multipart uploads follow provider policy.
 func (b *Bucket) PurgePrefix(ctx context.Context, prefix string) error {
 	if prefix == "" || !strings.HasSuffix(prefix, "/") {
 		return fs.ErrInvalid
 	}
+	prefix = b.app + prefix
 	for {
 		page, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1000)})
 		if err != nil {

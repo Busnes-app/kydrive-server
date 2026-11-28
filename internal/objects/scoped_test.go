@@ -70,7 +70,7 @@ func TestScopedStoresAndTrees(t *testing.T) {
 	}
 }
 func TestValidateS3RejectsExternalHTTPAndSecretURLs(t *testing.T) {
-	cfg := objects.S3Config{Endpoint: "https://objects.e2e.test", Bucket: "drive", Region: "us-east-1", AccessKey: "key", SecretKey: "secret"}
+	cfg := objects.S3Config{Endpoint: "https://objects.e2e.test", Bucket: "drive", Region: "us-east-1", AccessKey: "key", SecretKey: "secret", Prefix: "kydrive"}
 	for _, endpoint := range []string{"http://127.attacker.test", "http://objects.e2e.test", "https://objects.e2e.test#frag", "https://objects.e2e.test?", "https://user:secret@objects.e2e.test"} {
 		cfg.Endpoint = endpoint
 		if err := objects.ValidateS3(cfg); err == nil {
