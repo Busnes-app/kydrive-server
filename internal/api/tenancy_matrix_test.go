@@ -82,11 +82,6 @@ func setupMultiServer(t *testing.T) *multiAPI {
 	t.Cleanup(func() { _ = st.Close() })
 	raw := testdb.Open(t, cfg.Database)
 	m := &multiAPI{srv: api.NewServer(cfg, st), cfg: cfg, st: st, db: raw, session: map[string]*http.Cookie{}, ids: map[string]map[string]string{}}
-	t.Cleanup(func() {
-		if err := m.srv.CloseSearch(); err != nil {
-			t.Error(err)
-		}
-	})
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := raw.Exec(q, args...); err != nil {
@@ -316,15 +311,11 @@ func TestCrossOrgMatrix(t *testing.T) {
 func TestAdminSurfaceIsBoundToOneOrg(t *testing.T) {
 	m := setupMultiServer(t)
 	for _, org := range []string{"", "no-such-org", testStaffOrg + "x"} {
-		if w := m.call("staff", org, http.MethodGet, "/api/drive/leavers"); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "org_required") {
-			t.Errorf("leavers with X-Ky-Org %q: %d %s", org, w.Code, w.Body.String())
+		if w := m.call("staff", org, http.MethodGet, "/api/drive/deleted-workspaces"); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "org_required") {
+			t.Errorf("deleted workspaces with X-Ky-Org %q: %d %s", org, w.Code, w.Body.String())
 		}
 	}
-	w := m.call("staff", "org-a", http.MethodGet, "/api/drive/leavers")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), m.ids["org-a"]["personal"]) || strings.Contains(w.Body.String(), m.ids["org-b"]["personal"]) {
-		t.Fatalf("A's leavers: %d %s", w.Code, w.Body.String())
-	}
-	w = m.call("staff", "org-a", http.MethodGet, "/api/drive/deleted-workspaces")
+	w := m.call("staff", "org-a", http.MethodGet, "/api/drive/deleted-workspaces")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), m.ids["org-a"]["deleted"]) || strings.Contains(w.Body.String(), m.ids["org-b"]["deleted"]) {
 		t.Fatalf("A's deleted workspaces: %d %s", w.Code, w.Body.String())
 	}
@@ -337,7 +328,7 @@ func TestAdminSurfaceIsBoundToOneOrg(t *testing.T) {
 		t.Fatalf("A's audit: %d %s", w.Code, w.Body.String())
 	}
 	var reads int
-	if err := m.db.QueryRow(`SELECT COUNT(*) FROM drive_events WHERE action='staff.read' AND user_id='staff' AND org_id='org-a'`).Scan(&reads); err != nil || reads != 4 {
+	if err := m.db.QueryRow(`SELECT COUNT(*) FROM drive_events WHERE action='staff.read' AND user_id='staff' AND org_id='org-a'`).Scan(&reads); err != nil || reads != 3 {
 		t.Errorf("%d staff reads audited in org A: %v", reads, err)
 	}
 	for _, route := range [][2]string{
@@ -362,8 +353,8 @@ func TestAdminSurfaceIsBoundToOneOrg(t *testing.T) {
 	if w := m.call("staff", "", http.MethodGet, "/api/drive/status"); w.Code != http.StatusOK {
 		t.Errorf("platform status: %d %s", w.Code, w.Body.String())
 	}
-	if w := m.call("a1", "org-a", http.MethodGet, "/api/drive/leavers"); w.Code != http.StatusForbidden {
-		t.Errorf("a member lists leavers: %d", w.Code)
+	if w := m.call("a1", "org-a", http.MethodGet, "/api/drive/deleted-workspaces"); w.Code != http.StatusForbidden {
+		t.Errorf("a member lists deleted workspaces: %d", w.Code)
 	}
 }
 
@@ -382,7 +373,7 @@ func TestPlantedCustomerAdminIsRefused(t *testing.T) {
 	if _, err := m.db.Exec(`UPDATE users SET role='admin' WHERE id='a1'`); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/api/drive/status", "/api/backup/status", "/api/drive/leavers"} {
+	for _, path := range []string{"/api/drive/status", "/api/backup/status", "/api/drive/deleted-workspaces"} {
 		if w := m.call("a1", "org-a", http.MethodGet, path); w.Code != http.StatusForbidden {
 			t.Errorf("%s as a planted customer administrator: %d %s", path, w.Code, w.Body.String())
 		}
@@ -399,8 +390,7 @@ var adminClass = map[string]string{
 	"POST /api/backup/drill": "platformAdmin", "POST /api/backup/export-capsule": "platformAdmin", "POST /api/backup/pair-remote": "platformAdmin",
 	"POST /api/backup/deposit": "platformAdmin", "DELETE /api/backup/pairing": "platformAdmin", "POST /api/backup/pin-key": "platformAdmin",
 	"PUT /api/backup/schedule": "platformAdmin", "PUT /api/backup/bulk-retention": "platformAdmin", "GET /api/backup/status": "platformAdmin",
-	"GET /api/drive/directory": "orgAdmin", "GET /api/drive/audit": "orgAdmin", "GET /api/drive/leavers": "orgAdmin",
-	"POST /api/drive/leavers/{workspace}/handover": "orgAdmin", "GET /api/drive/deleted-workspaces": "orgAdmin",
+	"GET /api/drive/directory": "orgAdmin", "GET /api/drive/audit": "orgAdmin", "GET /api/drive/deleted-workspaces": "orgAdmin",
 	"POST /api/drive/workspaces/{id}/restore": "orgAdmin",
 	"POST /api/drive/workspaces":              "singleTenantAdmin", "PUT /api/drive/workspaces/{id}/quota": "singleTenantAdmin",
 	"PUT /api/drive/workspaces/{id}/name": "singleTenantAdmin", "DELETE /api/drive/workspaces/{id}": "singleTenantAdmin",

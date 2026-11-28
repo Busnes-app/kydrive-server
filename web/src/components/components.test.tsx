@@ -112,7 +112,7 @@ describe('Versions', () => {
 describe('FileIcon for documents', () => {
   it('shows a type icon for .docx and .csv instead of a blank thumbnail', () => {
     for (const name of ['Launch plan.docx', 'Q4 budget.csv', 'Deck.pptx', 'Brand guide.pdf']) {
-      const { container } = render(<FileIcon file={{ id: 'x', name }} />);
+      const { container } = render(<FileIcon file={{ name }} />);
       expect(container.querySelector('img')).toBeNull();
       expect(container.querySelector('svg.drive-file-icon')).not.toBeNull();
       cleanup();

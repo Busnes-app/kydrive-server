@@ -228,52 +228,6 @@ var mutators = []mutatorCase{
 			return []string{row(e.w, "folder", f.ID)}, e.d.SetFolderTrash(e.ctx, "worker", f.ID, false)
 		}
 	}},
-	{"Handover", func(t *testing.T, e *changeEnv) func() ([]string, error) {
-		src, top := leaver(t, e)
-		return func() ([]string, error) {
-			folder, err := e.d.Handover(e.ctx, "admin", src, drive.Target{Workspace: e.w})
-			return append(top, row(e.w, "folder", folder)), err
-		}
-	}},
-	{"OperatorHandover", func(t *testing.T, e *changeEnv) func() ([]string, error) {
-		src, top := leaver(t, e)
-		return func() ([]string, error) {
-			folder, err := e.d.OperatorHandover(e.ctx, src, drive.Target{User: "worker"})
-			if err != nil {
-				return nil, err
-			}
-			mine, err := e.d.EnsurePersonalWorkspace(e.ctx, "worker")
-			return append(top, row(mine, "folder", folder)), err
-		}
-	}},
-}
-
-// leaver makes an inactive account's My files with a folder, a nested file and a trashed root
-// file, and returns it with the source rows a handover must write: one per top-level item.
-func leaver(t *testing.T, e *changeEnv) (string, []string) {
-	t.Helper()
-	if err := e.st.Users().CreateUser(e.ctx, &store.User{ID: "leaver", Username: "leaver", Email: "leaver@local.test", Role: "user", Status: "active", SSOProvider: "scim"}); err != nil {
-		t.Fatal(err)
-	}
-	src, err := e.d.EnsurePersonalWorkspace(e.ctx, "leaver")
-	if err != nil {
-		t.Fatal(err)
-	}
-	docs := e.folder(t, src, "leaver", "Docs")
-	if _, err = e.d.Publish(e.ctx, "leaver", drive.File{Workspace: src, Parent: docs.ID, Name: "in.txt"}, blob(t, e.blobs, "in"), 0); err != nil {
-		t.Fatal(err)
-	}
-	old, err := e.d.Publish(e.ctx, "leaver", drive.File{Workspace: src, Name: "old.txt"}, blob(t, e.blobs, "old"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = e.d.SetTrash(e.ctx, "leaver", old.ID, 1, true); err != nil {
-		t.Fatal(err)
-	}
-	if err = drive.ExecSQL(e.ctx, e.d, `UPDATE users SET status='inactive' WHERE id='leaver'`); err != nil {
-		t.Fatal(err)
-	}
-	return src, []string{row(src, "folder", docs.ID), row(src, "file", old.ID)}
 }
 
 // noChange lists every exported Store method that writes no change row, and why. A new method
@@ -282,11 +236,6 @@ var noChange = map[string]string{
 	"ConfigureCells":          "validated deployment serving state, not drive items",
 	"ObjectPrefix":            "read; internal storage routing",
 	"OrgHomeRegion":           "read",
-	"OrgKeys":                 "read; internal key lookup",
-	"PublishSearch":           "derived search snapshot, not a drive item",
-	"SearchDue":               "read; derived search queue",
-	"SearchEnqueue":           "derived search queue, not a drive item",
-	"SearchPointer":           "read; derived snapshot pointer",
 	"SetOrgPurger":            "process-local cleanup adapter",
 	"StorageOrgs":             "read; internal maintenance registry",
 	"ExportPrincipal":         "read",
@@ -332,7 +281,6 @@ var noChange = map[string]string{
 	"Changes":                 "read",
 	"Children":                "read",
 	"CloseEditor":             "editor bookkeeping",
-	"Colleagues":              "read",
 	"CreateGuestLink":         "links never change items (Decision 4)",
 	"CreateLink":              "links never change items (Decision 4)",
 	"CreateServiceToken":      "credential",
@@ -357,12 +305,10 @@ var noChange = map[string]string{
 	"GuestFile":               "read",
 	"GuestLinks":              "read",
 	"GuestView":               "read",
-	"Leavers":                 "read",
 	"Links":                   "read",
 	"Lookup":                  "read",
 	"MarkDropped":             "editor bookkeeping",
 	"OpenLink":                "links never change items (Decision 4)",
-	"OperatorLeavers":         "read",
 	"PendingRevocations":      "editor bookkeeping",
 	"People":                  "read",
 	"PruneChanges":            "the change log itself",
@@ -387,13 +333,6 @@ var noChange = map[string]string{
 	"RevokeUserEditorsBefore": "editor bookkeeping",
 	"SealLegacyBlobs":         "same bytes under a new blob ID; digest and revision unchanged",
 	"UpgradeBlobs":            "same bytes and blob ID, new sealing format",
-	"IndexChanges":            "read",
-	"IndexFile":               "read",
-	"IndexFiles":              "read",
-	"Search":                  "read",
-	"SearchContent":           "read",
-	"SearchFolder":            "read",
-	"SearchFolderContent":     "read",
 	"ServiceToken":            "read",
 	"SetEditorsShare":         "workspace setting",
 	"SetRetention":            "workspace setting",

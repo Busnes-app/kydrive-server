@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, Archive, Folder, FolderCog, LogOut, Server, UserMinus, Users } from 'lucide-react';
+import { Activity, Archive, Folder, FolderCog, LogOut, Server, Users } from 'lucide-react';
 import { SHARED_WITH_ME, bytes } from '../pages/drive/client';
 import type { Workspace } from '../pages/Drive';
 import mitLicenseText from '../mit.txt?raw';
@@ -47,7 +47,6 @@ type NavItem = { id: string; label: string; icon: typeof Folder };
 const adminItems: NavItem[] = [
   { id: 'workspaces', label: 'Workspaces', icon: FolderCog },
   { id: 'activity', label: 'Activity', icon: Activity },
-  { id: 'leavers', label: 'Leavers', icon: UserMinus },
   { id: 'backup', label: 'Backup & recovery', icon: Archive },
   { id: 'server-settings', label: 'Server settings', icon: Server },
 ];

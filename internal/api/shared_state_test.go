@@ -9,7 +9,6 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/api"
-	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -28,11 +27,6 @@ func twoReplicas(t *testing.T) (*multiAPI, *api.Server) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	b := api.NewServer(m.cfg, st)
-	t.Cleanup(func() {
-		if err := b.CloseSearch(); err != nil {
-			t.Error(err)
-		}
-	})
 	return m, b
 }
 
@@ -111,22 +105,6 @@ func TestReplicasShareKyPostReplays(t *testing.T) {
 	gb.(syncauth.Forgetter).Forget("evt-1")
 	if err := ga.Check("evt-1", at); err != nil {
 		t.Fatalf("the retry after Forget: %v", err)
-	}
-}
-
-// A conversion ticket made on one replica is served by any, until it is dropped, and carries
-// no file name.
-func TestReplicasShareConversionTickets(t *testing.T) {
-	m, b := twoReplicas(t)
-	f := drive.File{Name: "Board minutes.docx", Blob: "blob-1", Digest: "d1", Size: 9, Sealed: true}
-	id := api.NewTicketForTest(m.srv, f)
-	got, ok := api.TicketForTest(b, id)
-	if !ok || got.Blob != f.Blob || got.Digest != f.Digest || got.Size != f.Size || !got.Sealed || got.Name != "document.docx" {
-		t.Fatalf("the other replica's ticket: %+v %v", got, ok)
-	}
-	api.DropTicketForTest(b, id)
-	if _, ok := api.TicketForTest(m.srv, id); ok {
-		t.Fatal("a dropped ticket still serves")
 	}
 }
 

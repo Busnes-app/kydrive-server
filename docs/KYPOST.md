@@ -222,7 +222,7 @@ length 400 `size_mismatch`; unknown, spent or expired 404 `not_found`; switch of
 201 `{"view_url":"https://drive.example/view.html?copy=<id>","expires":"<RFC 3339>"}`.
 
 The copy (`drive_view_copies`, schema 24; sealed bytes in `<data>/view/`) is not a file: no
-folder, share, link, guest link, search, change feed or sync sees it, and bulk
+folder, share, link, guest link, change feed or sync sees it, and bulk
 backups skip it. Only its owner's browser sign-in opens it (`/view.html`, then
 `POST /api/drive/view-copies/{id}/editor`; service, device and peer contexts refused; another
 person 404). Euro-Office gets view mode with edit, download, print, comment, review and form
@@ -249,7 +249,7 @@ can name together. A single-tenant KyDrive ignores `org_id`.
 ## What KyPost can do with the pair secret
 
 The routes act through a peer context (`internal/drive/access.go`). It holds no rank:
-reading, listing, downloading, searching, moving, trashing, purging, sharing with people,
+reading, listing, downloading, moving, trashing, purging, sharing with people,
 guest links (but through the guest switch, below), credentials, editor sessions, settings and every shared workspace are refused
 (but for a picked file, below), and `peer_access_test.go` proves each refusal. It may only add new files directly in the
 person's Mail attachments folder, put a reader organisation link (or, with the guest switch,

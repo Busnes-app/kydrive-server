@@ -116,26 +116,6 @@ test('the trash has a title and the Settings sections have the app layout', asyn
     expect(box.width).toBeGreaterThanOrEqual(40);
     expect(box.height).toBeGreaterThanOrEqual(40);
   }
-  const search = page.locator('.drive-search input');
-  await expect(search).toBeVisible();
-  const fieldContrast = await search.evaluate(input => {
-    const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 1;
-    const ctx = canvas.getContext('2d');
-    const luminance = color => {
-      ctx.fillStyle = color;
-      ctx.fillRect(0, 0, 1, 1);
-      return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)
-        .map(c => c / 255).map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4)
-        .reduce((sum, c, i) => sum + c * [.2126, .7152, .0722][i], 0);
-    };
-    const border = luminance(getComputedStyle(input).borderTopColor);
-    return [getComputedStyle(input).backgroundColor, getComputedStyle(document.body).backgroundColor].map(color => {
-      const surface = luminance(color);
-      return (Math.max(border, surface) + .05) / (Math.min(border, surface) + .05);
-    });
-  });
-  for (const ratio of fieldContrast) expect(ratio).toBeGreaterThanOrEqual(3);
   await expect(page.locator('.ky-sidebar').getByLabel('Open files in a new tab')).toHaveCount(0);
   if (testInfo.project.use.viewport.width < 720) {
     const destinations = page.locator('.ky-nav .ky-nav-item');
@@ -158,7 +138,7 @@ test('the trash has a title and the Settings sections have the app layout', asyn
   await expect(page.locator('details.drive-admin')).toHaveCount(0);
   const admin = page.getByRole('navigation', { name: 'Primary' });
   await expect(admin.locator('.ky-nav-section', { hasText: 'Administration' })).toHaveCount(1);
-  for (const name of ['Workspaces', 'Activity', 'Leavers', 'Backup & recovery', 'Server settings']) await expect(admin.getByRole('button', { name, exact: true })).toHaveCount(1);
+  for (const name of ['Workspaces', 'Activity', 'Backup & recovery', 'Server settings']) await expect(admin.getByRole('button', { name, exact: true })).toHaveCount(1);
   for (const name of ['Account', 'Appearance', 'Settings']) await expect(admin.getByRole('button', { name, exact: true })).toHaveCount(0);
   // One accent-filled primary at a time: "+ New" in the page head.
   const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim());
@@ -193,19 +173,6 @@ test('the trash has a title and the Settings sections have the app layout', asyn
   await expect(page.getByRole('region', { name: 'Phones & apps' })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('account.png'), fullPage: true });
   expect(await fits(page)).toBe(true);
-});
-
-test('search marks the matched words in a file name', async ({ page }, testInfo) => {
-  const headers = await signIn(page);
-  await page.request.post('/api/drive/personal-workspace', { headers, data: {} });
-  const mine = (await (await page.request.get('/api/drive/workspaces')).json()).find(w => w.kind === 'personal');
-  const word = `budget${testInfo.project.name.replace(/\W/g, '')}`;
-  const name = `Q4 ${word}.csv`;
-  expect((await page.request.post(`/api/drive/workspaces/${mine.id}/uploads?name=${encodeURIComponent(name)}&parent=&revision=0`, { headers, data: 'item,amount\n' })).status()).toBe(201);
-  await page.reload();
-  await page.getByLabel('Search files').fill(word.toUpperCase());
-  const result = page.getByRole('search').getByRole('option', { name: new RegExp(name.replace('.', '\\.')) });
-  await expect(result.locator('span > mark')).toHaveText(word);
 });
 
 test('a second shared workspace with the same name is refused', async ({ page }, testInfo) => {

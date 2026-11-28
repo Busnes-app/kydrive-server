@@ -272,21 +272,6 @@ func TestSealedBlobBoundToID(t *testing.T) {
 	if err = openRaw(t, a.Blob, rawA, testKey, nil, chunk+9); err != nil {
 		t.Fatal(err)
 	}
-	cache := t.TempDir()
-	if err = drive.WriteThumb(objects.Dir(cache), drive.Deployment(testKey), a.Blob, plaintext(chunk+9)); err != nil {
-		t.Fatal(err)
-	}
-	thumb, _ := os.ReadFile(filepath.Join(cache, a.Blob))
-	if err = openRaw(t, a.Blob, thumb, testKey, nil, chunk+9); err == nil {
-		t.Fatal("cache entry opened as its blob")
-	}
-	os.WriteFile(filepath.Join(cache, b.Blob), rawA, 0600)
-	if _, err = drive.ReadThumb(objects.Dir(cache), drive.Deployment(testKey), b.Blob); err == nil {
-		t.Fatal("blob opened as a cache entry")
-	}
-	if got, err := drive.ReadThumb(objects.Dir(cache), drive.Deployment(testKey), a.Blob); err != nil || !bytes.Equal(got, plaintext(chunk+9)) {
-		t.Fatal("cache entry round trip", err)
-	}
 }
 
 // http.ServeContent, which serves downloads, answers every Range from either format.

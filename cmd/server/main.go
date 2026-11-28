@@ -91,23 +91,6 @@ func main() {
 			}
 			log.Printf("Directory application role set to %q; sessions revoked; sign in with KyIdentity again", *role)
 			return
-		case "handover":
-			cfg, err := config.LoadExisting()
-			if err != nil {
-				log.Fatal(err)
-			}
-			st, err := store.Open(context.Background(), cfg.Database, cfg.Security.EncryptionKey)
-			if err != nil {
-				log.Fatal(err)
-			}
-			defer st.Close()
-			if st.Drive() == nil {
-				log.Fatal("KyDrive requires SQLite")
-			}
-			if err = handover(context.Background(), st, os.Args[2:], os.Stdout); err != nil {
-				log.Fatal(err)
-			}
-			return
 		case "storage-seq":
 			if err := storageSeq(context.Background(), os.Args[2:], os.Stdout); err != nil {
 				log.Fatal("storage-seq: ", err)
@@ -271,10 +254,9 @@ func runServer() {
 	srv.StartKyPost(ctx)
 	jobsDone := startJobs(ctx, st, srv.RunEditorRevocations, srv.RunRetention, srv.RunSuiteGroups,
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
-		srv.RunSearchIndex, func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool)
+		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool)
 	editorDone, retentionDone, suiteGroupsDone, suiteOrgsDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
-	sealingDone, cleanupDone, searchDone, backupDone := jobsDone[4], jobsDone[5], jobsDone[6], jobsDone[7]
-	storagePoolDone := jobsDone[8]
+	sealingDone, cleanupDone, backupDone, storagePoolDone := jobsDone[4], jobsDone[5], jobsDone[6], jobsDone[7]
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpServer := &http.Server{
@@ -366,14 +348,6 @@ func runServer() {
 	case <-cleanupDone:
 	case <-waitCtx.Done():
 		log.Print("Expired-row cleanup shutdown timed out")
-	}
-	select {
-	case <-searchDone:
-		if err := srv.CloseSearch(); err != nil {
-			log.Printf("Search index close: %v", err)
-		}
-	case <-waitCtx.Done():
-		log.Print("Search index shutdown timed out")
 	}
 	log.Println("[KY-BASE] Server stopped")
 }

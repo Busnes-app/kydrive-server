@@ -24,11 +24,10 @@ var (
 		"AddFolder", "ApproveLink", "ApprovePhone", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
 		"CopyFile", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
 		"DeletedWorkspaces", "Devices", "EditorSession", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
-		"Folders", "Grant", "Grants", "GuestLinks", "Handover", "Leavers", "Links", "Lookup", "MoveFile", "MoveFolder",
+		"Folders", "Grant", "Grants", "GuestLinks", "Links", "Lookup", "MoveFile", "MoveFolder",
 		"OpenLink", "People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
-		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "Search", "SearchContent", "SearchFolder", "SearchFolderContent",
-		"SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
-		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "Colleagues", "RecordPicks", "SetPeerGuestSetting",
+		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
+		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "RecordPicks", "SetPeerGuestSetting",
 		"ViewCopy", "CloseViewCopy",
 	}
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
@@ -41,10 +40,9 @@ var (
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"DeleteVaultFile", "VaultDeletions", "ApplyVaultRetention",
-		"ObjectPrefix", "OrgHomeRegion", "OrgKeys", "PublishSearch", "SearchDue", "SearchEnqueue", "SearchPointer", "SetOrgPurger", "StorageOrgs",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor", "DeferRevocation", "DeviceUser", "EditorDownload",
-		"ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView", "IndexChanges", "IndexFile", "IndexFiles",
-		"MarkDropped", "OperatorHandover", "OperatorLeavers", "PendingRevocations", "PruneChanges", "PruneDevices", "PublishEditor",
+		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor", "DeferRevocation", "DeviceUser", "EditorDownload", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
+		"MarkDropped", "PendingRevocations", "PruneChanges", "PruneDevices", "PublishEditor",
 		"PurgeDeletedWorkspaces", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors",
 		"RevokeUserEditorsBefore", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 		"ExpireViewCopies", "ViewClosed", "ViewDownload", "PendingViewDrops", "MarkViewDropped",
@@ -212,8 +210,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"Grant":      func(c context.Context) error { return d.Grant(c, "worker", e.shared, "team", "manager") },
 		"Grants":     func(c context.Context) error { _, err := d.Grants(c, "worker", e.shared); return err },
 		"GuestLinks": func(c context.Context) error { _, err := d.GuestLinks(c, "worker", "file", e.mail.ID); return err },
-		"Leavers":    func(c context.Context) error { _, err := d.Leavers(c, "admin"); return err },
-		"Colleagues": func(c context.Context) error { _, err := d.Colleagues(c, "admin"); return err },
 		"Links":      func(c context.Context) error { _, err := d.Links(c, "worker", "file", e.mail.ID); return err },
 		"Lookup": func(c context.Context) error {
 			_, err := d.Lookup(c, "worker", e.home, e.attachments, "mail.pdf")
@@ -287,20 +283,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false) },
 		"RevokeLink":         func(c context.Context) error { return d.RevokeLink(c, "worker", orgLink.ID) },
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },
-		"Search":             func(c context.Context) error { _, _, err := d.Search(c, "worker", "mail", 10); return err },
-		"SearchContent": func(c context.Context) error {
-			_, _, err := d.SearchContent(c, "worker", "mail", "", 10, nil, true)
-			return err
-		},
-		"SearchFolder": func(c context.Context) error {
-			_, _, err := d.SearchFolder(c, "worker", e.home, e.attachments, "mail", 10)
-			return err
-		},
-		"SearchFolderContent": func(c context.Context) error {
-			_, _, err := d.SearchFolderContent(c, "worker", e.home, e.attachments, "mail", "", 10, nil)
-			return err
-		},
-		"SetEditorsShare": func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },
+		"SetEditorsShare":    func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },
 		"SetFolderTrash": func(c context.Context) error {
 			x, err := d.AddFolder(ctx, "worker", e.home, e.attachments, name("t"))
 			if err != nil {
@@ -338,19 +321,11 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"Unshare":      func(c context.Context) error { return d.Unshare(c, "worker", share.ID) },
 		"Versions":     func(c context.Context) error { _, err := d.Versions(c, "worker", e.mail.ID); return err },
 		"Workspaces":   func(c context.Context) error { _, err := d.Workspaces(c, "worker", false); return err },
-		// Handover needs a leaver; the refusal comes first, so no success case.
-		"Handover": nil,
 	}
 	for _, m := range peerRefused {
 		call, ok := calls[m]
 		if !ok {
 			t.Errorf("%s has no refusal case", m)
-			continue
-		}
-		if call == nil {
-			if _, err := d.Handover(e.peer, "admin", e.home, drive.Target{Workspace: e.shared}); !errors.Is(err, drive.ErrDenied) {
-				t.Errorf("Handover by KyPost: %v", err)
-			}
 			continue
 		}
 		if err := call(e.peer); !errors.Is(err, drive.ErrDenied) {

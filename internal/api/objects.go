@@ -78,6 +78,5 @@ func (s *Server) purgeOrgObjects(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	s.searchCache.evict(org)
 	return s.bucket.PurgePrefix(ctx, prefix)
 }

@@ -187,12 +187,6 @@ func TestCrossOrgStore(t *testing.T) {
 	_, cross = d.CopyFile(ctx, "a1", o.fileA.ID, drive.Location{Workspace: o.teamB.ID, Name: "copy.txt"})
 	_, miss = d.CopyFile(ctx, "a1", o.fileA.ID, drive.Location{Workspace: missing, Name: "copy.txt"})
 	same(t, "Copy into another org", cross, miss)
-	_, cross = d.Handover(drive.WithOrg(ctx, "org-a"), "staff", o.leaverA, drive.Target{Workspace: o.teamB.ID})
-	_, miss = d.Handover(drive.WithOrg(ctx, "org-a"), "staff", o.leaverA, drive.Target{Workspace: missing})
-	same(t, "Handover into another org's workspace", cross, miss)
-	_, cross = d.Handover(drive.WithOrg(ctx, "org-a"), "staff", o.leaverA, drive.Target{User: "b1"})
-	_, miss = d.Handover(drive.WithOrg(ctx, "org-a"), "staff", o.leaverA, drive.Target{User: missing})
-	same(t, "Handover to another org's member", cross, miss)
 	_, _, cross = d.CreateLink(ctx, "a1", "file", o.fileB.ID, "reader", 0)
 	_, _, miss = d.CreateLink(ctx, "a1", "file", missing, "reader", 0)
 	same(t, "Link another org's file", cross, miss)
@@ -227,10 +221,6 @@ func TestCrossOrgStore(t *testing.T) {
 	}
 	if len(people) == 0 {
 		t.Error("people picker found nobody in a1's own org")
-	}
-	hits, _, err := d.Search(ctx, "a1", "zebracrossing", 20)
-	if err != nil || len(hits) != 0 {
-		t.Errorf("search found another org's folder: %v %v", hits, err)
 	}
 	shared, err := d.SharedWithMe(ctx, "a1")
 	if err != nil || len(shared) != 0 {
@@ -389,9 +379,6 @@ func TestScopingHoldsWithoutTriggers(t *testing.T) {
 	_, cross = d.CopyFile(ctx, "a1", o.fileB.ID, drive.Location{Workspace: o.teamA.ID, Name: "copy.txt"})
 	_, miss = d.CopyFile(ctx, "a1", missing, drive.Location{Workspace: o.teamA.ID, Name: "copy.txt"})
 	same(t, "Copy from another org", cross, miss)
-	_, cross = d.Handover(drive.WithOrg(ctx, "org-a"), "staff", o.leaverA, drive.Target{Workspace: o.teamB.ID})
-	_, miss = d.Handover(drive.WithOrg(ctx, "org-a"), "staff", o.leaverA, drive.Target{Workspace: missing})
-	same(t, "Handover into another org", cross, miss)
 	var moved int
 	if err := o.db.QueryRow(`SELECT COUNT(*) FROM drive_files f JOIN drive_workspaces w ON w.id=f.workspace JOIN drive_versions v ON v.file_id=f.id WHERE w.org_id='org-b' AND v.blob IN (SELECT v2.blob FROM drive_versions v2 JOIN drive_files f2 ON f2.id=v2.file_id JOIN drive_workspaces w2 ON w2.id=f2.workspace WHERE w2.org_id='org-a')`).Scan(&moved); err != nil || moved != 0 {
 		t.Errorf("%d of org A's blobs reached org B: %v", moved, err)
@@ -418,10 +405,10 @@ func TestOnlyStaffAdminister(t *testing.T) {
 	if _, err := o.db.Exec(`UPDATE users SET role='admin' WHERE id='a1'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Leavers(ctx, "a1"); !errors.Is(err, drive.ErrDenied) {
-		t.Fatalf("a planted customer administrator lists leavers: %v", err)
+	if _, err := d.DeletedWorkspaces(ctx, "a1"); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("a planted customer administrator lists deleted workspaces: %v", err)
 	}
-	if _, err := d.Leavers(ctx, "staff"); err != nil {
+	if _, err := d.DeletedWorkspaces(ctx, "staff"); err != nil {
 		t.Fatalf("staff: %v", err)
 	}
 }
@@ -434,13 +421,6 @@ func TestStaffActInTheSelectedOrg(t *testing.T) {
 	if _, err := o.db.Exec(`UPDATE drive_workspaces SET deleted_at='2026-11-01T00:00:00Z',deleted_by='b1' WHERE id=?`, o.teamB.ID); err != nil {
 		t.Fatal(err)
 	}
-	leavers, err := d.Leavers(inA, "staff")
-	if err != nil || len(leavers) != 1 || leavers[0].Workspace != o.leaverA {
-		t.Fatalf("A's leavers: %+v %v", leavers, err)
-	}
-	if leavers, err = d.Leavers(inB, "staff"); err != nil || len(leavers) != 0 {
-		t.Fatalf("B's leavers: %+v %v", leavers, err)
-	}
 	deleted, err := d.DeletedWorkspaces(inA, "staff")
 	if err != nil || len(deleted) != 0 {
 		t.Fatalf("A lists B's deleted workspace: %+v %v", deleted, err)
@@ -450,18 +430,6 @@ func TestStaffActInTheSelectedOrg(t *testing.T) {
 	}
 	missing := uuid.NewString()
 	same(t, "Restore another org's workspace", d.RestoreWorkspace(inA, "staff", o.teamB.ID), d.RestoreWorkspace(inA, "staff", missing))
-	_, cross := d.Handover(inB, "staff", o.leaverA, drive.Target{Workspace: o.teamA.ID})
-	_, miss := d.Handover(inB, "staff", missing, drive.Target{Workspace: o.teamA.ID})
-	same(t, "Handover another org's leaver", cross, miss)
-	colleagues, err := d.Colleagues(inA, "staff")
-	if err != nil || len(colleagues) == 0 {
-		t.Fatalf("A's colleagues: %v %v", colleagues, err)
-	}
-	for _, c := range colleagues {
-		if c.ID[0] != 'a' {
-			t.Errorf("A's colleagues include %s", c.ID)
-		}
-	}
 	events, err := d.Events(inB, "staff")
 	if err != nil || len(events) == 0 {
 		t.Fatalf("B's audit: %v %v", events, err)
@@ -474,11 +442,8 @@ func TestStaffActInTheSelectedOrg(t *testing.T) {
 	if err := d.RestoreWorkspace(inB, "staff", o.teamB.ID); err != nil {
 		t.Fatalf("restore in its own org: %v", err)
 	}
-	if _, err := d.Handover(inA, "staff", o.leaverA, drive.Target{Workspace: o.teamA.ID}); err != nil {
-		t.Fatalf("handover in its own org: %v", err)
-	}
 	logged := strs(t, o.db, `SELECT action||' '||org_id FROM drive_events WHERE user_id='staff' ORDER BY created`)
-	if want := []string{"workspace.restored org-b", "workspace.handed_over org-a"}; !slices.Equal(logged, want) {
+	if want := []string{"workspace.restored org-b"}; !slices.Equal(logged, want) {
 		t.Errorf("staff actions logged as %v, want %v", logged, want)
 	}
 }

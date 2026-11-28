@@ -21,7 +21,7 @@ Create a workspace in KyDrive and grant a KyIdentity group reader, editor or man
 
 KyIdentity suite groups get one shared workspace each, with the group's members as editors and never KyDrive administrators; archived ones are deleted recoverably and never purged ([Suite groups](SUITE.md#suite-groups)).
 
-Each step is audited (`workspace.deleted` with the name, item counts and what was revoked; `workspace.restored`; `workspace.purged`). Backups taken before the purge still hold the workspace until their own retention ends; there is no per-workspace restore, so only a full restore brings back a purged workspace. My files cannot be renamed or deleted; a leaver's goes through a handover. Workspace files survive deletion of any employee or group. A manager can issue reader/editor service credentials scoped to their workspace, expiring after 90 days and invalidated when that user's membership or account ceases to authorize them.
+Each step is audited (`workspace.deleted` with the name, item counts and what was revoked; `workspace.restored`; `workspace.purged`). Backups taken before the purge still hold the workspace until their own retention ends; there is no per-workspace restore, so only a full restore brings back a purged workspace. My files cannot be renamed or deleted. Workspace files survive deletion of any employee or group. A manager can issue reader/editor service credentials scoped to their workspace, expiring after 90 days and invalidated when that user's membership or account ceases to authorize them.
 
 The main sidebar lists My files and shared workspaces. Each active account gets one private workspace, initially 10GiB; its owner can edit files, and group grants cannot expose it to others. Shared workspaces use group grants. New file creates a blank DOCX, XLSX or PPTX in the selected workspace and opens Euro-Office. The UI also provides folders, upload/download, versions, trash restore, quotas, operational status and audit. The people/group action links to KyIdentity; it does not duplicate the directory or embed another administration application.
 
@@ -41,7 +41,7 @@ An **organisation link** gives anyone signed in to KyDrive who opens it reader o
 
 A **guest link** shares one file or folder with people who have no account. It is off until an administrator turns it on under Settings > Guest links, which also sets the longest a link may last (default 30 days). A guest link is view and download only, or upload-only into a folder, where guests send files without seeing what is there. It always expires, can need a password (send it separately), and stops working if its creator loses the right to share the item. Because it outlives your sign-in, creating one asks you to confirm it's you (your password, or a fresh KyIdentity sign-in) unless you did so in the last five minutes. A password change, reset or replacement, or deactivation of the creator's account, ends their guest links for good: reactivation does not bring them back. Organisation links stay. Guest pages send no referrer, ask search engines not to index them and set no cookies; turning guest links off stops all of them at once.
 
-Items shared with you outside your own workspaces, or at a higher role than your workspace access gives you, appear under **Shared with me**, where you can browse shared folders and open or download files. Inside a folder shared with you as editor or manager you can also upload files, create folders and documents, and rename or move to trash what is in it (Move to trash asks first: the item goes to the trash of the drive it was shared from, which you cannot open, so ask whoever shared it to restore it); the shared folder itself, and a file shared on its own, stay where and as the owner put them (you cannot rename, move, trash or permanently delete them, or delete their old versions), and you cannot share them further. The search box, by name or by content, covers your workspaces only. Search never shows a file, a match or a snippet you cannot read at that moment; losing access ends it on the next search. Removing a share, or removing someone from a shared group, ends their open editor at once.
+Items shared with you outside your own workspaces, or at a higher role than your workspace access gives you, appear under **Shared with me**, where you can browse shared folders and open or download files. Inside a folder shared with you as editor or manager you can also upload files, create folders and documents, and rename or move to trash what is in it (Move to trash asks first: the item goes to the trash of the drive it was shared from, which you cannot open, so ask whoever shared it to restore it); the shared folder itself, and a file shared on its own, stay where and as the owner put them (you cannot rename, move, trash or permanently delete them, or delete their old versions), and you cannot share them further. Removing a share, or removing someone from a shared group, ends their open editor at once.
 
 ## KyPost
 
@@ -66,13 +66,7 @@ only apps in their KyIdentity suite list can ask. Details: [SUITE.md](SUITE.md).
 
 ## Leavers
 
-A deactivated or deleted account's My files stay until an administrator hands them over. The Leavers panel lists each leaver's size and item count, never file names. Handover moves the whole tree, including trash and versions, into a new folder `Handover from <name> <date>` in a shared workspace or a colleague's My files, revokes open editor sessions and the leaver's service credentials, and is audited. The administrator gains no read access, unless they already hold a grant on the destination. To delete a leaver's files, hand them to a shared workspace and purge them there. The same operation as an audited operator command:
-
-```sh
-/app/kydrive-server handover                       # list leavers
-/app/kydrive-server handover -from <personal-workspace-id> -to-user <exact-KyIdentity-subject>
-/app/kydrive-server handover -from <personal-workspace-id> -workspace <shared-workspace-id>
-```
+A deactivated or deleted account's My files stay until the account is erased. Server handover is removed (whole-drive E2E 14A): under end-to-end encryption a member re-wrapping keys, or the Enterprise Key Steward, hands files over.
 
 ## Retention and permanent delete
 

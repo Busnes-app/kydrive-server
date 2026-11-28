@@ -21,7 +21,7 @@ async function signIn(page) {
   return { 'X-CSRF-Token': cookies.find(c => c.name === 'ky_csrf').value };
 }
 
-test('upload a folder tree, resume a dropped chunk, and search', async ({ page }, testInfo) => {
+test('upload a folder tree and resume a dropped chunk', async ({ page }, testInfo) => {
   const headers = await signIn(page);
   expect((await page.request.post('/api/drive/personal-workspace', { headers, data: {} })).ok()).toBe(true);
   const tag = testInfo.project.name.replace(/\W/g, '');
@@ -52,7 +52,7 @@ test('upload a folder tree, resume a dropped chunk, and search', async ({ page }
       dt.items.add(new File([body], name));
       for (const type of ['dragover', 'drop']) panel.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
     }, { name: `dropped-${tag}.bin`, body });
-    await expect(page.getByRole('button', { name: `dropped-${tag}.bin`, exact: true })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByRole('link', { name: `dropped-${tag}.bin`, exact: true })).toBeVisible({ timeout: 15000 });
     expect(dropped).toBe(true);
     await page.unroute('**/api/drive/upload-sessions/*');
     const spaces = await (await page.request.get('/api/drive/workspaces')).json();
@@ -63,10 +63,6 @@ test('upload a folder tree, resume a dropped chunk, and search', async ({ page }
     expect(await (await page.request.get(`/api/drive/files/${droppedFile.id}/download`)).text()).toBe(body);
 
     await page.getByRole('navigation', { name: 'Folder path' }).getByRole('button', { name: 'My files' }).click();
-    await page.getByLabel('Search files').fill(`dme-${tag}`);
-    await page.getByRole('search').getByRole('option', { name: new RegExp(`findme-${tag}\\.txt`) }).click();
-    // The current folder is the title, plain text at the end of the path.
-    await expect(page.getByRole('navigation', { name: 'Folder path' }).getByRole('heading', { name: 'sub', level: 1 })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -146,7 +146,7 @@ func TestPoolGrantExpiresFromSend(t *testing.T) {
 }
 
 // Over the pool (grant 0, the downgrade rule), writes that add bytes are refused and nothing
-// else is: a move and a handover inside the org, trash and purge keep working.
+// else is: a move inside the org, trash and purge keep working.
 func TestPoolOverPoolStillMovesAndFrees(t *testing.T) {
 	o := poolOrgs(t)
 	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "a1")
@@ -157,8 +157,6 @@ func TestPoolOverPoolStillMovesAndFrees(t *testing.T) {
 	wantQuota(t, "upload over the pool", o.put("a1", o.teamA.ID, 1))
 	_, err = o.d.MoveFile(o.ctx, "a1", f.ID, f.Revision, drive.Location{Workspace: o.teamA.ID, Name: "mine.txt"})
 	noErr(t, "move over the pool", err)
-	_, err = o.d.Handover(drive.WithOrg(o.ctx, "org-a"), "staff", o.leaverA, drive.Target{Workspace: o.teamA.ID})
-	noErr(t, "handover over the pool", err)
 	noErr(t, "trash", o.d.SetTrash(o.ctx, "a1", o.fileA.ID, o.fileA.Revision, true))
 	_, err = o.d.PurgeFile(o.ctx, "a1", o.fileA.ID)
 	noErr(t, "purge", err)

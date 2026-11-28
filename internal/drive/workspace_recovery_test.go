@@ -86,9 +86,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	if _, _, _, err := d.Changes(ctx, "worker", w.ID, 0, 10); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("changes: %v", err)
 	}
-	if hits, _, err := d.Search(ctx, "worker", "plan", 10); err != nil || len(hits) != 0 {
-		t.Fatalf("search: %v %v", hits, err)
-	}
 	if _, err := d.OpenLink(ctx, "stranger", link); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("organisation link: %v", err)
 	}
