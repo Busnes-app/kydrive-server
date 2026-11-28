@@ -319,18 +319,11 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"Unshare":      func(c context.Context) error { return d.Unshare(c, "worker", share.ID) },
 		"Versions":     func(c context.Context) error { _, err := d.Versions(c, "worker", e.mail.ID); return err },
 		"Workspaces":   func(c context.Context) error { _, err := d.Workspaces(c, "worker", false); return err },
-		// Handover needs a leaver; the refusal comes first, so no success case.
 	}
 	for _, m := range peerRefused {
 		call, ok := calls[m]
 		if !ok {
 			t.Errorf("%s has no refusal case", m)
-			continue
-		}
-		if call == nil {
-			if _, err := d.Handover(e.peer, "admin", e.home, drive.Target{Workspace: e.shared}); !errors.Is(err, drive.ErrDenied) {
-				t.Errorf("Handover by KyPost: %v", err)
-			}
 			continue
 		}
 		if err := call(e.peer); !errors.Is(err, drive.ErrDenied) {

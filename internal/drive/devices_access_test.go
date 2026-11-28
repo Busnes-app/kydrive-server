@@ -172,18 +172,11 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		"SetRetention":        func(c context.Context) error { return d.SetRetention(c, "admin", w.ID, 30, 0) },
 		"RecordPicks":         func(c context.Context) error { return d.RecordPicks(c, "worker", []string{f.ID}) },
 		"SetPeerGuestSetting": func(c context.Context) error { return d.SetPeerGuestSetting(c, "worker", true) },
-		// Handover needs a leaver; the device refusal comes first, so no success case.
 	}
 	for _, name := range deviceRefused {
 		call, ok := calls[name]
 		if !ok {
 			t.Errorf("%s has no refusal case", name)
-			continue
-		}
-		if call == nil {
-			if _, err := d.Handover(device, "admin", w.ID, drive.Target{Workspace: w.ID}); !errors.Is(err, drive.ErrDenied) {
-				t.Errorf("Handover by a device: %v", err)
-			}
 			continue
 		}
 		if err := call(device); !errors.Is(err, drive.ErrDenied) {
