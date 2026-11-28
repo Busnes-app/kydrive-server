@@ -51,6 +51,9 @@ func vaultDocumentSigner(ctx context.Context, q queryer, user string, doc vault.
 	if err != nil {
 		return nil, err
 	}
+	if member, _ := record.State.Member(user); member.Fingerprint != key.Fingerprint() {
+		return nil, vault.ErrConflict // replaced key: wait for a rekey record
+	}
 	return hybridsig.ParsePublicKey(key.Signing)
 }
 
@@ -235,7 +238,7 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 }
 
 // vaultWorkspace is the workspace whose quota a vault is charged to: its founder's My files
-// until the workspace itself becomes a vault (S2). A vault created before schema 36 is charged
+// until the workspace itself becomes a vault (S2). A vault created before schema 37 is charged
 // on its first write.
 func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, error) {
 	var ws sql.NullString

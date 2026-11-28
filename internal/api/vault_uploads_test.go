@@ -563,7 +563,7 @@ func TestVaultUploadCompletionOfTrashedFile(t *testing.T) {
 	}
 }
 
-// TestVaultRetentionOfLegacyVault: a vault from before schema 36 has no workspace yet; trashing
+// TestVaultRetentionOfLegacyVault: a vault from before schema 37 has no workspace yet; trashing
 // one of its files assigns it, so the trash age still purges the file.
 func TestVaultRetentionOfLegacyVault(t *testing.T) {
 	v := newUploadVault(t)

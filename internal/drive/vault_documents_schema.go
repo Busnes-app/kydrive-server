@@ -37,7 +37,7 @@ CREATE INDEX drive_vault_editor_blobs_binding ON drive_vault_editor_blobs(bindin
 CREATE UNIQUE INDEX drive_vault_checkpoints_objects ON drive_vault_editor_blobs(checkpoint_object) WHERE checkpoint_object IS NOT NULL;
 `
 
-// Schema 36 (whole-drive E2E decision 11A): a vault is charged to one workspace's quota, and
+// Schema 37 (whole-drive E2E decision 11A): a vault is charged to one workspace's quota, and
 // large ciphertext versions arrive through resumable sessions bound to the signing device.
 // A session's size is reserved against that quota until it commits or is dropped. A file's
 // trash state and each version purge keep the member-signed deletion statement behind them;

@@ -448,6 +448,9 @@ var noChange = map[string]string{
 	"DeleteVaultFile":         "separate vault catalogue; S2's signed feed carries tree changes",
 	"VaultDeletions":          "read",
 	"ApplyVaultRetention":     "separate vault catalogue",
+	"CommitVaultRecovery":     "vault identity",
+	"VaultRecoveryCopy":       "read",
+	"VaultRecoveryHistory":    "read",
 }
 
 func TestEveryMutatorWritesAChange(t *testing.T) {

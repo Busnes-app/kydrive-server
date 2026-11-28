@@ -82,7 +82,7 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 	}
 	record := b.active.records[revision.Head.Sequence-1]
 	member, found := record.State.Member(revision.Signer)
-	public, err := hybridsig.ParsePublicKey(b.active.keys[revision.Signer].Signing)
+	public, err := hybridsig.ParsePublicKey(b.active.keys[member.Fingerprint].Signing)
 	if !found || member.Role == vault.Reader || record.Link().Hash() != revision.Head.Hash || record.State.Generation != revision.Generation ||
 		err != nil || revision.Verify(public) != nil {
 		return nil, errors.New("The vault revision signer or head did not verify")
@@ -143,7 +143,7 @@ func (b *Session) BindEditor(in EditorInput) (vault.Binding, error) {
 		if capability == "" {
 			return vault.Binding{}, errors.New("The reader needs a view capability")
 		}
-		recipient, err := age.ParseHybridRecipient(b.active.keys[member.User].Recipient)
+		recipient, err := age.ParseHybridRecipient(b.active.keys[member.Fingerprint].Recipient)
 		if err != nil {
 			return vault.Binding{}, err
 		}
@@ -174,7 +174,7 @@ func (b *Session) OpenEditor(in EditorOpen) (EditorSession, error) {
 	}
 	state := b.active.records[len(b.active.records)-1].State
 	signer, ok := state.Member(binding.Signer)
-	key, err := hybridsig.ParsePublicKey(b.active.keys[binding.Signer].Signing)
+	key, err := hybridsig.ParsePublicKey(b.active.keys[signer.Fingerprint].Signing)
 	if !ok || signer.Role == vault.Reader || err != nil || binding.Verify(key) != nil || len(binding.Grants) != len(state.Members) {
 		return EditorSession{}, errors.New("The editor binding did not verify")
 	}

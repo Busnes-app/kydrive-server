@@ -90,7 +90,11 @@ Own drive schema and domain operations over the application's database and blob 
   and linked device for gateway reads. Schema 35 reserves checkpoint bytes in the vault and
   org pool before streaming to sealed blob storage. Publication rechecks the live grant and
   commits the digest. Failed uploads release their reservation, and interrupted uploads age out.
-- Schema 36 (whole-drive E2E decision 11A) charges each vault to a workspace quota: the
+- Schema 36 (`vault_recovery.go`) keeps each account's recovery chain, derived from its user
+  key row, with only the newest row holding the opaque copy. A recovery-signed replacement
+  updates the user key in the same transaction. Vault records and revisions need a signer
+  key the log pins, apart from a member's own `rekey`.
+- Schema 37 (whole-drive E2E decision 11A) charges each vault to a workspace quota: the
   founder's My files, recorded at create (`vaultWorkspace` fills older rows). `usedBytes`
   includes vault versions, live checkpoints and open vault upload sessions. Hosted
   organizations use the org pool. `vault_uploads.go` adds resumable ciphertext sessions bound

@@ -86,7 +86,7 @@ func (s *Store) DeleteVaultFile(ctx context.Context, user string, d vault.Deleti
 		if n != 1 {
 			return vault.ErrConflict
 		}
-		// A vault from before schema 36 gets its workspace here, so retention can find it.
+		// A vault from before schema 37 gets its workspace here, so retention can find it.
 		if _, err := vaultWorkspace(ctx, tx, d.Org, d.Vault); err != nil {
 			return err
 		}

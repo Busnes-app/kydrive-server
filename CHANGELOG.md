@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault recovery key (server).** Signed native devices register a recovery key and an
+  encrypted copy of their vault key, fetch their own copy, rotate the recovery key, and replace
+  their vault key with a recovery-signed request. Managers re-add a replaced member with a
+  `rekey` record. Attempts are rate-limited and audited. Drive schema 36.
 - **Large vault versions.** Signed devices upload ciphertext versions through resumable
   sessions up to `KYDRIVE_MAX_FILE_SIZE`. Each session is bound to its account, device and
   signed revision, and it commits only on a matching digest and size, a current editor and
