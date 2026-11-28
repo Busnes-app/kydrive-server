@@ -7,7 +7,6 @@ environment reference and supported deployment/distribution paths. Read the vers
 The links below open repository documents and need network access.
 
 - [Restore metadata and bulk files](https://github.com/Busnes-app/kydrive-server/blob/master/docs/RESTORE.md)
-- [Desktop access](https://github.com/Busnes-app/kydrive-server/blob/master/docs/DESKTOP-ACCESS.md)
 - [Editor provenance](https://github.com/Busnes-app/kydrive-server/blob/master/docs/EURO-PROVENANCE.md)
 
 ## Detailed product guides

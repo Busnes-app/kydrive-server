@@ -263,11 +263,7 @@ func TestWritesNameTheirOrg(t *testing.T) {
 			t.Fatalf("%s: %v", what, err)
 		}
 	}
-	_, _, err := d.CreateAppPassword(ctx, "a1", "laptop")
-	must("app password", err)
-	_, _, err = d.CreateAgentToken(ctx, "a1", "agent", "mcp:read", o.teamA.ID, "")
-	must("agent token", err)
-	_, err = d.CreateServiceToken(ctx, "a1", o.leaverA, "robot", "reader", "svc-a")
+	_, err := d.CreateServiceToken(ctx, "a1", o.leaverA, "robot", "reader", "svc-a")
 	if err == nil {
 		t.Fatal("service token on another member's My files")
 	}
@@ -324,10 +320,6 @@ func TestWritesNameTheirOrg(t *testing.T) {
 func TestInactiveOrgStopsItsMembers(t *testing.T) {
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
-	_, secret, err := d.CreateAppPassword(ctx, "a1", "laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, change := range []string{`status='suspended'`, `status='deletion_scheduled'`, `enabled=0`} {
 		if _, err := o.db.Exec(`UPDATE drive_orgs SET ` + change + ` WHERE id='org-a'`); err != nil {
 			t.Fatal(err)
@@ -337,9 +329,6 @@ func TestInactiveOrgStopsItsMembers(t *testing.T) {
 		}
 		if err := d.Authorize(ctx, "a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrDenied) {
 			t.Errorf("%s: a1 reads their team: %v", change, err)
-		}
-		if _, err := d.AppPasswordUser(ctx, "a1", secret); !errors.Is(err, drive.ErrDenied) {
-			t.Errorf("%s: app password still works: %v", change, err)
 		}
 		if _, err := d.People(ctx, "b1", "person a"); err != nil {
 			t.Errorf("%s: org B's people picker: %v", change, err)

@@ -184,10 +184,7 @@ func TestLocalAccountChangesItsOwnPassword(t *testing.T) {
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "rotator", "admin")
 	other := loginAs(t, srv, st, "bystander", "user")
-	_, secret, err := st.Drive().CreateAppPassword(context.Background(), "usr_rotator", "Laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
+	device := linkDevice(t, srv, user)
 	if got := send(t, srv, "POST", "/api/auth/change-password", `{"current_password":"wrong password","new_password":"AnotherPassword123!"}`, user, ""); got.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong current password: %d %s", got.Code, got.Body.String())
 	}
@@ -207,8 +204,8 @@ func TestLocalAccountChangesItsOwnPassword(t *testing.T) {
 	if signedIn(t, srv, user) || !signedIn(t, srv, other) {
 		t.Fatal("the change must end the account's sessions, and only its own")
 	}
-	if _, err := st.Drive().AppPasswordUser(context.Background(), "rotator", secret); err == nil {
-		t.Fatal("WebDAV password outlived the change")
+	if got := send(t, srv, "GET", "/api/drive/workspaces", "", nil, device); got.Code != http.StatusUnauthorized {
+		t.Fatalf("linked computer outlived the change: %d", got.Code)
 	}
 	records, _, err := st.Audit().ListAuditRecords(context.Background(), 0, 50)
 	found := false

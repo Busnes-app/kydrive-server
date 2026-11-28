@@ -152,25 +152,16 @@ func TestDeviceToken(t *testing.T) {
 	}
 	token := linkDevice(t, srv, user)
 
-	// The token works as Bearer on the drive API and on /dav/, without CSRF.
+	// The token works as Bearer on the drive API, without CSRF.
 	got := send(t, srv, "GET", "/api/drive/workspaces", "", nil, token)
 	expect(got, 200, "workspaces")
 	if !strings.Contains(got.Body.String(), w.ID) {
 		t.Fatalf("workspace missing: %s", got.Body.String())
 	}
 	expect(send(t, srv, "POST", "/api/drive/workspaces/"+w.ID+"/folders", `{"name":"Synced","parent":""}`, nil, token), 201, "add folder")
-	dav := func(method, path, token string) *httptest.ResponseRecorder {
-		return davRequest(srv, method, path, "", "", nil, "Authorization", "Bearer "+token, "Depth", "1")
-	}
-	got = dav("PROPFIND", "/dav/", token)
-	expect(got, 207, "DAV bearer")
-	if !strings.Contains(got.Body.String(), "/dav/Team/") {
-		t.Fatalf("DAV listing:\n%s", got.Body.String())
-	}
 
 	// Never a session: account, device and admin routes refuse it.
 	expect(send(t, srv, "GET", "/api/devices", "", nil, token), 401, "device list")
-	expect(send(t, srv, "GET", "/api/auth/app-passwords", "", nil, token), 401, "app passwords")
 	adminToken := linkDevice(t, srv, admin)
 	expect(send(t, srv, "GET", "/api/drive/status", "", nil, adminToken), 401, "requireAdmin route")
 	expect(send(t, srv, "PUT", "/api/drive/device-policy", `{"wipe_default":false,"wipe_locked":false}`, nil, adminToken), 401, "policy write")
@@ -201,11 +192,6 @@ func TestDeviceToken(t *testing.T) {
 			t.Fatalf("locked policy ignored: %s", got.Body.String())
 		}
 	}
-	got = dav("PROPFIND", "/dav/", token)
-	expect(got, 401, "revoked on DAV")
-	if !strings.Contains(got.Body.String(), `"error":"device_revoked","wipe":true`) {
-		t.Fatalf("DAV revoked body: %s", got.Body.String())
-	}
 
 	// Unlocked, the request decides.
 	expect(send(t, srv, "PUT", "/api/drive/device-policy", `{"wipe_default":true,"wipe_locked":false}`, admin, ""), 200, "unlock policy")
@@ -230,7 +216,7 @@ func TestDeviceToken(t *testing.T) {
 	rawDB(t, cfg, `UPDATE drive_devices SET last_used=? WHERE revoked_at=0`, time.Now().Add(-91*24*time.Hour).Unix())
 	expect(send(t, srv, "GET", "/api/drive/workspaces", "", nil, idle), 401, "idle 90 days")
 
-	// Deactivation: a plain 401 without wipe, on the API and on DAV.
+	// Deactivation: a plain 401 without wipe.
 	live := linkDevice(t, srv, user)
 	u, err := st.Users().GetUserByID(ctx, "usr_devuser")
 	if err != nil {
@@ -240,18 +226,13 @@ func TestDeviceToken(t *testing.T) {
 	if err = st.Users().UpdateUser(ctx, u); err != nil {
 		t.Fatal(err)
 	}
-	for _, got := range []*httptest.ResponseRecorder{send(t, srv, "GET", "/api/drive/workspaces", "", nil, live), dav("PROPFIND", "/dav/", live)} {
+	for _, got := range []*httptest.ResponseRecorder{send(t, srv, "GET", "/api/drive/workspaces", "", nil, live)} {
 		expect(got, 401, "deactivated")
 		if strings.Contains(got.Body.String(), "wipe") {
 			t.Fatalf("deactivation wipes: %s", got.Body.String())
 		}
 	}
 
-	// Failed DAV bearer attempts count toward the per-client limit.
-	for i := 0; i < 25; i++ {
-		got = dav("PROPFIND", "/dav/", "kyd_guess")
-	}
-	expect(got, 429, "DAV bearer guessing")
 }
 
 // A device token syncs files; it never opens an editor session or creates a share or link, so
@@ -314,15 +295,10 @@ func TestDeviceSelfUnlink(t *testing.T) {
 		}
 	}
 	mine, other := linkDevice(t, srv, user), linkDevice(t, srv, user)
-	_, secret, err := st.Drive().CreateAppPassword(context.Background(), "usr_unlinker", "Laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	// Only the device's own Bearer token unlinks it: a session, a service token or an app password cannot.
+	// Only the device's own Bearer token unlinks it: a session, or a service token cannot.
 	expect(send(t, srv, "DELETE", "/api/devices/self", "", user, ""), 401, "session")
 	expect(send(t, srv, "DELETE", "/api/devices/self", "", nil, "0123456789abcdef0123456789abcdef"), 401, "service-style token")
-	expect(davRequest(srv, "DELETE", "/api/devices/self", "unlinker", secret, nil), 401, "app password")
 	expect(send(t, srv, "DELETE", "/api/devices/self", "", nil, ""), 401, "no credential")
 	crossSite := httptest.NewRequest("DELETE", "/api/devices/self", nil)
 	crossSite.Header.Set("Authorization", "Bearer "+mine)

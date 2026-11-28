@@ -27,6 +27,6 @@ files that other people shared with you are outside this personal export.
 
 The session lasts at most one hour and permits only export, checking your own sign-in and
 signing out. Editing, sharing and linking new devices remain unavailable. Deletion, account
-erasure or expiry ends export access. An archive beyond the server's zip size cap is refused.
+erasure or expiry ends export access. An archive over 10 GiB is refused.
 This is tenancy groundwork; the shared-service startup and acceptance gates remain pending.
 Self-hosted single-tenant installs keep their existing download and sign-in behavior.

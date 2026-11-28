@@ -18,7 +18,7 @@ var (
 	// Reads, content changes and the device's own unlink.
 	deviceAllowed = []string{
 		"AddFolder", "AppendUpload", "Authorize", "AuthorizeItem", "CancelUpload", "Changes", "Children", "CompleteUpload",
-		"CopyFile", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath", "FolderTree", "Folders",
+		"CopyFile", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath", "Folders",
 		"GuestLinks", "Grants", "Links", "Lookup", "MoveFile", "MoveFolder", "People", "Publish", "PurgeFile",
 		"PurgeFolder", "PurgeVersion", "RestoreVersion", "Search", "SearchContent", "SearchFolder", "SearchFolderContent", "SetFolderTrash", "SetFolderTrashSince", "SetTrash", "SharedWithMe",
 		"Shares", "Snapshot", "StartUpload", "UnlinkDevice", "Upload", "Versions", "Workspaces",
@@ -29,9 +29,9 @@ var (
 	}
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
-		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateAgentToken", "CreateAppPassword", "CreateGuestLink", "CreateLink",
+		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateLink",
 		"CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "Handover", "OpenLink", "Quota",
-		"RenameWorkspace", "RestoreWorkspace", "RevokeAppPassword", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetAgentScope", "SetEditorsShare", "SetRetention",
+		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
 		"SetPeerSetting", "Share", "Unshare", "RecordPicks", "SetPeerGuestSetting",
 		"ViewCopy", "CloseViewCopy",
 	}
@@ -40,8 +40,8 @@ var (
 	deviceUnreachable = []string{
 		"ConfigureCells", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
 		"ObjectPrefix", "OrgHomeRegion", "OrgKeys", "PublishSearch", "SearchDue", "SearchEnqueue", "SearchPointer", "SetOrgPurger", "StorageOrgs",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "AgentTokenUser", "AppPasswordUser", "AppPasswords", "ApplyRetention", "CallbackActor", "CloseEditor", "Colleagues",
-		"DeferRevocation", "DeletedWorkspaces", "DeviceUser", "Devices", "EditorDownload", "ExpireAgentTokens", "ExpireUploads", "GuestFile", "GuestUpload",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor", "Colleagues",
+		"DeferRevocation", "DeletedWorkspaces", "DeviceUser", "Devices", "EditorDownload", "ExpireUploads", "GuestFile", "GuestUpload",
 		"GuestView", "IndexChanges", "IndexFile", "IndexFiles", "Leavers", "MarkDropped", "OperatorHandover", "OperatorLeavers", "PendingRevocations",
 		"PruneChanges", "PruneDevices", "PublishEditor", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors", "RevokeUserEditorsBefore", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
@@ -91,14 +91,6 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pw, _, err := d.CreateAppPassword(ctx, "worker", "Laptop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	agent, _, err := d.CreateAgentToken(ctx, "worker", "Agent", drive.ScopeMCPRead, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	svc, err := d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-device-access-test")
 	if err != nil {
 		t.Fatal(err)
@@ -136,16 +128,6 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		"SetEditorsShare":        func(c context.Context) error { return d.SetEditorsShare(c, "worker", w.ID, true) },
 		"Grant":                  func(c context.Context) error { return d.Grant(c, "worker", w.ID, "team", "manager") },
 		"AuthorizeSharedManager": func(c context.Context) error { return d.AuthorizeSharedManager(c, "worker", w.ID) },
-		"CreateAppPassword": func(c context.Context) error {
-			_, _, err := d.CreateAppPassword(c, "worker", "Phone")
-			return err
-		},
-		"RevokeAppPassword": func(c context.Context) error { return d.RevokeAppPassword(c, "worker", pw.ID) },
-		"CreateAgentToken": func(c context.Context) error {
-			_, _, err := d.CreateAgentToken(c, "worker", "Agent 2", drive.ScopeMCPWrite, w.ID, "")
-			return err
-		},
-		"SetAgentScope": func(c context.Context) error { return d.SetAgentScope(c, "worker", agent.ID, drive.ScopeMCPWrite) },
 		"CreateServiceToken": func(c context.Context) error {
 			_, err := d.CreateServiceToken(c, "worker", w.ID, "Robot 2", "reader", "svc-device-access-test-2")
 			return err

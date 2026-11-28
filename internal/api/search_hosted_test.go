@@ -58,7 +58,6 @@ func newHostedWorld(t *testing.T) *hostedWorld {
 	cfg.SSO.KySignOnIssuer = "https://identity.e2e.test"
 	cfg.Drive.ContentSearch = true
 	cfg.Drive.MaxFileSize = 8 << 20
-	cfg.Drive.MaxZipSize = 8 << 20
 	cfg.ObjectStorage = config.ObjectStorageConfig{Endpoint: endpoint, Region: "us-east-1", Bucket: os.Getenv("KY_TEST_S3_BUCKET"), AccessKey: os.Getenv("KY_TEST_S3_ACCESS_KEY"), SecretKey: os.Getenv("KY_TEST_S3_SECRET_KEY"), PathStyle: true, Prefix: "kydrive"}
 	client := s3.New(s3.Options{BaseEndpoint: aws.String(endpoint), Region: "us-east-1", UsePathStyle: true, Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 		return aws.Credentials{AccessKeyID: cfg.ObjectStorage.AccessKey, SecretAccessKey: cfg.ObjectStorage.SecretKey}, nil

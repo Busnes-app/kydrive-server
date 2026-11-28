@@ -55,8 +55,6 @@ func TestStepUpGuardsSessionOutlivingCredentials(t *testing.T) {
 		t.Fatalf("guest policy: %d", got.Code)
 	}
 	creates := []struct{ path, body string }{
-		{"/api/auth/app-passwords", `{"name":"Laptop"}`},
-		{"/api/auth/app-passwords", `{"name":"Agent","scope":"mcp:write"}`},
 		{"/api/drive/workspaces/" + w.ID + "/tokens", `{"name":"Robot","role":"editor"}`},
 		{"/api/devices/approve", approveBody("http://127.0.0.1:53682/cb")},
 		{"/api/devices/phone-code", `{}`},
@@ -87,7 +85,7 @@ func TestStepUpGuardsSessionOutlivingCredentials(t *testing.T) {
 	}
 	// Listing and revoking stay plain session routes.
 	at(2 * stepUpAge())
-	if got := send(t, srv, "GET", "/api/auth/app-passwords", "", user, ""); got.Code != http.StatusOK {
+	if got := send(t, srv, "GET", "/api/devices", "", user, ""); got.Code != http.StatusOK {
 		t.Fatalf("list after the window: %d", got.Code)
 	}
 	// The step-up limit is the login limit: ten wrong passwords lock out the eleventh try.
@@ -113,9 +111,9 @@ func TestSSOStepUp(t *testing.T) {
 	if alice == nil {
 		t.Fatal("no SSO session")
 	}
-	const create = `{"name":"Laptop"}`
+	const create = `{}`
 	// An SSO sign-in is not a proof of presence: KyIdentity may have reused its own session.
-	if got := send(t, srv, "POST", "/api/auth/app-passwords", create, alice, ""); stepUpCode(got) != "sso" {
+	if got := send(t, srv, "POST", "/api/devices/phone-code", create, alice, ""); stepUpCode(got) != "sso" {
 		t.Fatalf("SSO session without step-up: %d %s", got.Code, got.Body.String())
 	}
 	if got := send(t, srv, "POST", "/api/auth/step-up", `{"password":"x"}`, alice, ""); got.Code != http.StatusConflict {
@@ -193,7 +191,7 @@ func TestSSOStepUp(t *testing.T) {
 		if got := stepUp(claims, "/"); got.Code != http.StatusForbidden {
 			t.Fatalf("%s: %d %s", name, got.Code, got.Body.String())
 		}
-		if got := send(t, srv, "POST", "/api/auth/app-passwords", create, alice, ""); stepUpCode(got) != "sso" {
+		if got := send(t, srv, "POST", "/api/devices/phone-code", create, alice, ""); stepUpCode(got) != "sso" {
 			t.Fatalf("%s granted a step-up: %d", name, got.Code)
 		}
 	}
@@ -203,19 +201,19 @@ func TestSSOStepUp(t *testing.T) {
 			t.Fatalf("off-site return %q: %d %q", back, got.Code, got.Header().Get("Location"))
 		}
 	}
-	if got := send(t, srv, "POST", "/api/auth/app-passwords", create, alice, ""); got.Code != http.StatusCreated {
+	if got := send(t, srv, "POST", "/api/devices/phone-code", create, alice, ""); got.Code != http.StatusOK {
 		t.Fatalf("after SSO step-up: %d %s", got.Code, got.Body.String())
 	}
 	// The window counts from auth_time, not from when the callback ran.
 	api.SetClockForTest(srv, func() time.Time { return time.Unix(now, 0).Add(stepUpAge()) })
-	if got := send(t, srv, "POST", "/api/auth/app-passwords", create, alice, ""); stepUpCode(got) != "sso" {
+	if got := send(t, srv, "POST", "/api/devices/phone-code", create, alice, ""); stepUpCode(got) != "sso" {
 		t.Fatalf("window outlived auth_time: %d", got.Code)
 	}
 	later := time.Now().Add(stepUpAge()).Unix()
 	if got := stepUp(map[string]any{"sub": "alice", "sid": "sid-1", "auth_time": later}, "/settings?x=1"); got.Code != http.StatusFound || got.Header().Get("Location") != "/settings?x=1" {
 		t.Fatalf("return path: %d %q", got.Code, got.Header().Get("Location"))
 	}
-	if got := send(t, srv, "POST", "/api/auth/app-passwords", create, alice, ""); got.Code != http.StatusCreated {
+	if got := send(t, srv, "POST", "/api/devices/phone-code", create, alice, ""); got.Code != http.StatusOK {
 		t.Fatalf("after a second SSO step-up: %d %s", got.Code, got.Body.String())
 	}
 	records, _, err := st.Audit().ListAuditRecords(context.Background(), 0, 100)

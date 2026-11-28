@@ -4,7 +4,7 @@
 Own the content search index: the tokenizer, the query syntax, the blind index database, the sealed prefix vocabulary and the snippet maker. File text reaches this package only in memory; nothing it writes holds a word, a name, a file type or a blob ID.
 
 ## Ownership
-Owns single-tenant `<KY_DATA_DIR>/search/index.db` (schema, keys, queue, postings, scoring), `<KY_DATA_DIR>/search/vocab` and the text-to-token rules. Where text comes from (extraction, PDF conversion, the sealed text cache), the worker, permissions and HTTP/MCP shapes belong to `internal/api` (`search_index.go`); which files a user may search belongs to `internal/drive` (`SearchContent`).
+Owns single-tenant `<KY_DATA_DIR>/search/index.db` (schema, keys, queue, postings, scoring), `<KY_DATA_DIR>/search/vocab` and the text-to-token rules. Where text comes from (extraction, PDF conversion, the sealed text cache), the worker, permissions and HTTP shapes belong to `internal/api` (`search_index.go`); which files a user may search belongs to `internal/drive` (`SearchContent`).
 
 ## Local Contracts
 - The index is its own SQLite file with its own connection (WAL, `synchronous=NORMAL`, `secure_delete=ON`), never the main database: the capsule caps one member at 64 MiB and the main pool has one connection. It is in no backup and can always be rebuilt; `Open` deletes and restarts an index built under another deployment key or `TokenizerVersion` (`meta.check`).

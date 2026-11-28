@@ -21,7 +21,7 @@ async function signIn(page) {
   return { 'X-CSRF-Token': cookies.find(c => c.name === 'ky_csrf').value };
 }
 
-test('upload a folder tree, resume a dropped chunk, search and download the folder as a zip', async ({ page }, testInfo) => {
+test('upload a folder tree, resume a dropped chunk, and search', async ({ page }, testInfo) => {
   const headers = await signIn(page);
   expect((await page.request.post('/api/drive/personal-workspace', { headers, data: {} })).ok()).toBe(true);
   const tag = testInfo.project.name.replace(/\W/g, '');
@@ -67,13 +67,6 @@ test('upload a folder tree, resume a dropped chunk, search and download the fold
     await page.getByRole('search').getByRole('option', { name: new RegExp(`findme-${tag}\\.txt`) }).click();
     // The current folder is the title, plain text at the end of the path.
     await expect(page.getByRole('navigation', { name: 'Folder path' }).getByRole('heading', { name: 'sub', level: 1 })).toBeVisible();
-
-    await page.getByRole('navigation', { name: 'Folder path' }).getByRole('button', { name: 'My files' }).click();
-    await page.getByLabel(`Actions for folder ${top}`).click();
-    const download = page.waitForEvent('download');
-    await page.getByRole('menuitem', { name: 'Download zip' }).click();
-    const zip = await readFile(await (await download).path());
-    for (const entry of [`${top}/a.txt`, `${top}/sub/findme-${tag}.txt`, 'alpha', 'bravo']) expect(zip.includes(entry)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally {
     await rm(dir, { recursive: true, force: true });

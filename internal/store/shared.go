@@ -144,13 +144,11 @@ func (s *Shared) DropTicket(ctx context.Context, id string) error {
 func (s *Shared) Sweep(ctx context.Context) error {
 	for _, table := range sharedTables {
 		if table == "shared_dav_locks" {
-			continue
+			continue // unused since WebDAV went; a later schema version drops it
 		}
 		if _, err := s.exec(ctx, `DELETE FROM `+table+` WHERE expires_at <= `+dbMillis); err != nil {
 			return err
 		}
 	}
-	// Under the lock table's own lock, which deletes what has expired: a confirmation never
-	// loses the lock it is about to hold.
-	return s.DavLocks().tx(ctx, func(*sql.Tx) error { return nil })
+	return nil
 }

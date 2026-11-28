@@ -23,7 +23,6 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
-	"github.com/Busnes-app/kydrive-server/internal/dav"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/editor"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
@@ -43,10 +42,9 @@ type recoveryClient interface {
 }
 
 type Server struct {
-	davLocks   *dav.Locks   // per server, or shared by the replicas in multi-tenant PostgreSQL
-	ready      readiness    // /readyz
-	mcp        http.Handler // /mcp, for AI agents
+	ready      readiness // /readyz
 	now        func() time.Time
+	maxExport  int64 // personal export cap in bytes (export.go)
 	editor     *editor.Client
 	editorErr  error
 	revokeMu   sync.Mutex
@@ -71,8 +69,6 @@ type Server struct {
 	powSpent     auth.PoWSpent
 	// exempt is the office-network allowlist: environment plus admin setting.
 	exempt atomic.Pointer[netallow.List]
-	// appPasswordUser replaces the WebDAV app-password lookup when set. Tests only.
-	appPasswordUser func(ctx context.Context, username, secret string) (string, error)
 	// detached counts the requests running on a context deliberately separated from their
 	// connection. http.Server.Shutdown does not know about them, so runServer waits on this
 	// before the store closes.
@@ -184,22 +180,21 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	recovery := recoveryclient.NewClient(recoveryclient.Options{AllowPrivate: cfg.Backup.AllowPrivateRecovery})
 
 	s := &Server{
-		davLocks: dav.NewLocks(),
-		config:   cfg,
-		store:    st,
-		sessions: sessions,
-		kysignon: kysignon,
-		scim:     scimSrv,
-		recovery: recovery,
-		mux:      http.NewServeMux(),
-		attempts: make(map[string]attemptWindow),
-		tickets:  make(map[string]convertTicket),
-		now:      time.Now,
-		shared:   st.Shared(),
+		config:    cfg,
+		store:     st,
+		sessions:  sessions,
+		kysignon:  kysignon,
+		scim:      scimSrv,
+		recovery:  recovery,
+		mux:       http.NewServeMux(),
+		attempts:  make(map[string]attemptWindow),
+		tickets:   make(map[string]convertTicket),
+		now:       time.Now,
+		maxExport: maxExport,
+		shared:    st.Shared(),
 	}
 	s.collecting, s.stopCollecting = context.WithCancel(context.Background())
 	if s.shared != nil {
-		s.davLocks = dav.NewSharedLocks(s.shared.DavLocks(), cfg.Security.EncryptionKey)
 		// A salt stays spent through its expiry second, the last one verifyPoW accepts.
 		s.powSpent.Spend = func(salt string, expires int64) bool { return s.spend("pow", salt, time.Unix(expires+1, 0)) }
 	}
@@ -207,7 +202,6 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	s.editor, s.editorErr = editor.FromEnv(cfg.Server.AppURL, cfg.Server.Environment)
 	s.openObjects()
 	s.openSearch()
-	s.mcp = s.newMCPHandler()
 	s.loadExemptNetworks()
 	s.newKyPost()
 	s.routes()
@@ -372,9 +366,9 @@ func (s *Server) requestIP(r *http.Request) string {
 
 // officeBudget is what all allowlisted office networks together may spend each minute on one
 // per-IP limit before their requests fall back to that limit, so one host inside an office
-// cannot make unbounded attempts. It also bounds the account keys an office can mint: the two
-// limits whose callers choose the account name (sign-in and WebDAV app passwords) at this rate
-// for a whole 15-minute account window come to 6 000 keys, well under attemptsCap, so office
+// cannot make unbounded attempts. It also bounds the account keys an office can mint: the limit
+// whose callers choose the account name (sign-in) at this rate for a whole 15-minute account
+// window comes to 3 000 keys, well under attemptsCap, so office
 // traffic cannot fill the map and evict live account windows. TestOfficeBudgetFitsTheLimiter
 // pins that sum.
 const officeBudget = 200
@@ -437,13 +431,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/suite/kypost/fetch", s.kypostSigned(kypostEventFetch, 60, s.kypostFetchRoute))
 	s.mux.HandleFunc("POST /api/suite/kypost/view-tickets", s.kypostSigned(kypostEventView, 60, s.kypostViewTicket))
 	s.mux.HandleFunc("GET /api/settings/kypost", s.platformAdmin(s.handleKyPostStatus))
-	s.mux.HandleFunc("GET /api/auth/app-passwords", s.requireAuthenticated(s.handleAppPasswords))
 	s.mux.HandleFunc("POST /api/auth/step-up", s.requireAuthenticated(s.handleStepUp))
-	s.mux.HandleFunc("POST /api/auth/app-passwords", s.requireAuthenticated(s.requireStepUp(s.handleCreateAppPassword)))
-	s.mux.HandleFunc("PATCH /api/auth/app-passwords/{id}", s.requireAuthenticated(s.handleSetAgentScope))
-	s.mux.HandleFunc("DELETE /api/auth/app-passwords/{id}", s.requireAuthenticated(s.handleRevokeAppPassword))
-	// The agent skill holds no user or instance data.
-	s.mux.HandleFunc("GET /agent/skills/kydrive/SKILL.md", s.handleAgentSkill)
 
 	// SSO
 	s.mux.HandleFunc("/api/sso/kysignon/login", s.handleKySignOnLogin)
@@ -490,6 +478,12 @@ func (s *Server) routes() {
 		}
 		fonts.ServeHTTP(w, r)
 	})
+
+	// Retired integrations (WebDAV, MCP, the agent skill) answer 404, not the SPA shell, so an
+	// old client fails plainly.
+	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/"} {
+		s.mux.HandleFunc(p, http.NotFound)
+	}
 
 	// Unknown API paths are JSON 404s, not the SPA shell.
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -640,13 +634,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 
-	// AI agents authenticate every request themselves and are never browsers: no CORS grant, and
-	// a preflight reaches withMCPAuth, which refuses it.
-	if r.URL.Path == "/mcp" {
-		s.mcp.ServeHTTP(w, r)
-		return
-	}
-
 	// A ticket upload is the one route another origin may call: the paired KyPost's origin,
 	// reflected, without credentials. The ticket is the credential, so no referrer leaves it.
 	if strings.HasPrefix(r.URL.Path, ticketPath) {
@@ -693,13 +680,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !vaultBrowser {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CSRF-Token, X-KySignOn-Signature")
-	}
-
-	// WebDAV authenticates every request itself (app passwords, never cookies) and owns its
-	// OPTIONS, methods and body sizes.
-	if r.URL.Path == "/dav" || strings.HasPrefix(r.URL.Path, "/dav/") {
-		s.serveDAV(w, r)
-		return
 	}
 
 	if r.Method == http.MethodOptions {
