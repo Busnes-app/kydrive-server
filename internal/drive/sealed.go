@@ -82,9 +82,8 @@ func StoredSizeOK(sealed bool, plain, disk int64) bool {
 
 func chunks(plain int64) int64 { return max(1, (plain+blobChunk-1)/blobChunk) }
 
-// blobBinding names what a sealed file may be opened as: a blob or a cache entry, by ID.
-func blobBinding(id string) string  { return "kydrive:kyb2:blob:" + id }
-func cacheBinding(id string) string { return "kydrive:kyb2:cache:" + id }
+// blobBinding names what a sealed file may be opened as: a blob, by ID.
+func blobBinding(id string) string { return "kydrive:kyb2:blob:" + id }
 
 // fileKey is the age recipient and identity of one binding.
 type fileKey struct {

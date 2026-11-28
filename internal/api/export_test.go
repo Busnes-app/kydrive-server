@@ -7,8 +7,6 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
-	"github.com/Busnes-app/kydrive-server/internal/drive"
-	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -66,20 +64,7 @@ func RegisterDetachedForTest(s *Server) func() {
 func SetClockForTest(s *Server, now func() time.Time) { s.now = now }
 
 const (
-	// SearchesPerMinuteForTest is one user's content search budget per minute.
-	SearchesPerMinuteForTest = searchesPerMinute
 )
-
-// IndexSearchForTest brings the content search index up to date now: changes queued, the
-// drive reconciled, every queued file indexed, debounce ignored. Tests call it instead of
-// waiting for the worker. Test-only.
-func IndexSearchForTest(s *Server) error { return s.indexIdle(context.Background()) }
-
-// SearchRootForTest is the content search index directory. Test-only.
-func SearchRootForTest(s *Server) string { return s.searchRoot() }
-
-// TextRootForTest is where document text is cached. Test-only.
-func TextRootForTest(s *Server) string { return s.textRoot().(objects.Local).Root() }
 
 // OfficeBudgetForTest is the shared office budget per per-IP limit.
 const OfficeBudgetForTest = officeBudget
@@ -113,8 +98,3 @@ func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ct
 
 // KyPostReplayForTest is s's KyPost replay guard.
 func KyPostReplayForTest(s *Server) syncauth.Replay { return s.kypost.replay }
-
-// NewTicketForTest, TicketForTest and DropTicketForTest are s's conversion tickets.
-func NewTicketForTest(s *Server, f drive.File) string       { return s.newTicket(f) }
-func TicketForTest(s *Server, id string) (drive.File, bool) { return s.ticket(id) }
-func DropTicketForTest(s *Server, id string)                { s.dropTicket(id) }

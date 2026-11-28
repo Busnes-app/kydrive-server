@@ -27,7 +27,6 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/editor"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/scim"
-	"github.com/Busnes-app/kydrive-server/internal/search"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -58,10 +57,8 @@ type Server struct {
 	recovery   recoveryClient
 	mux        *http.ServeMux
 	attemptsMu sync.Mutex
-	ticketsMu  sync.Mutex
-	tickets    map[string]convertTicket // Document Server fetches for thumbnails
 	attempts   map[string]attemptWindow
-	// shared replaces attempts, tickets, deviceNonces, powSpent and the KyPost replay guard
+	// shared replaces attempts, deviceNonces, powSpent and the KyPost replay guard
 	// in multi-tenant PostgreSQL, where every replica must see them (store.Shared).
 	shared *store.Shared
 	// deviceNonces holds each signing device's replay guard (devicesig.go), by device ID.
@@ -79,9 +76,6 @@ type Server struct {
 	stopCollecting context.CancelFunc
 	bucket         *objects.Bucket
 	storageErr     error
-	searchCache    sealedSearchCache
-	searchSlots    chan struct{}
-	search         *search.Index // content search; nil when off
 	suiteApps      suiteAppsCache
 	kypost         kypostLink // KyPost pairing (kypost.go)
 	// TLS pin probe (tls_pin.go): roots nil is the system pool; tests inject a CA.
@@ -188,7 +182,6 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		recovery:  recovery,
 		mux:       http.NewServeMux(),
 		attempts:  make(map[string]attemptWindow),
-		tickets:   make(map[string]convertTicket),
 		now:       time.Now,
 		maxExport: maxExport,
 		shared:    st.Shared(),
@@ -201,7 +194,6 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 
 	s.editor, s.editorErr = editor.FromEnv(cfg.Server.AppURL, cfg.Server.Environment)
 	s.openObjects()
-	s.openSearch()
 	s.loadExemptNetworks()
 	s.newKyPost()
 	s.routes()

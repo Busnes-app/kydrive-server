@@ -5,11 +5,10 @@ import { Dialog } from '../components/Dialog';
 import { When } from '../components/When';
 import { HttpError, bytes, change, list, record, response, workspace } from './drive/client';
 import type { Workspace } from './drive/client';
-import { Leavers } from './drive/Leavers';
 import { DeletedWorkspaces } from './drive/DeletedWorkspaces';
 import { auditLabel } from './auditLabels';
 
-// Administration destinations in the sidebar: shared workspaces, operational status and leavers.
+// Administration destinations in the sidebar: shared workspaces and operational status.
 
 export function AdminWorkspaces({ workspaces, onWorkspacesChange, onOpen }: { workspaces: Workspace[]; onWorkspacesChange: (w: Workspace[]) => void; onOpen: (id: string) => void }) {
   const [creating, setCreating] = useState(false);
@@ -103,17 +102,5 @@ export function AdminActivity() {
         {audit.length === 0 ? <p className="empty-note">No audit events yet.</p> : <ul className="drive-audit" aria-label="Recent audit events">{audit.map((e, i) => <li key={i}><When value={e.created} /><span title={e.action}>{auditLabel(e.action)}</span></li>)}</ul>}
       </section>
     </div>
-  </section>;
-}
-
-export function AdminLeavers({ workspaces }: { workspaces: Workspace[] }) {
-  return <section className="page">
-    <header className="ky-page-head">
-      <div>
-        <h1 className="ky-page-title">Leavers</h1>
-        <p className="ky-page-lede">Move a removed account's My files to a shared workspace or a colleague. File names stay hidden here.</p>
-      </div>
-    </header>
-    <Leavers workspaces={workspaces} onDone={() => {}} />
   </section>;
 }

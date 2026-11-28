@@ -106,15 +106,6 @@ func TestOrgSealedFilesOpenOnlyForTheirOrg(t *testing.T) {
 	if err := readBlob(st, b, v); err == nil {
 		t.Fatal("org A's blob opened under org B's key")
 	}
-	if err := drive.WriteThumb(st, a, v.Blob, []byte("cache of org a")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := drive.ReadThumb(st, b, v.Blob); err == nil {
-		t.Fatal("org A's cache entry opened under org B's key")
-	}
-	if got, err := drive.ReadThumb(st, a, v.Blob); err != nil || string(got) != "cache of org a" {
-		t.Fatalf("cache entry %q, %v", got, err)
-	}
 	// The stanza names the org; naming another one opens under neither.
 	path, err := drive.BlobPath(o.root, v.Blob)
 	if err != nil {
@@ -207,16 +198,11 @@ func TestWrappedKeyCopiedToAnotherOrgFails(t *testing.T) {
 	}
 }
 
-// Deleting an org's key leaves its blobs, caches and names unreadable on every replica once
+// Deleting an org's key leaves its blobs and names unreadable on every replica once
 // its cache lets the key go: at once on the replica that purges, within orgKeyLife elsewhere.
 func TestDestroyedOrgKeyLeavesNothingReadable(t *testing.T) {
 	o := multiTenant(t)
-	st := objects.Dir(o.root)
 	r := o.replica(t)
-	a := o.keys(t, o.d, o.teamA.ID)
-	if err := drive.WriteThumb(st, a, o.fileA.Blob, []byte("thumb")); err != nil {
-		t.Fatal(err)
-	}
 	for _, d := range []*drive.Store{o.d, r} { // both replicas hold the key
 		if _, err := d.Files(o.ctx, "a1", o.teamA.ID, false); err != nil {
 			t.Fatal(err)
@@ -242,11 +228,8 @@ func TestDestroyedOrgKeyLeavesNothingReadable(t *testing.T) {
 	if _, err := drive.OrgKeys(o.ctx, r, "org-a"); !errors.Is(err, drive.ErrNoOrgKey) {
 		t.Fatalf("other replica kept the key past its cache: %v", err)
 	}
-	for _, f := range [][2]string{{"blob", o.fileA.Blob}, {"cache", o.fileA.Blob}} {
-		raw, err := os.ReadFile(o.root + "/" + f[1])
-		if err != nil || bytes.Contains(raw, []byte("plan")) || bytes.Contains(raw, []byte("thumb")) {
-			t.Fatalf("%s left readable: %v", f[0], err)
-		}
+	if raw, err := os.ReadFile(o.root + "/" + o.fileA.Blob); err != nil || bytes.Contains(raw, []byte("plan")) {
+		t.Fatalf("blob left readable: %v", err)
 	}
 	// The org is gone; nothing else names its key.
 	if _, err := drive.OrgKeys(o.ctx, o.d, "org-b"); err != nil {

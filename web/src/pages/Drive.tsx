@@ -1,18 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
-import { ArrowLeft, ChevronRight, Copy, Download, ExternalLink, Eye, FolderInput, Mail, FolderOpen, FolderPlus, FolderUp, History, PenLine, RefreshCw, RotateCcw, Share2, Trash2, Upload, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, Download, ExternalLink, FolderInput, Mail, FolderOpen, FolderPlus, FolderUp, History, PenLine, RefreshCw, RotateCcw, Share2, Trash2, Upload, X } from 'lucide-react';
 import { HttpError, bytes, breadcrumb, change, ownFilesRefused, editorURL, file, folder, hasEditor, opensInEditor, grant, group, list, record, remove, response, version, workspace } from './drive/client';
 import { WorkspaceAdmin } from './drive/WorkspaceAdmin';
 import { MoveDialog } from './drive/MoveDialog';
 import { ShareDialog } from './drive/ShareDialog';
 import { EmailLink, kypostOrigin } from './drive/EmailLink';
 import type { SuiteApp } from '../components/AppHeader';
-import { QuickLook } from './drive/QuickLook';
 import { FileIcon, FolderIcon, iconFor } from './drive/FileIcon';
-import { Search } from './drive/Search';
 import { Versions } from './drive/Versions';
-import type { Hit } from './drive/Search';
-import type { Place } from './drive/SharedView';
 import { UploadList, useUploads } from './drive/Uploads';
 import type { Choice } from './drive/Uploads';
 import { fromDataTransfer, fromFolderInput } from './drive/upload';
@@ -71,7 +67,7 @@ export async function setTrashBatch(workspace: string, folders: Folder[], files:
   for (const f of files) await put('files', f.id, { revision: f.revision });
 }
 
-export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, apps = [], onOpenShared }: { apps?: SuiteApp[]; admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; onOpenShared?: (p: Place) => void }) {
+export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, apps = [] }: { apps?: SuiteApp[]; admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean }) {
   const fileTarget = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [newDocument, setNewDocument] = useState<{ kind: DocumentKind; name: string } | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -97,7 +93,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   const [sharing, setSharing] = useState<{ kind: 'file' | 'folder'; id: string; name: string } | null>(null);
   const [emailing, setEmailing] = useState<DriveFile | null>(null);
   const mailOrigin = kypostOrigin(apps);
-  const [preview, setPreview] = useState<{ id: string; name: string } | null>(null);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: Choice) => void } | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -146,26 +141,10 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   useEffect(() => { setTrashDays(current?.trash_days ?? 0); setKeepVersions(current?.keep_versions ?? 0); }, [current?.id, current?.trash_days, current?.keep_versions]);
   useEffect(() => { if (current) setQuota(Math.round(current.quota / 1048576)); }, [current?.id, current?.quota]);
   // A search result in another workspace opens its folder once that workspace is selected.
-  const openAfterSwitch = useRef('');
   // Rows of the previous workspace must not linger under the new one: Rename and Move would send them there.
-  useEffect(() => { setFiles([]); setFolders([]); setGrants([]); setParent(openAfterSwitch.current); openAfterSwitch.current = ''; setHistory(null); setView('files'); }, [selected]);
+  useEffect(() => { setFiles([]); setFolders([]); setGrants([]); setParent(''); setHistory(null); setView('files'); }, [selected]);
   useEffect(() => setPicked(new Set()), [selected, parent, trash]);
   const canDrop = (dt: DataTransfer) => canEdit && !trash && view === 'files' && dt.types.includes('Files');
-  function openHit(h: Hit) {
-    // A shared item is outside the user's workspaces: open its folder in Shared with me, or
-    // preview a file shared on its own (no path).
-    if (h.shared) {
-      if (h.kind === 'folder') onOpenShared?.({ id: h.id, name: h.name, workspace: h.workspace, role: h.shared.role });
-      else if (h.path) onOpenShared?.({ id: h.parent, name: h.path.split('/').pop() ?? '', workspace: h.workspace, role: h.shared.role });
-      else setPreview(h);
-      return;
-    }
-    const target = h.kind === 'folder' ? h.id : h.parent;
-    setTrash(false);
-    if (h.workspace === selected) { setParent(target); return; }
-    openAfterSwitch.current = target;
-    onSelectWorkspace(h.workspace);
-  }
   useEffect(() => { void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable')); }, [reload]);
   useEffect(() => { if (!canManage) return; let active = true; void (async () => { const v = await response(await fetch(admin ? '/api/drive/directory' : `/api/drive/workspaces/${selected}/directory`)); if (!active) return; if (!record(v) || !Array.isArray(v.groups) || !v.groups.every(group)) throw new Error('Invalid directory'); setGroups(v.groups); if (typeof v.identity_url === 'string' && v.identity_url.startsWith('https://')) setIdentityURL(v.identity_url); })().catch(e => { if (active) setMessage(e instanceof Error ? e.message : 'Directory unavailable'); }); return () => { active = false; }; }, [admin, selected, canManage]);
   function startDocument(kind: DocumentKind) {
@@ -204,7 +183,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void run(() => change(`/api/drive/folders/${d.id}/trash`, 'PUT', { trashed: true })) }] : []),
   ];
   const fileActions = (f: DriveFile): MenuEntry[] => [
-    { label: 'Preview', icon: <Eye size={16} />, onSelect: () => setPreview(f) },
     ...(hasEditor(f.name) ? [{ label: 'Open editor', icon: <ExternalLink size={16} />, href: editorURL(f), newTab: openInNewTab }] : []),
     { label: 'Download', icon: <Download size={16} />, href: `/api/drive/files/${f.id}/download` },
     ...(canShare ? [{ label: 'Share', icon: <Share2 size={16} />, onSelect: () => setSharing({ kind: 'file', id: f.id, name: f.name }) }] : []),
@@ -287,7 +265,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         </tr>; })}
         {visibleFiles.map(f => { const key = keyOf('file', f.id); return <tr key={key} className={picked.has(key) ? 'is-selected' : undefined}>
           {selectable && <td className="col-select"><input type="checkbox" aria-label={`Select ${f.name}`} checked={picked.has(key)} onChange={e => toggle(key, e.target.checked)} /></td>}
-          <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{f.trashed ? <span className="drive-file-name">{f.name}</span> : opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...fileTarget}>{f.name}</a> : <button className="drive-file-name btn-link" onClick={() => setPreview(f)}>{f.name}</button>}<span className="drive-row-meta">{f.modified && <><When value={f.modified} relativeOnly /> · </>}{bytes(f.size)}</span></span></span></td>
+          <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{f.trashed ? <span className="drive-file-name">{f.name}</span> : opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...fileTarget}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{f.modified && <><When value={f.modified} relativeOnly /> · </>}{bytes(f.size)}</span></span></span></td>
           <td className="col-modified">{f.modified ? <When value={f.modified} relativeOnly /> : '—'}</td><td className="num">{bytes(f.size)}</td>
           <td className="col-actions">{f.trashed ? <div className="button-row">{restoreButton(() => void run(() => change(`/api/drive/files/${f.id}/trash`, 'PUT', { revision: f.revision, trashed: false })))}{purgeButton(() => void purge(`/api/drive/files/${f.id}`, f.name))}</div>
             : <Menu className="row-menu" label={`Actions for ${f.name}`} items={fileActions(f)} />}</td>
@@ -347,7 +325,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
 
   const filesView = current && <>
     <div className="drive-commands">
-      <Search workspaces={workspaces} onOpen={openHit} />
       {current.role && !trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}
       {current.role && <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void run(reload)}><RefreshCw size={16} aria-hidden="true" /></button>}
     </div>
@@ -421,7 +398,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     {dialog && current && <MoveDialog {...dialog} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
     {emailing && <EmailLink file={emailing} origin={mailOrigin} onClose={() => setEmailing(null)} />}
     {sharing && <ShareDialog {...sharing} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
-    {preview && <QuickLook key={preview.id} file={preview} onClose={() => setPreview(null)} />}
     {history && <Versions file={history.file} versions={history.versions} busy={busy} canRestore={canEdit && !history.file.trashed} canDelete={canPurge}
       onClose={() => setHistory(null)}
       onRestore={v => void run(async () => { await change(`/api/drive/files/${history.file.id}/restore`, 'POST', { revision: v.revision, expected: history.file.revision }); setHistory(null); })}
