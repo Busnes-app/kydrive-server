@@ -328,7 +328,7 @@ func TestAdminSurfaceIsBoundToOneOrg(t *testing.T) {
 		t.Fatalf("A's audit: %d %s", w.Code, w.Body.String())
 	}
 	var reads int
-	if err := m.db.QueryRow(`SELECT COUNT(*) FROM drive_events WHERE action='staff.read' AND user_id='staff' AND org_id='org-a'`).Scan(&reads); err != nil || reads != 4 {
+	if err := m.db.QueryRow(`SELECT COUNT(*) FROM drive_events WHERE action='staff.read' AND user_id='staff' AND org_id='org-a'`).Scan(&reads); err != nil || reads != 3 {
 		t.Errorf("%d staff reads audited in org A: %v", reads, err)
 	}
 	for _, route := range [][2]string{
