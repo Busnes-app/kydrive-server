@@ -70,6 +70,7 @@ CREATE TABLE drive_vault_version_purges (
  PRIMARY KEY(org_id,vault_id,file_id,revision),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
+CREATE TABLE drive_vault_retired_rooms (room TEXT PRIMARY KEY);
 CREATE TABLE drive_vault_nonces (
  org_id TEXT NOT NULL, vault_id TEXT NOT NULL, nonce TEXT NOT NULL, PRIMARY KEY(org_id,vault_id,nonce),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE

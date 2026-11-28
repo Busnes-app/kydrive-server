@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -581,4 +582,29 @@ func TestVaultRetentionOfLegacyVault(t *testing.T) {
 	if err != nil || len(purged) != 1 {
 		t.Fatalf("retention purged %v, %v", purged, err)
 	}
+}
+
+// TestVaultPurgeRetiresRooms: CryptPad keeps a room's history after its file is purged, so the
+// room IDs a purged binding reserved can never be bound again, by this vault or another file.
+func TestVaultPurgeRetiresRooms(t *testing.T) {
+	v := newUploadVault(t)
+	file, room := uuid.NewString(), strings.Repeat("a", 32)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("bound")))
+	bind := func(file, room string, want int) {
+		t.Helper()
+		b, err := (vault.Binding{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
+			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: "usr_upmgr"}, Source: 1, Rooms: []string{room},
+			Grants: []vault.EditorGrant{{User: "usr_upmgr", Role: vault.Manager, Wrapped: []byte("m")}, {User: "usr_upzed", Role: vault.Editor, Wrapped: []byte("e")}}}).Sign(v.mgrKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.call(v.mgrA, "PUT", "/api/vaults/"+v.head.Vault+"/files/"+file+"/editor", vaultJSON(map[string]any{"binding": b, "checkpoint": v.cp}), want)
+	}
+	bind(file, room, 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 204)
+	other := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, other, 1, v.seal([]byte("other")))
+	bind(other, room, 409)
+	bind(other, strings.Repeat("b", 32), 204)
 }

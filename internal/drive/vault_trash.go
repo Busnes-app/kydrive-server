@@ -40,6 +40,9 @@ ON CONFLICT(org_id,vault_id,file_id) DO UPDATE SET state=excluded.state,at=exclu
 	return err
 }
 
+// retireRooms records the rooms of the bindings a WHERE on b selects in drive_vault_retired_rooms.
+const retireRooms = `INSERT INTO drive_vault_retired_rooms(room) SELECT r.room FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id)`
+
 // purgeVaultFile deletes every version, editor binding and open upload of a file and returns
 // the blobs and checkpoint objects only those rows named.
 func purgeVaultFile(ctx context.Context, tx *sql.Tx, org, id, file string) ([]string, error) {
@@ -50,6 +53,8 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id=?3 AND x.checkpoint_object IS 
 		return nil, err
 	}
 	for _, q := range []string{
+		// CryptPad keeps a purged room's history, so its ID may never be reserved again.
+		retireRooms + ` WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id=?3 ON CONFLICT DO NOTHING`,
 		`DELETE FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id=?3`,
 		`DELETE FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?2 AND file_id=?3`,
 		`DELETE FROM drive_vault_upload_segments WHERE session IN (SELECT id FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id=?3)`,

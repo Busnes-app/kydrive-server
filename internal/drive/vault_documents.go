@@ -361,6 +361,13 @@ func (s *Store) BindVaultEditor(ctx context.Context, user string, b vault.Bindin
 			return err
 		}
 		for _, room := range b.Rooms {
+			var retired int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_retired_rooms WHERE room=?`, room).Scan(&retired); err != nil {
+				return err
+			}
+			if retired > 0 {
+				return vault.ErrConflict
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_rooms(room,binding_id) VALUES(?,?)`, room, b.ID()); err != nil {
 				if uniqueViolation(err) {
 					return vault.ErrConflict
