@@ -69,13 +69,8 @@ WHERE blob=? AND checkpoint_object=? AND checkpoint_digest IS NULL`, blob, objec
 		if taken {
 			return vault.ErrConflict
 		}
-		if err := vaultQuotaFits(ctx, tx, grant.Org, grant.Vault, size); err != nil {
+		if err := vaultFits(ctx, tx, grant.Org, grant.Vault, size); err != nil {
 			return err
-		}
-		if s.Multi() {
-			if err := poolFits(ctx, tx, grant.Org, size); err != nil {
-				return err
-			}
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE drive_vault_editor_blobs
 SET checkpoint_object=?,checkpoint_size=?,checkpoint_until=unixepoch()+60 WHERE blob=?`, object, size, blob)

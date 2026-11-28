@@ -150,6 +150,13 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_rooms(room,binding_id) VALUES('room','binding')`,
 		`INSERT INTO drive_vault_editor_blobs(blob,binding_id,checkpoint_object,checkpoint_size,checkpoint_digest)
 			VALUES('editor-blob','binding','checkpoint-object',17,'checkpoint-digest')`,
+		`INSERT INTO drive_vault_uploads(id,org_id,vault_id,file_id,revision,owner,device,manifest,size,expires)
+			VALUES('vault-upload','` + drive.DefaultOrg + `','vault-fixture','vault-file',2,'owner','device','manifest',9,1)`,
+		`INSERT INTO drive_vault_upload_segments(session,start,path,size) VALUES('vault-upload',0,'segment',9)`,
+		`INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement) VALUES('` + drive.DefaultOrg + `','vault-fixture','vault-file','trashed',1,'statement')`,
+		`INSERT INTO drive_vault_version_purges(org_id,vault_id,file_id,revision,statement) VALUES('` + drive.DefaultOrg + `','vault-fixture','vault-file',3,'statement')`,
+		`INSERT INTO drive_vault_nonces(org_id,vault_id,nonce) VALUES('` + drive.DefaultOrg + `','vault-fixture','nonce')`,
+		`INSERT INTO drive_vault_retired_rooms(room) VALUES('retired-room')`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('erased','org',1)`,
 	} {
 		if _, err := db.Exec(q); err != nil {

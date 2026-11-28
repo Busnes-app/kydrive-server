@@ -23,6 +23,15 @@ Interface and behaviour changes, newest first.
   `drive_search_index` and `drive_search_queue` tables stay, unused, until a later schema
   version drops them; old `<data>/search`, `<data>/thumbs` and `<data>/text` directories can be
   deleted.
+- **Large vault versions.** Signed devices upload ciphertext versions through resumable
+  sessions up to `KYDRIVE_MAX_FILE_SIZE`. Each session is bound to its account, device and
+  signed revision, and it commits only on a matching digest and size, a current editor and
+  a fresh witnessed head. Vault ciphertext now counts against the founder's My files quota,
+  or the org pool when hosted. The 1 GiB per-vault cap is gone. The single-request route
+  keeps its 32 MiB limit.
+- **Vault trash, purge and retention.** Editors trash, restore and purge vault files and older
+  versions with member-signed deletion statements that every member can list and verify.
+  Purges and the drive-wide trash age release the ciphertext and its quota; a purged file's CryptPad rooms are retired for good.
 
 - **Native vault protocol.** A signed linked device can read its vault account and
   organization scope. The native client and browser staging fixture share the signed

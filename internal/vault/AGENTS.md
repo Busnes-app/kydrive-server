@@ -17,6 +17,11 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   tenant, vault, file, signer and witnessed head. Wrap the editor capability separately for
   each member. Readers receive the CryptPad view capability. Optional sorted blob IDs
   reserve encrypted CryptPad files to the signed binding.
+- `MaxDocumentBytes` bounds in-memory documents: single-request versions and editor
+  checkpoints. A signed revision may be larger, up to the protocol bound `MaxRevisionBytes`.
+  The server's file size limit applies on top of that.
+- Deletion statements (`vault.Deletion`) sign trash, restore and purge under their own domain
+  with a single-use nonce. A purge of revision 0 covers the whole file.
 
 - Recovery records (`recovery.go`) chain per account. Each is signed under separate domains by
   its account key and recovery key, and after registration by the previous recovery key. A

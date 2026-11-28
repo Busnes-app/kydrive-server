@@ -41,8 +41,13 @@ func TestScopedStoresAndTrees(t *testing.T) {
 	if _, err := objects.Scope(st, "b").Open(ctx, "same"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("cross-org open", err)
 	}
+	// Purge and retention clean up by bare UUID name through the unscoped store: it must reach
+	// the org that holds the object.
 	if err := st.Remove(ctx, "same"); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := objects.Scope(st, "a").Open(ctx, "same"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("unscoped remove left org a's object", err)
 	}
 	trees := []objects.Tree{objects.DirTree(filepath.Join(root, "ta")), objects.DirTree(filepath.Join(root, "tb"))}
 	tr := objects.ScopedTree{Select: func(org string) (objects.Tree, error) {

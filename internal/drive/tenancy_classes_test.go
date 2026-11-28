@@ -19,7 +19,9 @@ var (
 		"drive_vault_versions": "drive_vaults", "drive_vault_bindings": "drive_vaults",
 		"drive_vault_rooms": "drive_vault_bindings", "drive_vault_editor_blobs": "drive_vault_bindings",
 		"drive_vault_recovery": "drive_vault_user_keys",
-		"sessions":             "users", "group_members": "groups", "mfa_challenges": "users",
+		"drive_vault_uploads":  "drive_vaults", "drive_vault_upload_segments": "drive_vault_uploads",
+		"drive_vault_file_states": "drive_vaults", "drive_vault_version_purges": "drive_vaults", "drive_vault_nonces": "drive_vaults",
+		"sessions": "users", "group_members": "groups", "mfa_challenges": "users",
 		"drive_personal_workspaces": "drive_workspaces", "drive_grants": "drive_workspaces",
 		"drive_folders": "drive_workspaces", "drive_files": "drive_workspaces",
 		"drive_versions": "drive_files", "drive_editor_sessions": "drive_files",
@@ -30,7 +32,7 @@ var (
 	PlatformTables = []string{
 		"schema_migrations", "server_settings", "sso_logout_tokens", "sso_logouts", "sso_subject_logouts",
 		"drive_schema", "drive_key", "drive_name_scrub", "drive_blob_retire", "drive_blob_kyb1",
-		"drive_orgs", "drive_erasures", "drive_cells",
+		"drive_orgs", "drive_erasures", "drive_cells", "drive_vault_retired_rooms",
 	}
 	// MultiTenantTables exist on a multi-tenant database only (orgKeysDDL), each reaching an
 	// org through its foreign key to the table named: the org data keys (D14).

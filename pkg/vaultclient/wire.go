@@ -5,6 +5,7 @@ import "github.com/Busnes-app/kydrive-server/internal/vault"
 type (
 	Binding    = vault.Binding
 	Checkpoint = vault.Checkpoint
+	Deletion   = vault.Deletion
 	Head       = vault.Head
 	Receipt    = vault.Receipt
 	Record     = vault.Record

@@ -95,6 +95,7 @@ func platformEvent(ctx context.Context, tx *sql.Tx, action, resource string) err
 // orgRows deletes, in order, every row an org still holds once its workspaces are gone. ? is
 // the org. users last: sessions and MFA challenges cascade from it.
 var orgRows = []step{
+	{"", retireRooms + ` WHERE b.org_id=? ON CONFLICT DO NOTHING`},
 	{"vaults", `DELETE FROM drive_vaults WHERE org_id=?`},
 	{"", `DELETE FROM drive_vault_user_keys WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_queue WHERE org_id=?`},

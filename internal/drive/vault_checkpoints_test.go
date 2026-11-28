@@ -43,7 +43,7 @@ func TestVaultCheckpointQuota(t *testing.T) {
 	}{
 		{`INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,org_id)
 VALUES(?,?,'fixture','vault-browser','fixture-device-hash','',unixepoch(),?)`, []any{doc.Device, doc.User, doc.Org}},
-		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,'fixture-log',1,'fixture-head')`, []any{doc.Org, doc.Vault}},
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES(?,?,'fixture-log',1,'fixture-head',?)`, []any{doc.Org, doc.Vault, o.teamA.ID}},
 		{`INSERT INTO drive_vault_bindings(org_id,vault_id,file_id,head_hash,binding_id,binding)
 VALUES(?,?,?,'fixture-head',?,'{}')`, []any{doc.Org, doc.Vault, doc.File, doc.Binding}},
 		{`INSERT INTO drive_vault_editor_blobs(blob,binding_id) VALUES(?,?),(?,?)`, []any{blob, doc.Binding, other, doc.Binding}},

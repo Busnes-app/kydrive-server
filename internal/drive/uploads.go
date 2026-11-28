@@ -25,6 +25,17 @@ const (
 	completionClaim = 30 * time.Minute
 )
 
+// uploadTables names a session table and its segments. Vault uploads (vault_uploads.go) use the
+// same staging, claim and expiry machinery with their own tables; both have id, owner, size,
+// received, expires and completing columns.
+type uploadTables struct{ sessions, segments string }
+
+var (
+	fileUploads  = uploadTables{"drive_upload_sessions", "drive_upload_segments"}
+	vaultUploads = uploadTables{"drive_vault_uploads", "drive_vault_upload_segments"}
+	allUploads   = []uploadTables{fileUploads, vaultUploads}
+)
+
 type UploadSession struct {
 	ID        string `json:"id"`
 	Workspace string `json:"workspace"`
@@ -161,27 +172,34 @@ func (s *Store) AppendUpload(ctx context.Context, staging objects.Tree, user, id
 	if err != nil {
 		return u, err
 	}
-	segments, name := objects.ScopeTree(staging, k.org).Sub(id), uuid.NewString()
-	if err = writeSegment(segments, name, k, r, length); err != nil {
+	if err = s.appendSegment(ctx, fileUploads, staging, k, user, id, start, length, r); err != nil {
 		return u, err
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE drive_upload_sessions SET received=received+? WHERE id=? AND owner=? AND received=?`, length, id, user, start)
+	u.Received += length
+	return u, nil
+}
+
+// appendSegment seals one chunk into staging and records it at offset start of session id.
+func (s *Store) appendSegment(ctx context.Context, t uploadTables, staging objects.Tree, k Keys, user, id string, start, length int64, r io.Reader) error {
+	segments, name := objects.ScopeTree(staging, k.org).Sub(id), uuid.NewString()
+	if err := writeSegment(segments, name, k, r, length); err != nil {
+		return err
+	}
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE `+t.sessions+` SET received=received+? WHERE id=? AND owner=? AND received=?`, length, id, user, start)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return cmp.Or(err, ErrConflict)
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO drive_upload_segments(session,start,path,size) VALUES(?,?,?,?)`, id, start, name, length)
+		_, err = tx.ExecContext(ctx, `INSERT INTO `+t.segments+`(session,start,path,size) VALUES(?,?,?,?)`, id, start, name, length)
 		return err
 	})
 	if err != nil {
 		segments.Remove(context.WithoutCancel(ctx), name)
-		return u, err
 	}
-	u.Received += length
-	return u, nil
+	return err
 }
 
 // writeSegment seals exactly length bytes of r as segments' object name.
@@ -222,7 +240,7 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	published := false
 	defer func() { release(published) }()
 	pr, pw := io.Pipe()
-	go func() { pw.CloseWithError(s.readSegments(ctx, pw, staging, key, id)) }()
+	go func() { pw.CloseWithError(s.readSegments(ctx, fileUploads, pw, staging, key, id)) }()
 	v, err := WriteBlob(blobs, key, pr, max(u.Size, 1))
 	pr.Close()
 	if err == nil && v.Size != u.Size {
@@ -253,8 +271,12 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 // completion, ExpireUploads or a workspace delete. Only a crashed request's claim lapses.
 // release(published) stops the renewal and, unless the file was published, gives the claim up.
 func (s *Store) claimCompletion(ctx context.Context, user, id string, every time.Duration) (release func(published bool), err error) {
+	return s.claimIn(ctx, fileUploads, user, id, every)
+}
+
+func (s *Store) claimIn(ctx context.Context, t uploadTables, user, id string, every time.Duration) (release func(published bool), err error) {
 	claim := time.Now().Unix()
-	n, err := rowsAffected(s.db.ExecContext(ctx, `UPDATE drive_upload_sessions SET completing=? WHERE id=? AND owner=? AND received=size AND completing<?`, claim, id, user, claim-int64(completionClaim/time.Second)))
+	n, err := rowsAffected(s.db.ExecContext(ctx, `UPDATE `+t.sessions+` SET completing=? WHERE id=? AND owner=? AND received=size AND completing<?`, claim, id, user, claim-int64(completionClaim/time.Second)))
 	if err != nil || n != 1 {
 		return nil, cmp.Or(err, fmt.Errorf("%w: upload incomplete or already completing", ErrConflict))
 	}
@@ -269,7 +291,7 @@ func (s *Store) claimCompletion(ctx context.Context, user, id string, every time
 				return
 			case <-tick.C:
 				now := time.Now().Unix()
-				if n, _ := rowsAffected(s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE drive_upload_sessions SET completing=? WHERE id=? AND completing=?`, now, id, claim)); n == 1 {
+				if n, _ := rowsAffected(s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE `+t.sessions+` SET completing=? WHERE id=? AND completing=?`, now, id, claim)); n == 1 {
 					claim = now
 				}
 			}
@@ -279,7 +301,7 @@ func (s *Store) claimCompletion(ctx context.Context, user, id string, every time
 		close(done)
 		<-stopped
 		if !published {
-			s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE drive_upload_sessions SET completing=0 WHERE id=? AND completing=?`, id, claim)
+			s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE `+t.sessions+` SET completing=0 WHERE id=? AND completing=?`, id, claim)
 		}
 	}, nil
 }
@@ -291,8 +313,8 @@ func rowsAffected(res sql.Result, err error) (int64, error) {
 	return res.RowsAffected()
 }
 
-func (s *Store) readSegments(ctx context.Context, w io.Writer, staging objects.Tree, key Keys, id string) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT path,size FROM drive_upload_segments WHERE session=? ORDER BY start`, id)
+func (s *Store) readSegments(ctx context.Context, t uploadTables, w io.Writer, staging objects.Tree, key Keys, id string) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT path,size FROM `+t.segments+` WHERE session=? ORDER BY start`, id)
 	if err != nil {
 		return err
 	}
@@ -335,33 +357,44 @@ func (s *Store) CancelUpload(ctx context.Context, staging objects.Tree, user, id
 	if _, err := s.Upload(ctx, user, id); err != nil {
 		return err
 	}
-	return s.dropUpload(ctx, staging, id, func(tx *sql.Tx) error {
-		// A completion still holding its claim (or one that crashed less than a claim ago) owns
-		// the staged bytes: they may yet be published, or be completed by a retry.
-		var claimed int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_upload_sessions WHERE id=? AND completing>=?`, id, time.Now().Unix()-int64(completionClaim/time.Second)).Scan(&claimed); err != nil {
+	return s.dropIn(ctx, fileUploads, staging, id, func(tx *sql.Tx) error {
+		if err := unclaimed(ctx, tx, fileUploads, id); err != nil {
 			return err
-		}
-		if claimed > 0 {
-			return fmt.Errorf("%w: upload is completing", ErrConflict)
 		}
 		return event(ctx, tx, user, "upload.cancelled", id)
 	})
 }
 
+// unclaimed refuses while a completion holds id's claim (or crashed less than a claim ago): it
+// owns the staged bytes, which may yet be published or completed by a retry.
+func unclaimed(ctx context.Context, tx *sql.Tx, t uploadTables, id string) error {
+	var claimed int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+t.sessions+` WHERE id=? AND completing>=?`, id, time.Now().Unix()-int64(completionClaim/time.Second)).Scan(&claimed); err != nil {
+		return err
+	}
+	if claimed > 0 {
+		return fmt.Errorf("%w: upload is completing", ErrConflict)
+	}
+	return nil
+}
+
 // dropUpload removes a session and its staging; check, when set, runs first in the same
 // transaction and can refuse.
 func (s *Store) dropUpload(ctx context.Context, staging objects.Tree, id string, check func(*sql.Tx) error) error {
+	return s.dropIn(ctx, fileUploads, staging, id, check)
+}
+
+func (s *Store) dropIn(ctx context.Context, t uploadTables, staging objects.Tree, id string, check func(*sql.Tx) error) error {
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		if check != nil {
 			if err := check(tx); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t.segments+` WHERE session=?`, id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_sessions WHERE id=?`, id)
+		_, err := tx.ExecContext(ctx, `DELETE FROM `+t.sessions+` WHERE id=?`, id)
 		return err
 	})
 	if err != nil {
@@ -373,14 +406,18 @@ func (s *Store) dropUpload(ctx context.Context, staging objects.Tree, id string,
 // expireUpload drops one session only if the deleting transaction still finds it expired and
 // unclaimed, so a completion that claimed it after the selection keeps its bytes.
 func (s *Store) expireUpload(ctx context.Context, staging objects.Tree, id string, now int64) error {
+	return s.expireIn(ctx, fileUploads, staging, id, now)
+}
+
+func (s *Store) expireIn(ctx context.Context, t uploadTables, staging objects.Tree, id string, now int64) error {
 	gone := false
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		gone = false
 		// Segments reference the session, so they go first; the session delete decides.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=? AND session IN (SELECT id FROM drive_upload_sessions WHERE expires<=? AND completing<?)`, id, now, now-int64(completionClaim/time.Second)); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t.segments+` WHERE session=? AND session IN (SELECT id FROM `+t.sessions+` WHERE expires<=? AND completing<?)`, id, now, now-int64(completionClaim/time.Second)); err != nil {
 			return err
 		}
-		n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM drive_upload_sessions WHERE id=? AND expires<=? AND completing<?`, id, now, now-int64(completionClaim/time.Second)))
+		n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM `+t.sessions+` WHERE id=? AND expires<=? AND completing<?`, id, now, now-int64(completionClaim/time.Second)))
 		gone = n == 1
 		return err
 	})
@@ -390,19 +427,23 @@ func (s *Store) expireUpload(ctx context.Context, staging objects.Tree, id strin
 	return staging.RemoveAll(ctx, id)
 }
 
-// ExpireUploads removes expired sessions, then staging directories with no session that are an
-// hour old (crash residue; the hour keeps a session that is starting up safe). Staging is not
-// user data.
+// ExpireUploads removes expired file and vault sessions, then staging directories with no
+// session that are an hour old (crash residue; the hour keeps a session that is starting up
+// safe). Staging is not user data.
 func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, error) {
 	// A completion in progress holds its claim; expiring it would delete the bytes it is sealing.
 	now := time.Now().Unix()
-	expired, err := column(ctx, s.db, `SELECT id FROM drive_upload_sessions WHERE expires<=? AND completing<?`, now, now-int64(completionClaim/time.Second))
-	if err != nil {
-		return 0, err
-	}
 	var errs []error
-	for _, id := range expired {
-		errs = append(errs, s.expireUpload(ctx, staging, id, now))
+	count := 0
+	for _, t := range allUploads {
+		expired, err := column(ctx, s.db, `SELECT id FROM `+t.sessions+` WHERE expires<=? AND completing<?`, now, now-int64(completionClaim/time.Second))
+		if err != nil {
+			return count, err
+		}
+		for _, id := range expired {
+			errs = append(errs, s.expireIn(ctx, t, staging, id, now))
+		}
+		count += len(expired)
 	}
 	cutoff := time.Now().Add(-time.Hour)
 	errs = append(errs, staging.List(ctx, func(name string, modified time.Time) error {
@@ -410,12 +451,12 @@ func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, e
 			return nil
 		}
 		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_upload_sessions WHERE id=?`, name).Scan(&n); err != nil || n > 0 {
+		if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE id=?1)+(SELECT COUNT(*) FROM drive_vault_uploads WHERE id=?1)`, name).Scan(&n); err != nil || n > 0 {
 			errs = append(errs, err)
 			return nil
 		}
 		errs = append(errs, staging.RemoveAll(ctx, name))
 		return nil
 	}))
-	return len(expired), errors.Join(errs...)
+	return count, errors.Join(errs...)
 }

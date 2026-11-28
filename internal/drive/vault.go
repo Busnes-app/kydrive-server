@@ -188,7 +188,12 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		var result sql.Result
 		if before == nil {
 			logID = hash
-			result, err = tx.ExecContext(ctx, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`, org, record.Vault, logID, link.Sequence, hash)
+			// The founder's My files carries the vault's quota (vaultWorkspace).
+			var ws string
+			if ws, err = ensurePersonal(ctx, tx, user); err != nil {
+				return err
+			}
+			result, err = tx.ExecContext(ctx, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`, org, record.Vault, logID, link.Sequence, hash, ws)
 		} else {
 			result, err = tx.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=? WHERE org_id=? AND id=? AND sequence=? AND hash=?`, link.Sequence, hash, org, record.Vault, current.Sequence, current.Hash)
 		}

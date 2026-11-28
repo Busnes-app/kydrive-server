@@ -1,0 +1,610 @@
+package api_test
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"math/rand/v2"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"filippo.io/age"
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// uploadVault is a witnessed vault with a manager (two linked devices) and an editor.
+type uploadVault struct {
+	t                 *testing.T
+	srv               *api.Server
+	st                store.Store
+	cfg               *config.Config
+	witness           *vault.Witness
+	mgrA, mgrB, ed    *signer
+	mgrKey, edKey     *hybridsig.PrivateKey
+	mgrAge, edAge     *age.HybridIdentity
+	gen               *age.HybridIdentity
+	head              vault.Record
+	receipts          []vault.Receipt
+	cp                vault.Checkpoint
+	mgrPrint, edPrint string
+}
+
+func newUploadVault(t *testing.T) *uploadVault {
+	t.Helper()
+	srv, st, cfg := setupTestServer(t)
+	v := &uploadVault{t: t, st: st, cfg: cfg}
+	var err error
+	publisher, witnessKey := mustHybrid(t), mustHybrid(t)
+	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { v.witness.Close() })
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	v.srv = api.NewServer(cfg, st)
+	srv = v.srv
+	origin := api.DeviceOriginForTest(srv)
+	mgr := loginAs(t, srv, st, "upmgr", "user")
+	v.mgrA, v.mgrB = linkSigned(t, srv, mgr, origin), linkSigned(t, srv, mgr, origin)
+	v.ed = linkSigned(t, srv, loginAs(t, srv, st, "upzed", "user"), origin)
+	v.mgrKey, v.edKey = mustHybrid(t), mustHybrid(t)
+	v.mgrAge, v.edAge, v.gen = mustAge(t), mustAge(t), mustAge(t)
+	mk := drive.VaultKey{Recipient: v.mgrAge.Recipient().String(), Signing: v.mgrKey.Public().Bytes()}
+	ek := drive.VaultKey{Recipient: v.edAge.Recipient().String(), Signing: v.edKey.Public().Bytes()}
+	v.mgrPrint, v.edPrint = mk.Fingerprint(), ek.Fingerprint()
+	v.call(v.mgrA, "PUT", "/api/vault-keys", vaultJSON(mk), 204)
+	v.call(v.ed, "PUT", "/api/vault-keys", vaultJSON(ek), 204)
+	create := vault.Record{
+		Org: drive.DefaultOrg, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
+		State: vault.State{Generation: 1, Recipient: v.gen.Recipient().String(), NameIndex: v.wrap(v.gen, "index"),
+			Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, v.gen.String())}}},
+	}
+	v.commit(create)
+	add := v.head
+	add.Sequence, add.Previous, add.Change, add.Target, add.Signature = 2, v.head.Link().Hash(), "add", "usr_upzed", nil
+	add.State.Members = append(slices.Clone(add.State.Members), vault.Member{User: "usr_upzed", Fingerprint: v.edPrint, Role: vault.Editor, Wrap: v.wrap(v.edAge, v.gen.String())})
+	v.commit(add)
+	return v
+}
+
+func mustHybrid(t *testing.T) *hybridsig.PrivateKey {
+	t.Helper()
+	k, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func mustAge(t *testing.T) *age.HybridIdentity {
+	t.Helper()
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func (v *uploadVault) wrap(to *age.HybridIdentity, data string) []byte {
+	var out bytes.Buffer
+	w, err := age.Encrypt(&out, to.Recipient())
+	if err == nil {
+		_, err = w.Write([]byte(data))
+	}
+	if err == nil {
+		err = w.Close()
+	}
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func (v *uploadVault) call(d *signer, method, path string, body []byte, want int, headers ...string) *httptest.ResponseRecorder {
+	v.t.Helper()
+	w := serve(v.srv, d.request(method, path, body, headers...))
+	if w.Code != want {
+		v.t.Fatalf("%s %s: %d, want %d (%s)", method, path, w.Code, want, w.Body)
+	}
+	return w
+}
+
+// commit signs record as the manager, commits it and advances the witness to it.
+func (v *uploadVault) commit(record vault.Record) {
+	v.t.Helper()
+	signed, err := record.Sign(v.mgrKey)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	var receipt vault.Receipt
+	if err := json.Unmarshal(v.call(v.mgrA, "POST", "/api/vaults/"+signed.Vault+"/records", vaultJSON(signed), 200).Body.Bytes(), &receipt); err != nil {
+		v.t.Fatal(err)
+	}
+	v.head, v.receipts = signed, append(v.receipts, receipt)
+	if v.cp, err = v.witness.Advance(v.t.Context(), receipt.Log, v.receipts); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+// remove takes the editor out of the vault, rotating its key.
+func (v *uploadVault) remove() {
+	v.t.Helper()
+	next := mustAge(v.t)
+	r := v.head
+	r.Sequence, r.Previous, r.Change, r.Target, r.Signature = v.head.Sequence+1, v.head.Link().Hash(), "remove", "usr_upzed", nil
+	r.State = vault.State{Generation: v.head.State.Generation + 1, Recipient: next.Recipient().String(),
+		Previous: v.wrap(next, v.gen.String()), NameIndex: v.wrap(next, "index2"),
+		Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, next.String())}}}
+	v.commit(r)
+	v.gen = next
+}
+
+// revision signs a manifest for ciphertext of the given digest and size as user.
+func (v *uploadVault) revision(user string, key *hybridsig.PrivateKey, file string, number int64, digest string, size int64) vault.Revision {
+	v.t.Helper()
+	r, err := (vault.Revision{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
+		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, Number: number, Digest: digest, Size: size}).Sign(key)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return r
+}
+
+func header(in any) string { return base64.RawURLEncoding.EncodeToString(vaultJSON(in)) }
+
+func (v *uploadVault) open(d *signer, r vault.Revision, want int) drive.VaultUpload {
+	v.t.Helper()
+	w := v.call(d, "POST", "/api/vaults/"+r.Vault+"/files/"+r.File+"/uploads", nil, want,
+		"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp))
+	var u drive.VaultUpload
+	if want/100 == 2 {
+		if err := json.Unmarshal(w.Body.Bytes(), &u); err != nil {
+			v.t.Fatal(err)
+		}
+	}
+	return u
+}
+
+func (v *uploadVault) chunk(d *signer, id string, start int64, data []byte, total int64, want int) *httptest.ResponseRecorder {
+	v.t.Helper()
+	rng := "bytes " + strconv.FormatInt(start, 10) + "-" + strconv.FormatInt(start+int64(len(data))-1, 10) + "/" + strconv.FormatInt(total, 10)
+	return v.call(d, "PUT", "/api/vault-uploads/"+id, data, want, "Content-Range", rng, "Content-Type", "application/octet-stream")
+}
+
+func (v *uploadVault) complete(d *signer, id string, want int) {
+	v.t.Helper()
+	v.call(d, "POST", "/api/vault-uploads/"+id+"/complete", nil, want, "KyDrive-Vault-Checkpoint", header(v.cp))
+}
+
+func (v *uploadVault) count(query string, args ...any) int {
+	v.t.Helper()
+	var n int
+	if err := testdb.Open(v.t, v.cfg.Database).QueryRowContext(v.t.Context(), query, args...).Scan(&n); err != nil {
+		v.t.Fatal(err)
+	}
+	return n
+}
+
+func (v *uploadVault) seal(plain []byte) []byte {
+	v.t.Helper()
+	var out bytes.Buffer
+	w, err := age.Encrypt(&out, v.gen.Recipient())
+	if err == nil {
+		_, err = w.Write(plain)
+	}
+	if err == nil {
+		err = w.Close()
+	}
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func blobFiles(t *testing.T, dir string) int {
+	t.Helper()
+	n := 0
+	filepath.WalkDir(filepath.Join(dir, "blobs"), func(_ string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
+// TestVaultUploadRefusesMismatchedCiphertext: assembled bytes whose digest differs from the
+// signed manifest are refused, and nothing is stored: no version, no blob, no session.
+func TestVaultUploadRefusesMismatchedCiphertext(t *testing.T) {
+	v := newUploadVault(t)
+	good, bad := v.seal([]byte("signed contents")), v.seal([]byte("swapped content"))
+	if len(good) != len(bad) {
+		t.Fatal("fixture ciphertexts differ in size")
+	}
+	before := blobFiles(t, v.cfg.Database.DataDir)
+	r := v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(good), int64(len(good)))
+	u := v.open(v.mgrA, r, 201)
+	v.chunk(v.mgrA, u.ID, 0, bad, u.Size, 204)
+	v.complete(v.mgrA, u.ID, 400)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
+		t.Fatalf("mismatched upload stored %d versions", n)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_uploads`); n != 0 {
+		t.Fatal("mismatched session kept its reservation")
+	}
+	if after := blobFiles(t, v.cfg.Database.DataDir); after != before {
+		t.Fatalf("mismatched upload left %d blob files", after-before)
+	}
+	// A body longer than the signed size never reaches staging.
+	u = v.open(v.mgrA, r, 201)
+	v.chunk(v.mgrA, u.ID, 0, append(slices.Clone(good), 'x'), u.Size+1, 400)
+}
+
+// TestVaultUploadBoundToDevice: a session answers only the account, device and org that opened it.
+func TestVaultUploadBoundToDevice(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal([]byte("device bound"))
+	r := v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body)))
+	u := v.open(v.mgrA, r, 201)
+	path := "/api/vault-uploads/" + u.ID
+	v.call(v.mgrB, "GET", path, nil, 403)
+	v.chunk(v.mgrB, u.ID, 0, body, u.Size, 403)
+	v.chunk(v.ed, u.ID, 0, body, u.Size, 404)
+	v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
+	v.complete(v.mgrB, u.ID, 403)
+	v.complete(v.ed, u.ID, 404)
+	v.call(v.mgrB, "DELETE", path, nil, 403)
+	// Another org's account presenting the opener's device ID.
+	db := testdb.Open(t, v.cfg.Database)
+	other := uuid.NewString()
+	for _, q := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, []any{other}},
+		{`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, []any{drive.OrgsFreshUntil, "9999999999"}},
+		{`INSERT INTO users(id,username,status,created_at,updated_at,org_id) VALUES('usr_upother','upother','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, []any{other}},
+	} {
+		if _, err := db.ExecContext(t.Context(), q.query, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var device string
+	if err := db.QueryRowContext(t.Context(), `SELECT device FROM drive_vault_uploads WHERE id=?`, u.ID).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
+	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
+	if err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upother", device, u.ID, v.cp, v.cfg.Vault.Witness, time.Now); err != vault.ErrMissing {
+		t.Fatalf("cross-org completion: %v", err)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
+		t.Fatal("another device committed the session")
+	}
+	v.complete(v.mgrA, u.ID, 204)
+}
+
+// TestVaultUploadRevokedBeforeCommit: a member removed after opening a session cannot commit
+// it, with the old checkpoint or a fresh one.
+func TestVaultUploadRevokedBeforeCommit(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal([]byte("editor upload"))
+	r := v.revision("usr_upzed", v.edKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body)))
+	u := v.open(v.ed, r, 201)
+	v.chunk(v.ed, u.ID, 0, body, u.Size, 204)
+	old := v.cp
+	v.remove()
+	v.call(v.ed, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 404, "KyDrive-Vault-Checkpoint", header(old))
+	v.complete(v.ed, u.ID, 404)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
+		t.Fatal("removed member's upload was stored")
+	}
+	// They can still cancel their own session and release its reservation.
+	v.call(v.ed, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
+}
+
+// TestVaultUploadQuota: open sessions reserve their size; a quota exhausted mid-upload
+// refuses the commit and releases the reservation.
+func TestVaultUploadQuota(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal(bytes.Repeat([]byte("q"), 4096))
+	size := int64(len(body))
+	db := testdb.Open(t, v.cfg.Database)
+	setQuota := func(q int64) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), `UPDATE drive_workspaces SET quota=? WHERE id=(SELECT workspace FROM drive_vaults)`, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setQuota(size + size/2)
+	file := uuid.NewString()
+	r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), size)
+	u := v.open(v.mgrA, r, 201)
+	// The open session's reservation leaves no room for a second one.
+	v.open(v.mgrB, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 413)
+	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+	setQuota(size - 1)
+	blobs := blobFiles(t, v.cfg.Database.DataDir)
+	v.complete(v.mgrA, u.ID, 413)
+	// The commit was refused before COMMIT, so the blob it wrote is removed at once.
+	if after := blobFiles(t, v.cfg.Database.DataDir); after != blobs {
+		t.Fatalf("refused commit left %d blob files", after-blobs)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_uploads`); n != 0 {
+		t.Fatal("refused commit kept its reservation")
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
+		t.Fatal("over-quota version stored")
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u.ID, nil, 404)
+	setQuota(size)
+	u = v.open(v.mgrA, r, 201)
+	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+	v.complete(v.mgrA, u.ID, 204)
+	// Committed ciphertext counts against the workspace quota.
+	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 2, vault.Digest(body), size), 413)
+	// The file size limit bounds a session.
+	v.cfg.Drive.MaxFileSize = size - 1
+	v.srv = api.NewServer(v.cfg, v.st)
+	setQuota(1 << 30)
+	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 2, vault.Digest(body), size), 413)
+}
+
+// TestVaultUploadLargeResumed streams a ciphertext over 64 MiB in chunks, survives an
+// interrupted chunk and a stale offset, commits it, and is idempotent on retry.
+func TestVaultUploadLargeResumed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("large upload")
+	}
+	v := newUploadVault(t)
+	sealed, err := os.CreateTemp(t.TempDir(), "sealed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sealed.Close()
+	plainSum, cipherSum := sha256.New(), sha256.New()
+	w, err := age.Encrypt(io.MultiWriter(sealed, cipherSum), v.gen.Recipient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const plainSize = 70 << 20
+	src := rand.NewChaCha8([32]byte{7})
+	if _, err := io.CopyN(io.MultiWriter(w, plainSum), src, plainSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := sealed.Stat()
+	size := info.Size()
+	r := v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, hex.EncodeToString(cipherSum.Sum(nil)), size)
+	u := v.open(v.mgrA, r, 201)
+	read := func(off, n int64) []byte {
+		t.Helper()
+		data := make([]byte, n)
+		if _, err := sealed.ReadAt(data, off); err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	const piece = 32 << 20
+	v.chunk(v.mgrA, u.ID, 0, read(0, piece), size, 204)
+	// An interrupted chunk (a short body) stores nothing.
+	short := read(piece, piece)
+	req := v.mgrA.request("PUT", "/api/vault-uploads/"+u.ID, short[:1<<20], "Content-Range",
+		"bytes "+strconv.Itoa(piece)+"-"+strconv.Itoa(2*piece-1)+"/"+strconv.FormatInt(size, 10))
+	if got := serve(v.srv, req); got.Code/100 == 2 {
+		t.Fatalf("short chunk accepted: %d", got.Code)
+	}
+	var status drive.VaultUpload
+	if err := json.Unmarshal(v.call(v.mgrA, "GET", "/api/vault-uploads/"+u.ID, nil, 200).Body.Bytes(), &status); err != nil || status.Received != piece {
+		t.Fatalf("resume offset %d (%v)", status.Received, err)
+	}
+	if got := v.chunk(v.mgrA, u.ID, 0, read(0, 1024), size, 409); got.Header().Get("Upload-Offset") != strconv.Itoa(piece) {
+		t.Fatalf("conflict offset %q", got.Header().Get("Upload-Offset"))
+	}
+	v.complete(v.mgrA, u.ID, 409) // incomplete
+	v.chunk(v.mgrA, u.ID, piece, short, size, 204)
+	v.chunk(v.mgrA, u.ID, 2*piece, read(2*piece, size-2*piece), size, 204)
+	v.complete(v.mgrA, u.ID, 204)
+	if again := v.open(v.mgrA, r, 200); !again.Committed {
+		t.Fatal("retry of the committed revision opened a session")
+	}
+	got := serve(v.srv, v.mgrA.request("GET", "/api/vaults/"+r.Vault+"/files/"+r.File+"/versions/latest", nil))
+	if got.Code != 200 || int64(got.Body.Len()) != size {
+		t.Fatalf("download: %d, %d bytes", got.Code, got.Body.Len())
+	}
+	dec, err := age.Decrypt(got.Body, v.gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := sha256.New()
+	if n, err := io.Copy(check, dec); err != nil || n != plainSize || !bytes.Equal(check.Sum(nil), plainSum.Sum(nil)) {
+		t.Fatalf("decrypted %d bytes, %v", n, err)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_uploads`); n != 0 {
+		t.Fatal("committed session left behind")
+	}
+}
+
+// put stores body as revision number of file through a resumable session.
+func (v *uploadVault) put(d *signer, user string, key *hybridsig.PrivateKey, file string, number int64, body []byte) {
+	v.t.Helper()
+	u := v.open(d, v.revision(user, key, file, number, vault.Digest(body), int64(len(body))), 201)
+	v.chunk(d, u.ID, 0, body, u.Size, 204)
+	v.complete(d, u.ID, 204)
+}
+
+func (v *uploadVault) deletion(user string, key *hybridsig.PrivateKey, file, action string, revision int64) vault.Deletion {
+	v.t.Helper()
+	d, err := (vault.Deletion{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
+		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, Action: action, Revision: revision,
+		Nonce: vault.Digest([]byte(uuid.NewString()))}).Sign(key)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return d
+}
+
+func (v *uploadVault) apply(dev *signer, d vault.Deletion, want int) {
+	v.t.Helper()
+	v.call(dev, "POST", "/api/vaults/"+d.Vault+"/files/"+d.File+"/deletions", vaultJSON(map[string]any{"deletion": d, "checkpoint": v.cp}), want)
+}
+
+// TestVaultDeletionStatements: trash, restore and purge need a member-signed statement from
+// the calling editor at the current head; a forged, replayed, cross-file or stale statement is
+// refused; members can read and verify the statement behind each deletion; purge and the trash
+// age release quota and blobs.
+func TestVaultDeletionStatements(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	body := v.seal([]byte("version one"))
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, body)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 2, v.seal([]byte("version two")))
+	used := func() int {
+		return v.count(`SELECT COALESCE(SUM(size),0) FROM drive_vault_versions`)
+	}
+
+	// Forged: the editor signs a statement naming the manager; a statement for another file.
+	forged := v.deletion("usr_upmgr", v.edKey, file, vault.Trash, 0)
+	v.apply(v.mgrA, forged, 400)
+	v.apply(v.ed, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 403)
+	other := v.deletion("usr_upmgr", v.mgrKey, uuid.NewString(), vault.Trash, 0)
+	v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/files/"+file+"/deletions", vaultJSON(map[string]any{"deletion": other, "checkpoint": v.cp}), 400)
+	// The current version is purged only through the trash; an older one on its own.
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 2), 409)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 409)
+	before, blobs := used(), blobFiles(t, v.cfg.Database.DataDir)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 1), 204)
+	if used() != before-len(body) || blobFiles(t, v.cfg.Database.DataDir) != blobs-1 {
+		t.Fatal("version purge kept its bytes")
+	}
+
+	// The editor trashes; a replay of the same statement is refused.
+	trash := v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0)
+	v.apply(v.ed, trash, 204)
+	restore := v.deletion("usr_upzed", v.edKey, file, vault.Restore, 0)
+	restore.Nonce = trash.Nonce
+	if restore, _ = restore.Sign(v.edKey); true {
+		v.apply(v.ed, restore, 409)
+	}
+	// A trashed file takes no new version.
+	late := v.seal([]byte("late"))
+	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 3, vault.Digest(late), int64(len(late))), 409)
+	var listed drive.VaultDeletions
+	if err := json.Unmarshal(v.call(v.mgrB, "GET", "/api/vaults/"+v.head.Vault+"/deletions", nil, 200).Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	var got vault.Deletion
+	if len(listed.Files) != 1 || listed.Files[0].State != "trashed" || len(listed.Versions) != 1 ||
+		json.Unmarshal(listed.Files[0].Statement, &got) != nil || got.Verify(v.edKey.Public()) != nil || got.Nonce != trash.Nonce {
+		t.Fatalf("listed deletions do not verify: %+v", listed)
+	}
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Restore, 0), 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+
+	// A removed member's statement, and one citing the old head, are refused.
+	stale := v.deletion("usr_upmgr", v.mgrKey, file, vault.Restore, 0)
+	edStatement := v.deletion("usr_upzed", v.edKey, file, vault.Restore, 0)
+	v.remove()
+	v.apply(v.ed, edStatement, 404)
+	v.apply(v.mgrA, stale, 409)
+
+	// The trash age purges it and releases its quota and blobs.
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_file_states SET at=at-31*86400`); err != nil {
+		t.Fatal(err)
+	}
+	purged, err := v.st.Drive().ApplyVaultRetention(t.Context(), time.Now(), 30)
+	if err != nil || len(purged) != 1 {
+		t.Fatalf("retention purged %v, %v", purged, err)
+	}
+	if used() != 0 {
+		t.Fatal("retention kept the bytes")
+	}
+	v.call(v.mgrA, "GET", "/api/vaults/"+v.head.Vault+"/files/"+file+"/versions/latest", nil, 404)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Restore, 0), 404)
+	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(late), int64(len(late))), 409)
+}
+
+// TestVaultUploadCompletionOfTrashedFile: a session whose file was trashed after it opened is
+// refused before any byte is re-sealed, so neither the completion nor its retry adds a blob.
+func TestVaultUploadCompletionOfTrashedFile(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("version one")))
+	next := v.seal([]byte("version two"))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 2, vault.Digest(next), int64(len(next))), 201)
+	v.chunk(v.mgrA, u.ID, 0, next, u.Size, 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	blobs := blobFiles(t, v.cfg.Database.DataDir)
+	v.complete(v.mgrA, u.ID, 409)
+	v.complete(v.mgrA, u.ID, 409)
+	if after := blobFiles(t, v.cfg.Database.DataDir); after != blobs {
+		t.Fatalf("completing a trashed file left %d blob files", after-blobs)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, file); n != 1 {
+		t.Fatalf("trashed file has %d versions", n)
+	}
+}
+
+// TestVaultRetentionOfLegacyVault: a vault from before schema 37 has no workspace yet; trashing
+// one of its files assigns it, so the trash age still purges the file.
+func TestVaultRetentionOfLegacyVault(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("legacy")))
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET workspace=NULL`); err != nil {
+		t.Fatal(err)
+	}
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_file_states SET at=at-31*86400`); err != nil {
+		t.Fatal(err)
+	}
+	purged, err := v.st.Drive().ApplyVaultRetention(t.Context(), time.Now(), 30)
+	if err != nil || len(purged) != 1 {
+		t.Fatalf("retention purged %v, %v", purged, err)
+	}
+}
+
+// TestVaultPurgeRetiresRooms: CryptPad keeps a room's history after its file is purged, so the
+// room IDs a purged binding reserved can never be bound again, by this vault or another file.
+func TestVaultPurgeRetiresRooms(t *testing.T) {
+	v := newUploadVault(t)
+	file, room := uuid.NewString(), strings.Repeat("a", 32)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("bound")))
+	bind := func(file, room string, want int) {
+		t.Helper()
+		b, err := (vault.Binding{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
+			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: "usr_upmgr"}, Source: 1, Rooms: []string{room},
+			Grants: []vault.EditorGrant{{User: "usr_upmgr", Role: vault.Manager, Wrapped: []byte("m")}, {User: "usr_upzed", Role: vault.Editor, Wrapped: []byte("e")}}}).Sign(v.mgrKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.call(v.mgrA, "PUT", "/api/vaults/"+v.head.Vault+"/files/"+file+"/editor", vaultJSON(map[string]any{"binding": b, "checkpoint": v.cp}), want)
+	}
+	bind(file, room, 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 204)
+	other := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, other, 1, v.seal([]byte("other")))
+	bind(other, room, 409)
+	bind(other, strings.Repeat("b", 32), 204)
+}
