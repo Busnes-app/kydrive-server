@@ -145,11 +145,46 @@ in `KyDrive-Vault-Revision` and `KyDrive-Vault-Checkpoint`. The signed revision 
 to the ciphertext's size and SHA-256, organization, vault, file, revision, generation and
 head. Versions begin at 1 and advance by one. An existing revision only acknowledges a
 retry of the same signed contents. KyDrive seals the ciphertext again in the normal blob
-store and includes it in local bulk backup and orphan accounting. This slice caps each
-ciphertext version at 32 MiB and each vault at 1 GiB across retained versions, committed
-editor checkpoints and active checkpoint uploads. Hosted organizations also need space in
-their current storage grant. The browser reserves 16 KiB of each revision's limit for age
+store and includes it in local bulk backup and orphan accounting. This single-request route
+takes up to 32 MiB of ciphertext. The staging browser reserves 16 KiB of that limit for age
 framing and verifies the ciphertext size before signing.
+
+Larger versions use a resumable session, up to `KYDRIVE_MAX_FILE_SIZE` (10 GiB by default).
+Send the same two headers to `POST /api/vaults/{id}/files/{file}/uploads`. The server checks
+the signed revision exactly as the single-request route does and returns a session ID. It
+returns `200` with `"committed": true` when that exact revision is already stored. Send
+chunks of up to 64 MiB to `PUT /api/vault-uploads/{sid}` with
+`Content-Range: bytes start-end/total`. A conflict returns the offset to resume from in
+`Upload-Offset`, and `GET /api/vault-uploads/{sid}` reports `received`. Finish with
+`POST /api/vault-uploads/{sid}/complete` and a fresh `KyDrive-Vault-Checkpoint` for the
+signed head. The server streams the staged bytes and commits only if their SHA-256 and size
+match the signed revision. The caller must still be an editor, and the head must be current
+under a fresh checkpoint. A mismatch or a quota refusal discards the session. Any other
+refusal keeps it for a retry with a fresh checkpoint. `DELETE /api/vault-uploads/{sid}`
+cancels. A session answers only the account and linked device that opened it, and it
+expires after 24 hours.
+
+Vault ciphertext counts against a workspace quota: the founder's My files, set when the
+vault is created. That holds until the workspace itself becomes a vault. The charge covers
+stored versions, committed editor checkpoints, checkpoint uploads in progress and the full
+size of every open upload session. Hosted organizations draw on their storage grant
+instead, as ordinary files do. **Unproven:** CryptPad room history is not counted. The
+relay keeps channel logs in its own volumes, and the gateway cannot report stored bytes per
+binding. The quota needs a per-binding byte count at the gateway, or a size report from the
+relay, and a release when a retired binding's rooms are removed.
+
+To trash, restore or purge a file, a linked device of an editor or manager posts
+`{"deletion": ..., "checkpoint": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
+The deletion is a member-signed statement (`vault.Deletion`) naming the current head and a
+single-use nonce. See the vault design's "Deletion statements". Revision 0 means the whole
+file. A purge of revision n removes one older version. A trashed file still counts against
+quota, takes no new version and can be restored. Only a trashed file can be purged. The
+drive-wide trash age, or a shared workspace's own, purges trashed vault files hourly, and
+the trash statement covers that purge. A purge removes the versions, editor bindings,
+checkpoints and open uploads of the file and releases their quota. `GET
+/api/vaults/{id}/deletions` lists trashed and purged files and purged versions with their
+statements, so any member can verify who deleted what. The server can still destroy
+ciphertext: availability is not protected, only detection.
 
 `GET /api/vaults/{id}/files/{file}/versions/{revision|latest}` returns ciphertext plus
 its signed manifest. The native client checks its pinned signer, the exact requested

@@ -25,6 +25,8 @@ var (
 		// Device-only vault routes. Membership writes also verify the vault manager's signature.
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding",
+		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
+		"DeleteVaultFile", "VaultDeletions",
 	}
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
@@ -37,7 +39,7 @@ var (
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
-		"ConfigureCells", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
+		"ConfigureCells", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "OrgKeys", "PublishSearch", "SearchDue", "SearchEnqueue", "SearchPointer", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "AgentTokenUser", "AppPasswordUser", "AppPasswords", "ApplyRetention", "CallbackActor", "CloseEditor", "Colleagues",
 		"DeferRevocation", "DeletedWorkspaces", "DeviceUser", "Devices", "EditorDownload", "ExpireAgentTokens", "ExpireUploads", "GuestFile", "GuestUpload",

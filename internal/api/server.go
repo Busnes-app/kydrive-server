@@ -739,7 +739,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && r.URL.Path == "/api/public/links/upload" {
 			limit = uploadLimit + 1
 		}
-		if r.Method == "PUT" && path.Dir(r.URL.Path) == "/api/drive/upload-sessions" {
+		if r.Method == "PUT" && (path.Dir(r.URL.Path) == "/api/drive/upload-sessions" || path.Dir(r.URL.Path) == "/api/vault-uploads") {
 			limit = chunkLimit + 1
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)

@@ -9,8 +9,11 @@ import (
 )
 
 const (
+	// MaxDocumentBytes bounds an in-memory document: a single-request version and an editor
+	// checkpoint. Larger versions use resumable uploads, up to the server's file size limit.
 	MaxDocumentBytes = 32 << 20
-	MaxVaultBytes    = 1 << 30
+	// MaxRevisionBytes is a protocol sanity bound; KYDRIVE_MAX_FILE_SIZE is the real limit.
+	MaxRevisionBytes = 1 << 40
 	MaxRooms         = 8
 	MaxEditorBlobs   = 64
 	revisionDomain   = "kydrive-vault-file-revision-v1"
@@ -50,7 +53,7 @@ func (r Revision) Unsigned() []byte {
 
 func (r Revision) Verify(key *hybridsig.PublicKey) error {
 	if !r.Document.valid() || r.Number < 1 || !validDigest(r.Digest) || r.Size < 1 ||
-		r.Size > MaxDocumentBytes || (r.Binding != "" && !validDigest(r.Binding)) ||
+		r.Size > MaxRevisionBytes || (r.Binding != "" && !validDigest(r.Binding)) ||
 		key == nil || key.Verify(revisionDomain, r.Unsigned(), r.Signature) != nil {
 		return ErrInvalid
 	}
@@ -135,4 +138,46 @@ func lowerHex(value string) bool {
 	return strings.IndexFunc(value, func(c rune) bool {
 		return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f')
 	}) == -1
+}
+
+// Deletion actions. A deletion statement lets every member tell a member's trash, restore or
+// purge from one the server forged. It does not protect availability: the server can still
+// destroy ciphertext, but it cannot make that look member-made. S2's change feed reuses it.
+const (
+	Trash          = "trash"
+	Restore        = "restore"
+	Purge          = "purge"
+	deletionDomain = "kydrive-vault-deletion-v1"
+)
+
+// Deletion is a member-signed trash, restore or purge of one file (Revision 0) or a purge of
+// one older version (Revision n). Nonce, 32 random bytes in hex, is single-use per vault.
+type Deletion struct {
+	Document
+	Action    string `json:"action"`
+	Revision  int64  `json:"revision"`
+	Nonce     string `json:"nonce"`
+	Signature []byte `json:"signature"`
+}
+
+func (d Deletion) unsigned() []byte {
+	d.Signature = nil
+	data, _ := json.Marshal(d)
+	return data
+}
+
+func (d Deletion) Sign(key *hybridsig.PrivateKey) (Deletion, error) {
+	var err error
+	d.Signature, err = key.Sign(deletionDomain, d.unsigned())
+	return d, err
+}
+
+func (d Deletion) Verify(key *hybridsig.PublicKey) error {
+	if !d.Document.valid() || !validDigest(d.Nonce) || d.Revision < 0 ||
+		(d.Action != Trash && d.Action != Restore && d.Action != Purge) ||
+		(d.Revision != 0 && d.Action != Purge) ||
+		key == nil || key.Verify(deletionDomain, d.unsigned(), d.Signature) != nil {
+		return ErrInvalid
+	}
+	return nil
 }

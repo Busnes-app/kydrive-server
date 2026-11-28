@@ -275,6 +275,32 @@ every vault except a personal one that is not `escrowable` (below).
   sees a version encrypted under a generation an earlier committed record revoked is warned
   that records were withheld, and so is the uploader once their device catches up.
 
+### Deletion statements
+
+Decided by lichenford on 28 November 2026. The owner may override it.
+
+- **Why.** A client accepts a version only when a member's pinned key signed it (Upload
+  records). A deletion is the same kind of claim about the vault, so it needs the same
+  guarantee. Without it, the server could hide a file from members, and they couldn't tell.
+- **The statement.** Trash, restore and purge are each a hybrid-signed `vault.Deletion`,
+  under its own domain. It names the org, vault, file, revision (0 for the whole file, n to
+  purge one older version), action, head, generation, signer and a single-use random nonce.
+- **What the server checks.** The signer must be the caller, an editor or manager at the
+  exact current head, with a fresh witness checkpoint. The server refuses a nonce the vault
+  has seen, and a statement for another file. It stores the statement with the file's state
+  or the version purge, and `GET /api/vaults/{id}/deletions` returns it.
+- **The rules follow ordinary files.** A trashed file still counts against quota, takes no
+  new version and can be restored. Only a trashed file can be purged. An older version can
+  be purged on its own; the current one goes only with its file. A file trashed longer than
+  its workspace's trash age is purged by retention. The original trash statement covers that
+  purge, so retention needs no new statement.
+- **What a client does.** It treats a file as deleted only with a valid statement, signed
+  by someone who was an editor at the cited head. Otherwise it shows the file as missing
+  from the server.
+- **What it does not protect.** The server can still destroy ciphertext. Availability is
+  not protected. Only detection is: a deletion can't be made to look member-made.
+- S2's signed change feed reuses the same statement type for the encrypted tree.
+
 ### After a capsule restore
 
 A restore brings `drive_vault_log` back to the snapshot. Devices that saw later records then

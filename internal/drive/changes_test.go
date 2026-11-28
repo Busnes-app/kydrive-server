@@ -440,6 +440,14 @@ var noChange = map[string]string{
 	"ReadVaultCheckpoint":     "read",
 	"WriteVaultCheckpoint":    "separate vault checkpoint catalogue",
 	"VaultUserKey":            "read",
+	"StartVaultUpload":        "separate vault upload sessions",
+	"VaultUploadStatus":       "read",
+	"AppendVaultUpload":       "separate vault upload sessions",
+	"CompleteVaultUpload":     "separate vault version catalogue",
+	"CancelVaultUpload":       "separate vault upload sessions",
+	"DeleteVaultFile":         "separate vault catalogue; S2's signed feed carries tree changes",
+	"VaultDeletions":          "read",
+	"ApplyVaultRetention":     "separate vault catalogue",
 }
 
 func TestEveryMutatorWritesAChange(t *testing.T) {

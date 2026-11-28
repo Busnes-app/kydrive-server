@@ -18,6 +18,8 @@ var (
 		"drive_search_index": "drive_orgs", "drive_search_queue": "drive_orgs",
 		"drive_vault_versions": "drive_vaults", "drive_vault_bindings": "drive_vaults",
 		"drive_vault_rooms": "drive_vault_bindings", "drive_vault_editor_blobs": "drive_vault_bindings",
+		"drive_vault_uploads": "drive_vaults", "drive_vault_upload_segments": "drive_vault_uploads",
+		"drive_vault_file_states": "drive_vaults", "drive_vault_version_purges": "drive_vaults", "drive_vault_nonces": "drive_vaults",
 		"sessions": "users", "group_members": "groups", "mfa_challenges": "users",
 		"drive_personal_workspaces": "drive_workspaces", "drive_grants": "drive_workspaces",
 		"drive_folders": "drive_workspaces", "drive_files": "drive_workspaces",

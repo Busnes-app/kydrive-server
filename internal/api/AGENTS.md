@@ -127,6 +127,12 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   with the current head and device, before the gateway forwards traffic. The fixed relay
   checkpoint route takes one `KyDrive-Checkpoint-Blob` header, reserves quota before reading,
   and requires edit access for publication.
+- `vault_uploads.go`: resumable vault versions up to `KYDRIVE_MAX_FILE_SIZE`, in 64 MiB
+  chunks under the upload-session body limit. Every route is a signed device route. Completion
+  takes a fresh `KyDrive-Vault-Checkpoint` and lifts the write deadline, as file completion does.
+  The single-request `PUT .../versions/{revision}` stays at 32 MiB for the staging browser.
+  The same file serves member-signed deletions and their listing. `RunRetention` also runs
+  `ApplyVaultRetention`.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 

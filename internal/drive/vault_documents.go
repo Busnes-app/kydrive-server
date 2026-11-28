@@ -3,6 +3,7 @@ package drive
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -67,6 +68,10 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	if current != r.Number-1 {
 		return vault.ErrConflict
 	}
+	// A trashed or purged file takes no new version until it is restored.
+	if state, _, err := vaultFileState(ctx, q, r.Org, r.Vault, r.File); err != nil || state != vaultLive {
+		return cmp.Or(err, vault.ErrConflict)
+	}
 	var active string
 	err = q.QueryRowContext(ctx, `SELECT binding_id FROM drive_vault_bindings WHERE org_id=? AND vault_id=? AND file_id=? AND head_hash=?`,
 		r.Org, r.Vault, r.File, r.Head.Hash).Scan(&active)
@@ -79,46 +84,82 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	return nil
 }
 
-// WriteVaultVersion preflights rights, streams ciphertext into the normal sealed
-// blob store, and checks the signed state again when publishing.
-func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	verify := func(q queryer) error {
-		signer, err := vaultDocumentSigner(ctx, q, user, r.Document, cp, witness, clock)
-		if err != nil {
-			return err
-		}
-		return r.Verify(signer)
+// verifyVaultRevision checks the signer's edit role, the exact current head and generation,
+// a fresh witness checkpoint naming that head, and the revision signature.
+func verifyVaultRevision(ctx context.Context, q queryer, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+	signer, err := vaultDocumentSigner(ctx, q, user, r.Document, cp, witness, clock)
+	if err != nil {
+		return err
 	}
-	var alreadyStored bool
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
-		alreadyStored = false
-		if err := verify(tx); err != nil {
+	return r.Verify(signer)
+}
+
+// vaultCommitted reports whether r is already stored; a different revision at its number conflicts.
+func vaultCommitted(ctx context.Context, q queryer, r vault.Revision) (bool, error) {
+	var existing string
+	err := q.QueryRowContext(ctx, `SELECT manifest FROM drive_vault_versions WHERE org_id=? AND vault_id=? AND file_id=? AND revision=?`,
+		r.Org, r.Vault, r.File, r.Number).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var committed vault.Revision
+	if err := vault.Decode(strings.NewReader(existing), &committed); err != nil {
+		return false, err
+	}
+	if !bytes.Equal(committed.Unsigned(), r.Unsigned()) {
+		return false, vault.ErrConflict
+	}
+	return true, nil
+}
+
+// preflightVaultRevision checks a signed revision before any byte is stored: rights, freshness,
+// order, max (the file size limit) and quota. then, when set, runs in the same transaction.
+// stored reports a retry of the committed revision, which needs nothing more.
+func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, then func(*sql.Tx) error) (stored bool, err error) {
+	if r.Size > max {
+		return false, ErrQuota
+	}
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		stored = false
+		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
 			return err
 		}
-		var existing string
-		err := tx.QueryRowContext(ctx, `SELECT manifest FROM drive_vault_versions WHERE org_id=? AND vault_id=? AND file_id=? AND revision=?`,
-			r.Org, r.Vault, r.File, r.Number).Scan(&existing)
-		if err == nil {
-			var committed vault.Revision
-			if err := vault.Decode(strings.NewReader(existing), &committed); err != nil {
-				return err
-			}
-			alreadyStored = bytes.Equal(committed.Unsigned(), r.Unsigned())
-			if alreadyStored {
-				return nil
-			}
-			return vault.ErrConflict
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		var err error
+		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
 			return err
 		}
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
 		}
-		return vaultQuotaFits(ctx, tx, r.Org, r.Vault, r.Size)
-	}); err != nil || alreadyStored {
+		if err := vaultFits(ctx, tx, r.Org, r.Vault, r.Size); err != nil {
+			return err
+		}
+		if then != nil {
+			return then(tx)
+		}
+		return nil
+	})
+	return stored, err
+}
+
+// WriteVaultVersion stores one single-request ciphertext version of at most
+// vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go).
+func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
+	stored, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, nil)
+	if err != nil || stored {
 		return err
 	}
+	return s.publishVaultVersion(ctx, st, user, r, cp, witness, body, clock, nil)
+}
+
+// publishVaultVersion streams age ciphertext into the normal sealed blob store and commits it
+// only when its streamed SHA-256 and size match the signed revision and the signed state still
+// holds. consume runs first in the commit, so an upload session's own reservation leaves the
+// quota sum it is checked against, and a session commits at most once.
+func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
@@ -129,26 +170,31 @@ func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user st
 		return err
 	}
 	blob, err := WriteBlob(st, keys, buffer, r.Size)
+	if errors.Is(err, ErrTooLarge) {
+		return vault.ErrInvalid
+	}
 	if err != nil {
 		return err
 	}
-	// Leave a failed publication for the normal orphan sweep. An ambiguous SQL
-	// commit must never cause the bytes of a committed revision to be deleted.
 	if blob.Digest != r.Digest || blob.Size != r.Size {
+		// No commit was attempted, so nothing can name this blob.
+		RemoveBlobs(objects.Scope(st, keys.org), []string{blob.Blob})
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
+	// Leave a failed publication for the normal orphan sweep. An ambiguous SQL
+	// commit must never cause the bytes of a committed revision to be deleted.
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := verify(tx); err != nil {
+		if consume != nil {
+			if err := consume(tx); err != nil {
+				return err
+			}
+		}
+		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
 			return err
 		}
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
-		}
-		if s.Multi() {
-			if err := poolFits(ctx, tx, r.Org, blob.Size); err != nil {
-				return err
-			}
 		}
 		// Fence quota accounting and membership races even when different files are saved.
 		result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=? AND sequence=? AND hash=?`,
@@ -162,7 +208,7 @@ func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user st
 			}
 			return vault.ErrConflict
 		}
-		if err := vaultQuotaFits(ctx, tx, r.Org, r.Vault, r.Size); err != nil {
+		if err := vaultFits(ctx, tx, r.Org, r.Vault, r.Size); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest)
@@ -177,16 +223,47 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	})
 }
 
-func vaultQuotaFits(ctx context.Context, q queryer, org, id string, extra int64) error {
-	var used int64
-	if err := q.QueryRowContext(ctx, `SELECT (SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2)+(`+vaultCheckpointBytes+` AND b.vault_id=?2)`,
-		org, id).Scan(&used); err != nil {
+// vaultWorkspace is the workspace whose quota a vault is charged to: its founder's My files
+// until the workspace itself becomes a vault (S2). A vault created before schema 36 is charged
+// on its first write.
+func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, error) {
+	var ws sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&ws); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", vault.ErrMissing
+		}
+		return "", err
+	}
+	if ws.String != "" {
+		return ws.String, nil
+	}
+	var data []byte
+	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
+		return "", err
+	}
+	var genesis vault.Record
+	if err := json.Unmarshal(data, &genesis); err != nil {
+		return "", err
+	}
+	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
+	if errors.Is(err, sql.ErrNoRows) {
+		ws.String, err = ensurePersonal(ctx, tx, genesis.Signer)
+	}
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE drive_vaults SET workspace=? WHERE org_id=? AND id=?`, ws.String, org, id)
+	return ws.String, err
+}
+
+// vaultFits charges extra ciphertext bytes to the vault's workspace quota (single-tenant) or
+// its org's storage pool (multi-tenant), exactly as an ordinary file version.
+func vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64) error {
+	ws, err := vaultWorkspace(ctx, tx, org, id)
+	if err != nil {
 		return err
 	}
-	if extra > vault.MaxVaultBytes-used {
-		return ErrQuota
-	}
-	return nil
+	return fits(ctx, tx, ws, extra)
 }
 
 func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id, file string, number int64) (io.ReadSeekCloser, vault.Revision, error) {
