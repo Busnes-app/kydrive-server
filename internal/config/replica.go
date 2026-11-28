@@ -78,6 +78,9 @@ func ReplicaFingerprint(c *Config) map[string]string {
 	fields["KYDRIVE_S3_BUCKET"] = c.ObjectStorage.Bucket
 	fields["KYDRIVE_S3_REGION"] = c.ObjectStorage.Region
 	fields["KYDRIVE_S3_PATH_STYLE"] = b(c.ObjectStorage.PathStyle)
+	if c.ObjectStorage.Configured() { // hosted only, so a single-mode record never changes
+		fields["KYDRIVE_S3_PREFIX"] = c.ObjectStorage.Prefix
+	}
 	for name, value := range fields {
 		fields[name] = ReplicaField(c.Security.EncryptionKey, name, value)
 	}

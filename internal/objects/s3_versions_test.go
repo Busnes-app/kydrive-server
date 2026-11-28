@@ -17,7 +17,7 @@ func TestS3PurgeErasesVersionsAndDeleteMarkers(t *testing.T) {
 		t.Skip("requires KY_TEST_S3_*")
 	}
 	ctx := context.Background()
-	cfg := S3Config{Endpoint: os.Getenv("KY_TEST_S3_ENDPOINT"), Bucket: "drive-versions-" + uuid.NewString(), Region: "us-east-1", AccessKey: os.Getenv("KY_TEST_S3_ACCESS_KEY"), SecretKey: os.Getenv("KY_TEST_S3_SECRET_KEY"), PathStyle: true}
+	cfg := S3Config{Endpoint: os.Getenv("KY_TEST_S3_ENDPOINT"), Bucket: "drive-versions-" + uuid.NewString(), Region: "us-east-1", AccessKey: os.Getenv("KY_TEST_S3_ACCESS_KEY"), SecretKey: os.Getenv("KY_TEST_S3_SECRET_KEY"), PathStyle: true, Prefix: DefaultAppPrefix}
 	b, err := NewBucket(cfg, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -53,14 +53,14 @@ func TestS3PurgeErasesVersionsAndDeleteMarkers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(cfg.Bucket), Prefix: aws.String(prefix)})
+	before, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(cfg.Bucket), Prefix: aws.String(b.app + prefix)})
 	if err != nil || len(before.Versions) < 6 || len(before.DeleteMarkers) < 3 {
 		t.Fatal("fixture lacks versioned objects and markers", err)
 	}
 	if err := b.PurgePrefix(ctx, prefix); err != nil {
 		t.Fatal(err)
 	}
-	after, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(cfg.Bucket), Prefix: aws.String(prefix)})
+	after, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(cfg.Bucket), Prefix: aws.String(b.app + prefix)})
 	if err != nil || len(after.Versions) != 0 || len(after.DeleteMarkers) != 0 {
 		t.Fatal("versions survived org erasure", err)
 	}

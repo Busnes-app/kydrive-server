@@ -203,7 +203,7 @@ qualification remains required.
 
 ## Hosted object and index boundary
 
-Test-build hosted storage selects `cells/<home_region>/orgs/<org_id>/` from the immutable
+Test-build hosted storage selects `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` from the immutable
 directory home and registered org. Blob, cache and segment sealing uses that org's data key.
 Both desktop identity endpoints report exact issuer/subject and the stored org; usernames
 and local IDs never substitute for the OIDC tuple.

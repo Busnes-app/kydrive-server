@@ -156,13 +156,14 @@ A hosted fixture requires retained external keys (as described above), PostgreSQ
 | `KYDRIVE_S3_ACCESS_KEY` | Access key ID |
 | `KYDRIVE_S3_SECRET_KEY_FILE` | Private credential file; alternatively `KYDRIVE_S3_SECRET_KEY` |
 | `KYDRIVE_S3_PATH_STYLE` | Boolean, default `true`; set false for virtual-hosted bucket addressing |
+| `KYDRIVE_S3_PREFIX` | The app's first key segment, default `kydrive`: lowercase letters, digits, `.`, `_` or `-`, no slash, no `..`. Set but invalid or empty fails startup |
 
 Conflicting secret sources and incomplete storage settings fail startup. Secrets are never
 logged. Single mode refuses hosted settings, and the old `KY_REGION` name is refused.
-Replicas share the endpoint, bucket, region, addressing mode and sorted cell list in the
+Replicas share the endpoint, bucket, region, addressing mode, key prefix and sorted cell list in the
 configuration fingerprint; credential rotation does not change the destination identity.
 
-Every object is under `cells/<home_region>/orgs/<org_id>/`: `blobs/`, `staging/`, `view/`,
+Every object is under `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` (owner, 2026-11-28: one bucket per cell can serve every suite app; a KyDrive purge, list or GC never addresses keys outside the prefix, `TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`; no live hosted install existed, so no object moved): `blobs/`, `staging/`, `view/`,
 `thumbs/`, `text/` or `search/`. The home is fixed after KyIdentity assigns it. The replica configuration check must approve the cell list before activation; a refused
 startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost

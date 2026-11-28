@@ -22,6 +22,13 @@ func TestCellsAndObjectConfiguration(t *testing.T) {
 	if _, _, err := hostedStorage(false); err == nil {
 		t.Fatal("single mode accepted cells")
 	}
+	t.Setenv("KY_CELLS", "")
+	t.Setenv("KYDRIVE_S3_PREFIX", "kydrive")
+	if _, _, err := hostedStorage(false); err == nil {
+		t.Fatal("single mode accepted KYDRIVE_S3_PREFIX")
+	}
+	t.Setenv("KY_CELLS", "e2e-1")
+	os.Unsetenv("KYDRIVE_S3_PREFIX") // restored by the Setenv above
 	if !multiTenantBuild {
 		return
 	}
@@ -39,6 +46,20 @@ func TestCellsAndObjectConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if o.Prefix != "kydrive" {
+		t.Fatal("default prefix", o.Prefix)
+	}
+	t.Setenv("KYDRIVE_S3_PREFIX", "drive-eu")
+	if _, o, err := hostedStorage(true); err != nil || o.Prefix != "drive-eu" {
+		t.Fatal("set prefix", o.Prefix, err)
+	}
+	for _, bad := range []string{"", "/kydrive", "kydrive/", "ky/drive", "..", "ky..drive", "KyDrive"} {
+		t.Setenv("KYDRIVE_S3_PREFIX", bad)
+		if _, _, err := hostedStorage(true); err == nil || !strings.Contains(err.Error(), "KYDRIVE_S3_PREFIX") {
+			t.Errorf("KYDRIVE_S3_PREFIX=%q: %v", bad, err)
+		}
+	}
+	os.Unsetenv("KYDRIVE_S3_PREFIX")
 	raw, _ := json.Marshal(o)
 	if strings.Contains(string(raw), "NeverEchoThisSecret") {
 		t.Fatal("serialized secret")

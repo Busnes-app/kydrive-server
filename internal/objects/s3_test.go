@@ -26,7 +26,7 @@ func s3Config(t *testing.T) objects.S3Config {
 	}
 	cfg := objects.S3Config{
 		Endpoint: endpoint, Region: "us-east-1", Bucket: os.Getenv("KY_TEST_S3_BUCKET"),
-		AccessKey: os.Getenv("KY_TEST_S3_ACCESS_KEY"), SecretKey: os.Getenv("KY_TEST_S3_SECRET_KEY"), PathStyle: true,
+		AccessKey: os.Getenv("KY_TEST_S3_ACCESS_KEY"), SecretKey: os.Getenv("KY_TEST_S3_SECRET_KEY"), PathStyle: true, Prefix: objects.DefaultAppPrefix,
 	}
 	b, err := objects.NewBucket(cfg, t.TempDir())
 	if err == nil {
@@ -126,7 +126,7 @@ func TestS3ErrorsNeverCarryTheSecret(t *testing.T) {
 // NewBucket refuses an endpoint that would send credentials in the clear, and a partial config,
 // before any request.
 func TestNewBucketRefusesUnsafeConfig(t *testing.T) {
-	ok := objects.S3Config{Endpoint: "https://s3.example.test", Region: "r", Bucket: "b", AccessKey: "a", SecretKey: "s"}
+	ok := objects.S3Config{Endpoint: "https://s3.example.test", Region: "r", Bucket: "b", AccessKey: "a", SecretKey: "s", Prefix: "kydrive"}
 	if _, err := objects.NewBucket(ok, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
