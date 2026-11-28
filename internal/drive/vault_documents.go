@@ -182,45 +182,56 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
-	// Leave a failed publication for the normal orphan sweep. An ambiguous SQL
-	// commit must never cause the bytes of a committed revision to be deleted.
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if consume != nil {
-			if err := consume(tx); err != nil {
-				return err
-			}
-		}
-		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
-			return err
-		}
-		if err := vaultRevisionReady(ctx, tx, r); err != nil {
-			return err
-		}
-		// Fence quota accounting and membership races even when different files are saved.
-		result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=? AND sequence=? AND hash=?`,
-			r.Org, r.Vault, r.Head.Sequence, r.Head.Hash)
-		if err != nil {
-			return err
-		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			if err != nil {
-				return err
-			}
-			return vault.ErrConflict
-		}
-		if err := vaultFits(ctx, tx, r.Org, r.Vault, r.Size); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest)
-VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Digest, blob.Size, string(manifest))
-		if uniqueViolation(err) {
-			return vault.ErrConflict
-		}
-		if err != nil {
-			return err
-		}
-		return event(WithOrg(ctx, r.Org), tx, user, "vault.version_published", r.File)
+	// refused means the last attempt returned before COMMIT, so the rollback is certain and no
+	// row names the blob. A failed COMMIT is ambiguous: keep the bytes for the orphan sweep.
+	var refused bool
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		err := publishVaultRow(ctx, tx, user, r, cp, witness, clock, consume, blob, string(manifest))
+		refused = err != nil
+		return err
 	})
+	if err != nil && refused {
+		RemoveBlobs(objects.Scope(st, keys.org), []string{blob.Blob})
+	}
+	return err
+}
+
+func publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
+	if consume != nil {
+		if err := consume(tx); err != nil {
+			return err
+		}
+	}
+	if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
+		return err
+	}
+	if err := vaultRevisionReady(ctx, tx, r); err != nil {
+		return err
+	}
+	// Fence quota accounting and membership races even when different files are saved.
+	result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=? AND sequence=? AND hash=?`,
+		r.Org, r.Vault, r.Head.Sequence, r.Head.Hash)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		if err != nil {
+			return err
+		}
+		return vault.ErrConflict
+	}
+	if err := vaultFits(ctx, tx, r.Org, r.Vault, r.Size); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest)
+VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Digest, blob.Size, manifest)
+	if uniqueViolation(err) {
+		return vault.ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	return event(WithOrg(ctx, r.Org), tx, user, "vault.version_published", r.File)
 }
 
 // vaultWorkspace is the workspace whose quota a vault is charged to: its founder's My files

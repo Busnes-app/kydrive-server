@@ -86,6 +86,10 @@ func (s *Store) DeleteVaultFile(ctx context.Context, user string, d vault.Deleti
 		if n != 1 {
 			return vault.ErrConflict
 		}
+		// A vault from before schema 36 gets its workspace here, so retention can find it.
+		if _, err := vaultWorkspace(ctx, tx, d.Org, d.Vault); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_nonces(org_id,vault_id,nonce) VALUES(?,?,?)`, d.Org, d.Vault, d.Nonce); err != nil {
 			if uniqueViolation(err) {
 				return vault.ErrConflict

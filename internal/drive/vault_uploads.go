@@ -153,8 +153,11 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 			return err
 		}
 		var err error
-		stored, err = vaultCommitted(ctx, tx, r)
-		return err
+		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
+			return err
+		}
+		// A file trashed since the upload started would refuse the commit after a full blob write.
+		return vaultRevisionReady(ctx, tx, r)
 	}); err != nil {
 		return err
 	}

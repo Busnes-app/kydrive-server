@@ -453,3 +453,24 @@ func TestRetryPool(t *testing.T) {
 		t.Fatalf("cancelled retry: elapsed=%v err=%v", time.Since(start), err)
 	}
 }
+
+// An open vault upload reserves its size in the org pool until it commits or ends, as it does
+// in a single-tenant workspace quota, so open sessions cannot together pass the grant.
+func TestPoolCountsOpenVaultUploads(t *testing.T) {
+	o := poolOrgs(t)
+	r, _ := o.freeze(t, true, "org-a")
+	o.apply(t, okAnswer(r, 20))
+	for _, q := range []string{
+		`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES('org-a','pool-vault','pool-log',1,'h')`,
+		`INSERT INTO drive_vault_uploads(id,org_id,vault_id,file_id,revision,owner,device,manifest,size,expires) VALUES('pool-up','org-a','pool-vault','f',1,'a1','d','{}',15,unixepoch()+3600)`,
+	} {
+		if _, err := o.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantQuota(t, "past the grant with a session open", o.put("a1", o.teamA.ID, 10))
+	if _, err := o.db.Exec(`DELETE FROM drive_vault_uploads WHERE id='pool-up'`); err != nil {
+		t.Fatal(err)
+	}
+	noErr(t, "after the session ends", o.put("a1", o.teamA.ID, 10))
+}

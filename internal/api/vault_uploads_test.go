@@ -339,7 +339,12 @@ func TestVaultUploadQuota(t *testing.T) {
 	v.open(v.mgrB, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 413)
 	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
 	setQuota(size - 1)
+	blobs := blobFiles(t, v.cfg.Database.DataDir)
 	v.complete(v.mgrA, u.ID, 413)
+	// The commit was refused before COMMIT, so the blob it wrote is removed at once.
+	if after := blobFiles(t, v.cfg.Database.DataDir); after != blobs {
+		t.Fatalf("refused commit left %d blob files", after-blobs)
+	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_uploads`); n != 0 {
 		t.Fatal("refused commit kept its reservation")
 	}
@@ -535,4 +540,45 @@ func TestVaultDeletionStatements(t *testing.T) {
 	v.call(v.mgrA, "GET", "/api/vaults/"+v.head.Vault+"/files/"+file+"/versions/latest", nil, 404)
 	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Restore, 0), 404)
 	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(late), int64(len(late))), 409)
+}
+
+// TestVaultUploadCompletionOfTrashedFile: a session whose file was trashed after it opened is
+// refused before any byte is re-sealed, so neither the completion nor its retry adds a blob.
+func TestVaultUploadCompletionOfTrashedFile(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("version one")))
+	next := v.seal([]byte("version two"))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 2, vault.Digest(next), int64(len(next))), 201)
+	v.chunk(v.mgrA, u.ID, 0, next, u.Size, 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	blobs := blobFiles(t, v.cfg.Database.DataDir)
+	v.complete(v.mgrA, u.ID, 409)
+	v.complete(v.mgrA, u.ID, 409)
+	if after := blobFiles(t, v.cfg.Database.DataDir); after != blobs {
+		t.Fatalf("completing a trashed file left %d blob files", after-blobs)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, file); n != 1 {
+		t.Fatalf("trashed file has %d versions", n)
+	}
+}
+
+// TestVaultRetentionOfLegacyVault: a vault from before schema 36 has no workspace yet; trashing
+// one of its files assigns it, so the trash age still purges the file.
+func TestVaultRetentionOfLegacyVault(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("legacy")))
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET workspace=NULL`); err != nil {
+		t.Fatal(err)
+	}
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_file_states SET at=at-31*86400`); err != nil {
+		t.Fatal(err)
+	}
+	purged, err := v.st.Drive().ApplyVaultRetention(t.Context(), time.Now(), 30)
+	if err != nil || len(purged) != 1 {
+		t.Fatalf("retention purged %v, %v", purged, err)
+	}
 }
