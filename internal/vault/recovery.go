@@ -83,6 +83,12 @@ func (r RecoveryRecord) Sign(user, recovery, authority *hybridsig.PrivateKey) (R
 	return r, err
 }
 
+// HeldBy reports whether recovery's holder signed r. Only the recovery key's owner can, so a
+// copy the server sealed to the public recipient alone is refused.
+func (r RecoveryRecord) HeldBy(recovery Key) bool {
+	return verify(recovery, recoveryHolderDomain, r.message(), r.HolderSig)
+}
+
 func verify(key Key, domain string, msg, sig []byte) bool {
 	pub, err := hybridsig.ParsePublicKey(key.Signing)
 	return err == nil && len(sig) == hybridsig.SignatureBytes && pub.Verify(domain, msg, sig) == nil

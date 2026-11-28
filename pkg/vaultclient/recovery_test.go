@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -64,5 +65,22 @@ func TestRecoveryChainRefusals(t *testing.T) {
 	}
 	if _, err := VerifyRecoveryChain([]RecoveryRecord{register.Record, replace.Record}, MemberPin{User: "usr_other", Fingerprint: from.Fingerprint}); err == nil {
 		t.Error("chain verified for another account")
+	}
+}
+
+// Anyone can seal an identity to the public recovery recipient, the server included. Only a
+// record the recovery key itself signed may hand that identity back.
+func TestOpenRecoveryRefusesAServerSealedCopy(t *testing.T) {
+	victim, _ := GenerateRecoveryKey()
+	attacker, _ := GenerateRecoveryKey()
+	planted, _ := GenerateIdentity()
+	forger := &RecoveryKey{member: victim.member, signing: attacker.signing}
+	up, err := RegisterRecovery(uuid.NewString(), "usr_victim", planted, forger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.Record.Recovery = vault.Key(victim.PublicKey())
+	if _, err := OpenRecovery(up, victim); err == nil {
+		t.Fatal("opened a copy the recovery key never signed")
 	}
 }

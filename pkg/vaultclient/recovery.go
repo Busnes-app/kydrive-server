@@ -118,10 +118,11 @@ func RotateRecovery(prev RecoveryRecord, identity *Identity, old, replacement *R
 }
 
 // OpenRecovery opens the server's copy with the recovery key and checks it is the identity
-// the signed record names.
+// a record signed by that recovery key names.
 func OpenRecovery(in RecoveryUpload, recovery *RecoveryKey) (*Identity, error) {
 	refusal := errors.New("The recovery copy does not match this recovery key")
-	if !vault.ValidRecoveryCopy(in.Copy, in.Record.Copy) || in.Record.Recovery.Fingerprint() != recovery.PublicKey().fingerprint() {
+	if !vault.ValidRecoveryCopy(in.Copy, in.Record.Copy) || in.Record.Recovery.Fingerprint() != recovery.PublicKey().fingerprint() ||
+		!in.Record.HeldBy(vault.Key(recovery.PublicKey())) {
 		return nil, refusal
 	}
 	secrets, err := decrypt(in.Copy, recovery.member, vault.MaxRecoveryCopy)
