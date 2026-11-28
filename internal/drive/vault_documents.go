@@ -189,6 +189,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	// row names the blob. A failed COMMIT is ambiguous: keep the bytes for the orphan sweep.
 	var refused bool
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		refused = false
 		err := publishVaultRow(ctx, tx, user, r, cp, witness, clock, consume, blob, string(manifest))
 		refused = err != nil
 		return err
