@@ -34,12 +34,43 @@ type HistoryInput struct {
 	Keys       map[string]MemberKey
 	Checkpoint vault.Checkpoint
 	WitnessKey string
+	// Recovery holds members' recovery chains (GET /api/vault-recovery/{user}/records). Older
+	// records may pin a chain's earlier keys, and a rekey verifies only when its target's chain
+	// replaces the pinned key with the new one.
+	Recovery map[string][]RecoveryRecord
+}
+
+// key returns the user's key, current or from their recovery chain, with this fingerprint.
+func (in HistoryInput) key(user, fingerprint string) (MemberKey, bool) {
+	keys := []MemberKey{in.Keys[user]}
+	for _, r := range in.Recovery[user] {
+		keys = append(keys, MemberKey(r.Key))
+	}
+	for _, k := range keys {
+		if k.Fingerprint() == fingerprint {
+			return k, true
+		}
+	}
+	return MemberKey{}, false
+}
+
+// replaced reports whether the user's chain moves from one key to a later, different one.
+func (in HistoryInput) replaced(user, from, to string) bool {
+	seen := false
+	for _, r := range in.Recovery[user] {
+		fp := r.Key.Fingerprint()
+		seen = seen || fp == from
+		if seen && fp == to && to != from {
+			return true
+		}
+	}
+	return false
 }
 
 type verifiedHistory struct {
 	head    vault.Head
 	records []vault.Record
-	keys    map[string]MemberKey
+	keys    map[string]MemberKey // by fingerprint, each pinned by a verified record
 }
 
 type openVault struct {
@@ -58,16 +89,40 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		return verifiedHistory{}, refusal
 	}
 	genesis := in.Records[0]
-	if genesis.Signer != in.Invite.Owner.User || in.Keys[genesis.Signer].Fingerprint() != in.Invite.Owner.Fingerprint {
+	if genesis.Signer != in.Invite.Owner.User || len(genesis.State.Members) == 0 || genesis.State.Members[0].Fingerprint != in.Invite.Owner.Fingerprint {
 		return verifiedHistory{}, errors.New("The vault owner fingerprint does not match the invitation")
+	}
+	for user, chain := range in.Recovery {
+		var prev *RecoveryRecord
+		for i := range chain {
+			if chain[i].User != user || chain[i].Org != b.org || vault.VerifyRecovery(prev, chain[i]) != nil {
+				return verifiedHistory{}, refusal
+			}
+			prev = &chain[i]
+		}
 	}
 	var before *vault.Record
 	recipients := make(map[string]bool)
+	pinned := make(map[string]MemberKey) // only keys matching a signed fingerprint, by fingerprint
 	for i := range in.Records {
 		record := &in.Records[i]
-		signer, err := hybridsig.ParsePublicKey(in.Keys[record.Signer].Signing)
+		// The signer's key is the one the record pins for them (their new key for a self-rekey).
+		pin, found := record.State.Member(record.Signer)
+		if !found && before != nil {
+			pin, _ = before.State.Member(record.Signer)
+		}
+		signing, _ := in.key(record.Signer, pin.Fingerprint)
+		signer, err := hybridsig.ParsePublicKey(signing.Signing)
 		if err != nil || record.Org != b.org || record.Vault != in.Invite.Vault || vault.VerifyRecord(before, *record, signer) != nil {
 			return verifiedHistory{}, refusal
+		}
+		if record.Change == "rekey" {
+			// Only the target's recovery key can have moved their pin, whoever signed.
+			old, _ := before.State.Member(record.Target)
+			next, _ := record.State.Member(record.Target)
+			if !in.replaced(record.Target, old.Fingerprint, next.Fingerprint) {
+				return verifiedHistory{}, refusal
+			}
 		}
 		if before == nil || before.State.Generation != record.State.Generation {
 			if recipients[record.State.Recipient] {
@@ -76,15 +131,16 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 			recipients[record.State.Recipient] = true
 		}
 		for _, m := range record.State.Members {
-			key, found := in.Keys[m.User]
-			if !found || key.Fingerprint() != m.Fingerprint || !vault.ValidRecipient(key.Recipient) {
+			key, found := in.key(m.User, m.Fingerprint)
+			if !found || !vault.ValidRecipient(key.Recipient) {
 				return verifiedHistory{}, errors.New("A vault member fingerprint does not match the signed record")
 			}
+			pinned[m.Fingerprint] = key
 		}
 		before = record
 	}
 	current := in.Records[len(in.Records)-1]
-	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, in.Keys}, nil
+	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, pinned}, nil
 }
 
 func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
@@ -201,7 +257,7 @@ func (b *Session) rotate(state *vault.State) error {
 		return err
 	}
 	for i, m := range state.Members {
-		recipient, err := age.ParseHybridRecipient(b.active.keys[m.User].Recipient)
+		recipient, err := age.ParseHybridRecipient(b.active.keys[m.Fingerprint].Recipient)
 		if err != nil {
 			return err
 		}
