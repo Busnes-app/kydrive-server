@@ -89,7 +89,8 @@ func vaultUpload(ctx context.Context, q queryer, user, device, id string, edit b
 			return u, r, err
 		}
 	}
-	return u, r, vault.Decode(strings.NewReader(manifest), &r)
+	err = vault.Decode(strings.NewReader(manifest), &r)
+	return u, r, err
 }
 
 func (s *Store) VaultUploadStatus(ctx context.Context, user, device, id string) (VaultUpload, error) {
