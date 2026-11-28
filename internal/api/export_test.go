@@ -63,9 +63,6 @@ func RegisterDetachedForTest(s *Server) func() {
 // test can age a token or hold a window still. Test-only.
 func SetClockForTest(s *Server, now func() time.Time) { s.now = now }
 
-const (
-)
-
 // OfficeBudgetForTest is the shared office budget per per-IP limit.
 const OfficeBudgetForTest = officeBudget
 
