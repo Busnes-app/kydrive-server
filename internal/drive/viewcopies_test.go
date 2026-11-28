@@ -80,10 +80,7 @@ func TestViewCopyLifecycle(t *testing.T) {
 	if _, err = d.ViewDownload(ctx, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	// Not a file: no listing, search or lookup sees it.
-	if hits, _, err := d.Search(ctx, "worker", "report", 10); err != nil || len(hits) != 0 {
-		t.Fatalf("search found %v %v", hits, err)
-	}
+	// Not a file: no listing or lookup sees it.
 	if blob, err := d.CloseViewCopy(ctx, "stranger", c.ID); err != nil || blob != "" {
 		t.Fatalf("stranger closed it: %q %v", blob, err)
 	}

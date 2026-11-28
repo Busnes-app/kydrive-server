@@ -14,6 +14,15 @@ Interface and behaviour changes, newest first.
   Settings → Phones & apps lists linked computers only. `KYDRIVE_MAX_ZIP_SIZE` is gone; the
   personal export keeps a fixed 10 GiB cap. The `drive_app_passwords` and `shared_dav_locks`
   tables stay, unused, until a later schema version drops them.
+- **Removed: server search, thumbnails, previews and leaver handover** (whole-drive E2E
+  decisions 1A, 2A, 14A). `GET /api/drive/search`, `/api/drive/files/{id}/preview`,
+  `/api/drive/files/{id}/thumbnail`, `/api/drive/leavers` and its handover route answer 404;
+  the `handover` CLI, the search box, quick look, image thumbnails and the Leavers page are gone,
+  and a file without an editor downloads when clicked. `KYDRIVE_CONTENT_SEARCH` is gone, and the
+  MCP `search_files` tool and its document text in `read_file` with it. The
+  `drive_search_index` and `drive_search_queue` tables stay, unused, until a later schema
+  version drops them; old `<data>/search`, `<data>/thumbs` and `<data>/text` directories can be
+  deleted.
 
 - **Native vault protocol.** A signed linked device can read its vault account and
   organization scope. The native client and browser staging fixture share the signed

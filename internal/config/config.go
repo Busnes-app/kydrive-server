@@ -44,11 +44,9 @@ type VaultConfig struct {
 	BrowserOrigin string
 }
 
-// DriveConfig bounds resumable uploads, in bytes. ContentSearch
-// (KYDRIVE_CONTENT_SEARCH, default on) runs the search index worker and matches file contents.
+// DriveConfig bounds resumable uploads, in bytes.
 type DriveConfig struct {
-	MaxFileSize   int64 `json:"max_file_size"`
-	ContentSearch bool  `json:"content_search"`
+	MaxFileSize int64 `json:"max_file_size"`
 	// KyPostURL (KYDRIVE_KYPOST_URL, https://host) and KyPostSecret (KYDRIVE_KYPOST_SECRET_FILE,
 	// at least 32 bytes) pair KyPost from the environment; empty leaves pairing to KyIdentity.
 	KyPostURL    string `json:"kypost_url,omitempty"`
@@ -457,7 +455,7 @@ func load(existing bool) (*Config, error) {
 			SecretKey:     getEnv("KY_CAPTCHA_SECRET_KEY", ""),
 			DifficultyPoW: envInt("KY_CAPTCHA_POW_DIFFICULTY", 100000),
 		},
-		Drive: DriveConfig{MaxFileSize: maxFile, ContentSearch: envBool("KYDRIVE_CONTENT_SEARCH", true)},
+		Drive: DriveConfig{MaxFileSize: maxFile},
 	}
 
 	if len(invalid) > 0 {

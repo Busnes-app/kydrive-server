@@ -8,11 +8,9 @@ WebDAV, app passwords, AI agents over MCP and folder zip downloads were removed 
 whole-drive end-to-end encryption (`docs/superpowers/specs/2026-11-28-whole-drive-e2e-decisions.md`,
 decisions 3A, 5A and 14A); their routes answer 404.
 
-## Previews
-
-Clicking a file that has no editor (images, PDFs, audio, video, plain text) opens a quick look in the browser; every file's menu also has Preview. What the file actually contains decides whether it renders, never its name: PNG, JPEG, GIF, WebP, PDF, MP3, WAV, Ogg, MP4, WebM and UTF-8 text are shown, and everything else, HTML and SVG included, offers Download instead. Text shows its first 256 KiB as plain text. Previews are served sandboxed (`Content-Security-Policy: sandbox`, `nosniff`), so nothing in a file runs as KyDrive, and need the same access as a download.
-
-The file list shows a type icon for every file and a thumbnail for PNG, JPEG, GIF and WebP images. When Euro-Office is configured, the server can also render the first page of Office documents (DOCX, ODT, RTF, XLSX, ODS, CSV, PPTX, ODP) and PDFs at `/api/drive/files/{id}/thumbnail`; the list keeps their type icon, because a page that small reads as a blank tile. Documents are rendered by the Document Server from a one-time link to that file alone, and its picture is checked like an upload. Thumbnails are made on the server once per version, encrypted on disk like the files themselves under `<KY_DATA_DIR>/thumbs`, left out of backups, and safe to delete. Images over 64 MiB, over 16384 pixels a side or too large to decode in 256 MiB keep their icon.
+Server search, previews and thumbnails were removed under whole-drive end-to-end encryption
+(`docs/superpowers/specs/2026-11-28-whole-drive-e2e-decisions.md`, decisions 1A and 2A): each
+client searches and previews what it holds, and the routes answer 404.
 
 ## Linked computers
 
@@ -27,61 +25,12 @@ The KyDrive desktop app ([kydrive-desktop](https://github.com/Busnes-app/kydrive
 - **TLS pin rollover.** The token exchange and `GET /api/drive/device` also return `identity_key`, the server's long-term Ed25519 public key (std base64). An app that pins the TLS leaf it linked over can, after a certificate renewal, fetch `GET /api/devices/tls-pin` (no credential, system trust) and repin only when `signature` verifies over `kydrive-tls-pin/1\n<host>\n<pin>\n<issued_at>` with that key, `host` is the server's lowercased host, and `pin` (`sha256/<base64 SHA-256 of the SPKI>`) is the leaf it was actually served. Golden vector: `internal/api/testdata/tls-pin-v1.json`. The route answers 503 when `KY_APP_URL` is not `https` or the server cannot read its own certificate through system trust (a private CA, or no hairpin route to its public name); the app then keeps its pin and asks for a re-link. The key is in `data/identity.key` (or `KYDRIVE_IDENTITY_KEY_FILE`) and in every backup; deleting it makes every pinning app re-link at the next renewal. Operators should mount the reverse proxy's certificate read-only and set `KYDRIVE_TLS_CERT_FILE` to it (PEM, leaf first): the server then signs only that certificate's key. Behind a front with no certificate to mount (Cloudflare Tunnel), set `KYDRIVE_TLS_PIN_PROBE=true` instead: the server then signs whatever certificate its own probe of `KY_APP_URL` reaches, which someone on the server's network path holding a trusted certificate for the same name could exploit. With neither, the route answers 503 and apps re-link at each renewal.
 - A computer's credential syncs files only: it cannot share, create links, open the editor, change grants or create other credentials. It stops when the account is deactivated and after 90 days unused.
 
-## Search
-
-The search box above the drive finds files and folders by name and, unless content search is off,
-files by the words in them, across every workspace the user can read and the live items in
-their Shared with me list: a shared file, or a shared folder and everything live inside it. A
-shared result shows who it is shared from (the workspace's name, or the person's for their My
-files) and a path that starts at the shared item, never above it; a shared file opens its
-preview and a shared folder opens in Shared with me. Access is checked on every search, and
-again for each shared result just before it is returned, so a revoked share, a removal from the
-group it was shared with, a revoked or expired organisation link, a trashed item, a move out of
-the shared folder or a deactivated owner takes it out of the next search. An organisation link
-counts once the user has opened it. Administration grants nothing. A row of chips under the
-box narrows the results to one type: Folders, Documents, Spreadsheets, Presentations, PDFs,
-Images, Videos, Audio or Archives. A type is read from the last extension of the name, ignoring
-case (`internal/drive/types.go` holds the table), so a misnamed file is listed by its name; no
-type is stored. A type alone, with an empty box, lists every item of that type. The chosen type
-is in the address (`?type=pdfs`), so Back, Forward and a reload keep it; the words searched for
-never are.
-
-Content matches whole words, ignoring case and accents, and every word must be in the file.
-Two forms go further:
-
-- **Prefix:** a word ending in `*` with at least 3 letters or digits before it (`conf*`) matches
-  every word starting with them. It tries at most the 100 words found in the most files you can
-  read; when there were more, the panel says only the most common were searched. Words only in
-  files you cannot read never count. A
-  shorter prefix (`co*`) is the whole word, and Chinese, Japanese and Korean text has no
-  prefixes.
-- **Phrase:** words in double quotes (`"site report"`) must appear together, in that order,
-  ignoring punctuation, line and page breaks and one-letter words between them. The best 200
-  matches are checked against their text within half a second; the panel says how many more
-  files have the words but were not checked, and those are left out. The snippet highlights
-  the phrase.
-
-File names match the query as typed, without the quotes and the `*` that ends a word.
-
-`GET /api/drive/search?q=<words>&type=<type>` is the same search for scripts and service tokens.
-`q` is 2 to 100 characters, or empty when `type` is given; `type` is one of `folders`,
-`documents`, `spreadsheets`, `presentations`, `pdfs`, `images`, `videos`, `audio` and `archives`.
-Any other `type` is refused with 400 `{"error":"Unknown file type","code":"bad_type"}`. Results
-are capped at 200 (`truncated` says when more matched) and come only from items the caller can
-read: a type never widens a search. `contents.unverified` counts files left out because their
-phrase was not checked, and `contents.expanded_truncated` says a prefix had more than 100 words in the caller's readable files.
-A result reached only through a share carries
-`"shared":{"from":"<name>","role":"reader|editor|manager"}`. A service token searches its
-workspace only, never shares.
-Searches that look inside files are limited to 60 a minute and 600 an hour per user; over the
-limit the API answers 429 `{"code":"rate_limited"}` with `Retry-After`.
-Name-only searches (`contents=0`) are not limited.
 
 ## Editor
 
 Set `KYDRIVE_EDITOR_URL` to the browser-visible HTTPS Euro-Office origin and `KYDRIVE_EDITOR_SECRET` to the same JWT secret supplied to Euro-Office. `KYDRIVE_EDITOR_DRIVE_URL` defaults to `KY_APP_URL`; the editor must resolve and reach it for authorized downloads and signed callbacks. Optional `KYDRIVE_EDITOR_INTERNAL_URL` changes server-to-editor transport, while output URLs must still name the configured public origin. No redirects are followed. HTTP origins are accepted only with `KY_ENV=development` for local testing.
 
-DOCX/ODT/TXT use the document editor; XLSX/ODS/CSV use the spreadsheet editor; PPTX/ODP use the presentation editor; PDFs open in the PDF editor from the file menu. Other files open in quick look or download. Browser configuration, callbacks and commands use HS256 JWT. The download URL names one editor session and carries no credential: Euro-Office must sign the request with the shared secret for that exact URL, and the session must be unrevoked, unexpired and backed by current membership. The signed browser configuration expires after 10 minutes. A force-saved document keeps its key while it stays open, so later co-editors join it. Saved output is restricted to the editor origin's `/cache/` paths, capped at 128 MiB and committed as an immutable version. Stale saves fail with a conflict; replayed identical output is acknowledged without another version. Force-save sequences use a persisted revision pointer.
+DOCX/ODT/TXT use the document editor; XLSX/ODS/CSV use the spreadsheet editor; PPTX/ODP use the presentation editor; PDFs open in the PDF editor from the file menu. Other files download. Browser configuration, callbacks and commands use HS256 JWT. The download URL names one editor session and carries no credential: Euro-Office must sign the request with the shared secret for that exact URL, and the session must be unrevoked, unexpired and backed by current membership. The signed browser configuration expires after 10 minutes. A force-saved document keeps its key while it stays open, so later co-editors join it. Saved output is restricted to the editor origin's `/cache/` paths, capped at 128 MiB and committed as an immutable version. Stale saves fail with a conflict; replayed identical output is acknowledged without another version. Force-save sequences use a persisted revision pointer.
 
 Password change or reset, sign-out, deactivation, deletion, membership loss, permission downgrade, trash and session expiry queue durable revocations; an account revocation also gives the affected files a new document key. Expiry waits until Euro-Office closes the document (at most 7 days past expiry), so a connected editor is not dropped mid-edit. The worker scans every two seconds and retries failed Euro-Office `drop` commands with backoff up to an hour. The administration UI shows pending commands. Revoked users lose online editing and file access; plaintext already delivered to a browser cannot be recalled. Euro-Office processes plaintext. This is not CryptPad-style client-side encryption.
 

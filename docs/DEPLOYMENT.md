@@ -43,7 +43,7 @@ The root Compose package serves KyDrive only. It binds HTTP to loopback for the 
 
 ### Moving to PostgreSQL
 
-`migrate-postgres` copies a single-tenant SQLite install into an empty PostgreSQL database, in the tenancy the database records (a restored multi-tenant capsule becomes a multi-tenant database: RESTORE.md). **Not for production yet:** on single-tenant PostgreSQL, KyDrive's own backups and content search do not run until later releases. Move a test install, or one you back up yourself (`pg_dump` plus the data directory).
+`migrate-postgres` copies a single-tenant SQLite install into an empty PostgreSQL database, in the tenancy the database records (a restored multi-tenant capsule becomes a multi-tenant database: RESTORE.md). **Not for production yet:** on single-tenant PostgreSQL, KyDrive's own backups do not run until later releases. Move a test install, or one you back up yourself (`pg_dump` plus the data directory).
 
 1. Back up, then stop the server and keep its volumes: `docker compose stop app`. The command refuses while a server holds the SQLite database. Servers from this release on hold a lock on it; stop older ones yourself.
 2. Create an empty PostgreSQL database owned by the account KyDrive will use. Put its DSN in a private file, never on a command line: `(umask 077; echo 'KY_MIGRATE_POSTGRES_DSN=postgres://kydrive:<password>@<host>:5432/kydrive?sslmode=verify-full' > migration.env)`. Use `sslmode=verify-full` for a database on another host.
@@ -56,7 +56,7 @@ The root Compose package serves KyDrive only. It binds HTTP to loopback for the 
    ```
 
    The command copies a private snapshot of the database, brought to this release's schema, in one transaction. It then compares every table's row count and content with the snapshot before it commits; `-check` does all of this, then rolls the copied rows back. It leaves KyDrive's schema in the database, with the few rows a first start writes (such as the key check and the tenancy setting); the real run replaces those. Drop the database if you abandon the move. It prints the rows copied per table. It refuses, keeping no rows, a target that holds data or tables KyDrive does not know, a source table it does not know, a different encryption key, and a value PostgreSQL would read differently (a boolean that is not 0 or 1, a malformed time). Times keep microseconds. The snapshot sits in a private `.postgres-migration-*` directory beside the database and is removed when the command ends; after a killed run, remove it by hand.
-4. Switch the install over: add a Compose overlay that sets `KY_DB_DRIVER: postgres` and `KY_DB_DSN: ${KY_DB_DSN}` for `app` (the base file pins SQLite), and put `KY_DB_DSN` in `.env`. Keep the same encryption key (`KY_ENCRYPTION_KEY` or `data/encryption.key`) and the data volume: files, the identity key and the search index stay there. Delete `migration.env`, then `docker compose up -d`.
+4. Switch the install over: add a Compose overlay that sets `KY_DB_DRIVER: postgres` and `KY_DB_DSN: ${KY_DB_DSN}` for `app` (the base file pins SQLite), and put `KY_DB_DSN` in `.env`. Keep the same encryption key (`KY_ENCRYPTION_KEY` or `data/encryption.key`) and the data volume: files and the identity key stay there. Delete `migration.env`, then `docker compose up -d`.
 
 The command never writes the SQLite database or your settings. Until PostgreSQL has taken writes, going back is starting the SQLite install again; after that, going back loses those writes.
 
@@ -98,7 +98,7 @@ Before bootstrap, a multi-mode PostgreSQL process compares its effective configu
 `replica_config_fingerprint` row. It records HMAC-SHA256 checks under the retained deployment
 key, with a product and field label; raw values never enter the record. Fields cover the
 session/cookie, CAPTCHA, provisioning and KyIdentity settings, KyPost pairing, Euro-Office
-origins/secret, limits/search, backup schedule/private-recovery policy and tenancy/staff
+origins/secret, limits, backup schedule/private-recovery policy and tenancy/staff
 identity. Device identity and KyPost checks cover key/secret bytes, not host-specific file
 paths. `SESSION_TTL` is an internal fixed field, not an environment option.
 
@@ -127,7 +127,7 @@ backup/restore or remove any other R3/R4/hosted qualification gate.
 
 In multi mode on PostgreSQL, replicas coordinate through two session locks. The replica
 holding `scheduled-worker` runs every background job (editor revocations, retention and
-purge, suite groups, the org poll, blob sealing, expired-row cleanup, the search indexer and
+purge, suite groups, the org poll, blob sealing, expired-row cleanup and
 the backup schedule); the others retry every 10 seconds, and a new holder waits 3 seconds
 before starting so a worker that lost its session has stopped its jobs. Scheduled, manual
 and CLI (`deposit`) backups each take `backup-run`; a second one anywhere is refused as
@@ -143,7 +143,7 @@ and acceptance gates all remain.
 
 Release builds still refuse `KYDRIVE_TENANCY=multi`. An explicit `kye2e` build accepts only
 an HTTPS KyIdentity issuer under `.test`; it is for isolated suite fixtures, not deployment.
-Single-tenant installs keep their existing filesystem storage and local SQLite search index.
+Single-tenant installs keep their existing filesystem storage.
 
 A hosted fixture requires retained external keys (as described above), PostgreSQL, and:
 
@@ -163,23 +163,17 @@ logged. Single mode refuses hosted settings, and the old `KY_REGION` name is ref
 Replicas share the endpoint, bucket, region, addressing mode, key prefix and sorted cell list in the
 configuration fingerprint; credential rotation does not change the destination identity.
 
-Every object is under `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` (owner, 2026-11-28: one bucket per cell can serve every suite app; a KyDrive purge, list or GC never addresses keys outside the prefix, `TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`; no live hosted install existed, so no object moved): `blobs/`, `staging/`, `view/`,
-`thumbs/`, `text/` or `search/`. The home is fixed after KyIdentity assigns it. The replica configuration check must approve the cell list before activation; a refused
+Every object is under `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` (owner, 2026-11-28: one bucket per cell can serve every suite app; a KyDrive purge, list or GC never addresses keys outside the prefix, `TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`; no live hosted install existed, so no object moved): `blobs/`, `staging/` or `view/`. The home is fixed after KyIdentity assigns it. The replica configuration check must approve the cell list before activation; a refused
 startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost
 peer resolves only through that org's `home_region`. Configure a bucket lifecycle rule to
 abort incomplete multipart uploads left by a killed process.
 
-The hosted search index has a 32 MiB per-org in-memory SQLite limit. The complete snapshot,
-including prefix vocabulary, is AEAD sealed under an org subkey and bound to the org, object
-UUID and monotonically committed version. PostgreSQL holds the queue and current pointer;
-replicas cache at most 64 MiB of ciphertext and open at most four private RAM copies at a
-time. The elected worker rewrites a snapshot per batch, then commits the pointer by CAS.
-Erasure removes its queue/pointer and recursively removes the org prefix; failed cleanup
+Erasure recursively removes the org prefix; failed cleanup
 retries from the tombstone. Erasure requires bucket version-list/delete permissions and removes accessible versions
 and delete markers. Provider-managed backups need their own retention policy and become
 unreadable when the org key is destroyed.
 
-Provider durability/read-after-write, cold-fetch and rewrite costs, large-org indexing,
+Provider durability/read-after-write, cold-fetch costs,
 restore against object storage, real desktop clients and hosted Office remain unqualified.
 The existing single-tenant Restic bulk workflow is not a backup of hosted S3 objects.

@@ -11,7 +11,7 @@ Deployment options include a single `linux/amd64` Docker container (for a NAS or
 
 ## Scope
 
-Single-instance SQLite and filesystem storage. No SMB endpoint, released desktop app (in development, see Linked computers), guest editing, automatic version deletion unless a workspace retention policy is enabled, or HA. Interrupted unpublished uploads leave unreferenced blobs until the hourly sweep removes them; abandoned resumable uploads keep their sealed staging under `<data>/staging` for 24 hours. Filename search decrypts names per request (about 0.2 s per 50 000 names on the reference host). Search also matches whole words in the current version of Office, OpenDocument, text and (with Euro-Office) PDF files, a few seconds after they change, the start of a word with `*` after 3 or more letters (`conf*`, up to the 100 commonest words) and exact phrases in quotes (`"site report"`, checked in the best 200 matches); `KYDRIVE_CONTENT_SEARCH=off` turns that off. Search covers the user's workspaces and the live items in their Shared with me list, checked on every search, so a revoked share drops out at once. Results can be narrowed to one type (folders, documents, spreadsheets, presentations, PDFs, images, videos, audio or archives), read from the name's extension; a type alone lists every item of that type. Its index holds keyed hashes of words, not words, plus a sealed list of the indexed words for prefixes, and is in no backup: it is rebuilt after a restore, and it reveals to someone holding the disk which files share words and how often words occur ([Encryption at rest](docs/RECOVERY-AND-ENCRYPTION.md#encryption-at-rest)). A download or preview is cut off only if it stalls for `KY_WRITE_TIMEOUT`, and completing a resumable upload is not bounded by the timeouts; one single-request upload must finish within `KY_READ_TIMEOUT` (at most 15m). An acknowledged save refers to durably flushed bytes plus a committed database revision.
+Single-instance SQLite and filesystem storage. No SMB endpoint, released desktop app (in development, see Linked computers), guest editing, automatic version deletion unless a workspace retention policy is enabled, or HA. Interrupted unpublished uploads leave unreferenced blobs until the hourly sweep removes them; abandoned resumable uploads keep their sealed staging under `<data>/staging` for 24 hours. KyDrive has no server search, thumbnails, previews or leaver handover (whole-drive E2E 1A, 2A, 14A): each client searches and previews what it holds. A download is cut off only if it stalls for `KY_WRITE_TIMEOUT`, and completing a resumable upload is not bounded by the timeouts; one single-request upload must finish within `KY_READ_TIMEOUT` (at most 15m). An acknowledged save refers to durably flushed bytes plus a committed database revision.
 
 KyDrive inherits the MIT-licensed server base. Euro-Office is a separate AGPLv3 service; Restic is BSD-2-Clause. Keep each dependency's license and source obligations with its distribution.
 
@@ -19,9 +19,9 @@ When a directory user is also named `admin`, reserve a distinct name for the loc
 
 ## What it can do
 
-- Upload, organize, share and version files in permissioned workspaces, and find them by name or by the words in them.
+- Upload, organize, share and version files in permissioned workspaces.
 - Link compatible desktop sync clients.
-- Configure optional Euro-Office editing and document previews.
+- Configure optional Euro-Office editing.
 - Recover both sealed metadata and the bound bulk-file snapshot; restored clients sign in and receive new access credentials ([restore runbook](docs/RESTORE.md)).
 
 ## License
@@ -38,7 +38,7 @@ Euro-Office can also run on Docker with the optional [production editor Compose 
 - [Deployment](docs/DEPLOYMENT.md) — NAS package, Kubernetes rendering. <a id="nas-package"></a><a id="upgrading"></a><a id="kubernetes-rendering"></a>
 - [Standalone installation](INSTALL.md) — Quick-start Compose setup and operator checklist.
 - [Permissions](docs/PERMISSIONS.md) — Identity and permissions, Sharing, Leavers, Retention and permanent delete. <a id="identity-and-permissions"></a><a id="sharing"></a><a id="leavers"></a><a id="retention-and-permanent-delete"></a>
-- [Clients and editor](docs/CLIENTS-AND-EDITOR.md) — Previews, Linked computers, Editor. <a id="previews"></a><a id="linked-computers"></a><a id="editor"></a>
+- [Clients and editor](docs/CLIENTS-AND-EDITOR.md) — Linked computers, Editor. <a id="linked-computers"></a><a id="editor"></a>
 - [Recovery and encryption](docs/RECOVERY-AND-ENCRYPTION.md) — Encryption at rest, Recovery. <a id="encryption-at-rest"></a><a id="recovery"></a>
 - [Restore runbook](docs/RESTORE.md) — Restore sealed metadata capsules and bound Restic bulk snapshots.
 - [Verifying releases](docs/VERIFYING-RELEASES.md) — Check a release image's signature and source commit, and rebuild its binary to the same bytes.

@@ -115,7 +115,7 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 | CSRF | Token is `HMAC-SHA256(session secret, "ky-csrf:" + session token)`, recomputed on each check, so a planted cookie is worthless; `TestCSRFTokenIsBoundToTheSession`, `TestCrossSiteWritesAreRefused` | `internal/auth/session.go` (`ValidateCSRF`), `internal/api/hardening_test.go` |
 | Cross-origin data theft | CORS reflects only the configured origin; `TestCORSNeverGrantsAnotherOrigin` walks the source | `internal/api/server.go`, `internal/api/browser_origin_test.go` |
 | Broken access control | Admin routes wrapped in `requireAdmin` and pinned by `TestPrivilegedEndpointsRequireAdmin`; drive operations authorize against live grants | `internal/api/server.go`, `internal/api/authz_test.go`, `internal/drive` |
-| Stored XSS through uploaded files | Downloads are `attachment`; previews carry a sandbox CSP; the app CSP has `script-src 'self'` and `frame-ancestors 'none'`; no `dangerouslySetInnerHTML` in `web/src` | `internal/api/drive_handlers.go`, `internal/api/drive_preview.go`, `internal/api/server.go` |
+| Stored XSS through uploaded files | Downloads are `attachment`; the app CSP has `script-src 'self'` and `frame-ancestors 'none'`; no `dangerouslySetInnerHTML` in `web/src` | `internal/api/drive_handlers.go`, `internal/api/server.go` |
 | Path traversal | Disk paths are generated blob IDs, never user filenames | `internal/drive` |
 | SQL injection | `database/sql` with parameters; formatted statements are the PostgreSQL migration lock, built from a constant, and `migrate-postgres`, whose table and column names come from `migrationTables` and the database catalogue and are quoted | `internal/store/migrations/migrations.go`, `internal/store/migrate_postgres.go` |
 | Session outliving its identity-provider login | Back-channel logout token verified (signature, issuer, audience, expiry, `iat`, logout event, no nonce, `logout+jwt` when typed) before ending every session of its `sid`, or of its subject issued before it; the `sid` or the subject's cutoff is fenced so an in-flight callback cannot revive it; editor sessions record the login that opened them and are revoked with it even after its browser session expired; SSO sessions, MFA challenges and editor sessions from before the upgrade, which carry no such binding, are ended once by the migration | `internal/sso/backchannel.go`, `internal/store/sqlstore.go`, `internal/drive/sessions.go`, `TestVerifyLogoutToken`, `TestBackchannelLogoutEndsTheSSOLogin`, `TestBackchannelLogoutRevokesEditorsOfPrunedSessions`, `TestBackchannelMigrationEndsUnboundSSOLogins`, `TestLoginSchemaRevokesUnboundDirectoryEditors` |
@@ -134,7 +134,7 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
   screen warn.
 - **Not end-to-end.** The server, its operator and Euro-Office read plaintext. Workspace, group and
   service-token names are stored in plaintext; backups taken before name encryption hold plaintext
-  names; the content search index reveals word-frequency and shared-word patterns.
+  names.
 - **Rate limits, proof-of-work spent salts and device nonces are process-local** (single-instance
   server); a restart forgets nonces, which the five-minute date window bounds.
 - **Linking is trust on first use:** whoever redeems the two-minute code enrols the key. Signing stops a stolen token, not an interceptor reading or

@@ -4,7 +4,6 @@ import type { SuiteApp } from './components/AppHeader';
 import { Drive } from './pages/Drive';
 import type { Workspace } from './pages/Drive';
 import { SharedView } from './pages/drive/SharedView';
-import type { Place } from './pages/drive/SharedView';
 import { SHARED_WITH_ME, change, ownFilesRefused, editorURL, list, workspace } from './pages/drive/client';
 import { openPendingLink, opensLinkInEditor, takeLinkFromURL } from './pages/drive/links';
 import { Login } from './pages/Login';
@@ -12,7 +11,7 @@ import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
 
 import { Settings } from './pages/Settings';
-import { AdminActivity, AdminLeavers, AdminWorkspaces } from './pages/Admin';
+import { AdminActivity, AdminWorkspaces } from './pages/Admin';
 import { PersonalSettings, SETTINGS_SECTIONS } from './pages/PersonalSettings';
 import { LinkDevice, hasLinkRequest, takeLinkRequestFromURL } from './pages/LinkDevice';
 import { Picker, hasPickRequest, takePickRequestFromURL } from './pages/Picker';
@@ -25,7 +24,7 @@ import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { Alert } from './components/Alert';
 
-const ADMIN_TABS = ['workspaces', 'activity', 'leavers', 'backup', 'server-settings'];
+const ADMIN_TABS = ['workspaces', 'activity', 'backup', 'server-settings'];
 const SETTINGS_TABS = SETTINGS_SECTIONS.map(s => `settings/${s.id}`);
 // Pages that became Settings sections keep their old addresses.
 const MOVED: Record<string, string> = { settings: 'settings/account', account: 'settings/account', appearance: 'settings/appearance' };
@@ -47,8 +46,6 @@ export const App: React.FC = () => {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
   // A shared folder a search result opens; dropped when the user goes anywhere else.
-  const [sharedStart, setSharedStart] = useState<Place | null>(null);
-  useEffect(() => { if (selectedWorkspace !== SHARED_WITH_ME) setSharedStart(null); }, [selectedWorkspace]);
   const [chosenTab, setChosenTab] = useState<string | null>(hashTab);
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
   const [openInNewTab, setOpenInNewTab] = useState(true);
@@ -228,11 +225,10 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
-      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} start={sharedStart} /> : <Drive apps={apps} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} onOpenShared={p => { setSharedStart(p); setSelectedWorkspace(SHARED_WITH_ME); }} />)}
+      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive apps={apps} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} />)}
 
       {activeTab === 'workspaces' && <AdminWorkspaces workspaces={workspaces} onWorkspacesChange={setWorkspaces} onOpen={openWorkspace} />}
       {activeTab === 'activity' && <AdminActivity />}
-      {activeTab === 'leavers' && <AdminLeavers workspaces={workspaces} />}
       {activeTab === 'backup' && <Backup />}
       {activeTab === 'server-settings' && <Settings settings={settings} onOpenAppearance={() => go('settings/appearance')} />}
       {activeTab.startsWith('settings/') && <PersonalSettings section={activeTab.slice('settings/'.length)} user={user}

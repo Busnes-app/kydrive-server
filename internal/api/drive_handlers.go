@@ -58,7 +58,6 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/folders", s.requireAuthenticated(s.driveAddFolder))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/files", s.requireAuthenticated(s.driveFiles))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/uploads", s.requireAuthenticated(s.driveUpload))
-	s.mux.HandleFunc("GET /api/drive/search", s.requireAuthenticated(s.driveSearch))
 	s.shareRoutes()
 	s.changeRoutes()
 	s.guestRoutes()
@@ -73,8 +72,6 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("DELETE /api/drive/upload-sessions/{sid}", s.requireAuthenticated(s.driveCancelUpload))
 	s.mux.HandleFunc("GET /api/drive/files/{id}", s.requireAuthenticated(s.driveFileInfo))
 	s.mux.HandleFunc("GET /api/drive/files/{id}/download", s.requireAuthenticated(s.driveDownload))
-	s.mux.HandleFunc("GET /api/drive/files/{id}/preview", s.requireAuthenticated(s.drivePreview))
-	s.mux.HandleFunc("GET /api/drive/files/{id}/thumbnail", s.requireAuthenticated(s.driveThumbnail))
 	s.mux.HandleFunc("GET /api/drive/files/{id}/versions", s.requireAuthenticated(s.driveVersions))
 	s.mux.HandleFunc("PUT /api/drive/files/{id}/trash", s.requireAuthenticated(s.driveTrash))
 	s.mux.HandleFunc("POST /api/drive/files/{id}/restore", s.requireAuthenticated(s.driveRestore))
@@ -88,12 +85,9 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("PUT /api/drive/workspaces/{id}/retention", s.singleTenantAdmin(s.driveRetention))
 	s.mux.HandleFunc("GET /api/drive/trash-retention", s.platformAdmin(s.driveTrashRetention))
 	s.mux.HandleFunc("PUT /api/drive/trash-retention", s.platformAdmin(s.driveTrashRetention))
-	s.mux.HandleFunc("GET /api/drive/leavers", s.orgAdmin(s.driveLeavers))
-	s.mux.HandleFunc("POST /api/drive/leavers/{workspace}/handover", s.orgAdmin(s.driveHandover))
 	s.mux.HandleFunc("POST /api/drive/files/{id}/editor", s.requireAuthenticated(s.driveEditor))
 	// Only editor-scoped credentials reach these routes; browser sessions grant no access here.
 	s.mux.HandleFunc("GET /api/editor/download/{id}", s.editorDownload)
-	s.mux.HandleFunc("GET /api/editor/convert/{ticket}", s.editorConvertSource)
 	s.mux.HandleFunc("POST /api/editor/callback", s.editorCallback)
 	s.mux.HandleFunc("GET /livez", s.handleLivez)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -340,40 +334,6 @@ func (s *Server) driveFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, 200, out)
-}
-
-// driveSearch matches names and, unless content search is off or contents=0, file contents.
-// contents reports whether contents were searched and how many of the caller's files are not
-// yet indexed.
-func (s *Server) driveSearch(w http.ResponseWriter, r *http.Request) {
-	user := s.driveUser(r).ID
-	q, typ := r.URL.Query().Get("q"), r.URL.Query().Get("type")
-	if !drive.ValidType(typ) {
-		s.writeJSON(w, 400, map[string]string{"error": "Unknown file type", "code": "bad_type"})
-		return
-	}
-	var m drive.ContentMatcher
-	cm := s.matcher()
-	if cm != nil && r.URL.Query().Get("contents") != "0" && strings.TrimSpace(q) != "" {
-		m = cm
-		if wait := s.searchWait(user); wait > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(wait))
-			s.writeJSON(w, 429, map[string]string{"error": "Too many searches. Try again in a few minutes.", "code": "rate_limited"})
-			return
-		}
-	}
-	hits, truncated, err := s.store.Drive().SearchContent(r.Context(), user, q, typ, 200, m, true)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	contents := map[string]any{"searched": m != nil, "pending": 0, "unverified": 0, "expanded_truncated": false}
-	var snip *contentMatcher
-	if m != nil {
-		snip = cm
-		contents["pending"], contents["unverified"], contents["expanded_truncated"] = cm.pending, cm.unverified, cm.capped
-	}
-	s.writeJSON(w, 200, map[string]any{"results": s.withSnippets(r.Context(), user, hits, snip, snippetCount), "truncated": truncated, "contents": contents})
 }
 
 // blobRoot is the store of file contents. Every other store is named the same way, so the
@@ -925,62 +885,4 @@ func (s *Server) driveRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, 200, map[string]bool{"applied": true})
-}
-
-// driveLeavers lists leavers' workspaces by size and count, never by content, and the colleagues
-// who can receive one. Dedicated installer administrators hold no personal files.
-func (s *Server) driveLeavers(w http.ResponseWriter, r *http.Request) {
-	user := s.driveUser(r).ID
-	leavers, err := s.store.Drive().Leavers(r.Context(), user)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	all, err := s.store.Drive().Colleagues(r.Context(), user)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	colleagues := []drive.Colleague{}
-	for _, c := range all {
-		dedicated, err := s.store.InstallerAdministrator(r.Context(), c.ID)
-		if err != nil {
-			s.driveError(w, err)
-			return
-		}
-		if !dedicated {
-			colleagues = append(colleagues, c)
-		}
-	}
-	s.writeJSON(w, 200, map[string]any{"leavers": leavers, "colleagues": colleagues})
-}
-func (s *Server) driveHandover(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Workspace string `json:"workspace"`
-		User      string `json:"user"`
-	}
-	if decodeDrive(r, &in) != nil {
-		s.driveError(w, drive.ErrInvalid)
-		return
-	}
-	if in.User != "" {
-		dedicated, err := s.store.InstallerAdministrator(r.Context(), in.User)
-		if err == nil && dedicated {
-			err = drive.ErrDenied
-		}
-		if err != nil {
-			s.driveError(w, err)
-			return
-		}
-	}
-	folder, err := s.store.Drive().Handover(r.Context(), s.driveUser(r).ID, r.PathValue("workspace"), drive.Target{Workspace: in.Workspace, User: in.User})
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
-		s.driveError(w, err)
-		return
-	}
-	s.writeJSON(w, 200, map[string]string{"folder": folder})
 }

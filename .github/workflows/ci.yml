@@ -141,8 +141,6 @@ jobs:
           done
           sha256sum "$RUNNER_TEMP/a/kydrive-server" "$RUNNER_TEMP/elsewhere/b/kydrive-server"
           cmp "$RUNNER_TEMP/a/kydrive-server" "$RUNNER_TEMP/elsewhere/b/kydrive-server"
-      # Timing bounds skip under -race; run them once in a normal build.
-      - run: go test -count=1 -run 'TestSearchScale' ./internal/drive/
       - run: test -z "$(gofmt -l $(git ls-files '*.go'))" && go mod verify
       - run: go mod tidy && git diff --exit-code go.mod go.sum
       - run: go build -o .browser/server ./cmd/server && cd web && npx playwright install --with-deps chromium && npm run test:browser

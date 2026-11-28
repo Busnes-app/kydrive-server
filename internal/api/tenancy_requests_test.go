@@ -3,8 +3,6 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
-	"image"
-	"image/png"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -54,17 +52,6 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 	// Retain an actual older revision. Purge and restore would both be valid for B.
 	upload := "/api/drive/workspaces/" + b["workspace"] + "/uploads"
 	requireStatus(t, send(t, m.srv, "POST", upload+"?name=plan.txt&file="+b["file"]+"&revision=1", "revised plan", m.session["b1"], ""), 201)
-	var img bytes.Buffer
-	if err := png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
-		t.Fatal(err)
-	}
-	uploaded := send(t, m.srv, "POST", upload+"?name=sketch.png&revision=0", img.String(), m.session["b1"], "")
-	requireStatus(t, uploaded, 201)
-	var sketch drive.File
-	if err := json.Unmarshal(uploaded.Body.Bytes(), &sketch); err != nil {
-		t.Fatal(err)
-	}
-	requireStatus(t, m.call("b1", "", "GET", "/api/drive/files/"+sketch.ID+"/thumbnail"), 200)
 
 	trash, err := d.AddFolder(ctx, "b1", b["workspace"], "", "Old plans")
 	if err != nil {
@@ -110,8 +97,6 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 		{"PUT", af + "/shares", `{"principal_kind":"user","principal_id":"ID","role":"reader"}`, "b2"},
 		{"PUT", af + "/shares", `{"principal_kind":"group","principal_id":"ID","role":"reader"}`, b["group"]},
 		{"POST", "/api/drive/links/open", `{"token":"ID"}`, b["linkToken"]},
-		{"GET", "/api/drive/files/ID/preview", "", b["file"]},
-		{"GET", "/api/drive/files/ID/thumbnail", "", sketch.ID},
 		{"POST", "/api/drive/files/ID/editor", "{}", b["file"]},
 	}
 	for _, kind := range []string{"file", "folder"} {
@@ -193,45 +178,6 @@ func TestCrossOrgResumableUpload(t *testing.T) {
 	requireStatus(t, got, 200)
 	if got.Body.String() != "onetwo" {
 		t.Fatal("staged bytes changed")
-	}
-}
-
-func TestCrossOrgSearch(t *testing.T) {
-	t.Setenv("KYDRIVE_CONTENT_SEARCH", "true")
-	m := setupMultiServer(t)
-	upload := "/api/drive/workspaces/" + m.ids["org-b"]["workspace"] + "/uploads?name=ledgercanary.txt&revision=0"
-	out := send(t, m.srv, "POST", upload, "quartzcanary", m.session["b1"], "")
-	requireStatus(t, out, 201)
-	var f drive.File
-	if err := json.Unmarshal(out.Body.Bytes(), &f); err != nil || f.ID == "" {
-		t.Fatalf("upload: %s (%v)", out.Body, err)
-	}
-	type query struct{ term, options string }
-	queries := []query{{"ledgercanary", "&contents=0"}}
-	// Content search is off on a multi-tenant install until its index is per org (D14).
-	if body := m.call("b1", "", "GET", "/api/drive/search?q=quartzcanary").Body.String(); !strings.Contains(body, `"searched":false`) || strings.Contains(body, f.ID) {
-		t.Fatalf("multi-tenant content search ran: %s", body)
-	}
-	before := m.orgBState(t)
-	for _, q := range queries {
-		search := func(user, query string) *httptest.ResponseRecorder {
-			return m.call(user, "", "GET", "/api/drive/search?q="+query+q.options)
-		}
-		control := search("b1", q.term)
-		requireStatus(t, control, 200)
-		if !strings.Contains(control.Body.String(), f.ID) {
-			t.Fatalf("owner search %s: %s", q.term, control.Body)
-		}
-		missing := search("a1", "absentcanary")
-		requireStatus(t, missing, 200)
-		var empty searchResponse
-		if err := json.Unmarshal(missing.Body.Bytes(), &empty); err != nil || len(empty.Results) != 0 {
-			t.Fatalf("expected empty search: %s", missing.Body)
-		}
-		sameOrgResponse(t, search("a1", q.term), missing)
-	}
-	if m.orgBState(t) != before {
-		t.Fatal("search changed org B")
 	}
 }
 

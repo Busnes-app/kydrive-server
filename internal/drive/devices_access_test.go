@@ -20,7 +20,7 @@ var (
 		"AddFolder", "AppendUpload", "Authorize", "AuthorizeItem", "CancelUpload", "Changes", "Children", "CompleteUpload",
 		"CopyFile", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath", "Folders",
 		"GuestLinks", "Grants", "Links", "Lookup", "MoveFile", "MoveFolder", "People", "Publish", "PurgeFile",
-		"PurgeFolder", "PurgeVersion", "RestoreVersion", "Search", "SearchContent", "SearchFolder", "SearchFolderContent", "SetFolderTrash", "SetFolderTrashSince", "SetTrash", "SharedWithMe",
+		"PurgeFolder", "PurgeVersion", "RestoreVersion", "SetFolderTrash", "SetFolderTrashSince", "SetTrash", "SharedWithMe",
 		"Shares", "Snapshot", "StartUpload", "UnlinkDevice", "Upload", "Versions", "Workspaces",
 		// Device-only vault routes. Membership writes also verify the vault manager's signature.
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey",
@@ -30,7 +30,7 @@ var (
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
 		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateLink",
-		"CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "Handover", "OpenLink", "Quota",
+		"CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "OpenLink", "Quota",
 		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
 		"SetPeerSetting", "Share", "Unshare", "RecordPicks", "SetPeerGuestSetting",
 		"ViewCopy", "CloseViewCopy",
@@ -39,10 +39,10 @@ var (
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
 		"ConfigureCells", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
-		"ObjectPrefix", "OrgHomeRegion", "OrgKeys", "PublishSearch", "SearchDue", "SearchEnqueue", "SearchPointer", "SetOrgPurger", "StorageOrgs",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor", "Colleagues",
+		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor",
 		"DeferRevocation", "DeletedWorkspaces", "DeviceUser", "Devices", "EditorDownload", "ExpireUploads", "GuestFile", "GuestUpload",
-		"GuestView", "IndexChanges", "IndexFile", "IndexFiles", "Leavers", "MarkDropped", "OperatorHandover", "OperatorLeavers", "PendingRevocations",
+		"GuestView", "MarkDropped", "PendingRevocations",
 		"PruneChanges", "PruneDevices", "PublishEditor", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors", "RevokeUserEditorsBefore", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// KyPost's signed routes and ticket uploads.
@@ -172,19 +172,11 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		"SetRetention":        func(c context.Context) error { return d.SetRetention(c, "admin", w.ID, 30, 0) },
 		"RecordPicks":         func(c context.Context) error { return d.RecordPicks(c, "worker", []string{f.ID}) },
 		"SetPeerGuestSetting": func(c context.Context) error { return d.SetPeerGuestSetting(c, "worker", true) },
-		// Handover needs a leaver; the device refusal comes first, so no success case.
-		"Handover": nil,
 	}
 	for _, name := range deviceRefused {
 		call, ok := calls[name]
 		if !ok {
 			t.Errorf("%s has no refusal case", name)
-			continue
-		}
-		if call == nil {
-			if _, err := d.Handover(device, "admin", w.ID, drive.Target{Workspace: w.ID}); !errors.Is(err, drive.ErrDenied) {
-				t.Errorf("Handover by a device: %v", err)
-			}
 			continue
 		}
 		if err := call(device); !errors.Is(err, drive.ErrDenied) {

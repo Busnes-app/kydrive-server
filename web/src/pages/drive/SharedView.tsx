@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { bytes, change, editorURL, file, folder, hasEditor, list, opensInEditor, record, response, sharedItem } from './client';
-import { QuickLook } from './QuickLook';
 import { FileIcon, FolderIcon, iconFor } from './FileIcon';
 import { MoveDialog } from './MoveDialog';
 import type { Item } from './MoveDialog';
@@ -8,7 +7,7 @@ import { UploadList, useUploads } from './Uploads';
 import type { Choice } from './Uploads';
 import { documentKinds, extensions } from '../Drive';
 import type { DocumentKind } from '../Drive';
-import { ChevronRight, Download, ExternalLink, Eye, FolderOpen, FolderPlus, PenLine, Trash2, Upload, Users } from 'lucide-react';
+import { ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, PenLine, Trash2, Upload, Users } from 'lucide-react';
 import { Alert } from '../../components/Alert';
 import { Dialog, useConfirm } from '../../components/Dialog';
 import { Menu } from '../../components/Menu';
@@ -27,15 +26,13 @@ async function children(id: string): Promise<{ folders: Folder[]; files: DriveFi
 // into shared folders. The path starts at the shared item: nothing above it is visible. Inside a
 // folder shared as editor or manager it offers what that role allows there: upload, new folder,
 // new document, rename and move to trash. Resharing stays off for share holders.
-// start opens it at a shared folder (a search result) instead of the list.
-export function SharedView({ openInNewTab, start }: { openInNewTab: boolean; start?: Place | null }) {
+export function SharedView({ openInNewTab }: { openInNewTab: boolean }) {
   const target = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [items, setItems] = useState<SharedItem[]>([]);
-  const [path, setPath] = useState<Place[]>(start ? [start] : []);
+  const [path, setPath] = useState<Place[]>([]);
   // contents names the folder it was loaded for: rows of another folder are never shown or acted on.
   const [contents, setContents] = useState<{ of: string; folders: Folder[]; files: DriveFile[] }>({ of: '', folders: [], files: [] });
   const [error, setError] = useState('');
-  const [preview, setPreview] = useState<{ id: string; name: string } | null>(null);
   const [renaming, setRenaming] = useState<Item | null>(null);
   const [creating, setCreating] = useState<{ kind: DocumentKind | 'folder'; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -87,13 +84,12 @@ export function SharedView({ openInNewTab, start }: { openInNewTab: boolean; sta
     'separator',
     { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void trashing(name, trash) }] : [];
   const actions = (f: { id: string; name: string }, inside?: DriveFile): MenuEntry[] => [
-    { label: 'Preview', icon: <Eye size={16} />, onSelect: () => setPreview(f) },
     ...(hasEditor(f.name) ? [{ label: 'Open editor', icon: <ExternalLink size={16} />, href: editorURL(f), newTab: openInNewTab }] : []),
     { label: 'Download', icon: <Download size={16} />, href: `/api/drive/files/${f.id}/download` },
     ...(inside ? editing(inside.name, () => setRenaming({ kind: 'file', file: inside }), () => change(`/api/drive/files/${inside.id}/trash`, 'PUT', { revision: inside.revision, trashed: true })) : []),
   ];
   const fileRow = (f: { id: string; name: string; revision?: number }, detail: string, inside?: DriveFile) => <tr key={f.id}>
-    <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...target}>{f.name}</a> : <button className="drive-file-name btn-link" onClick={() => setPreview(f)}>{f.name}</button>}<span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td>
+    <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...target}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td>
     <td className="col-actions"><Menu label={`Actions for ${f.name}`} items={actions(f, inside)} /></td>
   </tr>;
   const folderRow = (id: string, name: string, detail: string, place: Omit<Place, 'id' | 'name'>, inside?: Folder) => <tr key={id}>
@@ -138,7 +134,6 @@ export function SharedView({ openInNewTab, start }: { openInNewTab: boolean; sta
       {error && <Alert>{error}</Alert>}
     </Dialog>}
     {renaming && at && <MoveDialog mode="rename" item={renaming} workspaceID={at.workspace} workspaces={[]} onClose={() => setRenaming(null)} onDone={() => { setRenaming(null); refresh(); }} />}
-    {preview && <QuickLook key={preview.id} file={preview} onClose={() => setPreview(null)} />}
     {confirmNode}
   </section>;
 }
