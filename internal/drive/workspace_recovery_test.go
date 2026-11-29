@@ -200,10 +200,10 @@ func TestPurgeDeletedWorkspaces(t *testing.T) {
 	must(drive.ExecSQL(ctx, d, `UPDATE drive_workspaces SET deleted_at=? WHERE id=?`, at.Add(-91*24*time.Hour).UTC().Format(time.RFC3339Nano), w.ID))
 	purged, err := d.PurgeDeletedWorkspaces(ctx, at, 90)
 	must(err)
-	if len(purged) != 1 || purged[0] != soloBlob {
+	if len(purged) != 1 || purged[0] != (drive.OrgBlob{Org: drive.DefaultOrg, ID: soloBlob}) {
 		t.Fatalf("unreferenced blobs %v, want [%s]", purged, soloBlob)
 	}
-	must(drive.RemoveBlobs(objects.Dir(blobs), purged))
+	must(drive.RemoveOrgBlobs(objects.Dir(blobs), purged))
 	if _, err := os.Stat(filepath.Join(blobs, soloBlob)); !os.IsNotExist(err) {
 		t.Fatalf("solo blob kept: %v", err)
 	}
