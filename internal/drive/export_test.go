@@ -371,3 +371,8 @@ func SetCompletionBudget(budget time.Duration) (restore func()) {
 	completionBudget = func(int64) time.Duration { return budget }
 	return func() { completionBudget = old }
 }
+
+// FillRecoveryEras runs schema 40's fill of the recovery chain's columns again.
+func FillRecoveryEras(ctx context.Context, s *Store) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return fillRecoveryEras(ctx, tx) })
+}

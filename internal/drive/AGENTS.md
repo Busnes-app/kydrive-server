@@ -85,6 +85,10 @@ Own drive schema and domain operations over the application's database and blob 
   key row, with only the newest row holding the opaque copy. A recovery-signed replacement
   updates the user key in the same transaction. Vault records and revisions need a signer
   key the log pins, apart from a member's own `rekey`.
+- Schema 40 (DB-M2, `vault_recovery.go`) adds each recovery row's `key_fingerprint` (indexed, for
+  era-scoped history reads from a pin) and `chain_bytes`, the chain's running total, which caps it
+  at `MaxRecoveryChainBytes`; `fillRecoveryEras` fills existing rows in the version's transaction.
+  History reads are pages of `RecoveryPage`.
 - Schema 37 (whole-drive E2E decision 11A) charges each vault to a workspace quota: the
   founder's My files, recorded at create (`vaultWorkspace` fills older rows). When that
   workspace is gone, or a legacy founder has no active account, `vaultWorkspace` charges a
@@ -96,7 +100,7 @@ Own drive schema and domain operations over the application's database and blob 
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
-- Completion admission (`admission.go`, Daybreak DB-H3, drive schema 40): `CompleteUpload` and
+- Completion admission (`admission.go`, Daybreak DB-H3, drive schema 41): `CompleteUpload` and
   `CompleteVaultUpload` wait for a lease in `drive_completions`, shared by every replica (a
   PostgreSQL advisory lock per cell serializes the grant). `Admission` caps leases per cell
   (`home_region` of the org; '' single-tenant) and per org, and waiting requests per org;

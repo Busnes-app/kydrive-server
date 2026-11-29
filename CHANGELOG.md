@@ -10,7 +10,7 @@ Interface and behaviour changes, newest first.
   File and vault upload completions wait for a slot: at most 8 per cell and 2 per org run at
   once, and a free slot goes to the waiting org holding fewest. A completion that waits 20 s
   in vain answers 503 with `Retry-After` and keeps its session; a completion runs for at most
-  2 minutes plus 1 second per 8 MiB, then can be retried. Drive schema 40
+  2 minutes plus 1 second per 8 MiB, then can be retried. Drive schema 41
   (`drive_completions`).
 - **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
   vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a

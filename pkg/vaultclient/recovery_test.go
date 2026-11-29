@@ -84,3 +84,74 @@ func TestOpenRecoveryRefusesAServerSealedCopy(t *testing.T) {
 		t.Fatal("opened a copy the recovery key never signed")
 	}
 }
+
+// DB-M2: a member reads an account's chain from its pin's era. Every link after the pin is
+// still checked, so a server that shortens the read can drop or forge nothing after it.
+func TestEraScopedRecoveryChain(t *testing.T) {
+	org, user := uuid.NewString(), "usr_era"
+	ids := []*Identity{must(GenerateIdentity()), must(GenerateIdentity()), must(GenerateIdentity())}
+	r1, r2, attacker := must(GenerateRecoveryKey()), must(GenerateRecoveryKey()), must(GenerateRecoveryKey())
+	chain := []RecoveryRecord{must(RegisterRecovery(org, user, ids[0], r1)).Record}
+	add := func(up RecoveryUpload, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, up.Record)
+	}
+	head := func() RecoveryRecord { return chain[len(chain)-1] }
+	add(ReplaceIdentity(head(), r1, ids[1]))    // 2: era of ids[1] starts
+	add(RotateRecovery(head(), ids[1], r1, r2)) // 3
+	add(RotateRecovery(head(), ids[1], r2, r1)) // 4
+	add(ReplaceIdentity(head(), r1, ids[2]))    // 5: era of ids[2]
+	add(RotateRecovery(head(), ids[2], r1, r2)) // 6
+	pinned := MemberPin{User: user, Fingerprint: ids[1].PublicKey().Fingerprint()}
+	end := ids[2].PublicKey().Fingerprint()
+
+	for name, from := range map[string]int{"era start": 1, "later in the era": 3, "registration": 0} {
+		if got, err := VerifyRecoveryChain(chain[from:], pinned); err != nil || got.Fingerprint() != end {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A forged start: the pinned key's record re-pointed at the attacker's recovery key. Only
+	// the pinned key can sign its records, so the start cannot hand authority to another key.
+	start := chain[1]
+	start.Recovery = vault.Key(attacker.PublicKey())
+	start = must(start.Sign(attacker.signing, attacker.signing, nil))
+	stolen := must(GenerateIdentity())
+	takeover := must(ReplaceIdentity(start, attacker, stolen)).Record
+	// A forged link after the pin: a replacement the era's recovery key did not authorise.
+	forged := must(ReplaceIdentity(chain[3], attacker, stolen)).Record
+	tampered := chain[4]
+	tampered.Key = vault.Key(stolen.PublicKey())
+	for name, read := range map[string][]RecoveryRecord{
+		"a record after the pin omitted": {chain[1], chain[2], chain[4], chain[5]},
+		"the last replacement omitted":   {chain[1], chain[2], chain[3], chain[5]},
+		"a forged replacement":           {chain[1], chain[2], chain[3], forged},
+		"a tampered replacement":         {chain[1], chain[2], chain[3], tampered},
+		"a forged start":                 {start, takeover},
+		"a start after the pin":          chain[4:],
+		"another account's chain":        must(otherChain(t)),
+	} {
+		if _, err := VerifyRecoveryChain(read, pinned); err == nil {
+			t.Errorf("%s: chain verified", name)
+		}
+	}
+	// Vault histories read chains the same way.
+	if verifyChain(chain[1:], org, user) != nil || verifyChain(chain[1:], uuid.NewString(), user) == nil || verifyChain([]RecoveryRecord{start, takeover}, org, user) == nil {
+		t.Error("verifyChain did not check an era-scoped read")
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func otherChain(t *testing.T) ([]RecoveryRecord, error) {
+	id, r := must(GenerateIdentity()), must(GenerateRecoveryKey())
+	up, err := RegisterRecovery(uuid.NewString(), "usr_someone", id, r)
+	return []RecoveryRecord{up.Record}, err
+}
