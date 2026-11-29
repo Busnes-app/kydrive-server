@@ -1,6 +1,7 @@
 package vaultclient
 
 import (
+	"encoding/json"
 	"errors"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -28,24 +29,56 @@ func (b *Session) Replay(server vault.Head) ([]Replay, error) {
 	if b.active.checkpoint.Head != b.active.head {
 		return nil, errors.New("The vault witness checkpoint does not name this device's head")
 	}
-	later := held[server.Sequence:]
 	var out []Replay
-	for len(later) > 0 || out == nil {
-		n := min(len(later), vault.MaxReplay)
-		in := Replay{Records: append([]vault.Record{}, later[:n]...), Keys: []vault.Key{}, Checkpoint: b.active.checkpoint}
-		seen := map[string]bool{}
-		for _, record := range in.Records {
-			pin, found := record.State.Member(record.Signer)
-			if !found {
-				pin, _ = held[record.Sequence-2].State.Member(record.Signer)
+	for after := int(server.Sequence); after < len(held) || out == nil; {
+		n := min(len(held)-after, vault.MaxReplay)
+		for {
+			in := b.replayBatch(after, n)
+			body, err := json.Marshal(in)
+			if err != nil {
+				return nil, err
 			}
-			if key, ok := b.active.keys[pin.Fingerprint]; ok && !seen[pin.Fingerprint] {
-				seen[pin.Fingerprint] = true
-				in.Keys = append(in.Keys, vault.Key(key))
+			if len(body) <= vault.MaxReplayBytes {
+				out = append(out, in)
+				after += n
+				break
 			}
+			if n <= 1 {
+				return nil, errors.New("The replay record and its proofs exceed the request size limit")
+			}
+			n /= 2
 		}
-		out = append(out, in)
-		later = later[n:]
 	}
 	return out, nil
+}
+
+func (b *Session) replayBatch(after, n int) Replay {
+	held := b.active.records
+	in := Replay{Records: append([]vault.Record{}, held[after:after+n]...), Keys: []vault.Key{}, Checkpoint: b.active.checkpoint}
+	_, member := held[after-1].State.Member(b.user)
+	seen := map[string]bool{}
+	for _, record := range in.Records {
+		if _, found := record.State.Member(b.user); found {
+			member = true
+		}
+		pin, found := record.State.Member(record.Signer)
+		if !found {
+			pin, _ = held[record.Sequence-2].State.Member(record.Signer)
+		}
+		if key, ok := b.active.keys[pin.Fingerprint]; ok && !seen[pin.Fingerprint] {
+			seen[pin.Fingerprint] = true
+			in.Keys = append(in.Keys, vault.Key(key))
+		}
+		if proof := b.active.recovery[record.Sequence]; len(proof) > 0 {
+			if in.Recovery == nil {
+				in.Recovery = make(map[int64][]RecoveryRecord)
+			}
+			in.Recovery[record.Sequence] = proof
+		}
+	}
+	if !member {
+		terminal := held[len(held)-1]
+		in.Membership = &terminal
+	}
+	return in
 }

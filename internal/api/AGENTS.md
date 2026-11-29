@@ -108,6 +108,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - Vault device routes (`vaultDevice`, DB-M1): a per-replica, in-memory per-address ceiling
   (`VaultBudget.IP`, 6000/min) runs before the signature check; after it, shared budgets per
   `(org, user, device)` (1200/min) and per org (60000/min). `TestVaultBudgetsArePerDeviceAndOrg`.
+- Vault replay (`replay.go`) accepts an optional terminal membership record and per-rekey
+  public authority proofs under the signed-device JSON limit. Proofs authorize replay only.
 - Vault recovery routes (`vault_recovery.go`) refuse any `Origin`, limit commits and fetches
   per account and audit every attempt.
 

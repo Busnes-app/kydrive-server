@@ -134,10 +134,13 @@ Own drive schema and domain operations over the application's database and blob 
   it and clears the mark in one conditional update. A batch starts after the head, at most one
   past the staged tip, and replaces staged records from there. It extends the log under
   `vault.VerifyRecord`, with the signer's pinned key from the request or the enrolled key, and
-  each `rekey` against the target's stored recovery chain (`vaultRekeyed`). The caller must be
-  a member of the batch's starting state or one of its records. A witness checkpoint issued
-  after the reset bounds it: at the witness's sequence it must be the witness's head
-  (`TestVaultReplayAfterRestore`).
+  each `rekey` against the target's stored recovery chain or the public authority proof for
+  that sequence. Proofs start at the prior pin, verify the era start and every linked
+  authority transition in the same org and account, and end at the replacement pin.
+  Replay writes no account, directory key or recovery rows. A caller absent from the batch
+  can prove membership with the exact terminal record named by the fresh checkpoint.
+  The checkpoint must postdate the reset and bind the installed log, sequence and hash
+  (`TestVaultReplayAfterRestore`, `TestVaultReplayLateMember`, `TestVaultReplayErasedRekey`).
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement
   is stored with the state it produced (`drive_vault_file_states`,

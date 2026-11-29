@@ -10,7 +10,7 @@ import (
 func (s *Server) replayVault(w http.ResponseWriter, r *http.Request, user string) {
 	var in vault.Replay
 	id := r.PathValue("id")
-	if !vault.ID(id) || vault.Decode(http.MaxBytesReader(w, r.Body, 8<<20), &in) != nil {
+	if !vault.ID(id) || vault.Decode(http.MaxBytesReader(w, r.Body, vault.MaxReplayBytes), &in) != nil {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}

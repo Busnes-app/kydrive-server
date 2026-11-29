@@ -2,7 +2,10 @@ package api_test
 
 import (
 	"bytes"
+	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,6 +21,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
 )
 
@@ -305,5 +309,244 @@ func TestRestoreResetMarksVaults(t *testing.T) {
 	var open int
 	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM drive_vaults WHERE restored=0`).Scan(&open); err != nil || open != 0 {
 		t.Fatalf("%d vaults left writable after a restore: %v", open, err)
+	}
+}
+
+// A member added beyond the record cap can stage earlier batches without gaining live access.
+func TestVaultReplayLateMember(t *testing.T) {
+	_, st, cfg := setupTestServer(t)
+	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))
+	t.Cleanup(func() { witness.Close() })
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	srv := api.NewServer(cfg, st)
+	f := recoveryFixture{t: t, srv: srv}
+	origin := api.DeviceOriginForTest(srv)
+	const manager, member = "usr_replaymgr", "usr_replaynew"
+	mgr := linkSigned(t, srv, loginAs(t, srv, st, "replaymgr", "user"), origin)
+	late := linkSigned(t, srv, loginAs(t, srv, st, "replaynew", "user"), origin)
+	mgrKey, lateKey := must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateIdentity())
+	mgrSession := must(vaultclient.NewSession(manager, drive.DefaultOrg, mgrKey))
+	lateSession := must(vaultclient.NewSession(member, drive.DefaultOrg, lateKey))
+	f.do(mgr, "PUT", "/api/vault-keys", mgrKey.PublicKey(), 204)
+	f.do(late, "PUT", "/api/vault-keys", lateKey.PublicKey(), 204)
+
+	create := must(mgrSession.CreateVault())
+	d := st.Drive()
+	snapshot := must(d.CommitVaultRecord(t.Context(), manager, create))
+	records := []vault.Record{create}
+	signing := signingKey(t, mgrKey)
+	mgrRecipient := must(age.ParseHybridRecipient(mgrKey.PublicKey().Recipient))
+	wrap := func(to age.Recipient, plaintext []byte) []byte {
+		var b bytes.Buffer
+		w := must(age.Encrypt(&b, to))
+		must(w.Write(plaintext))
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	// Keep the generation chain and wraps valid while passing the 256-record cap.
+	vaultKey := must(age.Decrypt(bytes.NewReader(create.State.Members[0].Wrap), must(age.ParseHybridIdentity(secretOf(mgrKey)))))
+	firstSecret := must(io.ReadAll(vaultKey))
+	generationKey := must(age.ParseHybridIdentity(string(firstSecret)))
+	index := must(io.ReadAll(must(age.Decrypt(bytes.NewReader(create.State.NameIndex), generationKey))))
+	for range vault.MaxReplay {
+		next := must(age.GenerateHybridIdentity())
+		r := records[len(records)-1]
+		r.Sequence, r.Previous, r.Change = r.Sequence+1, r.Link().Hash(), "rotate"
+		r.State.Generation++
+		r.State.Recipient = next.Recipient().String()
+		r.State.Previous = wrap(next.Recipient(), []byte(generationKey.String()))
+		r.State.NameIndex = wrap(next.Recipient(), index)
+		r.State.Members = slices.Clone(r.State.Members)
+		r.State.Members[0].Wrap = wrap(mgrRecipient, []byte(next.String()))
+		r = must(r.Sign(signing))
+		must(d.CommitVaultRecord(t.Context(), manager, r))
+		records = append(records, r)
+		generationKey = next
+	}
+	add := records[len(records)-1]
+	add.Sequence, add.Previous, add.Change, add.Target = add.Sequence+1, add.Link().Hash(), "add", member
+	lateRecipient := must(age.ParseHybridRecipient(lateKey.PublicKey().Recipient))
+	add.State.Members = append(slices.Clone(add.State.Members), vault.Member{User: member, Role: vault.Editor,
+		Fingerprint: lateKey.PublicKey().Fingerprint(), Wrap: wrap(lateRecipient, []byte(generationKey.String()))})
+	add = must(add.Sign(signing))
+	latest := must(d.CommitVaultRecord(t.Context(), manager, add))
+	records = append(records, add)
+	for chunk := range slices.Chunk(records, vault.MaxReceipts) {
+		receipts := make([]vault.Receipt, 0, len(chunk))
+		for _, r := range chunk {
+			receipts = append(receipts, must(vault.SignReceipt(publisher, latest.Log, r.Link())))
+		}
+		must(witness.Advance(t.Context(), latest.Log, receipts))
+	}
+	cp := rewindVaultForReplay(t, testdb.Open(t, cfg.Database), create.Vault, snapshot, witness)
+	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{
+		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: pin(manager, mgrKey.PublicKey())},
+		Records: records, Keys: map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), member: lateKey.PublicKey()},
+		Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	batches := must(lateSession.Replay(snapshot))
+	if len(batches) < 2 || batches[len(batches)-1].Membership != nil {
+		t.Fatal("the builder did not split history at the request limits")
+	}
+	for _, batch := range batches[:len(batches)-1] {
+		if batch.Membership == nil {
+			t.Fatal("the builder omitted membership before the join")
+		}
+	}
+
+	path := "/api/vaults/" + create.Vault
+	absent := batches[0]
+	absent.Membership = nil
+	f.do(late, "POST", path+"/replay", absent, 404)
+	mismatch := batches[0]
+	mismatch.Membership = &records[len(records)-2]
+	f.do(late, "POST", path+"/replay", mismatch, 400)
+	wrongHash := add
+	wrongHash.State.Members = slices.Clone(add.State.Members)
+	wrongHash.State.Members[len(wrongHash.State.Members)-1].Role = vault.Reader
+	mismatch.Membership = &wrongHash
+	f.do(late, "POST", path+"/replay", mismatch, 400)
+
+	var result struct {
+		vault.Head
+		Restored bool
+	}
+	for _, batch := range batches[:len(batches)-1] {
+		f.decode(f.do(late, "POST", path+"/replay", batch, 200), &result)
+		if result.Head != snapshot || !result.Restored {
+			t.Fatalf("an early batch installed the staged head: %+v", result)
+		}
+		f.do(late, "GET", path+"/records", nil, 404)
+		f.do(late, "POST", path+"/check", map[string]any{"checkpoint": cp, "edit": true}, 404)
+	}
+	f.decode(f.do(late, "POST", path+"/replay", batches[len(batches)-1], 200), &result)
+	if result.Head != latest || result.Restored {
+		t.Fatalf("last batch did not install the witnessed head: %+v", result)
+	}
+	f.do(late, "POST", path+"/check", map[string]any{"checkpoint": cp, "edit": true}, 204)
+}
+
+// Model the database the capsule supplies and obtain a checkpoint issued after the reset.
+func rewindVaultForReplay(t *testing.T, db *sql.DB, id string, head vault.Head, witness *vault.Witness) vault.Checkpoint {
+	t.Helper()
+	ctx := t.Context()
+	must(db.ExecContext(ctx, `DELETE FROM drive_vault_records WHERE vault_id=? AND sequence>?`, id, head.Sequence))
+	restored := time.Now().UnixMilli()
+	must(db.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=?,restored=? WHERE id=?`, head.Sequence, head.Hash, restored, id))
+	for {
+		cp := must(witness.Current(ctx, head.Log))
+		if cp.IssuedMS > restored {
+			return cp
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A surviving device can replay a witnessed rekey from public records after the target is gone.
+func TestVaultReplayErasedRekey(t *testing.T) {
+	_, st, cfg := setupTestServer(t)
+	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))
+	t.Cleanup(func() { witness.Close() })
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	srv := api.NewServer(cfg, st)
+	f := &recoveryFixture{t: t, srv: srv, witness: witness, wkey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes())}
+	origin := api.DeviceOriginForTest(srv)
+	const manager, target, org = "usr_rekeymgr", "usr_rekeytarget", drive.DefaultOrg
+	mgr := linkSigned(t, srv, loginAs(t, srv, st, "rekeymgr", "user"), origin)
+	member := linkSigned(t, srv, loginAs(t, srv, st, "rekeytarget", "user"), origin)
+	mgrKey, initial, old, next := must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateIdentity())
+	authority, rotated := must(vaultclient.GenerateRecoveryKey()), must(vaultclient.GenerateRecoveryKey())
+	session := must(vaultclient.NewSession(manager, org, mgrKey))
+	f.do(mgr, "PUT", "/api/vault-keys", mgrKey.PublicKey(), 204)
+	f.do(member, "PUT", "/api/vault-keys", initial.PublicKey(), 204)
+	register := must(vaultclient.RegisterRecovery(org, target, initial, authority))
+	f.do(member, "POST", "/api/vault-recovery", register, 204)
+	era := must(vaultclient.ReplaceIdentity(register.Record, authority, old))
+	f.do(member, "POST", "/api/vault-recovery", era, 204)
+
+	create := must(session.CreateVault())
+	path := "/api/vaults/" + create.Vault
+	f.do(mgr, "POST", path+"/records", create, 200)
+	owner := pin(manager, mgrKey.PublicKey())
+	keys := map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), target: old.PublicKey()}
+	if err := f.open(session, mgr, create.Vault, owner, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	add := must(session.ChangeMembership(vaultclient.MembershipChange{Action: "add", Target: pin(target, old.PublicKey()), Key: old.PublicKey()}))
+	f.do(mgr, "POST", path+"/records", add, 200)
+	if err := f.open(session, mgr, create.Vault, owner, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := f.cp.Head
+
+	rotate := must(vaultclient.RotateRecovery(era.Record, old, authority, rotated))
+	f.do(member, "POST", "/api/vault-recovery", rotate, 204)
+	replace := must(vaultclient.ReplaceIdentity(rotate.Record, rotated, next))
+	f.do(member, "POST", "/api/vault-recovery", replace, 204)
+	rekey := must(session.Rekey(pin(target, next.PublicKey()), next.PublicKey(), nil))
+	f.do(mgr, "POST", path+"/records", rekey, 200)
+	keys[target] = next.PublicKey()
+	chains := map[string][]vault.RecoveryRecord{target: {era.Record, rotate.Record, replace.Record}}
+	if err := f.open(session, mgr, create.Vault, owner, keys, chains); err != nil {
+		t.Fatal(err)
+	}
+	db := testdb.Open(t, cfg.Database)
+	cp := rewindVaultForReplay(t, db, create.Vault, snapshot, witness)
+	if _, err := session.OpenHistory(vaultclient.HistoryInput{
+		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: owner},
+		Records: []vault.Record{create, add, rekey}, Keys: keys, Recovery: chains,
+		Checkpoint: cp, WitnessKey: f.wkey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	batches := must(session.Replay(snapshot))
+	if len(batches) != 1 {
+		t.Fatalf("replay batches: got %d, want 1", len(batches))
+	}
+	proof := batches[0].Recovery[rekey.Sequence]
+	if len(proof) != 2 || proof[0].Hash() != rotate.Record.Hash() || proof[1].Hash() != replace.Record.Hash() {
+		t.Fatal("the replay builder did not choose the shortest rekey authority proof")
+	}
+	in := batches[0]
+	// Supplied proof must not turn a local recovery read error into success.
+	must(db.ExecContext(t.Context(), `UPDATE drive_vault_recovery SET body='{' WHERE org_id=? AND user_id=? AND sequence=1`, org, target))
+	f.do(mgr, "POST", path+"/replay", in, 503)
+	// The restored database has already applied the erasure. Removing the directory key
+	// cascades to every public recovery row and the encrypted copy.
+	must(db.ExecContext(t.Context(), `DELETE FROM drive_vault_user_keys WHERE org_id=? AND user_id=?`, org, target))
+	if err := st.Users().DeleteUser(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	absent := in
+	absent.Recovery = nil
+	f.do(mgr, "POST", path+"/replay", absent, 409)
+	invalidAuthority := rotate.Record
+	invalidAuthority.Authority = nil
+	for _, proof := range [][]vault.RecoveryRecord{
+		{era.Record, replace.Record},
+		{replace.Record, rotate.Record, era.Record},
+		{era.Record, invalidAuthority, replace.Record},
+	} {
+		bad := in
+		bad.Recovery = map[int64][]vault.RecoveryRecord{rekey.Sequence: proof}
+		f.do(mgr, "POST", path+"/replay", bad, 409)
+	}
+	f.do(mgr, "POST", path+"/replay", in, 200)
+	f.do(mgr, "POST", path+"/check", map[string]any{"checkpoint": cp, "edit": true}, 204)
+	for _, query := range []string{
+		`SELECT COUNT(*) FROM users WHERE id=?`,
+		`SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id=?`,
+		`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id=?`,
+	} {
+		var count int
+		if err := db.QueryRowContext(t.Context(), query, target).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("erased state was present after replay (%d): %v", count, err)
+		}
 	}
 }

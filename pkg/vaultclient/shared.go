@@ -55,23 +55,28 @@ func (in HistoryInput) key(user, fingerprint string) (MemberKey, bool) {
 	return MemberKey{}, false
 }
 
-// replaced reports whether the user's chain moves from one key to a later, different one.
-func (in HistoryInput) replaced(user, from, to string) bool {
-	seen := false
-	for _, r := range in.Recovery[user] {
+// replacement returns the shortest verified chain segment from the old pin to the new one.
+// The last record signed by the old key can anchor the proof, without earlier rotations.
+func (in HistoryInput) replacement(user, from, to string) []RecoveryRecord {
+	chain := in.Recovery[user]
+	start := -1
+	for i, r := range chain {
 		fp := r.Key.Fingerprint()
-		seen = seen || fp == from
-		if seen && fp == to && to != from {
-			return true
+		if fp == from {
+			start = i
+		}
+		if start >= 0 && fp == to && to != from {
+			return chain[start : i+1]
 		}
 	}
-	return false
+	return nil
 }
 
 type verifiedHistory struct {
-	head    vault.Head
-	records []vault.Record
-	keys    map[string]MemberKey // by fingerprint, each pinned by a verified record
+	head     vault.Head
+	records  []vault.Record
+	keys     map[string]MemberKey       // by fingerprint, each pinned by a verified record
+	recovery map[int64][]RecoveryRecord // by rekey sequence
 }
 
 type openVault struct {
@@ -98,6 +103,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 			return verifiedHistory{}, refusal
 		}
 	}
+	proofs := make(map[int64][]RecoveryRecord)
 	var before *vault.Record
 	recipients := make(map[string]bool)
 	pinned := make(map[string]MemberKey) // only keys matching a signed fingerprint, by fingerprint
@@ -117,9 +123,11 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 			// Only the target's recovery key can have moved their pin, whoever signed.
 			old, _ := before.State.Member(record.Target)
 			next, _ := record.State.Member(record.Target)
-			if !in.replaced(record.Target, old.Fingerprint, next.Fingerprint) {
+			proof := in.replacement(record.Target, old.Fingerprint, next.Fingerprint)
+			if proof == nil {
 				return verifiedHistory{}, refusal
 			}
+			proofs[record.Sequence] = slices.Clone(proof)
 		}
 		if before == nil || before.State.Generation != record.State.Generation {
 			if recipients[record.State.Recipient] {
@@ -137,7 +145,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		before = record
 	}
 	current := in.Records[len(in.Records)-1]
-	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, pinned}, nil
+	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, pinned, proofs}, nil
 }
 
 func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {

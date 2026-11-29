@@ -40,14 +40,13 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 // head. Then one update installs it and clears the mark. A batch starts anywhere after the
 // head, at most one past the staged tip, and replaces the staged records from there. Every
 // record must extend the log in order, signed by a member as the log stood before it under
-// the key that state pins; a rekey must follow the target's recovery chain. The caller must be
-// a member somewhere in the batch's states. A witness checkpoint issued after the restore
-// bounds the batch: at the witness's sequence it must be the witness's head. So a replay
-// that drops or forks a later record never changes the vault.
+// the key that state pins. A rekey needs stored or supplied recovery authority. The caller
+// must be a member in a batch state or the checkpoint's terminal record. A checkpoint issued
+// after the restore bounds the batch: at the witness's sequence it must be the witness's head.
 func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Replay, witness *hybridsig.PublicKey, clock func() time.Time) (vault.Head, bool, error) {
 	var head vault.Head
 	var still bool
-	if len(in.Records) > vault.MaxReplay || len(in.Keys) > vault.MaxReplay {
+	if len(in.Records) > vault.MaxReplay || len(in.Keys) > vault.MaxReplay || len(in.Recovery) > len(in.Records) {
 		return head, false, vault.ErrInvalid
 	}
 	keys := make(map[string]*hybridsig.PublicKey, len(in.Keys))
@@ -85,6 +84,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		}
 		base := before
 		_, member := before.State.Member(user)
+		proofs := 0
 		for _, record := range in.Records {
 			if record.Org != org || record.Vault != id {
 				return vault.ErrInvalid
@@ -100,6 +100,13 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				old, _ := before.State.Member(record.Target)
 				next, _ := record.State.Member(record.Target)
 				key, err := vaultRekeyed(ctx, tx, org, record.Target, old.Fingerprint, next.Fingerprint)
+				if err != nil && err != vault.ErrConflict {
+					return err
+				}
+				if proof, supplied := in.Recovery[record.Sequence]; supplied {
+					proofs++
+					key, err = verifyReplayRecovery(proof, org, record.Target, old.Fingerprint, next.Fingerprint)
+				}
 				if err != nil {
 					return err
 				}
@@ -111,6 +118,9 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			}
 			if signer == nil {
 				enrolled, err := vaultUserKey(ctx, tx, org, record.Signer)
+				if err != nil && err != vault.ErrMissing {
+					return err
+				}
 				if err != nil || enrolled.Fingerprint() != pin.Fingerprint {
 					return vault.ErrInvalid
 				}
@@ -126,7 +136,10 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			}
 			before = record
 		}
-		if !member {
+		if proofs != len(in.Recovery) {
+			return vault.ErrInvalid
+		}
+		if !member && in.Membership == nil {
 			return vault.ErrMissing
 		}
 		if restored == 0 {
@@ -138,6 +151,16 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		if cp.IssuedMS <= restored || vault.VerifyCheckpoint(witness, cp, cp.Head, clock()) != nil || cp.Head.Log != end.Log ||
 			end.Sequence > cp.Head.Sequence || end.Sequence == cp.Head.Sequence && end != cp.Head {
 			return vault.ErrConflict
+		}
+		if terminal := in.Membership; terminal != nil {
+			if terminal.Org != org || terminal.Vault != id || terminal.Sequence != cp.Head.Sequence ||
+				terminal.Link().Hash() != cp.Head.Hash {
+				return vault.ErrInvalid
+			}
+			_, currentMember := terminal.State.Member(user)
+			if !currentMember {
+				return vault.ErrMissing
+			}
 		}
 		still = end != cp.Head
 		if still && len(in.Records) == 0 {
@@ -226,4 +249,28 @@ func vaultRekeyed(ctx context.Context, q *sql.Tx, org, target, from, to string) 
 		return vault.Key{}, err
 	}
 	return vault.Key{}, vault.ErrConflict
+}
+
+// verifyReplayRecovery checks a public proof from the preceding vault pin to the new one.
+// It never changes the account recovery chain.
+func verifyReplayRecovery(proof []vault.RecoveryRecord, org, target, from, to string) (vault.Key, error) {
+	if len(proof) < 2 || from == to || proof[0].Key.Fingerprint() != from ||
+		proof[len(proof)-1].Key.Fingerprint() != to {
+		return vault.Key{}, vault.ErrConflict
+	}
+	for i, record := range proof {
+		if record.Org != org || record.User != target {
+			return vault.Key{}, vault.ErrConflict
+		}
+		var err error
+		if i == 0 {
+			err = vault.VerifyRecoveryStart(record)
+		} else {
+			err = vault.VerifyRecovery(&proof[i-1], record)
+		}
+		if err != nil {
+			return vault.Key{}, vault.ErrConflict
+		}
+	}
+	return proof[len(proof)-1].Key, nil
 }

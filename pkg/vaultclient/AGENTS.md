@@ -17,7 +17,9 @@ and the staging WebAssembly adapter.
   once and never send it. Accept a replaced key only through `VerifyRecoveryChain` from a
   fingerprint the caller already trusts (the chain may start in that key's era, not after),
   and a `rekey` record only when the target's chain in `HistoryInput.Recovery` moves the
-  pinned key to the new one. Keep `HistoryInput` additive.
+  pinned key to the new one. Keep `HistoryInput` additive. `Session.Replay` includes
+  the verified recovery segment for each rekey and terminal membership for batches where
+  the caller has yet to join. It splits at the signed JSON size and record limits.
 - `tree.go` keeps the encrypted tree. `VerifyFeed` applies feed entries to a `Tree` only when
   each statement chains to the verified tree head, is signed by an editor at a verified
   membership head that never goes back, and obeys the server's tree rules, and each file's

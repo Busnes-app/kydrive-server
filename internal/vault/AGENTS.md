@@ -29,6 +29,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 - Recovery records (`recovery.go`) chain per account. Each is signed under separate domains by
   its account key and recovery key, and after registration by the previous recovery key. A
   `rekey` membership record changes only its target's pin and rotates the generation.
+- `Replay` carries at most 256 records in 1 MiB of signed JSON. Optional `membership`
+  carries the checkpoint's terminal record. Optional `recovery` maps each replayed rekey's
+  sequence to its public recovery records from the old pin through the replacement pin.
 
 ## Verification
 Run `go test -race ./internal/vault` and `go test -race ./internal/api -run TestVault`.

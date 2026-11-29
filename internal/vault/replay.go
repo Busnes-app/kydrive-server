@@ -8,6 +8,10 @@ var ErrRestored = errors.New("vault restored from a backup: replay its log first
 // MaxReplay bounds the records one replay carries.
 const MaxReplay = 256
 
+// MaxReplayBytes bounds the encoded replay request, including optional proofs.
+// It matches the signed JSON request limit applied before the replay handler.
+const MaxReplayBytes = 1 << 20
+
 // Replay is the body of POST /api/vaults/{id}/replay (vault spec, "After a capsule restore"):
 // the records a device holds past the restored head, the signing keys their pins name, and a
 // fresh witness checkpoint of the head they end at. Each record's state, its generation's
@@ -16,4 +20,8 @@ type Replay struct {
 	Records    []Record   `json:"records"`
 	Keys       []Key      `json:"keys"`
 	Checkpoint Checkpoint `json:"checkpoint"`
+	// Membership is the terminal record named by Checkpoint, for callers absent from the batch.
+	Membership *Record `json:"membership,omitempty"`
+	// Recovery holds public authority proofs keyed by the sequence of each replayed rekey.
+	Recovery map[int64][]RecoveryRecord `json:"recovery,omitempty"`
 }
