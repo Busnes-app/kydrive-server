@@ -330,6 +330,15 @@ func (s *Server) blobRoot() objects.Store {
 	return objects.Dir(filepath.Join(s.config.Database.DataDir, "blobs"))
 }
 
+// viewRoot is where KyPost viewing copies were kept before their removal (D10); the
+// retention pass empties it.
+func (s *Server) viewRoot() objects.Store {
+	if s.bucket != nil {
+		return s.hostedStore("view")
+	}
+	return objects.Dir(filepath.Join(s.config.Database.DataDir, "view"))
+}
+
 // discardBlob removes a blob that never became a version. A failure is logged; the orphan
 // sweep retries it.
 func (s *Server) discardBlob(id string) {

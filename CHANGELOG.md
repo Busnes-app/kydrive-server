@@ -16,8 +16,8 @@ Interface and behaviour changes, newest first.
   other than a whiteboard downloads. `GET /api/drive/status` drops `editor_configured` and
   `editor_revocations`, and KyPost status drops `viewer`. `drive_editor_sessions`,
   `drive_editor_documents`, `drive_editor_saves`, `drive_view_copies` and
-  `drive_files.editor_epoch` stay, unused, until a later schema version drops them; old
-  `<data>/view` directories can be deleted.
+  `drive_files.editor_epoch` stay, unused, until a later schema version drops them. The
+  hourly retention pass removes viewing copies left in `<data>/view` once they are an hour old.
 - **Vault recovery key (server).** Signed native devices register a recovery key and an
   encrypted copy of their vault key, fetch their own copy, rotate the recovery key, and replace
   their vault key with a recovery-signed request. Managers re-add a replaced member with a

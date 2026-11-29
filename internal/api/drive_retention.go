@@ -96,6 +96,12 @@ func (s *Server) RunRetention(ctx context.Context) {
 		} else if n > 0 {
 			log.Printf("orphan sweep: removed %d files", n)
 		}
+		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.
+		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); err != nil && ctx.Err() == nil {
+			log.Printf("viewing copy sweep: %v", err)
+		} else if n > 0 {
+			log.Printf("viewing copy sweep: removed %d files", n)
+		}
 		if n, err := s.store.Drive().ExpireUploads(ctx, s.stagingRoot()); err != nil && ctx.Err() == nil {
 			log.Printf("upload expiry: %v", err)
 		} else if n > 0 {
