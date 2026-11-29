@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -166,7 +167,9 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 		return nil, err
 	}
 	if d.Action == vault.Create {
-		if found {
+		// An S1 file trashed or restored before schema 38 has an unplaced row; a member's
+		// create places it, live, as any unplaced file. A purged one stays purged.
+		if found && (item.kind != "" || item.state == vaultPurged) {
 			return nil, vault.ErrConflict
 		}
 		// Versions uploaded before placement make the ID a file's.
@@ -177,7 +180,9 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 			return nil, cmp.Or(err, vault.ErrConflict)
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement,kind,parent,tag,placement)
-VALUES(?,?,?,'live',?,?,?,?,?,?)`, org, id, d.File, now, statement, d.Kind, d.Parent, d.Tag, statement)
+VALUES(?,?,?,'live',?,?,?,?,?,?) ON CONFLICT(org_id,vault_id,file_id) DO UPDATE SET state='live',at=excluded.at,
+statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=excluded.tag,placement=excluded.placement`,
+			org, id, d.File, now, statement, d.Kind, d.Parent, d.Tag, statement)
 		return nil, err
 	}
 	if !found || item.kind != d.Kind || item.state == vaultPurged {
@@ -321,4 +326,61 @@ ORDER BY s.file_id LIMIT ?`, record.Org, id, afterID, limit+1)
 		return rows.Err()
 	})
 	return items, head, feed, nextID, err
+}
+
+// treeVersion is the schema version whose transaction backfills the feed (backfillVaultFeed).
+const treeVersion = 38
+
+// backfillVaultFeed gives each vault from before schema 38 a feed of the versions it already
+// holds, so a client can verify them: for each file, every revision in order, as its manifest
+// or, for a version S1 purged, the member-signed purge statement. Entries are ordered by the
+// membership head each version cites, so heads never go back along the feed; a purge takes
+// the place of its revision. Files S1 purged whole have nothing left to show.
+func backfillVaultFeed(ctx context.Context, tx *sql.Tx) error {
+	type entry struct {
+		org, vault, file string
+		revision, head   int64
+		kind, body       string
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT x.org_id,x.vault_id,x.file_id,x.revision,x.kind,x.body FROM (
+ SELECT org_id,vault_id,file_id,revision,'version' AS kind,manifest AS body FROM drive_vault_versions
+ UNION ALL SELECT org_id,vault_id,file_id,revision,'op',statement FROM drive_vault_version_purges) x
+WHERE NOT EXISTS(SELECT 1 FROM drive_vault_file_states s WHERE s.org_id=x.org_id AND s.vault_id=x.vault_id AND s.file_id=x.file_id AND s.state='purged')
+ORDER BY x.org_id,x.vault_id,x.file_id,x.revision`)
+	if err != nil {
+		return err
+	}
+	var all []entry
+	for rows.Next() {
+		var e entry
+		if err := rows.Scan(&e.org, &e.vault, &e.file, &e.revision, &e.kind, &e.body); err != nil {
+			rows.Close()
+			return err
+		}
+		if e.kind == "version" {
+			var r vault.Revision
+			if err := json.Unmarshal([]byte(e.body), &r); err != nil {
+				rows.Close()
+				return err
+			}
+			e.head = r.Head.Sequence
+		} else if n := len(all); n > 0 && all[n-1].vault == e.vault && all[n-1].file == e.file {
+			e.head = all[n-1].head
+		}
+		all = append(all, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	slices.SortStableFunc(all, func(a, b entry) int {
+		return cmp.Or(cmp.Compare(a.org, b.org), cmp.Compare(a.vault, b.vault), cmp.Compare(a.head, b.head),
+			cmp.Compare(a.file, b.file), cmp.Compare(a.revision, b.revision))
+	})
+	for _, e := range all {
+		if err := appendVaultFeed(ctx, tx, e.org, e.vault, e.kind, e.body); err != nil {
+			return err
+		}
+	}
+	return nil
 }

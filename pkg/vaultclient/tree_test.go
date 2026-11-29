@@ -273,3 +273,58 @@ func TestTreeFeedRefusesDemotedAndRemovedSigners(t *testing.T) {
 		t.Fatal("a statement citing an older membership head verified")
 	}
 }
+
+// TestTreeSnapshotAfterFolderRetention: the trash age purges a trashed folder and everything
+// under it, so a snapshot may lack both; it may still not lack a live item elsewhere.
+func TestTreeSnapshotAfterFolderRetention(t *testing.T) {
+	v := newTreeVault(t)
+	folder, inner, outer := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "A"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: inner, Parent: folder, Name: "f"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: outer, Name: "g"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FolderItem, Item: folder})
+	kept, _ := v.tree.Item(outer)
+	if err := v.tree.CheckSnapshot([]vault.TreeItem{kept}, v.tree.Head()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.tree.CheckSnapshot(nil, v.tree.Head()); err == nil {
+		t.Fatal("a snapshot without a live item outside the trash verified")
+	}
+}
+
+// TestTreeFeedBackfilledPurge: schema 38 backfills a version S1 purged as its member-signed
+// purge statement in its revision's place. It verifies only there.
+func TestTreeFeedBackfilledPurge(t *testing.T) {
+	v := newTreeVault(t)
+	file := uuid.NewString()
+	doc, err := v.mgr.currentDocument(file, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	purge, err := (vault.Deletion{Document: doc, Action: Purge, Revision: 2, Nonce: vault.Digest([]byte("s1"))}).Sign(v.mgr.signing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one := v.version(file, 1)
+	sealed, err := v.mgr.SealRevision(RevisionInput{File: file, Number: 3, Body: []byte("three")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.verify(renumber([]vault.FeedEntry{{Revision: &one}, {Op: &purge}, {Revision: &sealed.Manifest}})); err != nil {
+		t.Fatal(err)
+	}
+	two, err := v.mgr.SealRevision(RevisionInput{File: file, Number: 2, Body: []byte("two")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, entries := range map[string][]vault.FeedEntry{
+		"purge out of place": {{Op: &purge}, {Revision: &one}},
+		// Only the place check catches a purge of a revision the feed already showed.
+		"purge of a shown version": {{Revision: &one}, {Revision: &two.Manifest}, {Op: &purge}, {Revision: &sealed.Manifest}},
+		"gap still refused":        {{Revision: &one}, {Revision: &sealed.Manifest}},
+	} {
+		if _, err := v.verify(renumber(entries)); err == nil {
+			t.Fatalf("%s: verified", name)
+		}
+	}
+}

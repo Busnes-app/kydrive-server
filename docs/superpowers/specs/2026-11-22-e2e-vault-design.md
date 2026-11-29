@@ -334,7 +334,9 @@ override it. Where this section and Names (Formats) differ, this section is what
   the statement before it, `""` for the first. So the tree's statements form one hash chain
   per vault, signed link by link by members. An S1 statement has none of these fields, so
   its signed bytes are unchanged. The server no longer accepts one: trash, restore and purge
-  now need a placed item.
+  now need a placed item. A file that S1 trashed or restored has an unplaced row, and a
+  member's `create` places it, live, like any unplaced file. A file that S1 purged stays
+  purged.
 - **What the server checks.**
   - The S1 checks: the signer is the caller, an editor or manager at the exact current
     membership head, with a fresh witness checkpoint and a single-use nonce.
@@ -356,7 +358,11 @@ override it. Where this section and Names (Formats) differ, this section is what
 - **The feed.** `GET /api/vaults/{id}/feed?after=` pages every accepted tree statement and
   every version's signed revision manifest in commit order, with the tree head. The cursor
   (`seq`) is the server's and is not signed. The feed is never pruned, so a new device
-  verifies the whole tree from the first entry.
+  verifies the whole tree from the first entry. Schema 38 backfills the versions a vault
+  already holds. For each file it adds every revision in order, as its manifest or, for a
+  version S1 purged, as that member-signed purge statement. Entries are ordered by the
+  membership head each version cites. A client accepts such an unchained S1 purge only in its
+  revision's exact place, and it moves neither the chain nor the heads.
 - **The snapshot.** `GET /api/vaults/{id}/tree?after=` pages the placed, unpurged items, each
   with the statement that placed it, the statement behind its state and its newest revision,
   with the tree head and feed cursor.
@@ -370,8 +376,9 @@ override it. Where this section and Names (Formats) differ, this section is what
     refused. A purged version keeps its feed entry, and its purge is a statement;
   - every statement obeys the tree rules above, so one the server could not have accepted is
     refused too;
-  - a snapshot equals the verified tree at the same head. It may lack a trashed item, which
-    the trash age may have purged, but no live item, and nothing may differ. A snapshot alone
+  - a snapshot equals the verified tree at the same head. It may lack a trashed item and
+    anything under a trashed folder, which the trash age may have purged. It may lack no
+    other item, and nothing may differ. A snapshot alone
     proves nothing: a device trusts it only against a tree it verified from the feed;
   - `OpenName` checks the tag against the name it opens, so a client that sealed one name and
     tagged another is caught.

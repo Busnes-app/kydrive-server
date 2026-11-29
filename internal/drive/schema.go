@@ -304,6 +304,11 @@ func (s *Store) migrateTo(ctx context.Context, version int) error {
 					return fmt.Errorf("drive schema %d: %w", i+1, err)
 				}
 			}
+			if i+1 == treeVersion {
+				if err := backfillVaultFeed(ctx, tx); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO drive_schema VALUES(?)`, i+1)
 			return err
 		})

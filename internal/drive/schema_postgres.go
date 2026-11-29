@@ -167,6 +167,9 @@ func (s *Store) createPostgres(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, vaultTreeSchema); err != nil {
 			return err
 		}
+		if err := backfillVaultFeed(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(38)`); err != nil {
 			return err
 		}

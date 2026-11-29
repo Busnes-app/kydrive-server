@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
@@ -277,4 +278,27 @@ func TestVaultRoutesCarryNoPlaintextDigest(t *testing.T) {
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE digest=?`, leaks[0]); n != 0 {
 		t.Fatal("the version catalogue stores the plaintext digest")
 	}
+}
+
+// TestVaultS1RowsArePlaceable: a file S1 trashed or restored before schema 38 has an unplaced
+// row. A member's create places it, live, like any unplaced file; a file S1 purged stays purged.
+func TestVaultS1RowsArePlaceable(t *testing.T) {
+	v := newUploadVault(t)
+	trashed, restored, purged := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, trashed, 1, v.seal([]byte("s1 trashed")))
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, restored, 1, v.seal([]byte("s1 restored")))
+	db := testdb.Open(t, v.cfg.Database)
+	for file, state := range map[string]string{trashed: "trashed", restored: "live", purged: "purged"} {
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement) VALUES(?,?,?,?,0,'{}')`,
+			drive.DefaultOrg, v.head.Vault, file, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v.create(vault.FileItem, trashed, "", "t", 204)
+	v.create(vault.FileItem, restored, "", "r", 204)
+	v.create(vault.FileItem, purged, "", "p", 409)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_file_states WHERE kind='file' AND state='live'`); n != 2 {
+		t.Fatalf("%d S1 files placed live, want 2", n)
+	}
+	v.state(vault.FileItem, trashed, vault.Trash, 204)
 }

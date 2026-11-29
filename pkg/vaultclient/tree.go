@@ -162,7 +162,7 @@ func (t *Tree) purgeSubtree(id string) {
 
 // signer checks a document's scope and returns the signing key of a member who could edit at
 // the membership head it cites. Heads never go back along the feed.
-func (b *Session) treeSigner(t *Tree, doc vault.Document) (*hybridsig.PublicKey, error) {
+func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybridsig.PublicKey, error) {
 	refused := errors.New("The vault feed entry's signer or head did not verify")
 	if b.active == nil {
 		return nil, errors.New("Open a verified vault first")
@@ -170,7 +170,7 @@ func (b *Session) treeSigner(t *Tree, doc vault.Document) (*hybridsig.PublicKey,
 	records := b.active.records
 	last := records[len(records)-1]
 	if doc.Org != last.Org || doc.Vault != last.Vault || doc.Vault != t.vault || doc.Head.Log != b.active.head.Log ||
-		doc.Head.Sequence < t.membership {
+		ordered && doc.Head.Sequence < t.membership {
 		return nil, refused
 	}
 	if doc.Head.Sequence > int64(len(records)) {
@@ -195,11 +195,25 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		}
 		if e.Op != nil {
 			op := *e.Op
-			key, err := b.treeSigner(t, op.Document)
+			key, err := b.treeSigner(t, op.Document, op.Kind != "")
 			if err != nil {
 				return err
 			}
-			if op.Kind == "" || op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
+			if op.Kind == "" {
+				// A version purged under S1, backfilled in its revision's place (schema 38). It
+				// stands for exactly the next revision and touches neither chain nor heads.
+				if op.Action != vault.Purge || op.Revision != t.latest[op.File]+1 || op.Verify(key) != nil {
+					return errors.New("The vault feed holds an S1 statement out of place")
+				}
+				t.latest[op.File] = op.Revision
+				if t.purged[op.File] == nil {
+					t.purged[op.File] = map[int64]bool{}
+				}
+				t.purged[op.File][op.Revision] = true
+				t.cursor = e.Seq
+				continue
+			}
+			if op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
 				return errors.New("The vault tree statement did not verify or does not follow the tree head")
 			}
 			if err := t.apply(op, true); err != nil {
@@ -208,7 +222,7 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 			t.head, t.membership = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, op.Head.Sequence
 		} else {
 			r := *e.Revision
-			key, err := b.treeSigner(t, r.Document)
+			key, err := b.treeSigner(t, r.Document, true)
 			if err != nil {
 				return err
 			}
@@ -233,8 +247,8 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 }
 
 // CheckSnapshot compares a whole snapshot (every page, at one tree head) with the verified
-// tree. A snapshot may lack a trashed item, which the server's trash age may have purged; it
-// may lack nothing else, and may differ in nothing.
+// tree. A snapshot may lack a trashed item and anything under a trashed folder, which the
+// server's trash age may have purged; it may lack nothing else, and may differ in nothing.
 func (t *Tree) CheckSnapshot(items []vault.TreeItem, head vault.TreeHead) error {
 	refused := errors.New("The vault snapshot differs from the verified tree")
 	if head != t.head {
@@ -250,7 +264,8 @@ func (t *Tree) CheckSnapshot(items []vault.TreeItem, head vault.TreeHead) error 
 		seen[s.ID] = true
 	}
 	for id, it := range t.items {
-		if it.State == "live" && !seen[id] {
+		// The trash age purges a trashed item and everything under it.
+		if live, _, _ := t.pathLive(it.Parent, id); it.State == "live" && live && !seen[id] {
 			return refused
 		}
 	}

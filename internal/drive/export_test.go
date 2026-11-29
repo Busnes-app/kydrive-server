@@ -355,3 +355,8 @@ func ExpireOrgKeys(s *Store) {
 		s.orgKeys.m[o] = k
 	}
 }
+
+// BackfillVaultFeed runs schema 38's feed backfill again on a migrated database.
+func BackfillVaultFeed(ctx context.Context, s *Store) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return backfillVaultFeed(ctx, tx) })
+}
