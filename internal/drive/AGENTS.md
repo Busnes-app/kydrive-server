@@ -98,11 +98,13 @@ Own drive schema and domain operations over the application's database and blob 
   version. A digest or size mismatch or a quota refusal drops the session.
 - `vault_meter.go` (Daybreak DB-H2, drive schema 39): `CommitVaultRecord`, `BindVaultEditor`
   and `ApplyVaultOp` (tree statements, `vault_tree.go`) call `chargeVault` in their transaction, charging rows and bytes to the
-  org (`drive_vault_usage`, never refunded) and one write to the vault's hourly rate for its
+  org and to the signer's share of it (`drive_vault_usage`, user '' for the org; never
+  refunded) and one write to the vault's hourly rate for its
   kind (`drive_vault_rates`: statements, membership records and bindings counted apart).
   `VaultMeter` sets the limits (`DefaultVaultMeter`); past one the write is `ErrQuota` and
   rolls back. A revocation record (`remove`, or a `role` that lowers one) is charged but never
-  refused, so spent limits cannot keep a member in. A new vault metadata write charges here too. Compaction
+  refused, so spent limits cannot keep a member in; `rotate` and `rekey` keep the hourly rate
+  but skip the allowances (`TestVaultMeterCapsAMember`). A new vault metadata write charges here too. Compaction
   is designed, not built (`2026-11-22-e2e-vault-design.md`, "Metadata metering and
   compaction").
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a

@@ -409,7 +409,7 @@ func (s *Store) BindVaultEditor(ctx context.Context, user string, b vault.Bindin
 			}
 		}
 		// The binding, its rooms (retired, never freed, after a purge) and blob reservations.
-		if err := s.chargeVault(ctx, tx, b.Org, b.Vault, vaultBinding, int64(1+len(b.Rooms)+len(b.Blobs)), int64(len(encoded))); err != nil {
+		if err := s.chargeVault(ctx, tx, b.Org, b.Vault, user, vaultBinding, int64(1+len(b.Rooms)+len(b.Blobs)), int64(len(encoded))); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, b.Org), tx, user, "vault.editor_bound", b.File)

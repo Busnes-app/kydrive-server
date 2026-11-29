@@ -216,7 +216,7 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 			}
 			return err
 		}
-		if err := s.chargeVault(ctx, tx, org, record.Vault, membershipKind(before, record), 1, int64(len(data))); err != nil {
+		if err := s.chargeVault(ctx, tx, org, record.Vault, user, membershipKind(before, record), 1, int64(len(data))); err != nil {
 			return err
 		}
 		head = vault.Head{Log: logID, Sequence: link.Sequence, Hash: hash}
