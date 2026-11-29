@@ -33,6 +33,7 @@ type Store struct {
 	tenancy   Tenancy
 	orgKeys   orgKeys
 	orgPurger func(context.Context, string) error
+	admission Admission
 	meter     VaultMeter
 }
 type Workspace struct {
@@ -149,7 +150,7 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 	if err = recordTenancy(ctx, db, t); err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, pg: pg, key: key, names: n, tenancy: t, meter: DefaultVaultMeter}
+	s := &Store{db: db, pg: pg, key: key, names: n, tenancy: t, admission: DefaultAdmission, meter: DefaultVaultMeter}
 	if err = s.migrateTo(ctx, version); err != nil {
 		return nil, err
 	}

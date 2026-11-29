@@ -11,8 +11,16 @@ Interface and behaviour changes, newest first.
   take 600 tree statements, 600 membership records and 240 editor bindings an hour. Past
   either the write answers 413 and stores nothing. A removal or demotion is charged but never
   refused; a key rotation or rekey draws on a separate allowance of the same size, so neither
-  spends what other writes need. Drive schema 40 (`drive_vault_usage`,
+  spends what other writes need. Drive schema 42 (`drive_vault_usage`,
   `drive_vault_rates`).
+- **Fair vault limits and completion admission** (Daybreak DB-M1, DB-H3). Vault routes keep a
+  per-address ceiling of 6000 requests a minute, then limit each signed device to 1200 and each
+  org to 60000 a minute, so people behind one address no longer share one 240-request bucket.
+  File and vault upload completions wait for a slot: at most 8 per cell and 2 per org run at
+  once, and a free slot goes to the waiting org holding fewest. A completion that waits 20 s
+  in vain answers 503 with `Retry-After` and keeps its session; a completion runs for at most
+  2 minutes plus 1 second per 8 MiB, then can be retried. Drive schema 41
+  (`drive_completions`).
 - **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
   vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a
   member-signed `create`, `move`, `trash`, `restore` or `purge` statement, chained to the tree

@@ -119,9 +119,19 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrQuota), errors.As(err, new(*http.MaxBytesError)):
 		status = 413
 		message = "Upload or workspace quota exceeded"
+	case errors.Is(err, drive.ErrBusy):
+		status, message = 503, completionsBusy(w)
 	}
 	s.writeError(w, status, message)
 }
+
+// completionsBusy asks the client to retry a completion that waited for a slot in vain; its
+// session and queue place are kept.
+func completionsBusy(w http.ResponseWriter) string {
+	w.Header().Set("Retry-After", "5")
+	return "Server busy completing uploads; retry"
+}
+
 func decodeDrive(r *http.Request, out any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()

@@ -176,13 +176,16 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return err
+		}
 		return vault.ErrInvalid
 	}
 	keys, err := s.UserKeys(ctx, user)
 	if err != nil {
 		return err
 	}
-	blob, err := WriteBlob(st, keys, buffer, r.Size)
+	blob, err := writeBlob(ctx, st, keys, buffer, r.Size)
 	if errors.Is(err, ErrTooLarge) {
 		return vault.ErrInvalid
 	}
@@ -191,7 +194,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	}
 	if blob.Digest != r.Digest || blob.Size != r.Size {
 		// No commit was attempted, so nothing can name this blob.
-		RemoveBlobs(objects.Scope(st, keys.org), []string{blob.Blob})
+		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
@@ -205,7 +208,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 		return err
 	})
 	if err != nil && refused {
-		RemoveBlobs(objects.Scope(st, keys.org), []string{blob.Blob})
+		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
 	}
 	return err
 }

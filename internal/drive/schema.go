@@ -139,6 +139,10 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultStorageSchema,
 	vaultTreeSchema,
 	vaultHistorySchema,
+	// Recovery chain eras and bytes (vault_recovery.go, DB-M2); fillRecoveryEras fills them.
+	vaultRecoveryErasSchema,
+	// Completion leases and their fair queue (admission.go, DB-H3).
+	completionsSchema,
 	// Vault metadata allowance and per-vault rates (vault_meter.go, DB-H2).
 	vaultMeterSchema,
 }
@@ -309,6 +313,11 @@ func (s *Store) migrateTo(ctx context.Context, version int) error {
 			}
 			if i+1 == treeVersion {
 				if err := backfillVaultFeed(ctx, tx); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+			}
+			if i+1 == recoveryErasVersion {
+				if err := fillRecoveryEras(ctx, tx); err != nil {
 					return fmt.Errorf("drive schema %d: %w", i+1, err)
 				}
 			}
