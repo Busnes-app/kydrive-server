@@ -168,8 +168,8 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		Room string `json:"room"`
 		Blob string `json:"blob"`
 		Edit bool   `json:"edit"`
-		// Bytes is the history the gateway admitted to the org's rooms and has not yet
-		// measured, this frame included. A caller can only lower its own admission, never a charge.
+		// Bytes is the size of the frame the gateway forwards to the room on an edit. A caller
+		// can only lower its own admission, never a charge.
 		Bytes int64 `json:"bytes"`
 	}
 	session, err := s.vaultRelayGrant(r)
@@ -193,13 +193,13 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		s.vaultError(w, err)
 		return
 	}
-	// A room write adds CryptPad history, charged only through the gateway's signed reports.
+	// A room write adds CryptPad history: reserved here, measured by the gateway's signed reports.
 	if in.Edit && in.Room != "" {
 		if s.config.Vault.Gateway == nil {
 			s.vaultError(w, vault.ErrDenied)
 			return
 		}
-		if err := s.store.Drive().VaultHistoryFits(r.Context(), session.Org, session.Vault, in.Bytes); err != nil {
+		if err := s.store.Drive().ReserveVaultHistory(r.Context(), session, in.Room, in.Bytes); err != nil {
 			s.vaultError(w, err)
 			return
 		}
@@ -208,8 +208,9 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 // vaultGatewaySync takes the gateway's measured room history and the retired rooms it deleted
-// on the relay, and answers with the retired rooms still to delete. Only the gateway's key
-// signs a sync: "kydrive-vault-gateway-v1\x00" and the body, sent within a minute.
+// on the relay, and answers with the retired rooms still to delete and the rooms whose
+// reserved history still waits for a measurement. Only the gateway's key signs a sync:
+// "kydrive-vault-gateway-v1\x00" and the body, begun (at) before measuring and within a minute.
 func (s *Server) vaultGatewaySync(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		At      int64                    `json:"at"`
@@ -233,7 +234,7 @@ func (s *Server) vaultGatewaySync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := s.store.Drive()
-	if err := d.RecordVaultHistory(r.Context(), in.History); err != nil {
+	if err := d.RecordVaultHistory(r.Context(), in.At, in.History); err != nil {
 		s.vaultError(w, err)
 		return
 	}
@@ -246,7 +247,12 @@ func (s *Server) vaultGatewaySync(w http.ResponseWriter, r *http.Request) {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"retire": append([]string{}, retire...)})
+	measure, err := d.UnmeasuredVaultRooms(r.Context())
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"retire": append([]string{}, retire...), "measure": append([]string{}, measure...)})
 }
 
 func (s *Server) vaultRelayCheckpoint(w http.ResponseWriter, r *http.Request) {

@@ -13,9 +13,10 @@ export function adminPublicKey(key) {
 }
 
 export class RelaySession {
-  constructor(open, key) {
+  constructor(open, key, timeout = rpcTimeout) {
     this.open = open; // () => WebSocket to the relay
     this.key = key;
+    this.timeout = timeout;
     this.public = key && adminPublicKey(key);
     this.socket = null;
   }
@@ -27,7 +28,11 @@ export class RelaySession {
     let seq = 0;
     let fail, session, failed = false;
     const ready = new Promise((resolve, reject) => {
+      // A relay that never identifies fails the session, so the next call reconnects.
+      const identity = setTimeout(() => fail(Error('relay identity timed out')), this.timeout);
+      identity.unref?.();
       fail = error => {
+        clearTimeout(identity);
         if (failed) return;
         failed = true;
         if (this.socket === session) this.socket = null;
@@ -42,7 +47,10 @@ export class RelaySession {
         let frame;
         try { frame = JSON.parse(data.toString()); } catch { return; }
         if (!Array.isArray(frame)) return;
-        if (frame[1] === '' && frame[2] === 'IDENT') return resolve();
+        if (frame[1] === '' && frame[2] === 'IDENT') {
+          clearTimeout(identity);
+          return resolve();
+        }
         if (frame[1] === '' && frame[2] === 'PING') { // keepalive, echoed as netflux does
           frame[2] = 'PONG';
           return socket.send(JSON.stringify(frame));
@@ -66,7 +74,7 @@ export class RelaySession {
           const timer = setTimeout(() => {
             pending.delete(txid);
             reject(Error('relay RPC timed out'));
-          }, rpcTimeout);
+          }, this.timeout);
           pending.set(txid, {
             resolve: value => { clearTimeout(timer); resolve(value); },
             reject: error => { clearTimeout(timer); reject(error); },
@@ -116,47 +124,24 @@ export class RelaySession {
   }
 }
 
-// HistoryLedger tracks the history bytes forwarded to each stored room and not yet covered by a
-// reported measurement, summed per org, and syncs measurements and relay deletions with KyDrive.
+// HistoryLedger queues the rooms to measure, each in turn, and syncs measurements and relay
+// deletions with KyDrive. KyDrive reserves each admitted write in its quota and answers with the
+// rooms whose reservations still wait for a measurement, so a restart loses nothing.
 export class HistoryLedger {
   constructor(relay, report, delay = 250) {
     this.relay = relay;
-    this.report = report; // async ({ history, removed }) => rooms to retire
+    this.report = report; // async ({ at, history, removed }) => ({ retire, measure })
     this.delay = delay;
-    this.pending = new Map(); // room => { org, forwarded, settling }, in measurement order
-    this.orgs = new Map(); // org => bytes forwarded, settling or reserved for its rooms
+    this.pending = new Set(); // rooms to measure, in order
     this.removed = [];
     this.timer = null;
     this.running = null;
   }
 
-  // Admits a write of frame bytes to room when check(bytes) allows it. The frame is reserved
-  // against its org before the check, so concurrent writes to every room of the org (a
-  // workspace's quota is part of it) each see the others' bytes.
-  async admit(org, room, frame, check) {
-    this.charge(org, frame);
-    let ok = false;
-    try {
-      ok = await check(this.orgs.get(org));
-    } finally {
-      if (ok && room.length === 32) this.touch(org, room, frame);
-      else this.charge(org, -frame); // refused, or an ephemeral room, which stores nothing
-    }
-    return ok;
-  }
-
-  charge(org, bytes) {
-    const left = (this.orgs.get(org) || 0) + bytes;
-    if (left > 0) this.orgs.set(org, left);
-    else this.orgs.delete(org);
-  }
-
-  // Marks a room to measure; forwarded counts admitted bytes already charged to org.
-  touch(org, room, forwarded = 0) {
+  // Queues a room to measure; a room already queued keeps its place.
+  touch(room) {
     if (room.length !== 32) return;
-    const entry = this.pending.get(room);
-    if (entry) entry.forwarded += forwarded;
-    else this.pending.set(room, { org, forwarded, settling: 0 });
+    this.pending.add(room);
     this.schedule(this.delay);
   }
 
@@ -172,21 +157,17 @@ export class HistoryLedger {
   async sync() {
     if (this.running) return this.running;
     this.running = (async () => {
-      const taken = [...this.pending].slice(0, 256).map(([room, entry]) => ({ room, entry, forwarded: entry.forwarded }));
+      const at = Date.now(); // before measuring: KyDrive expires reservations older than this
+      const taken = [...this.pending].slice(0, 256);
       const history = [];
-      for (const { room } of taken) history.push({ room, bytes: await this.relay.size(room) });
+      for (const room of taken) history.push({ room, bytes: await this.relay.size(room) });
       const removed = this.removed.slice(0, 100);
-      const retire = await this.report({ history, removed });
+      const { retire, measure } = await this.report({ at, history, removed });
       this.removed = this.removed.slice(removed.length);
-      // A write can still be in the relay's queue when it is measured, so bytes leave the ledger
-      // only after the next reported measurement. Measured rooms move to the back of the queue.
-      for (const { room, entry, forwarded } of taken) {
-        this.charge(entry.org, -entry.settling);
-        entry.settling = forwarded;
-        entry.forwarded -= forwarded;
-        this.pending.delete(room);
-        if (entry.forwarded || entry.settling) this.pending.set(room, entry);
-      }
+      // Measured rooms leave the queue; KyDrive lists any whose writes the measurement missed,
+      // and they rejoin at the back.
+      for (const room of taken) this.pending.delete(room);
+      for (const room of measure) this.pending.add(room);
       for (const room of retire) {
         if (!this.removed.includes(room) && await this.relay.remove(room)) this.removed.push(room);
       }

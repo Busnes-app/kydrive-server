@@ -43,19 +43,21 @@ const gatewayAuthority = authorityOrigin + '/api/vault-relay/gateway';
 const relayKey = createPrivateKey(readFileSync(process.env.KY_VAULT_RELAY_ADMIN_KEY_FILE));
 if (relayKey.asymmetricKeyType !== 'ed25519') throw new Error('the relay admin key must be Ed25519');
 
-async function report({ history, removed }) {
-  const body = Buffer.from(JSON.stringify({ at: Date.now(), history, removed }));
+async function report({ at, history, removed }) {
+  const body = Buffer.from(JSON.stringify({ at, history, removed }));
   const signature = sign(null, Buffer.concat([Buffer.from('kydrive-vault-gateway-v1\0'), body]), relayKey);
   const response = await fetch(gatewayAuthority, {
     method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(5000),
     headers: { 'content-type': 'application/json', 'kydrive-gateway-signature': signature.toString('base64url') },
   });
   if (response.status !== 200) throw Error('history report refused');
-  const { retire } = await response.json();
-  if (!Array.isArray(retire) || retire.some(room => typeof room !== 'string' || !roomID.test(room))) {
-    throw Error('invalid retired rooms');
+  const { retire, measure } = await response.json();
+  for (const rooms of [retire, measure]) {
+    if (!Array.isArray(rooms) || rooms.length > 256 || rooms.some(room => typeof room !== 'string' || !roomID.test(room))) {
+      throw Error('invalid rooms');
+    }
   }
-  return retire;
+  return { retire, measure };
 }
 const relay = new RelaySession(() => new WebSocket(upstreamSocket, {
   maxPayload: frameLimit, perMessageDeflate: false, followRedirects: false, handshakeTimeout: 3000,
@@ -226,7 +228,6 @@ function relayScope(token) {
 
 function bridge(client, relay, token, anchor) {
   const scope = relayScope(token);
-  const org = JSON.parse(scope)[0]; // fixed: a renewal keeps the scope
   const state = { joined: new Set(), joining: new Map(), identity: '', requestedHistory: false };
   let stopped = false;
   const stop = () => {
@@ -255,11 +256,10 @@ function bridge(client, relay, token, anchor) {
       return 'renewed';
     }
     const op = clientOperation(data, anchor, state.joined, state.joining, state.pong);
-    if (!op) return false;
-    const check = bytes => authorizeVaultRoom(authority, token, op.room, op.edit, bytes);
-    if (!await (op.edit ? ledger.admit(org, op.room, data.length, check) : check(0))) return false;
-    // Measure a room on every join too, so history a restart left unmeasured is found.
-    if (op.join !== undefined) ledger.touch(org, op.room);
+    // KyDrive reserves an edit frame's bytes against the quota until a measurement covers them.
+    if (!op || !await authorizeVaultRoom(authority, token, op.room, op.edit, op.edit ? data.length : 0)) return false;
+    // Measure a room on every write and join, so history a restart left unmeasured is found.
+    if (op.edit || op.join !== undefined) ledger.touch(op.room);
     if (op.join !== undefined) state.joining.set(op.join, op.room);
     if (op.leave) state.joined.delete(op.room);
     if (op.history) state.requestedHistory = true;

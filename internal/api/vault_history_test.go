@@ -19,6 +19,13 @@ import (
 
 // gatewaySync posts one signed gateway sync and returns its status and the rooms to retire.
 func gatewaySync(t *testing.T, srv *api.Server, key ed25519.PrivateKey, at time.Time, history []drive.VaultRoomHistory, removed []string, headers ...string) (int, []string) {
+	code, out := gatewaySyncAll(t, srv, key, at, history, removed, headers...)
+	return code, out.Retire
+}
+
+type syncAnswer struct{ Retire, Measure []string }
+
+func gatewaySyncAll(t *testing.T, srv *api.Server, key ed25519.PrivateKey, at time.Time, history []drive.VaultRoomHistory, removed []string, headers ...string) (int, syncAnswer) {
 	t.Helper()
 	body := vaultJSON(map[string]any{"at": at.UnixMilli(), "history": history, "removed": removed})
 	r := httptest.NewRequest("POST", "/api/vault-relay/gateway", bytes.NewReader(body))
@@ -30,23 +37,25 @@ func gatewaySync(t *testing.T, srv *api.Server, key ed25519.PrivateKey, at time.
 		r.Header.Set(headers[i], headers[i+1])
 	}
 	w := serve(srv, r)
-	var out struct{ Retire []string }
+	var out syncAnswer
 	if w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &out) != nil {
 		t.Fatalf("sync answer %s", w.Body)
 	}
-	return w.Code, out.Retire
+	return w.Code, out
 }
 
-func relayCheck(srv *api.Server, token, room string, edit bool, pending int64) int {
-	r := httptest.NewRequest("POST", "/api/vault-relay/check", bytes.NewReader(vaultJSON(map[string]any{"room": room, "edit": edit, "bytes": pending})))
+// relayCheck asks KyDrive to admit a frame of frame bytes; an admitted edit is reserved.
+func relayCheck(srv *api.Server, token, room string, edit bool, frame int64) int {
+	r := httptest.NewRequest("POST", "/api/vault-relay/check", bytes.NewReader(vaultJSON(map[string]any{"room": room, "edit": edit, "bytes": frame})))
 	r.Header.Set("Authorization", "Bearer "+token)
 	return serve(srv, r).Code
 }
 
-// TestVaultHistoryQuota (decision 9A): the gateway's measured CryptPad history counts against
-// the vault's workspace quota; a room over quota refuses writes at the next relay check but
-// still reads; only the gateway's key reports, and never lowers, a size; a purge releases the
-// bytes and lists the room for deletion on the relay until the gateway confirms it.
+// TestVaultHistoryQuota (decision 9A): CryptPad history counts against the vault's workspace
+// quota, reserved per admitted frame and then measured; a room over quota refuses writes at the
+// next relay check but still reads; only the gateway's key reports, and never lowers, a size; a
+// purge releases the bytes and lists the room for deletion on the relay until the gateway
+// confirms it.
 func TestVaultHistoryQuota(t *testing.T) {
 	v := newUploadVault(t)
 	public, key, err := ed25519.GenerateKey(nil)
@@ -96,11 +105,32 @@ func TestVaultHistoryQuota(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), `UPDATE drive_workspaces SET quota=? WHERE id=(SELECT workspace FROM drive_vaults)`, base+1000); err != nil {
 		t.Fatal(err)
 	}
-	if code := relayCheck(v.srv, edit, room, true, 1000); code != 204 {
-		t.Fatalf("write within quota: %d", code)
+	// expire ages otherRoom's reservations and measures it again, unchanged at 300 bytes.
+	expire := func() {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_rooms SET history_pending_at=history_pending_at-130`); err != nil {
+			t.Fatal(err)
+		}
+		gatewaySync(t, v.srv, key, time.Now(), []drive.VaultRoomHistory{{Room: otherRoom, Bytes: 300}}, nil)
 	}
 	if code := relayCheck(v.srv, edit, room, true, 1001); code != 413 {
-		t.Fatalf("unmeasured bytes past quota admitted: %d", code)
+		t.Fatalf("frame past quota admitted: %d", code)
+	}
+	if code := relayCheck(v.srv, edit, room, true, 600); code != 204 {
+		t.Fatalf("write within quota: %d", code)
+	}
+	// The reservation counts for every room of the workspace.
+	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 401); code != 413 {
+		t.Fatalf("reserved history not charged to the workspace: %d", code)
+	}
+	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 400); code != 204 {
+		t.Fatalf("write up to quota refused: %d", code)
+	}
+	if code := relayCheck(v.srv, edit, room, true, 1); code != 413 {
+		t.Fatalf("write past reserved quota admitted: %d", code)
+	}
+	if code, out := gatewaySyncAll(t, v.srv, key, time.Now(), nil, nil); code != 200 || len(out.Measure) != 2 {
+		t.Fatalf("reserved rooms not listed to measure: %d %v", code, out.Measure)
 	}
 
 	// Forged reports: no signature, another key, a relay lease, a browser origin, a stale time.
@@ -118,22 +148,27 @@ func TestVaultHistoryQuota(t *testing.T) {
 		}
 	}
 
-	if code, retire := gatewaySync(t, v.srv, key, time.Now(), []drive.VaultRoomHistory{{Room: room, Bytes: 900}}, nil); code != 200 || len(retire) != 0 {
+	// Measured growth covers the reservation: room fully, otherRoom 300 of its 400.
+	if code, retire := gatewaySync(t, v.srv, key, time.Now(), []drive.VaultRoomHistory{{Room: room, Bytes: 600}, {Room: otherRoom, Bytes: 300}}, nil); code != 200 || len(retire) != 0 {
 		t.Fatalf("gateway report: %d %v", code, retire)
+	}
+	if _, out := gatewaySyncAll(t, v.srv, key, time.Now(), nil, nil); len(out.Measure) != 1 || out.Measure[0] != otherRoom {
+		t.Fatalf("partly measured room not listed: %v", out.Measure)
 	}
 	// A lower or forged-down size is ignored: history on the relay only grows.
 	if code, _ := gatewaySync(t, v.srv, key, time.Now(), []drive.VaultRoomHistory{{Room: room, Bytes: 10}}, nil); code != 200 {
 		t.Fatalf("lower report: %d", code)
 	}
-	// The 900 measured bytes count: 100 more fit, 101 do not, for any room of the workspace.
-	if code := relayCheck(v.srv, edit, room, true, 101); code != 413 {
+	if code := relayCheck(v.srv, edit, room, true, 1); code != 413 {
 		t.Fatalf("measured history not refused at the relay check: %d", code)
 	}
+	// otherRoom's last 100 reserved bytes no measurement covered expire; the 900 measured stay.
+	expire()
 	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 101); code != 413 {
 		t.Fatalf("measured history not charged to the workspace: %d", code)
 	}
 	if code := relayCheck(v.srv, edit, room, true, 100); code != 204 {
-		t.Fatalf("write up to quota refused: %d", code)
+		t.Fatalf("expired reservation still charged: %d", code)
 	}
 	gatewaySync(t, v.srv, key, time.Now(), []drive.VaultRoomHistory{{Room: room, Bytes: 1001}}, nil)
 	if code := relayCheck(v.srv, edit, room, true, 0); code != 413 {
@@ -148,19 +183,20 @@ func TestVaultHistoryQuota(t *testing.T) {
 		t.Fatalf("a trashed file released its history: %d", code)
 	}
 	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 204)
-	// The purge released the file's version and its 1001 bytes of history.
-	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 1000+first); code != 204 {
-		t.Fatalf("purge kept bytes charged: %d", code)
-	}
-	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 1001+first); code != 413 {
+	// The purge released the file's version and its 1001 bytes of history; otherRoom keeps 300.
+	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 701+first); code != 413 {
 		t.Fatalf("purge released more than the file: %d", code)
 	}
+	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 700+first); code != 204 {
+		t.Fatalf("purge kept bytes charged: %d", code)
+	}
+	expire()
 	// A retired room's late report charges nothing; the room waits for deletion on the relay.
 	_, retire := gatewaySync(t, v.srv, key, time.Now(), []drive.VaultRoomHistory{{Room: room, Bytes: 5000}}, nil)
 	if len(retire) != 1 || retire[0] != room {
 		t.Fatalf("purged room not listed for deletion: %v", retire)
 	}
-	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 1000+first); code != 204 {
+	if code := relayCheck(v.srv, otherEdit, otherRoom, true, 700+first); code != 204 {
 		t.Fatalf("a retired room's report was charged: %d", code)
 	}
 	// Only a retired room is ever marked deleted.

@@ -69,89 +69,56 @@ test('a closed relay session fails its calls and reconnects', async () => {
   assert.equal(opened, 2);
 });
 
-const org = 'org-1';
-const allow = () => async () => true;
+test('a relay that never identifies fails the session, and the next call reconnects', { timeout: 2000 }, async () => {
+  let opened = 0;
+  const relay = fakeRelay(() => [null, 7, null]);
+  const silent = () => Object.assign(new EventEmitter(), { send() {}, terminate() {} });
+  const session = new RelaySession(() => opened++ ? relay.open() : silent(), privateKey, 50);
+  await assert.rejects(session.size(room), /identity timed out/);
+  assert.equal(await session.size(room), 7);
+});
 
-test('the ledger charges unmeasured writes until a later reported measurement covers them', async () => {
+const answer = (measure = [], retire = []) => async () => ({ retire, measure });
+
+test('the ledger measures queued rooms and requeues the ones KyDrive lists', async () => {
   let stored = 0;
   const reports = [];
   const relay = { size: async () => stored, remove: async () => true };
-  const ledger = new HistoryLedger(relay, async body => { reports.push(body); return []; }, 1e9);
-  let seen;
-  assert.ok(await ledger.admit(org, room, 100, allow()));
-  assert.ok(await ledger.admit(org, room, 50, async bytes => { seen = bytes; return true; }));
-  assert.equal(seen, 150, 'the check sees earlier writes and this frame');
-  assert.ok(!await ledger.admit(org, room, 70, async () => false));
-  assert.equal(ledger.orgs.get(org), 150, 'a refused frame releases its reservation');
+  let measure = [room];
+  const ledger = new HistoryLedger(relay, async body => { reports.push(body); return { retire: [], measure }; }, 1e9);
+  ledger.touch(room);
+  ledger.touch(room);
+  ledger.touch('b0'.repeat(17));
+  assert.deepEqual([...ledger.pending], [room], 'an ephemeral room stores nothing');
   stored = 400;
   await ledger.sync();
   assert.deepEqual(reports.at(-1).history, [{ room, bytes: 400 }]);
-  assert.equal(ledger.orgs.get(org), 150, 'a write may still be queued at the relay');
+  assert.ok(ledger.pending.has(room), 'KyDrive still holds a reservation the measurement missed');
+  measure = [];
   await ledger.sync();
-  assert.equal(ledger.orgs.get(org), undefined, 'the next measurement covers it');
   assert.ok(!ledger.pending.has(room));
   clearTimeout(ledger.timer);
 });
 
-test('a failed report keeps the unmeasured bytes', async () => {
+test('a failed report keeps the rooms queued', async () => {
   const relay = { size: async () => 10, remove: async () => true };
   const ledger = new HistoryLedger(relay, async () => { throw Error('KyDrive unavailable'); }, 1e9);
-  await ledger.admit(org, room, 70, allow());
+  ledger.touch(room);
   await assert.rejects(ledger.sync());
-  await assert.rejects(ledger.sync());
-  assert.equal(ledger.orgs.get(org), 70);
+  assert.ok(ledger.pending.has(room));
   clearTimeout(ledger.timer);
 });
 
-test('a write during measurement stays charged', async () => {
-  let ledger;
-  let writes = 1;
-  const relay = { size: async () => { if (writes--) await ledger.admit(org, room, 30, allow()); return 5; }, remove: async () => true };
-  ledger = new HistoryLedger(relay, async () => [], 1e9);
-  await ledger.admit(org, room, 20, allow());
-  await ledger.sync();
-  await ledger.sync();
-  assert.equal(ledger.orgs.get(org), 30);
-  clearTimeout(ledger.timer);
-});
-
-test('an ephemeral room keeps no charge', async () => {
-  const ledger = new HistoryLedger({}, async () => [], 1e9);
-  assert.ok(await ledger.admit(org, 'b0'.repeat(17), 40, allow()));
-  assert.equal(ledger.orgs.size + ledger.pending.size, 0);
-});
-
-// KyDrive's check with delayed answers: measured history plus the gateway's pending bytes must
-// fit the quota. No measurement lands while the writes race.
-for (const shared of [true, false]) {
-  test('concurrent writes stay within the quota, ' + (shared ? 'same room' : 'rooms sharing a quota'), async () => {
-    const quota = 1000, measured = 400, frame = 100;
-    const ledger = new HistoryLedger({ size: async () => measured, remove: async () => true }, async () => [], 1e9);
-    const check = async bytes => {
-      await new Promise(resolve => setTimeout(resolve, Math.random() * 20));
-      return measured + bytes <= quota;
-    };
-    const rooms = Array.from({ length: 20 }, (_, i) => shared ? room : 'c' + i.toString(16).padStart(31, '0'));
-    const admitted = await Promise.all(rooms.map(r => ledger.admit(org, r, frame, check)));
-    const total = admitted.filter(Boolean).length * frame;
-    assert.ok(total <= quota - measured, 'admitted ' + total);
-    assert.ok(total > 0);
-    assert.equal(ledger.orgs.get(org), total, 'refused frames left no reservation');
-    assert.ok(await ledger.admit('org-2', room, frame, check), 'another org has its own quota');
-    clearTimeout(ledger.timer);
-  });
-}
-
-test('every pending room is measured within a bounded number of syncs', async () => {
+test('every queued room is measured within a bounded number of syncs', async () => {
   const measured = new Set();
   const relay = { size: async r => { measured.add(r); return 0; }, remove: async () => true };
-  const ledger = new HistoryLedger(relay, async () => [], 1e9);
+  const ledger = new HistoryLedger(relay, answer(), 1e9);
   const rooms = Array.from({ length: 600 }, (_, i) => 'd' + i.toString(16).padStart(31, '0'));
-  for (const r of rooms) await ledger.admit(org, r, 1, allow());
+  for (const r of rooms) ledger.touch(r);
   for (let i = 0; i < 3; i++) {
     await ledger.sync();
     // The first batch keeps writing, which must not starve the rest.
-    for (const r of rooms.slice(0, 256)) await ledger.admit(org, r, 1, allow());
+    for (const r of rooms.slice(0, 256)) ledger.touch(r);
   }
   assert.equal(measured.size, rooms.length);
   clearTimeout(ledger.timer);
@@ -161,7 +128,7 @@ test('retired rooms are deleted and acknowledged on the next report', async () =
   const reports = [];
   const removed = [];
   const relay = { size: async () => 0, remove: async r => { removed.push(r); return r === room; } };
-  const ledger = new HistoryLedger(relay, async body => { reports.push(body); return reports.length === 1 ? [room, 'b0'.repeat(16)] : []; }, 1e9);
+  const ledger = new HistoryLedger(relay, async body => { reports.push(body); return { measure: [], retire: reports.length === 1 ? [room, 'b0'.repeat(16)] : [] }; }, 1e9);
   await ledger.sync();
   assert.deepEqual(removed, [room, 'b0'.repeat(16)]);
   await ledger.sync();
