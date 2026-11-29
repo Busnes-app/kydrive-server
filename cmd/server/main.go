@@ -329,11 +329,11 @@ func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
 		return nil
 	}
 	adminPass := os.Getenv("KY_ADMIN_PASSWORD")
-	passwordFile := ""
+	initialFile := ""
 	var err error
 	if adminPass == "" {
 		adminPass = crypto.RandomHex(12)
-		if passwordFile, err = writeInitialAdminPassword(dataDir, adminPass); err != nil {
+		if initialFile, err = writeInitialAdminPassword(dataDir, adminPass); err != nil {
 			return fmt.Errorf("failed to record bootstrap admin password: %w", err)
 		}
 	}
@@ -351,16 +351,16 @@ func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
 			MustChangePassword: true,
 		})
 	}
-	if !created && passwordFile != "" {
-		if rerr := os.Remove(passwordFile); rerr != nil {
-			log.Printf("[SECURITY] remove %s by hand: %v", passwordFile, rerr)
+	if !created && initialFile != "" {
+		if rerr := os.Remove(initialFile); rerr != nil {
+			log.Printf("[SECURITY] remove %s by hand: %v", initialFile, rerr)
 		}
 	}
 	if err != nil {
 		return fmt.Errorf("failed to create bootstrap admin: %w", err)
 	}
-	if created && passwordFile != "" {
-		log.Printf("[SECURITY] Initial bootstrap: created admin account %q; its password is in %s (delete the file after first sign-in)", "admin", passwordFile)
+	if created && initialFile != "" {
+		log.Printf("[SECURITY] Initial bootstrap: created admin account %q; its password is in %s (delete the file after first sign-in)", "admin", initialFile)
 	}
 	return nil
 }
