@@ -95,7 +95,7 @@ func TestInstallerSocketActivationAndAdministratorSeparation(t *testing.T) {
 			t.Fatal("administrator grant", subject, got.Code, got.Body.String())
 		}
 		if subject == "owner-subject" {
-			for _, route := range [][2]string{{"POST", "/api/drive/personal-workspace"}, {"GET", "/api/drive/files/anything/download"}, {"GET", "/editor.html"}, {"POST", "/api/drive/workspaces/anything/tokens"}} {
+			for _, route := range [][2]string{{"POST", "/api/drive/personal-workspace"}, {"GET", "/api/drive/files/anything/download"}, {"POST", "/api/drive/workspaces/anything/tokens"}} {
 				// The web app recognises this refusal by its message (ownFilesRefused, web/src/pages/drive/client.ts).
 				if got := do(t, srv, route[0], route[1], cookie); got.Code != http.StatusForbidden || !strings.Contains(got.Body.String(), "Use your everyday identity") {
 					t.Fatal("administrator ordinary use", route, got.Code, got.Body.String())

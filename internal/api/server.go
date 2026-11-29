@@ -24,7 +24,6 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
-	"github.com/Busnes-app/kydrive-server/internal/editor"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/scim"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
@@ -44,8 +43,6 @@ type Server struct {
 	ready      readiness // /readyz
 	now        func() time.Time
 	maxExport  int64 // personal export cap in bytes (export.go)
-	editor     *editor.Client
-	editorErr  error
 	revokeMu   sync.Mutex
 	orgsMu     sync.Mutex // one org poll at a time: each starts from the last one's revision
 	orgsOK     time.Time  // the last successful org poll, under orgsMu
@@ -192,7 +189,6 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		s.powSpent.Spend = func(salt string, expires int64) bool { return s.spend("pow", salt, time.Unix(expires+1, 0)) }
 	}
 
-	s.editor, s.editorErr = editor.FromEnv(cfg.Server.AppURL, cfg.Server.Environment)
 	s.openObjects()
 	s.loadExemptNetworks()
 	s.newKyPost()
@@ -419,7 +415,6 @@ func (s *Server) routes() {
 	// KyPost's signed routes (kypost.go); the ticket upload is ServeHTTP's.
 	s.mux.HandleFunc("POST /api/suite/kypost/upload-tickets", s.kypostSigned(kypostEventTicket, 60, s.kypostTicket))
 	s.mux.HandleFunc("POST /api/suite/kypost/status", s.kypostSigned(kypostEventStatus, 120, s.kypostStatusRoute))
-	s.mux.HandleFunc("POST /api/suite/kypost/view-tickets", s.kypostSigned(kypostEventView, 60, s.kypostViewTicket))
 	s.mux.HandleFunc("GET /api/settings/kypost", s.platformAdmin(s.handleKyPostStatus))
 	s.mux.HandleFunc("POST /api/auth/step-up", s.requireAuthenticated(s.handleStepUp))
 
@@ -469,9 +464,10 @@ func (s *Server) routes() {
 		fonts.ServeHTTP(w, r)
 	})
 
-	// Retired integrations (WebDAV, MCP, the agent skill, organisation links' /l/ page, the
-	// picker) answer 404, not the SPA shell, so an old client or link fails plainly.
-	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/", "/l", "/l/", "/pick"} {
+	// Retired integrations (WebDAV, MCP, the agent skill, the Euro-Office editor and viewer
+	// pages, organisation links' /l/ page, the picker) answer 404, not the SPA shell, so an
+	// old client or link fails plainly.
+	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/", "/editor.html", "/editor-bootstrap.js", "/view.html", "/view-bootstrap.js", "/l", "/l/", "/pick"} {
 		s.mux.HandleFunc(p, http.NotFound)
 	}
 
@@ -642,12 +638,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Expose-Headers", "Upload-Offset")
 		}
 		s.handleTicketUpload(w, r, p)
-		return
-	}
-
-	// A viewing copy's bytes come from KyPost's server, never a browser: no CORS grant at all.
-	if strings.HasPrefix(r.URL.Path, viewPath) {
-		s.handleViewUpload(w, r)
 		return
 	}
 

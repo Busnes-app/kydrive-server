@@ -65,7 +65,7 @@ live in `recoveryclient` and in the settings rows it reads and writes through th
   package's wiring buys: `KY_BACKUP_ALLOW_PRIVATE_RECOVERY` admits RFC1918 and CGNAT and
   nothing else.
 
-- `Collect` also seals `config/integrations.json` with session, OIDC, SCIM and editor secrets. Keep this member out of responses and logs.
+- `Collect` also seals `config/integrations.json` with session, OIDC and SCIM secrets. Keep this member out of responses and logs.
 - A drive with versions requires `KYDRIVE_BULK_BACKUP_REPOSITORY` (a path outside its primary data directory, or offsite S3 or rest-server). Restic encrypts/deduplicates the exact blobs referenced by the SQLite snapshot; `data/drive-bulk.json` binds snapshot ID, blob UUIDs, sizes and SHA-256 digests to the sealed capsule.
 - `drive-bulk.json` is version 2: each file carries `sealed`, and a sealed blob is checked at a size `drive.StoredSizeOK` allows (KYB2, or KYB1 until migration) and decrypted to verify its plaintext digest. `RestoreBulk` accepts version 1 (plaintext blobs only) and version 2; restore decrypts with the key the capsule carries.
 - `RestoreBulk` compares manifest references with the restored database and authenticates/verifies every file before publishing a new blobs directory. Drills perform this restore in scratch space. Before calling restic it refuses when the target's filesystem (`statfs`, `freeSpace` seam) has less than the manifest's on-disk bytes plus 10% and 64 MiB free.

@@ -10,7 +10,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
 
-// Blank document, spreadsheet, presentation and drawing templates contain no scripts or external resources.
+// The blank drawing template contains no scripts or external resources.
 //
 //go:embed templates/blank.*
 var documentTemplates embed.FS
@@ -26,14 +26,8 @@ func (s *Server) driveNewDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	extension := map[string]string{
-		"document":     "docx",
-		"spreadsheet":  "xlsx",
-		"presentation": "pptx",
-		"markdown":     "md",
-		"note":         "md",
-		"rtf":          "rtf",
-		"whiteboard":   "excalidraw",
-		"diagram":      "excalidraw",
+		"whiteboard": "excalidraw",
+		"diagram":    "excalidraw",
 	}[in.Kind]
 	if extension == "" || !drive.ValidName(in.Name) {
 		s.driveError(w, drive.ErrInvalid)

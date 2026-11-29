@@ -21,8 +21,7 @@ func ReplicaField(key []byte, name, value string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// ReplicaFingerprint covers effective shared config; editor adds its validated settings at
-// the command boundary. DataDir, bind addresses, pools, proxies, certificate/secret file
+// ReplicaFingerprint covers effective shared config. DataDir, bind addresses, pools, proxies, certificate/secret file
 // paths and local backup directories belong to each host, not to the shared database.
 func ReplicaFingerprint(c *Config) map[string]string {
 	b := strconv.FormatBool

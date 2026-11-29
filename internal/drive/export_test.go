@@ -309,12 +309,6 @@ func QueryRow(ctx context.Context, s *Store, q string, args ...any) *sql.Row {
 	return s.db.QueryRowContext(ctx, q, args...)
 }
 
-// AgeViewCopy moves a viewing copy's expiry and ticket expiry back by d.
-func AgeViewCopy(s *Store, id string, d time.Duration) error {
-	_, err := s.db.Exec(`UPDATE drive_view_copies SET expires=expires-?,ticket_expires=ticket_expires-? WHERE id=?`, int64(d.Seconds()), int64(d.Seconds()), id)
-	return err
-}
-
 // QueryString scans one text column into out.
 func QueryString(ctx context.Context, s *Store, q string, out *string, args ...any) error {
 	return s.db.QueryRowContext(ctx, q, args...).Scan(out)
@@ -354,4 +348,14 @@ func ExpireOrgKeys(s *Store) {
 		k.until = time.Time{}
 		s.orgKeys.m[o] = k
 	}
+}
+
+// BackfillVaultFeed runs schema 38's feed backfill again on a migrated database.
+func BackfillVaultFeed(ctx context.Context, s *Store) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return backfillVaultFeed(ctx, tx) })
+}
+
+// VaultFits is vaultFits in a transaction of its own.
+func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
 }

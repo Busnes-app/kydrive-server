@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { ArrowLeft, ChevronRight, Copy, Download, ExternalLink, FolderInput, FolderOpen, FolderPlus, FolderUp, History, PenLine, RefreshCw, RotateCcw, Share2, Trash2, Upload, X } from 'lucide-react';
-import { HttpError, bytes, breadcrumb, change, ownFilesRefused, editorURL, file, folder, hasEditor, opensInEditor, grant, group, list, record, remove, response, version, workspace } from './drive/client';
+import { HttpError, bytes, breadcrumb, change, ownFilesRefused, editorURL, file, folder, hasEditor, grant, group, list, record, remove, response, version, workspace } from './drive/client';
 import { WorkspaceAdmin } from './drive/WorkspaceAdmin';
 import { MoveDialog } from './drive/MoveDialog';
 import { ShareDialog } from './drive/ShareDialog';
@@ -22,9 +22,9 @@ import { When } from '../components/When';
 
 export type { Workspace } from './drive/client';
 
-export type DocumentKind = 'document' | 'spreadsheet' | 'presentation' | 'markdown' | 'rtf' | 'whiteboard';
-export const extensions: Record<DocumentKind, string> = { document: 'docx', spreadsheet: 'xlsx', presentation: 'pptx', markdown: 'md', rtf: 'rtf', whiteboard: 'excalidraw' };
-export const documentKinds: [DocumentKind, string][] = [['document', 'New document'], ['spreadsheet', 'New spreadsheet'], ['presentation', 'New presentation'], ['markdown', 'New markdown'], ['rtf', 'New rich text'], ['whiteboard', 'New whiteboard']];
+export type DocumentKind = 'whiteboard';
+export const extensions: Record<DocumentKind, string> = { whiteboard: 'excalidraw' };
+export const documentKinds: [DocumentKind, string][] = [['whiteboard', 'New whiteboard']];
 
 // trashNotice tells what happens to trash. A workspace's trash_days of 0 follows the drive-wide
 // setting (default 90 days), which only administrators can read, so it never promises forever.
@@ -260,7 +260,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         </tr>; })}
         {visibleFiles.map(f => { const key = keyOf('file', f.id); return <tr key={key} className={picked.has(key) ? 'is-selected' : undefined}>
           {selectable && <td className="col-select"><input type="checkbox" aria-label={`Select ${f.name}`} checked={picked.has(key)} onChange={e => toggle(key, e.target.checked)} /></td>}
-          <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{f.trashed ? <span className="drive-file-name">{f.name}</span> : opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...fileTarget}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{f.modified && <><When value={f.modified} relativeOnly /> · </>}{bytes(f.size)}</span></span></span></td>
+          <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{f.trashed ? <span className="drive-file-name">{f.name}</span> : hasEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...fileTarget}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{f.modified && <><When value={f.modified} relativeOnly /> · </>}{bytes(f.size)}</span></span></span></td>
           <td className="col-modified">{f.modified ? <When value={f.modified} relativeOnly /> : '—'}</td><td className="num">{bytes(f.size)}</td>
           <td className="col-actions">{f.trashed ? <div className="button-row">{restoreButton(() => void run(() => change(`/api/drive/files/${f.id}/trash`, 'PUT', { revision: f.revision, trashed: false })))}{purgeButton(() => void purge(`/api/drive/files/${f.id}`, f.name))}</div>
             : <Menu className="row-menu" label={`Actions for ${f.name}`} items={fileActions(f)} />}</td>

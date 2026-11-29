@@ -73,14 +73,14 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("retention: %v", err)
 		}
-		if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("retention blob cleanup: %v", err)
 		}
 		blobs, err = s.store.Drive().ApplyVaultRetention(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("vault retention: %v", err)
 		}
-		if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("vault retention blob cleanup: %v", err)
 		}
 		// Deleted workspaces wait the drive-wide trash age too; 0 keeps them until restored.
@@ -88,13 +88,19 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("workspace purge: %v", err)
 		}
-		if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("workspace purge blob cleanup: %v", err)
 		}
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil && ctx.Err() == nil {
 			log.Printf("orphan sweep: %v", err)
 		} else if n > 0 {
 			log.Printf("orphan sweep: removed %d files", n)
+		}
+		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.
+		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); err != nil && ctx.Err() == nil {
+			log.Printf("viewing copy sweep: %v", err)
+		} else if n > 0 {
+			log.Printf("viewing copy sweep: removed %d files", n)
 		}
 		if n, err := s.store.Drive().ExpireUploads(ctx, s.stagingRoot()); err != nil && ctx.Err() == nil {
 			log.Printf("upload expiry: %v", err)
@@ -103,17 +109,6 @@ func (s *Server) RunRetention(ctx context.Context) {
 		}
 		if err := s.store.Drive().ExpireTickets(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("kypost ticket expiry: %v", err)
-		}
-		blobs, err = s.store.Drive().ExpireViewCopies(ctx)
-		if err != nil && ctx.Err() == nil {
-			log.Printf("viewing copy expiry: %v", err)
-		}
-		if err = drive.RemoveBlobs(s.viewRoot(), blobs); err != nil {
-			log.Printf("viewing copy cleanup: %v", err)
-		}
-		// Every copy is gone at ViewLife: anything older is a crash's leftover.
-		if _, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), drive.ViewLife+time.Hour); err != nil && ctx.Err() == nil {
-			log.Printf("viewing copy sweep: %v", err)
 		}
 		if err := s.store.Drive().PruneChanges(ctx, time.Now().Add(-changeRetention)); err != nil && ctx.Err() == nil {
 			log.Printf("change log prune: %v", err)

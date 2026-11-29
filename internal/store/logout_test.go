@@ -3,7 +3,6 @@ package store_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -56,7 +55,7 @@ func TestEndSSOSessionStaysInItsOrg(t *testing.T) {
 }
 
 // A logout token is spent in the transaction that revokes: a revocation that fails leaves
-// it unspent, so the retry ends the browser and editor sessions, and only then is it spent.
+// it unspent, so the retry ends the browser session, and only then is it spent.
 func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 	ctx := context.Background()
 	cfg := testdb.Config(t)
@@ -76,22 +75,9 @@ func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 	if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "browser", UserID: "u", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), SSOSID: "sid"}, "", false); err != nil {
 		t.Fatal(err)
 	}
-	ws, err := st.Drive().EnsurePersonalWorkspace(ctx, "u")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := st.Drive().Publish(ctx, "u", drive.File{Workspace: ws, Name: "doc.txt"}, drive.Version{Blob: "blob", Size: 1, Digest: strings.Repeat("a", 64), Sealed: true}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	exec(`INSERT INTO drive_editor_sessions(id,file_id,revision,user_id,token_hash,expires,sso_sid) VALUES('editor',?,1,'u','editor-hash',?,'sid')`, f.ID, time.Now().Add(time.Hour).Unix())
-	open := func() (browser, editor bool) {
+	open := func() bool {
 		_, err := st.Sessions().GetSession(ctx, "browser")
-		var revoked bool
-		if err := db.QueryRow(`SELECT revoked FROM drive_editor_sessions WHERE id='editor'`).Scan(&revoked); err != nil {
-			t.Fatal(err)
-		}
-		return err == nil, !revoked
+		return err == nil
 	}
 
 	// One revocation fails after the token would have been spent.
@@ -105,16 +91,16 @@ func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 	if _, err := st.Sessions().EndSSOSession(ctx, "sid", "", time.Now().Add(time.Minute), token); err == nil {
 		t.Fatal("the injected failure did not fail the revocation")
 	}
-	if b, e := open(); !b || !e {
-		t.Fatalf("a failed revocation half applied: browser %v, editor %v", b, e)
+	if !open() {
+		t.Fatal("a failed revocation half applied")
 	}
 	exec(`DROP TRIGGER fail_once` + map[bool]string{true: ` ON sessions`}[testdb.Postgres()])
 
 	if _, err := st.Sessions().EndSSOSession(ctx, "sid", "", time.Now().Add(time.Minute), token); err != nil {
 		t.Fatal("retry:", err)
 	}
-	if b, e := open(); b || e {
-		t.Fatalf("the retry left access: browser %v, editor %v", b, e)
+	if open() {
+		t.Fatal("the retry left the browser session")
 	}
 	if _, err := st.Sessions().EndSSOSession(ctx, "sid", "", time.Now().Add(time.Minute), token); !errors.Is(err, store.ErrLogoutTokenSpent) {
 		t.Fatalf("a replay was not recognised: %v", err)

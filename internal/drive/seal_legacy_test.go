@@ -239,7 +239,7 @@ func TestSealLegacyBlobsConcurrentWithPurge(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-		drive.RemoveBlobs(objects.Dir(root), blobs)
+		drive.RemoveOrgBlobs(objects.Dir(root), blobs)
 	})
 	wg.Wait()
 	if _, err := d.SealLegacyBlobs(ctx, root, testKey); err != nil {

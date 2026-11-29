@@ -27,8 +27,9 @@ address according to the product’s proxy guide.
 ## Install a separate drive instance
 
 The drive is a separate service, but everyday users need **KyIdentity OIDC and SCIM
-provisioning**. The local bootstrap administrator is for managing the service. Euro-Office
-is optional for document editing, and desktop sync needs an M7-compatible server.
+provisioning**. The local bootstrap administrator is for managing the service. Desktop sync
+needs an M7-compatible server. There is no server-side document editor: Euro-Office is
+removed (whole-drive E2E decision 10).
 
 ```sh
 [ -e .env ] || (umask 077; cp .env.example .env)
@@ -47,9 +48,7 @@ Register callback `<drive origin>/api/sso/kysignon/callback` and back-channel lo
 `<drive origin>/api/sso/kysignon/backchannel-logout`, keep
 `KY_SSO_AUTO_PROVISION=false`, and follow [identity and permissions](docs/PERMISSIONS.md#identity-and-permissions)
 for subjects, groups and administrator grants. Configure a TLS proxy with exact trusted
-peers (`KY_TRUSTED_PROXIES` in `.env.runtime`) as described in the README. Configure the separate editor and its JWT secret only
-if editing is needed; otherwise clear `KYDRIVE_EDITOR_URL` and `KYDRIVE_EDITOR_SECRET`
-from the example. Example origins are not working services.
+peers (`KY_TRUSTED_PROXIES` in `.env.runtime`) as described in the README. Example origins are not working services.
 
 ```sh
 docker compose config --quiet
@@ -69,7 +68,7 @@ preserve it and find the correct key instead of reinitializing.
 The capsule seals metadata/keys and references bulk snapshots; it is not a copy of every
 file. Complete both parts of [recovery](docs/RESTORE.md). For source builds select
 `docker-compose.yml` plus `docker-compose.build.yml` on **every** Compose command, build,
-and start the same overlay selection. See [NAS package](docs/DEPLOYMENT.md#nas-package) and [Euro-Office on Docker](docs/EURO-DOCKER.md).
+and start the same overlay selection. See [NAS package](docs/DEPLOYMENT.md#nas-package).
 
 ## Keep it recoverable
 

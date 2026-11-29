@@ -6,6 +6,7 @@ type (
 	Binding    = vault.Binding
 	Checkpoint = vault.Checkpoint
 	Deletion   = vault.Deletion
+	FeedEntry  = vault.FeedEntry
 	Head       = vault.Head
 	Receipt    = vault.Receipt
 	Record     = vault.Record
@@ -13,6 +14,19 @@ type (
 	RecoveryRecord = vault.RecoveryRecord
 	Revision       = vault.Revision
 	State          = vault.State
+	TreeHead       = vault.TreeHead
+	TreeItem       = vault.TreeItem
+)
+
+// Tree statement actions and item kinds.
+const (
+	Create     = vault.Create
+	Move       = vault.Move
+	Trash      = vault.Trash
+	Restore    = vault.Restore
+	Purge      = vault.Purge
+	FileItem   = vault.FileItem
+	FolderItem = vault.FolderItem
 )
 
 const MaxDocumentBytes = vault.MaxDocumentBytes

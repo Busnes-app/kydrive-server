@@ -137,6 +137,7 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultCheckpointsSchema,
 	vaultRecoverySchema,
 	vaultStorageSchema,
+	vaultTreeSchema,
 }
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),
@@ -300,6 +301,11 @@ func (s *Store) migrateTo(ctx context.Context, version int) error {
 			}
 			if i+1 == clashVersion {
 				if err := s.renameClashes(ctx, tx); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+			}
+			if i+1 == treeVersion {
+				if err := backfillVaultFeed(ctx, tx); err != nil {
 					return fmt.Errorf("drive schema %d: %w", i+1, err)
 				}
 			}
