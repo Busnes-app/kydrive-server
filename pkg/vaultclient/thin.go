@@ -16,7 +16,7 @@ import (
 // older UTC day. Manual saves and a file's current revision are never thinned.
 type Thinning struct{ Recent time.Duration }
 
-// DefaultThinning is option (a): the last hour plus one a day, pending the owner's choice.
+// DefaultThinning is option (a), the owner's choice: the last hour plus one a day.
 var DefaultThinning = Thinning{Recent: time.Hour}
 
 const dayMS = int64(24 * time.Hour / time.Millisecond)

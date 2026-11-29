@@ -306,8 +306,7 @@ Decided by lichenford on 28 November 2026. The owner may override it.
 
 ### Automatic revisions and thinning (D7, N = 1)
 
-Added by knot on 29 November 2026. **Owner decision pending (CryptPad retention a/b/c).**
-Option (a) is built as the default until the owner picks.
+Added by knot on 29 November 2026. **The owner chose option (a) on 29 November 2026.**
 
 - **Why.** D7 sets the editor's export interval N by a cost test. The measurements
   (`2026-11-29-cryptpad-cost-measurements.md`, "Two conditions come with N = 1") recommend
@@ -316,7 +315,7 @@ Option (a) is built as the default until the owner picks.
 - **The options.**
   - **(a)** The timer skips a document unchanged since its last export. Automatic revisions are
     thinned to every one from the last hour, plus the newest automatic revision of each older
-    UTC day. Manual saves are never thinned. **Built as the default.**
+    UTC day. Manual saves are never thinned. **Chosen and built.**
   - **(b)** Option (a) with a different window (`vaultclient.Thinning.Recent`).
   - **(c)** No thinning, with a larger N. Storage then grows by 60/N × the document size per
     editing hour.
