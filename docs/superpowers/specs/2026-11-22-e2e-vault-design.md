@@ -349,7 +349,9 @@ override it. Where this section and Names (Formats) differ, this section is what
     - A folder never moves into its own subtree.
     - No path holds more than 256 folders. A create or move is refused when the new
       parent's path, plus a placed folder itself and the folder levels under it, would pass
-      that.
+      that. Folders count whatever their state, purged ones included. The trash age purges
+      without a statement, so members' trees cannot tell a purged folder from a trashed one,
+      and counting every state keeps them in agreement with the server.
     - A live name is unique in its folder.
     - An item inside a trashed folder takes no version, no statement and no new child, until
       the folder is restored.

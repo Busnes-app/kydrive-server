@@ -326,9 +326,10 @@ VALUES(?,?,?,'live',0,'{}','folder',?,?,'{}')`, drive.DefaultOrg, v.head.Vault, 
 	v.create(vault.FileItem, uuid.NewString(), parent, "w", 204)
 }
 
-// TestVaultMoveDepthIgnoresPurged: a purged folder no longer counts toward the path limit, as
-// in the client's tree, so a folder whose only subfolder was purged moves to the deepest level.
-func TestVaultMoveDepthIgnoresPurged(t *testing.T) {
+// TestVaultMoveDepthCountsPurged: purged folders still count toward the path limit. The trash
+// age purges without a statement, so members' trees cannot tell a purged folder from a trashed
+// one, and the server must count both to agree with them.
+func TestVaultMoveDepthCountsPurged(t *testing.T) {
 	v := newUploadVault(t)
 	db := testdb.Open(t, v.cfg.Database)
 	insert := func(id, parent, state string) {
@@ -347,5 +348,5 @@ VALUES(?,?,?,?,0,'{}','folder',?,?,'{}')`, drive.DefaultOrg, v.head.Vault, id, s
 	folder := uuid.NewString()
 	v.create(vault.FolderItem, folder, "", "x", 204)
 	insert(uuid.NewString(), folder, "purged")
-	v.move(folder, parent, "x", 204)
+	v.move(folder, parent, "x", 409)
 }

@@ -40,12 +40,13 @@ type Tree struct {
 	latest     map[string]int64 // newest revision per file, placed or not
 	purged     map[string]map[int64]bool
 	kids       map[string]map[string]bool // unpurged items by parent
+	folders    map[string]map[string]bool // folders in any state by parent, for depthFits
 	names      map[[2]string]string       // live items by parent and tag
 }
 
 func NewTree(vaultID string) *Tree {
 	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, purged: map[string]map[int64]bool{},
-		kids: map[string]map[string]bool{}, names: map[[2]string]string{}}
+		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}}
 }
 
 // place adds or removes an item in the indexes: its parent's children, and its live name.
@@ -62,6 +63,12 @@ func (t *Tree) place(it *vault.TreeItem, on bool) {
 		t.kids[it.Parent] = map[string]bool{}
 	}
 	t.kids[it.Parent][it.ID] = true
+	if it.Kind == vault.FolderItem {
+		if t.folders[it.Parent] == nil {
+			t.folders[it.Parent] = map[string]bool{}
+		}
+		t.folders[it.Parent][it.ID] = true
+	}
 	if it.State == "live" {
 		t.names[name] = it.ID
 	}
@@ -107,7 +114,8 @@ func (t *Tree) pathLive(folder, item string) (live, contains, ok bool) {
 const maxDepth = 256
 
 // depthFits reports whether placing item under parent keeps every path within maxDepth
-// folders: the parent's path, and for a folder itself and the folder levels under it.
+// folders: the parent's path, and for a folder itself and every folder level under it, in
+// any state, as the server counts them (the trash age purges without a statement).
 func (t *Tree) depthFits(parent, item, kind string) bool {
 	depth := 0
 	for it := t.items[parent]; it != nil && depth <= maxDepth; it = t.items[it.Parent] {
@@ -117,10 +125,8 @@ func (t *Tree) depthFits(parent, item, kind string) bool {
 		return depth <= maxDepth
 	}
 	folders := func(parent string) (out []string) {
-		for id := range t.kids[parent] {
-			if t.items[id].Kind == vault.FolderItem {
-				out = append(out, id)
-			}
+		for id := range t.folders[parent] {
+			out = append(out, id)
 		}
 		return out
 	}
@@ -172,6 +178,7 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 		}
 		if commit {
 			t.place(it, false)
+			delete(t.folders[it.Parent], it.ID)
 			it.Parent, it.Placement = op.Parent, op
 			t.place(it, true)
 		}

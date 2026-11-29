@@ -413,3 +413,35 @@ func TestTreeNameIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestTreeDepthCountsTrashed: the client counts a trashed (perhaps retention-purged) subfolder,
+// and an explicitly purged one, toward the path limit, as the server does.
+func TestTreeDepthCountsTrashed(t *testing.T) {
+	v := newTreeVault(t)
+	parent := ""
+	for i := range maxDepth - 1 {
+		id := uuid.NewString()
+		v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: id, Parent: parent, Name: fmt.Sprint("d", i)})
+		parent = id
+	}
+	folder, sub := uuid.NewString(), uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "x"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: sub, Parent: folder, Name: "s"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FolderItem, Item: sub})
+	move := TreeChange{Action: Move, Kind: FolderItem, Item: folder, Parent: parent, Name: "x"}
+	if _, err := v.mgr.SignTreeChange(v.tree, move); err == nil {
+		t.Fatal("a trashed subfolder was left out of the depth")
+	}
+	v.change(v.mgr, v.tree, TreeChange{Action: Purge, Kind: FolderItem, Item: sub})
+	if _, err := v.mgr.SignTreeChange(v.tree, move); err == nil {
+		t.Fatal("a purged subfolder was left out of the depth")
+	}
+	// Moving another folder in and out changes nothing: the purged one still counts.
+	other := uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: other, Name: "o"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FolderItem, Item: other, Parent: folder, Name: "o"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FolderItem, Item: other, Name: "o"})
+	if _, err := v.mgr.SignTreeChange(v.tree, move); err == nil {
+		t.Fatal("the purged subfolder stopped counting")
+	}
+}

@@ -57,8 +57,9 @@ func vaultPath(ctx context.Context, q queryer, org, id, folder, item string) (li
 }
 
 // vaultDepthFits reports whether placing item under parent keeps every path within
-// maxVaultDepth folders: the parent's path, and for a folder itself and the unpurged folder
-// levels under it, trashed ones included.
+// maxVaultDepth folders: the parent's path, and for a folder itself and every folder level
+// under it. Trashed and purged folders count too: the trash age purges without a statement, so
+// only counting every state keeps the server and members' trees in agreement.
 func vaultDepthFits(ctx context.Context, q queryer, org, id, parent, item, kind string) (bool, error) {
 	depth := 0
 	for folder := parent; folder != ""; depth++ {
@@ -74,7 +75,7 @@ func vaultDepthFits(ctx context.Context, q queryer, org, id, parent, item, kind 
 	var height int
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE sub(id,h) AS (SELECT CAST(?3 AS TEXT),0
  UNION ALL SELECT s.file_id,sub.h+1 FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id
- WHERE s.org_id=?1 AND s.vault_id=?2 AND s.kind='folder' AND s.state!='purged' AND sub.h<=?4)
+ WHERE s.org_id=?1 AND s.vault_id=?2 AND s.kind='folder' AND sub.h<=?4)
 SELECT COALESCE(MAX(h),0) FROM sub`, org, id, item, maxVaultDepth).Scan(&height)
 	return depth+1+height <= maxVaultDepth, err
 }
