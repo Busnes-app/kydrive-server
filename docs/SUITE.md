@@ -63,7 +63,7 @@ slug:
   others are added at a later poll after their first sign-in. KyDrive administrators and the
   local recovery account are never members, and nobody is made manager.
 - `archived`: members removed, then the workspace is deleted recoverably (Workspaces > Deleted
-  workspaces): links, service tokens and open editors are revoked, files kept. Turning the group
+  workspaces): links and service tokens are revoked, files kept. Turning the group
   on again restores the same workspace.
 - A group missing from the list, or a call that fails or is refused, changes nothing.
 
