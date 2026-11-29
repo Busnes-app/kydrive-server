@@ -350,12 +350,17 @@ func ExpireOrgKeys(s *Store) {
 	}
 }
 
+// BackfillVaultFeed runs schema 38's feed backfill again on a migrated database.
+func BackfillVaultFeed(ctx context.Context, s *Store) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return backfillVaultFeed(ctx, tx) })
+}
+
 // VaultFits is vaultFits in a transaction of its own.
 func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
 }
 
-// FillRecoveryEras runs schema 38's fill of the recovery chain's columns again.
+// FillRecoveryEras runs schema 39's fill of the recovery chain's columns again.
 func FillRecoveryEras(ctx context.Context, s *Store) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return fillRecoveryEras(ctx, tx) })
 }

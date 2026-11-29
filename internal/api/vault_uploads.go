@@ -2,13 +2,11 @@ package api
 
 import (
 	"errors"
-	"log"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
-	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -104,26 +102,17 @@ func (s *Server) cancelVaultUpload(w http.ResponseWriter, r *http.Request, user 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// deleteVaultFile applies a member-signed trash, restore or purge statement.
+// deleteVaultFile applies a member-signed trash, restore or purge tree statement.
 func (s *Server) deleteVaultFile(w http.ResponseWriter, r *http.Request, user string) {
 	var in struct {
 		Deletion   vault.Deletion   `json:"deletion"`
 		Checkpoint vault.Checkpoint `json:"checkpoint"`
 	}
-	if vault.Decode(r.Body, &in) != nil || in.Deletion.Vault != r.PathValue("id") || in.Deletion.File != r.PathValue("file") {
+	if vault.Decode(r.Body, &in) != nil || in.Deletion.Action == vault.Create || in.Deletion.Action == vault.Move {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	blobs, err := s.store.Drive().DeleteVaultFile(r.Context(), user, in.Deletion, in.Checkpoint, s.config.Vault.Witness, s.now)
-	if err != nil {
-		s.vaultError(w, err)
-		return
-	}
-	// Metadata committed first; the orphan sweep retries a failed removal.
-	if err := drive.RemoveBlobs(objects.Scope(s.blobRoot(), in.Deletion.Org), blobs); err != nil {
-		log.Printf("vault purge blob cleanup: %v", err)
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.applyVaultOp(w, r, user, r.PathValue("file"), in.Deletion, in.Checkpoint)
 }
 
 func (s *Server) vaultDeletions(w http.ResponseWriter, r *http.Request, user string) {
