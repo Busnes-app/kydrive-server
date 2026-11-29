@@ -141,6 +141,9 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 			if _, ok := old.State.Member(user); !ok {
 				return vault.ErrMissing
 			}
+			if err := vaultWritable(ctx, tx, org, record.Vault); err != nil {
+				return err
+			}
 		} else if !errors.Is(err, vault.ErrMissing) || record.Sequence != 1 {
 			return err
 		}
@@ -240,7 +243,7 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		if _, ok := current.State.Member(user); !ok {
 			return vault.ErrMissing
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>? ORDER BY sequence LIMIT ?`, org, id, since, vault.MaxReceipts)
+		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?`, org, id, since, head.Sequence, vault.MaxReceipts)
 		if err != nil {
 			return err
 		}
@@ -285,6 +288,11 @@ func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.
 		}
 		if edit && member.Role == vault.Reader {
 			return vault.ErrDenied
+		}
+		if edit {
+			if err := vaultWritable(ctx, tx, org, id); err != nil {
+				return err
+			}
 		}
 		if vault.VerifyCheckpoint(key, cp, head, clock()) != nil {
 			return vault.ErrConflict

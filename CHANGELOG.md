@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault restore replay** can use retained witness and recovery evidence to restore
+  verified membership history across multiple requests.
+
 - **Vault metadata is metered** (Daybreak DB-H2). Membership records, editor bindings with
   their rooms and blob reservations, and tree statements (create, move, trash, restore, purge) with their nonces are charged to
   the org's lifetime vault metadata allowance (a million rows and 1 GiB, a tenth of that per

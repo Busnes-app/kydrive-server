@@ -126,6 +126,21 @@ Own drive schema and domain operations over the application's database and blob 
   `TestVaultKeyMaintenanceHasItsOwnAllowance`). A new vault metadata write charges here too. Compaction
   is designed, not built (`2026-11-22-e2e-vault-design.md`, "Metadata metering and
   compaction").
+- `replay.go` (schema 43, vault spec "After a capsule restore"): `vaultWritable` refuses with
+  `vault.ErrRestored` every write to a vault the restore reset marked: `CommitVaultRecord`,
+  edit `CheckVaultAccess`, editable `vaultDocumentScope` (versions, uploads, deletions, editor
+  binding) and `checkVaultRelay`. `ReplayVault` stages batches past the head (`VaultRecords` lists only up to it), so access
+  stays the restored log's until the staged log reaches the witness's head; that batch installs
+  it and clears the mark in one conditional update. A batch starts after the head, at most one
+  past the staged tip, and replaces staged records from there. It extends the log under
+  `vault.VerifyRecord`, with the signer's pinned key from the request or the enrolled key, and
+  each `rekey` against the target's stored recovery chain or the public authority proof for
+  that sequence. Proofs start at the prior pin, verify the era start and every linked
+  authority transition in the same org and account, and end at the replacement pin.
+  Replay writes no account, directory key or recovery rows. A caller absent from the batch
+  can prove membership with the exact terminal record named by the fresh checkpoint.
+  The checkpoint must postdate the reset and bind the installed log, sequence and hash
+  (`TestVaultReplayAfterRestore`, `TestVaultReplayLateMember`, `TestVaultReplayErasedRekey`).
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement
   is stored with the state it produced (`drive_vault_file_states`,
