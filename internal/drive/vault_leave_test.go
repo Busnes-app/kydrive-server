@@ -71,11 +71,21 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-a", ID: soloBlob}) {
 		t.Fatalf("blobs %v miss the sole-member vault's", blobs)
 	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id='a2'`) != 1 {
+		t.Fatal("erasing a1 took a2's vault key")
+	}
+	// a2, the last member with an account, is erased too: the shared vault goes with them.
+	o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a2' WHERE id='a2'`)
+	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-a2','org-a',2)`)
+	_, _, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase a2", err)
+	if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, shared) != 0 {
+		t.Fatal("a vault whose members are all erased survived")
+	}
 	for q, want := range map[string]int{
 		`SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id='a1'`: 0,
 		`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='a1'`:  0,
 		`SELECT COUNT(*) FROM drive_vault_uploads WHERE owner='a1'`:     0,
-		`SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id='a2'`: 1,
 	} {
 		if n := o.count(t, q); n != want {
 			t.Errorf("%s = %d, want %d", q, n, want)

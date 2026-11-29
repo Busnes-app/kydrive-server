@@ -66,8 +66,8 @@ func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving string) (stri
 	return "", ErrQuota
 }
 
-// leaveVaults runs in erase, before the member's My files goes: it purges the vaults the
-// member was the only member of, returning their blobs and checkpoint objects, and moves the
+// leaveVaults runs in erase, before the member's My files goes: it purges the vaults where
+// no other member still has an account (the signed head keeps naming erased members), returning their blobs and checkpoint objects, and moves the
 // quota of the others charged to mine to a remaining member. A vault nobody active can take
 // keeps its charge until one can (vaultWorkspace); hosted quota is the org pool anyway.
 func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]string, error) {
@@ -77,8 +77,12 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 	}
 	var blobs []string
 	for i, id := range ids {
+		last, err := lastMember(ctx, tx, org, user, members[i])
+		if err != nil {
+			return nil, err
+		}
 		switch {
-		case len(members[i]) == 1 && members[i][0].User == user:
+		case last:
 			b, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 UNION ALL
 SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
 WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, id)
@@ -99,4 +103,21 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, i
 		}
 	}
 	return blobs, nil
+}
+
+// lastMember is true when user is in members and no other member has an account in org.
+func lastMember(ctx context.Context, tx *sql.Tx, org, user string, members []vault.Member) (bool, error) {
+	if !slices.ContainsFunc(members, func(m vault.Member) bool { return m.User == user }) {
+		return false, nil
+	}
+	for _, m := range members {
+		if m.User == user {
+			continue
+		}
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=? AND org_id=?`, m.User, org).Scan(&n); err != nil || n > 0 {
+			return false, err
+		}
+	}
+	return true, nil
 }
