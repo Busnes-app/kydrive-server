@@ -194,7 +194,7 @@ func (sm *SessionManager) writeCSRFCookie(w http.ResponseWriter, rawSession stri
 	})
 }
 
-// RevokeSession ends the active session, with the account's editor sessions, and clears the browser cookies.
+// RevokeSession ends the active session and clears the browser cookies.
 func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	var err error
 	if raw := sm.SessionToken(r); raw != "" {

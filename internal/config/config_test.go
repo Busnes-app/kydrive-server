@@ -213,7 +213,7 @@ func TestEnvironmentMustBeKnown(t *testing.T) {
 }
 
 func TestExamplePlaceholdersRefuseToStart(t *testing.T) {
-	for _, key := range []string{"KY_SESSION_SECRET", "KY_KYSIGNON_SECRET", "KY_SCIM_TOKEN", "KYDRIVE_EDITOR_SECRET", "KY_ADMIN_PASSWORD"} {
+	for _, key := range []string{"KY_SESSION_SECRET", "KY_KYSIGNON_SECRET", "KY_SCIM_TOKEN", "KY_ADMIN_PASSWORD"} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv("KY_DATA_DIR", t.TempDir())
 			t.Setenv(key, "replace-with-long-random-value")

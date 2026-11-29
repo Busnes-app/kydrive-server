@@ -211,7 +211,7 @@ func TestDestroyedOrgKeyLeavesNothingReadable(t *testing.T) {
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	blobs, _, err := o.d.PurgeOrgs(o.ctx)
+	blobs, err := o.d.PurgeOrgs(o.ctx)
 	if err != nil || len(blobs) == 0 {
 		t.Fatal(blobs, err) // left on the storage on purpose
 	}

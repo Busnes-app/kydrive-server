@@ -250,7 +250,11 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 		return "", err
 	}
 	if ws.String != "" {
-		return ws.String, nil
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_workspaces WHERE id=? AND org_id=?`, ws.String, org).Scan(&n); err != nil || n == 1 {
+			return ws.String, err
+		}
+		return rehomeVault(ctx, tx, org, id, "") // F9: its My files went with its owner
 	}
 	var data []byte
 	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
@@ -263,6 +267,9 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
 		ws.String, err = ensurePersonal(ctx, tx, genesis.Signer)
+		if errors.Is(err, ErrDenied) {
+			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
+		}
 	}
 	if err != nil {
 		return "", err
@@ -274,6 +281,16 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 // vaultFits charges extra ciphertext bytes to the vault's workspace quota (single-tenant) or
 // its org's storage pool (multi-tenant), exactly as an ordinary file version.
 func vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64) error {
+	var multi bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+multiTenantSQL).Scan(&multi); err != nil {
+		return err
+	}
+	if multi { // F9: the org pool, by org_id, whoever founded the vault
+		if extra <= 0 {
+			return nil
+		}
+		return poolFits(ctx, tx, org, extra)
+	}
 	ws, err := vaultWorkspace(ctx, tx, org, id)
 	if err != nil {
 		return err

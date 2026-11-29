@@ -127,10 +127,50 @@ func RemoveBlobs(st objects.Store, ids []string) error {
 	return errors.Join(errs...)
 }
 
+// OrgBlob is a blob left unreferenced in its org's namespace.
+type OrgBlob struct{ Org, ID string }
+
+func inOrg(org string, ids []string) []OrgBlob {
+	out := make([]OrgBlob, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, OrgBlob{org, id})
+	}
+	return out
+}
+
+// RemoveOrgBlobs is RemoveBlobs within each blob's own org (objects.Scope), so a removal never
+// fans out across every org on the install (F12).
+func RemoveOrgBlobs(st objects.Store, blobs []OrgBlob) error {
+	byOrg := map[string][]string{}
+	var orgs []string
+	for _, b := range blobs {
+		if _, ok := byOrg[b.Org]; !ok {
+			orgs = append(orgs, b.Org)
+		}
+		byOrg[b.Org] = append(byOrg[b.Org], b.ID)
+	}
+	var errs []error
+	for _, org := range orgs {
+		errs = append(errs, RemoveBlobs(objects.Scope(st, org), byOrg[org]))
+	}
+	return errors.Join(errs...)
+}
+
 // SweepOrphans removes staging files left by a crash and blobs no version names. Only files
 // older than grace are touched, so an upload between its rename and its commit is safe; only
 // names WriteBlob creates are considered.
 func (s *Store) SweepOrphans(ctx context.Context, st objects.Store, grace time.Duration) (int, error) {
+	removed := 0
+	err := objects.Each(ctx, st, func(st objects.Store) error {
+		n, err := s.sweepOrphans(ctx, st, grace)
+		removed += n
+		return err
+	})
+	return removed, err
+}
+
+// sweepOrphans sweeps one namespace, removing each orphan where it was listed.
+func (s *Store) sweepOrphans(ctx context.Context, st objects.Store, grace time.Duration) (int, error) {
 	cutoff := time.Now().Add(-grace)
 	var drafts, orphans []string
 	err := st.List(ctx, func(name string, modified time.Time) error {

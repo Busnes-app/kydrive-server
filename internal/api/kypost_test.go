@@ -162,7 +162,6 @@ func TestKyPostSignedRefusals(t *testing.T) {
 	routes := map[string]string{
 		"/api/suite/kypost/upload-tickets": "kypost.drive.ticket",
 		"/api/suite/kypost/status":         "kypost.drive.status",
-		"/api/suite/kypost/view-tickets":   "kypost.drive.view",
 	}
 	alice := map[string]any{"sub": "sub-alice", "issuer": kypostIssuer, "name": "a.txt", "size": 1, "file_id": "x", "max_bytes": 10}
 	for path, event := range routes {

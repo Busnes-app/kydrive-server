@@ -250,13 +250,9 @@ func TestWritesNameTheirOrg(t *testing.T) {
 	must("service token", err)
 	_, err = d.ApprovePhone(ctx, "a1")
 	must("phone code", err)
-	_, err = d.EditorSession(ctx, "a1", o.fileA.ID)
-	must("editor session", err)
 	must("peer setting", d.SetPeerSetting(ctx, "a1", true))
 	_, _, err = d.IssueTicket(drive.WithPeer(ctx, livePeer), "a1", "mail.pdf", 3, 1<<20)
 	must("peer ticket", err)
-	_, _, err = d.IssueViewTicket(drive.WithPeer(ctx, livePeer), "a1", "view.pdf", 3, 1<<20)
-	must("view ticket", err)
 	must("trash", d.SetTrash(ctx, "a1", o.fileA.ID, 1, true))
 
 	for _, table := range drive.OrgOwnedTables {
