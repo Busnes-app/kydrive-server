@@ -608,3 +608,42 @@ func TestVaultPurgeRetiresRooms(t *testing.T) {
 	bind(other, room, 409)
 	bind(other, strings.Repeat("b", 32), 204)
 }
+
+// TestVaultPurgeNeedsManager: editors trash and restore, but only a manager destroys a vault
+// file or an older version, even straight after the editor's own trash.
+func TestVaultPurgeNeedsManager(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 2, v.seal([]byte("two")))
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Purge, 1), 403)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0), 204)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Purge, 0), 403)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, file); n != 2 {
+		t.Fatalf("an editor's purge removed versions: %d left", n)
+	}
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 204)
+}
+
+// A vault completion runs on after its connection drops, so shutdown must wait for it before
+// the store closes (WaitDetached), as for ordinary completions.
+func TestVaultCompletionIsTracked(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal(bytes.Repeat([]byte("t"), 48<<20))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), 201)
+	const piece = 32 << 20
+	v.chunk(v.mgrA, u.ID, 0, body[:piece], u.Size, 204)
+	v.chunk(v.mgrA, u.ID, piece, body[piece:], u.Size, 204)
+	complete := func() int {
+		return serve(v.srv, v.mgrA.request("POST", "/api/vault-uploads/"+u.ID+"/complete", nil, "KyDrive-Vault-Checkpoint", header(v.cp))).Code
+	}
+	go complete()
+	time.Sleep(20 * time.Millisecond) // let it take the claim
+	if got := complete(); got != 409 {
+		t.Skipf("the completion was not observed in flight: %d", got)
+	}
+	v.srv.WaitDetached()
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 1 {
+		t.Fatal("WaitDetached returned with a vault completion still running")
+	}
+}
