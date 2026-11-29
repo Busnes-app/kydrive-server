@@ -116,28 +116,47 @@ export class RelaySession {
   }
 }
 
-// HistoryLedger tracks bytes forwarded to each stored room since its last measurement, and
-// syncs measurements and relay deletions with KyDrive.
+// HistoryLedger tracks the history bytes forwarded to each stored room and not yet covered by a
+// reported measurement, summed per org, and syncs measurements and relay deletions with KyDrive.
 export class HistoryLedger {
   constructor(relay, report, delay = 250) {
     this.relay = relay;
     this.report = report; // async ({ history, removed }) => rooms to retire
     this.delay = delay;
-    this.pending = new Map();
+    this.pending = new Map(); // room => { org, forwarded, settling }, in measurement order
+    this.orgs = new Map(); // org => bytes forwarded, settling or reserved for its rooms
     this.removed = [];
     this.timer = null;
     this.running = null;
   }
 
-  // Bytes a write to room may add before the next measurement, this frame included.
-  unmeasured(room, frame) {
-    return (this.pending.get(room) || 0) + frame;
+  // Admits a write of frame bytes to room when check(bytes) allows it. The frame is reserved
+  // against its org before the check, so concurrent writes to every room of the org (a
+  // workspace's quota is part of it) each see the others' bytes.
+  async admit(org, room, frame, check) {
+    this.charge(org, frame);
+    let ok = false;
+    try {
+      ok = await check(this.orgs.get(org));
+    } finally {
+      if (ok && room.length === 32) this.touch(org, room, frame);
+      else this.charge(org, -frame); // refused, or an ephemeral room, which stores nothing
+    }
+    return ok;
   }
 
-  // Marks a room to measure; forwarded counts bytes sent to it.
-  touch(room, forwarded = 0) {
+  charge(org, bytes) {
+    const left = (this.orgs.get(org) || 0) + bytes;
+    if (left > 0) this.orgs.set(org, left);
+    else this.orgs.delete(org);
+  }
+
+  // Marks a room to measure; forwarded counts admitted bytes already charged to org.
+  touch(org, room, forwarded = 0) {
     if (room.length !== 32) return;
-    this.pending.set(room, (this.pending.get(room) || 0) + forwarded);
+    const entry = this.pending.get(room);
+    if (entry) entry.forwarded += forwarded;
+    else this.pending.set(room, { org, forwarded, settling: 0 });
     this.schedule(this.delay);
   }
 
@@ -153,21 +172,20 @@ export class HistoryLedger {
   async sync() {
     if (this.running) return this.running;
     this.running = (async () => {
-      const taken = [...this.pending].slice(0, 256);
+      const taken = [...this.pending].slice(0, 256).map(([room, entry]) => ({ room, entry, forwarded: entry.forwarded }));
       const history = [];
-      for (const [room, forwarded] of taken) {
-        history.push({ room, bytes: await this.relay.size(room), forwarded });
-      }
+      for (const { room } of taken) history.push({ room, bytes: await this.relay.size(room) });
       const removed = this.removed.slice(0, 100);
-      const retire = await this.report({ history: history.map(({ room, bytes }) => ({ room, bytes })), removed });
+      const retire = await this.report({ history, removed });
       this.removed = this.removed.slice(removed.length);
-      // Only bytes forwarded before a reported measurement leave the ledger. A write can still
-      // be in the relay's queue when it is measured, so a room that took writes is measured once
-      // more before it leaves.
-      for (const { room, forwarded } of history) {
-        const left = this.pending.get(room) - forwarded;
-        if (left > 0 || forwarded > 0) this.pending.set(room, Math.max(left, 0));
-        else this.pending.delete(room);
+      // A write can still be in the relay's queue when it is measured, so bytes leave the ledger
+      // only after the next reported measurement. Measured rooms move to the back of the queue.
+      for (const { room, entry, forwarded } of taken) {
+        this.charge(entry.org, -entry.settling);
+        entry.settling = forwarded;
+        entry.forwarded -= forwarded;
+        this.pending.delete(room);
+        if (entry.forwarded || entry.settling) this.pending.set(room, entry);
       }
       for (const room of retire) {
         if (!this.removed.includes(room) && await this.relay.remove(room)) this.removed.push(room);

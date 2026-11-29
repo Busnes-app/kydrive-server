@@ -168,8 +168,8 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		Room string `json:"room"`
 		Blob string `json:"blob"`
 		Edit bool   `json:"edit"`
-		// Bytes is the history the gateway forwarded to the room but has not yet measured,
-		// this frame included. A caller can only lower its own admission, never a charge.
+		// Bytes is the history the gateway admitted to the org's rooms and has not yet
+		// measured, this frame included. A caller can only lower its own admission, never a charge.
 		Bytes int64 `json:"bytes"`
 	}
 	session, err := s.vaultRelayGrant(r)

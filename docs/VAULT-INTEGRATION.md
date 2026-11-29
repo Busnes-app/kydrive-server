@@ -218,13 +218,19 @@ vault and workspace. It never lowers a size: under the gateway's command list, a
 room's history only grows. Integrated eviction is off by default (`server.js`), and
 `TRIM_HISTORY`, `CLEAR_OWNED_CHANNEL` and `REMOVE_OWNED_CHANNEL` are account RPC, which the
 gateway refuses. A client therefore cannot forge a size, since it lacks the key, and cannot
-lower one. Each edit relay check carries the bytes the gateway forwarded to the room since
-its last measurement. KyDrive refuses the frame if those bytes do not fit the quota. A
+lower one. Each edit relay check carries the bytes the gateway admitted to every room of the
+org and no reported measurement covers yet, this frame and frames still being checked
+included. The gateway reserves a frame against its org before the check and releases it if
+KyDrive refuses, so concurrent writes on any socket cannot spend the same space. A
+measurement covers a room's bytes only from the next one on, since a write can still be
+queued at the relay. The org sum covers the workspace too, so it can only over-count. The
+gateway measures pending rooms 256 at a time in turn, so busy rooms cannot starve the rest.
+KyDrive refuses the frame if those bytes do not fit the quota. A
 room already over quota refuses every write and still opens read-only. Without a gateway
 key, KyDrive refuses every edit relay check. The per-message framing CryptPad adds (about
 170 bytes) is charged at the next measurement, so a write can pass the quota by at most
 that much. A gateway restart forgets unmeasured bytes until the room is next joined or
-written, at most about a quarter of a second of writes.
+written, at most about two measurement rounds of writes.
 
 A purge, or the trash age, deletes the file's bindings, and with them their rooms' history
 charge. The rooms stay retired (`drive_vault_retired_rooms`), so no binding can name them

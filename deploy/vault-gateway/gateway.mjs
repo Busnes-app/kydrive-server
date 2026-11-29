@@ -226,6 +226,7 @@ function relayScope(token) {
 
 function bridge(client, relay, token, anchor) {
   const scope = relayScope(token);
+  const org = JSON.parse(scope)[0]; // fixed: a renewal keeps the scope
   const state = { joined: new Set(), joining: new Map(), identity: '', requestedHistory: false };
   let stopped = false;
   const stop = () => {
@@ -254,10 +255,11 @@ function bridge(client, relay, token, anchor) {
       return 'renewed';
     }
     const op = clientOperation(data, anchor, state.joined, state.joining, state.pong);
-    const unmeasured = op?.edit ? ledger.unmeasured(op.room, data.length) : 0;
-    if (!op || !await authorizeVaultRoom(authority, token, op.room, op.edit, unmeasured)) return false;
-    // Measure a room on every write and join, so history a restart left unmeasured is found.
-    if (op.edit || op.join !== undefined) ledger.touch(op.room, op.edit ? data.length : 0);
+    if (!op) return false;
+    const check = bytes => authorizeVaultRoom(authority, token, op.room, op.edit, bytes);
+    if (!await (op.edit ? ledger.admit(org, op.room, data.length, check) : check(0))) return false;
+    // Measure a room on every join too, so history a restart left unmeasured is found.
+    if (op.join !== undefined) ledger.touch(org, op.room);
     if (op.join !== undefined) state.joining.set(op.join, op.room);
     if (op.leave) state.joined.delete(op.room);
     if (op.history) state.requestedHistory = true;

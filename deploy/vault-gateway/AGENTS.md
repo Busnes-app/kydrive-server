@@ -14,8 +14,8 @@ Own the fail-closed CryptPad transport and its isolated Compose deployment.
   the edge and the internal relay networks.
 - Room history is charged by measurement (decision 9A): the gateway's own relay session reads
   `GET_FILE_SIZE` and reports it to KyDrive signed with the relay admin key, and deletes the
-  rooms KyDrive retires with admin `REMOVE_DOCUMENT`. Edit checks carry the bytes forwarded
-  since the last measurement. Never expose that session or its commands to clients.
+  rooms KyDrive retires with admin `REMOVE_DOCUMENT`. Edit checks carry the org's bytes admitted
+  and not yet covered by a measurement, reserved before the check. Never expose that session or its commands to clients.
 - Stage with synthetic data. The runbook owns the installed-client and release gates.
 
 ## Verification
