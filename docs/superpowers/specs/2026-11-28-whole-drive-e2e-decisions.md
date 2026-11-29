@@ -68,9 +68,21 @@ below them is kept as the record of what was weighed.
 
 - **Signed native apps** carry the editor and the crypto: desktop first, then Android and iOS
   (13B).
-- **A signed browser extension** carries the crypto. The web app can open encrypted files
-  only when the extension is installed. Without it, the web app manages files and metadata
-  but can't decrypt.
+- **A signed browser extension** carries the crypto. It is optional by default (amended
+  29 Nov, below):
+  - **Without it**, the web app still opens encrypted files, with a clear, persistent notice:
+    "Code not verified: you're trusting Zentri's server for this page."
+  - **With it**, the notice turns to verified.
+  - **Enterprise policy** can require it. The org setting makes that org's web app refuse
+    encrypted files without the extension.
+  - **Key Steward use always requires the extension** (Enterprise only).
+
+  > **Amended 29 Nov (owner).** This replaces the 28 Nov rule that the web app can open
+  > encrypted files only when the extension is installed. The extension is now Zentri Guard,
+  > designed in `Busnes-app/zentri-guard` `docs/specs/2026-11-29-guard-design.md`. Why: making
+  > it mandatory for everyone causes churn. The same change is made to the web trust decision
+  > in the KyIdentity Key Steward design.
+
 - Rejected: a separate editor origin run by another party (13A), and code served by a server,
   signed or pinned (13C).
 - `master` still differs: the merged vault browser staging (#211, `cmd/vault-browser`) serves
@@ -558,6 +570,11 @@ witness? Is it acceptable for the web editor to rest on that party's honesty unt
 editor (B) ships?
 
 **Decided (28 Nov):** 13A and 13C are rejected. Signed native apps (13B) and a signed browser extension. See D13.
+
+**Amended 29 Nov (owner):** the extension is optional by default. Without it, the web app
+still opens encrypted files, with the persistent "Code not verified: you're trusting
+Zentri's server for this page." notice. With it, the notice turns to verified. Enterprise
+policy can require it, and Key Steward use always requires it. See D13.
 
 ## 14. Zip downloads, handover and migration
 
