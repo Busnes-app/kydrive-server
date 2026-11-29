@@ -75,6 +75,7 @@ func TestVaultHistoryQuota(t *testing.T) {
 		}
 		path := "/api/vaults/" + v.head.Vault + "/files/" + file + "/editor"
 		v.call(v.mgrA, "PUT", path, vaultJSON(map[string]any{"binding": b, "checkpoint": v.cp}), 204)
+		v.place(file)
 		token := func(edit bool) string {
 			w := v.call(v.mgrA, "POST", path+"/session", vaultJSON(map[string]any{"checkpoint": v.cp, "edit": edit}), 200)
 			var out struct{ Token string }
