@@ -96,7 +96,7 @@ Own drive schema and domain operations over the application's database and blob 
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
-- `replay.go` (schema 38, vault spec "After a capsule restore"): `vaultWritable` refuses with
+- `replay.go` (schema 39, vault spec "After a capsule restore"): `vaultWritable` refuses with
   `vault.ErrRestored` every write to a vault the restore reset marked: `CommitVaultRecord`,
   edit `CheckVaultAccess`, editable `vaultDocumentScope` (versions, uploads, deletions, editor
   binding) and `checkVaultRelay`. `ReplayVault` accepts batches only for a restored vault,
