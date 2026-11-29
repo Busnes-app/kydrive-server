@@ -62,7 +62,7 @@ The command never writes the SQLite database or your settings. Until PostgreSQL 
 
 ### Office networks and sign-in limits
 
-KyDrive limits sign-in failures per client address: 20 sign-ins a minute and 10 password changes a minute. Staff in one office usually share one public NAT address, so a busy morning can trip those limits for everyone there. List the office's networks, comma-separated (`203.0.113.0/24,2001:db8:1::/48`), in `KY_RATE_LIMIT_EXEMPT_NETWORKS`, or one per line under **Server settings → Office networks**; the two lists are combined. Requests from a listed network skip those per-address limits only, and only up to a shared office budget: all listed networks together get 200 sign-ins and 200 password changes a minute past the per-address windows, after which each office address meets its ordinary per-address window again. These still apply to them: the per-account windows (10 guesses at one account per 15 minutes, 5 password changes per account a minute), the CAPTCHA, step-up, KyIdentity sign-in with its MFA, and every per-address limit on device tokens, desktop linking, organisation links and guest links.
+KyDrive limits sign-in failures per client address: 20 sign-ins a minute and 10 password changes a minute. Staff in one office usually share one public NAT address, so a busy morning can trip those limits for everyone there. List the office's networks, comma-separated (`203.0.113.0/24,2001:db8:1::/48`), in `KY_RATE_LIMIT_EXEMPT_NETWORKS`, or one per line under **Server settings → Office networks**; the two lists are combined. Requests from a listed network skip those per-address limits only, and only up to a shared office budget: all listed networks together get 200 sign-ins and 200 password changes a minute past the per-address windows, after which each office address meets its ordinary per-address window again. These still apply to them: the per-account windows (10 guesses at one account per 15 minutes, 5 password changes per account a minute), the CAPTCHA, step-up, KyIdentity sign-in with its MFA, and every per-address limit on device tokens, desktop linking and guest links.
 
 The list is empty by default. Ranges broader than /16 (IPv4) or /48 (IPv6), loopback, invalid entries and more than 256 networks are refused: by the variable at startup, and with 400 when saved in the UI. A saved list that no longer parses at startup is dropped with a log line; the variable's list stays. The match uses the client address resolved through `KY_TRUSTED_PROXIES`, so a forged `X-Forwarded-For` cannot claim a listed network. Changes are audited as **Office networks changed**, and the screen counts the requests that skipped the limit since the last change or restart.
 
@@ -118,6 +118,14 @@ other stopped hosts were updated; that remains the operator's responsibility. De
 key, device identity key, tenancy mode and staff org are immutable here. A corrupt record
 also fails closed: restore a valid record rather than accepting over an unknown key check.
 The command currently reaches the same closed multi-mode loader gate as startup.
+
+After that check, an empty multi-mode database gets one local `admin` in the staff org
+(`KYDRIVE_STAFF_ORG`). Replicas starting together count and create it in one transaction under
+a PostgreSQL advisory lock, so exactly one creates it and writes `initial-admin-password` to its
+own data directory; the others start without one. A database that already holds any account,
+such as a pre-seeded disabled staff administrator, creates nothing; `init-admin` resets that
+row's password. Multi mode has no inbound SCIM, so `KY_SCIM_ENABLED` defaults to false there
+and needs no `KY_SCIM_TOKEN`.
 
 The private row is omitted from all bulk settings responses (including administrators).
 Restore reset removes it atomically with restored grants, so a restored database must

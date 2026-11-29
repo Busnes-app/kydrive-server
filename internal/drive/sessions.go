@@ -197,8 +197,7 @@ func (s *Store) RevokeUserEditors(ctx context.Context, tx *sql.Tx, user string) 
 // RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
 // outlive a password: pending computer links are deleted,
 // linked computers revoked (no wipe), and service tokens and guest links revoked; revoking a
-// service token also ends the editors opened through it. Organisation links stay: they need a
-// signed-in opener. Nil (no drive store) is a no-op.
+// service token also ends the editors opened through it. Nil (no drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil

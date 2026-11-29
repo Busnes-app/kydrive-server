@@ -61,7 +61,6 @@ func (s *Server) driveRoutes() {
 	s.shareRoutes()
 	s.changeRoutes()
 	s.guestRoutes()
-	s.pickRoutes()
 	s.deviceRoutes()
 	s.vaultRoutes()
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/upload-sessions", s.requireAuthenticated(s.driveStartUpload))

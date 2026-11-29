@@ -65,6 +65,10 @@ type LogoutToken struct {
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
+	// CreateFirstUser creates u only while no account exists, counting and inserting in one
+	// transaction under an advisory lock on PostgreSQL, so replicas starting together on an
+	// empty database create one. It reports whether it created u.
+	CreateFirstUser(ctx context.Context, u *User) (bool, error)
 	GetUserByID(ctx context.Context, id string) (*User, error)
 	GetUserByUsername(ctx context.Context, username string) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)

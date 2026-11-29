@@ -29,8 +29,9 @@ if found=$(grep -n -H -E -- '(^|[^[:alnum:]_])-{1,2}tags([=[:space:]"]|$)|GOFLAG
 fi
 
 # Both gate files exist and say what they must.
-{ grep -qx '//go:build !kye2e' "${gates[0]}" && grep -qx 'const multiTenantBuild = false' "${gates[0]}"; } ||
-  { echo "::error::${gates[0]} must be //go:build !$tag with multiTenantBuild = false" >&2; fail=1; }
+{ grep -qx '//go:build !kye2e' "${gates[0]}" && grep -qx 'const multiTenantBuild = false' "${gates[0]}" &&
+  grep -qx 'const vaultBrowserBuild = false' "${gates[0]}"; } ||
+  { echo "::error::${gates[0]} must be //go:build !$tag with multiTenantBuild and vaultBrowserBuild false" >&2; fail=1; }
 grep -qx '//go:build kye2e' "${gates[1]}" ||
   { echo "::error::${gates[1]} must be //go:build $tag" >&2; fail=1; }
 
