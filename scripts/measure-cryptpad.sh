@@ -33,6 +33,7 @@ if (( dry )); then
 fi
 
 mkdir -p -- "$results"
+failed=0
 binary=$results/api.test
 (cd "$root" && "${wrap[@]}" go test -c -o "$binary" ./internal/api)
 for rep in $(seq 1 "$reps"); do
@@ -49,9 +50,11 @@ for rep in $(seq 1 "$reps"); do
       KYDRIVE_CRYPTPAD_PROFILE=$profile KYDRIVE_CRYPTPAD_EXPORT_MINUTES=$minutes KYDRIVE_CRYPTPAD_SECONDS=$seconds \
       KYDRIVE_CRYPTPAD_USERS=$(users "$profile") KYDRIVE_CRYPTPAD_RELAY_LIMIT=$limit \
       "${wrap[@]}" "$binary" -test.run '^TestVaultCryptPadMeasure$' -test.count=1 -test.v -test.timeout=40m) \
-      > "${out%.json}.log" 2>&1 || printf 'run %s failed; see %s\n' "$run" "${out%.json}.log" >&2
+      > "${out%.json}.log" 2>&1 || { printf 'run %s failed; see %s\n' "$run" "${out%.json}.log" >&2; failed=$((failed + 1)); }
   done
 done
 shopt -s nullglob
 files=("$results"/*.json)
-(( ${#files[@]} )) && node "$root/scripts/measure-cryptpad.mjs" --summarize "${files[@]}"
+if (( ${#files[@]} )); then node "$root/scripts/measure-cryptpad.mjs" --summarize "${files[@]}"; fi
+# Keep going past a failed run, but report an incomplete matrix.
+if (( failed )); then printf '%s run(s) failed\n' "$failed" >&2; exit 1; fi
