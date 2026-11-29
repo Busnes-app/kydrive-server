@@ -823,6 +823,28 @@ func TestPublicSettingsReportSSOOnlyWhenConfigured(t *testing.T) {
 	}
 }
 
+// The public settings carry the brand-line switch before sign-in, off unless configured.
+func TestPublicSettingsReportOperatedByBusnes(t *testing.T) {
+	srv, _, cfg := setupTestServer(t)
+	operated := func() any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body["operated_by_busnes"]
+	}
+	if got := operated(); got != false {
+		t.Fatalf("default: operated_by_busnes = %v, want false", got)
+	}
+	cfg.Server.OperatedByBusnes = true
+	if got := operated(); got != true {
+		t.Fatalf("set: operated_by_busnes = %v, want true", got)
+	}
+}
+
 // KY_SSO_ENABLED=false refuses sign-in itself, not only the button, even with a provider set up.
 func TestDisabledSSORefusesSignIn(t *testing.T) {
 	srv, _, cfg := setupTestServer(t)

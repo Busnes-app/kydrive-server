@@ -7,6 +7,7 @@ import { HttpError, bytes, change, list, record, response, workspace } from './d
 import type { Workspace } from './drive/client';
 import { DeletedWorkspaces } from './drive/DeletedWorkspaces';
 import { auditLabel } from './auditLabels';
+import { names } from '../brand';
 
 // Administration destinations in the sidebar: shared workspaces and operational status.
 
@@ -46,7 +47,7 @@ export function AdminWorkspaces({ workspaces, onWorkspacesChange, onOpen }: { wo
       </tr>)}</tbody>
     </table></div></div>}
     <DeletedWorkspaces onRestored={() => { reload().catch(e => setMessage(e instanceof Error ? e.message : 'Workspaces unavailable')); }} />
-    {creating && <Dialog closeButton={false} title="New shared workspace" description="Give a KyIdentity group access from its Workspace settings once it exists." onClose={() => setCreating(false)} onSubmit={() => void create()}
+    {creating && <Dialog closeButton={false} title="New shared workspace" description={`Give a ${names.account} group access from its Workspace settings once it exists.`} onClose={() => setCreating(false)} onSubmit={() => void create()}
       footer={<><button type="button" className="btn-secondary" onClick={() => setCreating(false)}>Cancel</button><button disabled={busy || !name.trim()}>Create workspace</button></>}>
       <label className="field">Name<input autoFocus required value={name} onChange={e => setName(e.target.value)} /></label>
       <label className="field">Quota (MiB)<input type="number" min="1" required value={quota} onChange={e => setQuota(e.target.valueAsNumber)} /></label>

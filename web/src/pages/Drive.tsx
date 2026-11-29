@@ -19,6 +19,7 @@ import { Menu } from '../components/Menu';
 import { Tabs } from '@base-ui/react/tabs';
 import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
+import { names } from '../brand';
 
 export type { Workspace } from './drive/client';
 
@@ -278,7 +279,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   const settingsPanel = canManage && current && <div className="drive-settings-grid">
     <section className="panel" aria-labelledby="grants-heading">
       <h2 id="grants-heading">Group permissions</h2>
-      <p>Choose which groups can open this workspace and what they can do. Manage group members in KyIdentity.</p>
+      <p>Choose which groups can open this workspace and what they can do. Manage group members in {names.account}.</p>
       {grants.length === 0 ? <p className="empty-note">No group has access yet.</p> : <ul className="item-list" aria-label="Group permissions">{grants.map(g => <li key={g.group_id}>
         <div className="item-main"><span className="item-title">{g.name} <span className="badge">{g.role[0].toUpperCase() + g.role.slice(1)}</span></span></div>
         <div className="item-actions"><button className="btn-danger-quiet btn-sm" disabled={busy} onClick={() => void run(() => change(`/api/drive/workspaces/${selected}/grants/${g.group_id}`, 'PUT', { role: '' }))}>Remove access</button></div>
@@ -335,7 +336,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         <p className="ky-page-lede">{lede}</p>
       </div>
       {(canEdit && commands || identityURL) && <div className="page-actions">
-        {identityURL && <a className="btn btn-secondary" href={identityURL} target="_blank" rel="noreferrer">Manage people &amp; groups in KyIdentity<ExternalLink size={14} aria-hidden="true" /></a>}
+        {identityURL && <a className="btn btn-secondary" href={identityURL} target="_blank" rel="noreferrer">Manage people &amp; groups in {names.account}<ExternalLink size={14} aria-hidden="true" /></a>}
         {canEdit && commands && <>
           <button className="btn-secondary drive-upload-button" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button>
           <Menu label="New" trigger="primary" items={newMenu} />
@@ -356,7 +357,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         <Tabs.Panel value="files">{filesView}</Tabs.Panel>
         <Tabs.Panel value="settings">{settingsPanel}</Tabs.Panel>
       </Tabs.Root> : view === 'files' ? filesView : settingsPanel}
-    </> : <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>Your shared drive</h3><p>Create a workspace and assign a KyIdentity group to start.</p></div>}
+    </> : <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>Your shared drive</h3><p>Create a workspace and assign a {names.account} group to start.</p></div>}
 
     {newDocument && <Dialog title={`New ${documentKinds.find(([k]) => k === newDocument.kind)?.[1].slice(4) ?? newDocument.kind}`} description={`Create in ${current?.name ?? 'this workspace'}`} onClose={() => setNewDocument(null)}
       onSubmit={() => {

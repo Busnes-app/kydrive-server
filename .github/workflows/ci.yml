@@ -119,6 +119,7 @@ jobs:
       - name: verify vault revision size limits in WebAssembly
         run: GOOS=js GOARCH=wasm go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./pkg/vaultclient
       - run: scripts/check-test-build-tag.sh
+      - run: node web/src/ky-ui/check-brand.mjs web
       # web/dist is built here, not committed, so the Go steps embed the bundle from this commit.
       - run: cd web && npm ci && npm test && npm run build && npm audit --audit-level=high
       - name: profile preserves Compose configuration

@@ -1,3 +1,4 @@
+import { names } from '../brand';
 // Readable labels for audit action IDs; unknown IDs fall back to the ID in sentence case.
 const labels: Record<string, string> = {
   'admin.backup_export': 'Capsule downloaded',
@@ -39,7 +40,7 @@ const labels: Record<string, string> = {
   'link.revoked': 'Link revoked',
   'share.removed': 'Share removed',
   'share.saved': 'Shared',
-  'sso.mfa_reset': 'Second factor reset in KyIdentity; signed out',
+  'sso.mfa_reset': `Second factor reset in ${names.account}; signed out`,
   'upload.cancelled': 'Upload cancelled',
   'upload.started': 'Upload started',
   'user.created': 'Account created',

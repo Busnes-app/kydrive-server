@@ -3,6 +3,7 @@ import { Appearance } from './Appearance';
 import { Devices } from './Devices';
 import { KyPostSwitch } from './KyPost';
 import { OwnPassword } from './OwnPassword';
+import { names } from '../brand';
 
 export const SETTINGS_SECTIONS = [
   { id: 'account', label: 'Account' },
@@ -29,11 +30,11 @@ export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, use
     account: `Signed in as ${named ? `${user.display_name} (${user.username})` : user.username}, ${role === 'Administrator' ? 'an administrator' : 'an everyday account'}.`,
     devices: 'The phones and computers linked to your account.',
     appearance: 'Pick a palette and how it handles light and dark. Match system switches with your device’s setting; Light or Dark keeps one. Your choice applies straight away and is saved in this browser only.',
-    files: 'How KyDrive opens your files, and what KyPost may do with them.',
+    files: `How ${names.drive} opens your files, and what ${names.mail} may do with them.`,
   }[open.id];
   return (
     <section className="page account-page">
-      <header className="ky-page-head"><div><h1 className="ky-page-title">Settings</h1><p className="ky-page-lede">Your account, the phones, apps and computers that use it, and how KyDrive looks and opens files.</p></div></header>
+      <header className="ky-page-head"><div><h1 className="ky-page-title">Settings</h1><p className="ky-page-lede">Your account, the phones, apps and computers that use it, and how {names.drive} looks and opens files.</p></div></header>
       <nav className="ky-settings-tabs" aria-label="Settings sections">
         {SETTINGS_SECTIONS.map(s => <a key={s.id} className="ky-nav-item" href={`#/settings/${s.id}`} aria-current={s === open ? 'page' : undefined}>{s.label}</a>)}
       </nav>

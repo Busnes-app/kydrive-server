@@ -21,6 +21,7 @@ import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { Alert } from './components/Alert';
+import { names } from './brand';
 
 const ADMIN_TABS = ['workspaces', 'activity', 'backup', 'server-settings'];
 const SETTINGS_TABS = SETTINGS_SECTIONS.map(s => `settings/${s.id}`);
@@ -157,7 +158,7 @@ export const App: React.FC = () => {
   if (loading) {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', color: 'var(--ink)' }}>
-        Loading {typeof settings?.app_name === 'string' ? settings.app_name : 'KyDrive'}...
+        Loading {names.drive}...
       </div>
     );
   }
@@ -167,7 +168,8 @@ export const App: React.FC = () => {
       <>
       {notice && <div className="app-notice" style={{ maxWidth: '24rem', margin: '1.5rem auto 0' }}><Alert tone="info">{notice}</Alert></div>}
       <Login
-        appName={typeof settings?.app_name === 'string' ? settings.app_name : 'KyDrive'}
+        appName={names.drive}
+        operated={settings?.operated_by_busnes === true}
         sso={settings?.sso_enabled === true}
         onSuccess={(u) => {
           setNotice('');
@@ -198,7 +200,8 @@ export const App: React.FC = () => {
 
   return (
     <AppHeader
-      appName={typeof settings?.app_name === 'string' ? settings.app_name : 'KyDrive'}
+      appName={names.drive}
+      operated={settings?.operated_by_busnes === true}
       activeTab={activeTab}
       onTabChange={go}
       user={user}

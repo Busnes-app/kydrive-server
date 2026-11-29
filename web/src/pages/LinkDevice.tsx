@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { change, record } from './drive/client';
 import { Alert } from '../components/Alert';
 import { useStepUp } from '../components/StepUp';
+import { names } from '../brand';
 
 // The desktop app opens /link?redirect=&challenge=&state=&name=&platform=. The request moves to
 // session storage at once, so it survives a KyIdentity sign-in, and waits for an explicit
@@ -66,7 +67,7 @@ export function LinkDevice({ onClose }: { onClose: () => void }) {
         <Alert>This link request is not valid. Start linking again from the KyDrive app on your computer.</Alert>
         <div className="button-row"><button type="button" className="btn-secondary" onClick={cancel}>Close</button></div>
       </> : <>
-        <p>Link <strong>{request.name}</strong> ({platforms[request.platform]}) to your KyDrive?</p>
+        <p>Link <strong>{request.name}</strong> ({platforms[request.platform]}) to your {names.drive}?</p>
         <dl className="settings-facts" style={{ margin: '1rem 0' }}>
           <dt>Request from</dt><dd className="font-mono">{ip || 'unknown'}</dd>
           <dt>Time</dt><dd>{at.toLocaleString()}</dd>

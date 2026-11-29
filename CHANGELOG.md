@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The web app shows as Zentri Drive** (ky-ui 0.13.0 brand config, branding spec batch 1).
+  The page and whiteboard titles, the install name, sign-in, the sidebar, About and the web
+  copy use the Zentri names (Zentri Drive, Zentri Mail, Zentri Account); references to the
+  desktop and Android apps keep KyDrive until those apps are renamed. Sign-in ends with the
+  brand line and About's "Developed by Busnes.app" becomes it: "Built on Ky Technologies.",
+  or "Operated by busnes.app LLC and built on Ky Technologies." when the new
+  `KY_OPERATED_BY_BUSNES` (default false) is set; public `/api/settings` reports it as
+  `operated_by_busnes`. `KY_APP_NAME` (the KyRecovery capsule identity), the `app_name`
+  setting, env vars, headers and the image stay Ky. CI runs ky-ui's `check-brand.mjs` on
+  `web/`.
 - **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
   vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a
   member-signed `create`, `move`, `trash`, `restore` or `purge` statement, chained to the tree

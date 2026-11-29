@@ -4,6 +4,7 @@ import { HttpError, bytes, file, folder, list } from './client';
 import type { DriveFile, Folder } from './client';
 import { UploadInterrupted, freeName, makeFolders, sendUpload, startUpload } from './upload';
 import type { Entry, Session, Target } from './upload';
+import { names } from '../../brand';
 
 type Upload = { key: number; file: File; workspace: string; parent: string; target: Target; done: number; finished: boolean; error: string; conflict: boolean; session?: Session };
 
@@ -64,7 +65,7 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
           // A retry of a completion whose answer was lost (a proxy timeout) is refused because
           // that completion may have published the file and dropped its session. Only the user
           // can tell, so say so instead of inviting a second copy.
-          update(u.key, { error: 'The connection dropped while KyDrive was saving this file, so it may already be in the folder. Check there before uploading it again.', session: undefined });
+          update(u.key, { error: `The connection dropped while ${names.drive} was saving this file, so it may already be in the folder. Check there before uploading it again.`, session: undefined });
         } else {
           // A refused upload cannot be resumed; free its session now rather than at expiry.
           if (session) void secureFetch(`/api/drive/upload-sessions/${session.id}`, { method: 'DELETE' }).catch(() => {});

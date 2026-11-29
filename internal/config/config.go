@@ -64,6 +64,9 @@ type ServerConfig struct {
 	Environment  string        `json:"environment"`
 	// ExcalidrawFontsDir holds the CJK whiteboard fonts kept out of the binary; empty serves none.
 	ExcalidrawFontsDir string `json:"excalidraw_fonts_dir"`
+	// OperatedByBusnes (KY_OPERATED_BY_BUSNES, default off) shows "Operated by busnes.app LLC"
+	// on sign-in and About; a self-hosted install shows only "Built on Ky Technologies.".
+	OperatedByBusnes bool `json:"operated_by_busnes"`
 }
 
 // DatabaseConfig holds connection settings for pluggable storage (SQLite, PostgreSQL, MySQL).
@@ -401,6 +404,7 @@ func load(existing bool) (*Config, error) {
 			WriteTimeout:       writeTimeout,
 			Environment:        env,
 			ExcalidrawFontsDir: fontsDir,
+			OperatedByBusnes:   envBool("KY_OPERATED_BY_BUSNES", false),
 		},
 		Database: DatabaseConfig{
 			Driver:          driver,
