@@ -31,6 +31,9 @@ export function profileFrom(env) {
   assert.ok([0, 1, 2, 5].includes(exportMinutes), 'Export interval is 0 (off), 1, 2 or 5 minutes');
   assert.ok(Number.isInteger(seconds) && seconds >= 30, 'Run for at least 30 seconds');
   assert.ok(base.real >= 1 && base.real <= base.docs * base.editors);
+  // Exports need an Office editor in every document, or the run would understate their cost.
+  assert.ok(!exportMinutes || Math.ceil(base.real / base.editors) >= base.docs,
+    'Export runs need an Office editor in every document');
   const accounts = base.real + Math.ceil((base.docs * base.editors - base.real) / SOCKETS_PER_PAGE);
   return { name: env.KYDRIVE_CRYPTPAD_PROFILE, ...base, accounts, exportMinutes, seconds, charsPerSecond: CHARS_PER_SECOND };
 }
@@ -56,12 +59,20 @@ export function windowMax(samples, width) {
 function readText(path) {
   try { return readFileSync(path, 'utf8'); } catch { return ''; }
 }
-function cgroupSample(id) {
-  const dir = `/sys/fs/cgroup/system.slice/docker-${id}.scope/`;
+// A container's cgroup v2 directory, from its init process, whatever the Docker cgroup driver.
+function cgroupDir(id) {
+  const pid = execFileSync('docker', ['inspect', '-f', '{{.State.Pid}}', id], { encoding: 'utf8' }).trim();
+  const path = /^0::(\/.*)$/m.exec(readText('/proc/' + pid + '/cgroup'))?.[1];
+  assert.ok(path, 'No cgroup v2 path for container ' + id);
+  return '/sys/fs/cgroup' + path + '/';
+}
+function cgroupSample(dir) {
   const stat = Object.fromEntries(readText(dir + 'memory.stat').trim().split('\n').map(line => line.split(' ')));
   const cpu = Object.fromEntries(readText(dir + 'cpu.stat').trim().split('\n').map(line => line.split(' ')));
   const events = Object.fromEntries(readText(dir + 'memory.events').trim().split('\n').map(line => line.split(' ')));
   const current = Number(readText(dir + 'memory.current'));
+  assert.ok(current > 0 && cpu.usage_usec && stat.inactive_file !== undefined && events.oom_kill !== undefined &&
+    readText(dir + 'memory.peak'), 'Unreadable cgroup counters in ' + dir);
   return {
     ws: current - Number(stat.inactive_file ?? 0), anon: Number(stat.anon ?? 0), peak: Number(readText(dir + 'memory.peak')),
     cpu: Number(cpu.usage_usec ?? 0) / 1e6, oom: Number(events.oom_kill ?? 0),
@@ -373,12 +384,13 @@ async function run(stack, profile) {
     const table0 = procTable();
     const meters = clients.filter(c => c.real).map(c => ({ c, read: browserMeter(c.host.pid) }));
     const sharedMeter = browserMeter(shared.pid);
+    const cgroups = { gateway: cgroupDir(containers.gateway), relay: cgroupDir(containers.relay) };
     const samples = [];
     const read = async () => {
       const table = procTable();
       samples.push({
         t: Date.now(), drive: await (await fetch(stats)).json(),
-        gateway: cgroupSample(containers.gateway), relay: cgroupSample(containers.relay),
+        gateway: cgroupSample(cgroups.gateway), relay: cgroupSample(cgroups.relay),
         real: meters.map(m => m.read(table)), shared: sharedMeter(table),
       });
     };
@@ -537,10 +549,14 @@ export function summarize(results) {
 }
 
 function dryRun() {
-  for (const name of Object.keys(PROFILES)) {
-    for (const exportMinutes of [0, 1, 2, 5]) profileFrom({ KYDRIVE_CRYPTPAD_PROFILE: name, KYDRIVE_CRYPTPAD_EXPORT_MINUTES: String(exportMinutes) });
-  }
+  const exportable = Object.keys(PROFILES).filter(name => {
+    profileFrom({ KYDRIVE_CRYPTPAD_PROFILE: name });
+    try { return profileFrom({ KYDRIVE_CRYPTPAD_PROFILE: name, KYDRIVE_CRYPTPAD_EXPORT_MINUTES: '1' }); } catch { return false; }
+  });
+  assert.deepEqual(exportable, ['docx-1', 'docx-5', 'docx-20', 'xlsx-5', 'pptx-5']);
   assert.throws(() => profileFrom({ KYDRIVE_CRYPTPAD_PROFILE: 'docx-5', KYDRIVE_CRYPTPAD_EXPORT_MINUTES: '3' }));
+  assert.throws(() => profileFrom({ KYDRIVE_CRYPTPAD_PROFILE: 'docx-20x1', KYDRIVE_CRYPTPAD_EXPORT_MINUTES: '1' }), /every document/);
+  assert.throws(() => cgroupSample('/nonexistent/'), /Unreadable cgroup/);
   assert.equal(quantile([5, 1, 4, 2, 3], 0.95), 5);
   assert.equal(median([4, 1, 3]), 3);
   assert.equal(windowMax([[0, 0], [30000, 10], [60000, 40], [90000, 45]], 60000), 40);
@@ -556,7 +572,7 @@ function dryRun() {
   const sample = { profile: profileFrom({ KYDRIVE_CRYPTPAD_PROFILE: 'docx-5' }), window, history: { datastore: 0, blob: 0, data: 0 },
     exports: [], realEditors: [], protocolEditors: [], cleanly: true, errors: [], started: 'dry', calibration: { msgPerEditorPerSecond: 1, medianFrameBytes: 100 } };
   assert.match(summarize([sample, sample]), /\| docx-5 \| 2 \| 3 \(3–3\) \| 4 \(4–4\)/);
-  console.log('dry run ok:', Object.keys(PROFILES).join(', '), 'x export 0, 1, 2, 5 minutes');
+  console.log('dry run ok:', Object.keys(PROFILES).join(', ') + '; export runs: ' + exportable.join(', '));
 }
 
 if (import.meta.url === 'file://' + process.argv[1]) {

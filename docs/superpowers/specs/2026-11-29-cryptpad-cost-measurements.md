@@ -318,14 +318,15 @@ address KyDrive sees (below).
 - **Automatic export:** the editor's own timer is not built yet (willowbank owns the editor), so
   the harness clicks **Save encrypted Office revision** every N minutes on the first Office editor
   of each document. That converts in the browser, encrypts with age and uploads a signed revision.
-  The no-export baseline is the 180-second `docx-5` run.
+  The no-export baseline is the 180-second `docx-5` run. The harness refuses export runs for
+  profiles that have a document without an Office editor, which would understate the cost.
 
 ### Metrics
 
 Sampled once a second through the window:
 
 - **Containers:** working set (cgroup `memory.current` less `inactive_file`), as `docker stats`
-  shows it. Peak and p95 are over the window. The cgroup `memory.peak` (container lifetime,
+  shows it. The cgroup comes from each container's init process; a missing counter fails the run. Peak and p95 are over the window. The cgroup `memory.peak` (container lifetime,
   page cache included) and OOM kills are read at the end. CPU seconds come from `cpu.stat`.
 - **KyDrive:** RSS of the Go test process, which also holds the witness and the static file
   servers, so it overstates a KyDrive server. Also its CPU seconds, and counts of all requests,
