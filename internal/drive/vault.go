@@ -141,6 +141,9 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 			if _, ok := old.State.Member(user); !ok {
 				return vault.ErrMissing
 			}
+			if err := vaultWritable(ctx, tx, org, record.Vault); err != nil {
+				return err
+			}
 		} else if !errors.Is(err, vault.ErrMissing) || record.Sequence != 1 {
 			return err
 		}
@@ -282,6 +285,11 @@ func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.
 		}
 		if edit && member.Role == vault.Reader {
 			return vault.ErrDenied
+		}
+		if edit {
+			if err := vaultWritable(ctx, tx, org, id); err != nil {
+				return err
+			}
 		}
 		if vault.VerifyCheckpoint(key, cp, head, clock()) != nil {
 			return vault.ErrConflict

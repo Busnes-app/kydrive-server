@@ -33,6 +33,11 @@ func vaultDocumentScope(ctx context.Context, q queryer, user, id string, editabl
 	if editable && member.Role == vault.Reader {
 		return vault.Record{}, vault.Head{}, vault.ErrDenied
 	}
+	if editable {
+		if err := vaultWritable(ctx, q, org, id); err != nil {
+			return vault.Record{}, vault.Head{}, err
+		}
+	}
 	return state, head, nil
 }
 
@@ -444,7 +449,7 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
 	var ok bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM drive_vault_bindings b
- JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash
+ JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0
  JOIN drive_devices d ON d.org_id=b.org_id AND d.user_id=? AND d.id=?
  WHERE b.org_id=? AND b.vault_id=? AND b.file_id=? AND b.binding_id=?
  AND (EXISTS(SELECT 1 FROM drive_vault_rooms r WHERE r.binding_id=b.binding_id AND r.room=?)

@@ -21,6 +21,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vault-keys/{user}", s.vaultDevice(s.vaultUserKey))
 	s.mux.HandleFunc("POST /api/vaults/{id}/records", s.vaultDevice(s.commitVaultRecord))
 	s.mux.HandleFunc("GET /api/vaults/{id}/records", s.vaultDevice(s.vaultRecords))
+	s.mux.HandleFunc("POST /api/vaults/{id}/replay", s.vaultDevice(s.replayVault))
 	s.mux.HandleFunc("POST /api/vaults/{id}/check", s.vaultDevice(s.checkVaultAccess))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.writeVaultVersion))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.readVaultVersion))
@@ -98,6 +99,8 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusNotFound, "Not found")
 	case errors.Is(err, drive.ErrQuota):
 		s.writeError(w, http.StatusRequestEntityTooLarge, "Vault size or quota exceeded")
+	case errors.Is(err, vault.ErrRestored):
+		s.writeError(w, http.StatusConflict, "Vault restored from a backup; replay its log")
 	case errors.Is(err, vault.ErrConflict), errors.Is(err, drive.ErrConflict):
 		s.writeError(w, http.StatusConflict, "Vault state changed")
 	default:

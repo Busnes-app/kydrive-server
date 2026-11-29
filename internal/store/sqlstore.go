@@ -109,6 +109,11 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0,report_due=1`); err != nil {
 			return err
 		}
+		// Devices may hold vault records the snapshot lacks: every vault takes no write until a
+		// member replays them (drive.ReplayVault), so a removal made since stays in force.
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE drive_vaults SET restored=?`), time.Now().UnixMilli()); err != nil {
+			return err
+		}
 		// A restored copy must not deposit over the history of the server still in service: scheduled
 		// deposits stay off (a stored 0 overrides KY_BACKUP_DEPOSIT_INTERVAL) until an admin turns them on.
 		now := time.Now().UTC()

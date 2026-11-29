@@ -96,6 +96,15 @@ Own drive schema and domain operations over the application's database and blob 
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
+- `replay.go` (schema 38, vault spec "After a capsule restore"): `vaultWritable` refuses with
+  `vault.ErrRestored` every write to a vault the restore reset marked: `CommitVaultRecord`,
+  edit `CheckVaultAccess`, editable `vaultDocumentScope` (versions, uploads, deletions, editor
+  binding) and `checkVaultRelay`. `ReplayVault` accepts only a restored vault and only from a
+  member as the restored log stands. Records must extend the log in order under
+  `vault.VerifyRecord`, with the signer's pinned key from the request or the enrolled key. The
+  head must stay the caller's as a member, under a witness checkpoint issued after the reset
+  that names the replayed head. One conditional update clears the mark
+  (`TestVaultReplayAfterRestore`).
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement
   is stored with the state it produced (`drive_vault_file_states`,

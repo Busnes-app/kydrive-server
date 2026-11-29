@@ -40,6 +40,30 @@ account establishes the caller's organization. Native clients read this scope fr
 Enrollment is immutable, and the signed log pins each member's fingerprint. The client
 checks the pins independently and creates and opens each age wrap locally.
 
+### After a capsule restore
+
+The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time).
+A restored vault can still be read, but it refuses every write until a member replays it:
+records, versions, uploads, deletions, editor binding and relay checks all answer 409
+`Vault restored from a backup; replay its log`.
+
+- `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
+  the server's head, the signing keys their pins name, and a witness checkpoint of the head
+  they end at. `Session.Replay(serverHead)` in `pkg/vaultclient` builds it from the vault the
+  device has open. Forward the records to the witness first, so the checkpoint names the
+  device's head.
+- The server accepts a replay only for a restored vault and only from a member as the
+  restored log stands. Each record must extend the log in order, signed by a manager as the
+  log stood before it under the key that state pins (`vault.VerifyRecord`). Each record's state,
+  its generation's recipient, `previous` and `name_index`, is covered by its hash. The
+  checkpoint must be issued after the restore and name exactly the replayed head, so a replay
+  that drops or forks a later `remove` is refused and the removal stays applied. An empty
+  replay clears the mark only when the witness names the restored head. The normal commit's
+  target-key checks do not apply.
+- If no device holds the later records, the vault stays read-only: there is no re-baseline.
+  Recovery-chain records written after the snapshot are not replayed; a member who replaced
+  their key since commits the same `replace` record again.
+
 ### Recovery key and key replacement
 
 Each account registers a recovery key after enrolling (decision D12, 12A + 12C). The format
