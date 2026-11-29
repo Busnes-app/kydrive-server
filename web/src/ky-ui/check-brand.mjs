@@ -33,6 +33,12 @@ const skipped = /\.(?:test|spec)\.|_test\.go$|(?:^|\/)(?:tests?|e2e|__tests__|te
 // (more flags); a `/*` inside a string after an odd apostrophe can still open one.
 const lineComment = /^\s*(?:\/\/|\*(?!\/))/;
 const quoted = prefix => ["'", '"', '`'].some(q => prefix.split(q).length % 2 === 0);
+// A `/*` after an unquoted `//` is inside a line comment (or JSX text) and opens nothing.
+const opens = (line, at) => {
+  const prefix = line.slice(0, at);
+  const slashes = prefix.indexOf('//');
+  return !quoted(prefix) && (slashes < 0 || quoted(prefix.slice(0, slashes)));
+};
 function code(line, state) {
   let out = '';
   for (;;) {
@@ -42,7 +48,7 @@ function code(line, state) {
       line = line.slice(end + state.close.length);
       state.close = null;
     }
-    const open = [...line.matchAll(/\/\*|<!--/g)].find(match => !quoted(line.slice(0, match.index)));
+    const open = [...line.matchAll(/\/\*|<!--/g)].find(match => opens(line, match.index));
     if (!open) return out + line;
     out += `${line.slice(0, open.index)} `;
     state.close = open[0] === '/*' ? '*/' : '-->';
