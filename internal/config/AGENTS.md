@@ -29,7 +29,7 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
 - Hosted storage requires PostgreSQL, `KY_CELLS` (1–32 unique `^[a-z][a-z0-9-]{1,31}$` slugs), and `KYDRIVE_S3_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`, plus `_SECRET_KEY` or private `_SECRET_KEY_FILE`. `_REGION` defaults to `us-east-1`; `_PATH_STYLE` defaults true; `_PREFIX` (the app key prefix) defaults to `kydrive` and must be one segment, no slash, no `..`. Partial or invalid config fails closed, and conflicting secret sources fail without echoing their bytes. Single mode refuses these hosted settings; `KY_REGION` is retired. `docs/DEPLOYMENT.md` owns operations and the test-build restriction.
 - `KYDRIVE_MAX_FILE_SIZE` (resumable upload size) defaults to `10GiB` and accepts a whole number of `MiB`, `GiB` or `TiB` from 1 MiB to 1 TiB; anything else fails startup naming the variable.
 
-- `KY_READ_TIMEOUT` and `KY_WRITE_TIMEOUT` default to 5m and accept 15s–15m, supporting bounded streaming uploads. Production requires an explicit SCIM token when provisioning is enabled; SSO auto-provision defaults off.
+- `KY_READ_TIMEOUT` and `KY_WRITE_TIMEOUT` default to 5m and accept 15s–15m, supporting bounded streaming uploads. Production requires an explicit SCIM token when provisioning is enabled; SSO auto-provision defaults off. `KY_SCIM_ENABLED` defaults to true in single mode and false in multi mode, which has no inbound SCIM.
 
 - `replica.go` fingerprints effective shared settings with product/field-separated HMAC-SHA256 under the retained deployment key. It includes key material, not secret-file paths; excludes host-local data, bind/pool/proxy/certificate paths and backup directories. `SESSION_TTL` names the fixed in-process setting, not a new environment variable. Unused legacy OIDC/SAML fields are not active integrations. It fingerprints `KY_CELLS` in sorted order and S3 endpoint, bucket, region and addressing mode; credentials are excluded so access-key rotation does not change the storage identity.
 
@@ -37,7 +37,9 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   `KYDRIVE_VAULT_PUBLISHER_KEY_FILE` holds raw hybrid signing seeds.
   `KYDRIVE_VAULT_WITNESS_KEY` pins the independent witness public key in standard base64.
 - `KYDRIVE_VAULT_BROWSER_ORIGIN` enables vault browser staging when both vault keys are
-  configured. It takes one HTTPS origin separate from `KY_APP_URL`. Development admits loopback HTTP.
+  configured, in the `-tags kye2e` test build only (`vaultBrowserBuild` in the gate files);
+  release builds refuse it with `KYDRIVE_VAULT_BROWSER_ORIGIN is not available in this release`
+  (`vault_browser_test.go`). It takes one HTTPS origin separate from `KY_APP_URL`. Development admits loopback HTTP.
   Startup refuses the same key in both roles. Replica checks fingerprint the two public keys.
 
 ## Verification

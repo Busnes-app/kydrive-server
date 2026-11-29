@@ -82,6 +82,19 @@ func TestE2EBuildOpensMultiTenantAndRequiresTestIssuer(t *testing.T) {
 		})
 	}
 
+	// L20: multi mode has no inbound SCIM, so it starts without KY_SCIM_ENABLED or a token.
+	t.Run("multi_needs_no_scim_token", func(t *testing.T) {
+		setupMulti(t, "https://id.e2e.test")
+		os.Unsetenv("KY_SCIM_ENABLED")
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv: %v", err)
+		}
+		if cfg.SCIM.Enabled {
+			t.Fatal("SCIM enabled by default in multi mode")
+		}
+	})
+
 	t.Run("single_mode_refuses_real_issuer", func(t *testing.T) {
 		t.Setenv("KY_DATA_DIR", t.TempDir())
 		t.Setenv("KYDRIVE_TENANCY", "single")

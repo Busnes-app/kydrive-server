@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: check-release-image.sh <image>
 # Fails unless the image is a release build: its binary carries no end-to-end build tag, and a
-# complete multi-tenant configuration still meets the startup gate refusal
+# complete multi-tenant configuration still meets the startup gate refusal, and so does the
+# staging vault browser origin
 # (KyCalendar docs/superpowers/specs/2026-11-24-multi-tenant-e2e-design.md, Mechanism).
 set -euo pipefail
 image=${1:?usage: check-release-image.sh <image>}
@@ -50,4 +51,26 @@ if [ "$code" -eq 0 ] || ! grep -qF "$want" <<<"$out"; then
   echo "$out" >&2
   exit 1
 fi
-echo "$image: release build, multi-tenant startup refused"
+
+# F13: the staging vault browser fixture origin is refused too, ahead of any vault key check.
+set +e
+out=$(timeout 60 docker run --rm --name "$run" --network none --memory 256m \
+  --user "$(id -u):$(id -g)" \
+  -v "$dir/data:/tmp/kydrive-data" \
+  -e KY_ENV=production \
+  -e KY_DATA_DIR=/tmp/kydrive-data \
+  -e KY_SESSION_SECRET="$(printf 's%.0s' {1..32})" \
+  -e KY_SCIM_ENABLED=false \
+  -e KY_ENCRYPTION_KEY="$(printf 'ab%.0s' {1..32})" \
+  -e KYDRIVE_VAULT_BROWSER_ORIGIN=https://editor.e2e.test \
+  "$image" 2>&1)
+code=$?
+set -e
+docker rm -f "$run" >/dev/null 2>&1 || true
+want='KYDRIVE_VAULT_BROWSER_ORIGIN is not available in this release'
+if [ "$code" -eq 0 ] || ! grep -qF "$want" <<<"$out"; then
+  echo "::error::$image did not refuse the staging vault browser origin (exit $code):" >&2
+  echo "$out" >&2
+  exit 1
+fi
+echo "$image: release build, multi-tenant startup and vault browser staging refused"

@@ -256,6 +256,42 @@ func caseVariantTaken(ctx context.Context, q interface {
 }
 
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
+	return u.insertUser(ctx, u.store.db, user)
+}
+
+// bootstrapLock serializes CreateFirstUser across PostgreSQL replicas.
+const bootstrapLock = `SELECT pg_advisory_xact_lock(hashtext('kydrive bootstrap admin'))`
+
+func (u *userStore) CreateFirstUser(ctx context.Context, user *User) (created bool, err error) {
+	err = qmark.Retry(ctx, func() error {
+		created = false
+		// READ COMMITTED: the count after the lock must see a replica's commit made while this one waited.
+		tx, err := u.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if u.store.driver == "postgres" {
+			if _, err = tx.ExecContext(ctx, bootstrapLock); err != nil {
+				return err
+			}
+		}
+		var n int
+		if err = tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM users").Scan(&n); err != nil || n > 0 {
+			return err
+		}
+		if err = u.insertUser(ctx, tx, user); err != nil {
+			return err
+		}
+		created = true
+		return tx.Commit()
+	})
+	return created, err
+}
+
+func (u *userStore) insertUser(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, user *User) error {
 	now := time.Now().UTC()
 	if user.CreatedAt.IsZero() {
 		user.CreatedAt = now
@@ -267,25 +303,26 @@ func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 		user.RecoveryCodesHash = "[]"
 	}
 
+	// A local account belongs to the staff org on a multi-tenant drive (LocalOrg).
 	q := u.store.rebind(`
 INSERT INTO users (
     id, username, email, display_name, password_hash, role, status,
     sso_provider, sso_subject, totp_secret_enc, totp_enabled,
     recovery_codes_hash, must_change_password,
-    created_at, updated_at, last_login_at
-) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ` + caseVariantFree)
+    created_at, updated_at, last_login_at, org_id
+) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ` + caseVariantFree)
 
 	var lastLogin sql.NullTime
 	if user.LastLoginAt != nil {
 		lastLogin = sql.NullTime{Time: *user.LastLoginAt, Valid: true}
 	}
 
-	res, err := u.store.db.ExecContext(ctx, q,
+	res, err := db.ExecContext(ctx, q,
 		user.ID, user.Username, user.Email, user.DisplayName, user.PasswordHash,
 		user.Role, user.Status, user.SSOProvider, user.SSOSubject,
 		user.TOTPSecretEnc, user.TOTPEnabled, user.RecoveryCodesHash,
 		user.MustChangePassword,
-		user.CreatedAt, user.UpdatedAt, lastLogin,
+		user.CreatedAt, user.UpdatedAt, lastLogin, u.store.drive.LocalOrg(),
 		user.Username, user.ID, user.ID, user.Username,
 	)
 	if err != nil {
