@@ -94,7 +94,7 @@ func (s *Server) driveAppendUpload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) driveCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	// Completion re-seals the whole file, which can outlast KY_WRITE_TIMEOUT: the file would be
-	// published and its 201 lost. Lift the write deadline; the size cap bounds the work. A
+	// published and its 201 lost. Lift the write deadline; the completion budget bounds the work. A
 	// dropped connection does not stop it either (CompleteUpload ignores cancellation).
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	var f drive.File

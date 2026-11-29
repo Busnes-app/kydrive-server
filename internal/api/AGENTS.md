@@ -105,6 +105,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   and live vault membership. The optional browser origin gets credential-free CORS on vault
   device exchange and vault API routes. Browser approval uses the exact configured callback
   and the existing authenticated session, CSRF and step-up checks.
+- Vault device routes (`vaultDevice`, DB-M1): a per-replica, in-memory per-address ceiling
+  (`VaultBudget.IP`, 6000/min) runs before the signature check; after it, shared budgets per
+  `(org, user, device)` (1200/min) and per org (60000/min). `TestVaultBudgetsArePerDeviceAndOrg`.
 - Vault recovery routes (`vault_recovery.go`) refuse any `Origin`, limit commits and fetches
   per account and audit every attempt.
 
@@ -117,6 +120,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `vault_uploads.go`: resumable vault versions up to `KYDRIVE_MAX_FILE_SIZE`, in 64 MiB
   chunks under the upload-session body limit. Every route is a signed device route. Completion
   takes a fresh `KyDrive-Vault-Checkpoint` and lifts the write deadline, as file completion does.
+  A completion that found no slot (`drive.ErrBusy`) answers 503 with `Retry-After: 5`, as
+  file completion does; the session is kept.
   The single-request `PUT .../versions/{revision}` stays at 32 MiB for the staging browser.
   The same file serves member-signed deletions and their listing. `RunRetention` also runs
   `ApplyVaultRetention`.

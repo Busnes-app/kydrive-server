@@ -38,6 +38,9 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
 - Vault control-plane settings are both present or both absent. An absolute owner-only
   `KYDRIVE_VAULT_PUBLISHER_KEY_FILE` holds raw hybrid signing seeds.
   `KYDRIVE_VAULT_WITNESS_KEY` pins the independent witness public key in standard base64.
+- `KYDRIVE_VAULT_GATEWAY_KEY` (standard base64 Ed25519 public key, needs the vault keys) is the
+  vault gateway's relay admin key. It verifies the gateway's history reports; without it every
+  vault edit relay check is refused. Replica checks do not fingerprint it yet.
 - `KYDRIVE_VAULT_BROWSER_ORIGIN` enables vault browser staging when both vault keys are
   configured, in the `-tags kye2e` test build only (`vaultBrowserBuild` in the gate files);
   release builds refuse it with `KYDRIVE_VAULT_BROWSER_ORIGIN is not available in this release`

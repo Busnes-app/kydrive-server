@@ -145,24 +145,34 @@ func OpenRecovery(in RecoveryUpload, recovery *RecoveryKey) (*Identity, error) {
 
 func (k MemberKey) fingerprint() string { return vault.Key(k).Fingerprint() }
 
-// VerifyRecoveryChain checks an account's records from registration and returns the key the
-// chain ends at. The pin, a fingerprint the caller already trusts for that account, must be one
-// of the chain's keys, so only that key's recovery key can have moved it.
-func VerifyRecoveryChain(records []RecoveryRecord, pin MemberPin) (MemberKey, error) {
-	refusal := errors.New("The account's key replacement did not verify")
-	var before *RecoveryRecord
-	pinned := false
-	for i := range records {
-		if records[i].User != pin.User || vault.VerifyRecovery(before, records[i]) != nil {
-			return MemberKey{}, refusal
+// verifyChain checks a chain read from its first record, a registration or (era-scoped,
+// DB-M2) any record its own keys signed, then every later link and its authority.
+func verifyChain(chain []RecoveryRecord, org, user string) error {
+	for i := range chain {
+		var err error
+		if i == 0 {
+			err = vault.VerifyRecoveryStart(chain[0])
+		} else {
+			err = vault.VerifyRecovery(&chain[i-1], chain[i])
 		}
-		pinned = pinned || records[i].Key.Fingerprint() == pin.Fingerprint
-		before = &records[i]
+		if err != nil || chain[i].Org != org || chain[i].User != user {
+			return errors.New("The account's recovery chain did not verify")
+		}
 	}
-	if before == nil || !pinned {
-		return MemberKey{}, refusal
+	return nil
+}
+
+// VerifyRecoveryChain checks an account's records, from registration or from the era of the
+// pin (GET .../records?key=<pin>), and returns the key the chain ends at. The pin, a fingerprint
+// the caller already trusts for that account, must be one of the chain's keys. Only that key
+// can sign a record holding it, and every later link is checked, so only its recovery key can
+// have moved it.
+func VerifyRecoveryChain(records []RecoveryRecord, pin MemberPin) (MemberKey, error) {
+	holds := func(r RecoveryRecord) bool { return r.Key.Fingerprint() == pin.Fingerprint }
+	if len(records) == 0 || verifyChain(records, records[0].Org, pin.User) != nil || !slices.ContainsFunc(records, holds) {
+		return MemberKey{}, errors.New("The account's key replacement did not verify")
 	}
-	return MemberKey(before.Key), nil
+	return MemberKey(records[len(records)-1].Key), nil
 }
 
 // Rekey re-adds a member under a replacement key the caller verified with

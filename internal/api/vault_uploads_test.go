@@ -2,10 +2,12 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net/http/httptest"
@@ -683,4 +685,91 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 1 {
 		t.Fatal("WaitDetached returned with a vault completion still running")
 	}
+}
+
+// A completion that finds no free slot answers 503 with Retry-After and keeps its session, so
+// the client's retry completes it (DB-H3).
+func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal([]byte("busy"))
+	size := int64(len(body))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+	v.st.Drive().SetAdmission(drive.Admission{Cell: 0, Org: 1, Queue: 1, Wait: 100 * time.Millisecond})
+	w := v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("busy completion without Retry-After")
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u.ID, nil, 200)
+	v.st.Drive().SetAdmission(drive.DefaultAdmission)
+	v.complete(v.mgrA, u.ID, 204)
+}
+
+// timeoutStage represents an object backend timing out before the first ciphertext bytes.
+type timeoutStage struct{ objects.Tree }
+
+type timeoutSegment struct{ objects.Store }
+
+func (s timeoutStage) Sub(id string) objects.Store { return timeoutSegment{s.Tree.Sub(id)} }
+
+func (s timeoutSegment) Open(ctx context.Context, _ string) (objects.Object, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, errors.New("staging read has no deadline")
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
+	v := newUploadVault(t)
+	body, file := v.seal([]byte("resume after storage timeout")), uuid.NewString()
+	size := int64(len(body))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), size), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+	db := testdb.Open(t, v.cfg.Database)
+	var device string
+	if err := db.QueryRowContext(t.Context(), `SELECT device FROM drive_vault_uploads WHERE id=?`, u.ID).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
+	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), timeoutStage{staging}, blobs, "usr_upmgr", device, u.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("staging timeout: %v", err)
+	}
+	v.complete(v.mgrA, u.ID, 204)
+}
+
+// Tree statements and membership records are charged to the org and count against the
+// vault's hourly rates: past either, the write is refused with 413 and stores nothing. A
+// manager's removal still commits once editors' statements have spent both, and the removed
+// member is then refused (DB-H2).
+func TestVaultTransitionsAreMetered(t *testing.T) {
+	v := newUploadVault(t) // two membership records: create and add
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))
+	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 1000, Bytes: 1 << 30, UserItems: 1000, UserBytes: 1 << 30, Transitions: 3, Bindings: 240})
+	v.place(file)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0), 204)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Restore, 0), 204)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0), 413)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_nonces`); n != 3 {
+		t.Fatalf("%d nonces stored, want 3: a refused statement stores nothing", n)
+	}
+	if n := v.count(`SELECT items FROM drive_vault_usage WHERE pool='' AND user_id=''`); n != 2+3*3 {
+		t.Fatalf("charged %d rows, want 11", n)
+	}
+	// The editor's statements spent the hourly rate and the whole allowance: the removal commits.
+	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 11, Bytes: 1 << 30, UserItems: 11, UserBytes: 1 << 30, Transitions: 3, Bindings: 240})
+	statement := v.deletion("usr_upzed", v.edKey, file, vault.Restore, 0)
+	v.remove()
+	v.apply(v.ed, statement, 404)
+	// Other writes are refused past the allowance; a manager's key rotation still commits.
+	v.post(v.mgrA, v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, uuid.NewString()), 413)
+	gen := mustAge(t)
+	next := v.head
+	next.Sequence, next.Previous, next.Change, next.Target, next.Signature = v.head.Sequence+1, v.head.Link().Hash(), "rotate", "", nil
+	next.State = vault.State{Generation: v.head.State.Generation + 1, Recipient: gen.Recipient().String(),
+		Previous: v.wrap(gen, v.gen.String()), NameIndex: v.wrap(gen, "index3"),
+		Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, gen.String())}}}
+	v.commit(next)
 }

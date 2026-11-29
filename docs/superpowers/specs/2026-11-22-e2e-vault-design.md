@@ -304,6 +304,51 @@ Decided by lichenford on 28 November 2026. The owner may override it.
 - S2's signed change feed reuses the same statement type for the encrypted tree (Encrypted
   tree (S2), below).
 
+### Automatic revisions and thinning (D7, N = 1)
+
+Added by knot on 29 November 2026. **The owner chose option (a) on 29 November 2026.**
+
+- **Why.** D7 sets the editor's export interval N by a cost test. The measurements
+  (`2026-11-29-cryptpad-cost-measurements.md`, "Two conditions come with N = 1") recommend
+  N = 1 minute. Each export is a new signed, encrypted revision that counts against quota and
+  is kept until a manager purges it, so an hour of editing keeps 60 revisions.
+- **The options.**
+  - **(a)** The timer skips a document unchanged since its last export. Automatic revisions are
+    thinned to every one from the last hour, plus the newest automatic revision of each older
+    UTC day. Manual saves are never thinned. **Chosen and built.**
+  - **(b)** Option (a) with a different window (`vaultclient.Thinning.Recent`).
+  - **(c)** No thinning, with a larger N. Storage then grows by 60/N × the document size per
+    editing hour.
+- **The flag is signed.** `vault.Revision` gains `auto` and `time_ms` (the signer's clock when
+  it sealed the export). Both are under the revision signature, so the server can neither forge
+  nor strip them, and both are omitted when unset. A manifest from before them keeps its signed
+  bytes and reads as a manual save. Manual saves carry neither field. The server stores the
+  manifest as before and returns it with the version and in the feed. It adds one check: when
+  an upload starts, `time_ms` must be within the checkpoint age (5 minutes) of its own clock.
+  Without that check an editor could date an export into an earlier day, become that day's
+  newest, and so get an older daily revision thinned. No schema change is needed.
+- **Only managers thin.** Thinning is a set of member-signed version purges, signed on a
+  manager's client and applied by the server as any purge (#228, DB-H1). Editors may not purge
+  "automatic" revisions. The signer sets the flag, so an editor could mark its own saves
+  automatic and then destroy history. `TestVaultThinningNeedsManager` checks that the purge rule
+  covers automatic revisions.
+- **What the client does.** The server never decides what to thin and never sees content.
+  - `Tree.Versions(file)` returns the revisions verified from the feed.
+  - `ThinPlan(versions, now, policy)` returns the automatic revisions to purge. It never
+    returns a manual revision or the current one.
+  - `Session.ThinPurges` signs one purge per planned revision, chained on the tree head. It
+    refuses anything that is not an older automatic revision. On a conflict the client reads
+    the feed and plans again.
+  - Which manager client runs it, and how often, is client work and not yet built.
+- **Skipping unchanged documents.** The export timer (willowbank's, not built) calls
+  `vaultclient.ExportNeeded(last, body)` with the plaintext digest of the document's last export
+  or save, and skips the export when it matches. That digest is of plaintext, so it stays on the
+  device and is never sent or logged.
+- **Limits.** Time is the signer's clock, bounded by the server's at upload. A server that lies
+  about that check can at most get older automatic revisions thinned, and it can already destroy
+  ciphertext (availability is not protected). A client that verifies the feed refuses a purge
+  that no manager signed.
+
 ### Encrypted tree (S2)
 
 Decided and built by marram on 29 November 2026, for whole-drive E2E (decisions, section 4:
@@ -414,6 +459,58 @@ override it. Where this section and Names (Formats) differ, this section is what
   (`drive_vaults.workspace`, S1). Pointing a workspace's own routes at its vault is client and
   later work.
 
+### Metadata metering and compaction (added 2026-11-29, Daybreak DB-H2)
+
+Decided by turnstone on 29 November 2026 for the metering; compaction is a question for the
+owner and is not built.
+
+- **What grows.** Membership records, editor bindings with their rooms and blob reservations,
+  retired rooms, tree statements (S2's create, move, trash, restore and purge) with their
+  nonces and feed entries. None is freed when its file goes:
+  records and statements are the vault's history, nonces stop replays and retired rooms stop a
+  room being bound twice.
+- **Built now: metering** (`internal/drive/vault_meter.go`, drive schema 42). Each such write
+  charges its rows and bytes to its org in the same transaction, in `drive_vault_usage`,
+  against a lifetime allowance (default a million rows and 1 GiB per org), and to its signer's
+  share of it (a tenth), so no one member can spend the org's allowance, even across vaults
+  they create themselves. It also counts against
+  its vault's hourly rate: 600 tree statements, 600 membership records and 240 editor
+  bindings, each counted apart, so editors cannot spend the budget only managers' records use.
+  Past either, the write is refused (`ErrQuota`, 413) and stores nothing. A revocation (a
+  `remove`, or a `role` change that lowers a role) is charged but never refused: a spent
+  allowance must never keep a member in. Removals are bounded by the adds before them, and
+  demotions by the promotions; they are recorded apart and spend no allowance. Key maintenance
+  (`rotate`, `rekey`) draws on its own allowance of the same size, so a spent ordinary
+  allowance never stops a manager re-keying a vault and re-keying never spends other members'. An org's
+  charges touch only its own rows, so an org at its allowance does not slow or refuse another
+  (`TestVaultMeterIsPerOrg`). Rows written before schema 42 are not back-charged. Nothing is
+  refunded, so the allowance is a lifetime one until compaction releases rows.
+- **Compaction must preserve, at least:**
+  - *The trust root and the chain a device can verify.* A device verifies records from the
+    `create` record (whose hash is the log ID the witness keys on) or from the last head it
+    verified. A compacted log keeps the `create` record and a tail reaching back past the
+    oldest head any of the vault's active devices last verified. A device older than the tail
+    cannot check the removals it missed and must re-enrol through a member, never accept a
+    server-made snapshot.
+  - *Witness freshness.* The witness only accepts a head that extends its own, with the
+    records in between. Compaction never removes records the witness has not checkpointed, and
+    a checkpoint of the compacted head must still verify against the witness's log ID.
+  - *Key history.* Rotation records carry the previous generation's key wrapped to the new one
+    (`State.Previous`). They stay for as long as any version, checkpoint or room history
+    encrypted under an older generation exists.
+  - *Replay protection.* A tree statement must cite the exact current membership head and
+    extend the tree head by one, so the chain already refuses a replay; the nonce is a second
+    guard. Compacting nonces is therefore safe for every statement below the tree head, but
+    compacting the feed is not: clients verify the tree from the feed (S2), so a compacted feed
+    needs a member-signed checkpoint of the tree state that devices accept in place of the
+    entries it replaces, with the same rule as the log for devices older than it.
+  - *Room tombstones.* A retired room must never be bound again while the relay still holds its
+    history or any grant for it can be live. Tombstones can be partitioned by retirement month
+    and dropped only once the relay has deleted the room (9A's `REMOVE_DOCUMENT`) and the
+    longest grant has expired.
+  - *Statements behind state.* The statement stored with a file's state, or with a version
+    purge, is what lets members verify it was member-made. It goes only with that state row.
+
 ### After a capsule restore
 
 A restore brings `drive_vault_log` back to the snapshot. Devices that saw later records then
@@ -485,6 +582,55 @@ The spec left the format open. This is the smallest construction from the primit
   moves the pinned fingerprint to the new one. Otherwise a server that enrolled its own key for
   a member could forge that member's self-rekey.
 
+### Recovery chain size (DB-M2, added 2026-11-29)
+
+**Owner decision pending (A, B, C or D).** Option C is built as the default under the
+29 Nov overnight rule. Option A replaces it once the D7 witnessed key-transparency log exists.
+
+Until schema 40 an account's chain ended for good at record 256: every later rotation or
+replacement was refused. A client checks every record it is given, and needs every account
+key a vault ever pinned, so the chain cannot simply be cut short.
+
+- **A. Witnessed checkpoint (after D7).** The independent witness verifies each transition and
+  signs a checkpoint of the head and every past account key. The server cannot forge it.
+  Members then trust the witness for authorisation in the compacted range, not just freshness.
+- **B. Era compaction.** Keep the records that start or end an account-key era, drop rotations
+  inside closed eras. Inside a closed era a client can no longer check that each rotation was
+  authorised by the previous recovery key.
+- **C. A larger, byte-bounded chain; members read from their pin's era (built).** Nothing is
+  compacted and there is no new signer, so a member verifies exactly what it verified before.
+- **D. A checkpoint signed by the account's current keys.** The server can forge it by making
+  up both keys, so it is ruled out.
+
+**The cap.** A stored rotation or replacement measured 23,240 bytes and a registration about
+18,700: three or two hybrid signatures and two hybrid public keys, base64 in JSON.
+`MaxRecoveryChainBytes` is 91 MiB, which holds 4,105 rotations. Each row keeps the chain's
+running total (`chain_bytes`), so the check reads only the head. A commit that would pass the
+cap is refused with 409, as before. The limit is still permanent, but far away. Commits are
+limited to 10 an hour per account, so filling the chain on purpose takes over two weeks of
+nonstop rotation; rotating once a day would take over ten years. One account's rows stay under
+91 MiB, and a page of 256 records is at most about 6 MB, the most one read returned before.
+
+**Era-scoped reads.** `GET /api/vault-recovery/{user}/records` returns pages of at most 256
+records with `"more": true` when another follows. `?key=<fingerprint>` starts at the first record
+holding that account key, the era a member's pin is in. `?after=<sequence>` continues. Schema 40
+stores each row's key fingerprint and indexes it. A manager verifying a replacement reads from
+the pinned key's era; a vault history reads each member's chain from the era of the first key
+the log pins for them. Neither downloads the chain before that era.
+
+**Why the shorter read skips no check.** `VerifyRecoveryChain` and the history check now accept
+a chain whose first record is a registration or a record signed by its own account and
+recovery keys (`vault.VerifyRecoveryStart`). Every later link is checked in full, previous hash,
+sequence and the previous recovery key's authority, and the pin must be one of the chain's keys.
+A record holding the pinned key carries that key's signature, so the server cannot start the
+read at a record of its own making and hand authority to its own recovery key. Nor can it drop
+or alter a link after the start. The records before the pin's era decided nothing a client
+relied on: someone holding the pinned account key could already present a chain starting at a
+registration of that key. Removing that dependence on the pinned key itself needs A (D7).
+Tests: `TestEraScopedRecoveryChain`, `TestRecoveryChainPastTheOldLimit`.
+
+The server can still withhold a chain's newest records, as before; a client sees an older head.
+
 ## Escrow (single-tenant only)
 
 - The org admin generates the escrow key in the desktop app. The private key is exported
@@ -555,7 +701,10 @@ Key transparency (a signed, append-only log of public keys) is a later step, not
 - **A lost recovery key cannot be replaced from a device.** Rotation needs the old recovery
   key, so a user who keeps a device but loses the recovery key has no recovery until the
   owner decides how a device alone may re-register one (2026-11-28 Recovery key).
-- **The server can withhold a recovery chain** or a copy. It cannot forge a replacement.
+- **The server can withhold a recovery chain** or a copy. It cannot forge a replacement
+  without the pinned account key (Recovery chain size).
+- **A recovery chain still ends** at `MaxRecoveryChainBytes`, about 4,100 records, until the
+  owner chooses between A, B, C and D (DB-M2).
 - **The vault tree is fork consistent, not fresh** (Encrypted tree (S2)). A server can keep a
   device on an older tree, or two devices on two forks, until the device's next tree change or
   a comparison of tree heads. Witnessing the tree head, as membership is, would close this.
