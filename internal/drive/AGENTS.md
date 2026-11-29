@@ -103,8 +103,10 @@ Own drive schema and domain operations over the application's database and blob 
   defaults `DefaultAdmission` (8, 2, 16, 20 s wait). A freed slot goes to the waiting org
   holding the fewest leases, then the fewest waiting, its oldest live waiter first; a waiter keeps its place for a
   minute across retries. Past the wait the call returns `ErrBusy` with the session intact. A
-  lease ends with its completion or one minute after its budget (a dead replica's).
-  `admission_test.go` covers fairness, the org cap, busy retries, the budget and a noisy-org
+  lease ends with its completion or one minute after its budget. The work deadline reaches
+  staging reads, blob writes and SQL. Cleanup attempts are bounded separately so a timeout
+  can release the session claim without deleting staged data. Local filesystem calls are not
+  forcibly interrupted. `admission_test.go` covers fairness, busy retries, the budget and a noisy-org
   load run (`KYDRIVE_LOAD_MIB=<n>` for a measured run).
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement

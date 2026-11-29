@@ -56,12 +56,14 @@ var completionBudget = func(size int64) time.Duration {
 // connection; later ones heed it. The returned context, which runs the work, ignores it (a
 // dropped connection must not waste a re-seal) but ends at the budget, after which the session
 // is still there to retry. done ends the lease.
-func (s *Store) admit(ctx context.Context, org, session string, size int64) (work context.Context, done func(), err error) {
+func (s *Store) admit(ctx context.Context, org, session string, size int64) (context.Context, func(), error) {
 	waitCtx, ctx := ctx, context.WithoutCancel(ctx)
 	budget, giveUp := completionBudget(size), time.Now().Add(s.admission.Wait)
+	var lease int64
 	for attempt := ctx; ; attempt = waitCtx {
 		bounded, cancel := context.WithDeadline(attempt, giveUp)
-		ok, err := s.tryAdmit(bounded, org, session, budget)
+		var err error
+		lease, err = s.tryAdmit(bounded, org, session, budget)
 		cancel()
 		if err != nil && time.Now().After(giveUp) {
 			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
@@ -69,7 +71,7 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 		if err != nil {
 			return nil, nil, err
 		}
-		if ok {
+		if lease > 0 {
 			break
 		}
 		select {
@@ -83,15 +85,21 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 	work, cancel := context.WithTimeout(ctx, budget)
 	return work, func() {
 		cancel()
-		s.db.ExecContext(ctx, `DELETE FROM drive_completions WHERE session=?`, session)
+		cleanup, stop := completionCleanup(ctx)
+		defer stop()
+		_, _ = s.db.ExecContext(cleanup, `DELETE FROM drive_completions WHERE session=? AND lease=?`, session, lease)
 	}, nil
 }
 
+func completionCleanup(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
 // tryAdmit queues session (or marks it still waiting) and grants it the lease if it is next.
-func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.Duration) (ok bool, err error) {
+func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.Duration) (expires int64, err error) {
 	a := s.admission
 	err = s.admissionTx(ctx, func(tx *sql.Tx) error {
-		ok = false
+		expires = 0
 		var cell string
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT home_region FROM drive_orgs WHERE id=?),'')`, org).Scan(&cell); err != nil {
 			return err
@@ -144,11 +152,11 @@ func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.D
 			return err
 		}
 		// The lease outlasts the budget a little, so only a dead replica's lapses.
-		_, err = tx.ExecContext(ctx, `UPDATE drive_completions SET lease=? WHERE session=?`, now+(budget+time.Minute).Milliseconds(), session)
-		ok = err == nil
+		expires = now + (budget + time.Minute).Milliseconds()
+		_, err = tx.ExecContext(ctx, `UPDATE drive_completions SET lease=? WHERE session=?`, expires, session)
 		return err
 	})
-	return ok, err
+	return expires, err
 }
 
 // admissionTx runs f in a transaction. On PostgreSQL it is READ COMMITTED: the per-cell

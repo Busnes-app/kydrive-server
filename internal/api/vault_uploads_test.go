@@ -2,10 +2,12 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net/http/httptest"
@@ -700,5 +702,39 @@ func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
 	}
 	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u.ID, nil, 200)
 	v.st.Drive().SetAdmission(drive.DefaultAdmission)
+	v.complete(v.mgrA, u.ID, 204)
+}
+
+// timeoutStage represents an object backend timing out before the first ciphertext bytes.
+type timeoutStage struct{ objects.Tree }
+
+type timeoutSegment struct{ objects.Store }
+
+func (s timeoutStage) Sub(id string) objects.Store { return timeoutSegment{s.Tree.Sub(id)} }
+
+func (s timeoutSegment) Open(ctx context.Context, _ string) (objects.Object, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, errors.New("staging read has no deadline")
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
+	v := newUploadVault(t)
+	body, file := v.seal([]byte("resume after storage timeout")), uuid.NewString()
+	size := int64(len(body))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), size), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+	db := testdb.Open(t, v.cfg.Database)
+	var device string
+	if err := db.QueryRowContext(t.Context(), `SELECT device FROM drive_vault_uploads WHERE id=?`, u.ID).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
+	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), timeoutStage{staging}, blobs, "usr_upmgr", device, u.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("staging timeout: %v", err)
+	}
 	v.complete(v.mgrA, u.ID, 204)
 }

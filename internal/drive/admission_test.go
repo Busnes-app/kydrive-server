@@ -168,7 +168,8 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 	o := multiTenant(t)
 	d, ctx, staging, blobs := o.d, o.ctx, objects.DirTree(t.TempDir()), objects.Dir(o.root)
 	size, uploads, limits := int64(256<<10), 6, drive.Admission{Cell: 2, Org: 1, Queue: 16, Wait: time.Minute}
-	if mib, _ := strconv.Atoi(os.Getenv("KYDRIVE_LOAD_MIB")); mib > 0 {
+	mib, _ := strconv.Atoi(os.Getenv("KYDRIVE_LOAD_MIB"))
+	if mib > 0 {
 		size, uploads, limits = int64(mib)<<20, 8, drive.DefaultAdmission
 		if org, _ := strconv.Atoi(os.Getenv("KYDRIVE_LOAD_ORG")); org > 0 {
 			limits.Org = org
@@ -221,11 +222,23 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 			}
 		}
 	}()
+	ready, release := make(chan struct{}), make(chan struct{})
+	releaseNoisy := sync.OnceFunc(func() { close(release) })
+	if mib > 0 {
+		releaseNoisy() // Don't hold real I/O in the measured run.
+	}
+	defer func() {
+		releaseNoisy()
+		wg.Wait()
+		close(stop)
+		<-sampled
+	}()
+	noisyBlobs := completionStartStore{Store: blobs, started: sync.OnceFunc(func() { close(ready) }), release: release}
 	start := time.Now()
 	for _, s := range noisy {
 		wg.Go(func() {
 			user, id, _ := strings.Cut(s, " ")
-			if _, err := d.CompleteUpload(ctx, staging, blobs, user, id); err != nil {
+			if _, err := d.CompleteUpload(ctx, staging, noisyBlobs, user, id); err != nil {
 				t.Error(err)
 			}
 			mu.Lock()
@@ -233,7 +246,11 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 			mu.Unlock()
 		})
 	}
-	time.Sleep(50 * time.Millisecond) // org A's completions hold their leases and queue
+	select {
+	case <-ready: // At least one org A completion has taken its lease.
+	case <-time.After(15 * time.Second):
+		t.Fatal("no noisy completion started")
+	}
 	var ops []time.Duration
 	quietStart := time.Now()
 	if _, err := d.CompleteUpload(ctx, staging, blobs, "b1", quiet); err != nil {
@@ -250,16 +267,78 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 		}
 		ops = append(ops, time.Since(began))
 	}
+	releaseNoisy()
 	wg.Wait()
-	close(stop)
-	<-sampled
+	mu.Lock()
+	peak := maxNoisy
+	mu.Unlock()
 	slices.Sort(ops)
-	if maxNoisy > limits.Org {
-		t.Fatalf("org A held %d leases at once, cap %d", maxNoisy, limits.Org)
+	if peak > limits.Org {
+		t.Fatalf("org A held %d leases at once, cap %d", peak, limits.Org)
 	}
-	if limits.Org < limits.Cell && !quietDone.Before(lastNoisy) {
+	if mib == 0 && !quietDone.Before(lastNoisy) {
 		t.Fatalf("org B's completion waited for all of org A's (B done %v, A done %v)", quietDone.Sub(start), lastNoisy.Sub(start))
 	}
 	t.Logf("org A: %d x %d KiB in %v (max %d leases); org B completion %v; org B read+write p50 %v p99 %v max %v",
-		uploads, size>>10, lastNoisy.Sub(start), maxNoisy, quietDone.Sub(quietStart), ops[len(ops)/2], ops[len(ops)*99/100], ops[len(ops)-1])
+		uploads, size>>10, lastNoisy.Sub(start), peak, quietDone.Sub(quietStart), ops[len(ops)/2], ops[len(ops)*99/100], ops[len(ops)-1])
+}
+
+// Create runs only after lease acquisition. Hold the noisy fixture's lease until B is done.
+type completionStartStore struct {
+	objects.Store
+	started func()
+	release <-chan struct{}
+}
+
+func (s completionStartStore) Create(ctx context.Context) (objects.Draft, error) {
+	s.started()
+	select {
+	case <-s.release:
+		return s.Store.Create(ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// A draft's Publish can perform network I/O using the context from Create.
+type slowCompletionStore struct{ objects.Store }
+
+type slowCompletionDraft struct {
+	objects.Draft
+	ctx context.Context
+}
+
+func (s slowCompletionStore) Create(ctx context.Context) (objects.Draft, error) {
+	d, err := s.Store.Create(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slowCompletionDraft{d, ctx}, nil
+}
+
+func (d slowCompletionDraft) Publish(string) error {
+	if _, ok := d.ctx.Deadline(); !ok {
+		return errors.New("blob publication has no deadline")
+	}
+	<-d.ctx.Done()
+	return d.ctx.Err()
+}
+
+func TestCompletionDeadlineReachesBlobPublication(t *testing.T) {
+	st, w, root := fixture(t)
+	d, staging, blobs := st.Drive(), t.TempDir(), objects.Dir(root)
+	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "slow-publish.bin", Size: 4})
+	if _, err := appendChunk(d, staging, "worker", u.ID, 0, "data"); err != nil {
+		t.Fatal(err)
+	}
+	restore := drive.SetCompletionBudget(3 * time.Second)
+	_, err := d.CompleteUpload(t.Context(), objects.DirTree(staging), slowCompletionStore{blobs}, "worker", u.ID)
+	restore()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blob publication returned %v", err)
+	}
+	f, err := d.CompleteUpload(t.Context(), objects.DirTree(staging), blobs, "worker", u.ID)
+	if err != nil || readFile(t, root, f) != "data" {
+		t.Fatalf("retry: %+v %v", f, err)
+	}
 }

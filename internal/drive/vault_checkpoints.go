@@ -84,7 +84,7 @@ SET checkpoint_object=?,checkpoint_size=?,checkpoint_until=unixepoch()+60 WHERE 
 	if err != nil {
 		return err
 	}
-	v, err := writeObject(st, keys, object, blobBinding(object), body, size)
+	v, err := writeObject(ctx, st, keys, object, blobBinding(object), body, size)
 	if err != nil {
 		return err
 	}
