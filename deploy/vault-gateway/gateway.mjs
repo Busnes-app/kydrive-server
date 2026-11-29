@@ -1,3 +1,4 @@
+import { createPrivateKey, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer, request as httpsRequest } from 'node:https';
@@ -5,7 +6,8 @@ import { once } from 'node:events';
 import { pipeline } from 'node:stream/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { authorizeVaultBlob, authorizeVaultRoom } from '../../scripts/vault-relay-authorize.mjs';
-import { acceptServerFrame, clientOperation } from './netflux.mjs';
+import { acceptServerFrame, clientOperation, roomID } from './netflux.mjs';
+import { HistoryLedger, RelaySession } from './relay.mjs';
 
 const frameLimit = 1 << 20;
 const socketLimit = 32;
@@ -36,6 +38,32 @@ const authorityOrigin = origin(process.env.KY_VAULT_RELAY_AUTHORITY, ['https:'])
 const authority = authorityOrigin + '/api/vault-relay/check';
 const checkpointAuthority = authorityOrigin + '/api/vault-relay/checkpoint';
 const upstreamSocket = upstream.replace(/^http/, 'ws') + '/cryptpad_websocket';
+const gatewayAuthority = authorityOrigin + '/api/vault-relay/gateway';
+// The relay's admin key also signs history reports to KyDrive (decision 9A).
+const relayKey = createPrivateKey(readFileSync(process.env.KY_VAULT_RELAY_ADMIN_KEY_FILE));
+if (relayKey.asymmetricKeyType !== 'ed25519') throw new Error('the relay admin key must be Ed25519');
+
+async function report({ at, history, removed }) {
+  const body = Buffer.from(JSON.stringify({ at, history, removed }));
+  const signature = sign(null, Buffer.concat([Buffer.from('kydrive-vault-gateway-v1\0'), body]), relayKey);
+  const response = await fetch(gatewayAuthority, {
+    method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(5000),
+    headers: { 'content-type': 'application/json', 'kydrive-gateway-signature': signature.toString('base64url') },
+  });
+  if (response.status !== 200) throw Error('history report refused');
+  const { retire, measure } = await response.json();
+  for (const rooms of [retire, measure]) {
+    if (!Array.isArray(rooms) || rooms.length > 256 || rooms.some(room => typeof room !== 'string' || !roomID.test(room))) {
+      throw Error('invalid rooms');
+    }
+  }
+  return { retire, measure };
+}
+const relay = new RelaySession(() => new WebSocket(upstreamSocket, {
+  maxPayload: frameLimit, perMessageDeflate: false, followRedirects: false, handshakeTimeout: 3000,
+}), relayKey);
+const ledger = new HistoryLedger(relay, report);
+setInterval(() => ledger.schedule(0), 60_000).unref();
 
 function header(req, name) {
   const values = req.headersDistinct[name] || [];
@@ -228,7 +256,10 @@ function bridge(client, relay, token, anchor) {
       return 'renewed';
     }
     const op = clientOperation(data, anchor, state.joined, state.joining, state.pong);
-    if (!op || !await authorizeVaultRoom(authority, token, op.room, op.edit)) return false;
+    // KyDrive reserves an edit frame's bytes against the quota until a measurement covers them.
+    if (!op || !await authorizeVaultRoom(authority, token, op.room, op.edit, op.edit ? data.length : 0)) return false;
+    // Measure a room on every write and join, so history a restart left unmeasured is found.
+    if (op.edit || op.join !== undefined) ledger.touch(op.room);
     if (op.join !== undefined) state.joining.set(op.join, op.room);
     if (op.leave) state.joined.delete(op.room);
     if (op.history) state.requestedHistory = true;

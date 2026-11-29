@@ -1,7 +1,8 @@
 # Whole-drive end-to-end encryption: owner decisions
 
 Date: 2026-11-28. Status: **decided** by the owner on 28 November 2026 (~07:30 UTC). Decided,
-not built yet: the code on `master` still works as described under each "Now" below.
+not built yet: the code on `master` still works as described under each "Now" below, except
+where a section says **Built**.
 
 On 27 November the owner decided that the whole of KyDrive becomes end-to-end encrypted (E2E),
 and that CryptPad replaces Euro-Office as the editor. The reasons given were that CryptPad's
@@ -24,7 +25,7 @@ below them is kept as the record of what was weighed.
 | 6 | Shares, links, guests, KyPost | **Groups A:** a manager's client expands a group into its members. **Guest links A:** the link key sits in the URL fragment. **Organisation links are dropped.** **KyPost A:** a drop box only the owner can open; **viewing copies are dropped.** |
 | 7 | Backup and restore | **7B**, with N between 1 and 5 minutes: clients export automatically, and a restore returns each document to its last export. N is set by a test, which is a gate (below). |
 | 8 | Malware scanning | **8A.** No server-side scanning is promised. The device's OS scanner covers downloads. |
-| 9 | Dedup and quota | **9A.** The workspace quota counts ciphertext, CryptPad history included. Dedup across vaults is lost. |
+| 9 | Dedup and quota | **9A.** The workspace quota counts ciphertext, CryptPad history included. Dedup across vaults is lost. **Built:** ciphertext in #218; history in drive schema 39 (`docs/VAULT-INTEGRATION.md`). |
 | 10 | Euro-Office | **Removed (10a yes).** Other formats are **converted on import, on the client** (below). PDF stays view-only on the device. |
 | 11 | Vault caps | **11A.** Ciphertext uses the resumable upload path. The ordinary 10 GiB file limit, quota, trash and retention rules apply. |
 | 12 | Key recovery | **12A + 12C** on the hosted service: a recovery key shown once, and members re-adding a user's new key to shared vaults. **No passphrase copy (12B rejected).** Escrow exists only on Enterprise deployments, as the **Key Steward** (12D, renamed). |
@@ -422,6 +423,12 @@ good.
 - Vault ciphertext already counts toward the org pool (`pool.go:77`), but not toward a
   workspace quota.
 - CryptPad's history, blobs and rooms are not counted anywhere.
+
+**Built (29 Nov).** Vault ciphertext counts toward the workspace quota (#218). CryptPad room
+history counts too: the gateway measures each room on the relay and reports it, signed, and
+a purge releases the bytes and deletes the history on the relay (drive schema 39,
+`docs/VAULT-INTEGRATION.md`). Files uploaded to CryptPad's own blob store are not counted:
+the gateway refuses CryptPad uploads, so the relay stores no client blobs.
 
 **What breaks.** The server still sees sizes, so quota still works on ciphertext. Two things
 are lost:

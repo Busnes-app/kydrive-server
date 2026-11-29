@@ -3,9 +3,11 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,6 +53,12 @@ func stagingCert(t *testing.T, dir, name, ip string) (string, string, string) {
 	return cert, key, base64.StdEncoding.EncodeToString(hash[:])
 }
 
+// testGatewayKey is the staging gateway's relay admin key; servers the gateway reports to
+// trust its public half.
+var testGatewayKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+
+func testGatewayPublic() ed25519.PublicKey { return testGatewayKey.Public().(ed25519.PublicKey) }
+
 type gatewayFixture struct {
 	url, pin, root string
 	client         *http.Client
@@ -75,11 +84,20 @@ func startVaultGateway(t *testing.T, ctx context.Context, origins string, handle
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	gatewayCert, gatewayKey, gatewayPin := stagingCert(t, dir, "gateway", "127.0.0.1")
+	der, err := x509.MarshalPKCS8PrivateKey(testGatewayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminKey := filepath.Join(dir, "relay-admin.pem")
+	if err := os.WriteFile(adminKey, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	authorityCert, authorityKey, _ := stagingCert(t, dir, "authority", host)
 	authority := &http.Server{Handler: http.NewServeMux(), ReadHeaderTimeout: 5 * time.Second,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13}}
 	authority.Handler.(*http.ServeMux).Handle("POST /api/vault-relay/check", handler)
 	authority.Handler.(*http.ServeMux).Handle("/api/vault-relay/checkpoint", handler)
+	authority.Handler.(*http.ServeMux).Handle("POST /api/vault-relay/gateway", handler)
 	t.Cleanup(func() { _ = authority.Close() })
 	go authority.ServeTLS(listener, authorityCert, authorityKey)
 
@@ -89,6 +107,7 @@ func startVaultGateway(t *testing.T, ctx context.Context, origins string, handle
 		"KY_VAULT_RELAY_AUTHORITY=https://"+listener.Addr().String(),
 		"KY_VAULT_GATEWAY_CERT="+gatewayCert, "KY_VAULT_GATEWAY_KEY="+gatewayKey,
 		"KY_VAULT_AUTHORITY_CA="+authorityCert, "KY_VAULT_GATEWAY_PORT=0",
+		"KY_VAULT_RELAY_ADMIN_KEY="+adminKey, "KY_VAULT_RELAY_ADMIN_PUBLIC_KEY="+base64.StdEncoding.EncodeToString(testGatewayPublic()),
 		"KY_VAULT_CLIENT_ORIGINS="+origins,
 		"KY_VAULT_RELAY_ORIGIN=https://localhost:9443", "KY_VAULT_SANDBOX_ORIGIN=https://sandbox.localhost:9444")
 	compose := func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
@@ -281,5 +300,43 @@ func runVaultGateway(t *testing.T, f vaultDocFixture, collaborator *signer,
 	if err != nil {
 		out, _ := stage.compose(ctx, nil, "logs", "--tail=30")
 		t.Fatalf("staging authorization proof: %v\n%s", err, out)
+	}
+	proveRelayHistory(t, ctx, stage, f.db, room)
+}
+
+// proveRelayHistory (decision 9A): the gateway reports exactly the bytes the relay stores for a
+// room, and deletes a retired room's history on the relay. The periodic sync runs every minute.
+func proveRelayHistory(t *testing.T, ctx context.Context, stage gatewayFixture, db *sql.DB, room string) {
+	t.Helper()
+	files := "/cryptpad/datastore/" + room[:2] + "/" + room
+	stored, err := stage.compose(ctx, nil, "exec", "-T", "relay", "sh", "-c", `cat "$1.ndjson" "$1.metadata.ndjson" 2>/dev/null | wc -c`, "sh", files)
+	if err != nil {
+		t.Fatalf("relay history size: %v %s", err, stored)
+	}
+	want, _ := strconv.ParseInt(strings.TrimSpace(string(stored)), 10, 64)
+	var got int64
+	for end := time.Now().Add(10 * time.Second); got != want && time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		if err := db.QueryRowContext(ctx, `SELECT history_bytes FROM drive_vault_rooms WHERE room=?`, room).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want == 0 || got != want {
+		t.Fatalf("gateway reported %d history bytes, relay stores %d", got, want)
+	}
+	// Retire the room as a purge does.
+	if _, err := db.ExecContext(ctx, `DELETE FROM drive_vault_rooms WHERE room=?`, room); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO drive_vault_retired_rooms(room) VALUES(?)`, room); err != nil {
+		t.Fatal(err)
+	}
+	removed := 0
+	for end := time.Now().Add(75 * time.Second); removed == 0 && time.Now().Before(end); time.Sleep(250 * time.Millisecond) {
+		if err := db.QueryRowContext(ctx, `SELECT removed FROM drive_vault_retired_rooms WHERE room=?`, room).Scan(&removed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := stage.compose(ctx, nil, "exec", "-T", "relay", "sh", "-c", `test ! -e "$1.ndjson" && test ! -e "$1.metadata.ndjson"`, "sh", files); removed != 1 || err != nil {
+		t.Fatalf("retired room not deleted on the relay: removed=%d %v %s", removed, err, out)
 	}
 }
