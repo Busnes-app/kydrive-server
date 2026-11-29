@@ -18,17 +18,15 @@ import (
 var (
 	peerAllowed = []string{
 		"AppendUpload", "CompleteUpload", "IssueTicket", "PeerFree", "PeerSetting", "Publish", "StartUpload",
-		"Ticket", "TicketUpload", "Upload", "IssueViewTicket", "StoreViewCopy", "ViewTicket",
-	}
+		"Ticket", "TicketUpload", "Upload"}
 	peerRefused = []string{
 		"AddFolder", "ApproveLink", "ApprovePhone", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
 		"CopyFile", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
-		"DeletedWorkspaces", "Devices", "EditorSession", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
+		"DeletedWorkspaces", "Devices", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
 		"Folders", "Grant", "Grants", "GuestLinks", "Lookup", "MoveFile", "MoveFolder",
 		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
 		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
-		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "ViewCopy", "CloseViewCopy",
-	}
+		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces"}
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
 	peerUnreachable = []string{
@@ -40,11 +38,8 @@ var (
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor", "DeferRevocation", "DeviceUser", "EditorDownload", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
-		"MarkDropped", "PendingRevocations", "PruneChanges", "PruneDevices", "PublishEditor",
-		"PurgeDeletedWorkspaces", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors",
-		"RevokeUserEditorsBefore", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
-		"ExpireViewCopies", "ViewClosed", "ViewDownload", "PendingViewDrops", "MarkViewDropped",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
+		"PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 	}
 )
 
@@ -195,7 +190,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		},
 		"DeletedWorkspaces":       func(c context.Context) error { _, err := d.DeletedWorkspaces(c, "admin"); return err },
 		"Devices":                 func(c context.Context) error { _, err := d.Devices(c, "worker"); return err },
-		"EditorSession":           func(c context.Context) error { _, err := d.EditorSession(c, "worker", e.mail.ID); return err },
 		"EnsurePersonalWorkspace": func(c context.Context) error { _, err := d.EnsurePersonalWorkspace(c, "worker"); return err },
 		"Events":                  func(c context.Context) error { _, err := d.Events(c, "admin"); return err },
 		"File":                    func(c context.Context) error { _, err := d.File(c, "worker", e.mail.ID, 1); return err },
@@ -296,16 +290,8 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			return d.SetFolderTrashSince(c, "worker", x.ID, true, 1<<40)
 		},
 		"SetPeerSetting": func(c context.Context) error { return d.SetPeerSetting(c, "worker", true) },
-		"ViewCopy": func(c context.Context) error {
-			_, err := d.ViewCopy(c, "worker", storeView(t, d, e.peer, "worker", e.blobs).ID)
-			return err
-		},
-		"CloseViewCopy": func(c context.Context) error {
-			_, err := d.CloseViewCopy(c, "worker", storeView(t, d, e.peer, "worker", e.blobs).ID)
-			return err
-		},
-		"SetRetention": func(c context.Context) error { return d.SetRetention(c, "admin", e.shared, 30, 0) },
-		"SetTrash":     func(c context.Context) error { return d.SetTrash(c, "worker", fresh(c).ID, 1, true) },
+		"SetRetention":   func(c context.Context) error { return d.SetRetention(c, "admin", e.shared, 30, 0) },
+		"SetTrash":       func(c context.Context) error { return d.SetTrash(c, "worker", fresh(c).ID, 1, true) },
 		"Share": func(c context.Context) error {
 			_, err := d.Share(c, "worker", "file", e.mail.ID, "group", "team", "reader")
 			return err

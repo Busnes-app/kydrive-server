@@ -53,20 +53,11 @@ func (s *Server) driveShare(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
-	// A lowered role can end an open editor's edit rights.
-	if _, err = s.store.Drive().PendingRevocations(r.Context()); err != nil {
-		s.driveError(w, err)
-		return
-	}
 	s.writeJSON(w, 200, out)
 }
 
 func (s *Server) driveUnshare(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Drive().Unshare(r.Context(), s.driveUser(r).ID, r.PathValue("id")); err != nil {
-		s.driveError(w, err)
-		return
-	}
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
 		s.driveError(w, err)
 		return
 	}
@@ -117,10 +108,6 @@ func (s *Server) driveSharing(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) driveRevokeLink(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Drive().RevokeLink(r.Context(), s.driveUser(r).ID, r.PathValue("id")); err != nil {
-		s.driveError(w, err)
-		return
-	}
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
 		s.driveError(w, err)
 		return
 	}

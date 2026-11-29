@@ -174,7 +174,7 @@ func (s *Store) KeysFor(ctx context.Context, workspace string) (Keys, error) {
 	return s.keysOf(ctx, s.db, workspaceOrg("?"), workspace)
 }
 
-// UserKeys is KeysFor user's org: viewing copies are sealed for their owner's.
+// UserKeys is KeysFor user's org.
 func (s *Store) UserKeys(ctx context.Context, user string) (Keys, error) {
 	return s.keysOf(ctx, s.db, userOrg("?"), user)
 }

@@ -15,7 +15,6 @@ with tempfile.TemporaryDirectory(prefix="kydrive-profile-check-") as directory:
         "KY_DNS=192.0.2.53\n"
         "KY_CONTAINER_IP=192.0.2.10\n"
         "KY_NETWORK_SUBNET=192.0.2.0/24\n"
-        "KY_OFFICE_JWT_FILE=/private/editor-jwt\n"
     )
     (work / ".env.runtime").write_text(
         "KY_SESSION_SECRET=" + "ab" * 32 + "\n"
@@ -30,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="kydrive-profile-check-") as directory:
             command += ["-f", str(root / file)]
         return json.loads(subprocess.check_output(command + ["config", "--format", "json"], env=env))
 
-    overlays = ["docker-compose.build.yml", "docker-compose.lan-dns.yml", "docker-compose.static-ip.yml", "docker-compose.office.yml"]
+    overlays = ["docker-compose.build.yml", "docker-compose.lan-dns.yml", "docker-compose.static-ip.yml"]
     chains = [[], *[[overlay] for overlay in overlays], overlays]
     for chain in chains:
         files = ["docker-compose.yml", *chain]
@@ -38,4 +37,4 @@ with tempfile.TemporaryDirectory(prefix="kydrive-profile-check-") as directory:
         configured = render([*files, "docker-compose.strong-crypto.yml"])
         assert configured["services"]["app"]["environment"].pop("GODEBUG") == "fips140=on"
         assert configured == baseline, f"The strong profile changed another Compose setting in {files}"
-print(f"All {len(chains)} Compose chains keep data, keys, image/build, network, DNS and editor configuration.")
+print(f"All {len(chains)} Compose chains keep data, keys, image/build, network and DNS configuration.")

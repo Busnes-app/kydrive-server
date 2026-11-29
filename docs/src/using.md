@@ -2,7 +2,7 @@
 
 ## Files and workspaces
 
-Choose My files or a shared workspace in the main navigation. Create folders, upload files or download a copy. New file creates a blank document, spreadsheet or presentation in the selected workspace and opens Euro-Office when the editor integration is configured.
+Choose My files or a shared workspace in the main navigation. Create folders, upload files or download a copy. New file creates a blank whiteboard in the selected workspace and opens it. Other files download.
 
 ## Permissions
 

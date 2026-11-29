@@ -529,7 +529,7 @@ func getEnv(key, defaultVal string) string {
 }
 
 // placeholderChecked are secrets the example env files ship as "replace-with-..." text.
-var placeholderChecked = []string{"KY_SESSION_SECRET", "KY_KYSIGNON_SECRET", "KY_KYSIGNON_HMAC_SECRET", "KY_SCIM_TOKEN", "KYDRIVE_EDITOR_SECRET", "KY_ADMIN_PASSWORD"}
+var placeholderChecked = []string{"KY_SESSION_SECRET", "KY_KYSIGNON_SECRET", "KY_KYSIGNON_HMAC_SECRET", "KY_SCIM_TOKEN", "KY_ADMIN_PASSWORD"}
 
 // getEnvInt treats a blank value as unset; anything else must parse.
 func getEnvInt(key string, defaultVal int) (int, error) {

@@ -22,7 +22,7 @@ func unreferenced(ctx context.Context, tx *sql.Tx, blobs []string) ([]string, er
 	return out, nil
 }
 
-// purgeFile deletes a trashed file and its history once no editor can still save to it.
+// purgeFile deletes a trashed file and its history.
 func purgeFile(ctx context.Context, tx *sql.Tx, id string) ([]string, error) {
 	var trashed bool
 	if err := tx.QueryRowContext(ctx, `SELECT trashed FROM drive_files WHERE id=?`, id).Scan(&trashed); err != nil {
@@ -34,17 +34,11 @@ func purgeFile(ctx context.Context, tx *sql.Tx, id string) ([]string, error) {
 	if !trashed {
 		return nil, fmt.Errorf("%w: move to trash first", ErrConflict)
 	}
-	var open int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_editor_sessions WHERE file_id=? AND drop_done=false`, id).Scan(&open); err != nil {
-		return nil, err
-	}
-	if open > 0 {
-		return nil, fmt.Errorf("%w: editor session still open", ErrConflict)
-	}
 	blobs, err := column(ctx, tx, `SELECT DISTINCT blob FROM drive_versions WHERE file_id=?`, id)
 	if err != nil {
 		return nil, err
 	}
+	// Euro-Office is removed (D10); its rows go with the file until a schema version drops them.
 	for _, q := range []string{
 		`DELETE FROM drive_editor_saves WHERE key IN (SELECT key FROM drive_editor_documents WHERE file_id=?)`,
 		`DELETE FROM drive_editor_documents WHERE file_id=?`,
@@ -68,13 +62,6 @@ func purgeFile(ctx context.Context, tx *sql.Tx, id string) ([]string, error) {
 func purgeVersion(ctx context.Context, tx *sql.Tx, id string, revision, current int64) ([]string, error) {
 	if revision >= current {
 		return nil, ErrInvalid
-	}
-	var open int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_editor_sessions WHERE file_id=? AND revision=? AND drop_done=false`, id, revision).Scan(&open); err != nil {
-		return nil, err
-	}
-	if open > 0 {
-		return nil, fmt.Errorf("%w: version open in editor", ErrConflict)
 	}
 	var blob string
 	if err := tx.QueryRowContext(ctx, `SELECT blob FROM drive_versions WHERE file_id=? AND revision=?`, id, revision).Scan(&blob); err != nil {

@@ -1,7 +1,7 @@
 # objects
 
 ## Purpose
-Stores KyDrive's named, immutable objects: blobs, KyPost viewing copies, and resumable-upload staging. `Dir` and `DirTree` keep them as files. `Bucket` keeps them in an S3-compatible bucket for the hosted install (tenancy spec R2); the server selects it for hosted startup; single-tenant stays on files.
+Stores KyDrive's named, immutable objects: blobs and resumable-upload staging. `Dir` and `DirTree` keep them as files. `Bucket` keeps them in an S3-compatible bucket for the hosted install (tenancy spec R2); the server selects it for hosted startup; single-tenant stays on files.
 
 ## Ownership
 Owns the `Store`, `Draft`, `Object` and `Local` interfaces and the directory backend. Imports the standard library and AWS's S3 client (`aws-sdk-go-v2/service/s3`, whose modules are all AWS's).

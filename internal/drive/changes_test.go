@@ -107,17 +107,6 @@ var mutators = []mutatorCase{
 			return []string{row(e.other, "file", c.ID)}, err
 		}
 	}},
-	{"PublishEditor", func(t *testing.T, e *changeEnv) func() ([]string, error) {
-		f := e.file(t, "a.docx")
-		s, err := e.d.EditorSession(e.ctx, "worker", f.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return func() ([]string, error) {
-			_, err := e.d.PublishEditor(e.ctx, "worker", f, blob(t, e.blobs, "saved"), s.Key, false)
-			return []string{row(e.w, "file", f.ID)}, err
-		}
-	}},
 	{"GuestUpload", func(t *testing.T, e *changeEnv) func() ([]string, error) {
 		in := e.folder(t, e.w, "worker", "Inbox")
 		_, token, err := e.d.CreateGuestLink(e.ctx, "worker", "folder", in.ID, inDays(1), "", true, week)
@@ -240,16 +229,6 @@ var noChange = map[string]string{
 	"StorageOrgs":             "read; internal maintenance registry",
 	"ExportPrincipal":         "read",
 	"PersonalExport":          "read; never creates a workspace",
-	"IssueViewTicket":         "viewing copies are not items",
-	"StoreViewCopy":           "viewing copies are not items",
-	"ViewTicket":              "read",
-	"ViewCopy":                "read",
-	"ViewDownload":            "read",
-	"CloseViewCopy":           "viewing copies are not items",
-	"ViewClosed":              "viewing copies are not items",
-	"ExpireViewCopies":        "viewing copies are not items",
-	"PendingViewDrops":        "read",
-	"MarkViewDropped":         "viewing copies are not items",
 	"AppendUpload":            "stages bytes; the item appears on CompleteUpload",
 	"ApplyRetention":          "purges trashed items and old versions only (Decision 4)",
 	"ActivePrincipal":         "read",
@@ -277,21 +256,16 @@ var noChange = map[string]string{
 	"Authorize":               "read",
 	"AuthorizeItem":           "read",
 	"AuthorizeSharedManager":  "read",
-	"CallbackActor":           "read",
 	"CancelUpload":            "staging only",
 	"Changes":                 "read",
 	"Children":                "read",
-	"CloseEditor":             "editor bookkeeping",
 	"CreateGuestLink":         "links never change items (Decision 4)",
 	"CreateServiceToken":      "credential",
 	"CreateWorkspace":         "workspace lists carry access (Decision 1)",
-	"DeferRevocation":         "editor bookkeeping",
 	"DeleteWorkspace":         "an empty one takes its change log with it; a recoverable one only takes access away",
 	"DeletedWorkspaces":       "read",
 	"DeviceUser":              "credential check",
 	"Devices":                 "read",
-	"EditorDownload":          "read",
-	"EditorSession":           "editor bookkeeping",
 	"EnsurePersonalWorkspace": "workspace lists carry access (Decision 1)",
 	"Events":                  "read",
 	"ExpireUploads":           "staging only",
@@ -306,8 +280,6 @@ var noChange = map[string]string{
 	"GuestLinks":              "read",
 	"GuestView":               "read",
 	"Lookup":                  "read",
-	"MarkDropped":             "editor bookkeeping",
-	"PendingRevocations":      "editor bookkeeping",
 	"People":                  "read",
 	"PruneChanges":            "the change log itself",
 	"PruneDevices":            "device credential bookkeeping",
@@ -321,14 +293,10 @@ var noChange = map[string]string{
 	"RedeemPhone":             "device credential bookkeeping",
 	"RenameWorkspace":         "workspace setting",
 	"RestoreWorkspace":        "workspace lists carry access (Decision 1); the feed resumes from its kept rows",
-	"RevocationStatus":        "read",
 	"RevokeDevice":            "device credential bookkeeping",
 	"RevokeLink":              "links never change items (Decision 4)",
 	"RevokeServiceToken":      "credential",
-	"RevokeSSOEditors":        "editor bookkeeping",
-	"RevokeUserEditors":       "editor bookkeeping",
 	"RevokeUserCredentials":   "credential",
-	"RevokeUserEditorsBefore": "editor bookkeeping",
 	"SealLegacyBlobs":         "same bytes under a new blob ID; digest and revision unchanged",
 	"UpgradeBlobs":            "same bytes and blob ID, new sealing format",
 	"ServiceToken":            "read",
