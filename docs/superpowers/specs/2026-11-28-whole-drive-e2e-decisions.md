@@ -36,7 +36,9 @@ below them is kept as the record of what was weighed.
 - Clients export each open document automatically every N minutes, with N between 1 and 5.
 - **Gate:** before N is fixed, measure the server, relay and client cost of automatic export
   at N = 1, 2 and 5 minutes. Pick N from those measurements and record them in the repo.
-  The test has not been run (unproven).
+  Measured on 29 Nov 2026 in [the cost measurements](2026-11-29-cryptpad-cost-measurements.md):
+  they recommend N = 1 minute, provided automatic revisions are thinned and the per-IP vault
+  request limit is budgeted.
 - After a server restore, edits made since a document's last export are lost. The loss is
   at most N minutes.
 
