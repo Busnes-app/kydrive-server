@@ -395,7 +395,7 @@ func Members(cfg *config.Config) []string {
 	if cfg.Security.IdentityKey != nil {
 		m = append(m, identityKeyPath)
 	}
-	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" || cfg.Database.Tenancy == "multi" {
+	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" {
 		m = append(m, BulkManifestPath)
 	}
 	if _, err := os.Stat(recoveryclient.RecoveryKeyPath(cfg.Database.DataDir)); err == nil {

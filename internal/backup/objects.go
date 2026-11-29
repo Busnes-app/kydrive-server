@@ -123,7 +123,8 @@ func readManifest(openedDir string) (BulkManifest, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	return m, dec.Decode(&m)
+	err = dec.Decode(&m)
+	return m, err
 }
 
 // RestorePinned makes every blob a verified capsule pins current again in the bucket. With
