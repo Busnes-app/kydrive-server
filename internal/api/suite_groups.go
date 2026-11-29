@@ -2,16 +2,30 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
 // suiteGroupsPoll is how often KyIdentity's suite groups are read. A member removed there
-// loses the workspace within one poll plus one reconcile pass.
+// loses the workspace within one poll plus one reconcile pass (more polls past
+// SuiteGroupsBudget orgs).
 const suiteGroupsPoll = 60 * time.Second
+
+// SuiteGroupsBudget bounds the per-org reads one multi-tenant pass makes, so KyIdentity's load
+// stays flat as orgs grow: its suite bucket refills 2 a second for all of KyDrive's suite calls.
+// Each pass resumes after the last org read (suiteGroupsAfter, kept across elected workers), so
+// every org is read within ceil(orgs / SuiteGroupsBudget) passes.
+// ponytail: KyIdentity has no bulk groups read yet; docs/SUITE.md has the one that replaces this.
+const SuiteGroupsBudget = 30
+
+// suiteGroupsAfter is the server_settings key holding the last org a pass read.
+const suiteGroupsAfter = "suite_groups_after"
 
 // RunSuiteGroups reconciles KyIdentity's suite groups into workspaces every suiteGroupsPoll
 // until ctx ends. cmd/server starts it.
@@ -29,8 +43,9 @@ func (s *Server) RunSuiteGroups(ctx context.Context) {
 }
 
 // syncSuiteGroups is one pass. Without KySignOn it does nothing. A multi-tenant install asks
-// per active, enabled org. A list that cannot be read changes nothing in its org, so a failed
-// or refused call never archives anything.
+// per active, enabled org, at most SuiteGroupsBudget of them in ID order after the last one
+// read, wrapping round. A list that cannot be read changes nothing in its org, so a failed or
+// refused call never archives anything; it is logged, and the org is asked again next round.
 func (s *Server) syncSuiteGroups(ctx context.Context) {
 	client, ok := s.suiteClient()
 	if !ok {
@@ -46,11 +61,29 @@ func (s *Server) syncSuiteGroups(ctx context.Context) {
 		log.Printf("suite groups: %v", err)
 		return
 	}
-	for _, org := range orgs {
+	settings := s.store.Settings()
+	after, err := settings.GetSetting(ctx, suiteGroupsAfter)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		log.Printf("suite groups: %v", err)
+		return
+	}
+	slices.Sort(orgs)
+	i, found := slices.BinarySearch(orgs, after)
+	if found {
+		i++ // the first org after it
+	}
+	orgs = append(orgs[i:], orgs[:i]...)
+	for _, org := range orgs[:min(len(orgs), SuiteGroupsBudget)] {
 		if ctx.Err() != nil {
 			return
 		}
 		s.syncOrgGroups(ctx, org, func() ([]suitedir.Group, error) { return client.OrgGroups(ctx, org) })
+		if err := settings.SetSetting(ctx, suiteGroupsAfter, org); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("suite groups: %v", err)
+			}
+			return
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,7 @@ type vaultDocFixture struct {
 	doc      vault.Document
 	cp       vault.Checkpoint
 	binding  string
+	db       *sql.DB // the server's database, for the staging gateway's history proof
 }
 
 func (f vaultDocFixture) path() string {

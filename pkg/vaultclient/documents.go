@@ -19,6 +19,7 @@ type RevisionInput struct {
 	Number  int64
 	Body    []byte
 	Binding string
+	Auto    bool // an automatic export (the editor's timer); manual saves are never thinned
 }
 
 type RevisionRead struct {
@@ -65,7 +66,11 @@ func (b *Session) SealRevision(in RevisionInput) (SealedRevision, error) {
 	if len(encrypted) > vault.MaxDocumentBytes {
 		return SealedRevision{}, errors.New("Encrypted vault revision exceeds the size limit")
 	}
-	manifest, err := (vault.Revision{Document: document, Number: in.Number, Digest: vault.Digest(encrypted), Size: int64(len(encrypted)), Binding: in.Binding}).Sign(b.signing)
+	manifest := vault.Revision{Document: document, Number: in.Number, Digest: vault.Digest(encrypted), Size: int64(len(encrypted)), Binding: in.Binding}
+	if in.Auto {
+		manifest.Auto, manifest.TimeMS = true, time.Now().UnixMilli()
+	}
+	manifest, err = manifest.Sign(b.signing)
 	return SealedRevision{manifest, encrypted}, err
 }
 

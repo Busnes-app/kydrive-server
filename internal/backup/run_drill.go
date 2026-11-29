@@ -66,6 +66,6 @@ func RunDrill(ctx context.Context, cfg *config.Config, payload recoveryclient.Pa
 		defer cancel()
 	}
 	return recoveryclient.Drill(ctx, root, payload, func(dir string, opened capsule.Manifest) []recoveryclient.Check {
-		return checks(ctx, dir, opened)
+		return checks(ctx, dir, opened, cfg.ObjectStorage.S3())
 	})
 }

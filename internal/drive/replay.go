@@ -11,7 +11,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
-// Schema 39 (vault spec, "After a capsule restore"): the restore reset marks every vault
+// Schema 43 (vault spec, "After a capsule restore"): the restore reset marks every vault
 // restored, with the reset's time in Unix milliseconds. A restored vault takes no write until
 // a member replays the records it lost.
 const vaultRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN restored BIGINT NOT NULL DEFAULT 0;`

@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -42,6 +43,10 @@ type VaultConfig struct {
 	Publisher     *hybridsig.PrivateKey
 	Witness       *hybridsig.PublicKey
 	BrowserOrigin string
+	// Gateway (KYDRIVE_VAULT_GATEWAY_KEY, std base64) is the vault gateway's Ed25519 key, the
+	// same key the relay lists in adminKeys. It signs the gateway's history reports; without
+	// it no edit reaches the relay, as the history it adds could not be charged.
+	Gateway ed25519.PublicKey
 }
 
 // DriveConfig bounds resumable uploads, in bytes.
@@ -476,6 +481,13 @@ func load(existing bool) (*Config, error) {
 		if string(cfg.Vault.Publisher.Public().Bytes()) == string(cfg.Vault.Witness.Bytes()) {
 			return nil, errors.New("vault publisher and witness require independent signing keys")
 		}
+	}
+	if raw := getEnv("KYDRIVE_VAULT_GATEWAY_KEY", ""); raw != "" {
+		key, err := base64.StdEncoding.DecodeString(raw)
+		if cfg.Vault.Publisher == nil || err != nil || len(key) != ed25519.PublicKeySize {
+			return nil, errors.New("KYDRIVE_VAULT_GATEWAY_KEY requires vault keys and a base64 Ed25519 public key")
+		}
+		cfg.Vault.Gateway = key
 	}
 	if raw := getEnv("KYDRIVE_VAULT_BROWSER_ORIGIN", ""); raw != "" {
 		if !vaultBrowserBuild {

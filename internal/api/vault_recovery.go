@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -83,17 +84,26 @@ func (s *Server) vaultRecoveryCopy(w http.ResponseWriter, r *http.Request, user 
 	s.writeJSON(w, http.StatusOK, out)
 }
 
-// vaultRecoveryHistory serves an org member's public chain, never a copy.
+// vaultRecoveryHistory serves one page of an org member's public chain, never a copy:
+// ?key=<fingerprint> starts at the first record holding that key, ?after=<sequence> continues.
 func (s *Server) vaultRecoveryHistory(w http.ResponseWriter, r *http.Request, user string) {
-	target := r.PathValue("user")
-	if !vault.ValidUserID(target) {
+	target, key, from := r.PathValue("user"), r.URL.Query().Get("key"), r.URL.Query().Get("after")
+	var after int64
+	var err error
+	if from != "" {
+		after, err = strconv.ParseInt(from, 10, 64)
+	}
+	if !vault.ValidUserID(target) || err != nil || after < 0 || len(key) > 64 || (key != "" && from != "") {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	records, err := s.store.Drive().VaultRecoveryHistory(r.Context(), user, target)
+	records, more, err := s.store.Drive().VaultRecoveryHistory(r.Context(), user, target, key, after)
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string][]vault.RecoveryRecord{"records": records})
+	s.writeJSON(w, http.StatusOK, struct {
+		Records []vault.RecoveryRecord `json:"records"`
+		More    bool                   `json:"more,omitempty"`
+	}{records, more})
 }

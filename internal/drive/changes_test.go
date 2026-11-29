@@ -222,6 +222,8 @@ var mutators = []mutatorCase{
 // noChange lists every exported Store method that writes no change row, and why. A new method
 // fails TestEveryMutatorWritesAChange until it is classified here or added to mutators.
 var noChange = map[string]string{
+	"SetAdmission":            "completion limits, set before serving",
+	"SetVaultMeter":           "vault metadata limits, set before serving",
 	"ConfigureCells":          "validated deployment serving state, not drive items",
 	"ObjectPrefix":            "read; internal storage routing",
 	"OrgHomeRegion":           "read",
@@ -329,6 +331,11 @@ var noChange = map[string]string{
 	"BindVaultEditor":         "vault room catalogue",
 	"VaultEditorBinding":      "read",
 	"CheckVaultRelay":         "read",
+	"ReserveVaultHistory":     "vault room catalogue",
+	"UnmeasuredVaultRooms":    "read",
+	"RecordVaultHistory":      "vault room catalogue",
+	"RetiredVaultRooms":       "read",
+	"VaultRoomsRemoved":       "vault room catalogue",
 	"ReadVaultCheckpoint":     "read",
 	"WriteVaultCheckpoint":    "separate vault checkpoint catalogue",
 	"VaultUserKey":            "read",

@@ -211,6 +211,31 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	if _, err := vaultclient.VerifyRecoveryChain(bobChain.Records, pin(bobID, carolKey.PublicKey())); err == nil {
 		t.Fatal("chain verified from a key it never held")
 	}
+	// Era-scoped reads (DB-M2): from the first record holding a key, or after a sequence.
+	var era struct {
+		Records []vaultclient.RecoveryRecord
+		More    bool
+	}
+	f.decode(f.do(alice, "GET", "/api/vault-recovery/"+bobID+"/records?key="+bobNew.PublicKey().Fingerprint(), nil, 200), &era)
+	if len(era.Records) != 1 || era.More || era.Records[0].Sequence != 2 {
+		t.Fatalf("era read: %+v", era)
+	}
+	if got, err := vaultclient.VerifyRecoveryChain(era.Records, pin(bobID, bobNew.PublicKey())); err != nil || got.Fingerprint() != bobNew.PublicKey().Fingerprint() {
+		t.Fatalf("era read did not verify: %v", err)
+	}
+	if _, err := vaultclient.VerifyRecoveryChain(era.Records, pin(bobID, bobKey.PublicKey())); err == nil {
+		t.Fatal("a read starting after the pin verified")
+	}
+	f.decode(f.do(alice, "GET", "/api/vault-recovery/"+bobID+"/records?after=1", nil, 200), &era)
+	if len(era.Records) != 1 || era.Records[0].Sequence != 2 {
+		t.Fatalf("read after 1: %+v", era)
+	}
+	for _, query := range []string{"?after=-1", "?after=x", "?key=a&after=1", "?key=" + strings.Repeat("a", 65)} {
+		f.do(alice, "GET", "/api/vault-recovery/"+bobID+"/records"+query, nil, 400)
+	}
+	for _, query := range []string{"?after=2", "?key=" + carolKey.PublicKey().Fingerprint()} {
+		f.do(alice, "GET", "/api/vault-recovery/"+bobID+"/records"+query, nil, 404)
+	}
 	if err := f.open(aliceSession, alice, id, owner, keys, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -351,8 +376,13 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.Drive().VaultRecoveryHistory(t.Context(), "usr_vrother", bobID); err != vault.ErrMissing {
-		t.Fatalf("cross-org chain returned %v", err)
+	for _, read := range []struct {
+		key   string
+		after int64
+	}{{"", 0}, {bobNew.PublicKey().Fingerprint(), 0}, {bobKey.PublicKey().Fingerprint(), 0}, {"", 1}} {
+		if _, _, err := st.Drive().VaultRecoveryHistory(t.Context(), "usr_vrother", bobID, read.key, read.after); err != vault.ErrMissing {
+			t.Fatalf("cross-org chain read %+v returned %v", read, err)
+		}
 	}
 	if _, err := st.Drive().VaultRecoveryCopy(t.Context(), "usr_vrother"); err != vault.ErrMissing {
 		t.Fatalf("cross-org copy returned %v", err)

@@ -46,7 +46,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer witness.Close()
-	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public(), Gateway: testGatewayPublic()}
 	srv = api.NewServer(cfg, st)
 	origin := api.DeviceOriginForTest(srv)
 	manager := linkSigned(t, srv, loginAs(t, srv, st, "rmgr", "user"), origin)

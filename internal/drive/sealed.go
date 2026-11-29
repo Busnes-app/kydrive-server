@@ -68,6 +68,9 @@ func (k Keys) sealedSize(plain int64) int64 {
 	return SealedSize(plain) + int64(len("-org ")+len(k.org))
 }
 
+// OrgSealedSize is SealedSize for a blob sealed under org's data key (multi-tenant).
+func OrgSealedSize(org string, plain int64) int64 { return Keys{org: org}.sealedSize(plain) }
+
 func sealedSizeV1(plain int64) int64 {
 	return int64(headerV1) + plain + chunks(plain)*blobTag
 }
@@ -189,14 +192,14 @@ func OpenBlob(st objects.Store, id string, k Keys, sealed bool, size int64) (io.
 	if _, err := BlobPath("", id); err != nil {
 		return nil, err
 	}
-	return openObject(st, id, k, sealed, size, blobBinding(id))
+	return openObject(context.Background(), st, id, k, sealed, size, blobBinding(id))
 }
 
 // openObject opens st's object name as bound to bind. A sealed object of size -1 takes the
 // size it proves.
-func openObject(st objects.Store, name string, k Keys, sealed bool, size int64, bind string) (io.ReadSeekCloser, error) {
+func openObject(ctx context.Context, st objects.Store, name string, k Keys, sealed bool, size int64, bind string) (io.ReadSeekCloser, error) {
 	st = objects.Scope(st, k.org)
-	f, err := st.Open(context.Background(), name)
+	f, err := st.Open(ctx, name)
 	if err != nil {
 		return nil, err
 	}

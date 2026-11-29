@@ -19,8 +19,23 @@ CREATE TABLE drive_vault_recovery (
  FOREIGN KEY(org_id,user_id) REFERENCES drive_vault_user_keys(org_id,user_id) ON DELETE CASCADE
 );`
 
-// MaxRecoveryRecords bounds an account's chain, so a history read stays small.
-const MaxRecoveryRecords = 256
+// Schema 40 (DB-M2): each row's account-key fingerprint, so a member reads from its pin's
+// era, and the chain's bytes up to it, so the cap needs only the head row.
+const vaultRecoveryErasSchema = `
+ALTER TABLE drive_vault_recovery ADD COLUMN key_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_vault_recovery ADD COLUMN chain_bytes BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX drive_vault_recovery_keys ON drive_vault_recovery(org_id,user_id,key_fingerprint,sequence);`
+
+// recoveryErasVersion is the schema version whose transaction fills those columns.
+const recoveryErasVersion = 40
+
+const (
+	// MaxRecoveryChainBytes caps an account's stored chain: 4,105 rotations at the measured
+	// 23,240 bytes each (DB-M2 in the vault design). A full chain refuses every commit.
+	MaxRecoveryChainBytes = 91 << 20
+	// RecoveryPage bounds one history read; the reply says when more follow.
+	RecoveryPage = 256
+)
 
 // VaultRecovery is an account's newest recovery record and its opaque copy.
 type VaultRecovery struct {
@@ -28,17 +43,60 @@ type VaultRecovery struct {
 	Copy   []byte               `json:"copy"`
 }
 
-func vaultRecoveryHead(ctx context.Context, q queryer, org, user string) (*vault.RecoveryRecord, error) {
+// vaultRecoveryHead returns the newest record and the chain's bytes through it.
+func vaultRecoveryHead(ctx context.Context, q queryer, org, user string) (*vault.RecoveryRecord, int64, error) {
 	var body string
-	err := q.QueryRowContext(ctx, `SELECT body FROM drive_vault_recovery WHERE org_id=? AND user_id=? ORDER BY sequence DESC LIMIT 1`, org, user).Scan(&body)
+	var size int64
+	err := q.QueryRowContext(ctx, `SELECT body,chain_bytes FROM drive_vault_recovery WHERE org_id=? AND user_id=? ORDER BY sequence DESC LIMIT 1`, org, user).Scan(&body, &size)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var record vault.RecoveryRecord
-	return &record, json.Unmarshal([]byte(body), &record)
+	return &record, size, json.Unmarshal([]byte(body), &record)
+}
+
+// fillRecoveryEras is schema 40's transaction: it fills the new columns of existing rows.
+func fillRecoveryEras(ctx context.Context, tx *sql.Tx) error {
+	type row struct {
+		org, user, fingerprint string
+		sequence, size         int64
+	}
+	var fill []row
+	rows, err := tx.QueryContext(ctx, `SELECT org_id,user_id,sequence,body FROM drive_vault_recovery ORDER BY org_id,user_id,sequence`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var r row
+		var body string
+		var record vault.RecoveryRecord
+		if err := rows.Scan(&r.org, &r.user, &r.sequence, &body); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := json.Unmarshal([]byte(body), &record); err != nil {
+			rows.Close()
+			return err
+		}
+		r.fingerprint, r.size = record.Key.Fingerprint(), int64(len(body))
+		if n := len(fill); n > 0 && fill[n-1].org == r.org && fill[n-1].user == r.user {
+			r.size += fill[n-1].size
+		}
+		fill = append(fill, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range fill {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_recovery SET key_fingerprint=?,chain_bytes=? WHERE org_id=? AND user_id=? AND sequence=?`, r.fingerprint, r.size, r.org, r.user, r.sequence); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CommitVaultRecovery registers, rotates or (signed by the enrolled recovery key) replaces
@@ -63,14 +121,14 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 		if err != nil {
 			return err
 		}
-		before, err := vaultRecoveryHead(ctx, tx, org, user)
+		before, size, err := vaultRecoveryHead(ctx, tx, org, user)
 		if err != nil {
 			return err
 		}
 		if before != nil && before.Hash() == in.Record.Hash() {
 			return nil
 		}
-		if before != nil && before.Sequence >= MaxRecoveryRecords {
+		if size += int64(len(body)); size > MaxRecoveryChainBytes {
 			return vault.ErrConflict
 		}
 		if err := vault.VerifyRecovery(before, in.Record); err != nil {
@@ -98,8 +156,8 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_recovery SET recovery_copy=NULL WHERE org_id=? AND user_id=?`, org, user); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,recovery_copy) VALUES(?,?,?,?,?)`,
-			org, user, in.Record.Sequence, string(body), base64.StdEncoding.EncodeToString(in.Copy)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,recovery_copy,key_fingerprint,chain_bytes) VALUES(?,?,?,?,?,?,?)`,
+			org, user, in.Record.Sequence, string(body), base64.StdEncoding.EncodeToString(in.Copy), in.Record.Key.Fingerprint(), size); err != nil {
 			if uniqueViolation(err) {
 				return vault.ErrConflict
 			}
@@ -134,17 +192,29 @@ func (s *Store) VaultRecoveryCopy(ctx context.Context, user string) (VaultRecove
 	return out, err
 }
 
-// VaultRecoveryHistory returns an account's signed chain, without copies, to accounts in its
-// org: a manager's client verifies a replacement key with it before a rekey record.
-func (s *Store) VaultRecoveryHistory(ctx context.Context, user, target string) ([]vault.RecoveryRecord, error) {
-	var records []vault.RecoveryRecord
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+// VaultRecoveryHistory returns one page of an account's signed chain, without copies, to
+// accounts in its org: a manager's client verifies a replacement key with it before a rekey
+// record. The page starts after sequence after or, with key set, at the first record holding
+// that account key (the era a member's pin is in). more reports a further page.
+func (s *Store) VaultRecoveryHistory(ctx context.Context, user, target, key string, after int64) (records []vault.RecoveryRecord, more bool, err error) {
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		records = nil
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_recovery WHERE org_id=? AND user_id=? ORDER BY sequence LIMIT ?`, org, target, MaxRecoveryRecords)
+		from := after
+		if key != "" {
+			var first sql.NullInt64
+			if err := tx.QueryRowContext(ctx, `SELECT MIN(sequence) FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND key_fingerprint=?`, org, target, key).Scan(&first); err != nil {
+				return err
+			}
+			if !first.Valid {
+				return vault.ErrMissing
+			}
+			from = first.Int64 - 1
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND sequence>? ORDER BY sequence LIMIT ?`, org, target, from, RecoveryPage+1)
 		if err != nil {
 			return err
 		}
@@ -168,5 +238,8 @@ func (s *Store) VaultRecoveryHistory(ctx context.Context, user, target string) (
 		}
 		return nil
 	})
-	return records, err
+	if more = len(records) > RecoveryPage; more {
+		records = records[:RecoveryPage]
+	}
+	return records, more, err
 }

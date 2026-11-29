@@ -220,19 +220,26 @@ func writeSegment(segments objects.Store, name string, k Keys, r io.Reader, leng
 	return w.Publish(name)
 }
 
-// CompleteUpload publishes a fully received session as a file version and removes it. It ignores
-// cancellation: a proxy that times out on a long re-seal drops the connection, and stopping then
-// would only make every Retry re-seal the whole file again. The size cap bounds the work.
+// CompleteUpload publishes a fully received session as a file version and removes it. It waits
+// for a completion lease (admission.go), then ignores cancellation: a proxy that times out on a
+// long re-seal drops the connection, and stopping then would only make every Retry re-seal the
+// whole file again. The completion's budget bounds the work; past it the session stays.
 func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, id string) (File, error) {
-	ctx = context.WithoutCancel(ctx)
-	u, err := s.Upload(ctx, user, id)
+	lookup, stopLookup := context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
+	defer stopLookup()
+	u, err := s.Upload(lookup, user, id)
 	if err != nil {
 		return File{}, err
 	}
-	key, err := s.KeysFor(ctx, u.Workspace)
+	key, err := s.KeysFor(lookup, u.Workspace)
 	if err != nil {
 		return File{}, err
 	}
+	ctx, admitted, err := s.admit(ctx, key.org, id, u.Size)
+	if err != nil {
+		return File{}, err
+	}
+	defer admitted()
 	release, err := s.claimCompletion(ctx, user, id, completionClaim/3)
 	if err != nil {
 		return File{}, err
@@ -241,10 +248,10 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	defer func() { release(published) }()
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(s.readSegments(ctx, fileUploads, pw, staging, key, id)) }()
-	v, err := WriteBlob(blobs, key, pr, max(u.Size, 1))
+	v, err := writeBlob(ctx, blobs, key, pr, max(u.Size, 1))
 	pr.Close()
 	if err == nil && v.Size != u.Size {
-		RemoveBlobs(blobs, []string{v.Blob})
+		removeUnpublishedBlob(ctx, blobs, key, v.Blob)
 		err = fmt.Errorf("%w: staged %d bytes, expected %d", ErrInvalid, v.Size, u.Size)
 	}
 	if err != nil {
@@ -253,13 +260,18 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	v.Mtime = u.Mtime
 	f, err := s.Publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected)
 	if err != nil {
-		RemoveBlobs(blobs, []string{v.Blob})
+		// A timed-out commit may have published the blob. Let orphan GC check it.
+		if ctx.Err() == nil {
+			removeUnpublishedBlob(ctx, blobs, key, v.Blob)
+		}
 		return f, err
 	}
 	published = true
 	// The file is published: a failed cleanup must not tell the client otherwise, or its
 	// retry publishes again. ExpireUploads removes what is left.
-	if err := s.dropUpload(context.WithoutCancel(ctx), staging, id, nil); err != nil {
+	cleanup, cancel := completionCleanup(ctx)
+	defer cancel()
+	if err := s.dropUpload(cleanup, staging, id, nil); err != nil {
 		log.Printf("upload %s: published, cleanup failed: %v", id, err)
 	}
 	return f, nil
@@ -267,8 +279,7 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 
 // claimCompletion claims a fully received session before its file-sized re-seal, so concurrent
 // completions cannot each write a full copy, and renews the claim every interval until release,
-// since completion has no time limit: a long one is never taken for crashed by a second
-// completion, ExpireUploads or a workspace delete. Only a crashed request's claim lapses.
+// so a long completion is not mistaken for an abandoned one by another request or cleanup.
 // release(published) stops the renewal and, unless the file was published, gives the claim up.
 func (s *Store) claimCompletion(ctx context.Context, user, id string, every time.Duration) (release func(published bool), err error) {
 	return s.claimIn(ctx, fileUploads, user, id, every)
@@ -291,7 +302,10 @@ func (s *Store) claimIn(ctx context.Context, t uploadTables, user, id string, ev
 				return
 			case <-tick.C:
 				now := time.Now().Unix()
-				if n, _ := rowsAffected(s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE `+t.sessions+` SET completing=? WHERE id=? AND completing=?`, now, id, claim)); n == 1 {
+				renew, cancel := context.WithTimeout(ctx, 5*time.Second)
+				n, _ := rowsAffected(s.db.ExecContext(renew, `UPDATE `+t.sessions+` SET completing=? WHERE id=? AND completing=?`, now, id, claim))
+				cancel()
+				if n == 1 {
 					claim = now
 				}
 			}
@@ -301,7 +315,9 @@ func (s *Store) claimIn(ctx context.Context, t uploadTables, user, id string, ev
 		close(done)
 		<-stopped
 		if !published {
-			s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE `+t.sessions+` SET completing=0 WHERE id=? AND completing=?`, id, claim)
+			cleanup, cancel := completionCleanup(ctx)
+			defer cancel()
+			_, _ = s.db.ExecContext(cleanup, `UPDATE `+t.sessions+` SET completing=0 WHERE id=? AND completing=?`, id, claim)
 		}
 	}, nil
 }
@@ -336,11 +352,11 @@ func (s *Store) readSegments(ctx context.Context, t uploadTables, w io.Writer, s
 		return err
 	}
 	for _, g := range segments {
-		r, err := openObject(staging.Sub(id), g.path, key, true, g.size, blobBinding(g.path))
+		r, err := openObject(ctx, staging.Sub(id), g.path, key, true, g.size, blobBinding(g.path))
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(w, r)
+		_, err = io.Copy(w, ctxReader{ctx, r})
 		r.Close()
 		if err != nil {
 			return err

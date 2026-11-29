@@ -144,6 +144,11 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
 			return err
 		}
+		// A signed time is the signer's present, so an editor cannot date an automatic export
+		// into another day and so change what a manager's client thins.
+		if d := time.UnixMilli(r.TimeMS).Sub(clock()); r.TimeMS != 0 && (d > vault.MaxCheckpointAge || d < -vault.MaxCheckpointAge) {
+			return vault.ErrInvalid
+		}
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
 		}
@@ -176,13 +181,16 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return err
+		}
 		return vault.ErrInvalid
 	}
 	keys, err := s.UserKeys(ctx, user)
 	if err != nil {
 		return err
 	}
-	blob, err := WriteBlob(st, keys, buffer, r.Size)
+	blob, err := writeBlob(ctx, st, keys, buffer, r.Size)
 	if errors.Is(err, ErrTooLarge) {
 		return vault.ErrInvalid
 	}
@@ -191,7 +199,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	}
 	if blob.Digest != r.Digest || blob.Size != r.Size {
 		// No commit was attempted, so nothing can name this blob.
-		RemoveBlobs(objects.Scope(st, keys.org), []string{blob.Blob})
+		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
@@ -205,7 +213,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 		return err
 	})
 	if err != nil && refused {
-		RemoveBlobs(objects.Scope(st, keys.org), []string{blob.Blob})
+		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
 	}
 	return err
 }
@@ -412,6 +420,10 @@ func (s *Store) BindVaultEditor(ctx context.Context, user string, b vault.Bindin
 				}
 				return err
 			}
+		}
+		// The binding, its rooms (retired, never freed, after a purge) and blob reservations.
+		if err := s.chargeVault(ctx, tx, b.Org, b.Vault, user, vaultBinding, int64(1+len(b.Rooms)+len(b.Blobs)), int64(len(encoded))); err != nil {
+			return err
 		}
 		return event(WithOrg(ctx, b.Org), tx, user, "vault.editor_bound", b.File)
 	})
