@@ -790,11 +790,12 @@ func (s *Store) publishTX(ctx context.Context, tx *sql.Tx, user string, f File, 
 const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?1),0)+` + viewBytes + `?1)+` + vaultBytes
 
 // vaultBytes is the ciphertext charged to workspace ?1: vault versions, live editor
-// checkpoints and the reserved size of every open vault upload session. CryptPad room history
-// in the relay is not counted (unproven, docs/VAULT-INTEGRATION.md).
+// checkpoints, the reserved size of every open vault upload session and the CryptPad history
+// the gateway measured for each room of its bindings (decision 9A).
 const vaultBytes = `(SELECT COALESCE(SUM(vv.size),0) FROM drive_vault_versions vv JOIN drive_vaults va ON va.org_id=vv.org_id AND va.id=vv.vault_id WHERE va.workspace=?1)+
 (SELECT COALESCE(SUM(x.checkpoint_size),0) FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id) JOIN drive_vaults va ON va.org_id=b.org_id AND va.id=b.vault_id WHERE va.workspace=?1 AND ` + liveCheckpointCharge + `)+
-(SELECT COALESCE(SUM(u.size),0) FROM drive_vault_uploads u JOIN drive_vaults va ON va.org_id=u.org_id AND va.id=u.vault_id WHERE va.workspace=?1)`
+(SELECT COALESCE(SUM(u.size),0) FROM drive_vault_uploads u JOIN drive_vaults va ON va.org_id=u.org_id AND va.id=u.vault_id WHERE va.workspace=?1)+
+(SELECT COALESCE(SUM(r.history_bytes),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) JOIN drive_vaults va ON va.org_id=b.org_id AND va.id=b.vault_id WHERE va.workspace=?1)`
 
 // viewBytes, closed with a workspace and ")", sums its unrevoked viewing copies.
 const viewBytes = `(SELECT COALESCE(SUM(size),0) FROM drive_view_copies WHERE revoked=0 AND workspace=`

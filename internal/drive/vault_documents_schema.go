@@ -76,3 +76,11 @@ CREATE TABLE drive_vault_nonces (
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
 `
+
+// Schema 38 (decision 9A): the stored bytes of each room's CryptPad history, as the gateway
+// last measured them on the relay, and whether the relay has deleted a retired room.
+const vaultHistorySchema = `
+ALTER TABLE drive_vault_rooms ADD COLUMN history_bytes BIGINT NOT NULL DEFAULT 0 CHECK(history_bytes>=0);
+ALTER TABLE drive_vault_retired_rooms ADD COLUMN removed BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX drive_vault_rooms_binding ON drive_vault_rooms(binding_id);
+`

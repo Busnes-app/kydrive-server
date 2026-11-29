@@ -137,6 +137,7 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultCheckpointsSchema,
 	vaultRecoverySchema,
 	vaultStorageSchema,
+	vaultHistorySchema,
 }
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),

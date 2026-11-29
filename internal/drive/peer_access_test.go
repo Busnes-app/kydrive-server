@@ -38,6 +38,7 @@ var (
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
+		"VaultHistoryFits", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"DeleteVaultFile", "VaultDeletions", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",

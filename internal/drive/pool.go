@@ -73,9 +73,9 @@ const reportWant = 1 << 30
 const maxReportBytes = 1 << 53
 
 // orgBytes, given the org as ?1, is the org's drive_bytes: every version row of its
-// workspaces, its live viewing copies, its vault ciphertext and the space its open vault
-// uploads reserve, the figure fits checks and the reporter sends.
-const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_view_copies WHERE revoked=0 AND org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)`
+// workspaces, its live viewing copies, its vault ciphertext, its rooms' CryptPad history and
+// the space its open vault uploads reserve, the figure fits checks and the reporter sends.
+const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_view_copies WHERE revoked=0 AND org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)+(SELECT COALESCE(SUM(r.history_bytes),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1)`
 
 // poolSchema is drive schema 30: the grant and the report state per org, and the indexes the
 // org sum reads. report_due is set by a write that used half its grant and by every org poll

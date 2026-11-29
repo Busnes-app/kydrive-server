@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -165,6 +168,9 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		Room string `json:"room"`
 		Blob string `json:"blob"`
 		Edit bool   `json:"edit"`
+		// Bytes is the history the gateway forwarded to the room but has not yet measured,
+		// this frame included. A caller can only lower its own admission, never a charge.
+		Bytes int64 `json:"bytes"`
 	}
 	session, err := s.vaultRelayGrant(r)
 	if err != nil {
@@ -187,7 +193,60 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		s.vaultError(w, err)
 		return
 	}
+	// A room write adds CryptPad history, charged only through the gateway's signed reports.
+	if in.Edit && in.Room != "" {
+		if s.config.Vault.Gateway == nil {
+			s.vaultError(w, vault.ErrDenied)
+			return
+		}
+		if err := s.store.Drive().VaultHistoryFits(r.Context(), session.Org, session.Vault, in.Bytes); err != nil {
+			s.vaultError(w, err)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// vaultGatewaySync takes the gateway's measured room history and the retired rooms it deleted
+// on the relay, and answers with the retired rooms still to delete. Only the gateway's key
+// signs a sync: "kydrive-vault-gateway-v1\x00" and the body, sent within a minute.
+func (s *Server) vaultGatewaySync(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		At      int64                    `json:"at"`
+		History []drive.VaultRoomHistory `json:"history"`
+		Removed []string                 `json:"removed"`
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(r.Header.Get("KyDrive-Gateway-Signature"))
+	if s.config.Vault.Gateway == nil || err != nil || len(r.Header.Values("Origin")) != 0 ||
+		!s.allowAttempt("vault-gateway:"+s.requestIP(r), 600, time.Minute) {
+		s.vaultError(w, vault.ErrDenied)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil || !ed25519.Verify(s.config.Vault.Gateway, append([]byte("kydrive-vault-gateway-v1\x00"), body...), sig) {
+		s.vaultError(w, vault.ErrDenied)
+		return
+	}
+	if vault.Decode(bytes.NewReader(body), &in) != nil || len(in.History) > 256 || len(in.Removed) > 100 ||
+		in.At < s.now().Add(-time.Minute).UnixMilli() || in.At > s.now().Add(time.Minute).UnixMilli() {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	d := s.store.Drive()
+	if err := d.RecordVaultHistory(r.Context(), in.History); err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	if err := d.VaultRoomsRemoved(r.Context(), in.Removed); err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	retire, err := d.RetiredVaultRooms(r.Context())
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"retire": append([]string{}, retire...)})
 }
 
 func (s *Server) vaultRelayCheckpoint(w http.ResponseWriter, r *http.Request) {

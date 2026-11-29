@@ -166,7 +166,7 @@ func TestVaultBrowserPersonalVault(t *testing.T) {
 	driveHTTP := httptest.NewUnstartedServer(nil)
 	cfg.Server.AppURL = "http://" + driveHTTP.Listener.Addr().String()
 	cfg.Security.CookieSecure = false
-	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public(), BrowserOrigin: front.URL}
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public(), BrowserOrigin: front.URL, Gateway: testGatewayPublic()}
 	srv := api.NewServer(cfg, st)
 	loginAs(t, srv, st, "vaultbrowser", "user")
 	loginAs(t, srv, st, "vaultguest", "user")

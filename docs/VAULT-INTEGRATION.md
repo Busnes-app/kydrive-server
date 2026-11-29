@@ -19,6 +19,9 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `KYDRIVE_VAULT_WITNESS_KEY` to the printed public key and
   `KYDRIVE_VAULT_PUBLISHER_KEY_FILE` to the absolute publisher key file path on KyDrive.
   Omitting both keeps the routes off.
+- Set `KYDRIVE_VAULT_GATEWAY_KEY` to the vault gateway's relay admin public key ("Private
+  staging gateway" below). Without it KyDrive refuses every edit relay check, since the
+  history an edit adds could not be charged.
 - Run the witness once with `-initialize -state-dir /private/state -key-file
   /private/witness.key -publisher-key <publisher-public-key>`. Keep the database on durable
   storage.
@@ -201,10 +204,38 @@ Vault ciphertext counts against a workspace quota: the founder's My files, set w
 vault is created. That holds until the workspace itself becomes a vault. The charge covers
 stored versions, committed editor checkpoints, checkpoint uploads in progress and the full
 size of every open upload session. Hosted organizations draw on their storage grant
-instead, as ordinary files do. **Unproven:** CryptPad room history is not counted. The
-relay keeps channel logs in its own volumes, and the gateway cannot report stored bytes per
-binding. The quota needs a per-binding byte count at the gateway, or a size report from the
-relay, and a release when a retired binding's rooms are removed.
+instead, as ordinary files do.
+
+CryptPad room history counts too (decision 9A). The pinned relay (CryptPad 2026.10.1,
+`cryptpad-server` 1.0.7) stores each room as `datastore/<id[0:2]>/<id>.ndjson` and
+`<id>.metadata.ndjson` (`build/storage.worker.js:2025-2033`). Its anonymous `GET_FILE_SIZE`
+RPC returns the sum of both files (`channelBytes`, `storage.worker.js:2828-2855`). The
+gateway keeps its own relay session, which no client reaches. After each write or join it
+measures the room and sends the size to `POST /api/vault-relay/gateway`. That request is
+signed with the gateway's Ed25519 key (`KYDRIVE_VAULT_GATEWAY_KEY` on KyDrive). KyDrive
+keeps the size on the room's row in `drive_vault_rooms`, so it belongs to one binding,
+vault and workspace. It never lowers a size: under the gateway's command list, a bound
+room's history only grows. Integrated eviction is off by default (`server.js`), and
+`TRIM_HISTORY`, `CLEAR_OWNED_CHANNEL` and `REMOVE_OWNED_CHANNEL` are account RPC, which the
+gateway refuses. A client therefore cannot forge a size, since it lacks the key, and cannot
+lower one. Each edit relay check carries the bytes the gateway forwarded to the room since
+its last measurement. KyDrive refuses the frame if those bytes do not fit the quota. A
+room already over quota refuses every write and still opens read-only. Without a gateway
+key, KyDrive refuses every edit relay check. The per-message framing CryptPad adds (about
+170 bytes) is charged at the next measurement, so a write can pass the quota by at most
+that much. A gateway restart forgets unmeasured bytes until the room is next joined or
+written, at most about a quarter of a second of writes.
+
+A purge, or the trash age, deletes the file's bindings, and with them their rooms' history
+charge. The rooms stay retired (`drive_vault_retired_rooms`), so no binding can name them
+again and the gateway never serves them. KyDrive's sync answer lists retired rooms the relay
+still holds. The gateway deletes each one with CryptPad's admin `REMOVE_DOCUMENT`
+(`build/core.js:4951`, `build/storage.js:10790`), which unlinks both files and disconnects
+any member. It then confirms the deletion in its next sync. The relay lists the gateway's
+key in `adminKeys` (`deploy/vault-gateway/relay-config.js`). A frame the gateway authorized
+before the purge committed can still land after the deletion and recreate a short channel.
+No binding can name it, so it is never served, but it stays on the relay disk (unproven how
+often this happens).
 
 To trash, restore or purge a file, a linked device of an editor or manager posts
 `{"deletion": ..., "checkpoint": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
@@ -251,6 +282,12 @@ by the gateway's UID 1000.
   the normal destination and extends its CA trust from `KY_VAULT_AUTHORITY_CA`.
 - `KY_VAULT_GATEWAY_CERT` and `KY_VAULT_GATEWAY_KEY` name its TLS certificate and key
   files. `KY_VAULT_GATEWAY_PORT` defaults to 18960.
+- `KY_VAULT_RELAY_ADMIN_KEY` names the gateway's Ed25519 private key (PEM). Make one with
+  `openssl genpkey -algorithm ed25519 -out relay-admin.pem`. Set
+  `KY_VAULT_RELAY_ADMIN_PUBLIC_KEY` to its raw public key,
+  `openssl pkey -in relay-admin.pem -pubout -outform DER | tail -c 32 | base64`. The relay
+  lists that key as its only admin, and KyDrive takes the same value as
+  `KYDRIVE_VAULT_GATEWAY_KEY`.
 - `KY_VAULT_RELAY_ORIGIN` and `KY_VAULT_SANDBOX_ORIGIN` configure upstream CryptPad's
   two distinct origins. `KY_VAULT_CLIENT_ORIGINS` lists up to two permitted origins,
   separated by a comma. Use HTTPS for remote origins.
@@ -306,7 +343,9 @@ revocation. It rejects checkpoint overwrites, reader writes, foreign IDs and ren
 a different scope. It also denies raw relay paths and unapproved history or RPC. When KyDrive returned 503, the gateway refused the operation. After witnessed
 removal, open sockets closed and reconnects and direct blob reads failed. The remaining
 member could join a new signed binding. An edge-network peer also failed to reach the
-relay's private address directly.
+relay's private address directly. The test then reads the room's files on the relay and
+checks that KyDrive holds exactly their size as the room's history. It retires the room as a
+purge does, and waits for the gateway's next periodic sync to delete both files on the relay.
 
 ## DOCX integration fixture
 
