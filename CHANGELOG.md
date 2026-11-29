@@ -18,6 +18,12 @@ Interface and behaviour changes, newest first.
   `drive_editor_documents`, `drive_editor_saves`, `drive_view_copies` and
   `drive_files.editor_epoch` stay, unused, until a later schema version drops them. The
   hourly retention pass removes viewing copies left in `<data>/view` once they are an hour old.
+- **Multi mode keeps suspended orgs' data and founders' vaults (F9, F10, F12).** Retention,
+  vault retention and the deleted-workspace purge pause for an org that is not active and
+  enabled. Erasing a member keeps the vaults others are still in, charged to a remaining
+  member's My files (hosted vaults are charged to the org pool), deletes the vaults no other
+  member with an account is in, and their vault keys, recovery copies and uploads. Blob, checkpoint and staging
+  removal happens in the owning org's namespace rather than across every org.
 - **Multi-mode bootstrap (F2, L20).** An empty multi-tenant database gets its bootstrap
   administrator in the staff org; replicas starting together create exactly one, under a
   PostgreSQL advisory lock, and none fails. `init-admin` accounts land in the staff org too.

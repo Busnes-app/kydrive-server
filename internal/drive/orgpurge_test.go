@@ -56,7 +56,7 @@ func TestOrgPurgeLeavesNothing(t *testing.T) {
 	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
 	blobs, err := o.d.PurgeOrgs(o.ctx)
 	noErr(t, "purge", err)
-	if !slices.Contains(blobs, blobB) {
+	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-b", ID: blobB}) {
 		t.Fatalf("blobs %v miss %s", blobs, blobB)
 	}
 	if left := o.orgLeft(t, "org-b"); len(left) > 0 {
@@ -172,7 +172,7 @@ func TestEraseHandsSharedItemsOn(t *testing.T) {
 	o.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
 	blobs, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
-	if !slices.Contains(blobs, privateBlob) {
+	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-a", ID: privateBlob}) {
 		t.Fatalf("blobs %v miss the private file's", blobs)
 	}
 	heirs, err := o.d.EnsurePersonalWorkspace(o.ctx, "a2")

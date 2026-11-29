@@ -73,14 +73,14 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("retention: %v", err)
 		}
-		if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("retention blob cleanup: %v", err)
 		}
 		blobs, err = s.store.Drive().ApplyVaultRetention(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("vault retention: %v", err)
 		}
-		if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("vault retention blob cleanup: %v", err)
 		}
 		// Deleted workspaces wait the drive-wide trash age too; 0 keeps them until restored.
@@ -88,7 +88,7 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("workspace purge: %v", err)
 		}
-		if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("workspace purge blob cleanup: %v", err)
 		}
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil && ctx.Err() == nil {

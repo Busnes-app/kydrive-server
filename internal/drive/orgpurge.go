@@ -84,7 +84,7 @@ var orgRows = []step{
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
 // transaction, then every other row and purged=1 in one. The tombstone row stays, so the ID is
 // never reused. It returns the blobs left unreferenced.
-func (s *Store) PurgeOrgs(ctx context.Context) (blobs []string, err error) {
+func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
 	}
@@ -98,7 +98,7 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []string, err error) {
 			break
 		}
 		b, err := s.purgeOrg(ctx, org)
-		blobs = append(blobs, b...)
+		blobs = append(blobs, inOrg(org, b)...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
 		}
@@ -183,19 +183,19 @@ WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL`, org); err != nil {
 // the earliest account. Guest links on moved items are revoked. Everything else of the
 // member's goes: My files, credentials, devices, links they made, their shares, their
 // memberships and their account. It returns the blobs left unreferenced.
-func (s *Store) EraseMembers(ctx context.Context) (blobs []string, err error) {
+func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
+	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
 JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 ORDER BY e.revision`)
 	if err != nil {
 		return nil, err
 	}
-	var todo [][2]string
+	var todo [][3]string
 	for rows.Next() {
-		var p [2]string
-		if err := rows.Scan(&p[0], &p[1]); err != nil {
+		var p [3]string
+		if err := rows.Scan(&p[0], &p[1], &p[2]); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -222,7 +222,7 @@ JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 ORDER
 			errs = append(errs, fmt.Errorf("erase %s: %w", p[1], err))
 			continue
 		}
-		blobs = append(blobs, b...)
+		blobs = append(blobs, inOrg(p[2], b)...)
 	}
 	return blobs, errors.Join(errs...)
 }
@@ -243,6 +243,11 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	// F9: vaults outlive their founder; a vault they alone were in goes.
+	vaultBlobs, err := leaveVaults(ctx, tx, org, user, mine)
+	if err != nil {
+		return nil, err
+	}
 	moved, purged := 0, ""
 	if mine != "" {
 		if moved, err = s.handOn(ctx, tx, user, mine, org, owner); err != nil {
@@ -255,6 +260,8 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	counts := ""
 	for _, st := range []step{
 		{"", `DELETE FROM drive_view_copies WHERE user_id=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_vault_user_keys WHERE user_id=?1 AND org_id=?2`}, // their recovery rows cascade
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
 		{"", `DELETE FROM drive_link_users WHERE link IN (SELECT id FROM drive_links WHERE created_by=?1)`},
 		{"links", `DELETE FROM drive_links WHERE created_by=?1`},
@@ -290,6 +297,7 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org); err != nil {
 		return nil, err
 	}
+	blobs = append(blobs, vaultBlobs...)
 	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", fmt.Sprintf("%s handed_on=%d%s%s", user, moved, purged, counts))
 }
 
