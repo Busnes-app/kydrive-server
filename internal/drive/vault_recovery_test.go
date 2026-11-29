@@ -98,7 +98,7 @@ func TestRecoveryChainPastTheOldLimit(t *testing.T) {
 		t.Fatalf("unknown key: %v", err)
 	}
 
-	// Schema 39's fill gives existing rows exactly what a commit writes.
+	// Schema 40's fill gives existing rows exactly what a commit writes.
 	db := testdb.Open(t, cfg)
 	snapshot := func() map[int64]string {
 		out := map[int64]string{}

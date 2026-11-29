@@ -12,7 +12,11 @@ Own the fail-closed CryptPad transport and its isolated Compose deployment.
 - Blobs are fetched by canonical ID after KyDrive confirms the signed binding. The gateway never
   forwards client credentials upstream. Its public traffic uses TLS. Only the gateway joins both
   the edge and the internal relay networks.
+- Room history is charged by measurement (decision 9A): the gateway's own relay session reads
+  `GET_FILE_SIZE` and reports it to KyDrive signed with the relay admin key, and deletes the
+  rooms KyDrive retires with admin `REMOVE_DOCUMENT`. Edit checks carry the frame size, which
+  KyDrive reserves until a measurement covers it. Never expose that session or its commands to clients.
 - Stage with synthetic data. The runbook owns the installed-client and release gates.
 
 ## Verification
-CI runs `node --test deploy/vault-gateway/netflux.test.mjs`. Run the staging acceptance in `../../docs/VAULT-INTEGRATION.md`.
+CI runs `node --test deploy/vault-gateway/*.test.mjs`; set `KY_TEST_RELAY` to run `relay.test.mjs` against the pinned relay. Run the staging acceptance in `../../docs/VAULT-INTEGRATION.md`.

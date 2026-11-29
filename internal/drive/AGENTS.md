@@ -85,7 +85,7 @@ Own drive schema and domain operations over the application's database and blob 
   key row, with only the newest row holding the opaque copy. A recovery-signed replacement
   updates the user key in the same transaction. Vault records and revisions need a signer
   key the log pins, apart from a member's own `rekey`.
-- Schema 39 (DB-M2, `vault_recovery.go`) adds each recovery row's `key_fingerprint` (indexed, for
+- Schema 40 (DB-M2, `vault_recovery.go`) adds each recovery row's `key_fingerprint` (indexed, for
   era-scoped history reads from a pin) and `chain_bytes`, the chain's running total, which caps it
   at `MaxRecoveryChainBytes`; `fillRecoveryEras` fills existing rows in the version's transaction.
   History reads are pages of `RecoveryPage`.

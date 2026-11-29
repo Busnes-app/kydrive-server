@@ -360,7 +360,7 @@ func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error
 	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
 }
 
-// FillRecoveryEras runs schema 39's fill of the recovery chain's columns again.
+// FillRecoveryEras runs schema 40's fill of the recovery chain's columns again.
 func FillRecoveryEras(ctx context.Context, s *Store) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return fillRecoveryEras(ctx, tx) })
 }

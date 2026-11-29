@@ -304,6 +304,51 @@ Decided by lichenford on 28 November 2026. The owner may override it.
 - S2's signed change feed reuses the same statement type for the encrypted tree (Encrypted
   tree (S2), below).
 
+### Automatic revisions and thinning (D7, N = 1)
+
+Added by knot on 29 November 2026. **The owner chose option (a) on 29 November 2026.**
+
+- **Why.** D7 sets the editor's export interval N by a cost test. The measurements
+  (`2026-11-29-cryptpad-cost-measurements.md`, "Two conditions come with N = 1") recommend
+  N = 1 minute. Each export is a new signed, encrypted revision that counts against quota and
+  is kept until a manager purges it, so an hour of editing keeps 60 revisions.
+- **The options.**
+  - **(a)** The timer skips a document unchanged since its last export. Automatic revisions are
+    thinned to every one from the last hour, plus the newest automatic revision of each older
+    UTC day. Manual saves are never thinned. **Chosen and built.**
+  - **(b)** Option (a) with a different window (`vaultclient.Thinning.Recent`).
+  - **(c)** No thinning, with a larger N. Storage then grows by 60/N × the document size per
+    editing hour.
+- **The flag is signed.** `vault.Revision` gains `auto` and `time_ms` (the signer's clock when
+  it sealed the export). Both are under the revision signature, so the server can neither forge
+  nor strip them, and both are omitted when unset. A manifest from before them keeps its signed
+  bytes and reads as a manual save. Manual saves carry neither field. The server stores the
+  manifest as before and returns it with the version and in the feed. It adds one check: when
+  an upload starts, `time_ms` must be within the checkpoint age (5 minutes) of its own clock.
+  Without that check an editor could date an export into an earlier day, become that day's
+  newest, and so get an older daily revision thinned. No schema change is needed.
+- **Only managers thin.** Thinning is a set of member-signed version purges, signed on a
+  manager's client and applied by the server as any purge (#228, DB-H1). Editors may not purge
+  "automatic" revisions. The signer sets the flag, so an editor could mark its own saves
+  automatic and then destroy history. `TestVaultThinningNeedsManager` checks that the purge rule
+  covers automatic revisions.
+- **What the client does.** The server never decides what to thin and never sees content.
+  - `Tree.Versions(file)` returns the revisions verified from the feed.
+  - `ThinPlan(versions, now, policy)` returns the automatic revisions to purge. It never
+    returns a manual revision or the current one.
+  - `Session.ThinPurges` signs one purge per planned revision, chained on the tree head. It
+    refuses anything that is not an older automatic revision. On a conflict the client reads
+    the feed and plans again.
+  - Which manager client runs it, and how often, is client work and not yet built.
+- **Skipping unchanged documents.** The export timer (willowbank's, not built) calls
+  `vaultclient.ExportNeeded(last, body)` with the plaintext digest of the document's last export
+  or save, and skips the export when it matches. That digest is of plaintext, so it stays on the
+  device and is never sent or logged.
+- **Limits.** Time is the signer's clock, bounded by the server's at upload. A server that lies
+  about that check can at most get older automatic revisions thinned, and it can already destroy
+  ciphertext (availability is not protected). A client that verifies the feed refuses a purge
+  that no manager signed.
+
 ### Encrypted tree (S2)
 
 Decided and built by marram on 29 November 2026, for whole-drive E2E (decisions, section 4:
@@ -490,7 +535,7 @@ The spec left the format open. This is the smallest construction from the primit
 **Owner decision pending (A, B, C or D).** Option C is built as the default under the
 29 Nov overnight rule. Option A replaces it once the D7 witnessed key-transparency log exists.
 
-Until schema 39 an account's chain ended for good at record 256: every later rotation or
+Until schema 40 an account's chain ended for good at record 256: every later rotation or
 replacement was refused. A client checks every record it is given, and needs every account
 key a vault ever pinned, so the chain cannot simply be cut short.
 
@@ -516,7 +561,7 @@ nonstop rotation; rotating once a day would take over ten years. One account's r
 
 **Era-scoped reads.** `GET /api/vault-recovery/{user}/records` returns pages of at most 256
 records with `"more": true` when another follows. `?key=<fingerprint>` starts at the first record
-holding that account key, the era a member's pin is in. `?after=<sequence>` continues. Schema 39
+holding that account key, the era a member's pin is in. `?after=<sequence>` continues. Schema 40
 stores each row's key fingerprint and indexes it. A manager verifying a replacement reads from
 the pinned key's era; a vault history reads each member's chain from the era of the first key
 the log pins for them. Neither downloads the chain before that era.

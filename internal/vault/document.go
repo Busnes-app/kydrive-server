@@ -36,12 +36,19 @@ func (d Document) valid() bool {
 		ValidUserID(d.Signer)
 }
 
+// Revision is a member-signed version manifest. Auto marks an automatic export (the editor's
+// timer, D7) and TimeMS is when its signer sealed it. Both are signed and omitted when unset, so
+// a manifest from before them keeps its signed bytes and reads as a manual save. A manager's
+// client thins only automatic revisions (pkg/vaultclient ThinPlan); the server stores them and
+// checks only that the time is near its own clock.
 type Revision struct {
 	Document
 	Number    int64  `json:"number"`
 	Digest    string `json:"digest"`
 	Size      int64  `json:"size"`
 	Binding   string `json:"binding,omitempty"`
+	Auto      bool   `json:"auto,omitempty"`
+	TimeMS    int64  `json:"time_ms,omitempty"`
 	Signature []byte `json:"signature"`
 }
 
@@ -53,7 +60,7 @@ func (r Revision) Unsigned() []byte {
 
 func (r Revision) Verify(key *hybridsig.PublicKey) error {
 	if !r.Document.valid() || r.Number < 1 || !validDigest(r.Digest) || r.Size < 1 ||
-		r.Size > MaxRevisionBytes || (r.Binding != "" && !validDigest(r.Binding)) ||
+		r.Size > MaxRevisionBytes || (r.Binding != "" && !validDigest(r.Binding)) || r.TimeMS < 0 || r.Auto && r.TimeMS == 0 ||
 		key == nil || key.Verify(revisionDomain, r.Unsigned(), r.Signature) != nil {
 		return ErrInvalid
 	}

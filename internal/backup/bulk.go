@@ -36,11 +36,14 @@ type BulkFile struct {
 	Digest string `json:"digest"`
 	Size   int64  `json:"size"`
 	Sealed bool   `json:"sealed,omitempty"`
+	// A pinned (version 3, multi-tenant) manifest names the blob's org and S3 version.
+	Org     string `json:"org,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 type BulkManifest struct {
 	Version  int        `json:"version"`
-	Snapshot string     `json:"snapshot"`
-	Root     string     `json:"root"`
+	Snapshot string     `json:"snapshot,omitempty"`
+	Root     string     `json:"root,omitempty"`
 	Files    []BulkFile `json:"files"`
 }
 

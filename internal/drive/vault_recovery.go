@@ -19,7 +19,7 @@ CREATE TABLE drive_vault_recovery (
  FOREIGN KEY(org_id,user_id) REFERENCES drive_vault_user_keys(org_id,user_id) ON DELETE CASCADE
 );`
 
-// Schema 39 (DB-M2): each row's account-key fingerprint, so a member reads from its pin's
+// Schema 40 (DB-M2): each row's account-key fingerprint, so a member reads from its pin's
 // era, and the chain's bytes up to it, so the cap needs only the head row.
 const vaultRecoveryErasSchema = `
 ALTER TABLE drive_vault_recovery ADD COLUMN key_fingerprint TEXT NOT NULL DEFAULT '';
@@ -58,7 +58,7 @@ func vaultRecoveryHead(ctx context.Context, q queryer, org, user string) (*vault
 	return &record, size, json.Unmarshal([]byte(body), &record)
 }
 
-// fillRecoveryEras is schema 39's transaction: it fills the new columns of existing rows.
+// fillRecoveryEras is schema 40's transaction: it fills the new columns of existing rows.
 func fillRecoveryEras(ctx context.Context, tx *sql.Tx) error {
 	type row struct {
 		org, user, fingerprint string

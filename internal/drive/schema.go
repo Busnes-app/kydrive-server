@@ -138,6 +138,7 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultRecoverySchema,
 	vaultStorageSchema,
 	vaultTreeSchema,
+	vaultHistorySchema,
 	// Recovery chain eras and bytes (vault_recovery.go, DB-M2); fillRecoveryEras fills them.
 	vaultRecoveryErasSchema,
 }

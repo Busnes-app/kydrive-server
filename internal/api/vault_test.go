@@ -51,7 +51,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { witness.Close() }()
-	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public(), Gateway: testGatewayPublic()}
 	srv = api.NewServer(cfg, st)
 	origin := api.DeviceOriginForTest(srv)
 	manager := linkSigned(t, srv, loginAs(t, srv, st, "vmgr", "user"), origin)
@@ -182,7 +182,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	add = sign(add, memberKey)
 	old := advance(genesis, commit(add))
 	if proofDir != "" || gatewayFixture {
-		firstDoc := vaultDocFixture{srv: srv, owner: manager, key: memberKey, identity: first, cp: old,
+		firstDoc := vaultDocFixture{srv: srv, owner: manager, key: memberKey, identity: first, cp: old, db: testdb.Open(t, cfg.Database),
 			doc: vault.Document{Org: create.Org, Vault: create.Vault, File: uuid.NewString(), Generation: 1, Head: old.Head, Signer: create.Signer}}
 		grants := func(link string, rotated bool) []vault.EditorGrant {
 			result := []vault.EditorGrant{{User: create.Signer, Role: vault.Manager, Wrapped: wrap(managerIdentity.Recipient(), link)}}
