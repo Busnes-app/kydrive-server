@@ -43,6 +43,46 @@ account establishes the caller's organization. Native clients read this scope fr
 Enrollment is immutable, and the signed log pins each member's fingerprint. The client
 checks the pins independently and creates and opens each age wrap locally.
 
+### After a capsule restore
+
+The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time).
+A restored vault can still be read, but it refuses every write until a member replays it:
+records, versions, uploads, deletions, editor binding and relay checks all answer 409
+`Vault restored from a backup; replay its log`.
+
+- `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
+  the server's head (at most 256 per call, with a 1 MiB signed JSON limit), the signing
+  keys their pins name, and a witness checkpoint. `Session.Replay(serverHead)` in `pkg/vaultclient` builds the batches from the
+  vault the device has open; send them in order. Forward the records to the witness first, so
+  the checkpoint names the device's head. The answer is the head plus `restored`: true while
+  the vault still waits for the next batch.
+- The server accepts a replay only for a restored vault. Each record must extend the log in
+  order, signed by a manager as the log stood before it under the key that state pins
+  (`vault.VerifyRecord`). A replayed `rekey` must match the target's stored recovery chain
+  or a public proof in `recovery`, keyed by the rekey's sequence. The proof starts at the
+  previous pinned key, validates its era start and each subsequent recovery authority
+  transition for the same org and member, and ends at the replacement key. Self-rekey
+  signatures use that replacement key. A caller absent from the batch's starting state and
+  records can submit the terminal record in `membership`. It must name the caller and match
+  the vault and org and the fresh checkpoint's exact log, sequence and hash. Each record's
+  hash covers its state, including the generation recipient, `previous` and `name_index`.
+- Batches are staged past the vault's head, where nothing reads them: until the staged log
+  reaches the witness's head, the head, the listed records and every member's access stay the
+  restored log's. A batch starts anywhere after the head, at most one past the staged tip, and
+  replaces the staged records from there, so the true records replace a staged fork over as
+  many batches as they need.
+- The checkpoint must be issued after the restore and bounds each batch: one ending at the
+  witness's sequence must end at exactly its head. That batch installs the staged log and
+  clears the mark in one update. A replay that drops or forks a later `remove` never changes
+  the vault, and the removal applies once the true log is installed. An empty replay clears
+  the mark only when the staged tip is the witness's head. The normal commit's target-key
+  checks do not apply.
+- If no device holds the later records, the vault stays read-only: there is no re-baseline.
+  Keep the public recovery segments alongside retained vault history so that rekeys can
+  be verified after target erasure. Replay uses those segments solely to validate history.
+  It writes no account, directory key, recovery row or encrypted recovery copy. Ordinary
+  access and account recovery use the live database.
+
 ### Recovery key and key replacement
 
 Each account registers a recovery key after enrolling (decision D12, 12A + 12C). The format

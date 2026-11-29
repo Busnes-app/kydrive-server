@@ -40,6 +40,20 @@ Retain every Restic snapshot referenced by a retained capsule. Bulk pruning is o
 Replica groundwork: restore reset also deletes the private `replica_config_fingerprint`
 row. A future multi-mode startup records its effective configuration afresh.
 
+## Vaults and documents after a restore
+
+The restore reset also marks every vault restored. Members can still read a restored vault,
+but it takes no new version, upload, deletion, membership change or editing session until a
+member's device replays the vault records written after the snapshot
+(`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). Devices that hold those records do
+this when they next open the vault. A removal made after the snapshot is restored this way,
+so a removed member stays removed. If no device holds the later records, the vault stays
+read-only and its members are told which head is missing.
+
+Only exported revisions are backed up (decision 7B). A restore returns each document to its
+last export. **Edits made after a document's last export are lost**, and so are files
+uploaded after the snapshot. Live CryptPad history is not part of the backup.
+
 ## Restoring a multi-tenant PostgreSQL deployment
 
 A multi-tenant deposit snapshots PostgreSQL from one read-only transaction into the usual

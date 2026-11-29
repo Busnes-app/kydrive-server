@@ -218,7 +218,11 @@ membership and generation updates, and KyDrive authorizes and commits them toget
 signs an opaque receipt after the commit. An independently administered HTTPS witness pins
 that publisher key, stores a monotonic head in its own database, and signs a fresh checkpoint
 of that head. KyDrive checks the witness signature against the precise current head and active
-membership.
+membership. During restore, a fresh exact terminal record can authorize staging by a
+later-joining member. Public recovery proofs verify historical pin changes from the
+previously pinned account key under the recovery era rules. Live access uses the restored
+head until replay validates and installs the witnessed head. Public proofs create no
+account or recovery state.
 
 A publisher can withhold receipts or submit unusable hashes to the witness. This can interrupt
 service. A trusted client must verify the signed log against pinned member keys before it

@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault restore replay** can use retained witness and recovery evidence to restore
+  verified membership history across multiple requests.
+
 - **The web app shows as Zentri Drive** (ky-ui 0.13.0 brand config, branding spec batch 1).
   The page and whiteboard titles, the install name, sign-in, the sidebar, About and the web
   copy use the Zentri names (Zentri Drive, Zentri Mail, Zentri Account); references to the
