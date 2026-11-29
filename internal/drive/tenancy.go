@@ -294,6 +294,15 @@ func (s *Store) singleTenant() error {
 // Multi reports whether the store is multi-tenant.
 func (s *Store) Multi() bool { return s.tenancy.Mode == TenancyMulti }
 
+// LocalOrg is the org of locally created accounts (the bootstrap and init-admin
+// administrators): the staff org on a multi-tenant store, else the default org.
+func (s *Store) LocalOrg() string {
+	if s.Multi() {
+		return s.tenancy.StaffOrg
+	}
+	return DefaultOrg
+}
+
 // Staff reports whether user may hold role='admin': always on a single-tenant store, only
 // in the staff org on a multi-tenant one.
 func (s *Store) Staff(ctx context.Context, user string) (bool, error) {

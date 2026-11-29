@@ -286,7 +286,9 @@ Decided by lichenford on 28 November 2026. The owner may override it.
   under its own domain. It names the org, vault, file, revision (0 for the whole file, n to
   purge one older version), action, head, generation, signer and a single-use random nonce.
 - **What the server checks.** The signer must be the caller, an editor or manager at the
-  exact current head, with a fresh witness checkpoint. The server refuses a nonce the vault
+  exact current head, with a fresh witness checkpoint, and a manager for a purge (editors
+  trash and restore; destroying versions takes the manager rank, as root `AGENTS.md` requires).
+  The server refuses a nonce the vault
   has seen, and a statement for another file. It stores the statement with the file's state
   or the version purge, and `GET /api/vaults/{id}/deletions` returns it.
 - **The rules follow ordinary files.** A trashed file still counts against quota, takes no
@@ -295,7 +297,7 @@ Decided by lichenford on 28 November 2026. The owner may override it.
   its workspace's trash age is purged by retention. The original trash statement covers that
   purge, so retention needs no new statement.
 - **What a client does.** It treats a file as deleted only with a valid statement, signed
-  by someone who was an editor at the cited head. Otherwise it shows the file as missing
+  by someone who was an editor at the cited head (a manager, for a purge). Otherwise it shows the file as missing
   from the server.
 - **What it does not protect.** The server can still destroy ciphertext. Availability is
   not protected. Only detection is: a deletion can't be made to look member-made.
@@ -339,7 +341,8 @@ override it. Where this section and Names (Formats) differ, this section is what
   purged.
 - **What the server checks.**
   - The S1 checks: the signer is the caller, an editor or manager at the exact current
-    membership head, with a fresh witness checkpoint and a single-use nonce.
+    membership head (a manager for a purge), with a fresh witness checkpoint and a
+    single-use nonce.
   - The statement extends the tree head: `sequence` is one more and `previous` is its hash.
     It is applied in one compare-and-swap with the membership fence, so two statements built
     on one head cannot both win. The loser reads the feed and rebuilds. Posting the head
@@ -373,7 +376,7 @@ override it. Where this section and Names (Formats) differ, this section is what
   with the tree head and feed cursor.
 - **What a client verifies** (`pkg/vaultclient` `Tree`, `VerifyFeed`, `CheckSnapshot`):
   - each statement is signed by a member who could edit at the membership head it cites, and
-    that head is one the device verified;
+    that head is one the device verified. A purge must come from a manager there;
   - membership heads never go back along the feed;
   - each statement's `sequence` and `previous` extend the tree the device has verified.
     A dropped, reordered, replayed or cross-vault statement breaks the chain, and is refused;

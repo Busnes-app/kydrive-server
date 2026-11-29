@@ -33,7 +33,7 @@ type orgs struct {
 	fileA, fileB   drive.File
 	folderB        drive.Folder
 	leaverA        string
-	linkB, guestB  string
+	guestB         string
 	personalB      string
 	groupA, groupB string
 }
@@ -97,9 +97,6 @@ func multiTenant(t *testing.T) *orgs {
 		t.Fatal(err)
 	}
 	if o.personalB, err = d.EnsurePersonalWorkspace(ctx, "b1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, o.linkB, err = d.CreateLink(ctx, "b1", "file", o.fileB.ID, "reader", 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, o.guestB, err = d.CreateGuestLink(ctx, "b1", "file", o.fileB.ID, time.Now().Add(time.Hour).Unix(), "", false, 24*time.Hour); err != nil {
@@ -187,16 +184,6 @@ func TestCrossOrgStore(t *testing.T) {
 	_, cross = d.CopyFile(ctx, "a1", o.fileA.ID, drive.Location{Workspace: o.teamB.ID, Name: "copy.txt"})
 	_, miss = d.CopyFile(ctx, "a1", o.fileA.ID, drive.Location{Workspace: missing, Name: "copy.txt"})
 	same(t, "Copy into another org", cross, miss)
-	_, _, cross = d.CreateLink(ctx, "a1", "file", o.fileB.ID, "reader", 0)
-	_, _, miss = d.CreateLink(ctx, "a1", "file", missing, "reader", 0)
-	same(t, "Link another org's file", cross, miss)
-	_, cross = d.OpenLink(ctx, "a1", o.linkB)
-	_, miss = d.OpenLink(ctx, "a1", "no-such-token")
-	same(t, "Open another org's organisation link", cross, miss)
-	var opened int
-	if err := o.db.QueryRow(`SELECT COUNT(*) FROM drive_link_users WHERE user_id='a1'`).Scan(&opened); err != nil || opened != 0 {
-		t.Errorf("opening another org's link recorded %d openers: %v", opened, err)
-	}
 	if err := d.SetEditorsShare(ctx, "a1", o.teamB.ID, true); err == nil {
 		t.Error("SetEditorsShare on another org's workspace succeeded")
 	}
@@ -266,10 +253,8 @@ func TestWritesNameTheirOrg(t *testing.T) {
 	_, err = d.EditorSession(ctx, "a1", o.fileA.ID)
 	must("editor session", err)
 	must("peer setting", d.SetPeerSetting(ctx, "a1", true))
-	must("peer guest", d.SetPeerGuestSetting(ctx, "a1", true))
 	_, _, err = d.IssueTicket(drive.WithPeer(ctx, livePeer), "a1", "mail.pdf", 3, 1<<20)
 	must("peer ticket", err)
-	must("picks", d.RecordPicks(ctx, "a1", []string{o.fileA.ID}))
 	_, _, err = d.IssueViewTicket(drive.WithPeer(ctx, livePeer), "a1", "view.pdf", 3, 1<<20)
 	must("view ticket", err)
 	must("trash", d.SetTrash(ctx, "a1", o.fileA.ID, 1, true))
@@ -347,14 +332,9 @@ func TestScopingHoldsWithoutTriggers(t *testing.T) {
 	for _, name := range oneOrg {
 		dropTrigger(t, o.db, name)
 	}
-	var link string
-	if err := o.db.QueryRow(`SELECT id FROM drive_links WHERE scope='org' AND workspace=?`, o.teamB.ID).Scan(&link); err != nil {
-		t.Fatal(err)
-	}
 	for _, q := range []string{
 		`INSERT INTO group_members(group_id,user_id) VALUES('` + o.groupB + `','a1')`,
 		`INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created) VALUES('planted','` + o.teamB.ID + `','file','` + o.fileB.ID + `','user','a1','manager','b1','')`,
-		`INSERT INTO drive_link_users(link,user_id,opened) VALUES('` + link + `','a1','')`,
 	} {
 		if _, err := o.db.Exec(q); err != nil {
 			t.Fatal(q, err)

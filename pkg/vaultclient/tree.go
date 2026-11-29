@@ -225,30 +225,30 @@ func (t *Tree) purgeSubtree(id string) {
 
 // signer checks a document's scope and returns the signing key of a member who could edit at
 // the membership head it cites. Heads never go back along the feed.
-func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybridsig.PublicKey, error) {
+func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybridsig.PublicKey, string, error) {
 	refused := errors.New("The vault feed entry's signer or head did not verify")
 	if b.active == nil {
-		return nil, errors.New("Open a verified vault first")
+		return nil, "", errors.New("Open a verified vault first")
 	}
 	records := b.active.records
 	last := records[len(records)-1]
 	if doc.Org != last.Org || doc.Vault != last.Vault || doc.Vault != t.vault || doc.Head.Log != b.active.head.Log ||
 		ordered && doc.Head.Sequence < t.membership {
-		return nil, refused
+		return nil, "", refused
 	}
 	if doc.Head.Sequence < 1 {
-		return nil, refused
+		return nil, "", refused
 	}
 	if doc.Head.Sequence > int64(len(records)) {
-		return nil, errors.New("Refresh the vault membership records")
+		return nil, "", errors.New("Refresh the vault membership records")
 	}
 	record := records[doc.Head.Sequence-1]
 	member, found := record.State.Member(doc.Signer)
 	key, err := hybridsig.ParsePublicKey(b.active.keys[member.Fingerprint].Signing)
 	if !found || member.Role == vault.Reader || record.Link().Hash() != doc.Head.Hash || record.State.Generation != doc.Generation || err != nil {
-		return nil, refused
+		return nil, "", refused
 	}
-	return key, nil
+	return key, member.Role, nil
 }
 
 // VerifyFeed applies a page of feed entries to the tree, in order. It refuses, and stops at,
@@ -261,7 +261,7 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		}
 		if e.Op != nil {
 			op := *e.Op
-			key, err := b.treeSigner(t, op.Document, op.Kind != "")
+			key, role, err := b.treeSigner(t, op.Document, op.Kind != "")
 			if err != nil {
 				return err
 			}
@@ -279,7 +279,8 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 				t.cursor = e.Seq
 				continue
 			}
-			if op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
+			// Editors trash and restore; only a manager purges.
+			if op.Verify(key) != nil || (op.Action == vault.Purge && role != vault.Manager) || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
 				return errors.New("The vault tree statement did not verify or does not follow the tree head")
 			}
 			if err := t.apply(op, true); err != nil {
@@ -288,7 +289,7 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 			t.head, t.membership = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, op.Head.Sequence
 		} else {
 			r := *e.Revision
-			key, err := b.treeSigner(t, r.Document, true)
+			key, _, err := b.treeSigner(t, r.Document, true)
 			if err != nil {
 				return err
 			}
@@ -357,6 +358,9 @@ func (b *Session) SignTreeChange(t *Tree, in TreeChange) (vault.Deletion, error)
 	}
 	if doc.Vault != t.vault {
 		return vault.Deletion{}, errors.New("The tree belongs to another vault")
+	}
+	if member, _ := b.active.records[len(b.active.records)-1].State.Member(b.user); in.Action == vault.Purge && member.Role != vault.Manager {
+		return vault.Deletion{}, errors.New("Only a vault manager can purge")
 	}
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {

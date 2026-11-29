@@ -96,7 +96,8 @@ extension. See [the extension design](superpowers/specs/2026-11-28-vault-browser
 Choose a trusted editor HTTPS origin with deployment control separate from KyDrive.
 Start at that origin directly. Its publisher controls the code that handles vault keys
 in the browser. Set `KYDRIVE_VAULT_BROWSER_ORIGIN` to that origin on staging KyDrive
-along with the two vault keys described above. Development accepts separate loopback HTTP
+along with the two vault keys described above. Only a `-tags kye2e` test build accepts it;
+every release build and image refuses it at startup (`scripts/check-release-image.sh`). Development accepts separate loopback HTTP
 origins. The browser's linked device works only on the vault API and uses a request signature.
 
 Build the site from the repository root. Supply the public witness key from its independent
@@ -214,7 +215,8 @@ name and its keyed tag, or `trash`, `restore` or `purge`. It names the current m
 head and a single-use nonce, and chains to the tree head by `sequence` and `previous`. A
 statement built on a stale tree head gets 409; read the feed and rebuild it. Trash, restore and
 purge can also be posted as `{"deletion": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
-Revision 0 means the whole item, and a purge of revision n removes one older version.
+Revision 0 means the whole item, and a purge of revision n removes one older version. Editors
+trash and restore; only a manager purges.
 
 The ordinary rules apply. A trashed item still counts against quota, takes no new version and
 can be restored. A folder's trash covers its subtree. Only a trashed item can be purged, and

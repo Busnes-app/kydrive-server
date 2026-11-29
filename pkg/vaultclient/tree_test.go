@@ -445,3 +445,30 @@ func TestTreeDepthCountsTrashed(t *testing.T) {
 		t.Fatal("the purged subfolder stopped counting")
 	}
 }
+
+// TestTreeFeedPurgeNeedsManager: editors trash and restore, but a member's tree accepts a purge
+// only from a manager, as the server does.
+func TestTreeFeedPurgeNeedsManager(t *testing.T) {
+	v := newTreeVault(t)
+	edTree := NewTree(v.records[0].Vault)
+	file := uuid.NewString()
+	v.change(v.ed, edTree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "f"})
+	v.change(v.ed, edTree, TreeChange{Action: Trash, Kind: FileItem, Item: file})
+	if _, err := v.ed.SignTreeChange(edTree, TreeChange{Action: Purge, Kind: FileItem, Item: file}); err == nil {
+		t.Fatal("an editor signed a purge")
+	}
+	// The purge a modified client of the editor would sign.
+	doc, err := v.ed.currentDocument(file, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := edTree.Head()
+	purge, err := (vault.Deletion{Document: doc, Action: Purge, Kind: FileItem, Nonce: vault.Digest([]byte("p")),
+		Sequence: head.Sequence + 1, Previous: head.Hash}).Sign(v.ed.signing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.verify(renumber(append(slices.Clone(v.entries), vault.FeedEntry{Op: &purge}))); err == nil {
+		t.Fatal("an editor's purge verified")
+	}
+}

@@ -418,9 +418,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/suite/apps", s.requireAuthenticated(s.handleSuiteApps))
 	// KyPost's signed routes (kypost.go); the ticket upload is ServeHTTP's.
 	s.mux.HandleFunc("POST /api/suite/kypost/upload-tickets", s.kypostSigned(kypostEventTicket, 60, s.kypostTicket))
-	s.mux.HandleFunc("POST /api/suite/kypost/links", s.kypostSigned(kypostEventLink, 60, s.kypostLinkRoute))
 	s.mux.HandleFunc("POST /api/suite/kypost/status", s.kypostSigned(kypostEventStatus, 120, s.kypostStatusRoute))
-	s.mux.HandleFunc("POST /api/suite/kypost/fetch", s.kypostSigned(kypostEventFetch, 60, s.kypostFetchRoute))
 	s.mux.HandleFunc("POST /api/suite/kypost/view-tickets", s.kypostSigned(kypostEventView, 60, s.kypostViewTicket))
 	s.mux.HandleFunc("GET /api/settings/kypost", s.platformAdmin(s.handleKyPostStatus))
 	s.mux.HandleFunc("POST /api/auth/step-up", s.requireAuthenticated(s.handleStepUp))
@@ -471,9 +469,9 @@ func (s *Server) routes() {
 		fonts.ServeHTTP(w, r)
 	})
 
-	// Retired integrations (WebDAV, MCP, the agent skill) answer 404, not the SPA shell, so an
-	// old client fails plainly.
-	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/"} {
+	// Retired integrations (WebDAV, MCP, the agent skill, organisation links' /l/ page, the
+	// picker) answer 404, not the SPA shell, so an old client or link fails plainly.
+	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/", "/l", "/l/", "/pick"} {
 		s.mux.HandleFunc(p, http.NotFound)
 	}
 

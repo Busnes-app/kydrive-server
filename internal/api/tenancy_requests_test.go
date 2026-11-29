@@ -96,7 +96,6 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 		{"PUT", "/api/drive/workspaces/ID/sharing", `{"editors_share":true}`, b["workspace"]},
 		{"PUT", af + "/shares", `{"principal_kind":"user","principal_id":"ID","role":"reader"}`, "b2"},
 		{"PUT", af + "/shares", `{"principal_kind":"group","principal_id":"ID","role":"reader"}`, b["group"]},
-		{"POST", "/api/drive/links/open", `{"token":"ID"}`, b["linkToken"]},
 		{"POST", "/api/drive/files/ID/editor", "{}", b["file"]},
 	}
 	for _, kind := range []string{"file", "folder"} {
@@ -104,8 +103,6 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 		cases = append(cases,
 			request{"GET", path + "shares", "", b[kind]},
 			request{"PUT", path + "shares", `{"principal_kind":"user","principal_id":"a2","role":"editor"}`, b[kind]},
-			request{"GET", path + "links", "", b[kind]},
-			request{"POST", path + "links", `{"role":"reader"}`, b[kind]},
 			request{"GET", path + "guest-links", "", b[kind]},
 			request{"POST", path + "guest-links", `{"days":1}`, b[kind]},
 		)

@@ -27,7 +27,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/uploads", s.vaultDevice(s.startVaultUpload))
 	s.mux.HandleFunc("GET /api/vault-uploads/{sid}", s.vaultDevice(s.vaultUploadStatus))
 	s.mux.HandleFunc("PUT /api/vault-uploads/{sid}", s.vaultDevice(s.appendVaultUpload))
-	s.mux.HandleFunc("POST /api/vault-uploads/{sid}/complete", s.vaultDevice(s.completeVaultUpload))
+	s.mux.HandleFunc("POST /api/vault-uploads/{sid}/complete", s.tracked(s.vaultDevice(s.completeVaultUpload)))
 	s.mux.HandleFunc("DELETE /api/vault-uploads/{sid}", s.vaultDevice(s.cancelVaultUpload))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/deletions", s.vaultDevice(s.deleteVaultFile))
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", s.vaultDevice(s.vaultDeletions))

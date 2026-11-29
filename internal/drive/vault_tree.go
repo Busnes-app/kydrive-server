@@ -144,6 +144,16 @@ func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion,
 		if err := d.Verify(signer); err != nil {
 			return err
 		}
+		// Editors trash and restore; only a manager destroys (root AGENTS.md: "explicit manager purge").
+		if d.Action == vault.Purge {
+			record, _, err := vaultDocumentScope(ctx, tx, user, d.Vault, true)
+			if err != nil {
+				return err
+			}
+			if member, _ := record.State.Member(user); member.Role != vault.Manager {
+				return vault.ErrDenied
+			}
+		}
 		if head, _, err := vaultTreeHead(ctx, tx, d.Org, d.Vault); err != nil || (head.Sequence == d.Sequence && head.Hash == hash) {
 			return err
 		}

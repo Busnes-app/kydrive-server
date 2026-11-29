@@ -240,8 +240,8 @@ WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL`, org); err != nil {
 
 // EraseMembers carries out every recorded Delete everything (drive_erasures) whose account is
 // still here and whose org is active and enabled (D11), one member per transaction. Each
-// topmost shared item of the member's My files moves, with its subtree, its person and group
-// shares and its organisation links, into a "Handover from" folder in the My files of its
+// topmost shared item of the member's My files moves, with its subtree and its person and group
+// shares, into a "Handover from" folder in the My files of its
 // successor: the other active member its share records name with the strongest role, then
 // the earliest account. Guest links on moved items are revoked. Everything else of the
 // member's goes: My files, credentials, devices, links they made, their shares, their
@@ -404,11 +404,10 @@ func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org, ow
 		}
 	}
 	// Share records, read whether or not they work now. A deactivated owner's shares still
-	// count; a revoked organisation link and guest links do not.
+	// count; links do not (organisation links are removed, guest links name nobody).
 	rows, err := tx.QueryContext(ctx, `SELECT x.resource_id,u.id FROM (
 SELECT s.resource_id,s.principal_id AS uid,s.role FROM drive_shares s WHERE s.workspace=?1 AND s.principal_kind='user'
-UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN group_members m ON m.group_id=s.principal_id WHERE s.workspace=?1 AND s.principal_kind='group'
-UNION ALL SELECT l.resource_id,lu.user_id,l.role FROM drive_links l JOIN drive_link_users lu ON lu.link=l.id WHERE l.workspace=?1 AND l.scope='org' AND l.revoked=0) x
+UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN group_members m ON m.group_id=s.principal_id WHERE s.workspace=?1 AND s.principal_kind='group') x
 JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND u.status='active'
 ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END DESC,u.created_at,u.id`, workspace, user, org)
 	if err != nil {
@@ -431,7 +430,7 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 	}
 	shared := map[string]bool{}
 	// Any share record marks its item shared, even one naming nobody who could keep it.
-	marked, err := column(ctx, tx, `SELECT resource_id FROM drive_shares WHERE workspace=?1 AND principal_kind IN ('user','group') UNION SELECT resource_id FROM drive_links WHERE workspace=?1 AND scope='org' AND revoked=0`, workspace)
+	marked, err := column(ctx, tx, `SELECT resource_id FROM drive_shares WHERE workspace=?1 AND principal_kind IN ('user','group')`, workspace)
 	if err != nil {
 		return 0, err
 	}
@@ -522,7 +521,7 @@ func named(q string, values map[string]any) (string, []any) {
 }
 
 // moveSubtree moves root (of kind) and its subtree from workspace into folder of target, with
-// the subtree's shares and organisation links, now owned by heir; guest links are revoked and
+// the subtree's shares and link rows, now owned by heir; guest links are revoked and
 // editor sessions closed, as on any move. Every moved item gets a change row in target, so a
 // synced client sees the whole tree; the source gets one for root.
 func (s *Store) moveSubtree(ctx context.Context, tx *sql.Tx, workspace, target, folder, root, kind, heir string) error {
