@@ -366,9 +366,11 @@ publishing its encrypted room state, restart that document in a fresh binding wi
 new witnessed head. Staging uses disposable data and profiles.
 
 Production qualification still needs the client recovery flow (the server side is
-`TestVaultRecoveryKeyReplacement`), coordinated recovery of KyDrive,
-CryptPad history and witness state, and representative peak-load
-memory measurements. The adapter serves pinned assets in the local fixture. A remote
+`TestVaultRecoveryKeyReplacement`) and coordinated recovery of KyDrive,
+CryptPad history and witness state. Peak-load memory up to 20 open documents or 20 editors was
+measured on one host; see the [cost measurements](superpowers/specs/2026-11-29-cryptpad-cost-measurements.md),
+which also show the relay-check limit closing sockets above about 5 continuous typists per
+gateway document. The adapter serves pinned assets in the local fixture. A remote
 deployment needs the same patches and transport restrictions on controlled asset
 origins. Consult the [vault design](superpowers/specs/2026-11-22-e2e-vault-design.md)
 for the remaining protocol.
