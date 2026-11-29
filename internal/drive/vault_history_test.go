@@ -1,0 +1,162 @@
+package drive_test
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// historyFixture installs a vault of org-a's team workspace with one binding, its rooms and
+// checkpoint blobs, and returns the binding's relay grant and the org's other used bytes.
+func historyFixture(t *testing.T, o *orgs, rooms, blobs []string) (drive.VaultRelayGrant, int64) {
+	t.Helper()
+	g := drive.VaultRelayGrant{Org: "org-a", Vault: uuid.NewString(), File: uuid.NewString(), User: "a1",
+		Device: uuid.NewString(), Binding: "history-binding", Expires: time.Now().Add(time.Minute).UnixMilli(), Edit: true}
+	stmts := []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,org_id)
+VALUES(?,?,'fixture','vault-browser','fixture-device-hash','',unixepoch(),?)`, []any{g.Device, g.User, g.Org}},
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES(?,?,'fixture-log',1,'fixture-head',?)`, []any{g.Org, g.Vault, o.teamA.ID}},
+		{`INSERT INTO drive_vault_bindings(org_id,vault_id,file_id,head_hash,binding_id,binding) VALUES(?,?,?,'fixture-head',?,'{}')`, []any{g.Org, g.Vault, g.File, g.Binding}},
+	}
+	for _, room := range rooms {
+		stmts = append(stmts, struct {
+			query string
+			args  []any
+		}{`INSERT INTO drive_vault_rooms(room,binding_id) VALUES(?,?)`, []any{room, g.Binding}})
+	}
+	for _, blob := range blobs {
+		stmts = append(stmts, struct {
+			query string
+			args  []any
+		}{`INSERT INTO drive_vault_editor_blobs(blob,binding_id) VALUES(?,?)`, []any{blob, g.Binding}})
+	}
+	for _, stmt := range stmts {
+		if _, err := o.db.Exec(stmt.query, stmt.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var used int64
+	if err := o.db.QueryRow(`SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id
+JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?`, g.Org).Scan(&used); err != nil {
+		t.Fatal(err)
+	}
+	return g, used
+}
+
+// TestVaultHistoryPoolQuota: in the org pool, CryptPad history counts like any other
+// ciphertext. An admitted write is reserved until a measurement's growth covers it or it
+// expires; a lower report never lowers the size; dropping the binding (a purge) releases both.
+func TestVaultHistoryPoolQuota(t *testing.T) {
+	o := poolOrgs(t)
+	room := strings.Repeat("c3", 16)
+	g, used := historyFixture(t, o, []string{room}, nil)
+	grant(t, o.db, g.Org, used+100)
+	reserve := func(bytes int64, want error) {
+		t.Helper()
+		if err := o.d.ReserveVaultHistory(o.ctx, g, room, bytes); !errors.Is(err, want) {
+			t.Fatalf("reserve %d: %v, want %v", bytes, err, want)
+		}
+	}
+	record := func(bytes int64) {
+		t.Helper()
+		if err := o.d.RecordVaultHistory(o.ctx, time.Now().UnixMilli(), []drive.VaultRoomHistory{{Room: room, Bytes: bytes}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reserve(101, drive.ErrQuota)
+	reserve(60, nil)
+	reserve(41, drive.ErrQuota) // the 60 reserved bytes count
+	if rooms, err := o.d.UnmeasuredVaultRooms(o.ctx); err != nil || len(rooms) != 1 || rooms[0] != room {
+		t.Fatalf("reserved room not listed to measure: %v %v", rooms, err)
+	}
+	record(50) // 50 measured, 10 still reserved
+	reserve(41, drive.ErrQuota)
+	record(1) // lower: ignored
+	reserve(41, drive.ErrQuota)
+	record(70) // growth of 20 covers the last 10
+	reserve(31, drive.ErrQuota)
+	if rooms, _ := o.d.UnmeasuredVaultRooms(o.ctx); len(rooms) != 0 {
+		t.Fatalf("measured room still listed: %v", rooms)
+	}
+	reserve(30, nil)
+	// A measurement begun two minutes after the last reservation drops what is left of it.
+	if _, err := o.db.Exec(`UPDATE drive_vault_rooms SET history_pending_at=history_pending_at-130`); err != nil {
+		t.Fatal(err)
+	}
+	reserve(1, drive.ErrQuota)
+	if rooms, _ := o.d.UnmeasuredVaultRooms(o.ctx); len(rooms) != 1 {
+		t.Fatal("an old reservation expired without a measurement")
+	}
+	record(0)
+	reserve(30, nil)
+	for _, bytes := range []int64{-1, 1<<20 + 1} {
+		reserve(bytes, vault.ErrInvalid)
+	}
+	if err := o.d.RecordVaultHistory(o.ctx, time.Now().UnixMilli(), []drive.VaultRoomHistory{{Room: room, Bytes: -1}}); !errors.Is(err, vault.ErrInvalid) {
+		t.Fatalf("negative size accepted: %v", err)
+	}
+	if _, err := o.db.Exec(`DELETE FROM drive_vault_bindings WHERE binding_id=?`, g.Binding); err != nil {
+		t.Fatal(err)
+	}
+	reserve(100, nil) // the dropped binding released its history and reservation
+}
+
+// TestVaultHistoryRace: no measurement lands while concurrent history writes, to one room or
+// rooms sharing the pool, and checkpoint uploads compete for the last 1000 bytes. Every
+// admission sees the others, so together they never exceed it.
+func TestVaultHistoryRace(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		rooms, checkpoints int
+	}{{"same room", 1, 0}, {"rooms sharing a quota", 4, 0}, {"history and checkpoints", 2, 10}} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := poolOrgs(t)
+			var rooms, blobs []string
+			for i := range tc.rooms {
+				rooms = append(rooms, fmt.Sprintf("%032x", 0xd0+i))
+			}
+			for i := range tc.checkpoints {
+				blobs = append(blobs, fmt.Sprintf("%048x", 0xe0+i))
+			}
+			g, used := historyFixture(t, o, rooms, blobs)
+			grant(t, o.db, g.Org, used+1000)
+			root := objects.Dir(t.TempDir())
+			const frame = 100
+			var admitted sync.WaitGroup
+			var mu sync.Mutex
+			total := int64(0)
+			done := func(err error) {
+				if err == nil {
+					mu.Lock()
+					total += frame
+					mu.Unlock()
+				} else if !errors.Is(err, drive.ErrQuota) && !errors.Is(err, drive.ErrPoolRefreshing) {
+					t.Error(err)
+				}
+			}
+			for i := range 20 {
+				admitted.Go(func() { done(o.d.ReserveVaultHistory(o.ctx, g, rooms[i%len(rooms)], frame)) })
+			}
+			for _, blob := range blobs {
+				admitted.Go(func() {
+					done(o.d.WriteVaultCheckpoint(o.ctx, root, g, blob, frame, strings.NewReader(strings.Repeat("x", frame)), time.Now))
+				})
+			}
+			admitted.Wait()
+			if total > 1000 || total == 0 {
+				t.Fatalf("admitted %d bytes of 1000", total)
+			}
+		})
+	}
+}

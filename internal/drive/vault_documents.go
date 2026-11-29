@@ -139,6 +139,11 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
 			return err
 		}
+		// A signed time is the signer's present, so an editor cannot date an automatic export
+		// into another day and so change what a manager's client thins.
+		if d := time.UnixMilli(r.TimeMS).Sub(clock()); r.TimeMS != 0 && (d > vault.MaxCheckpointAge || d < -vault.MaxCheckpointAge) {
+			return vault.ErrInvalid
+		}
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
 		}

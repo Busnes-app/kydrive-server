@@ -9,6 +9,7 @@ services:
       KY_VAULT_CLIENT_ORIGINS: ${KY_VAULT_CLIENT_ORIGINS:?set an approved client origin}
       KY_VAULT_GATEWAY_CERT: /run/tls/gateway.pem
       KY_VAULT_GATEWAY_KEY: /run/tls/gateway.key
+      KY_VAULT_RELAY_ADMIN_KEY_FILE: /run/tls/relay-admin.pem
       NODE_EXTRA_CA_CERTS: /run/tls/authority.pem
     volumes:
       - type: bind
@@ -22,6 +23,11 @@ services:
       - type: bind
         source: ${KY_VAULT_AUTHORITY_CA:?mount the staging authority CA}
         target: /run/tls/authority.pem
+        read_only: true
+      # Ed25519 PEM. It deletes retired rooms on the relay and signs history reports to KyDrive.
+      - type: bind
+        source: ${KY_VAULT_RELAY_ADMIN_KEY:?mount the gateway's relay admin key}
+        target: /run/tls/relay-admin.pem
         read_only: true
     ports:
       - "127.0.0.1:${KY_VAULT_GATEWAY_PORT:-18960}:9443"
@@ -39,11 +45,17 @@ services:
     entrypoint: ["node", "server.js"]
     command: []
     environment:
-      CRYPTPAD_CONFIG: /cryptpad/config.local/config.example.js
+      CRYPTPAD_CONFIG: /run/ky/relay-config.js
       CRYPTPAD_CONFIG_INFRA: /cryptpad/config.local/infra.example.js
+      # The admin key's raw public key, std base64; KyDrive's KYDRIVE_VAULT_GATEWAY_KEY too.
+      KY_VAULT_RELAY_ADMIN_KEY: ${KY_VAULT_RELAY_ADMIN_PUBLIC_KEY:?set the gateway's relay admin public key}
       CPAD_MAIN_DOMAIN: ${KY_VAULT_RELAY_ORIGIN:?set the staging relay public HTTPS origin}
       CPAD_SANDBOX_DOMAIN: ${KY_VAULT_SANDBOX_ORIGIN:?set the distinct staging sandbox origin}
     volumes:
+      - type: bind
+        source: ./relay-config.js
+        target: /run/ky/relay-config.js
+        read_only: true
       - relay-state:/cryptpad/data
       - relay-history:/cryptpad/datastore
       - relay-blobs:/cryptpad/blob

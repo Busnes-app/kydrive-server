@@ -11,7 +11,7 @@ Interface and behaviour changes, newest first.
   take 600 tree statements, 600 membership records and 240 editor bindings an hour. Past
   either the write answers 413 and stores nothing. A removal or demotion is charged but never
   refused; a key rotation or rekey draws on a separate allowance of the same size, so neither
-  spends what other writes need. Drive schema 39 (`drive_vault_usage`,
+  spends what other writes need. Drive schema 40 (`drive_vault_usage`,
   `drive_vault_rates`).
 - **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
   vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a

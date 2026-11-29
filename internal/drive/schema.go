@@ -138,6 +138,7 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultRecoverySchema,
 	vaultStorageSchema,
 	vaultTreeSchema,
+	vaultHistorySchema,
 	// Vault metadata allowance and per-vault rates (vault_meter.go, DB-H2).
 	vaultMeterSchema,
 }

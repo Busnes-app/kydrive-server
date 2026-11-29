@@ -96,7 +96,7 @@ Own drive schema and domain operations over the application's database and blob 
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
-- `vault_meter.go` (Daybreak DB-H2, drive schema 39): `CommitVaultRecord`, `BindVaultEditor`
+- `vault_meter.go` (Daybreak DB-H2, drive schema 40): `CommitVaultRecord`, `BindVaultEditor`
   and `ApplyVaultOp` (tree statements, `vault_tree.go`) call `chargeVault` in their transaction, charging rows and bytes to the
   org and to the signer's share of it (`drive_vault_usage`, user '' for the org; never
   refunded) and one write to the vault's hourly rate for its
