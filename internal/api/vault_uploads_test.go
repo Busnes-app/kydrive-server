@@ -684,3 +684,21 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 		t.Fatal("WaitDetached returned with a vault completion still running")
 	}
 }
+
+// A completion that finds no free slot answers 503 with Retry-After and keeps its session, so
+// the client's retry completes it (DB-H3).
+func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal([]byte("busy"))
+	size := int64(len(body))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+	v.st.Drive().SetAdmission(drive.Admission{Cell: 0, Org: 1, Queue: 1, Wait: 100 * time.Millisecond})
+	w := v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("busy completion without Retry-After")
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u.ID, nil, 200)
+	v.st.Drive().SetAdmission(drive.DefaultAdmission)
+	v.complete(v.mgrA, u.ID, 204)
+}

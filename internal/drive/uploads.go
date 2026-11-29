@@ -220,19 +220,24 @@ func writeSegment(segments objects.Store, name string, k Keys, r io.Reader, leng
 	return w.Publish(name)
 }
 
-// CompleteUpload publishes a fully received session as a file version and removes it. It ignores
-// cancellation: a proxy that times out on a long re-seal drops the connection, and stopping then
-// would only make every Retry re-seal the whole file again. The size cap bounds the work.
+// CompleteUpload publishes a fully received session as a file version and removes it. It waits
+// for a completion lease (admission.go), then ignores cancellation: a proxy that times out on a
+// long re-seal drops the connection, and stopping then would only make every Retry re-seal the
+// whole file again. The completion's budget bounds the work; past it the session stays.
 func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, id string) (File, error) {
-	ctx = context.WithoutCancel(ctx)
-	u, err := s.Upload(ctx, user, id)
+	u, err := s.Upload(context.WithoutCancel(ctx), user, id)
 	if err != nil {
 		return File{}, err
 	}
-	key, err := s.KeysFor(ctx, u.Workspace)
+	key, err := s.KeysFor(context.WithoutCancel(ctx), u.Workspace)
 	if err != nil {
 		return File{}, err
 	}
+	ctx, admitted, err := s.admit(ctx, key.org, id, u.Size)
+	if err != nil {
+		return File{}, err
+	}
+	defer admitted()
 	release, err := s.claimCompletion(ctx, user, id, completionClaim/3)
 	if err != nil {
 		return File{}, err
@@ -340,7 +345,7 @@ func (s *Store) readSegments(ctx context.Context, t uploadTables, w io.Writer, s
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(w, r)
+		_, err = io.Copy(w, ctxReader{ctx, r})
 		r.Close()
 		if err != nil {
 			return err

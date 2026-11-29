@@ -1,0 +1,234 @@
+package drive_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
+)
+
+// admitted is one Admit call run in the background, reporting when its lease came.
+type admitted struct {
+	done func()
+	err  error
+	at   time.Time
+}
+
+func admitAsync(d *drive.Store, org, session string) chan admitted {
+	out := make(chan admitted, 1)
+	go func() {
+		_, done, err := drive.Admit(context.Background(), d, org, session, 1)
+		out <- admitted{done, err, time.Now()}
+	}()
+	return out
+}
+
+func lease(t *testing.T, c chan admitted) admitted {
+	t.Helper()
+	select {
+	case a := <-c:
+		if a.err != nil {
+			t.Fatal(a.err)
+		}
+		return a
+	case <-time.After(15 * time.Second):
+		t.Fatal("no lease")
+	}
+	return admitted{}
+}
+
+func waiting(t *testing.T, c chan admitted) {
+	t.Helper()
+	select {
+	case a := <-c:
+		t.Fatalf("admitted while the cell or org was full: %v", a.err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
+// A freed slot goes to the waiting org holding fewer leases, ahead of an older waiter of the
+// org that already holds one: a noisy org's queue cannot starve a quiet one (DB-H3).
+func TestCompletionAdmissionIsFairAcrossOrgs(t *testing.T) {
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	d.SetAdmission(drive.Admission{Cell: 2, Org: 2, Queue: 16, Wait: time.Minute})
+	a1, a2 := lease(t, admitAsync(d, "org-a", "a1")), lease(t, admitAsync(d, "org-a", "a2"))
+	a3 := admitAsync(d, "org-a", "a3")
+	waiting(t, a3)
+	b1 := admitAsync(d, "org-b", "b1")
+	waiting(t, b1)
+	a1.done()
+	lease(t, b1).done()
+	a2.done()
+	lease(t, a3).done()
+}
+
+// One org holds at most Org leases even while the cell has room.
+func TestCompletionAdmissionCapsAnOrg(t *testing.T) {
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	d.SetAdmission(drive.Admission{Cell: 4, Org: 1, Queue: 16, Wait: time.Minute})
+	a1 := lease(t, admitAsync(d, "org-a", "a1"))
+	a2 := admitAsync(d, "org-a", "a2")
+	b1 := lease(t, admitAsync(d, "org-b", "b1"))
+	waiting(t, a2)
+	a1.done()
+	lease(t, a2).done()
+	b1.done()
+}
+
+// A request that waited in vain gets ErrBusy and keeps its place: its retry is admitted before
+// a later waiter. Past the per-org queue, a request is refused at once.
+func TestCompletionAdmissionBusyKeepsItsPlace(t *testing.T) {
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Second})
+	c := lease(t, admitAsync(d, "org-c", "c1"))
+	if _, _, err := drive.Admit(context.Background(), d, "org-a", "a1", 1); !errors.Is(err, drive.ErrBusy) {
+		t.Fatalf("waiting past Wait: %v, want ErrBusy", err)
+	}
+	if _, _, err := drive.Admit(context.Background(), d, "org-a", "a2", 1); !errors.Is(err, drive.ErrBusy) {
+		t.Fatalf("past the org's queue: %v, want ErrBusy", err)
+	}
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute})
+	b := admitAsync(d, "org-b", "b1")
+	a := admitAsync(d, "org-a", "a1")
+	waiting(t, a)
+	c.done()
+	first := lease(t, a)
+	waiting(t, b)
+	first.done()
+	lease(t, b).done()
+}
+
+// A completion past its wall-time budget stops, and its session stays to be completed again.
+func TestCompletionPastItsBudgetIsResumable(t *testing.T) {
+	st, w, blobs := fixture(t)
+	d, staging := st.Drive(), t.TempDir()
+	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "slow.bin", Size: 10})
+	if _, err := appendChunk(d, staging, "worker", u.ID, 0, "0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	restore := drive.SetCompletionBudget(time.Nanosecond)
+	_, err := d.CompleteUpload(context.Background(), objects.DirTree(staging), objects.Dir(blobs), "worker", u.ID)
+	restore()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("completion past its budget: %v", err)
+	}
+	f, err := d.CompleteUpload(context.Background(), objects.DirTree(staging), objects.Dir(blobs), "worker", u.ID)
+	if err != nil || readFile(t, blobs, f) != "0123456789" {
+		t.Fatalf("retry: %+v %v", f, err)
+	}
+}
+
+// A noisy org completing many uploads at once holds at most its cap, and a second org's reads,
+// small writes and own completion go on meanwhile. Run with -race at small sizes;
+// KYDRIVE_LOAD_MIB=<size> runs it at that size with the default limits and logs the timings.
+func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
+	o := multiTenant(t)
+	d, ctx, staging, blobs := o.d, o.ctx, objects.DirTree(t.TempDir()), objects.Dir(o.root)
+	size, uploads := int64(256<<10), 6
+	if mib, _ := strconv.Atoi(os.Getenv("KYDRIVE_LOAD_MIB")); mib > 0 {
+		size, uploads = int64(mib)<<20, 8
+	} else {
+		d.SetAdmission(drive.Admission{Cell: 2, Org: 1, Queue: 16, Wait: time.Minute})
+	}
+	if _, err := o.db.Exec(`UPDATE drive_workspaces SET quota=? WHERE id IN (?,?)`, int64(1)<<40, o.teamA.ID, o.teamB.ID); err != nil {
+		t.Fatal(err)
+	}
+	chunk := strings.Repeat("k", 1<<20)
+	stage := func(user, workspace, name string, size int64) string {
+		t.Helper()
+		u, err := d.StartUpload(ctx, user, drive.UploadSession{Workspace: workspace, Name: name, Size: size}, 1<<40)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for start := int64(0); start < size; start += int64(len(chunk)) {
+			n := min(int64(len(chunk)), size-start)
+			if _, err := d.AppendUpload(ctx, staging, user, u.ID, start, n, strings.NewReader(chunk[:n])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return u.ID
+	}
+	var noisy []string
+	for i := range uploads {
+		user := []string{"a1", "a2"}[i%2]
+		noisy = append(noisy, user+" "+stage(user, o.teamA.ID, fmt.Sprintf("big-%d.bin", i), size))
+	}
+	quiet := stage("b1", o.teamB.ID, "small.bin", 64<<10)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var lastNoisy time.Time
+	maxNoisy := 0
+	stop := make(chan struct{})
+	go func() { // sample org A's leases
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			var n int
+			if o.db.QueryRow(`SELECT COUNT(*) FROM drive_completions WHERE org='org-a' AND lease>0`).Scan(&n) == nil {
+				mu.Lock()
+				maxNoisy = max(maxNoisy, n)
+				mu.Unlock()
+			}
+		}
+	}()
+	start := time.Now()
+	for _, s := range noisy {
+		wg.Go(func() {
+			user, id, _ := strings.Cut(s, " ")
+			if _, err := d.CompleteUpload(ctx, staging, blobs, user, id); err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			lastNoisy = time.Now()
+			mu.Unlock()
+		})
+	}
+	time.Sleep(50 * time.Millisecond) // org A's completions hold their leases and queue
+	var ops []time.Duration
+	quietStart := time.Now()
+	if _, err := d.CompleteUpload(ctx, staging, blobs, "b1", quiet); err != nil {
+		t.Fatal(err)
+	}
+	quietDone := time.Now()
+	for i := range 40 {
+		began := time.Now()
+		if _, err := d.Workspaces(ctx, "b1", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Publish(ctx, "b1", drive.File{Workspace: o.teamB.ID, Name: fmt.Sprintf("note-%d.txt", i)}, o.blob(t, o.teamB.ID, "note"), 0); err != nil {
+			t.Fatal(err)
+		}
+		ops = append(ops, time.Since(began))
+	}
+	wg.Wait()
+	close(stop)
+	slices.Sort(ops)
+	limit := drive.DefaultAdmission.Org
+	if size == 256<<10 {
+		limit = 1
+	}
+	if maxNoisy > limit {
+		t.Fatalf("org A held %d leases at once, cap %d", maxNoisy, limit)
+	}
+	if !quietDone.Before(lastNoisy) {
+		t.Fatalf("org B's completion waited for all of org A's (B done %v, A done %v)", quietDone.Sub(start), lastNoisy.Sub(start))
+	}
+	t.Logf("org A: %d x %d KiB in %v (max %d leases); org B completion %v; org B read+write p50 %v p99 %v max %v",
+		uploads, size>>10, lastNoisy.Sub(start), maxNoisy, quietDone.Sub(quietStart), ops[len(ops)/2], ops[len(ops)*99/100], ops[len(ops)-1])
+}

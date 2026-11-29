@@ -125,17 +125,21 @@ func (s *Store) AppendVaultUpload(ctx context.Context, staging objects.Tree, use
 // it only if its SHA-256 and size match the signed revision and the caller, their edit role and
 // the head named by a fresh checkpoint cp all still hold. The session is consumed in that
 // commit. Bytes that cannot match, and a quota refusal, drop the session and its reservation;
-// any other refusal keeps it for a retry with a fresh checkpoint. Like CompleteUpload it
-// ignores cancellation.
+// any other refusal keeps it for a retry with a fresh checkpoint. Like CompleteUpload it waits
+// for a completion lease, then ignores cancellation until its budget ends.
 func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, device, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
-	ctx = context.WithoutCancel(ctx)
-	u, r, err := vaultUpload(ctx, s.db, user, device, id, true)
+	u, r, err := vaultUpload(context.WithoutCancel(ctx), s.db, user, device, id, true)
 	if err != nil {
 		return err
 	}
 	if u.Received != u.Size {
 		return fmt.Errorf("%w: upload incomplete", vault.ErrConflict)
 	}
+	ctx, admitted, err := s.admit(ctx, r.Org, id, u.Size)
+	if err != nil {
+		return err
+	}
+	defer admitted()
 	release, err := s.claimIn(ctx, vaultUploads, user, id, completionClaim/3)
 	if err != nil {
 		return err

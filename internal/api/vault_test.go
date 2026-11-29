@@ -371,3 +371,44 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	}
 	check(manager, current, true, 409)
 }
+
+// Vault budgets are per signed device and per org: callers behind one address (every request
+// here comes from httptest's) in two orgs do not spend each other's, and the per-address
+// ceiling still stops a flood before authentication (DB-M1).
+func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
+	m := setupMultiServer(t)
+	m.cfg.Vault = config.VaultConfig{Publisher: mustHybrid(t), Witness: mustHybrid(t).Public()}
+	srv := api.NewServer(m.cfg, m.st)
+	api.SetVaultBudgetForTest(srv, api.VaultBudget{IP: 1000, Device: 3, Org: 5})
+	origin := api.DeviceOriginForTest(srv)
+	a1, a1b := linkSigned(t, srv, m.session["a1"], origin), linkSigned(t, srv, m.session["a1"], origin)
+	b1, b1b := linkSigned(t, srv, m.session["b1"], origin), linkSigned(t, srv, m.session["b1"], origin)
+	expect := func(d *signer, n, want int) {
+		t.Helper()
+		for i := range n {
+			if got := serve(srv, d.request("GET", "/api/vault/account", nil)).Code; got != want {
+				t.Fatalf("call %d: %d, want %d", i+1, got, want)
+			}
+		}
+	}
+	expect(a1, 3, http.StatusOK)
+	expect(a1, 1, http.StatusTooManyRequests)  // a1's device is spent
+	expect(b1, 3, http.StatusOK)               // org B, same address
+	expect(a1b, 2, http.StatusOK)              // org A's fifth
+	expect(a1b, 1, http.StatusTooManyRequests) // org A is spent
+	expect(b1b, 2, http.StatusOK)
+	api.SetVaultBudgetForTest(srv, api.VaultBudget{IP: 1, Device: 3, Org: 5})
+	if got := serve(srv, httptest.NewRequest("GET", "/api/vault/account", nil)); got.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned: %d", got.Code)
+	}
+	fresh := httptest.NewRequest("GET", "/api/vault/account", nil)
+	fresh.RemoteAddr = "198.51.100.40:1"
+	fresh.Header.Set("Authorization", "Bearer "+drive.DevicePrefix+"forged")
+	serve(srv, fresh)
+	flood := httptest.NewRequest("GET", "/api/vault/account", nil)
+	flood.RemoteAddr = fresh.RemoteAddr
+	flood.Header.Set("Authorization", "Bearer "+drive.DevicePrefix+"forged")
+	if got := serve(srv, flood); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("over the address ceiling: %d, want 429", got.Code)
+	}
+}

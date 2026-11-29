@@ -359,3 +359,15 @@ func BackfillVaultFeed(ctx context.Context, s *Store) error {
 func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
 }
+
+// Admit is the completion admission CompleteUpload and CompleteVaultUpload wait in.
+func Admit(ctx context.Context, s *Store, org, session string, size int64) (context.Context, func(), error) {
+	return s.admit(ctx, org, session, size)
+}
+
+// SetCompletionBudget replaces the completions' wall-time budget until the returned restore.
+func SetCompletionBudget(budget time.Duration) (restore func()) {
+	old := completionBudget
+	completionBudget = func(int64) time.Duration { return budget }
+	return func() { completionBudget = old }
+}
