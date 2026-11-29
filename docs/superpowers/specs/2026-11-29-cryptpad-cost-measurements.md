@@ -393,3 +393,173 @@ scripts/measure-cryptpad.sh /abs/proof /abs/results 3 docx-20+spread docx-5@2:66
 A run spec is `PROFILE[@EXPORT_MINUTES[:SECONDS]][+spread]`. Each run writes one JSON result and
 its log, and the script ends with the tables in this document. The asset origin binds the fixed
 port 18951, so run one matrix at a time per host.
+
+## CX23 (4 GiB) profile
+
+This follow-up to F7 tests the **2 vCPU / 4 GiB budget**, not an actual Hetzner VM. The
+measurement uses the #232 harness at `7289330` (before #224 history metering), with the same
+pinned CryptPad 2026.10.1 relay, synthetic Office files, and a fresh SQLite vault in every run.
+This keeps the peak-load rerun comparable to the original. Two points were also repeated
+on `8fec93a` (after #224). Neither set qualifies a hosted cell or a PostgreSQL install.
+
+### Method and limits
+
+- Same host and browser toolchain as the original matrix; nested Docker Engine 29.10.1.
+- One cgroup v2 held the KyDrive test process (including the witness), staging gateway,
+  CryptPad relay, and a private nested Docker daemon. Before each run the runner asserted
+  `memory.max = 4294967296`, `memory.swap.max = 0`, and `cpu.max = 200000 100000` (two CPUs'
+  time per period, not CPU affinity). Both service cgroups and the Go process were descendants.
+  A separate cap control filled a private tmpfs: the process was killed, the parent cgroup
+  peaked at exactly 4 GiB, and peak swap stayed zero. This is the kernel limit corresponding to
+  `MemoryMax=4G`, not a sum of per-service limits.
+- The original gateway and relay limits of 512 MiB and 2 GiB still applied within the stack.
+  The browser driver and Chrome ran outside the stack cap, in a separate 6 GiB host budget.
+  The harness uploaded only encrypted revisions. Host OS, outer Docker, and other deployments
+  on the host are not counted; the nested daemon and test server overhead are counted.
+- As in the earlier matrix, each measured window is 180 seconds after warm-up. At most three
+  editors per run were real Office browsers; the rest were linked protocol editors. DOCX
+  editors offered three changes per second; XLSX and PPTX offered one. No exports were scheduled
+  in this peak-load rerun. Setup time is not counted in rates or working-set peaks.
+- **Product** uses the standard limits during the measured window. **Spread** distributes
+  only the test gateway's relay checks across synthetic source addresses, as above. **Lifted**
+  also raises the local staging gateway admission caps and spreads browser requests, to see
+  resource cost beyond admission. The tested gateway normally admits at most 32 concurrent sockets;
+  lifted results cannot be read as supported capacity. No product or schema change is proposed.
+- The stack working-set peak is the largest one-second sample of the parent cgroup's
+  `memory.current` less `inactive_file`. Cgroup peaks are `memory.peak` (include cache and
+  setup, from the last sample). CPU includes the whole parent cgroup; two saturated CPUs spend
+  about 120 CPU-s/min. OOM kills counted at the parent include descendant kills; a parent
+  count does not by itself identify which limit was reached. Clean means the harness finished
+  with no socket closes, renewal/protocol errors, or short Office typing loops. Compare relay
+  checks to expected fanout as a second check on whether the offered load was served.
+
+### What fits
+
+**80 open documents and 80 concurrent editors, one per document, is the largest clean tested
+point with staged admission limits lifted.** All three windows finished. The stack's cgroup
+peak was **2,226 MiB (2,190–2,227)**, including cache and setup; the relay's own peak was already
+near its 2 GiB limit. This is a lower bound for this fixture, not evidence that the unmodified
+gateway can admit 80 editors. Forty single-editor documents also completed all three windows.
+
+Concentrating editors in **one** document is more expensive than opening more documents:
+
+- **20 concurrent editors** sustained the offered typing load with relay checks spread, below
+  both budgets: **771 MiB (767–796)** cgroup peak and **71.8 CPU-s/min (62.8–77.9)**.
+  This was the largest clean one-document point tested. It fails with product limits on.
+- **30 editors** with checks spread saturated two CPUs and fell behind despite fitting in
+  memory: the gateway processed **82% (77–95%)** of the expected relay checks and the Office
+  typing loops could not keep up.
+- **40 editors** with staged caps lifted saturated two CPUs and ran the relay into its own
+  **2 GiB** cgroup limit in all three runs. The relay disappeared 148–171 seconds into the
+  window; its final container status reported OOM. The enclosing stack peaked at
+  **2,276 MiB (2,236–2,443)** at the last sample. Raising the host RAM budget alone would not
+  fix either failure.
+
+With **product limits** the single-editor DOCX and five-editor DOCX/XLSX/PPTX controls fit.
+At 20 editors (one DOCX or ten DOCX documents with two editors each), the relay-check limiter
+refused checks and sockets closed. Those lower memory figures are not sustainable-load figures.
+Five is the largest clean editor count tested without spreading requests; the exact passing
+product-limit document count is **unproven**. The tests did not locate an absolute maximum
+between adjacent passing and failing points.
+
+**Unproven:** sustained load above 80 open documents (the 100-document attempts lost a load
+browser during setup; the 160-document attempt hit the fixture login limit). The higher
+single-document 80-editor attempt also lost a load browser before sampling. These are not
+server OOMs or capacity measurements. A real CX23, OS and PostgreSQL headroom, many real Office
+browsers, large documents, automatic exports under the cap, and multi-hour sessions remain
+unproven. These numbers do not clear the hosted launch gate.
+
+### Capped comparison results (pre-#224)
+
+Three measured runs per point, with median and min–max range. A clean run must sustain
+load, not just stay under the memory limit. Expected relay checks are the typing fanout from
+[Other findings](#other-findings); control traffic explains values just above 100%.
+None of the measured runs exhausted the **parent** 4 GiB limit.
+
+| Documents × editors per document | Limits | Clean / sampled | Whole-stack working set, MiB | Whole-stack cgroup peak, MiB | Relay cgroup peak, MiB | Stack CPU-s/min | Relay checks (% of expected) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| DOCX 1×1 | product | 3/3 | 689 (687–694) | 717 (716–718) | 476 (473–476) | 1.1 (1.1–1.4) | 102 (102–102) |
+| DOCX 1×5 | product | 3/3 | 767 (722–921) | 791 (735–1153) | 483 (473–594) | 7.9 (7.8–8.4) | 101 (101–101) |
+| PPTX 1×5 | product | 3/3 | 707 (706–763) | 748 (719–771) | 474 (474–486) | 2.8 (2.8–3.0) | 102 (102–102) |
+| XLSX 1×5 | product | 3/3 | 758 (753–764) | 761 (759–768) | 475 (473–477) | 2.9 (2.8–3.2) | 102 (102–102) |
+| DOCX 1×20 | product | 0/3 | 601 (597–601) | 766 (766–780) | 477 (475–477) | 1.2 (1.2–1.6) | 1 (1–1) |
+| DOCX 1×20 | spread | 3/3 | 657 (621–660) | 771 (767–796) | 535 (535–550) | 71.8 (62.8–77.9) | 100 (100–100) |
+| DOCX 1×30 | spread | 0/3 | 804 (688–986) | 847 (786–1107) | 688 (564–857) | 119.9 (119.8–119.9) | 82 (77–95) |
+| DOCX 1×40 | lifted | 0/3 | 2222 (2214–2232) | 2276 (2236–2443) | 2048 (2048–2048) | 119.9 (119.9–120.0) | 45 (43–53) |
+| DOCX 10×2 | product | 0/3 | 847 (829–849) | 885 (861–896) | 724 (714–739) | 6.3 (6.1–7.3) | 29 (29–30) |
+| DOCX 10×2 | spread | 3/3 | 895 (875–904) | 921 (910–966) | 796 (782–796) | 20.0 (19.1–21.9) | 101 (101–101) |
+| DOCX 20×1 | spread | 3/3 | 886 (883–913) | 932 (909–1034) | 803 (781–824) | 18.4 (16.0–19.8) | 101 (101–101) |
+| DOCX 40×1 | lifted | 3/3 | 1472 (1416–1526) | 1529 (1498–1676) | 1387 (1311–1395) | 28.9 (26.4–29.8) | 101 (101–101) |
+| DOCX 80×1 | lifted | 3/3 | 2059 (2053–2069) | 2226 (2190–2227) | 1994 (1992–2004) | 53.3 (49.4–55.4) | 101 (101–101) |
+
+#### Individual capped runs
+
+WS is the peak parent working set. Start is the run start, before warm-up. Refusals and socket
+closes include setup. OOM kills use
+parent cgroup counters at exit where available (including the relay's nested limit), so an
+OOM between the last sample and exit still counts. For the three relay OOMs, rates and peaks
+are over the available samples, not an extrapolation of the full window.
+
+| Profile | Limits | Repeat | Start (UTC) | Seconds sampled | Stack WS / cgroup peak, MiB | Relay cgroup peak, MiB | CPU-s/min | Checks/min | Refused checks | Closed sockets | OOM kills | Outcome |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| DOCX 1×1 | product | 1 | 2026-11-29 16:14:21 | 180 | 687 / 716 | 473 | 1.1 | 368 | 0 | 0 | 0 | clean |
+| DOCX 1×1 | product | 2 | 2026-11-29 17:10:54 | 180 | 694 / 717 | 476 | 1.1 | 368 | 0 | 0 | 0 | clean |
+| DOCX 1×1 | product | 3 | 2026-11-29 18:16:48 | 180 | 689 / 718 | 476 | 1.4 | 368 | 0 | 0 | 0 | clean |
+| DOCX 1×5 | product | 1 | 2026-11-29 13:50:25 | 180 | 921 / 1153 | 594 | 7.8 | 5438 | 0 | 0 | 0 | clean |
+| DOCX 1×5 | product | 2 | 2026-11-29 17:06:17 | 180 | 767 / 791 | 483 | 7.9 | 5438 | 0 | 0 | 0 | clean |
+| DOCX 1×5 | product | 3 | 2026-11-29 18:12:14 | 180 | 722 / 735 | 473 | 8.4 | 5432 | 0 | 0 | 0 | clean |
+| PPTX 1×5 | product | 1 | 2026-11-29 16:23:16 | 180 | 763 / 771 | 474 | 2.8 | 1833 | 0 | 0 | 0 | clean |
+| PPTX 1×5 | product | 2 | 2026-11-29 17:20:04 | 180 | 707 / 748 | 486 | 2.8 | 1831 | 0 | 0 | 0 | clean |
+| PPTX 1×5 | product | 3 | 2026-11-29 18:25:48 | 180 | 706 / 719 | 474 | 3.0 | 1831 | 0 | 0 | 0 | clean |
+| XLSX 1×5 | product | 1 | 2026-11-29 16:18:42 | 180 | 764 / 768 | 477 | 2.9 | 1829 | 0 | 0 | 0 | clean |
+| XLSX 1×5 | product | 2 | 2026-11-29 17:15:24 | 180 | 753 / 759 | 473 | 2.8 | 1829 | 0 | 0 | 0 | clean |
+| XLSX 1×5 | product | 3 | 2026-11-29 18:21:12 | 180 | 758 / 761 | 475 | 3.2 | 1829 | 0 | 0 | 0 | clean |
+| DOCX 1×20 | product | 1 | 2026-11-29 16:27:48 | 180 | 597 / 780 | 477 | 1.2 | 801 | 26 | 26 | 0 | relay-check refusals |
+| DOCX 1×20 | product | 2 | 2026-11-29 17:24:37 | 180 | 601 / 766 | 477 | 1.2 | 824 | 27 | 26 | 0 | relay-check refusals |
+| DOCX 1×20 | product | 3 | 2026-11-29 18:30:22 | 180 | 601 / 766 | 475 | 1.6 | 860 | 26 | 26 | 0 | relay-check refusals |
+| DOCX 1×20 | spread | 1 | 2026-11-29 13:57:10 | 180 | 621 / 796 | 535 | 71.8 | 75724 | 0 | 0 | 0 | clean |
+| DOCX 1×20 | spread | 2 | 2026-11-29 17:01:37 | 180 | 657 / 767 | 550 | 77.9 | 75562 | 0 | 0 | 0 | clean |
+| DOCX 1×20 | spread | 3 | 2026-11-29 18:07:36 | 180 | 660 / 771 | 535 | 62.8 | 75354 | 0 | 0 | 0 | clean |
+| DOCX 1×30 | spread | 1 | 2026-11-29 14:14:26 | 180 | 986 / 1107 | 857 | 119.9 | 129468 | 0 | 0 | 0 | degraded |
+| DOCX 1×30 | spread | 2 | 2026-11-29 16:47:27 | 180 | 804 / 847 | 688 | 119.8 | 137824 | 0 | 0 | 0 | degraded |
+| DOCX 1×30 | spread | 3 | 2026-11-29 17:49:20 | 180 | 688 / 786 | 564 | 119.9 | 158715 | 0 | 0 | 0 | degraded |
+| DOCX 1×40 | lifted | 1 | 2026-11-29 15:54:16 | 148 | 2222 / 2443 | 2048 | 119.9 | 131625 | 0 | 20 | 1 | relay OOM |
+| DOCX 1×40 | lifted | 2 | 2026-11-29 16:42:41 | 147 | 2214 / 2276 | 2048 | 120.0 | 127515 | 0 | 11 | 3 | relay OOM |
+| DOCX 1×40 | lifted | 3 | 2026-11-29 17:44:15 | 170 | 2232 / 2236 | 2048 | 119.9 | 156444 | 0 | 5 | 3 | relay OOM |
+| DOCX 10×2 | product | 1 | 2026-11-29 16:32:25 | 180 | 829 / 885 | 724 | 6.3 | 3104 | 29 | 29 | 0 | relay-check refusals |
+| DOCX 10×2 | product | 2 | 2026-11-29 17:29:14 | 180 | 847 / 896 | 739 | 6.1 | 3236 | 29 | 29 | 0 | relay-check refusals |
+| DOCX 10×2 | product | 3 | 2026-11-29 18:35:13 | 180 | 849 / 861 | 714 | 7.3 | 3175 | 31 | 29 | 0 | relay-check refusals |
+| DOCX 10×2 | spread | 1 | 2026-11-29 14:01:50 | 180 | 875 / 966 | 796 | 19.1 | 10877 | 0 | 0 | 0 | clean |
+| DOCX 10×2 | spread | 2 | 2026-11-29 16:56:58 | 180 | 904 / 921 | 796 | 20.0 | 10873 | 0 | 0 | 0 | clean |
+| DOCX 10×2 | spread | 3 | 2026-11-29 18:02:58 | 180 | 895 / 910 | 782 | 21.9 | 10873 | 0 | 0 | 0 | clean |
+| DOCX 20×1 | spread | 1 | 2026-11-29 14:09:36 | 180 | 883 / 1034 | 824 | 16.0 | 7273 | 0 | 0 | 0 | clean |
+| DOCX 20×1 | spread | 2 | 2026-11-29 16:52:17 | 180 | 913 / 932 | 803 | 18.4 | 7272 | 0 | 0 | 0 | clean |
+| DOCX 20×1 | spread | 3 | 2026-11-29 17:54:09 | 180 | 886 / 909 | 781 | 19.8 | 7272 | 0 | 0 | 0 | clean |
+| DOCX 40×1 | lifted | 1 | 2026-11-29 15:15:31 | 180 | 1526 / 1676 | 1395 | 29.8 | 14526 | 0 | 0 | 0 | clean |
+| DOCX 40×1 | lifted | 2 | 2026-11-29 16:02:52 | 180 | 1472 / 1529 | 1387 | 28.9 | 14527 | 0 | 0 | 0 | clean |
+| DOCX 40×1 | lifted | 3 | 2026-11-29 17:39:18 | 180 | 1416 / 1498 | 1311 | 26.4 | 14524 | 0 | 0 | 0 | clean |
+| DOCX 80×1 | lifted | 1 | 2026-11-29 15:21:21 | 180 | 2059 / 2226 | 2004 | 53.3 | 29033 | 0 | 0 | 0 | clean |
+| DOCX 80×1 | lifted | 2 | 2026-11-29 16:37:07 | 180 | 2053 / 2190 | 1992 | 55.4 | 29032 | 0 | 0 | 0 | clean |
+| DOCX 80×1 | lifted | 3 | 2026-11-29 17:33:52 | 180 | 2069 / 2227 | 1994 | 49.4 | 29034 | 0 | 0 | 0 | clean |
+
+### History-metered spot checks (post-#224)
+
+The same harness and caps on `8fec93a` used the staging gateway's test signing key so KyDrive
+could reserve and account for relay history. Five editors with product limits and twenty
+editors with relay checks spread each finished three of three runs. Both peaked below 800 MiB
+for the full cgroup. These are separate measurements, not evidence that the 30-, 40-, or
+80-editor results carry over to #224. Those profiles on the metered build are **unproven**.
+
+| Documents × editors per document | Limits | Clean / sampled | Whole-stack working set, MiB | Whole-stack cgroup peak, MiB | Relay cgroup peak, MiB | Stack CPU-s/min | Relay checks (% of expected) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| DOCX 1×5 | product | 3/3 | 769 (768–773) | 775 (773–777) | 474 (474–475) | 9.8 (9.7–9.9) | 101 (101–101) |
+| DOCX 1×20 | spread | 3/3 | 659 (659–662) | 773 (768–781) | 530 (530–531) | 65.7 (64.3–65.7) | 100 (100–100) |
+
+| Profile | Limits | Repeat | Start (UTC) | Seconds sampled | Stack WS / cgroup peak, MiB | Relay cgroup peak, MiB | CPU-s/min | Checks/min | Refused checks | Closed sockets | OOM kills | Outcome |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| DOCX 1×5 | product | 1 | 2026-11-29 18:39:58 | 180 | 773 / 777 | 474 | 9.8 | 5432 | 0 | 0 | 0 | clean |
+| DOCX 1×5 | product | 2 | 2026-11-29 18:49:06 | 180 | 768 / 775 | 474 | 9.7 | 5432 | 0 | 0 | 0 | clean |
+| DOCX 1×5 | product | 3 | 2026-11-29 18:58:15 | 180 | 769 / 773 | 475 | 9.9 | 5432 | 0 | 0 | 0 | clean |
+| DOCX 1×20 | spread | 1 | 2026-11-29 18:44:32 | 180 | 659 / 768 | 530 | 64.3 | 74591 | 0 | 0 | 0 | clean |
+| DOCX 1×20 | spread | 2 | 2026-11-29 18:53:41 | 180 | 659 / 773 | 531 | 65.7 | 75367 | 0 | 0 | 0 | clean |
+| DOCX 1×20 | spread | 3 | 2026-11-29 19:02:48 | 180 | 662 / 781 | 530 | 65.7 | 75731 | 0 | 0 | 0 | clean |
