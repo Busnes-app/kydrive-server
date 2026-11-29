@@ -132,16 +132,19 @@ func TestCompletionPastItsBudgetIsResumable(t *testing.T) {
 
 // A noisy org completing many uploads at once holds at most its cap, and a second org's reads,
 // small writes and own completion go on meanwhile. Run with -race at small sizes;
-// KYDRIVE_LOAD_MIB=<size> runs it at that size with the default limits and logs the timings.
+// KYDRIVE_LOAD_MIB=<size> runs it at that size with the default limits, or an org cap of
+// KYDRIVE_LOAD_ORG, and logs the timings.
 func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 	o := multiTenant(t)
 	d, ctx, staging, blobs := o.d, o.ctx, objects.DirTree(t.TempDir()), objects.Dir(o.root)
-	size, uploads := int64(256<<10), 6
+	size, uploads, limits := int64(256<<10), 6, drive.Admission{Cell: 2, Org: 1, Queue: 16, Wait: time.Minute}
 	if mib, _ := strconv.Atoi(os.Getenv("KYDRIVE_LOAD_MIB")); mib > 0 {
-		size, uploads = int64(mib)<<20, 8
-	} else {
-		d.SetAdmission(drive.Admission{Cell: 2, Org: 1, Queue: 16, Wait: time.Minute})
+		size, uploads, limits = int64(mib)<<20, 8, drive.DefaultAdmission
+		if org, _ := strconv.Atoi(os.Getenv("KYDRIVE_LOAD_ORG")); org > 0 {
+			limits.Org = org
+		}
 	}
+	d.SetAdmission(limits)
 	if _, err := o.db.Exec(`UPDATE drive_workspaces SET quota=? WHERE id IN (?,?)`, int64(1)<<40, o.teamA.ID, o.teamB.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -219,14 +222,10 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 	wg.Wait()
 	close(stop)
 	slices.Sort(ops)
-	limit := drive.DefaultAdmission.Org
-	if size == 256<<10 {
-		limit = 1
+	if maxNoisy > limits.Org {
+		t.Fatalf("org A held %d leases at once, cap %d", maxNoisy, limits.Org)
 	}
-	if maxNoisy > limit {
-		t.Fatalf("org A held %d leases at once, cap %d", maxNoisy, limit)
-	}
-	if !quietDone.Before(lastNoisy) {
+	if limits.Org < limits.Cell && !quietDone.Before(lastNoisy) {
 		t.Fatalf("org B's completion waited for all of org A's (B done %v, A done %v)", quietDone.Sub(start), lastNoisy.Sub(start))
 	}
 	t.Logf("org A: %d x %d KiB in %v (max %d leases); org B completion %v; org B read+write p50 %v p99 %v max %v",
