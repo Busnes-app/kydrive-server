@@ -27,18 +27,24 @@ const self = relative(process.cwd(), dirname(fileURLToPath(import.meta.url)));
 const userFacing = /(?:\.(?:html|webmanifest|tsx?|jsx?|mjs|go|hbs|tmpl)|(?:^|\/)manifest\.json)$/;
 const skipped = /\.(?:test|spec)\.|_test\.go$|(?:^|\/)(?:tests?|e2e|__tests__|testdata|node_modules|dist|vendor)\//;
 // Comments are skipped, code never: a block comment (`/*`, `<!--`) is cut out wherever it
-// opens outside a quoted string on its line, across lines until it closes, and the code around
-// it is scanned. Of `//` comments only whole lines are skipped, since an inline `//` may be
-// JSX text. The quote test is a per-line count, so an apostrophe in text keeps a block shut
-// (more flags); a `/*` inside a string after an odd apostrophe can still open one.
+// opens outside a string, across lines until it closes, and the code around it is scanned.
+// Of `//` comments only whole lines are skipped, since an inline `//` may be JSX text; nothing
+// opens after an unquoted `//`. Strings are tracked per line (delimiter and backslash escapes),
+// so an apostrophe in JSX text can mis-pair quotes on its line (usually a block then stays shut).
 const lineComment = /^\s*(?:\/\/|\*(?!\/))/;
-const quoted = prefix => ["'", '"', '`'].some(q => prefix.split(q).length % 2 === 0);
-// A `/*` after an unquoted `//` is inside a line comment (or JSX text) and opens nothing.
-const opens = (line, at) => {
-  const prefix = line.slice(0, at);
-  const slashes = prefix.indexOf('//');
-  return !quoted(prefix) && (slashes < 0 || quoted(prefix.slice(0, slashes)));
-};
+function opener(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+    } else if (c === "'" || c === '"' || c === '`') quote = c;
+    else if (line.startsWith('//', i)) return -1;
+    else if (line.startsWith('/*', i) || line.startsWith('<!--', i)) return i;
+  }
+  return -1;
+}
 function code(line, state) {
   let out = '';
   for (;;) {
@@ -48,11 +54,12 @@ function code(line, state) {
       line = line.slice(end + state.close.length);
       state.close = null;
     }
-    const open = [...line.matchAll(/\/\*|<!--/g)].find(match => opens(line, match.index));
-    if (!open) return out + line;
-    out += `${line.slice(0, open.index)} `;
-    state.close = open[0] === '/*' ? '*/' : '-->';
-    line = line.slice(open.index + open[0].length);
+    const at = opener(line);
+    if (at < 0) return out + line;
+    const token = line.startsWith('/*', at) ? '/*' : '<!--';
+    out += `${line.slice(0, at)} `;
+    state.close = token === '/*' ? '*/' : '-->';
+    line = line.slice(at + token.length);
   }
 }
 const files = execFileSync('git', ['ls-files', '-z', '--', ...dirs], { encoding: 'utf8' }).split('\0')
