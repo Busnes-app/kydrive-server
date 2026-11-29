@@ -99,11 +99,13 @@ Own drive schema and domain operations over the application's database and blob 
 - `replay.go` (schema 38, vault spec "After a capsule restore"): `vaultWritable` refuses with
   `vault.ErrRestored` every write to a vault the restore reset marked: `CommitVaultRecord`,
   edit `CheckVaultAccess`, editable `vaultDocumentScope` (versions, uploads, deletions, editor
-  binding) and `checkVaultRelay`. `ReplayVault` accepts only a restored vault and only from a
-  member as the restored log stands. Records must extend the log in order under
-  `vault.VerifyRecord`, with the signer's pinned key from the request or the enrolled key. The
-  head must stay the caller's as a member, under a witness checkpoint issued after the reset
-  that names the replayed head. One conditional update clears the mark
+  binding) and `checkVaultRelay`. `ReplayVault` accepts batches only for a restored vault,
+  from a member of the batch's starting state or one of its records. A batch starts after
+  `restored_seq` (the snapshot's records are never rewritten), replaces staged records from
+  there, and extends the log under `vault.VerifyRecord`, with the signer's pinned key from the
+  request or the enrolled key. A witness checkpoint issued after the reset bounds it: ending
+  below its sequence it is staged and the vault stays restored, and ending at its sequence it
+  must be its head, which clears the mark in one conditional update
   (`TestVaultReplayAfterRestore`).
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement

@@ -70,16 +70,17 @@ func TestSessionReplay(t *testing.T) {
 	records = append(records, remove)
 	latest := open()
 
-	in, err := mgr.Replay(restored)
-	if err != nil {
-		t.Fatal(err)
+	batches, err := mgr.Replay(restored)
+	if err != nil || len(batches) != 1 {
+		t.Fatal(len(batches), err)
 	}
+	in := batches[0]
 	if len(in.Records) != 1 || in.Records[0].Link() != remove.Link() || in.Checkpoint.Head != latest ||
 		len(in.Keys) != 1 || in.Keys[0].Fingerprint() != mgrID.PublicKey().Fingerprint() {
 		t.Fatalf("replay %+v", in)
 	}
-	if in, err = mgr.Replay(latest); err != nil || len(in.Records) != 0 {
-		t.Fatal("a server at the device's head has nothing to replay", err)
+	if batches, err = mgr.Replay(latest); err != nil || len(batches) != 1 || len(batches[0].Records) != 0 {
+		t.Fatal("a server at the device's head has only the empty confirming call", err)
 	}
 	forked := restored
 	forked.Hash = latest.Hash

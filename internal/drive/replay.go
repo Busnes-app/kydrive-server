@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -11,9 +12,10 @@ import (
 )
 
 // Schema 39 (vault spec, "After a capsule restore"): the restore reset marks every vault
-// restored, with the reset's time in Unix milliseconds. A restored vault takes no write until
-// a member replays the records it lost.
-const vaultRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN restored BIGINT NOT NULL DEFAULT 0;`
+// restored, with the reset's time in Unix milliseconds and the snapshot's head sequence. A
+// restored vault takes no write until a member replays the records it lost.
+const vaultRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN restored BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_vaults ADD COLUMN restored_seq BIGINT NOT NULL DEFAULT 0;`
 
 // vaultWritable refuses a write to a restored vault.
 func vaultWritable(ctx context.Context, q queryer, org, id string) error {
@@ -33,26 +35,30 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 	return 0, nil
 }
 
-// ReplayVault appends the records a member's device held past a restored vault's head and
-// clears the restored mark. Every record must extend the log in order, signed by a member as
-// the log stood before it under the key that state pins, and the witness must vouch for the
-// head the replay ends at, in a checkpoint issued after the restore: a replay that drops or
-// forks a later record is refused.
-func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Replay, witness *hybridsig.PublicKey, clock func() time.Time) (vault.Head, error) {
+// ReplayVault takes back the records a member's device held past a restored vault's head,
+// in batches. Each batch starts after the snapshot's records, at or below the head, and
+// replaces any staged record from there: staged records were never writable state. Every
+// record must extend the log in order, signed by a member as the log stood before it under
+// the key that state pins. The caller must be a member somewhere in the batch's states. A
+// witness checkpoint issued after the restore bounds the batch: it may end below the witness's
+// head, and the vault stays restored; ending at its sequence it must be its head, which clears
+// the mark. So a replay that drops or forks a later record never makes the vault writable.
+func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Replay, witness *hybridsig.PublicKey, clock func() time.Time) (vault.Head, bool, error) {
 	var head vault.Head
+	var still bool
 	if len(in.Records) > vault.MaxReplay || len(in.Keys) > vault.MaxReplay {
-		return head, vault.ErrInvalid
+		return head, false, vault.ErrInvalid
 	}
 	keys := make(map[string]*hybridsig.PublicKey, len(in.Keys))
 	for _, k := range in.Keys {
 		signer, err := hybridsig.ParsePublicKey(k.Signing)
 		if err != nil {
-			return head, vault.ErrInvalid
+			return head, false, vault.ErrInvalid
 		}
 		keys[k.Fingerprint()] = signer
 	}
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		head = vault.Head{}
+		head, still = vault.Head{}, false
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
 			return err
@@ -61,19 +67,22 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		if err != nil {
 			return err
 		}
-		// A member as the restored log stands, as on every other vault route; the replayed
-		// state must keep them a member too.
-		if _, ok := last.State.Member(user); !ok {
-			return vault.ErrMissing
-		}
-		restored, err := vaultRestored(ctx, tx, org, id)
-		if err != vault.ErrRestored {
-			if err == nil {
-				err = vault.ErrConflict // only a restored vault replays
-			}
+		var restored, snapshot int64
+		if err := tx.QueryRowContext(ctx, `SELECT restored,restored_seq FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&restored, &snapshot); err != nil {
 			return err
 		}
 		before := last
+		if len(in.Records) > 0 && in.Records[0].Sequence != current.Sequence+1 {
+			from := in.Records[0].Sequence
+			if from <= snapshot || from > current.Sequence {
+				return vault.ErrConflict // the snapshot's own records are never rewritten
+			}
+			if before, err = vaultRecordAt(ctx, tx, org, id, from-1); err != nil {
+				return err
+			}
+		}
+		base := before
+		_, member := before.State.Member(user)
 		for _, record := range in.Records {
 			if record.Org != org || record.Vault != id {
 				return vault.ErrInvalid
@@ -96,17 +105,38 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			if err := vault.VerifyRecord(&before, record, signer); err != nil {
 				return err
 			}
+			if _, ok := record.State.Member(user); ok {
+				member = true
+			}
 			before = record
 		}
-		if _, ok := before.State.Member(user); !ok {
+		if !member {
 			return vault.ErrMissing
+		}
+		if restored == 0 {
+			return vault.ErrConflict // only a restored vault replays
 		}
 		head = vault.Head{Log: current.Log, Sequence: before.Sequence, Hash: before.Link().Hash()}
 		// A checkpoint from before the restore cannot say which head is newest now.
-		if in.Checkpoint.IssuedMS <= restored || vault.VerifyCheckpoint(witness, in.Checkpoint, head, clock()) != nil {
+		cp := in.Checkpoint
+		if cp.IssuedMS <= restored || vault.VerifyCheckpoint(witness, cp, cp.Head, clock()) != nil || cp.Head.Log != head.Log ||
+			head.Sequence > cp.Head.Sequence || head.Sequence == cp.Head.Sequence && head != cp.Head {
 			return vault.ErrConflict
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=?,restored=0 WHERE org_id=? AND id=? AND sequence=? AND hash=? AND restored<>0`, head.Sequence, head.Hash, org, id, current.Sequence, current.Hash)
+		still = head != cp.Head
+		if still && len(in.Records) == 0 {
+			return vault.ErrConflict // nothing to stage, and not the witness's head
+		}
+		if len(in.Records) > 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>=?`, org, id, in.Records[0].Sequence); err != nil {
+				return err
+			}
+		}
+		left := restored
+		if !still {
+			left = 0
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=?,restored=? WHERE org_id=? AND id=? AND sequence=? AND hash=? AND restored=?`, head.Sequence, head.Hash, left, org, id, current.Sequence, current.Hash, restored)
 		if err != nil {
 			return err
 		}
@@ -116,14 +146,14 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			}
 			return err
 		}
-		prev := last
+		prevState := base
 		for _, record := range in.Records {
 			data, err := json.Marshal(record)
 			if err != nil {
 				return err
 			}
 			var recipient *string
-			if prev.State.Generation != record.State.Generation {
+			if prevState.State.Generation != record.State.Generation {
 				recipient = &record.State.Recipient
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient) VALUES(?,?,?,?,?)`, org, id, record.Sequence, string(data), recipient); err != nil {
@@ -132,9 +162,24 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				}
 				return err
 			}
-			prev = record
+			prevState = record
 		}
 		return event(WithOrg(ctx, org), tx, user, "vault.replay", id)
 	})
-	return head, err
+	return head, still, err
+}
+
+// vaultRecordAt is the vault's record with that sequence.
+func vaultRecordAt(ctx context.Context, q queryer, org, id string, sequence int64) (vault.Record, error) {
+	var record vault.Record
+	var data []byte
+	err := q.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=?`, org, id, sequence).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return record, vault.ErrConflict
+	}
+	if err != nil {
+		return record, err
+	}
+	err = json.Unmarshal(data, &record)
+	return record, err
 }

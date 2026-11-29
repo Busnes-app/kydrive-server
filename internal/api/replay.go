@@ -14,10 +14,14 @@ func (s *Server) replayVault(w http.ResponseWriter, r *http.Request, user string
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	head, err := s.store.Drive().ReplayVault(r.Context(), user, id, in, s.config.Vault.Witness, s.now)
+	head, restored, err := s.store.Drive().ReplayVault(r.Context(), user, id, in, s.config.Vault.Witness, s.now)
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, head)
+	// restored: a staged batch below the witness's head; send the next one.
+	s.writeJSON(w, http.StatusOK, struct {
+		vault.Head
+		Restored bool `json:"restored"`
+	}{head, restored})
 }

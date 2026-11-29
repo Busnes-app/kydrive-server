@@ -42,24 +42,30 @@ checks the pins independently and creates and opens each age wrap locally.
 
 ### After a capsule restore
 
-The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time).
+The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time,
+`restored_seq` the snapshot's head).
 A restored vault can still be read, but it refuses every write until a member replays it:
 records, versions, uploads, deletions, editor binding and relay checks all answer 409
 `Vault restored from a backup; replay its log`.
 
 - `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
-  the server's head, the signing keys their pins name, and a witness checkpoint of the head
-  they end at. `Session.Replay(serverHead)` in `pkg/vaultclient` builds it from the vault the
-  device has open. Forward the records to the witness first, so the checkpoint names the
-  device's head.
-- The server accepts a replay only for a restored vault and only from a member as the
-  restored log stands. Each record must extend the log in order, signed by a manager as the
-  log stood before it under the key that state pins (`vault.VerifyRecord`). Each record's state,
-  its generation's recipient, `previous` and `name_index`, is covered by its hash. The
-  checkpoint must be issued after the restore and name exactly the replayed head, so a replay
-  that drops or forks a later `remove` is refused and the removal stays applied. An empty
-  replay clears the mark only when the witness names the restored head. The normal commit's
-  target-key checks do not apply.
+  the server's head (at most 256 per call), the signing keys their pins name, and a witness
+  checkpoint. `Session.Replay(serverHead)` in `pkg/vaultclient` builds the batches from the
+  vault the device has open; send them in order. Forward the records to the witness first, so
+  the checkpoint names the device's head. The answer is the head plus `restored`: true while
+  the vault still waits for the next batch.
+- The server accepts a replay only for a restored vault. Each record must extend the log in
+  order, signed by a manager as the log stood before it under the key that state pins
+  (`vault.VerifyRecord`). The caller must be a member in the batch's starting state or in one
+  of its records. Each record's state, its generation's recipient, `previous` and
+  `name_index`, is covered by its hash.
+- The checkpoint must be issued after the restore. A batch may end below its sequence: the
+  records are staged and the vault stays read-only. A batch ending at its sequence must end at
+  exactly its head, which clears the mark. A batch may start anywhere after the snapshot's own
+  records and replaces the staged records from there, so a staged fork never blocks the true
+  records. A replay that drops or forks a later `remove` never makes the vault writable, and
+  the removal stays applied. An empty replay clears the mark only when the witness names the
+  current head. The normal commit's target-key checks do not apply.
 - If no device holds the later records, the vault stays read-only: there is no re-baseline.
   Recovery-chain records written after the snapshot are not replayed; a member who replaced
   their key since commits the same `replace` record again.
