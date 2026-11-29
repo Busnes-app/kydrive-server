@@ -701,7 +701,7 @@ func TestVaultTransitionsAreMetered(t *testing.T) {
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_nonces`); n != 3 {
 		t.Fatalf("%d nonces stored, want 3: a refused statement stores nothing", n)
 	}
-	if n := v.count(`SELECT items FROM drive_vault_usage WHERE user_id=''`); n != 2+3*3 {
+	if n := v.count(`SELECT items FROM drive_vault_usage WHERE pool='' AND user_id=''`); n != 2+3*3 {
 		t.Fatalf("charged %d rows, want 11", n)
 	}
 	// The editor's statements spent the hourly rate and the whole allowance: the removal commits.

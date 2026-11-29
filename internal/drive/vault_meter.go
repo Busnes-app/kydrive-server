@@ -18,12 +18,14 @@ import (
 // compaction exists (the 2026-11-29 section of the E2E vault design). An org's charges touch
 // only its own rows, so one org at its limit neither slows nor refuses another; a member's
 // share keeps one member from spending the whole org's allowance.
-const vaultMeterSchema = `CREATE TABLE drive_vault_usage(org_id TEXT NOT NULL REFERENCES drive_orgs(id),user_id TEXT NOT NULL DEFAULT '',items BIGINT NOT NULL DEFAULT 0,bytes BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(org_id,user_id));
+const vaultMeterSchema = `CREATE TABLE drive_vault_usage(org_id TEXT NOT NULL REFERENCES drive_orgs(id),pool TEXT NOT NULL DEFAULT '',user_id TEXT NOT NULL DEFAULT '',items BIGINT NOT NULL DEFAULT 0,bytes BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(org_id,pool,user_id));
 CREATE TABLE drive_vault_rates(org_id TEXT NOT NULL,vault_id TEXT NOT NULL,kind TEXT NOT NULL,since BIGINT NOT NULL,n BIGINT NOT NULL,PRIMARY KEY(org_id,vault_id,kind),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE);`
 
-// VaultMeter is an org's lifetime vault metadata allowance (the row with user ” in
-// drive_vault_usage), each member's share of it, and each vault's hourly rates.
+// VaultMeter is an org's lifetime vault metadata allowance (the drive_vault_usage row with an
+// empty user), each member's share of it, and each vault's hourly rates. Key maintenance has
+// its own allowance of the same size (pool "keys"), so it never spends what ordinary writes
+// need; revocations are recorded (pool "revocations") and never refused.
 type VaultMeter struct {
 	Items, Bytes          int64 // per org
 	UserItems, UserBytes  int64 // per member
@@ -40,9 +42,9 @@ func (s *Store) SetVaultMeter(m VaultMeter) { s.meter = m }
 
 // Kinds of vault write. Only managers sign membership records, so editors' statements and
 // bindings cannot spend the rate a removal needs. A revocation (a removal or a demotion) is
-// charged but never refused, so spent limits cannot keep a member in; key maintenance (rotate,
-// rekey) keeps the hourly rate but not the allowances, so a spent allowance cannot stop a
-// manager re-keying a vault.
+// recorded but never refused, so spent limits cannot keep a member in; key maintenance (rotate,
+// rekey) draws on its own allowance, so a spent ordinary allowance cannot stop a manager
+// re-keying a vault, and re-keying cannot spend other members' ordinary allowance.
 const (
 	vaultTransition = "transition" // tree statements (create, move, trash, restore, purge)
 	vaultMembership = "membership" // membership records that add or raise
@@ -87,16 +89,23 @@ func (s *Store) chargeVault(ctx context.Context, tx *sql.Tx, org, vault, user, k
 	if n > limit && kind != vaultRevocation {
 		return fmt.Errorf("%w: too many vault %ss this hour", ErrQuota, kind)
 	}
+	pool := ""
+	switch kind {
+	case vaultKeys:
+		pool = "keys"
+	case vaultRevocation:
+		pool = "revocations"
+	}
 	for _, share := range []struct {
 		user         string
 		items, bytes int64
 	}{{"", s.meter.Items, s.meter.Bytes}, {user, s.meter.UserItems, s.meter.UserBytes}} {
 		var used, size int64
-		if err := tx.QueryRowContext(ctx, `INSERT INTO drive_vault_usage(org_id,user_id,items,bytes) VALUES(?1,?2,?3,?4)
- ON CONFLICT(org_id,user_id) DO UPDATE SET items=drive_vault_usage.items+?3,bytes=drive_vault_usage.bytes+?4 RETURNING items,bytes`, org, share.user, items, bytes).Scan(&used, &size); err != nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO drive_vault_usage(org_id,pool,user_id,items,bytes) VALUES(?1,?2,?3,?4,?5)
+ ON CONFLICT(org_id,pool,user_id) DO UPDATE SET items=drive_vault_usage.items+?4,bytes=drive_vault_usage.bytes+?5 RETURNING items,bytes`, org, pool, share.user, items, bytes).Scan(&used, &size); err != nil {
 			return err
 		}
-		if (used > share.items || size > share.bytes) && kind != vaultRevocation && kind != vaultKeys {
+		if (used > share.items || size > share.bytes) && kind != vaultRevocation {
 			return fmt.Errorf("%w: vault metadata allowance used", ErrQuota)
 		}
 	}

@@ -434,8 +434,9 @@ owner and is not built.
   Past either, the write is refused (`ErrQuota`, 413) and stores nothing. A revocation (a
   `remove`, or a `role` change that lowers a role) is charged but never refused: a spent
   allowance must never keep a member in. Removals are bounded by the adds before them, and
-  demotions by the promotions. Key maintenance (`rotate`, `rekey`) skips the allowances but
-  keeps the hourly rate, so a spent allowance never stops a manager re-keying a vault. An org's
+  demotions by the promotions; they are recorded apart and spend no allowance. Key maintenance
+  (`rotate`, `rekey`) draws on its own allowance of the same size, so a spent ordinary
+  allowance never stops a manager re-keying a vault and re-keying never spends other members'. An org's
   charges touch only its own rows, so an org at its allowance does not slow or refuse another
   (`TestVaultMeterIsPerOrg`). Rows written before schema 39 are not back-charged. Nothing is
   refunded, so the allowance is a lifetime one until compaction releases rows.

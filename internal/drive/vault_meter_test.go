@@ -48,7 +48,7 @@ func TestVaultMeterIsPerOrg(t *testing.T) {
 		slowest = max(slowest, took)
 	}
 	var itemsA, itemsB int64
-	if err := o.db.QueryRow(`SELECT (SELECT items FROM drive_vault_usage WHERE org_id='org-a' AND user_id=''),(SELECT items FROM drive_vault_usage WHERE org_id='org-b' AND user_id='')`).Scan(&itemsA, &itemsB); err != nil {
+	if err := o.db.QueryRow(`SELECT (SELECT items FROM drive_vault_usage WHERE org_id='org-a' AND pool='' AND user_id=''),(SELECT items FROM drive_vault_usage WHERE org_id='org-b' AND pool='' AND user_id='')`).Scan(&itemsA, &itemsB); err != nil {
 		t.Fatal(err)
 	}
 	if itemsA != 20 || itemsB != 20 {
@@ -128,6 +128,37 @@ func TestVaultMeterCapsAMember(t *testing.T) {
 	for _, kind := range []string{"keys", "revocation"} {
 		if err := charge("a1", kind); err != nil {
 			t.Fatalf("%s with the allowance spent: %v", kind, err)
+		}
+	}
+}
+
+// Key maintenance has its own allowance: a member re-keying past their share is refused, and
+// re-keying never spends the allowance other members' ordinary writes use. Revocations always
+// commit and spend neither.
+func TestVaultKeyMaintenanceHasItsOwnAllowance(t *testing.T) {
+	o := multiTenant(t)
+	o.d.SetVaultMeter(drive.VaultMeter{Items: 10, Bytes: 1 << 20, UserItems: 6, UserBytes: 1 << 20, Transitions: 1000, Bindings: 1000})
+	id := uuid.NewString()
+	if _, err := o.db.Exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES('org-a',?,?,1,'hash')`, id, id); err != nil {
+		t.Fatal(err)
+	}
+	charge := func(user, kind string) error { return drive.ChargeVault(o.ctx, o.d, "org-a", id, user, kind, 2, 10) }
+	for i := range 3 {
+		if err := charge("a1", "keys"); err != nil {
+			t.Fatalf("a1 re-key %d: %v", i+1, err)
+		}
+	}
+	if err := charge("a1", "keys"); !errors.Is(err, drive.ErrQuota) {
+		t.Fatalf("a1 re-keying past their share: %v, want ErrQuota", err)
+	}
+	for range 10 {
+		if err := charge("a1", "revocation"); err != nil {
+			t.Fatalf("revocation: %v", err)
+		}
+	}
+	for i := range 3 {
+		if err := charge("a2", "transition"); err != nil {
+			t.Fatalf("a2 write %d after a1's re-keying and revocations: %v", i+1, err)
 		}
 	}
 }

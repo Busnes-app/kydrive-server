@@ -103,8 +103,10 @@ Own drive schema and domain operations over the application's database and blob 
   kind (`drive_vault_rates`: statements, membership records and bindings counted apart).
   `VaultMeter` sets the limits (`DefaultVaultMeter`); past one the write is `ErrQuota` and
   rolls back. A revocation record (`remove`, or a `role` that lowers one) is charged but never
-  refused, so spent limits cannot keep a member in; `rotate` and `rekey` keep the hourly rate
-  but skip the allowances (`TestVaultMeterCapsAMember`). A new vault metadata write charges here too. Compaction
+  refused, so spent limits cannot keep a member in; `rotate` and `rekey` draw on their own
+  allowance (`pool` "keys"), and revocations are recorded in pool "revocations", so neither
+  spends the ordinary allowance (`TestVaultMeterCapsAMember`,
+  `TestVaultKeyMaintenanceHasItsOwnAllowance`). A new vault metadata write charges here too. Compaction
   is designed, not built (`2026-11-22-e2e-vault-design.md`, "Metadata metering and
   compaction").
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
