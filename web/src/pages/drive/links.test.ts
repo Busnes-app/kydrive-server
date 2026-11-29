@@ -4,10 +4,10 @@ import { openPendingLink, opensLinkInEditor, takeLinkFromURL } from './links';
 afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); history.replaceState(null, '', '/'); });
 
 describe('organisation links', () => {
-  it('sends only editor files to the editor', () => {
+  it('sends only whiteboards to the editor; Office files download (D10)', () => {
     const item = (kind: 'file' | 'folder', name: string) => ({ kind, id: 'f1', workspace: 'w1', workspace_name: 'Ann', parent: '', name, role: 'reader' });
-    expect(opensLinkInEditor(item('file', 'notes.docx'))).toBe(true);
-    for (const name of ['report.pdf', 'site-survey.bin', 'photo.jpg']) expect(opensLinkInEditor(item('file', name))).toBe(false);
+    expect(opensLinkInEditor(item('file', 'sketch.excalidraw'))).toBe(true);
+    for (const name of ['notes.docx', 'report.pdf', 'site-survey.bin', 'photo.jpg']) expect(opensLinkInEditor(item('file', name))).toBe(false);
     expect(opensLinkInEditor(item('folder', 'Plans'))).toBe(false);
   });
 

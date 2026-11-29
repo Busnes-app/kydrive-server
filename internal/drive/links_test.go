@@ -111,28 +111,3 @@ func TestOrganisationLinks(t *testing.T) {
 		t.Fatalf("service token opened a link: %v", err)
 	}
 }
-
-// A link's editor rights end an open editor when the link is revoked.
-func TestLinkRevocationRevokesEditor(t *testing.T) {
-	st, w, blobs := fixture(t)
-	d, ctx := st.Drive(), context.Background()
-	managers(t, d, w)
-	tr := layout(t, d, w, blobs)
-	link, token, err := d.CreateLink(ctx, "worker", "file", tr.inA.ID, "editor", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.OpenLink(ctx, "stranger", token); err != nil {
-		t.Fatal(err)
-	}
-	e, err := d.EditorSession(ctx, "stranger", tr.inA.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = d.RevokeLink(ctx, "worker", link.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PendingRevocations(ctx); err != nil || !revoked(t, d, e.ID) {
-		t.Fatalf("editor kept after the link was revoked: %v", err)
-	}
-}

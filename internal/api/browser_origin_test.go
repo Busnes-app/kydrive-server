@@ -15,12 +15,10 @@ import (
 const evilOrigin = "https://evil.example"
 
 // No response ever grants "*" or a foreign origin; routes reflect only the app's own origin.
-// Euro-Office and Excalidraw routes included.
+// Excalidraw routes included.
 func TestCORSNeverGrantsAnotherOrigin(t *testing.T) {
 	srv, _, cfg := setupTestServer(t)
 	routes := []struct{ method, path string }{
-		{"GET", "/editor.html"}, {"GET", "/editor-bootstrap.js"}, {"POST", "/api/editor/callback"},
-		{"GET", "/api/editor/download/x"}, {"GET", "/api/editor/convert/x"},
 		{"GET", "/excalidraw/fonts/Xiaolai/x.woff2"}, {"GET", "/whiteboard.html"},
 		{"GET", "/api/drive/workspaces"}, {"OPTIONS", "/api/devices"}, {"POST", "/api/devices/approve"},
 		{"GET", "/"}, {"GET", "/healthz"},

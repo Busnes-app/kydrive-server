@@ -20,9 +20,9 @@ func rank(ctx context.Context, d *drive.Store, user, workspace string) int {
 }
 
 // Pins every rule of the access definition so it can be refactored (and later extended) without
-// drifting: authorize, the role Workspaces reports, and what PendingRevocations keeps.
+// drifting: authorize and the role Workspaces reports.
 func TestAccessDefinitionPinsCurrentRules(t *testing.T) {
-	st, w, root := fixture(t)
+	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	for _, u := range []*store.User{
 		{ID: "reader", Username: "reader", Email: "reader@local.test", Role: "user", Status: "active", SSOProvider: "scim"},
@@ -115,36 +115,5 @@ func TestAccessDefinitionPinsCurrentRules(t *testing.T) {
 	}
 	if got := roles(scoped, "worker", false); got != "shared:Organization:editor " {
 		t.Errorf("scoped Workspaces = %q", got)
-	}
-
-	// PendingRevocations keeps a read-only session on a reader grant and an editable one on an
-	// editor grant, and revokes each once that grant no longer covers it.
-	f, err := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "pinned.docx"}, blob(t, root, "x"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	editing, err := d.EditorSession(ctx, "worker", f.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	viewing, err := d.EditorSession(ctx, "reader", f.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PendingRevocations(ctx); err != nil || revoked(t, d, editing.ID) || revoked(t, d, viewing.ID) {
-		t.Fatalf("live sessions revoked: %v", err)
-	}
-	// Worker drops to reader (team removed): editing must go, viewing must stay.
-	if err = st.Groups().ReplaceGroup(ctx, &store.Group{ID: "team", DisplayName: "Team", ExternalID: "external-team", Members: []string{"gone"}}, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PendingRevocations(ctx); err != nil || !revoked(t, d, editing.ID) || revoked(t, d, viewing.ID) {
-		t.Fatalf("editing revoked=%v viewing revoked=%v err=%v", revoked(t, d, editing.ID), revoked(t, d, viewing.ID), err)
-	}
-	if err = d.Grant(ctx, "admin", w.ID, "readers", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PendingRevocations(ctx); err != nil || !revoked(t, d, viewing.ID) {
-		t.Fatalf("viewing kept without any grant: %v", err)
 	}
 }

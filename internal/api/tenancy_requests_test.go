@@ -4,13 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
-	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/google/uuid"
 )
 
@@ -38,7 +35,6 @@ func requireStatus(t *testing.T, w *httptest.ResponseRecorder, status int) {
 // Exercise valid, typed IDs in bodies, queries and compound paths. Keep A's
 // authorized source or destination fixed when the other operand belongs to B.
 func TestCrossOrgDriveRequests(t *testing.T) {
-	editorFixture(t)
 	m := setupMultiServer(t)
 	a, b := m.ids["org-a"], m.ids["org-b"]
 	aw := "/api/drive/workspaces/" + a["workspace"]
@@ -70,8 +66,8 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 	cases := []request{
 		{"POST", "/api/drive/workspaces/ID/folders", `{"name":"new"}`, b["workspace"]},
 		{"POST", aw + "/folders", `{"name":"new","parent":"ID"}`, b["folder"]},
-		{"POST", aw + "/documents", `{"name":"new","kind":"document","parent":"ID"}`, b["folder"]},
-		{"POST", "/api/drive/workspaces/ID/documents", `{"name":"new","kind":"document"}`, b["workspace"]},
+		{"POST", aw + "/documents", `{"name":"new","kind":"whiteboard","parent":"ID"}`, b["folder"]},
+		{"POST", "/api/drive/workspaces/ID/documents", `{"name":"new","kind":"whiteboard"}`, b["workspace"]},
 		{"POST", "/api/drive/workspaces/ID/uploads?name=new.txt&revision=0", "contents", b["workspace"]},
 		{"POST", aw + "/uploads?name=new.txt&parent=ID&revision=0", "contents", b["folder"]},
 		{"POST", aw + "/uploads?name=plan.txt&file=ID&revision=2", "contents", b["file"]},
@@ -97,7 +93,6 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 		{"PUT", af + "/shares", `{"principal_kind":"user","principal_id":"ID","role":"reader"}`, "b2"},
 		{"PUT", af + "/shares", `{"principal_kind":"group","principal_id":"ID","role":"reader"}`, b["group"]},
 		{"POST", "/api/drive/links/open", `{"token":"ID"}`, b["linkToken"]},
-		{"POST", "/api/drive/files/ID/editor", "{}", b["file"]},
 	}
 	for _, kind := range []string{"file", "folder"} {
 		path := "/api/drive/" + kind + "s/ID/"
@@ -178,44 +173,6 @@ func TestCrossOrgResumableUpload(t *testing.T) {
 	requireStatus(t, got, 200)
 	if got.Body.String() != "onetwo" {
 		t.Fatal("staged bytes changed")
-	}
-}
-
-func TestCrossOrgKyPostView(t *testing.T) {
-	signer, origin := editorFixture(t)
-	m := setupMultiServer(t)
-	d := m.st.Drive()
-	peer := drive.WithPeer(t.Context(), drive.Peer{SwitchDefault: true, Live: func() bool { return true }, Pairing: "test-pairing"})
-	token, copy, err := d.IssueViewTicket(peer, "b1", "report.docx", int64(len(viewDocx)), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := objects.Dir(filepath.Join(m.cfg.Database.DataDir, "view"))
-	if err := d.StoreViewCopy(peer, root, copy, token, strings.NewReader(viewDocx)); err != nil {
-		t.Fatal(err)
-	}
-	const base = "/api/drive/view-copies/"
-	before := m.orgBState(t)
-	for _, tc := range []struct {
-		action string
-		status int
-	}{{"editor", 404}, {"close", 204}} {
-		compareMissing(t, copy.ID, tc.status, func(id string) *httptest.ResponseRecorder { return m.call("a1", "", "POST", base+id+"/"+tc.action) })
-	}
-	compareMissing(t, copy.ID, 401, func(id string) *httptest.ResponseRecorder { return m.call("a1", "", "GET", "/api/editor/view/"+id) })
-	if m.orgBState(t) != before {
-		t.Fatal("viewing copy changed")
-	}
-	requireStatus(t, m.call("b1", "", "POST", base+copy.ID+"/editor"), 200)
-	path := "/api/editor/view/" + copy.ID
-	signature, err := signer.Sign(map[string]any{"payload": map[string]string{"url": origin + path}, "exp": time.Now().Add(time.Minute).Unix()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	content := send(t, m.srv, "GET", path, "", nil, signature)
-	requireStatus(t, content, 200)
-	if content.Body.String() != viewDocx {
-		t.Fatal("viewing copy contents changed")
 	}
 }
 

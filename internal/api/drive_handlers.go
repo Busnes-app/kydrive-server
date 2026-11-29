@@ -30,13 +30,6 @@ func (s *Server) driveRoutes() {
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/directory", s.requireAuthenticated(s.driveWorkspaceDirectory))
-	s.mux.HandleFunc("GET /editor.html", s.requireAuthenticated(s.editorPage))
-	s.mux.HandleFunc("GET /editor-bootstrap.js", s.editorScript)
-	s.mux.HandleFunc("GET /view.html", s.requireAuthenticated(s.viewPage))
-	s.mux.HandleFunc("GET /view-bootstrap.js", s.viewScript)
-	s.mux.HandleFunc("POST /api/drive/view-copies/{id}/editor", s.requireAuthenticated(s.viewEditor))
-	s.mux.HandleFunc("POST /api/drive/view-copies/{id}/close", s.requireAuthenticated(s.viewClose))
-	s.mux.HandleFunc("GET /api/editor/view/{id}", s.viewDownload)
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.requireStepUp(s.driveCreateToken)))
 	s.mux.HandleFunc("DELETE /api/drive/tokens/{id}", s.requireAuthenticated(s.driveRevokeToken))
 	s.mux.HandleFunc("POST /api/drive/personal-workspace", s.requireAuthenticated(s.drivePersonalWorkspace))
@@ -85,10 +78,6 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("PUT /api/drive/workspaces/{id}/retention", s.singleTenantAdmin(s.driveRetention))
 	s.mux.HandleFunc("GET /api/drive/trash-retention", s.platformAdmin(s.driveTrashRetention))
 	s.mux.HandleFunc("PUT /api/drive/trash-retention", s.platformAdmin(s.driveTrashRetention))
-	s.mux.HandleFunc("POST /api/drive/files/{id}/editor", s.requireAuthenticated(s.driveEditor))
-	// Only editor-scoped credentials reach these routes; browser sessions grant no access here.
-	s.mux.HandleFunc("GET /api/editor/download/{id}", s.editorDownload)
-	s.mux.HandleFunc("POST /api/editor/callback", s.editorCallback)
 	s.mux.HandleFunc("GET /livez", s.handleLivez)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -231,10 +220,6 @@ func (s *Server) driveGrant(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
-		s.driveError(w, err)
-		return
-	}
 	s.writeJSON(w, 200, map[string]bool{"applied": true})
 }
 func (s *Server) driveQuota(w http.ResponseWriter, r *http.Request) {
@@ -352,10 +337,6 @@ func (s *Server) discardBlob(id string) {
 		log.Printf("discard blob %s: %v", id, err)
 	}
 }
-
-// editorConfigLifetime bounds the signed editor configuration, which Euro-Office checks when the
-// editor opens; the session row outlives it.
-const editorConfigLifetime = 10 * time.Minute
 
 func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	s.answerAfterBody(w)
@@ -534,10 +515,6 @@ func (s *Server) driveTrash(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
-		s.driveError(w, err)
-		return
-	}
 	s.writeJSON(w, 200, map[string]bool{"applied": true})
 }
 func (s *Server) driveRestore(w http.ResponseWriter, r *http.Request) {
@@ -560,149 +537,6 @@ func (s *Server) driveRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, 201, out)
-}
-func (s *Server) driveEditor(w http.ResponseWriter, r *http.Request) {
-	if s.editor == nil {
-		s.writeError(w, 503, "Euro-Office is not configured")
-		return
-	}
-	user := s.driveUser(r)
-	f, err := s.store.Drive().File(r.Context(), user.ID, r.PathValue("id"), 1)
-	if err != nil || f.Trashed {
-		s.driveError(w, drive.ErrDenied)
-		return
-	}
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(f.Name), "."))
-	kind := ""
-	switch ext {
-	case "docx", "odt", "txt", "rtf", "md":
-		kind = "word"
-	case "xlsx", "ods", "csv":
-		kind = "cell"
-	case "pptx", "odp":
-		kind = "slide"
-	case "pdf":
-		kind = "pdf"
-	}
-	if kind == "" {
-		s.writeError(w, 400, "This file format is download-only")
-		return
-	}
-	session, err := s.store.Drive().EditorSession(r.Context(), user.ID, f.ID)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	editable := s.store.Drive().AuthorizeItem(r.Context(), user.ID, f.Workspace, f.Parent, f.ID, 2) == nil
-	mode := "view"
-	if editable {
-		mode = "edit"
-	}
-	cfg := map[string]any{"documentType": kind, "document": map[string]any{"fileType": ext, "key": session.Key, "title": f.Name, "url": s.editor.DriveOrigin + "/api/editor/download/" + session.ID, "permissions": map[string]bool{"edit": editable, "download": true}}, "editorConfig": map[string]any{"mode": mode, "callbackUrl": s.editor.DriveOrigin + "/api/editor/callback", "user": map[string]string{"id": user.ID, "name": user.DisplayName}}, "exp": time.Now().Add(editorConfigLifetime).Unix()}
-	signed, err := s.editor.Sign(cfg)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	cfg["token"] = signed
-	s.writeJSON(w, 200, map[string]any{"origin": s.editor.Origin, "config": cfg})
-}
-
-// editorDownload serves Euro-Office only: its outbox JWT must name this exact URL. The URL
-// carries no credential, so the browser holding the editor config cannot fetch it.
-func (s *Server) editorDownload(w http.ResponseWriter, r *http.Request) {
-	if s.editor == nil {
-		s.writeError(w, 503, "Euro-Office unavailable")
-		return
-	}
-	id := r.PathValue("id")
-	if s.editor.Download(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), s.editor.DriveOrigin+"/api/editor/download/"+id) != nil {
-		s.writeError(w, 401, "Invalid editor signature")
-		return
-	}
-	f, err := s.store.Drive().EditorDownload(r.Context(), id)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	s.serveFile(w, r, f)
-}
-func (s *Server) editorCallback(w http.ResponseWriter, r *http.Request) {
-	if s.editor == nil {
-		s.writeError(w, 503, "Euro-Office unavailable")
-		return
-	}
-	var body struct {
-		Token string `json:"token"`
-	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil {
-		s.writeError(w, 400, "Invalid callback")
-		return
-	}
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if token == "" {
-		token = body.Token
-	}
-	cb, err := s.editor.Callback(token)
-	if err != nil {
-		s.writeError(w, 401, "Invalid editor signature")
-		return
-	}
-	if strings.HasPrefix(cb.Key, drive.ViewKeyPrefix) {
-		s.viewCallback(w, r, cb.Key, cb.Status)
-		return
-	}
-	if cb.Status == 4 {
-		if err = s.store.Drive().CloseEditor(r.Context(), cb.Key); err != nil {
-			s.driveError(w, err)
-			return
-		}
-	}
-	if cb.Status != 2 && cb.Status != 6 {
-		s.writeJSON(w, 200, map[string]int{"error": 0})
-		return
-	}
-	id, revision, epoch, err := drive.ParseDocumentKey(cb.Key)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	user, err := s.store.Drive().CallbackActor(r.Context(), id, revision, epoch)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	f, err := s.store.Drive().File(r.Context(), user, id, 2)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-
-	output, err := s.editor.Fetch(r.Context(), cb.URL)
-	if err != nil {
-		s.writeError(w, 502, "Editor output unavailable")
-		return
-	}
-	defer output.Close()
-	v, err := s.writeBlob(r.Context(), f.Workspace, output, uploadLimit)
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	var duplicate bool
-	err = drive.RetryPool(r.Context(), func() error {
-		var perr error
-		duplicate, perr = s.store.Drive().PublishEditor(r.Context(), user, f, v, cb.Key, cb.Status == 2)
-		return perr
-	})
-	if err != nil || duplicate {
-		s.discardBlob(v.Blob)
-	}
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	s.writeJSON(w, 200, map[string]int{"error": 0})
 }
 
 func (s *Server) driveCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -746,12 +580,7 @@ func (s *Server) driveWorkspaceDirectory(w http.ResponseWriter, r *http.Request)
 	s.driveDirectory(w, r)
 }
 func (s *Server) driveStatus(w http.ResponseWriter, r *http.Request) {
-	out, err := s.store.Drive().RevocationStatus(r.Context())
-	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	s.writeJSON(w, 200, map[string]any{"editor_configured": s.editor != nil, "editor_revocations": out, "scim_enabled": s.config.SCIM.Enabled, "identity_authority": "KyIdentity", "bulk_repository_configured": os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != ""})
+	s.writeJSON(w, 200, map[string]any{"scim_enabled": s.config.SCIM.Enabled, "identity_authority": "KyIdentity", "bulk_repository_configured": os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != ""})
 }
 
 func (s *Server) driveMoveFile(w http.ResponseWriter, r *http.Request) {
@@ -767,11 +596,6 @@ func (s *Server) driveMoveFile(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.store.Drive().MoveFile(r.Context(), s.driveUser(r).ID, r.PathValue("id"), in.Revision, drive.Location{Workspace: in.Workspace, Parent: in.Parent, Name: in.Name})
 	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	// A move to another workspace can take away someone's access to an open document.
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
 		s.driveError(w, err)
 		return
 	}
@@ -832,10 +656,6 @@ func (s *Server) driveFolderTrash(w http.ResponseWriter, r *http.Request) {
 		err = s.store.Drive().SetFolderTrash(r.Context(), user, id, in.Trashed)
 	}
 	if err != nil {
-		s.driveError(w, err)
-		return
-	}
-	if _, err := s.store.Drive().PendingRevocations(r.Context()); err != nil {
 		s.driveError(w, err)
 		return
 	}

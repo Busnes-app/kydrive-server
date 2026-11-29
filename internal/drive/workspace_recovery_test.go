@@ -43,8 +43,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	must(err)
 	_, err = d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-recoverable")
 	must(err)
-	session, err := d.EditorSession(ctx, "worker", f.ID)
-	must(err)
 
 	// Only an administrator, and only with the exact name.
 	if _, err := d.DeleteWorkspace(ctx, "worker", w.ID, "Organization"); !errors.Is(err, drive.ErrDenied) {
@@ -94,9 +92,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 	if _, _, err := d.ServiceToken(ctx, "svc-recoverable"); err == nil {
 		t.Fatal("service token survived")
-	}
-	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_editor_sessions WHERE id=? AND revoked=false`, session.ID); n != 0 {
-		t.Fatal("editor session still open")
 	}
 	// Configuration is refused while deleted, and the name stays reserved.
 	if err := d.RenameWorkspace(ctx, "admin", w.ID, "Other"); !errors.Is(err, drive.ErrDenied) {
@@ -156,7 +151,7 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 
 	del := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=2 service_tokens=1 editor_sessions=1`
+	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=2 service_tokens=1`
 	if len(del) != 1 || del[0] != want {
 		t.Fatalf("delete events %q, want [%q]", del, want)
 	}
@@ -265,39 +260,5 @@ func TestFailedWorkspacePurgeKeepsBlobs(t *testing.T) {
 	purged, err := d.PurgeDeletedWorkspaces(ctx, at, 90)
 	if err == nil || len(purged) != 0 {
 		t.Fatalf("failed purge returned blobs %v, err %v", purged, err)
-	}
-}
-
-// A file still open in an editor (drop not delivered) holds the purge back.
-func TestPurgeDeletedWorkspaceWaitsForEditorDrop(t *testing.T) {
-	st, w, blobs := fixture(t)
-	d, ctx := st.Drive(), context.Background()
-	f, err := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "doc.txt"}, blob(t, blobs, "doc"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.EditorSession(ctx, "worker", f.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.DeleteWorkspace(ctx, "admin", w.ID, "Organization"); err != nil {
-		t.Fatal(err)
-	}
-	if err = drive.ExecSQL(ctx, d, `UPDATE drive_workspaces SET deleted_at='2000-01-01T00:00:00Z' WHERE id=?`, w.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PurgeDeletedWorkspaces(ctx, time.Now(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_files WHERE id=?`, f.ID); n != 1 {
-		t.Fatal("purged under an open editor session")
-	}
-	if err = drive.ExecSQL(ctx, d, `UPDATE drive_editor_sessions SET drop_done=true WHERE file_id=?`, f.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PurgeDeletedWorkspaces(ctx, time.Now(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_files WHERE id=?`, f.ID); n != 0 {
-		t.Fatal("not purged after the drop")
 	}
 }

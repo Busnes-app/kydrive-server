@@ -91,7 +91,7 @@ func retainVersion(ctx context.Context, tx *sql.Tx, id string, revision int64) (
 // empties the trash of every workspace, personal ones included, whose own trash_days is 0.
 // Each item commits on
 // its own and is re-checked against the policy in force inside that transaction, so one
-// document still open in an editor does not hold back the rest. Selection pages by cursor,
+// refused item does not hold back the rest. Selection pages by cursor,
 // so permanently skipped items cannot starve later ones.
 func (s *Store) ApplyRetention(ctx context.Context, at time.Time, trashDays int) ([]string, error) {
 	stamp := at.UTC().Format(time.RFC3339Nano)

@@ -51,31 +51,6 @@ func TestRetentionEmptiesOldTrash(t *testing.T) {
 	}
 }
 
-func TestRetentionSkipsLiveEditorVersions(t *testing.T) {
-	d, w, root := managerFixture(t)
-	ctx := context.Background()
-	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "v1"), 0)
-	f, _ = d.Publish(ctx, "worker", f, blob(t, root, "v2"), 1)
-	if _, err := d.EditorSession(ctx, "worker", f.ID); err != nil { // based on revision 2
-		t.Fatal(err)
-	}
-	f, _ = d.Publish(ctx, "worker", f, blob(t, root, "v3"), 2)
-	if _, err := d.Publish(ctx, "worker", f, blob(t, root, "v4"), 3); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SetRetention(ctx, "admin", w.ID, 0, 2); err != nil {
-		t.Fatal(err)
-	}
-	blobs, err := d.ApplyRetention(ctx, time.Now(), 0)
-	if err != nil || len(blobs) != 1 {
-		t.Fatalf("expected only revision 1 purged: %v %v", blobs, err)
-	}
-	vs, _ := d.Versions(ctx, "worker", f.ID)
-	if len(vs) != 3 || vs[2].Revision != 2 {
-		t.Fatalf("versions left: %+v", vs)
-	}
-}
-
 func TestRetentionRemovesExpiredFolderTreesWithEvents(t *testing.T) {
 	d, w, _ := managerFixture(t)
 	ctx := context.Background()

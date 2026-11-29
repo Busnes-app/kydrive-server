@@ -10,9 +10,9 @@ repository root.
 
 ## What KyDrive must protect
 
-KyDrive is the suite's file drive: personal and shared workspaces, sharing, versions, desktop sync
-and Euro-Office editing. WebDAV, app passwords and the MCP endpoint for AI agents were removed
-(whole-drive E2E decisions 3A and 5A). Its security requirements:
+KyDrive is the suite's file drive: personal and shared workspaces, sharing, versions and desktop
+sync. WebDAV, app passwords, the MCP endpoint for AI agents and Euro-Office editing were removed
+(whole-drive E2E decisions 3A, 5A and 10). Its security requirements:
 
 1. **Only the right person or client gets in.** Passwords, second factors, sessions, device
    tokens and service tokens cannot be guessed, replayed or used outside the
@@ -42,8 +42,7 @@ and Euro-Office editing. WebDAV, app passwords and the MCP endpoint for AI agent
 | Someone with a copy of the data directory or a backup | Read the database and blob files | Read files and names, recover credentials |
 
 Out of scope: an attacker who runs code on the host, or who holds the data directory **and** the
-deployment key (they are the server); a malicious administrator; and the Euro-Office service
-itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
+deployment key (they are the server); and a malicious administrator. KyDrive is not end-to-end encrypted
 ([Encryption at rest](RECOVERY-AND-ENCRYPTION.md#encryption-at-rest)).
 
 ## Trust boundaries
@@ -66,16 +65,13 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
    Outbound, the app rail asks KyIdentity `/api/suite/apps` with the KyDrive client credentials
    (`ky-primitives/suitedir`: HTTPS or loopback issuer, redirects refused, body capped); entries need an HTTPS
    URL, and the browser renders them as plain links, never markup (`internal/api/suite_apps.go`).
-4. **KyDrive ↔ Euro-Office.** Editor configuration and callbacks are HS256 JWTs under a secret of
-   at least 32 bytes; output is fetched only from the configured editor origin, without following
-   redirects (`internal/editor/client.go`).
-5. **KyDrive → KyRecovery and the bulk repository.** Capsules are sealed with
+4. **KyDrive → KyRecovery and the bulk repository.** Capsules are sealed with
    `ky-primitives/recoveryclient`; a private-network KyRecovery URL is refused unless
    `KY_BACKUP_ALLOW_PRIVATE_RECOVERY` is set (`internal/api/backup_handlers.go`). Bulk-repository
    credentials reach only the restic child process.
-6. **KyDrive → its data directory.** Blobs and file and folder names are sealed
+5. **KyDrive → its data directory.** Blobs and file and folder names are sealed
    under keys derived from the deployment key before they are written.
-7. **Other suite apps → KyDrive.** In the browser, the picker (`/pick`) serves only an origin that
+6. **Other suite apps → KyDrive.** In the browser, the picker (`/pick`) serves only an origin that
    is exactly the `https` origin of an app in the signed-in person's KyIdentity suite list, sends
    nothing before the person's confirming click and posts only to that origin
    (`internal/api/suite_pick.go`, [SUITE.md](SUITE.md)). Server to server, KyPost's signed routes
@@ -120,7 +116,6 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 | SQL injection | `database/sql` with parameters; formatted statements are the PostgreSQL migration lock, built from a constant, and `migrate-postgres`, whose table and column names come from `migrationTables` and the database catalogue and are quoted | `internal/store/migrations/migrations.go`, `internal/store/migrate_postgres.go` |
 | Session outliving its identity-provider login | Back-channel logout token verified (signature, issuer, audience, expiry, `iat`, logout event, no nonce, `logout+jwt` when typed) before ending every session of its `sid`, or of its subject issued before it; the `sid` or the subject's cutoff is fenced so an in-flight callback cannot revive it; editor sessions record the login that opened them and are revoked with it even after its browser session expired; SSO sessions, MFA challenges and editor sessions from before the upgrade, which carry no such binding, are ended once by the migration | `internal/sso/backchannel.go`, `internal/store/sqlstore.go`, `internal/drive/sessions.go`, `TestVerifyLogoutToken`, `TestBackchannelLogoutEndsTheSSOLogin`, `TestBackchannelLogoutRevokesEditorsOfPrunedSessions`, `TestBackchannelMigrationEndsUnboundSSOLogins`, `TestLoginSchemaRevokesUnboundDirectoryEditors` |
 | Forged directory events | `syncauth` HMAC-SHA256 over timestamp, event type, event ID and body, checked in constant time before parsing; five-minute window; events no newer than the account's revision ignored; payload roles ignored | `internal/sso/kysignon.go`, ky-primitives `syncauth` |
-| Forged editor callbacks, SSRF through the editor | Signed JWT callbacks; output fetched only from the editor origin with redirects refused | `internal/editor` |
 | SSRF through the recovery URL | `recoveryclient.ValidateURL` refuses private destinations unless explicitly allowed | `internal/api/backup_handlers.go` |
 | Replica startup creates incompatible local keys | Multi-mode config requires the retained environment deployment key and an existing private external device seed; resolved ancestry and local-copy checks precede key loading. Missing/corrupt keys are never minted or replaced. Multi startup remains refused pending other gates; single mode is unchanged | `internal/config/replica_keys.go`, `internal/config/replica_keys_test.go` |
 | Secrets and files at rest | Blobs: age v1 streaming encryption (random file key, 64 KiB authenticated chunks) with the file key wrapped under HKDF of the deployment key, bound to the blob ID (KYB2; KYB1 read until migrated); names AES-GCM with the row as AAD | `internal/drive/sealed.go`, `internal/drive/names.go` |
@@ -132,7 +127,7 @@ itself, which reads plaintext by design. KyDrive is not end-to-end encrypted
 - **The deployment key defaults to `data/encryption.key`.** Encryption at rest protects a copied
   data directory only when the key is moved out (`KY_ENCRYPTION_KEY`); startup and the Recovery
   screen warn.
-- **Not end-to-end.** The server, its operator and Euro-Office read plaintext. Workspace, group and
+- **Not end-to-end yet.** The server and its operator read plaintext outside vaults. Workspace, group and
   service-token names are stored in plaintext; backups taken before name encryption hold plaintext
   names.
 - **Rate limits, proof-of-work spent salts and device nonces are process-local** (single-instance
@@ -173,7 +168,7 @@ moves one must update this page in the same change.
 ## Replica configuration groundwork
 
 Multi-mode PostgreSQL startup checks shared configuration before bootstrap (`cmd/server/replica.go`).
-`internal/config/replica.go` and `internal/editor/replica.go` store field-separated keyed checks,
+`internal/config/replica.go` stores field-separated keyed checks,
 so copying the database alone cannot guess low-entropy configuration values. Independent
 first starts and acceptance serialize on the settings row; acceptance and its names-only
 audit commit together (`internal/store/replica.go`). Malformed records and immutable key or

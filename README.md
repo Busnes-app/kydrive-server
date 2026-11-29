@@ -3,17 +3,17 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15939/badge)](https://www.bestpractices.dev/projects/15939)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Busnes-app/kydrive-server/badge)](https://scorecard.dev/viewer/?uri=github.com/Busnes-app/kydrive-server)
 
-**Start here:** [Standalone installation](INSTALL.md). Browse, upload, download and organize files in permissioned workspaces, share files, retain versions and trash, and link desktop sync clients. Staff sign-in and provisioning require KyIdentity; the local bootstrap account is for administration. Euro-Office is an optional separate editor service. Recovery needs both sealed metadata and the independent bulk repository.
+**Start here:** [Standalone installation](INSTALL.md). Browse, upload, download and organize files in permissioned workspaces, share files, retain versions and trash, and link desktop sync clients. Staff sign-in and provisioning require KyIdentity; the local bootstrap account is for administration. Recovery needs both sealed metadata and the independent bulk repository.
 
-Open-source personal and shared drive for the Ky suite. KyIdentity owns people and groups; KyDrive owns workspace permissions. Euro-Office is the first editor integration. The drive stores arbitrary files and exposes a workspace-scoped service API for other suite applications.
+Open-source personal and shared drive for the Ky suite. KyIdentity owns people and groups; KyDrive owns workspace permissions. The drive stores arbitrary files and exposes a workspace-scoped service API for other suite applications.
 
-Deployment options include a single `linux/amd64` Docker container (for a NAS or Linux host) with Euro-Office on Docker or Kubernetes, or a single-instance Kubernetes deployment; see [Deployment](docs/DEPLOYMENT.md).
+Deployment options include a single `linux/amd64` Docker container (for a NAS or Linux host), or a single-instance Kubernetes deployment; see [Deployment](docs/DEPLOYMENT.md).
 
 ## Scope
 
-Single-instance SQLite and filesystem storage. No SMB endpoint, released desktop app (in development, see Linked computers), guest editing, automatic version deletion unless a workspace retention policy is enabled, or HA. Interrupted unpublished uploads leave unreferenced blobs until the hourly sweep removes them; abandoned resumable uploads keep their sealed staging under `<data>/staging` for 24 hours. KyDrive has no server search, thumbnails, previews or leaver handover (whole-drive E2E 1A, 2A, 14A): each client searches and previews what it holds. A download is cut off only if it stalls for `KY_WRITE_TIMEOUT`, and completing a resumable upload is not bounded by the timeouts; one single-request upload must finish within `KY_READ_TIMEOUT` (at most 15m). An acknowledged save refers to durably flushed bytes plus a committed database revision.
+Single-instance SQLite and filesystem storage. No SMB endpoint, released desktop app (in development, see Linked computers), guest editing, automatic version deletion unless a workspace retention policy is enabled, or HA. Interrupted unpublished uploads leave unreferenced blobs until the hourly sweep removes them; abandoned resumable uploads keep their sealed staging under `<data>/staging` for 24 hours. KyDrive has no server search, thumbnails, previews, leaver handover or server-side document editor (whole-drive E2E 1A, 2A, 14A, 10): each client searches, previews and edits what it holds. A download is cut off only if it stalls for `KY_WRITE_TIMEOUT`, and completing a resumable upload is not bounded by the timeouts; one single-request upload must finish within `KY_READ_TIMEOUT` (at most 15m). An acknowledged save refers to durably flushed bytes plus a committed database revision.
 
-KyDrive inherits the MIT-licensed server base. Euro-Office is a separate AGPLv3 service; Restic is BSD-2-Clause. Keep each dependency's license and source obligations with its distribution.
+KyDrive inherits the MIT-licensed server base. Restic is BSD-2-Clause. Keep each dependency's license and source obligations with its distribution.
 
 When a directory user is also named `admin`, reserve a distinct name for the local recovery administrator before provisioning: `/app/kydrive-server rename-local-admin -from admin -to recovery-admin`. Run this operator command with the deployment environment and persistent data mounted. It atomically renames only a local administrator, preserves its credentials and privileges, and records an audit row. Directory accounts are never adopted as local administrators.
 
@@ -21,7 +21,6 @@ When a directory user is also named `admin`, reserve a distinct name for the loc
 
 - Upload, organize, share and version files in permissioned workspaces.
 - Link compatible desktop sync clients.
-- Configure optional Euro-Office editing.
 - Recover both sealed metadata and the bound bulk-file snapshot; restored clients sign in and receive new access credentials ([restore runbook](docs/RESTORE.md)).
 
 ## License
@@ -31,8 +30,6 @@ KyDrive is released under the [MIT License](LICENSE.txt).
 [![OctoCounts](https://api.octocounts.com/badge/Busnes-app/kydrive-server/branch/master)](https://octocounts.com/github/Busnes-app/kydrive-server/tree/master)
 
 ## Documentation
-
-Euro-Office can also run on Docker with the optional [production editor Compose overlay](docs/EURO-DOCKER.md); Kubernetes remains supported.
 
 - [Development](docs/DEVELOPMENT.md) — Local development, Verification. <a id="local-development"></a><a id="verification"></a>
 - [Deployment](docs/DEPLOYMENT.md) — NAS package, Kubernetes rendering. <a id="nas-package"></a><a id="upgrading"></a><a id="kubernetes-rendering"></a>

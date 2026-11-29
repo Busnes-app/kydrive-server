@@ -82,7 +82,6 @@ func TestResetAfterRestore(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=5,grant_expires=99999999999,report_inflight=1`); err != nil {
 		t.Fatal(err)
 	}
-	var previousEpoch int64
 	for attempt := 1; attempt <= 2; attempt++ {
 		if err := s.ResetAfterRestore(ctx); err != nil {
 			t.Fatal(err)
@@ -114,11 +113,6 @@ func TestResetAfterRestore(t *testing.T) {
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_orgs WHERE grant_ceiling IS NOT NULL OR grant_expires<>0 OR report_inflight<>0`).Scan(&grants); err != nil || grants != 0 {
 			t.Fatal("a restore kept storage grants", grants, err)
 		}
-		var epoch int64
-		if err := s.db.QueryRowContext(ctx, `SELECT editor_epoch FROM drive_files WHERE id=?`, file.ID).Scan(&epoch); err != nil || epoch <= 0 || epoch == previousEpoch {
-			t.Fatal("editor key epoch was reused", epoch, previousEpoch, err)
-		}
-		previousEpoch = epoch
 		for _, key := range []string{drive.OrgsFreshUntil, ErasedSince, config.ReplicaConfigSetting} {
 			if value, err := s.Settings().GetSetting(ctx, key); err == nil || value != "" {
 				t.Fatal("a restore kept "+key, value, err)

@@ -1,4 +1,4 @@
-import { change, opensInEditor, record, sharedItem } from './client';
+import { change, hasEditor, record, sharedItem } from './client';
 import type { SharedItem } from './client';
 
 // An organisation link is /l/#<token>. The token stays in the fragment, which browsers never
@@ -13,10 +13,10 @@ export function takeLinkFromURL(): void {
   }
 }
 
-// A linked file goes to its editor only when clicking its name would (opensInEditor);
-// anything else (a PDF, a zip, an image) lands in Shared with me, where it opens in quick look.
+// A linked file goes to its editor only when clicking its name would (hasEditor); anything
+// else lands in Shared with me.
 export function opensLinkInEditor(item: SharedItem): boolean {
-  return item.kind === 'file' && opensInEditor(item.name);
+  return item.kind === 'file' && hasEditor(item.name);
 }
 
 export async function openPendingLink(): Promise<SharedItem | null> {

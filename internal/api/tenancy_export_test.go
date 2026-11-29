@@ -154,7 +154,7 @@ func TestExportOnlySessionAndPersonalArchive(t *testing.T) {
 	for _, path := range []string{
 		"/api/drive/workspaces", "/api/drive/search", "/api/suite/apps", "/api/settings",
 		"/api/drive/files/" + file.ID + "/download", "/api/drive/files/" + m.ids["org-b"]["file"] + "/download", "/api/drive/files/missing/download",
-		"/api/sso/kysignon/login?step_up=1", "/editor.html", "/dav/", "/mcp",
+		"/api/sso/kysignon/login?step_up=1", "/dav/", "/mcp",
 	} {
 		if w := do(t, m.srv, "GET", path, cookie); w.Code < 400 && path != "/api/settings" {
 			t.Errorf("GET %s: %d %s", path, w.Code, w.Body)
@@ -164,7 +164,7 @@ func TestExportOnlySessionAndPersonalArchive(t *testing.T) {
 	}
 	for _, path := range []string{
 		"/api/drive/workspaces/" + ws + "/uploads", "/api/drive/workspaces/" + ws + "/tokens",
-		"/api/drive/files/" + file.ID + "/editor", "/api/devices/approve", "/api/auth/step-up", "/api/export",
+		"/api/devices/approve", "/api/auth/step-up", "/api/export",
 	} {
 		if w := send(t, m.srv, "POST", path, `{}`, cookie, ""); w.Code < 400 {
 			t.Errorf("POST %s: %d %s", path, w.Code, w.Body)

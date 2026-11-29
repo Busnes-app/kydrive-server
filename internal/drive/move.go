@@ -15,8 +15,7 @@ type Location struct{ Workspace, Parent, Name string }
 
 // MoveFile renames or relocates a file without creating a version. Moving to another
 // workspace needs manager rights on the source, since the file leaves it, plus editor rights
-// and room for every retained version on the target. It revokes every open editor session
-// on the file, since each was authorized for the source workspace.
+// and room for every retained version on the target.
 func (s *Store) MoveFile(ctx context.Context, user, id string, expected int64, to Location) (File, error) {
 	if !ValidName(to.Name) {
 		return File{}, ErrInvalid
@@ -84,20 +83,6 @@ func (s *Store) moveFile(ctx context.Context, user string, f File, expected int6
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return cmp.Or(err, ErrConflict)
-		}
-		if to.Workspace != f.Workspace {
-			// Sessions were authorized for the source, possibly through a credential scoped to it.
-			// Closing their documents fences callbacks already in flight; the new epoch gives later
-			// sessions fresh document keys.
-			for _, q := range []string{
-				`UPDATE drive_editor_sessions SET revoked=true WHERE file_id=? AND revoked=false`,
-				`UPDATE drive_editor_documents SET closed=true WHERE file_id=?`,
-				`UPDATE drive_files SET editor_epoch=editor_epoch+1 WHERE id=?`,
-			} {
-				if _, err := tx.ExecContext(ctx, q, id); err != nil {
-					return err
-				}
-			}
 		}
 		for _, w := range slices.Compact([]string{f.Workspace, to.Workspace}) {
 			if err := change(ctx, tx, w, "file", id); err != nil {

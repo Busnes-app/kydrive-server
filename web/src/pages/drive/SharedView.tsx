@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { bytes, change, editorURL, file, folder, hasEditor, list, opensInEditor, record, response, sharedItem } from './client';
+import { bytes, change, editorURL, file, folder, hasEditor, list, record, response, sharedItem } from './client';
 import { FileIcon, FolderIcon, iconFor } from './FileIcon';
 import { MoveDialog } from './MoveDialog';
 import type { Item } from './MoveDialog';
@@ -89,7 +89,7 @@ export function SharedView({ openInNewTab }: { openInNewTab: boolean }) {
     ...(inside ? editing(inside.name, () => setRenaming({ kind: 'file', file: inside }), () => change(`/api/drive/files/${inside.id}/trash`, 'PUT', { revision: inside.revision, trashed: true })) : []),
   ];
   const fileRow = (f: { id: string; name: string; revision?: number }, detail: string, inside?: DriveFile) => <tr key={f.id}>
-    <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...target}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td>
+    <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{hasEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...target}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td>
     <td className="col-actions"><Menu label={`Actions for ${f.name}`} items={actions(f, inside)} /></td>
   </tr>;
   const folderRow = (id: string, name: string, detail: string, place: Omit<Place, 'id' | 'name'>, inside?: Folder) => <tr key={id}>

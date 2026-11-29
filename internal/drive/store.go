@@ -292,7 +292,7 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 			return nil, err
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0)+`+viewBytes+`w.id),COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
+	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0),COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
 	if err != nil {
 		return nil, err
 	}
@@ -785,9 +785,8 @@ func (s *Store) publishTX(ctx context.Context, tx *sql.Tx, user string, f File, 
 }
 
 // usedBytes is a workspace's quota usage: the plaintext size of every version row, the same
-// rows a purge deletes, plus viewing copies (viewcopies.go) and the ciphertext of the vaults
-// charged to it. Indexed by drive_files_workspace. ?1 is the workspace, so callers bind it once.
-const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?1),0)+` + viewBytes + `?1)+` + vaultBytes
+// rows a purge deletes, plus the ciphertext of the vaults charged to it. Indexed by drive_files_workspace. ?1 is the workspace, so callers bind it once.
+const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?1),0)+` + vaultBytes
 
 // vaultBytes is the ciphertext charged to workspace ?1: vault versions, live editor
 // checkpoints and the reserved size of every open vault upload session. CryptPad room history
@@ -795,9 +794,6 @@ const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOI
 const vaultBytes = `(SELECT COALESCE(SUM(vv.size),0) FROM drive_vault_versions vv JOIN drive_vaults va ON va.org_id=vv.org_id AND va.id=vv.vault_id WHERE va.workspace=?1)+
 (SELECT COALESCE(SUM(x.checkpoint_size),0) FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id) JOIN drive_vaults va ON va.org_id=b.org_id AND va.id=b.vault_id WHERE va.workspace=?1 AND ` + liveCheckpointCharge + `)+
 (SELECT COALESCE(SUM(u.size),0) FROM drive_vault_uploads u JOIN drive_vaults va ON va.org_id=u.org_id AND va.id=u.vault_id WHERE va.workspace=?1)`
-
-// viewBytes, closed with a workspace and ")", sums its unrevoked viewing copies.
-const viewBytes = `(SELECT COALESCE(SUM(size),0) FROM drive_view_copies WHERE revoked=0 AND workspace=`
 
 // fits returns ErrQuota unless workspace can take extra more bytes of retained versions: its
 // quota, or in multi-tenant mode its org's pool grant (pool.go).

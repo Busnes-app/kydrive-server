@@ -28,7 +28,6 @@ key, separated by product and field labels. Only checks are stored, never values
 | Deployment key (blobs, names, Restic password) | 32 random bytes in `data/encryption.key`, or `KY_ENCRYPTION_KEY` | Refused: the key must decode to exactly 32 bytes; a wrong-length file is refused, never overwritten. Blobs use age v1 with AES-256-GCM-wrapped file keys; names use AES-256-GCM under HKDF-SHA256 subkeys. |
 | Session secret (CSRF and proof-of-work HMAC-SHA256) | 32 random bytes (development); production requires an explicit value | Refused at startup below 16 bytes (`KY_SESSION_SECRET`). Use `openssl rand -hex 32`. |
 | Directory webhook HMAC-SHA256 | Unset (webhook off) | `KY_KYSIGNON_HMAC_SECRET` below 16 bytes is refused at startup, and the webhook refuses to verify with one before touching any account. |
-| Euro-Office JWT (HS256) | Operator-supplied | `KYDRIVE_EDITOR_SECRET` below 32 bytes is refused; the editor Compose overlay refuses the same. |
 | OIDC ID tokens | Verified by `coreos/go-oidc` against the provider's JWKS | Every RSA key in the fetched JWKS must have at least 2048 modulus bits, or the whole set is refused and sign-in fails. The check reads JWK members the way the verifier does. EC/Ed25519 key handling stays with go-jose. |
 | Recovery capsules | Sealed by `ky-primitives/recoveryclient` to the pinned fixed-suite public key | No size is selectable; the suite is fixed. |
 | TLS pin identity key (Ed25519) | 32-byte seed created once in `data/identity.key`, or `KYDRIVE_IDENTITY_KEY_FILE` (absolute path); sealed in every backup capsule | No size is selectable. A wrong-length file is refused at startup, never overwritten. Never rotated: linked apps hold its public half. |
@@ -54,7 +53,6 @@ P-256/P-384/P-521 or Ed25519 keys. This covers each TLS client in KyDrive's code
 - OIDC discovery, token exchange and JWKS (`internal/sso`). The profile also
   requires HTTPS issuer, authorization, token and JWKS URLs without URL credentials,
   and refuses discovery and token redirects.
-- The Euro-Office API (`internal/editor`), HTTPS outside `KY_ENV=development`.
 - KyRecovery deposits and restore (`ky-primitives/recoveryclient`), always HTTPS.
 - The TLS pin probe (`internal/api/tls_pin.go`): a handshake with `KY_APP_URL`, TLS 1.2+,
   system roots, 2-second timeout, to read the leaf it signs for `GET /api/devices/tls-pin`.
@@ -102,14 +100,11 @@ KyDrive's Go TLS profile.
 These ship beside KyDrive or are reached by it, but are stock upstream software
 with their own key and TLS policy. This guide makes no claim about them:
 
-- **Euro-Office Document Server** (`docker-compose.office.yml`, Kubernetes): its
-  Node services and native converter make their own TLS connections, including
-  downloads from and callbacks to KyDrive.
 - **Object storage** (hosted install, `internal/objects`): AWS's Go S3 client over HTTPS with Go's TLS, so it follows `GODEBUG=fips140=on` like the rest of the binary. Requests are SigV4-signed. Objects are KYB2-sealed before upload, so the provider stores ciphertext. Plain HTTP is refused except to a loopback host.
 - **Restic** (the image's Alpine package): bulk backups to `s3:https://` or
   `rest:https://` use Restic's TLS client and repository crypto. It inherits
   `GODEBUG`, but its behavior under it is Restic's.
-- **Reverse proxies** in front of KyDrive and Euro-Office, and their certificates.
+- **Reverse proxies** in front of KyDrive, and their certificates.
 - **Browsers and the desktop client.**
 - **PostgreSQL**: the drive opens on it (single-tenant, no backups yet). The
   DSN's `sslmode` sets its TLS; use `verify-full` for a server on another host. SQLite is the
@@ -141,7 +136,7 @@ the Compose check. The regressions cover:
 - `internal/sso/jwks_strength_test.go`: JWKS size, redirect and malformed input.
 
 Local tests use generated keys and local servers; they do not prove a live
-provider, editor or proxy. After rollout check sign-in, the editor, a deposit and
+provider or proxy. After rollout check sign-in, a deposit and
 a restore drill.
 
 References: [Go FIPS 140-3 mode](https://go.dev/doc/security/fips140),

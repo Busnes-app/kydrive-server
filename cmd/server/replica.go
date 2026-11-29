@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"strings"
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
-	"github.com/Busnes-app/kydrive-server/internal/editor"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -20,12 +18,7 @@ func replicaConfig(ctx context.Context, cfg *config.Config, st store.Store, acce
 		}
 		return nil, nil
 	}
-	ed, err := editor.FromEnv(cfg.Server.AppURL, cfg.Server.Environment)
-	if err != nil {
-		return nil, err
-	}
 	current := config.ReplicaFingerprint(cfg)
-	maps.Copy(current, ed.ReplicaFingerprint(cfg.Security.EncryptionKey))
 	changed, err := st.UpdateReplicaConfig(ctx, current, accept)
 	if err == nil && !accept {
 		err = st.Drive().ConfigureCells(ctx)

@@ -81,7 +81,7 @@ func TestShareRoutes(t *testing.T) {
 	if sub.Code != 201 || json.Unmarshal(sub.Body.Bytes(), &subFolder) != nil {
 		t.Fatalf("editor new folder %d %s", sub.Code, sub.Body.String())
 	}
-	expect(send(t, srv, "POST", "/api/drive/workspaces/"+w.ID+"/documents", `{"parent":"`+folder.ID+`","name":"Plan","kind":"document"}`, guest, "").Code, 201, "editor new document")
+	expect(send(t, srv, "POST", "/api/drive/workspaces/"+w.ID+"/documents", `{"parent":"`+folder.ID+`","name":"Plan","kind":"whiteboard"}`, guest, "").Code, 201, "editor new document")
 	expect(send(t, srv, "POST", "/api/drive/workspaces/"+w.ID+"/upload-sessions", `{"parent":"`+folder.ID+`","name":"big.bin","size":1}`, guest, "").Code, 201, "editor resumable upload")
 	expect(send(t, srv, "PUT", "/api/drive/folders/"+subFolder.ID+"/location", `{"parent":"`+folder.ID+`","name":"Old drafts"}`, guest, "").Code, 200, "editor renames a folder")
 	expect(send(t, srv, "PUT", "/api/drive/files/"+file.ID+"/location", `{"revision":1,"workspace":"`+w.ID+`","parent":"`+folder.ID+`","name":"draft v1.txt"}`, guest, "").Code, 200, "editor renames a file")

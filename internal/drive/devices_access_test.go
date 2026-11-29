@@ -32,24 +32,20 @@ var (
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
 		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateLink",
-		"CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "OpenLink", "Quota",
+		"CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "Grant", "OpenLink", "Quota",
 		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
 		"SetPeerSetting", "Share", "Unshare", "RecordPicks", "SetPeerGuestSetting",
-		"ViewCopy", "CloseViewCopy",
 	}
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
 		"ConfigureCells", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "CallbackActor", "CloseEditor",
-		"DeferRevocation", "DeletedWorkspaces", "DeviceUser", "Devices", "EditorDownload", "ExpireUploads", "GuestFile", "GuestUpload",
-		"GuestView", "MarkDropped", "PendingRevocations",
-		"PruneChanges", "PruneDevices", "PublishEditor", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors", "RevokeUserEditorsBefore", "SealLegacyBlobs", "UpgradeBlobs",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "ExpireUploads", "GuestFile", "GuestUpload",
+		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// KyPost's signed routes and ticket uploads.
 		"ExpireTickets", "IssueTicket", "PeerFetch", "PeerFree", "PeerGuestLink", "PeerGuestSetting", "PeerSetting", "Ticket", "TicketUpload",
-		"IssueViewTicket", "StoreViewCopy", "ViewTicket", "ExpireViewCopies", "ViewClosed", "ViewDownload", "PendingViewDrops", "MarkViewDropped",
 	}
 )
 
@@ -103,15 +99,6 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 
 	spare := ""
 	calls := map[string]func(context.Context) error{
-		"EditorSession": func(c context.Context) error { _, err := d.EditorSession(c, "worker", f.ID); return err },
-		"ViewCopy": func(c context.Context) error {
-			_, err := d.ViewCopy(c, "stranger", storeView(t, d, drive.WithPeer(ctx, livePeer), "stranger", root).ID)
-			return err
-		},
-		"CloseViewCopy": func(c context.Context) error {
-			_, err := d.CloseViewCopy(c, "stranger", storeView(t, d, drive.WithPeer(ctx, livePeer), "stranger", root).ID)
-			return err
-		},
 		"Share": func(c context.Context) error {
 			_, err := d.Share(c, "worker", "file", f.ID, "group", "team", "reader")
 			return err
