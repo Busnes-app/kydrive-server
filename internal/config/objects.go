@@ -47,6 +47,15 @@ func ParseCells(raw string) ([]string, error) {
 	slices.Sort(cells)
 	return cells, nil
 }
+
+// HostedObjectStorage reads only the hosted bucket settings (KY_CELLS, KY_DB_DRIVER and
+// KYDRIVE_S3_*), for a recovery host with no deployment yet: bulk-restore of a pinned capsule.
+// It keeps the release gate.
+func HostedObjectStorage() (ObjectStorageConfig, error) {
+	_, o, err := hostedStorage(true)
+	return o, err
+}
+
 func hostedStorage(multi bool) ([]string, ObjectStorageConfig, error) {
 	var o ObjectStorageConfig
 	rawCells := getEnv("KY_CELLS", "")

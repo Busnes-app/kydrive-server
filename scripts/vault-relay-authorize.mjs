@@ -19,9 +19,10 @@ async function authorize(endpoint, token, operation) {
   }
 }
 
-export function authorizeVaultRoom(endpoint, token, room, edit) {
+// bytes is the room history a write may add before the gateway next measures it.
+export function authorizeVaultRoom(endpoint, token, room, edit, bytes = 0) {
   return typeof room === 'string' && roomID.test(room) &&
-    authorize(endpoint, token, { room, edit });
+    authorize(endpoint, token, { room, edit, bytes });
 }
 
 export function authorizeVaultBlob(endpoint, token, blob, edit = false) {

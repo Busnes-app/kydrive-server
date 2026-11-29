@@ -41,6 +41,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultNative(s.vaultRecoveryCopy))
 	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultNative(s.vaultRecoveryHistory))
 	s.mux.HandleFunc("POST /api/vault-relay/check", s.vaultRelayCheck)
+	s.mux.HandleFunc("POST /api/vault-relay/gateway", s.vaultGatewaySync)
 	s.mux.HandleFunc("PUT /api/vault-relay/checkpoint", s.vaultRelayCheckpoint)
 	s.mux.HandleFunc("GET /api/vault-relay/checkpoint", s.vaultRelayCheckpoint)
 	if s.config.Vault.BrowserOrigin != "" {

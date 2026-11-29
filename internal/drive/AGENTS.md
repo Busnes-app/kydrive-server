@@ -96,7 +96,7 @@ Own drive schema and domain operations over the application's database and blob 
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
-- Completion admission (`admission.go`, Daybreak DB-H3, drive schema 39): `CompleteUpload` and
+- Completion admission (`admission.go`, Daybreak DB-H3, drive schema 40): `CompleteUpload` and
   `CompleteVaultUpload` wait for a lease in `drive_completions`, shared by every replica (a
   PostgreSQL advisory lock per cell serializes the grant). `Admission` caps leases per cell
   (`home_region` of the org; '' single-tenant) and per org, and waiting requests per org;

@@ -37,7 +37,8 @@ type Tree struct {
 	cursor     int64
 	membership int64 // newest membership head an entry cited
 	items      map[string]*vault.TreeItem
-	latest     map[string]int64 // newest revision per file, placed or not
+	latest     map[string]int64            // newest revision per file, placed or not
+	versions   map[string][]vault.Revision // verified manifests per file, signatures dropped
 	purged     map[string]map[int64]bool
 	kids       map[string]map[string]bool // unpurged items by parent
 	folders    map[string]map[string]bool // folders in any state by parent, for depthFits
@@ -45,7 +46,7 @@ type Tree struct {
 }
 
 func NewTree(vaultID string) *Tree {
-	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, purged: map[string]map[int64]bool{},
+	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, versions: map[string][]vault.Revision{}, purged: map[string]map[int64]bool{},
 		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}}
 }
 
@@ -306,6 +307,8 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 				return errors.New("The vault version did not verify or is out of sequence")
 			}
 			t.latest[r.File] = r.Number
+			r.Signature = nil
+			t.versions[r.File] = append(t.versions[r.File], r)
 			if it != nil {
 				it.Latest = r.Number
 			}
@@ -355,6 +358,12 @@ type TreeChange struct {
 // after checking it against the tree's rules. Post it with the current checkpoint; on a
 // conflict, read the feed and build it again.
 func (b *Session) SignTreeChange(t *Tree, in TreeChange) (vault.Deletion, error) {
+	return b.signTreeChange(t, in, t.head)
+}
+
+// signTreeChange signs in on top of head, the tree head or a statement this client signed
+// on it but has not posted yet.
+func (b *Session) signTreeChange(t *Tree, in TreeChange, head vault.TreeHead) (vault.Deletion, error) {
 	doc, err := b.currentDocument(in.Item, true)
 	if err != nil {
 		return vault.Deletion{}, err
@@ -370,7 +379,7 @@ func (b *Session) SignTreeChange(t *Tree, in TreeChange) (vault.Deletion, error)
 		return vault.Deletion{}, err
 	}
 	op := vault.Deletion{Document: doc, Action: in.Action, Revision: in.Revision, Nonce: hex.EncodeToString(nonce),
-		Kind: in.Kind, Sequence: t.head.Sequence + 1, Previous: t.head.Hash}
+		Kind: in.Kind, Sequence: head.Sequence + 1, Previous: head.Hash}
 	if in.Action == vault.Create || in.Action == vault.Move {
 		op.Parent = in.Parent
 		if op.Name, op.Tag, err = b.sealName(doc, in.Parent, in.Name); err != nil {
