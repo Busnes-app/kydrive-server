@@ -4,8 +4,7 @@ import type { SuiteApp } from './components/AppHeader';
 import { Drive } from './pages/Drive';
 import type { Workspace } from './pages/Drive';
 import { SharedView } from './pages/drive/SharedView';
-import { SHARED_WITH_ME, change, ownFilesRefused, editorURL, list, workspace } from './pages/drive/client';
-import { openPendingLink, opensLinkInEditor, takeLinkFromURL } from './pages/drive/links';
+import { SHARED_WITH_ME, change, ownFilesRefused, list, workspace } from './pages/drive/client';
 import { Login } from './pages/Login';
 import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
@@ -14,7 +13,6 @@ import { Settings } from './pages/Settings';
 import { AdminActivity, AdminWorkspaces } from './pages/Admin';
 import { PersonalSettings, SETTINGS_SECTIONS } from './pages/PersonalSettings';
 import { LinkDevice, hasLinkRequest, takeLinkRequestFromURL } from './pages/LinkDevice';
-import { Picker, hasPickRequest, takePickRequestFromURL } from './pages/Picker';
 import './styles/theme.css';
 import './ky-ui/tokens.css';
 import './ky-ui/navigation.css';
@@ -30,7 +28,7 @@ const SETTINGS_TABS = SETTINGS_SECTIONS.map(s => `settings/${s.id}`);
 const MOVED: Record<string, string> = { settings: 'settings/account', account: 'settings/account', appearance: 'settings/appearance' };
 
 // Each page is a hash URL (#/drive, #/settings/devices), so links and Back work. Only on `/`:
-// shared links (/l#…), device linking (/link) and the picker (/pick) own theirs.
+// device linking (/link) owns its own.
 function hashTab(): string | null {
   if (location.pathname !== '/') return null;
   const id = location.hash.replace(/^#\/?/, '');
@@ -53,7 +51,6 @@ export const App: React.FC = () => {
   const [apps, setApps] = useState<SuiteApp[]>([]);
   // Idempotent, so StrictMode's second call is harmless.
   const [linking, setLinking] = useState(() => { takeLinkRequestFromURL(); return hasLinkRequest(); });
-  const [picking, setPicking] = useState(() => { takePickRequestFromURL(); return hasPickRequest(); });
 
   useEffect(() => {
     const sync = () => setChosenTab(hashTab());
@@ -62,7 +59,6 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    takeLinkFromURL();
     const checkAuth = async () => {
       try {
         const authResp = await fetch('/api/auth/me');
@@ -91,16 +87,6 @@ export const App: React.FC = () => {
     checkAuth();
   }, []);
 
-  // A link opened before signing in waits until there is a user.
-  useEffect(() => {
-    if (!user || user.must_change_password) return;
-    void openPendingLink().then(item => {
-      if (!item) return;
-      if (opensLinkInEditor(item)) { location.assign(editorURL(item)); return; }
-      setSelectedWorkspace(SHARED_WITH_ME); go('drive');
-    }, () => setNotice('This link is no longer valid. Ask whoever sent it for a new one.'));
-  }, [user]);
-
   // The app rail: once per signed-in account. Any failure leaves it hidden.
   useEffect(() => {
     if (!user || user.must_change_password) return;
@@ -113,7 +99,7 @@ export const App: React.FC = () => {
 
   // The sidebar's workspaces come from the drive's own load. A page opened by its address
   // (Settings, an admin page) loads them here, so My files and the storage meter still show.
-  const listFor = user && !user.must_change_password && !linking && !picking && (chosenTab ?? 'drive') !== 'drive' ? user.role : null;
+  const listFor = user && !user.must_change_password && !linking && (chosenTab ?? 'drive') !== 'drive' ? user.role : null;
   useEffect(() => {
     if (!listFor || workspaces.length) return;
     let live = true;
@@ -202,7 +188,6 @@ export const App: React.FC = () => {
   }
 
   if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
-  if (picking) return <Picker onClose={() => setPicking(false)} />;
 
   const admin = user.role === 'admin';
   const tabs = ['drive', ...(admin ? ADMIN_TABS : []), ...SETTINGS_TABS];
@@ -225,7 +210,7 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
-      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive apps={apps} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} />)}
+      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} />)}
 
       {activeTab === 'workspaces' && <AdminWorkspaces workspaces={workspaces} onWorkspacesChange={setWorkspaces} onOpen={openWorkspace} />}
       {activeTab === 'activity' && <AdminActivity />}

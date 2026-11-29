@@ -108,10 +108,6 @@ func TestDeleteWorkspace(t *testing.T) {
 	// Access that must not outlive the workspace.
 	_, err = d.Share(ctx, "worker", "folder", folder.ID, "user", "stranger", "reader")
 	must(err)
-	_, link, err := d.CreateLink(ctx, "worker", "folder", folder.ID, "reader", 0)
-	must(err)
-	_, err = d.OpenLink(ctx, "stranger", link)
-	must(err)
 	_, guest, err := d.CreateGuestLink(ctx, "worker", "folder", folder.ID, inDays(1), "", false, week)
 	must(err)
 	_, err = d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-delete-workspace")
@@ -152,9 +148,6 @@ func TestDeleteWorkspace(t *testing.T) {
 	if _, _, err := d.ServiceToken(ctx, "svc-delete-workspace"); err == nil {
 		t.Fatal("service token survived")
 	}
-	if _, err := d.OpenLink(ctx, "stranger", link); !errors.Is(err, drive.ErrNotFound) {
-		t.Fatalf("organisation link: %v", err)
-	}
 	if _, err := d.GuestView(ctx, guest, "", ""); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("guest link: %v", err)
 	}
@@ -183,7 +176,7 @@ func TestDeleteWorkspace(t *testing.T) {
 	// Deleting again changes nothing and records nothing.
 	must(deleteEmpty(d, ctx, "admin", w.ID))
 	got := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" links=2 shares=1 grants=1 service_tokens=1`
+	want := w.ID + ` name="Organization" links=1 shares=1 grants=1 service_tokens=1`
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("delete events %q, want [%q]", got, want)
 	}

@@ -68,13 +68,7 @@ func resource(ctx context.Context, q queryer, user, kind, id string) (workspace,
 // may up to their rank on the item when the workspace's editors_share is on. Share holders who
 // are not workspace members never re-share, whatever their share's role.
 func mayShare(ctx context.Context, q queryer, user, workspace, folder, file, role string) error {
-	if isPeer(ctx) {
-		if role != "reader" || file == "" {
-			return ErrDenied
-		}
-		return peerAllows(ctx, q, user, workspace, folder, file, peerLink)
-	}
-	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service {
+	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || isPeer(ctx) {
 		return ErrDenied
 	}
 	// Sharing is decided by workspace rank: shares, even manager ones, never let their holder
@@ -222,14 +216,12 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || isPeer(ctx) {
 		return nil, ErrDenied
 	}
-	// g: every grant reaching the user, by share or by an opened live organisation link.
+	// g: every share reaching the user.
 	rows, err := s.db.QueryContext(ctx, `SELECT g.kind,g.rid,g.workspace,g.role,COALESCE(f.name,d.name),COALESCE(f.parent,d.parent),
  CASE WHEN p.workspace IS NULL THEN w.name ELSE COALESCE((SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=p.owner),p.owner_name) END
  FROM (SELECT CAST(? AS TEXT) AS u) q
- JOIN (SELECT s.resource_kind AS kind,s.resource_id AS rid,s.workspace,s.role,s.principal_kind AS pk,s.principal_id AS pid,'' AS link FROM drive_shares s WHERE s.principal_kind!='link'
-  UNION ALL
-  SELECT l.resource_kind,l.resource_id,l.workspace,l.role,'link','',l.id FROM drive_links l WHERE l.scope='org' AND l.revoked=0 AND (l.expires=0 OR l.expires>unixepoch())) g
-  ON (g.pk='user' AND g.pid=q.u) OR (g.pk='group' AND EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=g.pid AND m.user_id=q.u)) OR (g.pk='link' AND EXISTS(SELECT 1 FROM drive_link_users lu WHERE lu.link=g.link AND lu.user_id=q.u))
+ JOIN (SELECT s.resource_kind AS kind,s.resource_id AS rid,s.workspace,s.role,s.principal_kind AS pk,s.principal_id AS pid FROM drive_shares s) g
+  ON (g.pk='user' AND g.pid=q.u) OR (g.pk='group' AND EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=g.pid AND m.user_id=q.u))
  JOIN drive_workspaces w ON w.id=g.workspace AND w.deleted_at=''
  LEFT JOIN drive_personal_workspaces p ON p.workspace=g.workspace
  LEFT JOIN drive_files f ON g.kind='file' AND f.id=g.rid AND f.trashed=false
