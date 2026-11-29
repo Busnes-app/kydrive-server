@@ -11,7 +11,6 @@ Interface and behaviour changes, newest first.
   stays refused in release builds.
 - **Vault browser staging is test-build only (F13).** Release builds refuse
   `KYDRIVE_VAULT_BROWSER_ORIGIN` at startup; only the `-tags kye2e` test build accepts it.
-
 - **Removed: organisation links, KyPost's links and fetch, and Email a link** (whole-drive
   E2E decision 6, owner's OQ4 answer (a)). `GET`/`POST /api/drive/{files|folders}/{id}/links`,
   `POST /api/drive/links/open`, the `/l/` page, `POST /api/suite/kypost/links` (both
