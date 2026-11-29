@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault metadata is metered** (Daybreak DB-H2). Membership records, editor bindings with
+  their rooms and blob reservations, and tree statements (create, move, trash, restore, purge) with their nonces are charged to
+  the org's lifetime vault metadata allowance (a million rows and 1 GiB, a tenth of that per
+  member), and each vault may
+  take 600 tree statements, 600 membership records and 240 editor bindings an hour. Past
+  either the write answers 413 and stores nothing. A removal or demotion is charged but never
+  refused; a key rotation or rekey draws on a separate allowance of the same size, so neither
+  spends what other writes need. Drive schema 42 (`drive_vault_usage`,
+  `drive_vault_rates`).
 - **Fair vault limits and completion admission** (Daybreak DB-M1, DB-H3). Vault routes keep a
   per-address ceiling of 6000 requests a minute, then limit each signed device to 1200 and each
   org to 60000 a minute, so people behind one address no longer share one 240-request bucket.

@@ -459,6 +459,58 @@ override it. Where this section and Names (Formats) differ, this section is what
   (`drive_vaults.workspace`, S1). Pointing a workspace's own routes at its vault is client and
   later work.
 
+### Metadata metering and compaction (added 2026-11-29, Daybreak DB-H2)
+
+Decided by turnstone on 29 November 2026 for the metering; compaction is a question for the
+owner and is not built.
+
+- **What grows.** Membership records, editor bindings with their rooms and blob reservations,
+  retired rooms, tree statements (S2's create, move, trash, restore and purge) with their
+  nonces and feed entries. None is freed when its file goes:
+  records and statements are the vault's history, nonces stop replays and retired rooms stop a
+  room being bound twice.
+- **Built now: metering** (`internal/drive/vault_meter.go`, drive schema 42). Each such write
+  charges its rows and bytes to its org in the same transaction, in `drive_vault_usage`,
+  against a lifetime allowance (default a million rows and 1 GiB per org), and to its signer's
+  share of it (a tenth), so no one member can spend the org's allowance, even across vaults
+  they create themselves. It also counts against
+  its vault's hourly rate: 600 tree statements, 600 membership records and 240 editor
+  bindings, each counted apart, so editors cannot spend the budget only managers' records use.
+  Past either, the write is refused (`ErrQuota`, 413) and stores nothing. A revocation (a
+  `remove`, or a `role` change that lowers a role) is charged but never refused: a spent
+  allowance must never keep a member in. Removals are bounded by the adds before them, and
+  demotions by the promotions; they are recorded apart and spend no allowance. Key maintenance
+  (`rotate`, `rekey`) draws on its own allowance of the same size, so a spent ordinary
+  allowance never stops a manager re-keying a vault and re-keying never spends other members'. An org's
+  charges touch only its own rows, so an org at its allowance does not slow or refuse another
+  (`TestVaultMeterIsPerOrg`). Rows written before schema 42 are not back-charged. Nothing is
+  refunded, so the allowance is a lifetime one until compaction releases rows.
+- **Compaction must preserve, at least:**
+  - *The trust root and the chain a device can verify.* A device verifies records from the
+    `create` record (whose hash is the log ID the witness keys on) or from the last head it
+    verified. A compacted log keeps the `create` record and a tail reaching back past the
+    oldest head any of the vault's active devices last verified. A device older than the tail
+    cannot check the removals it missed and must re-enrol through a member, never accept a
+    server-made snapshot.
+  - *Witness freshness.* The witness only accepts a head that extends its own, with the
+    records in between. Compaction never removes records the witness has not checkpointed, and
+    a checkpoint of the compacted head must still verify against the witness's log ID.
+  - *Key history.* Rotation records carry the previous generation's key wrapped to the new one
+    (`State.Previous`). They stay for as long as any version, checkpoint or room history
+    encrypted under an older generation exists.
+  - *Replay protection.* A tree statement must cite the exact current membership head and
+    extend the tree head by one, so the chain already refuses a replay; the nonce is a second
+    guard. Compacting nonces is therefore safe for every statement below the tree head, but
+    compacting the feed is not: clients verify the tree from the feed (S2), so a compacted feed
+    needs a member-signed checkpoint of the tree state that devices accept in place of the
+    entries it replaces, with the same rule as the log for devices older than it.
+  - *Room tombstones.* A retired room must never be bound again while the relay still holds its
+    history or any grant for it can be live. Tombstones can be partitioned by retirement month
+    and dropped only once the relay has deleted the room (9A's `REMOVE_DOCUMENT`) and the
+    longest grant has expired.
+  - *Statements behind state.* The statement stored with a file's state, or with a version
+    purge, is what lets members verify it was member-made. It goes only with that state row.
+
 ### After a capsule restore
 
 A restore brings `drive_vault_log` back to the snapshot. Devices that saw later records then

@@ -376,3 +376,8 @@ func SetCompletionBudget(budget time.Duration) (restore func()) {
 func FillRecoveryEras(ctx context.Context, s *Store) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return fillRecoveryEras(ctx, tx) })
 }
+
+// ChargeVault is the metering a vault metadata write runs, in a transaction of its own.
+func ChargeVault(ctx context.Context, s *Store, org, vault, user, kind string, items, bytes int64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.chargeVault(ctx, tx, org, vault, user, kind, items, bytes) })
+}
