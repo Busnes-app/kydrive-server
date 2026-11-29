@@ -34,9 +34,10 @@ type HistoryInput struct {
 	Keys       map[string]MemberKey
 	Checkpoint vault.Checkpoint
 	WitnessKey string
-	// Recovery holds members' recovery chains (GET /api/vault-recovery/{user}/records). Older
-	// records may pin a chain's earlier keys, and a rekey verifies only when its target's chain
-	// replaces the pinned key with the new one.
+	// Recovery holds members' recovery chains (GET /api/vault-recovery/{user}/records, all
+	// pages), each from registration or from the era of the first key the log pins for them.
+	// Older records may pin a chain's earlier keys, and a rekey verifies only when its target's
+	// chain replaces the pinned key with the new one.
 	Recovery map[string][]RecoveryRecord
 }
 
@@ -93,12 +94,8 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		return verifiedHistory{}, errors.New("The vault owner fingerprint does not match the invitation")
 	}
 	for user, chain := range in.Recovery {
-		var prev *RecoveryRecord
-		for i := range chain {
-			if chain[i].User != user || chain[i].Org != b.org || vault.VerifyRecovery(prev, chain[i]) != nil {
-				return verifiedHistory{}, refusal
-			}
-			prev = &chain[i]
+		if verifyChain(chain, b.org, user) != nil {
+			return verifiedHistory{}, refusal
 		}
 	}
 	var before *vault.Record

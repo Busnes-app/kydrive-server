@@ -1,0 +1,150 @@
+package drive_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+)
+
+func recoveryMust[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// DB-M2: the chain no longer ends at record 256. It ends only at MaxRecoveryChainBytes, and a
+// member reads it in pages from its pin's era.
+func TestRecoveryChainPastTheOldLimit(t *testing.T) {
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for _, id := range []string{"chainer", "reader"} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, Email: id + "@local.test", Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := st.Drive()
+	identity := recoveryMust(vaultclient.GenerateIdentity())
+	if err := d.EnrollVaultKey(ctx, "chainer", drive.VaultKey(identity.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	recovery := []*vaultclient.RecoveryKey{recoveryMust(vaultclient.GenerateRecoveryKey()), recoveryMust(vaultclient.GenerateRecoveryKey())}
+	commit := func(up vaultclient.RecoveryUpload, err error) error {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.CommitVaultRecovery(ctx, "chainer", drive.VaultRecovery{Record: up.Record, Copy: up.Copy})
+	}
+	head := recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "chainer", identity, recovery[0]))
+	if err := commit(head, nil); err != nil {
+		t.Fatal(err)
+	}
+	const rotations = 300
+	for i := range rotations {
+		up := recoveryMust(vaultclient.RotateRecovery(head.Record, identity, recovery[i%2], recovery[(i+1)%2]))
+		if err := commit(up, nil); err != nil {
+			t.Fatalf("rotation %d: %v", i+1, err)
+		}
+		head = up
+	}
+	held := recovery[rotations%2]
+	replacement := recoveryMust(vaultclient.GenerateIdentity())
+	if err := commit(vaultclient.ReplaceIdentity(head.Record, held, replacement)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Whole chain, in pages.
+	var chain []vault.RecoveryRecord
+	for after, more := int64(0), true; more; after = chain[len(chain)-1].Sequence {
+		var page []vault.RecoveryRecord
+		page, more, err = d.VaultRecoveryHistory(ctx, "reader", "chainer", "", after)
+		if err != nil || len(page) > drive.RecoveryPage {
+			t.Fatalf("page after %d: %d records, %v", after, len(page), err)
+		}
+		chain = append(chain, page...)
+	}
+	if len(chain) != rotations+2 {
+		t.Fatalf("chain has %d records, want %d", len(chain), rotations+2)
+	}
+	old := vaultclient.MemberPin{User: "chainer", Fingerprint: identity.PublicKey().Fingerprint()}
+	if got, err := vaultclient.VerifyRecoveryChain(chain, old); err != nil || got.Fingerprint() != replacement.PublicKey().Fingerprint() {
+		t.Fatalf("whole chain: %v", err)
+	}
+	// From the replacement's era: the one record holding it.
+	fresh := vaultclient.MemberPin{User: "chainer", Fingerprint: replacement.PublicKey().Fingerprint()}
+	era, more, err := d.VaultRecoveryHistory(ctx, "reader", "chainer", fresh.Fingerprint, 0)
+	if err != nil || more || len(era) != 1 || era[0].Sequence != rotations+2 {
+		t.Fatalf("era read: %d records, more %v, %v", len(era), more, err)
+	}
+	if _, err := vaultclient.VerifyRecoveryChain(era, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vaultclient.VerifyRecoveryChain(era, old); err == nil {
+		t.Fatal("a read starting after the pin verified")
+	}
+	if _, _, err := d.VaultRecoveryHistory(ctx, "reader", "chainer", vault.Digest([]byte("no such key")), 0); !errors.Is(err, vault.ErrMissing) {
+		t.Fatalf("unknown key: %v", err)
+	}
+
+	// Schema 38's fill gives existing rows exactly what a commit writes.
+	db := testdb.Open(t, cfg)
+	snapshot := func() map[int64]string {
+		out := map[int64]string{}
+		rows, err := db.QueryContext(ctx, `SELECT sequence,key_fingerprint||':'||CAST(chain_bytes AS TEXT) FROM drive_vault_recovery`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var seq int64
+			var v string
+			if err := rows.Scan(&seq, &v); err != nil {
+				t.Fatal(err)
+			}
+			out[seq] = v
+		}
+		return out
+	}
+	committed := snapshot()
+	if _, err := db.ExecContext(ctx, `UPDATE drive_vault_recovery SET key_fingerprint='',chain_bytes=0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := drive.FillRecoveryEras(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	filled := snapshot()
+	if len(filled) != len(committed) {
+		t.Fatalf("fill: %d rows, want %d", len(filled), len(committed))
+	}
+	for seq, v := range committed {
+		if filled[seq] != v {
+			t.Fatalf("fill of record %d: %q, want %q", seq, filled[seq], v)
+		}
+	}
+
+	// The cap: a commit that would pass MaxRecoveryChainBytes is refused, one under it is not.
+	next := recoveryMust(vaultclient.RotateRecovery(era[0], replacement, held, recovery[(rotations+1)%2]))
+	for _, c := range []struct {
+		used int64
+		want error
+	}{{drive.MaxRecoveryChainBytes - 1000, vault.ErrConflict}, {drive.MaxRecoveryChainBytes - 64<<10, nil}} {
+		if _, err := db.ExecContext(ctx, `UPDATE drive_vault_recovery SET chain_bytes=? WHERE user_id='chainer' AND sequence=?`, c.used, era[0].Sequence); err != nil {
+			t.Fatal(err)
+		}
+		if err := commit(next, nil); !errors.Is(err, c.want) {
+			t.Fatalf("commit with %d bytes used: %v, want %v", c.used, err, c.want)
+		}
+	}
+}

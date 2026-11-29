@@ -56,7 +56,10 @@ devices only: any `Origin` header, the staging browser origin included, is refus
 - `GET /api/vault-recovery` returns the caller's newest record and copy. Only the newest copy
   is kept, so a rotation deletes the copy the old recovery key opens.
 - `GET /api/vault-recovery/{user}/records` returns an account's signed chain, without copies,
-  to accounts in the same org.
+  to accounts in the same org, in pages of at most 256 records with `"more": true` when another
+  follows. `?key=<fingerprint>` starts at the first record holding that account key (the era of
+  the caller's pin); `?after=<sequence>` continues. Pass every page to `VerifyRecoveryChain` or
+  `HistoryInput.Recovery`. A chain holds at most about 4,100 records (DB-M2 in the vault design).
 - Commits and fetches are limited to 10 per account per hour and every attempt, refused or
   not, is audited (`vault.recovery_commit`, `vault.recovery_fetch`). Committed changes are also
   drive events (`vault.recovery_register`, `_replace`, `_rotate`). There is no step-up: device

@@ -15,8 +15,9 @@ and the staging WebAssembly adapter.
   key storage local.
 - Recovery keys are age hybrid identities; the signing half derives from their text. Show it
   once and never send it. Accept a replaced key only through `VerifyRecoveryChain` from a
-  fingerprint the caller already trusts, and a `rekey` record only when the target's chain in
-  `HistoryInput.Recovery` moves the pinned key to the new one. Keep `HistoryInput` additive.
+  fingerprint the caller already trusts (the chain may start in that key's era, not after),
+  and a `rekey` record only when the target's chain in `HistoryInput.Recovery` moves the
+  pinned key to the new one. Keep `HistoryInput` additive.
 - Keep crypto portable between native Go and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 

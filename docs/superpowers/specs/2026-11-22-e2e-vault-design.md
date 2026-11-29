@@ -374,6 +374,55 @@ The spec left the format open. This is the smallest construction from the primit
   moves the pinned fingerprint to the new one. Otherwise a server that enrolled its own key for
   a member could forge that member's self-rekey.
 
+### Recovery chain size (DB-M2, added 2026-11-29)
+
+**Owner decision pending (A, B, C or D).** Option C is built as the default under the
+29 Nov overnight rule. Option A replaces it once the D7 witnessed key-transparency log exists.
+
+Until schema 38 an account's chain ended for good at record 256: every later rotation or
+replacement was refused. A client checks every record it is given, and needs every account
+key a vault ever pinned, so the chain cannot simply be cut short.
+
+- **A. Witnessed checkpoint (after D7).** The independent witness verifies each transition and
+  signs a checkpoint of the head and every past account key. The server cannot forge it.
+  Members then trust the witness for authorisation in the compacted range, not just freshness.
+- **B. Era compaction.** Keep the records that start or end an account-key era, drop rotations
+  inside closed eras. Inside a closed era a client can no longer check that each rotation was
+  authorised by the previous recovery key.
+- **C. A larger, byte-bounded chain; members read from their pin's era (built).** Nothing is
+  compacted and there is no new signer, so a member verifies exactly what it verified before.
+- **D. A checkpoint signed by the account's current keys.** The server can forge it by making
+  up both keys, so it is ruled out.
+
+**The cap.** A stored rotation or replacement measured 23,240 bytes and a registration about
+18,700: three or two hybrid signatures and two hybrid public keys, base64 in JSON.
+`MaxRecoveryChainBytes` is 91 MiB, which holds 4,105 rotations. Each row keeps the chain's
+running total (`chain_bytes`), so the check reads only the head. A commit that would pass the
+cap is refused with 409, as before. The limit is still permanent, but far away. Commits are
+limited to 10 an hour per account, so filling the chain on purpose takes over two weeks of
+nonstop rotation; rotating once a day would take over ten years. One account's rows stay under
+91 MiB, and a page of 256 records is at most about 6 MB, the most one read returned before.
+
+**Era-scoped reads.** `GET /api/vault-recovery/{user}/records` returns pages of at most 256
+records with `"more": true` when another follows. `?key=<fingerprint>` starts at the first record
+holding that account key, the era a member's pin is in. `?after=<sequence>` continues. Schema 38
+stores each row's key fingerprint and indexes it. A manager verifying a replacement reads from
+the pinned key's era; a vault history reads each member's chain from the era of the first key
+the log pins for them. Neither downloads the chain before that era.
+
+**Why the shorter read skips no check.** `VerifyRecoveryChain` and the history check now accept
+a chain whose first record is a registration or a record signed by its own account and
+recovery keys (`vault.VerifyRecoveryStart`). Every later link is checked in full, previous hash,
+sequence and the previous recovery key's authority, and the pin must be one of the chain's keys.
+A record holding the pinned key carries that key's signature, so the server cannot start the
+read at a record of its own making and hand authority to its own recovery key. Nor can it drop
+or alter a link after the start. The records before the pin's era decided nothing a client
+relied on: someone holding the pinned account key could already present a chain starting at a
+registration of that key. Removing that dependence on the pinned key itself needs A (D7).
+Tests: `TestEraScopedRecoveryChain`, `TestRecoveryChainPastTheOldLimit`.
+
+The server can still withhold a chain's newest records, as before; a client sees an older head.
+
 ## Escrow (single-tenant only)
 
 - The org admin generates the escrow key in the desktop app. The private key is exported
@@ -444,7 +493,10 @@ Key transparency (a signed, append-only log of public keys) is a later step, not
 - **A lost recovery key cannot be replaced from a device.** Rotation needs the old recovery
   key, so a user who keeps a device but loses the recovery key has no recovery until the
   owner decides how a device alone may re-register one (2026-11-28 Recovery key).
-- **The server can withhold a recovery chain** or a copy. It cannot forge a replacement.
+- **The server can withhold a recovery chain** or a copy. It cannot forge a replacement
+  without the pinned account key (Recovery chain size).
+- **A recovery chain still ends** at `MaxRecoveryChainBytes`, about 4,096 records, until the
+  owner chooses between A, B, C and D (DB-M2).
 
 ## Build plan
 

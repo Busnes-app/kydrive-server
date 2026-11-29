@@ -101,13 +101,8 @@ func distinct(a, b Key) bool {
 // VerifyRecovery checks one transition of the chain. before is nil for registration.
 // Possession of the new keys is proven by their signatures; authority by the old recovery key.
 func VerifyRecovery(before *RecoveryRecord, after RecoveryRecord) error {
-	if !ID(after.Org) || !ValidUserID(after.User) || !after.Key.valid() || !after.Recovery.valid() ||
-		!validDigest(after.Copy) || !distinct(after.Key, after.Recovery) {
-		return ErrInvalid
-	}
-	msg := after.message()
-	if !verify(after.Key, recoveryUserDomain, msg, after.UserSig) || !verify(after.Recovery, recoveryHolderDomain, msg, after.HolderSig) {
-		return ErrInvalid
+	if err := selfSigned(after); err != nil {
+		return err
 	}
 	if before == nil {
 		if after.Change != "register" || after.Sequence != 1 || after.Previous != "" || len(after.Authority) != 0 {
@@ -118,7 +113,7 @@ func VerifyRecovery(before *RecoveryRecord, after RecoveryRecord) error {
 	if after.Org != before.Org || after.User != before.User || after.Sequence != before.Sequence+1 || after.Previous != before.Hash() {
 		return ErrConflict
 	}
-	if !verify(before.Recovery, recoveryAuthorityDomain, msg, after.Authority) {
+	if !verify(before.Recovery, recoveryAuthorityDomain, after.message(), after.Authority) {
 		return ErrDenied
 	}
 	switch after.Change {
@@ -132,6 +127,35 @@ func VerifyRecovery(before *RecoveryRecord, after RecoveryRecord) error {
 		}
 	default:
 		return ErrInvalid
+	}
+	return nil
+}
+
+// selfSigned checks a record's form and its new account and recovery keys' signatures.
+func selfSigned(r RecoveryRecord) error {
+	if !ID(r.Org) || !ValidUserID(r.User) || !r.Key.valid() || !r.Recovery.valid() ||
+		!validDigest(r.Copy) || !distinct(r.Key, r.Recovery) {
+		return ErrInvalid
+	}
+	msg := r.message()
+	if !verify(r.Key, recoveryUserDomain, msg, r.UserSig) || !verify(r.Recovery, recoveryHolderDomain, msg, r.HolderSig) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// VerifyRecoveryStart checks the first record of an era-scoped read (DB-M2): a registration,
+// or a later record its own keys signed. Its authority is not checked, so the caller must
+// already trust its account key; only that key's holder can sign it.
+func VerifyRecoveryStart(first RecoveryRecord) error {
+	if first.Sequence == 1 {
+		return VerifyRecovery(nil, first)
+	}
+	if err := selfSigned(first); err != nil {
+		return err
+	}
+	if first.Sequence < 1 || !validDigest(first.Previous) || (first.Change != "replace" && first.Change != "rotate") {
+		return ErrConflict
 	}
 	return nil
 }
