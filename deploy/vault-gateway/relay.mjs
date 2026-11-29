@@ -128,10 +128,11 @@ export class RelaySession {
 // deletions with KyDrive. KyDrive reserves each admitted write in its quota and answers with the
 // rooms whose reservations still wait for a measurement, so a restart loses nothing.
 export class HistoryLedger {
-  constructor(relay, report, delay = 250) {
+  constructor(relay, report, delay = 250, budget = 20_000) {
     this.relay = relay;
     this.report = report; // async ({ at, history, removed }) => ({ retire, measure })
     this.delay = delay;
+    this.budget = budget; // ms of measuring per sync, well inside KyDrive's one-minute window
     this.pending = new Set(); // rooms to measure, in order
     this.removed = [];
     this.timer = null;
@@ -143,6 +144,10 @@ export class HistoryLedger {
     if (room.length !== 32) return;
     this.pending.add(room);
     this.schedule(this.delay);
+  }
+
+  requeue(rooms) {
+    this.pending = new Set([...rooms, ...this.pending]);
   }
 
   schedule(delay) {
@@ -158,15 +163,27 @@ export class HistoryLedger {
     if (this.running) return this.running;
     this.running = (async () => {
       const at = Date.now(); // before measuring: KyDrive expires reservations older than this
+      // Dequeue the batch first, so a room touched while it is measured stays queued.
       const taken = [...this.pending].slice(0, 256);
-      const history = [];
-      for (const room of taken) history.push({ room, bytes: await this.relay.size(room) });
-      const removed = this.removed.slice(0, 100);
-      const { retire, measure } = await this.report({ at, history, removed });
-      this.removed = this.removed.slice(removed.length);
-      // Measured rooms leave the queue; KyDrive lists any whose writes the measurement missed,
-      // and they rejoin at the back.
       for (const room of taken) this.pending.delete(room);
+      const history = [];
+      let reply;
+      try {
+        for (const room of taken) {
+          if (Date.now() - at > this.budget) break;
+          history.push({ room, bytes: await this.relay.size(room) });
+        }
+        const removed = this.removed.slice(0, 100);
+        reply = await this.report({ at, history, removed });
+        this.removed = this.removed.slice(removed.length);
+      } catch (error) {
+        this.requeue(taken);
+        throw error;
+      }
+      // Rooms the budget left unmeasured go back to the front; KyDrive lists any whose writes
+      // the measurement missed, and they rejoin at the back.
+      this.requeue(taken.slice(history.length));
+      const { retire, measure } = reply;
       for (const room of measure) this.pending.add(room);
       for (const room of retire) {
         if (!this.removed.includes(room) && await this.relay.remove(room)) this.removed.push(room);

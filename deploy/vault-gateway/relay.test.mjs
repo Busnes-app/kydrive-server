@@ -109,6 +109,38 @@ test('a failed report keeps the rooms queued', async () => {
   clearTimeout(ledger.timer);
 });
 
+test('a room touched while its report is pending is measured again', async () => {
+  const relay = { size: async () => 0, remove: async () => true };
+  let ledger;
+  const reports = [];
+  ledger = new HistoryLedger(relay, async body => {
+    reports.push(body);
+    if (reports.length === 1) ledger.touch(room); // a write lands after the size was read
+    return { retire: [], measure: [] };
+  }, 1e9);
+  ledger.touch(room);
+  await ledger.sync();
+  assert.ok(ledger.pending.has(room));
+  await ledger.sync();
+  assert.deepEqual(reports[1].history, [{ room, bytes: 0 }]);
+  clearTimeout(ledger.timer);
+});
+
+test('a slow relay ends the batch at the time budget and keeps the rest first in line', async () => {
+  const relay = { size: async () => { await new Promise(r => setTimeout(r, 10)); return 0; }, remove: async () => true };
+  const reports = [];
+  const ledger = new HistoryLedger(relay, async body => { reports.push(body); return { retire: [], measure: [] }; }, 1e9, 25);
+  const rooms = Array.from({ length: 12 }, (_, i) => 'e' + i.toString(16).padStart(31, '0'));
+  for (const r of rooms) ledger.touch(r);
+  await ledger.sync();
+  const first = reports[0].history.map(h => h.room);
+  assert.ok(first.length > 0 && first.length < rooms.length, 'measured ' + first.length);
+  assert.deepEqual([...ledger.pending], rooms.slice(first.length), 'the unmeasured rooms keep their place');
+  for (let i = 0; i < rooms.length && ledger.pending.size; i++) await ledger.sync();
+  assert.deepEqual(reports.flatMap(r => r.history.map(h => h.room)), rooms);
+  clearTimeout(ledger.timer);
+});
+
 test('every queued room is measured within a bounded number of syncs', async () => {
   const measured = new Set();
   const relay = { size: async r => { measured.add(r); return 0; }, remove: async () => true };
