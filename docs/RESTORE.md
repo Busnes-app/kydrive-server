@@ -43,14 +43,29 @@ row. A future multi-mode startup records its effective configuration afresh.
 ## Restoring a multi-tenant PostgreSQL deployment
 
 A multi-tenant deposit snapshots PostgreSQL from one read-only transaction into the usual
-`data/ky_server.db` member, recording its tenancy and staff org, so steps 1 to 4 and the
-drill are as above. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
+`data/ky_server.db` member, recording its tenancy and staff org, so steps 1 to 3 and the
+drill are as above.
+
+Its blobs are not copied through Restic. They stay in the cell's bucket, under each org's
+`cells/<home>/orgs/<org>/blobs/` prefix, and the capsule's `data/drive-bulk.json` (version 3)
+pins the S3 version of every blob the database references. The deposit refuses a bucket
+without versioning, and a referenced blob that has no current version or the wrong size.
+Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
+An org purge erases all of that org's versions, so a capsule from before the purge cannot
+bring its blobs back.
+
+Instead of step 4, run `bulk-restore -opened /private/opened` with the restored host's
+`KYDRIVE_S3_*` settings. It checks every pin against the database, then removes the delete
+markers above each pinned version so it is current again. It refuses a pinned version that is
+gone, or a name that holds another version, and that blob is left as it was. The drill checks
+only that every pinned version exists at its size: it never writes to the bucket and does not
+decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
 `migrate-postgres` (DEPLOYMENT.md, "Moving to PostgreSQL"), run from the opened directory's
 settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`. It creates the
 multi-tenant schema the snapshot records, copies and verifies every row, and keeps change
 sequence numbers. Single-tenant PostgreSQL still has no KyDrive backup, and multi-mode
-startup stays refused; this restores the database, not the shared object storage.
+startup stays refused. There is no per-org restore: a restore rewinds every org in the cell.
 
 The restore reset drops every org's storage grant, so no org adds bytes until KyIdentity
 grants again. The restored report sequences are older than the ones KyIdentity holds, so it

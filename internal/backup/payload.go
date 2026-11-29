@@ -130,7 +130,12 @@ func Collect(ctx context.Context, cfg *config.Config, appVersion string, purpose
 		return recoveryclient.Payload{}, err
 	}
 
-	bulk, err := CollectBulk(ctx, cfg.Database.DataDir, dbBytes, cfg.Security.EncryptionKey, purpose)
+	var bulk []byte
+	if cfg.Database.Tenancy == "multi" {
+		bulk, err = CollectPinned(ctx, cfg.ObjectStorage.S3(), cfg.Database.DataDir, dbBytes)
+	} else {
+		bulk, err = CollectBulk(ctx, cfg.Database.DataDir, dbBytes, cfg.Security.EncryptionKey, purpose)
+	}
 	if err != nil {
 		return recoveryclient.Payload{}, err
 	}
@@ -390,7 +395,7 @@ func Members(cfg *config.Config) []string {
 	if cfg.Security.IdentityKey != nil {
 		m = append(m, identityKeyPath)
 	}
-	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" {
+	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" || cfg.Database.Tenancy == "multi" {
 		m = append(m, BulkManifestPath)
 	}
 	if _, err := os.Stat(recoveryclient.RecoveryKeyPath(cfg.Database.DataDir)); err == nil {
