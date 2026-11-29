@@ -309,4 +309,3 @@ func (s *Store) ExpireTickets(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_peer_picks WHERE expires<=?`, time.Now().Unix())
 	return err
 }
-

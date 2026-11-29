@@ -78,7 +78,6 @@ func SetKyPostForTest(s *Server, url string, secret []byte, source string) {
 // ResolveKyPostForTest runs one KyIdentity lookup.
 func ResolveKyPostForTest(s *Server, ctx context.Context) bool { return s.resolveKyPost(ctx) }
 
-
 // SyncSuiteGroupsForTest runs one suite group pass.
 func SyncSuiteGroupsForTest(s *Server, ctx context.Context) { s.syncSuiteGroups(ctx) }
 
