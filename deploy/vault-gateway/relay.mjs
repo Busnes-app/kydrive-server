@@ -28,9 +28,9 @@ export class RelaySession {
     let seq = 0;
     let fail, session, failed = false;
     const ready = new Promise((resolve, reject) => {
-      // A relay that never identifies fails the session, so the next call reconnects.
+      // A relay that never identifies fails the session, so the next call reconnects. The timer
+      // stays referenced: a caller awaiting identification must see it fire, not an emptied loop.
       const identity = setTimeout(() => fail(Error('relay identity timed out')), this.timeout);
-      identity.unref?.();
       fail = error => {
         clearTimeout(identity);
         if (failed) return;
