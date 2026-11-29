@@ -140,23 +140,43 @@ func lowerHex(value string) bool {
 	}) == -1
 }
 
-// Deletion actions. A deletion statement lets every member tell a member's trash, restore or
-// purge from one the server forged. It does not protect availability: the server can still
-// destroy ciphertext, but it cannot make that look member-made. S2's change feed reuses it.
+// Tree statement actions. A statement lets every member tell a member's change to the vault
+// tree from one the server forged: create and move place an item under a parent with a sealed
+// name; trash, restore and purge are the deletion statements of S1. It does not protect
+// availability: the server can still destroy ciphertext, but it cannot make that look
+// member-made. The type keeps its S1 name, Deletion.
 const (
+	Create         = "create"
+	Move           = "move"
 	Trash          = "trash"
 	Restore        = "restore"
 	Purge          = "purge"
+	FileItem       = "file"
+	FolderItem     = "folder"
+	MaxNameBytes   = 4096
 	deletionDomain = "kydrive-vault-deletion-v1"
 )
 
-// Deletion is a member-signed trash, restore or purge of one file (Revision 0) or a purge of
-// one older version (Revision n). Nonce, 32 random bytes in hex, is single-use per vault.
+// Deletion is a member-signed statement about one item (Document.File, a file or folder ID).
+// Revision n > 0 purges one older file version. Nonce, 32 random bytes in hex, is single-use
+// per vault.
+//
+// Kind set marks a tree statement (S2): Sequence and Previous chain it to the vault's tree
+// head (Previous is Hash of the statement at Sequence-1, "" for the first), so a member can
+// tell a dropped, reordered or cross-vault statement. Create and move carry the new Parent
+// ("" is the vault root), the client-sealed Name and its keyed collision Tag. The tree fields
+// are omitted from an S1 statement, so its signed bytes are unchanged.
 type Deletion struct {
 	Document
 	Action    string `json:"action"`
 	Revision  int64  `json:"revision"`
 	Nonce     string `json:"nonce"`
+	Kind      string `json:"kind,omitempty"`
+	Parent    string `json:"parent,omitempty"`
+	Name      []byte `json:"name,omitempty"`
+	Tag       string `json:"tag,omitempty"`
+	Sequence  int64  `json:"sequence,omitempty"`
+	Previous  string `json:"previous,omitempty"`
 	Signature []byte `json:"signature"`
 }
 
@@ -166,6 +186,12 @@ func (d Deletion) unsigned() []byte {
 	return data
 }
 
+// Hash names the signed statement in the tree chain.
+func (d Deletion) Hash() string {
+	data, _ := json.Marshal(d)
+	return Digest(data)
+}
+
 func (d Deletion) Sign(key *hybridsig.PrivateKey) (Deletion, error) {
 	var err error
 	d.Signature, err = key.Sign(deletionDomain, d.unsigned())
@@ -173,11 +199,56 @@ func (d Deletion) Sign(key *hybridsig.PrivateKey) (Deletion, error) {
 }
 
 func (d Deletion) Verify(key *hybridsig.PublicKey) error {
-	if !d.Document.valid() || !validDigest(d.Nonce) || d.Revision < 0 ||
-		(d.Action != Trash && d.Action != Restore && d.Action != Purge) ||
-		(d.Revision != 0 && d.Action != Purge) ||
+	if !d.Document.valid() || !validDigest(d.Nonce) || d.Revision < 0 || !d.validTree() ||
+		(d.Revision != 0 && (d.Action != Purge || d.Kind == FolderItem)) ||
 		key == nil || key.Verify(deletionDomain, d.unsigned(), d.Signature) != nil {
 		return ErrInvalid
 	}
 	return nil
+}
+
+func (d Deletion) validTree() bool {
+	places := d.Action == Create || d.Action == Move
+	deletes := d.Action == Trash || d.Action == Restore || d.Action == Purge
+	if d.Kind == "" {
+		return deletes && d.Parent == "" && d.Name == nil && d.Tag == "" && d.Sequence == 0 && d.Previous == ""
+	}
+	if (d.Kind != FileItem && d.Kind != FolderItem) || d.Sequence < 1 || (d.Sequence == 1) != (d.Previous == "") ||
+		(d.Previous != "" && !validDigest(d.Previous)) {
+		return false
+	}
+	switch {
+	case places:
+		return (d.Parent == "" || ID(d.Parent)) && d.Parent != d.File && len(d.Name) > 0 && len(d.Name) <= MaxNameBytes && validDigest(d.Tag)
+	case deletes:
+		return d.Parent == "" && d.Name == nil && d.Tag == ""
+	}
+	return false
+}
+
+// FeedEntry is one entry of a vault's change feed: a tree statement or a version's signed
+// revision manifest. Seq is the server's cursor and is not signed; the statement chain and
+// each file's contiguous revision numbers are what a client checks (pkg/vaultclient Tree).
+type FeedEntry struct {
+	Seq      int64     `json:"seq"`
+	Op       *Deletion `json:"op,omitempty"`
+	Revision *Revision `json:"revision,omitempty"`
+}
+
+// TreeHead is the newest tree statement: its Sequence and Hash.
+type TreeHead struct {
+	Sequence int64  `json:"sequence"`
+	Hash     string `json:"hash"`
+}
+
+// TreeItem is one placed, unpurged item of a snapshot: the create or move that set its parent
+// and sealed name (Placement), the statement behind its state, and its newest revision.
+type TreeItem struct {
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`
+	Parent    string   `json:"parent"`
+	State     string   `json:"state"`
+	Placement Deletion `json:"placement"`
+	Statement Deletion `json:"statement"`
+	Latest    int64    `json:"latest"`
 }

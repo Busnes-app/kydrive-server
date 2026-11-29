@@ -1,0 +1,280 @@
+package api_test
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+type vaultFeedPage struct {
+	Entries []vault.FeedEntry `json:"entries"`
+	Tree    vault.TreeHead    `json:"tree"`
+	Next    int64             `json:"next"`
+	More    bool              `json:"more"`
+}
+
+type vaultTreePage struct {
+	Items []vault.TreeItem `json:"items"`
+	Tree  vault.TreeHead   `json:"tree"`
+	Feed  int64            `json:"feed"`
+	Next  string           `json:"next"`
+}
+
+func (v *uploadVault) feed(d *signer) vaultFeedPage {
+	v.t.Helper()
+	var page vaultFeedPage
+	if err := json.Unmarshal(v.call(d, "GET", "/api/vaults/"+v.head.Vault+"/feed", nil, 200).Body.Bytes(), &page); err != nil {
+		v.t.Fatal(err)
+	}
+	return page
+}
+
+func (v *uploadVault) snapshot(d *signer) vaultTreePage {
+	v.t.Helper()
+	var page vaultTreePage
+	if err := json.Unmarshal(v.call(d, "GET", "/api/vaults/"+v.head.Vault+"/tree", nil, 200).Body.Bytes(), &page); err != nil {
+		v.t.Fatal(err)
+	}
+	return page
+}
+
+// create places an item as the manager, with a name tag the test chooses.
+func (v *uploadVault) create(kind, item, parent, tag string, want int) {
+	v.t.Helper()
+	v.post(v.mgrA, v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: kind, Parent: parent,
+		Name: []byte("sealed"), Tag: vault.Digest([]byte(tag))}, item), want)
+}
+
+func (v *uploadVault) move(item, parent, tag string, want int) {
+	v.t.Helper()
+	v.post(v.mgrA, v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Move, Kind: v.kindOf(item), Parent: parent,
+		Name: []byte("sealed"), Tag: vault.Digest([]byte(tag))}, item), want)
+}
+
+func (v *uploadVault) kindOf(item string) string {
+	if v.count(`SELECT COUNT(*) FROM drive_vault_file_states WHERE file_id=? AND kind='folder'`, item) == 1 {
+		return vault.FolderItem
+	}
+	return vault.FileItem
+}
+
+func (v *uploadVault) state(kind, item, action string, want int) {
+	v.t.Helper()
+	v.post(v.mgrA, v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: action, Kind: kind}, item), want)
+}
+
+// demote makes the editor a reader, rotating the key as every role change does.
+func (v *uploadVault) demote() {
+	v.t.Helper()
+	next := mustAge(v.t)
+	r := v.head
+	r.Sequence, r.Previous, r.Change, r.Target, r.Signature = v.head.Sequence+1, v.head.Link().Hash(), "role", "usr_upzed", nil
+	r.State = vault.State{Generation: v.head.State.Generation + 1, Recipient: next.Recipient().String(),
+		Previous: v.wrap(next, v.gen.String()), NameIndex: v.wrap(next, "index3"),
+		Members: []vault.Member{
+			{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, next.String())},
+			{User: "usr_upzed", Fingerprint: v.edPrint, Role: vault.Reader, Wrap: v.wrap(v.edAge, next.String())},
+		}}
+	v.commit(r)
+	v.gen = next
+}
+
+// TestVaultTreeRules: folders nest, live names are unique per folder, a folder never moves
+// into its own subtree, and a folder's trash covers its subtree until restored or purged.
+func TestVaultTreeRules(t *testing.T) {
+	v := newUploadVault(t)
+	a, b, f, g := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	v.create(vault.FolderItem, a, "", "a", 204)
+	v.create(vault.FolderItem, b, a, "b", 204)
+	v.create(vault.FileItem, f, b, "f", 204)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 1, v.seal([]byte("inside")))
+	v.create(vault.FileItem, g, "", "a", 409)               // a live name at the root
+	v.create(vault.FileItem, g, uuid.NewString(), "g", 404) // no such folder
+	v.create(vault.FolderItem, f, "", "f2", 409)            // an existing item
+	v.create(vault.FileItem, g, f, "g", 404)                // a file is no folder
+	v.move(a, b, "a", 409)                                  // into its own subtree
+	v.move(f, "", "a", 409)                                 // onto a live name
+	v.move(f, "", "f", 204)
+	v.move(f, b, "f", 204)
+
+	// Trash of a covers b and f: no version, statement or new item inside it.
+	v.state(vault.FolderItem, a, vault.Trash, 204)
+	late := v.seal([]byte("late"))
+	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, f, 2, vault.Digest(late), int64(len(late))), 409)
+	v.state(vault.FileItem, f, vault.Trash, 409)
+	v.move(f, "", "f", 409)
+	v.create(vault.FileItem, g, b, "g", 409)
+	v.create(vault.FolderItem, g, "", "a", 204) // a trashed name is free
+	v.state(vault.FolderItem, a, vault.Restore, 409)
+	v.state(vault.FolderItem, g, vault.Trash, 204)
+	v.state(vault.FolderItem, a, vault.Restore, 204)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 2, late)
+
+	// Purging a trashed folder purges its subtree and frees its quota and blobs.
+	v.state(vault.FolderItem, a, vault.Trash, 204)
+	blobs := blobFiles(t, v.cfg.Database.DataDir)
+	v.state(vault.FolderItem, a, vault.Purge, 204)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 || blobFiles(t, v.cfg.Database.DataDir) != blobs-2 {
+		t.Fatalf("folder purge kept %d versions", n)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_file_states WHERE state='purged'`); n != 3 {
+		t.Fatalf("%d items purged, want 3", n)
+	}
+	v.state(vault.FolderItem, a, vault.Restore, 404)
+	snap := v.snapshot(v.ed)
+	if len(snap.Items) != 1 || snap.Items[0].ID != g || snap.Items[0].State != "trashed" || snap.Tree != v.tree {
+		t.Fatalf("snapshot %+v", snap)
+	}
+	if err := snap.Items[0].Placement.Verify(v.mgrKey.Public()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The trash age purges a trashed folder's subtree.
+	c, h := uuid.NewString(), uuid.NewString()
+	v.create(vault.FolderItem, c, "", "c", 204)
+	v.create(vault.FileItem, h, c, "h", 204)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, h, 1, v.seal([]byte("aged")))
+	v.state(vault.FolderItem, c, vault.Trash, 204)
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_file_states SET at=at-31*86400 WHERE file_id=?`, c); err != nil {
+		t.Fatal(err)
+	}
+	purged, err := v.st.Drive().ApplyVaultRetention(t.Context(), time.Now(), 30)
+	if err != nil || len(purged) != 1 || v.count(`SELECT COUNT(*) FROM drive_vault_file_states WHERE file_id=? AND state='purged'`, h) != 1 {
+		t.Fatalf("retention purged %v, %v", purged, err)
+	}
+
+	// The feed holds every accepted statement and version, in commit order.
+	page := v.feed(v.ed)
+	ops, versions := 0, 0
+	for i, e := range page.Entries {
+		if e.Seq != int64(i+1) {
+			t.Fatalf("entry %d has seq %d", i, e.Seq)
+		}
+		if e.Op != nil {
+			ops++
+		} else {
+			versions++
+		}
+	}
+	if int64(ops) != v.tree.Sequence || versions != 3 || page.Tree != v.tree || page.More {
+		t.Fatalf("feed %d ops, %d versions, tree %+v", ops, versions, page.Tree)
+	}
+}
+
+// TestVaultTreeRefusals: the server refuses a forged or altered statement, a statement that
+// does not extend the tree head (a replay or a fork), a cross-vault statement, a non-member
+// and a demoted member.
+func TestVaultTreeRefusals(t *testing.T) {
+	v := newUploadVault(t)
+	f := uuid.NewString()
+	created := v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, f)
+	v.post(v.mgrA, created, 204)
+
+	// Forged: the editor signs a rename naming the manager; a renamed statement after signing.
+	rename := vault.Deletion{Action: vault.Move, Kind: vault.FileItem, Name: []byte("sealed"), Tag: vault.Digest([]byte("x"))}
+	v.post(v.mgrA, v.op("usr_upmgr", v.edKey, rename, f), 400)
+	altered := v.op("usr_upmgr", v.mgrKey, rename, f)
+	altered.Name = []byte("other name")
+	v.post(v.mgrA, altered, 400)
+
+	// Two statements built on one head: one wins, the other must be rebuilt.
+	one, two := v.op("usr_upmgr", v.mgrKey, rename, f), v.op("usr_upzed", v.edKey, rename, f)
+	v.post(v.mgrA, one, 204)
+	v.post(v.ed, two, 409)
+	// Replays: the head statement again changes nothing; an older one is refused.
+	v.post(v.mgrA, one, 204)
+	if page := v.feed(v.mgrA); len(page.Entries) != 2 || page.Tree != v.tree {
+		t.Fatalf("a retried statement changed the feed: %+v", page)
+	}
+	v.post(v.mgrA, created, 409)
+	// A fresh statement reusing a nonce.
+	reuse := v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Trash, Kind: vault.FileItem}, f)
+	reuse.Nonce = one.Nonce
+	reuse, _ = reuse.Sign(v.mgrKey)
+	v.post(v.mgrA, reuse, 409)
+	// S1's unchained statement.
+	unchained, _ := (vault.Deletion{Document: reuse.Document, Action: vault.Trash, Nonce: vault.Digest([]byte("s1"))}).Sign(v.mgrKey)
+	v.apply(v.mgrA, unchained, 400)
+
+	// Cross-vault: a statement for another vault, at this vault's path or its own.
+	other := v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Trash, Kind: vault.FileItem}, f)
+	other.Vault = uuid.NewString()
+	other, _ = other.Sign(v.mgrKey)
+	v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/items/"+f, vaultJSON(map[string]any{"op": other, "checkpoint": v.cp}), 400)
+	v.call(v.mgrA, "POST", "/api/vaults/"+other.Vault+"/items/"+f, vaultJSON(map[string]any{"op": other, "checkpoint": v.cp}), 404)
+
+	// A non-member reads and writes nothing.
+	out := linkSigned(t, v.srv, loginAs(t, v.srv, v.st, "upout", "user"), api.DeviceOriginForTest(v.srv))
+	v.call(out, "GET", "/api/vaults/"+v.head.Vault+"/feed", nil, 404)
+	v.call(out, "GET", "/api/vaults/"+v.head.Vault+"/tree", nil, 404)
+	v.post(out, v.op("usr_upout", v.mgrKey, vault.Deletion{Action: vault.Trash, Kind: vault.FileItem}, f), 404)
+
+	// A demoted member's statement is refused; they still read the feed.
+	v.post(v.ed, v.op("usr_upzed", v.edKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()), 204)
+	v.demote()
+	v.post(v.ed, v.op("usr_upzed", v.edKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()), 403)
+	v.feed(v.ed)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_feed WHERE kind='op'`); int64(n) != v.tree.Sequence {
+		t.Fatalf("%d statements in the feed, tree at %d", n, v.tree.Sequence)
+	}
+}
+
+// TestVaultRoutesCarryNoPlaintextDigest: the server never learns a vault file's plaintext, so
+// no vault route can return its SHA-256 (whole-drive E2E decisions, section 4). Every route a
+// member reads is checked for the plaintext digest in hex and base64.
+func TestVaultRoutesCarryNoPlaintextDigest(t *testing.T) {
+	v := newUploadVault(t)
+	plain := []byte("a file whose equality must not leak")
+	sum := sha256.Sum256(plain)
+	leaks := []string{hex.EncodeToString(sum[:]), strings.ToUpper(hex.EncodeToString(sum[:])),
+		base64.StdEncoding.EncodeToString(sum[:]), base64.RawURLEncoding.EncodeToString(sum[:])}
+	file := uuid.NewString()
+	v.place(file)
+	body := v.seal(plain)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, body)
+	r := v.revision("usr_upmgr", v.mgrKey, file, 2, vault.Digest(body), int64(len(body)))
+	v.call(v.mgrA, "PUT", "/api/vaults/"+r.Vault+"/files/"+file+"/versions/2", body, 204,
+		"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Content-SHA256", r.Digest)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 1), 204)
+	id := v.head.Vault
+	cipher := false
+	for _, path := range []string{
+		"/api/vaults/" + id + "/feed", "/api/vaults/" + id + "/tree", "/api/vaults/" + id + "/deletions",
+		"/api/vaults/" + id + "/records", "/api/vaults/" + id + "/files/" + file + "/versions/latest",
+		"/api/vaults/" + id + "/files/" + file + "/versions/2",
+	} {
+		w := v.call(v.mgrB, "GET", path, nil, 200)
+		var all strings.Builder
+		all.WriteString(w.Body.String())
+		for name, values := range w.Header() {
+			all.WriteString(name + ":" + strings.Join(values, ",") + "\n")
+			for _, value := range values {
+				if decoded, err := base64.RawURLEncoding.DecodeString(value); err == nil {
+					all.Write(decoded)
+				}
+			}
+		}
+		for _, leak := range leaks {
+			if strings.Contains(all.String(), leak) {
+				t.Fatalf("%s returns the plaintext digest", path)
+			}
+		}
+		cipher = cipher || strings.Contains(all.String(), vault.Digest(body))
+	}
+	if !cipher {
+		t.Fatal("no route returned the ciphertext digest, so the scan proves nothing")
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE digest=?`, leaks[0]); n != 0 {
+		t.Fatal("the version catalogue stores the plaintext digest")
+	}
+}

@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
+  vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a
+  member-signed `create`, `move`, `trash`, `restore` or `purge` statement, chained to the tree
+  head, with client-sealed names and keyed name tags. A folder's trash and purge cover its
+  subtree. `GET /api/vaults/{id}/feed` and `GET /api/vaults/{id}/tree` serve the feed and a
+  snapshot, which `pkg/vaultclient` verifies. Trash, restore and purge now need a placed item
+  and a chained statement; S1's unchained statements are refused. Drive schema 38.
 - **Vault recovery key (server).** Signed native devices register a recovery key and an
   encrypted copy of their vault key, fetch their own copy, rotate the recovery key, and replace
   their vault key with a recovery-signed request. Managers re-add a replaced member with a

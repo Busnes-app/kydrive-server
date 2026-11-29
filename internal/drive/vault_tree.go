@@ -1,0 +1,324 @@
+package drive
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// The encrypted tree (design spec, "Encrypted tree (S2)"). Every change to a vault's folders
+// and files is a member-signed vault.Deletion chained to the tree head, so members can verify
+// each one and tell a dropped, reordered or replayed statement. The server stores the client's
+// sealed names and keyed tags and never sees a plaintext name.
+
+// maxVaultDepth bounds a folder path walk.
+const maxVaultDepth = 256
+
+type vaultItem struct{ kind, parent, state string } // kind "" is an unplaced S1 row
+
+func vaultItemRow(ctx context.Context, q queryer, org, id, item string) (vaultItem, bool, error) {
+	var it vaultItem
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(kind,''),COALESCE(parent,''),state FROM drive_vault_file_states WHERE org_id=? AND vault_id=? AND file_id=?`,
+		org, id, item).Scan(&it.kind, &it.parent, &it.state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return vaultItem{state: vaultLive}, false, nil
+	}
+	return it, err == nil, err
+}
+
+// vaultPath walks from folder up to the root. It fails with ErrMissing when a step is not a
+// placed folder, and reports whether every folder is live and whether item is among them.
+func vaultPath(ctx context.Context, q queryer, org, id, folder, item string) (live, contains bool, err error) {
+	live = true
+	for depth := 0; folder != ""; depth++ {
+		it, found, err := vaultItemRow(ctx, q, org, id, folder)
+		if err != nil {
+			return false, false, err
+		}
+		if !found || it.kind != vault.FolderItem || it.state == vaultPurged {
+			return false, false, vault.ErrMissing
+		}
+		if depth == maxVaultDepth {
+			return false, false, vault.ErrInvalid
+		}
+		live = live && it.state == vaultLive
+		contains = contains || folder == item
+		folder = it.parent
+	}
+	return live, contains, nil
+}
+
+// vaultTreeHead is the newest tree statement and the feed cursor.
+func vaultTreeHead(ctx context.Context, q queryer, org, id string) (vault.TreeHead, int64, error) {
+	var head vault.TreeHead
+	var feed int64
+	err := q.QueryRowContext(ctx, `SELECT tree_sequence,tree_hash,feed_sequence FROM drive_vaults WHERE org_id=? AND id=?`, org, id).
+		Scan(&head.Sequence, &head.Hash, &feed)
+	return head, feed, err
+}
+
+// appendVaultFeed adds one tree statement ("op") or version manifest ("version") to the feed.
+func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
+	var seq int64
+	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, org, id).Scan(&seq); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind) VALUES(?,?,?,?,?)`, org, id, seq, body, kind)
+	return err
+}
+
+// purgeVaultSubtree purges item and everything under it, and returns the blobs to remove
+// after commit.
+func purgeVaultSubtree(ctx context.Context, tx *sql.Tx, org, id, item string) ([]string, error) {
+	ids, err := column(ctx, tx, `WITH RECURSIVE sub(id) AS (
+ SELECT file_id FROM drive_vault_file_states WHERE org_id=?1 AND vault_id=?2 AND file_id=?3
+ UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
+SELECT id FROM sub`, org, id, item)
+	if err != nil {
+		return nil, err
+	}
+	var blobs []string
+	for _, x := range ids {
+		b, err := purgeVaultFile(ctx, tx, org, id, x)
+		if err != nil {
+			return nil, err
+		}
+		blobs = append(blobs, b...)
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET state='purged',at=? WHERE org_id=? AND vault_id=? AND file_id=?`, time.Now().Unix(), org, id, x); err != nil {
+			return nil, err
+		}
+	}
+	return blobs, nil
+}
+
+// ApplyVaultOp applies one member-signed tree statement: create or move an item, or trash,
+// restore or purge it. The signer must be the caller, an editor at the exact current membership
+// head under a fresh witness checkpoint; the statement must extend the tree head and its nonce
+// must be new to the vault. A retry of the statement at the tree head changes nothing. It
+// returns the blobs to remove after commit.
+func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) ([]string, error) {
+	if d.Kind == "" {
+		return nil, vault.ErrInvalid // S1's unchained statements are no longer accepted
+	}
+	statement, _ := json.Marshal(d)
+	hash := d.Hash()
+	var blobs []string
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		blobs = nil
+		signer, err := vaultDocumentSigner(ctx, tx, user, d.Document, cp, witness, clock)
+		if err != nil {
+			return err
+		}
+		if err := d.Verify(signer); err != nil {
+			return err
+		}
+		if head, _, err := vaultTreeHead(ctx, tx, d.Org, d.Vault); err != nil || (head.Sequence == d.Sequence && head.Hash == hash) {
+			return err
+		}
+		// Extend the tree head, and fence membership changes as a version commit does.
+		n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_vaults SET tree_sequence=?,tree_hash=?
+WHERE org_id=? AND id=? AND sequence=? AND hash=? AND tree_sequence=? AND tree_hash=?`,
+			d.Sequence, hash, d.Org, d.Vault, d.Head.Sequence, d.Head.Hash, d.Sequence-1, d.Previous))
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return vault.ErrConflict
+		}
+		// A vault from before schema 37 gets its workspace here, so retention can find it.
+		if _, err := vaultWorkspace(ctx, tx, d.Org, d.Vault); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_nonces(org_id,vault_id,nonce) VALUES(?,?,?)`, d.Org, d.Vault, d.Nonce); err != nil {
+			if uniqueViolation(err) {
+				return vault.ErrConflict
+			}
+			return err
+		}
+		if blobs, err = applyVaultOp(ctx, tx, d, string(statement)); err != nil {
+			if uniqueViolation(err) {
+				return vault.ErrConflict // a live sibling has this name
+			}
+			return err
+		}
+		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, "op", string(statement)); err != nil {
+			return err
+		}
+		return event(WithOrg(ctx, d.Org), tx, user, "vault."+d.Kind+"_"+d.Action, d.File)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return blobs, nil
+}
+
+func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement string) ([]string, error) {
+	org, id, now := d.Org, d.Vault, time.Now().Unix()
+	item, found, err := vaultItemRow(ctx, tx, org, id, d.File)
+	if err != nil {
+		return nil, err
+	}
+	if d.Action == vault.Create {
+		if found {
+			return nil, vault.ErrConflict
+		}
+		// Versions uploaded before placement make the ID a file's.
+		if latest, err := vaultLatest(ctx, tx, org, id, d.File); err != nil || (latest > 0 && d.Kind == vault.FolderItem) {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		if live, _, err := vaultPath(ctx, tx, org, id, d.Parent, d.File); err != nil || !live {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement,kind,parent,tag,placement)
+VALUES(?,?,?,'live',?,?,?,?,?,?)`, org, id, d.File, now, statement, d.Kind, d.Parent, d.Tag, statement)
+		return nil, err
+	}
+	if !found || item.kind != d.Kind || item.state == vaultPurged {
+		return nil, vault.ErrMissing
+	}
+	// The item's own place: a statement about an item inside a trashed folder is refused.
+	placed, _, err := vaultPath(ctx, tx, org, id, item.parent, d.File)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case d.Action == vault.Move && item.state == vaultLive && placed:
+		live, cycle, err := vaultPath(ctx, tx, org, id, d.Parent, d.File)
+		if err != nil || !live || cycle {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET parent=?,tag=?,placement=? WHERE org_id=? AND vault_id=? AND file_id=?`,
+			d.Parent, d.Tag, statement, org, id, d.File)
+		return nil, err
+	case d.Action == vault.Trash && item.state == vaultLive && placed, d.Action == vault.Restore && item.state == vaultTrashed && placed:
+		state := vaultTrashed
+		if d.Action == vault.Restore {
+			state = vaultLive
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET state=?,at=?,statement=? WHERE org_id=? AND vault_id=? AND file_id=?`,
+			state, now, statement, org, id, d.File)
+		return nil, err
+	case d.Action == vault.Purge && d.Revision == 0 && item.state == vaultTrashed:
+		blobs, err := purgeVaultSubtree(ctx, tx, org, id, d.File)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET statement=? WHERE org_id=? AND vault_id=? AND file_id=?`, statement, org, id, d.File)
+		}
+		return blobs, err
+	case d.Action == vault.Purge && d.Revision > 0:
+		// The current version goes only with its file, through the trash.
+		latest, err := vaultLatest(ctx, tx, org, id, d.File)
+		if err != nil || d.Revision >= latest {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		var blob string
+		err = tx.QueryRowContext(ctx, `DELETE FROM drive_vault_versions WHERE org_id=? AND vault_id=? AND file_id=? AND revision=? RETURNING blob`,
+			org, id, d.File, d.Revision).Scan(&blob)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, vault.ErrMissing
+		}
+		if err != nil {
+			return nil, err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_version_purges(org_id,vault_id,file_id,revision,statement) VALUES(?,?,?,?,?)`,
+			org, id, d.File, d.Revision, statement)
+		return []string{blob}, err
+	}
+	return nil, vault.ErrConflict
+}
+
+// VaultFeed returns up to limit feed entries after the cursor, the tree head and whether more
+// follow. The feed is never pruned, so a new device verifies the whole tree from entry 1.
+func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more bool, err error) {
+	if after < 0 || limit < 1 {
+		return nil, head, false, ErrInvalid
+	}
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		entries, head, more = []vault.FeedEntry{}, vault.TreeHead{}, false
+		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		if err != nil {
+			return err
+		}
+		if head, _, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT seq,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? AND seq>? ORDER BY seq LIMIT ?`, record.Org, id, after, limit+1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if len(entries) == limit {
+				more = true
+				break
+			}
+			var e vault.FeedEntry
+			var kind, body string
+			if err := rows.Scan(&e.Seq, &kind, &body); err != nil {
+				return err
+			}
+			if kind == "op" {
+				e.Op = new(vault.Deletion)
+				err = json.Unmarshal([]byte(body), e.Op)
+			} else {
+				e.Revision = new(vault.Revision)
+				err = json.Unmarshal([]byte(body), e.Revision)
+			}
+			if err != nil {
+				return err
+			}
+			entries = append(entries, e)
+		}
+		return rows.Err()
+	})
+	return entries, head, more, err
+}
+
+// VaultTree pages a vault's placed, unpurged items by ID after afterID. head and feed are the
+// tree head and feed cursor in the same transaction. nextID is "" on the last page.
+func (s *Store) VaultTree(ctx context.Context, user, id, afterID string, limit int) (items []vault.TreeItem, head vault.TreeHead, feed int64, nextID string, err error) {
+	if limit < 1 {
+		return nil, head, 0, "", ErrInvalid
+	}
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		items, head, feed, nextID = []vault.TreeItem{}, vault.TreeHead{}, 0, ""
+		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		if err != nil {
+			return err
+		}
+		if head, feed, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT s.file_id,s.kind,s.parent,s.state,s.placement,s.statement,
+(SELECT COALESCE(MAX(v.revision),0) FROM drive_vault_versions v WHERE v.org_id=s.org_id AND v.vault_id=s.vault_id AND v.file_id=s.file_id)
+FROM drive_vault_file_states s WHERE s.org_id=? AND s.vault_id=? AND s.kind IS NOT NULL AND s.state!='purged' AND s.file_id>?
+ORDER BY s.file_id LIMIT ?`, record.Org, id, afterID, limit+1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if len(items) == limit {
+				nextID = items[limit-1].ID
+				break
+			}
+			var it vault.TreeItem
+			var placement, statement string
+			if err := rows.Scan(&it.ID, &it.Kind, &it.Parent, &it.State, &placement, &statement, &it.Latest); err != nil {
+				return err
+			}
+			if err := errors.Join(vault.Decode(strings.NewReader(placement), &it.Placement), vault.Decode(strings.NewReader(statement), &it.Statement)); err != nil {
+				return err
+			}
+			items = append(items, it)
+		}
+		return rows.Err()
+	})
+	return items, head, feed, nextID, err
+}

@@ -1,0 +1,361 @@
+package vaultclient
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"filippo.io/age"
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// The encrypted tree (design spec, "Encrypted tree (S2)"). A Tree is the state a client
+// verified from the vault's feed: every tree statement chained to the one before, signed by a
+// member who could edit at a membership head this Session verified, and every file's versions
+// numbered without a gap. It applies the server's rules, so a statement the server could not
+// have accepted is refused too.
+
+const (
+	nameKeyInfo = "kydrive-vault-name-key-v1"
+	nameAAD     = "kydrive-vault-name-v1"
+	tagDomain   = "kydrive-vault-name-tag-v1"
+)
+
+// Tree is one vault's verified tree. Its zero value is not usable; use NewTree.
+type Tree struct {
+	vault      string
+	head       vault.TreeHead
+	cursor     int64
+	membership int64 // newest membership head an entry cited
+	items      map[string]*vault.TreeItem
+	latest     map[string]int64 // newest revision per file, placed or not
+	purged     map[string]map[int64]bool
+}
+
+func NewTree(vaultID string) *Tree {
+	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, purged: map[string]map[int64]bool{}}
+}
+
+// Head is the verified tree head; Cursor is the feed position to ask for next.
+func (t *Tree) Head() vault.TreeHead { return t.head }
+func (t *Tree) Cursor() int64        { return t.cursor }
+
+// Item returns a placed item that is not purged.
+func (t *Tree) Item(id string) (vault.TreeItem, bool) {
+	it, ok := t.items[id]
+	if !ok || it.State == "purged" {
+		return vault.TreeItem{}, false
+	}
+	return *it, true
+}
+
+// Children lists the unpurged items placed directly under parent ("" is the root).
+func (t *Tree) Children(parent string) []vault.TreeItem {
+	var out []vault.TreeItem
+	for _, it := range t.items {
+		if it.Parent == parent && it.State != "purged" {
+			out = append(out, *it)
+		}
+	}
+	return out
+}
+
+// pathLive walks from folder to the root: every step must be a placed, unpurged folder. It
+// reports whether all are live and whether item is among them.
+func (t *Tree) pathLive(folder, item string) (live, contains, ok bool) {
+	live = true
+	for depth := 0; folder != ""; depth++ {
+		it, found := t.items[folder]
+		if !found || it.Kind != vault.FolderItem || it.State == "purged" || depth == 256 {
+			return false, false, false
+		}
+		live, contains, folder = live && it.State == "live", contains || it.ID == item, it.Parent
+	}
+	return live, contains, true
+}
+
+func (t *Tree) nameTaken(parent, tag, except string) bool {
+	for _, it := range t.items {
+		if it.ID != except && it.State == "live" && it.Parent == parent && it.Placement.Tag == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// apply checks op against the tree's rules and, when commit is set, applies it.
+func (t *Tree) apply(op vault.Deletion, commit bool) error {
+	refused := errors.New("The vault tree statement breaks the tree's rules")
+	it, found := t.items[op.File]
+	if op.Action == vault.Create {
+		live, _, ok := t.pathLive(op.Parent, op.File)
+		if found || !ok || !live || (op.Kind == vault.FolderItem && t.latest[op.File] > 0) || t.nameTaken(op.Parent, op.Tag, "") {
+			return refused
+		}
+		if commit {
+			t.items[op.File] = &vault.TreeItem{ID: op.File, Kind: op.Kind, Parent: op.Parent, State: "live", Placement: op, Statement: op, Latest: t.latest[op.File]}
+		}
+		return nil
+	}
+	if !found || it.Kind != op.Kind || it.State == "purged" {
+		return refused
+	}
+	placed, _, ok := t.pathLive(it.Parent, op.File)
+	if !ok {
+		return refused
+	}
+	switch {
+	case op.Action == vault.Move && it.State == "live" && placed:
+		live, cycle, ok := t.pathLive(op.Parent, op.File)
+		if !ok || !live || cycle || t.nameTaken(op.Parent, op.Tag, op.File) {
+			return refused
+		}
+		if commit {
+			it.Parent, it.Placement = op.Parent, op
+		}
+	case op.Action == vault.Trash && it.State == "live" && placed:
+		if commit {
+			it.State, it.Statement = "trashed", op
+		}
+	case op.Action == vault.Restore && it.State == "trashed" && placed:
+		if t.nameTaken(it.Parent, it.Placement.Tag, op.File) {
+			return refused
+		}
+		if commit {
+			it.State, it.Statement = "live", op
+		}
+	case op.Action == vault.Purge && op.Revision == 0 && it.State == "trashed":
+		if commit {
+			it.Statement = op
+			t.purgeSubtree(op.File)
+		}
+	case op.Action == vault.Purge && op.Revision > 0 && op.Revision < t.latest[op.File] && !t.purged[op.File][op.Revision]:
+		if commit {
+			if t.purged[op.File] == nil {
+				t.purged[op.File] = map[int64]bool{}
+			}
+			t.purged[op.File][op.Revision] = true
+		}
+	default:
+		return refused
+	}
+	return nil
+}
+
+func (t *Tree) purgeSubtree(id string) {
+	t.items[id].State = "purged"
+	for _, it := range t.items {
+		if it.Parent == id && it.State != "purged" {
+			t.purgeSubtree(it.ID)
+		}
+	}
+}
+
+// signer checks a document's scope and returns the signing key of a member who could edit at
+// the membership head it cites. Heads never go back along the feed.
+func (b *Session) treeSigner(t *Tree, doc vault.Document) (*hybridsig.PublicKey, error) {
+	refused := errors.New("The vault feed entry's signer or head did not verify")
+	if b.active == nil {
+		return nil, errors.New("Open a verified vault first")
+	}
+	records := b.active.records
+	last := records[len(records)-1]
+	if doc.Org != last.Org || doc.Vault != last.Vault || doc.Vault != t.vault || doc.Head.Log != b.active.head.Log ||
+		doc.Head.Sequence < t.membership {
+		return nil, refused
+	}
+	if doc.Head.Sequence > int64(len(records)) {
+		return nil, errors.New("Refresh the vault membership records")
+	}
+	record := records[doc.Head.Sequence-1]
+	member, found := record.State.Member(doc.Signer)
+	key, err := hybridsig.ParsePublicKey(b.active.keys[member.Fingerprint].Signing)
+	if !found || member.Role == vault.Reader || record.Link().Hash() != doc.Head.Hash || record.State.Generation != doc.Generation || err != nil {
+		return nil, refused
+	}
+	return key, nil
+}
+
+// VerifyFeed applies a page of feed entries to the tree, in order. It refuses, and stops at,
+// the first entry that does not verify: a forged, dropped, reordered, replayed or cross-vault
+// statement, or a version out of sequence. Entries before it stay applied.
+func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
+	for _, e := range entries {
+		if e.Seq <= t.cursor || (e.Op == nil) == (e.Revision == nil) {
+			return errors.New("The vault feed is out of order")
+		}
+		if e.Op != nil {
+			op := *e.Op
+			key, err := b.treeSigner(t, op.Document)
+			if err != nil {
+				return err
+			}
+			if op.Kind == "" || op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
+				return errors.New("The vault tree statement did not verify or does not follow the tree head")
+			}
+			if err := t.apply(op, true); err != nil {
+				return err
+			}
+			t.head, t.membership = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, op.Head.Sequence
+		} else {
+			r := *e.Revision
+			key, err := b.treeSigner(t, r.Document)
+			if err != nil {
+				return err
+			}
+			// A version of an unplaced file only counts; a placed one must be a live file.
+			it, bad := t.items[r.File]
+			if bad {
+				live, _, ok := t.pathLive(it.Parent, r.File)
+				bad = !ok || !live || it.Kind != vault.FileItem || it.State != "live"
+			}
+			if bad || r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
+				return errors.New("The vault version did not verify or is out of sequence")
+			}
+			t.latest[r.File] = r.Number
+			if it != nil {
+				it.Latest = r.Number
+			}
+			t.membership = r.Head.Sequence
+		}
+		t.cursor = e.Seq
+	}
+	return nil
+}
+
+// CheckSnapshot compares a whole snapshot (every page, at one tree head) with the verified
+// tree. A snapshot may lack a trashed item, which the server's trash age may have purged; it
+// may lack nothing else, and may differ in nothing.
+func (t *Tree) CheckSnapshot(items []vault.TreeItem, head vault.TreeHead) error {
+	refused := errors.New("The vault snapshot differs from the verified tree")
+	if head != t.head {
+		return errors.New("The vault snapshot is at another tree head")
+	}
+	seen := map[string]bool{}
+	for _, s := range items {
+		it, ok := t.items[s.ID]
+		if !ok || seen[s.ID] || it.State == "purged" || s.Kind != it.Kind || s.Parent != it.Parent || s.State != it.State ||
+			s.Latest != it.Latest || s.Placement.Hash() != it.Placement.Hash() || s.Statement.Hash() != it.Statement.Hash() {
+			return refused
+		}
+		seen[s.ID] = true
+	}
+	for id, it := range t.items {
+		if it.State == "live" && !seen[id] {
+			return refused
+		}
+	}
+	return nil
+}
+
+// TreeChange is one change a member makes to the tree. Create and Move take the new Parent
+// ("" is the root) and plaintext Name, which never leaves the device unsealed. Revision n > 0
+// with Purge purges one older version of a file.
+type TreeChange struct {
+	Action, Kind, Item, Parent, Name string
+	Revision                         int64
+}
+
+// SignTreeChange builds and signs the statement for in on top of the verified tree head,
+// after checking it against the tree's rules. Post it with the current checkpoint; on a
+// conflict, read the feed and build it again.
+func (b *Session) SignTreeChange(t *Tree, in TreeChange) (vault.Deletion, error) {
+	doc, err := b.currentDocument(in.Item, true)
+	if err != nil {
+		return vault.Deletion{}, err
+	}
+	if doc.Vault != t.vault {
+		return vault.Deletion{}, errors.New("The tree belongs to another vault")
+	}
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return vault.Deletion{}, err
+	}
+	op := vault.Deletion{Document: doc, Action: in.Action, Revision: in.Revision, Nonce: hex.EncodeToString(nonce),
+		Kind: in.Kind, Sequence: t.head.Sequence + 1, Previous: t.head.Hash}
+	if in.Action == vault.Create || in.Action == vault.Move {
+		op.Parent = in.Parent
+		if op.Name, op.Tag, err = b.sealName(doc, in.Parent, in.Name); err != nil {
+			return vault.Deletion{}, err
+		}
+	}
+	if op, err = op.Sign(b.signing); err != nil {
+		return vault.Deletion{}, err
+	}
+	if op.Verify(b.signing.Public()) != nil || t.apply(op, false) != nil {
+		return vault.Deletion{}, errors.New("The tree change is not allowed here")
+	}
+	return op, nil
+}
+
+// ValidName admits what a vault tree may store: 1 to 255 bytes of UTF-8, no slash or NUL,
+// and not "." or "..". Names are exact and case-sensitive, as in the plaintext drive.
+func ValidName(name string) bool {
+	return len(name) > 0 && len(name) <= 255 && utf8.ValidString(name) && !strings.ContainsAny(name, "/\x00") && name != "." && name != ".."
+}
+
+func nameAuth(doc vault.Document, item string, generation int64) []byte {
+	return []byte(nameAAD + "\x00" + doc.Org + "\x00" + doc.Vault + "\x00" + item + "\x00" + strconv.FormatInt(generation, 10))
+}
+
+func (b *Session) nameTag(parent, name string) string {
+	mac := hmac.New(sha256.New, b.active.index)
+	mac.Write([]byte(tagDomain + "\x00" + parent + "\x00" + name))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func nameCipher(key *age.HybridIdentity) (cipher.AEAD, error) {
+	secret, err := hkdf.Key(sha256.New, []byte(key.String()), nil, nameKeyInfo, 32)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(secret)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+// sealName encrypts a name under the document's generation and computes its tag under the
+// vault's name-index key, bound to the parent so equal names in two folders look unrelated.
+func (b *Session) sealName(doc vault.Document, parent, name string) ([]byte, string, error) {
+	if !ValidName(name) {
+		return nil, "", errors.New("Invalid file or folder name")
+	}
+	aead, err := nameCipher(b.active.identity)
+	if err != nil {
+		return nil, "", err
+	}
+	return aead.Seal(nil, nil, []byte(name), nameAuth(doc, doc.File, doc.Generation)), b.nameTag(parent, name), nil
+}
+
+// OpenName decrypts a verified item's name and checks its tag, so a member's client that
+// sealed one name and tagged another is caught.
+func (b *Session) OpenName(it vault.TreeItem) (string, error) {
+	p := it.Placement
+	if b.active == nil || p.File != it.ID {
+		return "", errors.New("Open a verified vault first")
+	}
+	key, err := b.generationIdentity(p.Generation)
+	if err != nil {
+		return "", err
+	}
+	aead, err := nameCipher(key)
+	if err != nil {
+		return "", err
+	}
+	name, err := aead.Open(nil, nil, p.Name, nameAuth(p.Document, p.File, p.Generation))
+	if err != nil || !ValidName(string(name)) || !hmac.Equal([]byte(b.nameTag(p.Parent, string(name))), []byte(p.Tag)) {
+		return "", errors.New("The vault item name did not verify")
+	}
+	return string(name), nil
+}

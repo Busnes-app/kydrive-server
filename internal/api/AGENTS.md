@@ -123,6 +123,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   The single-request `PUT .../versions/{revision}` stays at 32 MiB for the staging browser.
   The same file serves member-signed deletions and their listing. `RunRetention` also runs
   `ApplyVaultRetention`.
+- `vault_tree.go`: `POST /api/vaults/{id}/items/{item}` applies one signed tree statement,
+  `GET .../feed` pages the change feed and `GET .../tree` the snapshot. The path's vault and
+  item must match the statement's.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 
