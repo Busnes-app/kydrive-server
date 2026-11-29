@@ -51,6 +51,13 @@ func (s *Server) vaultRoutes() {
 
 type vaultDeviceContextKey struct{}
 
+// VaultBudget is the vault routes' requests per minute: per client address on each replica,
+// then per signed device and per org across replicas. A device's budget covers a full sync or
+// a CryptPad export at speed; an org's covers many such devices at once.
+type VaultBudget struct{ IP, Device, Org int }
+
+var defaultVaultBudget = VaultBudget{IP: 6000, Device: 1200, Org: 60000}
+
 const vaultBrowserTokenPath = "/api/vault-browser/token"
 
 func (s *Server) vaultBrowserOrigin(r *http.Request) bool {
@@ -75,17 +82,31 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 			s.writeError(w, http.StatusUnauthorized, "Signed device credential required")
 			return
 		}
-		if !s.allowAttempt("vault-ip:"+s.requestIP(r), 240, time.Minute) {
+		// A cheap per-replica ceiling stops a flood before signature checks; behind it the
+		// shared budgets are per device and per org (DB-M1), so callers sharing an address
+		// (a NAT, a relay) do not spend each other's.
+		if !s.allowLocal("vault-ip:"+s.requestIP(r), s.vaultBudget.IP, time.Minute) {
 			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
 			return
 		}
 		if browser {
 			r = r.WithContext(drive.WithVaultBrowserDevice(r.Context()))
 		}
-		if user, device, ok := s.devicePrincipal(w, r, token); ok {
-			ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, device)
-			handle(w, r.WithContext(ctx), user.ID)
+		user, device, ok := s.devicePrincipal(w, r, token)
+		if !ok {
+			return
 		}
+		org, err := s.store.Drive().UserOrg(r.Context(), user.ID)
+		if err != nil {
+			s.vaultError(w, err)
+			return
+		}
+		if !s.allowAttempt("vault-device:"+org+":"+user.ID+":"+device, s.vaultBudget.Device, time.Minute) ||
+			!s.allowAttempt("vault-org:"+org, s.vaultBudget.Org, time.Minute) {
+			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
+			return
+		}
+		handle(w, r.WithContext(context.WithValue(r.Context(), vaultDeviceContextKey{}, device)), user.ID)
 	}
 }
 
@@ -101,6 +122,8 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusRequestEntityTooLarge, "Vault size or quota exceeded")
 	case errors.Is(err, vault.ErrConflict), errors.Is(err, drive.ErrConflict):
 		s.writeError(w, http.StatusConflict, "Vault state changed")
+	case errors.Is(err, drive.ErrBusy):
+		s.writeError(w, http.StatusServiceUnavailable, completionsBusy(w))
 	default:
 		s.writeError(w, http.StatusServiceUnavailable, "Vault unavailable")
 	}

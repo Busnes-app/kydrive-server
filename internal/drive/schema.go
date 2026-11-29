@@ -141,6 +141,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultHistorySchema,
 	// Recovery chain eras and bytes (vault_recovery.go, DB-M2); fillRecoveryEras fills them.
 	vaultRecoveryErasSchema,
+	// Completion leases and their fair queue (admission.go, DB-H3).
+	completionsSchema,
 }
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),

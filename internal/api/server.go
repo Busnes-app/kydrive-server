@@ -58,6 +58,8 @@ type Server struct {
 	// shared replaces attempts, deviceNonces, powSpent and the KyPost replay guard
 	// in multi-tenant PostgreSQL, where every replica must see them (store.Shared).
 	shared *store.Shared
+	// vaultBudget is the vault routes' request budgets (vault.go).
+	vaultBudget VaultBudget
 	// deviceNonces holds each signing device's replay guard (devicesig.go), by device ID.
 	deviceNonces sync.Map
 	powSpent     auth.PoWSpent
@@ -183,6 +185,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		maxExport: maxExport,
 		shared:    st.Shared(),
 	}
+	s.vaultBudget = defaultVaultBudget
 	s.collecting, s.stopCollecting = context.WithCancel(context.Background())
 	if s.shared != nil {
 		// A salt stays spent through its expiry second, the last one verifyPoW accepts.
@@ -261,6 +264,12 @@ func (s *Server) allowAttempt(key string, limit int, window time.Duration) bool 
 			return err
 		}) && ok
 	}
+	return s.allowLocal(key, limit, window)
+}
+
+// allowLocal is allowAttempt in this replica's memory only: no database round trip, for a
+// ceiling that runs before authentication.
+func (s *Server) allowLocal(key string, limit int, window time.Duration) bool {
 	now := s.now()
 	s.attemptsMu.Lock()
 	defer s.attemptsMu.Unlock()
