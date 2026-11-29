@@ -27,7 +27,7 @@ var (
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
-		"DeleteVaultFile", "VaultDeletions",
+		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree",
 	}
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{

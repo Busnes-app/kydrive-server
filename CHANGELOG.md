@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
+  vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a
+  member-signed `create`, `move`, `trash`, `restore` or `purge` statement, chained to the tree
+  head, with client-sealed names and keyed name tags. A folder's trash and purge cover its
+  subtree. `GET /api/vaults/{id}/feed` and `GET /api/vaults/{id}/tree` serve the feed and a
+  snapshot, which `pkg/vaultclient` verifies. Trash, restore and purge now need a placed item
+  and a chained statement; S1's unchained statements are refused. Drive schema 38.
 - **Removed: Euro-Office and KyPost viewing copies** (whole-drive E2E decision 10, and 6 for
   viewing copies). `/editor.html`, `/editor-bootstrap.js`, `POST /api/drive/files/{id}/editor`,
   `/api/editor/download/{id}`, `/api/editor/callback`, `/view.html`, `/view-bootstrap.js`,

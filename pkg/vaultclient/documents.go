@@ -87,18 +87,32 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 		err != nil || revision.Verify(public) != nil {
 		return nil, errors.New("The vault revision signer or head did not verify")
 	}
+	key, err := b.generationIdentity(revision.Generation)
+	if err != nil {
+		return nil, err
+	}
+	return decrypt(in.Body, key, vault.MaxDocumentBytes)
+}
+
+// generationIdentity returns the vault key of a verified generation, walking previous back
+// from the newest.
+func (b *Session) generationIdentity(generation int64) (*age.HybridIdentity, error) {
+	records := b.active.records
+	if generation < 1 || generation > records[len(records)-1].State.Generation {
+		return nil, errors.New("Unknown vault key generation")
+	}
 	key := b.active.identity
-	for index := len(b.active.records) - 1; index > 0 && b.active.records[index].State.Generation > revision.Generation; index-- {
-		state, previous := b.active.records[index].State, b.active.records[index-1].State
+	for index := len(records) - 1; index > 0 && records[index].State.Generation > generation; index-- {
+		state, previous := records[index].State, records[index-1].State
 		if previous.Generation == state.Generation {
 			continue
 		}
-		key, err = unwrapIdentity(state.Previous, key, previous.Recipient)
-		if err != nil {
+		var err error
+		if key, err = unwrapIdentity(state.Previous, key, previous.Recipient); err != nil {
 			return nil, err
 		}
 	}
-	return decrypt(in.Body, key, vault.MaxDocumentBytes)
+	return key, nil
 }
 
 type EditorInput struct {
