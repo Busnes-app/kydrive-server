@@ -177,7 +177,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	db := testdb.Open(t, cfg.Database)
 	for _, q := range []string{
 		`DELETE FROM drive_vault_records WHERE vault_id='` + create.Vault + `' AND sequence>=3`,
-		`UPDATE drive_vaults SET sequence=2,hash='` + snapshot.Head.Hash + `',restored=` + strconv.FormatInt(latest.IssuedMS, 10) + `,restored_seq=2 WHERE id='` + create.Vault + `'`,
+		`UPDATE drive_vaults SET sequence=2,hash='` + snapshot.Head.Hash + `',restored=` + strconv.FormatInt(latest.IssuedMS, 10) + ` WHERE id='` + create.Vault + `'`,
 	} {
 		if _, err := db.ExecContext(t.Context(), q); err != nil {
 			t.Fatal(q, err)
@@ -251,25 +251,31 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	rekey.State.Members[0].Wrap, rekey.State.Members[1].Wrap = wrap(mgrID.Recipient(), sixth.String()), wrap(memberID.Recipient(), sixth.String())
 	request(manager, "POST", path+"/replay", vault.Replay{Records: []vault.Record{sign(rekey, newSigning)}, Keys: []vault.Key{newKey}, Checkpoint: latest}, 409)
 
-	// A fork below the witness's sequence is only staged: the vault stays read-only.
-	if got := batch([]vault.Record{fork}, latest); !got.Restored || got.Sequence != 3 {
-		t.Fatalf("staged fork %+v", got)
+	// Batches are staged past the head, where nothing reads them: until the staged log
+	// reaches the witness's head, access stays the restored log's, whatever is staged.
+	staged := func(records ...vault.Record) {
+		t.Helper()
+		if got := batch(records, latest); !got.Restored || got.Head != snapshot.Head {
+			t.Fatalf("staged batch moved the head: %+v", got)
+		}
+		check(manager, snapshot, true, 409)
+		if _, err := doc.fetch(member, "latest", 200); err != nil {
+			t.Fatal("staging changed a member's access:", err)
+		}
+		var log drive.VaultHistory
+		json.Unmarshal(request(manager, "GET", path+"/records?after=0", nil, 200).Body.Bytes(), &log)
+		if len(log.Records) != 2 {
+			t.Fatalf("staged records were listed: %d", len(log.Records))
+		}
 	}
-	check(manager, snapshot, true, 409)
-	// Staged records are replaced only by a longer log, never one as short.
-	replay(manager, []vault.Record{remove}, latest, 409)
-	if got := batch([]vault.Record{remove, rotate}, latest); !got.Restored || got.Sequence != 4 {
-		t.Fatalf("staged batch %+v", got)
-	}
-	if _, err := doc.fetch(member, "latest", 404); err != nil {
-		t.Fatal(err)
-	}
-	// The removed member cannot cut the staged removal off with an older branch.
-	request(member, "POST", path+"/replay", vault.Replay{Records: []vault.Record{fork}, Keys: []vault.Key{}, Checkpoint: latest}, 409)
-	if _, err := doc.fetch(member, "latest", 404); err != nil {
-		t.Fatal("a removed member read again after a replay:", err)
-	}
-	check(manager, latest, true, 409)
+	staged(fork)
+	staged(remove, rotate)
+	// The removed member can only restage an older branch, which changes nobody's access...
+	request(member, "POST", path+"/replay", vault.Replay{Records: []vault.Record{fork}, Keys: []vault.Key{}, Checkpoint: latest}, 200)
+	staged(fork)
+	// ...and the true records replace it again over several batches.
+	staged(remove)
+	staged(rotate)
 	forkTop := rotate2
 	forkTop.State.NameIndex = wrap(fifth.Recipient(), "another index")
 	replay(manager, []vault.Record{sign(forkTop, mgrSigning)}, latest, 409) // a fork at the witness's sequence
@@ -297,7 +303,7 @@ func TestRestoreResetMarksVaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	var open int
-	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM drive_vaults WHERE restored=0 OR restored_seq<>sequence`).Scan(&open); err != nil || open != 0 {
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM drive_vaults WHERE restored=0`).Scan(&open); err != nil || open != 0 {
 		t.Fatalf("%d vaults left writable after a restore: %v", open, err)
 	}
 }

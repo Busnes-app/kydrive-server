@@ -240,7 +240,7 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		if _, ok := current.State.Member(user); !ok {
 			return vault.ErrMissing
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>? ORDER BY sequence LIMIT ?`, org, id, since, vault.MaxReceipts)
+		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?`, org, id, since, head.Sequence, vault.MaxReceipts)
 		if err != nil {
 			return err
 		}

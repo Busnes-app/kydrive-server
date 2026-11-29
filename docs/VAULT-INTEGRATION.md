@@ -42,8 +42,7 @@ checks the pins independently and creates and opens each age wrap locally.
 
 ### After a capsule restore
 
-The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time,
-`restored_seq` the snapshot's head).
+The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time).
 A restored vault can still be read, but it refuses every write until a member replays it:
 records, versions, uploads, deletions, editor binding and relay checks all answer 409
 `Vault restored from a backup; replay its log`.
@@ -56,22 +55,26 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
   the vault still waits for the next batch.
 - The server accepts a replay only for a restored vault. Each record must extend the log in
   order, signed by a manager as the log stood before it under the key that state pins
-  (`vault.VerifyRecord`). The caller must be a member in the batch's starting state or in one
+  (`vault.VerifyRecord`). A replayed `rekey` must match the target's recovery chain on the
+  server, which moves their pin from the old key to the new one; a self-rekey is verified
+  under that chain's key. The caller must be a member in the batch's starting state or in one
   of its records. Each record's state, its generation's recipient, `previous` and
   `name_index`, is covered by its hash.
-- The checkpoint must be issued after the restore. A batch may end below its sequence: the
-  records are staged and the vault stays read-only. A batch ending at its sequence must end at
-  exactly its head, which clears the mark. A batch may start anywhere after the snapshot's own
-  records and replaces the staged records from there, but a staged batch must end past the
-  current head: staging only lengthens the log, so a staged removal is never cut off again.
-  The true records, which end at the witness's head, still replace a staged fork.
-- A replayed `rekey` must match the target's recovery chain on the server, which moves their
-  pin from the old key to the new one; a self-rekey is verified under that chain's key. A replay that drops or forks a later `remove` never makes the vault writable, and
-  the removal stays applied. An empty replay clears the mark only when the witness names the
-  current head. The normal commit's target-key checks do not apply.
+- Batches are staged past the vault's head, where nothing reads them: until the staged log
+  reaches the witness's head, the head, the listed records and every member's access stay the
+  restored log's. A batch starts anywhere after the head, at most one past the staged tip, and
+  replaces the staged records from there, so the true records replace a staged fork over as
+  many batches as they need.
+- The checkpoint must be issued after the restore and bounds each batch: one ending at the
+  witness's sequence must end at exactly its head. That batch installs the staged log and
+  clears the mark in one update. A replay that drops or forks a later `remove` never changes
+  the vault, and the removal applies once the true log is installed. An empty replay clears
+  the mark only when the staged tip is the witness's head. The normal commit's target-key
+  checks do not apply.
 - If no device holds the later records, the vault stays read-only: there is no re-baseline.
   Recovery-chain records written after the snapshot are not replayed; a member who replaced
-  their key since commits the same `replace` record again.
+  their key since commits the same `replace` record again, before any replayed `rekey` of
+  theirs can verify.
 
 ### Recovery key and key replacement
 
