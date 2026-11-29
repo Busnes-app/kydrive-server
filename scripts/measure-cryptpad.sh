@@ -42,7 +42,10 @@ for rep in $(seq 1 "$reps"); do
     if [[ $spec == *+spread ]]; then limit=spread spec=${spec%+spread}; fi
     profile=${spec%%@*} rest=${spec#*@}
     minutes=0 seconds=180
-    if [[ $spec == *@* ]]; then minutes=${rest%%:*}; [[ $rest == *:* ]] && seconds=${rest#*:}; fi
+    if [[ $spec == *@* ]]; then
+      minutes=${rest%%:*}
+      if [[ $rest == *:* ]]; then seconds=${rest#*:}; fi
+    fi
     out=$results/$profile-e$minutes-s$seconds-$limit-r$rep.json
     [[ -s $out ]] && continue
     (cd "$root/internal/api" &&
