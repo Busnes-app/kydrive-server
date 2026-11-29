@@ -86,30 +86,32 @@ func (t *Tree) pathLive(folder, item string) (live, contains, ok bool) {
 // maxDepth bounds a folder path, as the server's maxVaultDepth does.
 const maxDepth = 256
 
-// depth counts the folders from folder to the root; height the levels under item.
-func (t *Tree) depth(folder string) int {
-	n := 0
-	for it := t.items[folder]; it != nil && n <= maxDepth; it = t.items[it.Parent] {
-		n++
+// depthFits reports whether placing item under parent keeps every path within maxDepth
+// folders: the parent's path, and for a folder itself and the folder levels under it.
+func (t *Tree) depthFits(parent, item, kind string) bool {
+	depth := 0
+	for it := t.items[parent]; it != nil && depth <= maxDepth; it = t.items[it.Parent] {
+		depth++
 	}
-	return n
-}
-
-func (t *Tree) height(item string) int {
+	if kind != vault.FolderItem {
+		return depth <= maxDepth
+	}
 	children := map[string][]string{}
 	for _, it := range t.items {
-		children[it.Parent] = append(children[it.Parent], it.ID)
+		if it.Kind == vault.FolderItem {
+			children[it.Parent] = append(children[it.Parent], it.ID)
+		}
 	}
-	h, level := 0, children[item]
-	for len(level) > 0 && h <= maxDepth {
-		h++
+	height, level := 0, children[item]
+	for len(level) > 0 && height <= maxDepth {
+		height++
 		var next []string
 		for _, id := range level {
 			next = append(next, children[id]...)
 		}
 		level = next
 	}
-	return h
+	return depth+1+height <= maxDepth
 }
 
 func (t *Tree) nameTaken(parent, tag, except string) bool {
@@ -127,7 +129,8 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 	it, found := t.items[op.File]
 	if op.Action == vault.Create {
 		live, _, ok := t.pathLive(op.Parent, op.File)
-		if found || !ok || !live || (op.Kind == vault.FolderItem && t.latest[op.File] > 0) || t.nameTaken(op.Parent, op.Tag, "") {
+		if found || !ok || !live || !t.depthFits(op.Parent, op.File, op.Kind) || (op.Kind == vault.FolderItem && t.latest[op.File] > 0) ||
+			t.nameTaken(op.Parent, op.Tag, "") {
 			return refused
 		}
 		if commit {
@@ -145,7 +148,7 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 	switch {
 	case op.Action == vault.Move && it.State == "live" && placed:
 		live, cycle, ok := t.pathLive(op.Parent, op.File)
-		if !ok || !live || cycle || t.depth(op.Parent)+t.height(op.File) > maxDepth || t.nameTaken(op.Parent, op.Tag, op.File) {
+		if !ok || !live || cycle || !t.depthFits(op.Parent, op.File, op.Kind) || t.nameTaken(op.Parent, op.Tag, op.File) {
 			return refused
 		}
 		if commit {

@@ -56,9 +56,10 @@ func vaultPath(ctx context.Context, q queryer, org, id, folder, item string) (li
 	return live, contains, nil
 }
 
-// vaultMoveFits reports whether moving item under parent keeps every folder path under it
-// within maxVaultDepth: the parent's path plus the item's own subtree height.
-func vaultMoveFits(ctx context.Context, q queryer, org, id, parent, item string) (bool, error) {
+// vaultDepthFits reports whether placing item under parent keeps every path within
+// maxVaultDepth folders: the parent's path, and for a folder itself and the folder levels
+// under it.
+func vaultDepthFits(ctx context.Context, q queryer, org, id, parent, item, kind string) (bool, error) {
 	depth := 0
 	for folder := parent; folder != ""; depth++ {
 		it, _, err := vaultItemRow(ctx, q, org, id, folder)
@@ -67,11 +68,15 @@ func vaultMoveFits(ctx context.Context, q queryer, org, id, parent, item string)
 		}
 		folder = it.parent
 	}
+	if kind != vault.FolderItem {
+		return depth <= maxVaultDepth, nil
+	}
 	var height int
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE sub(id,h) AS (SELECT CAST(?3 AS TEXT),0
- UNION ALL SELECT s.file_id,sub.h+1 FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2 AND sub.h<=?4)
+ UNION ALL SELECT s.file_id,sub.h+1 FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id
+ WHERE s.org_id=?1 AND s.vault_id=?2 AND s.kind='folder' AND sub.h<=?4)
 SELECT COALESCE(MAX(h),0) FROM sub`, org, id, item, maxVaultDepth).Scan(&height)
-	return depth+height <= maxVaultDepth, err
+	return depth+1+height <= maxVaultDepth, err
 }
 
 // vaultTreeHead is the newest tree statement and the feed cursor.
@@ -197,6 +202,9 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 		if live, _, err := vaultPath(ctx, tx, org, id, d.Parent, d.File); err != nil || !live {
 			return nil, cmp.Or(err, vault.ErrConflict)
 		}
+		if fits, err := vaultDepthFits(ctx, tx, org, id, d.Parent, d.File, d.Kind); err != nil || !fits {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement,kind,parent,tag,placement)
 VALUES(?,?,?,'live',?,?,?,?,?,?) ON CONFLICT(org_id,vault_id,file_id) DO UPDATE SET state='live',at=excluded.at,
 statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=excluded.tag,placement=excluded.placement`,
@@ -217,7 +225,7 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 		if err != nil || !live || cycle {
 			return nil, cmp.Or(err, vault.ErrConflict)
 		}
-		if fits, err := vaultMoveFits(ctx, tx, org, id, d.Parent, d.File); err != nil || !fits {
+		if fits, err := vaultDepthFits(ctx, tx, org, id, d.Parent, d.File, d.Kind); err != nil || !fits {
 			return nil, cmp.Or(err, vault.ErrConflict)
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET parent=?,tag=?,placement=? WHERE org_id=? AND vault_id=? AND file_id=?`,

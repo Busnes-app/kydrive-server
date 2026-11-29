@@ -343,8 +343,12 @@ func TestTreeDepthLimit(t *testing.T) {
 	folder, child := uuid.NewString(), uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "x"})
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: child, Parent: folder, Name: "y"})
+	// A folder may not become the 257th folder on a path, by create or by move, even empty.
 	if _, err := v.mgr.SignTreeChange(v.tree, TreeChange{Action: Move, Kind: FolderItem, Item: folder, Parent: parent, Name: "x"}); err == nil {
 		t.Fatal("a move past the depth limit was signed")
+	}
+	if _, err := v.mgr.SignTreeChange(v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Parent: parent, Name: "z"}); err == nil {
+		t.Fatal("a 257th folder was created")
 	}
 	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FileItem, Item: child, Parent: parent, Name: "y"})
 	// A tree deeper than the limit, as a lenient client might have built it.
