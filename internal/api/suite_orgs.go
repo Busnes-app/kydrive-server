@@ -88,14 +88,14 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 	}
 	for _, p := range []struct {
 		what  string
-		purge func(context.Context) ([]string, []string, error)
+		purge func(context.Context) ([]drive.OrgBlob, []string, error)
 	}{{"org purge", d.PurgeOrgs}, {"member erasure", d.EraseMembers}} {
 		what := p.what
 		blobs, views, err := p.purge(ctx)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("%s: %v", what, err)
 		}
-		if err := drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+		if err := drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("%s blob cleanup: %v", what, err)
 		}
 		if err := drive.RemoveBlobs(s.viewRoot(), views); err != nil {

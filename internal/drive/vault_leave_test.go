@@ -1,0 +1,123 @@
+package drive_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"slices"
+	"testing"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// plantVault inserts a vault charged to workspace whose head names members, as a committed
+// membership record leaves it; members are user, role pairs.
+func plantVault(t *testing.T, db *sql.DB, org, workspace string, members ...[2]string) string {
+	t.Helper()
+	id := uuid.NewString()
+	var state vault.State
+	for _, m := range members {
+		state.Members = append(state.Members, vault.Member{User: m[0], Role: m[1]})
+	}
+	body, err := json.Marshal(vault.Record{Org: org, Vault: id, Sequence: 1, Signer: members[0][0], State: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES(?,?,?,1,'h',?)`, []any{org, id, "log-" + id, workspace}},
+		{`INSERT INTO drive_vault_records(org_id,vault_id,sequence,body) VALUES(?,?,1,?)`, []any{org, id, string(body)}},
+	} {
+		if _, err := db.Exec(q.sql, q.args...); err != nil {
+			t.Fatal(q.sql, err)
+		}
+	}
+	return id
+}
+
+// F9: erasing a vault's founder leaves the vault working for the remaining members, charged
+// to one of them, and takes the founder's vault keys, recovery copies and uploads, and the
+// vaults only they were in.
+func TestEraseKeepsFoundedVaults(t *testing.T) {
+	o, _, _, _, _ := eraseFixture(t)
+	mine := o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a1'`)
+	shared := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager}, [2]string{"a2", vault.Editor})
+	solo := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager})
+	soloBlob := uuid.NewString()
+	o.exec(t, `INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest) VALUES('org-a',?,?,1,?,'d',4,'{}')`, solo, uuid.NewString(), soloBlob)
+	o.exec(t, `INSERT INTO drive_vault_user_keys(org_id,user_id,body) VALUES('org-a','a1','k1'),('org-a','a2','k2')`)
+	o.exec(t, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body) VALUES('org-a','a1',1,'r1')`)
+	o.exec(t, `INSERT INTO drive_vault_uploads(id,org_id,vault_id,file_id,revision,owner,device,manifest,size,expires) VALUES(?,'org-a',?,?,1,'a1','dev','{}',4,4102444800)`, uuid.NewString(), shared, uuid.NewString())
+
+	blobs, _, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("a1 not erased")
+	}
+	heir := o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a2'`)
+	if got := o.str(t, `SELECT workspace FROM drive_vaults WHERE id=?`, shared); got != heir {
+		t.Fatalf("shared vault charged to %q, want a2's My files %q", got, heir)
+	}
+	noErr(t, "a remaining member's upload fits", drive.VaultFits(o.ctx, o.d, "org-a", shared, 1))
+	if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, solo) != 0 {
+		t.Fatal("a vault only the erased member was in survived")
+	}
+	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-a", ID: soloBlob}) {
+		t.Fatalf("blobs %v miss the sole-member vault's", blobs)
+	}
+	for q, want := range map[string]int{
+		`SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id='a1'`: 0,
+		`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='a1'`:  0,
+		`SELECT COUNT(*) FROM drive_vault_uploads WHERE owner='a1'`:     0,
+		`SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id='a2'`: 1,
+	} {
+		if n := o.count(t, q); n != want {
+			t.Errorf("%s = %d, want %d", q, n, want)
+		}
+	}
+}
+
+// F9: a hosted vault is charged to its org's pool by org_id, even when the My files it was
+// charged to is gone and nobody active can take the charge.
+func TestHostedVaultFitsTheOrgPool(t *testing.T) {
+	o := poolOrgs(t)
+	id := plantVault(t, o.db, "org-a", uuid.NewString(), [2]string{"a-gone", vault.Manager})
+	noErr(t, "within the grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
+	o.exec(t, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0 WHERE id='org-a'`)
+	wantQuota(t, "no grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
+}
+
+// F9, single-tenant: a vault whose charged My files is gone moves to its strongest remaining
+// active member's, then works again.
+func TestVaultRehomesWhenItsWorkspaceIsGone(t *testing.T) {
+	ctx, cfg := context.Background(), testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for _, u := range []string{"stranger", "worker"} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: u, Username: u, Role: "user", Status: "active", SSOProvider: "scim"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, db := st.Drive(), testdb.Open(t, cfg)
+	// By role, worker (editor) takes it before stranger (reader); gone has no account.
+	id := plantVault(t, db, drive.DefaultOrg, uuid.NewString(), [2]string{"gone", vault.Manager}, [2]string{"stranger", vault.Reader}, [2]string{"worker", vault.Editor})
+	if err := drive.VaultFits(ctx, d, drive.DefaultOrg, id, 1); err != nil {
+		t.Fatal(err)
+	}
+	var got, want string
+	if err := db.QueryRow(`SELECT workspace FROM drive_vaults WHERE id=?`, id).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT workspace FROM drive_personal_workspaces WHERE owner='worker'`).Scan(&want); err != nil || got != want {
+		t.Fatalf("vault charged to %q, want worker's My files %q (%v)", got, want, err)
+	}
+}

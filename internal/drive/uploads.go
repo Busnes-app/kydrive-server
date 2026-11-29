@@ -385,7 +385,11 @@ func (s *Store) dropUpload(ctx context.Context, staging objects.Tree, id string,
 }
 
 func (s *Store) dropIn(ctx context.Context, t uploadTables, staging objects.Tree, id string, check func(*sql.Tx) error) error {
+	var org string
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := sessionOrg(ctx, tx, t, id, &org); err != nil {
+			return err
+		}
 		if check != nil {
 			if err := check(tx); err != nil {
 				return err
@@ -400,7 +404,20 @@ func (s *Store) dropIn(ctx context.Context, t uploadTables, staging objects.Tree
 	if err != nil {
 		return err
 	}
-	return staging.RemoveAll(ctx, id)
+	if org == "" {
+		return staging.RemoveAll(ctx, id) // dropped already: wherever residue may be
+	}
+	return objects.ScopeTree(staging, org).RemoveAll(ctx, id)
+}
+
+// sessionOrg reads upload session id's org, so its staging is removed in that org alone (F12).
+// A session already gone keeps org empty.
+func sessionOrg(ctx context.Context, tx *sql.Tx, t uploadTables, id string, org *string) error {
+	err := tx.QueryRowContext(ctx, `SELECT org_id FROM `+t.sessions+` WHERE id=?`, id).Scan(org)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 // expireUpload drops one session only if the deleting transaction still finds it expired and
@@ -410,9 +427,12 @@ func (s *Store) expireUpload(ctx context.Context, staging objects.Tree, id strin
 }
 
 func (s *Store) expireIn(ctx context.Context, t uploadTables, staging objects.Tree, id string, now int64) error {
-	gone := false
+	gone, org := false, ""
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		gone = false
+		if err := sessionOrg(ctx, tx, t, id, &org); err != nil {
+			return err
+		}
 		// Segments reference the session, so they go first; the session delete decides.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t.segments+` WHERE session=? AND session IN (SELECT id FROM `+t.sessions+` WHERE expires<=? AND completing<?)`, id, now, now-int64(completionClaim/time.Second)); err != nil {
 			return err
@@ -424,7 +444,7 @@ func (s *Store) expireIn(ctx context.Context, t uploadTables, staging objects.Tr
 	if err != nil || !gone {
 		return err
 	}
-	return staging.RemoveAll(ctx, id)
+	return objects.ScopeTree(staging, org).RemoveAll(ctx, id)
 }
 
 // ExpireUploads removes expired file and vault sessions, then staging directories with no
@@ -446,17 +466,20 @@ func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, e
 		count += len(expired)
 	}
 	cutoff := time.Now().Add(-time.Hour)
-	errs = append(errs, staging.List(ctx, func(name string, modified time.Time) error {
-		if modified.After(cutoff) {
+	// Residue is removed in the org it was listed in.
+	errs = append(errs, objects.EachTree(ctx, staging, func(staging objects.Tree) error {
+		return staging.List(ctx, func(name string, modified time.Time) error {
+			if modified.After(cutoff) {
+				return nil
+			}
+			var n int
+			if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE id=?1)+(SELECT COUNT(*) FROM drive_vault_uploads WHERE id=?1)`, name).Scan(&n); err != nil || n > 0 {
+				errs = append(errs, err)
+				return nil
+			}
+			errs = append(errs, staging.RemoveAll(ctx, name))
 			return nil
-		}
-		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE id=?1)+(SELECT COUNT(*) FROM drive_vault_uploads WHERE id=?1)`, name).Scan(&n); err != nil || n > 0 {
-			errs = append(errs, err)
-			return nil
-		}
-		errs = append(errs, staging.RemoveAll(ctx, name))
-		return nil
+		})
 	}))
 	return count, errors.Join(errs...)
 }

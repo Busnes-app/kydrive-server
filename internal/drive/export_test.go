@@ -355,3 +355,8 @@ func ExpireOrgKeys(s *Store) {
 		s.orgKeys.m[o] = k
 	}
 }
+
+// VaultFits is vaultFits in a transaction of its own.
+func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
+}

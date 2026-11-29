@@ -842,11 +842,11 @@ func (s *Server) driveFolderTrash(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) drivePurgeFile(w http.ResponseWriter, r *http.Request) {
 	blobs, err := s.store.Drive().PurgeFile(r.Context(), s.driveUser(r).ID, r.PathValue("id"))
-	s.purged(w, blobs, err)
+	s.purged(w, r, blobs, err)
 }
 func (s *Server) drivePurgeFolder(w http.ResponseWriter, r *http.Request) {
 	blobs, err := s.store.Drive().PurgeFolder(r.Context(), s.driveUser(r).ID, r.PathValue("id"))
-	s.purged(w, blobs, err)
+	s.purged(w, r, blobs, err)
 }
 func (s *Server) drivePurgeVersion(w http.ResponseWriter, r *http.Request) {
 	revision, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)
@@ -855,17 +855,22 @@ func (s *Server) drivePurgeVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blobs, err := s.store.Drive().PurgeVersion(r.Context(), s.driveUser(r).ID, r.PathValue("id"), revision)
-	s.purged(w, blobs, err)
+	s.purged(w, r, blobs, err)
 }
 
 // purged removes blobs only after their metadata is gone; a failed removal costs disk space,
 // never a version without bytes.
-func (s *Server) purged(w http.ResponseWriter, blobs []string, err error) {
+func (s *Server) purged(w http.ResponseWriter, r *http.Request, blobs []string, err error) {
 	if err != nil {
 		s.driveError(w, err)
 		return
 	}
-	if err = drive.RemoveBlobs(s.blobRoot(), blobs); err != nil {
+	// The purger's org holds the blobs (F12); an unreadable org leaves them to the orphan sweep.
+	org, err := s.store.Drive().UserOrg(r.Context(), s.driveUser(r).ID)
+	if err == nil {
+		err = drive.RemoveBlobs(objects.Scope(s.blobRoot(), org), blobs)
+	}
+	if err != nil {
 		log.Printf("purged blob cleanup: %v", err)
 	}
 	s.writeJSON(w, 200, map[string]bool{"purged": true})
