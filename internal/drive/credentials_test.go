@@ -114,8 +114,9 @@ func TestGlobalTrashRetention(t *testing.T) {
 	if _, err = d.ApplyRetention(ctx, time.Now().Add(11*day), 90); err != nil || exists(shared) {
 		t.Fatalf("workspace trash_days 10 did not override the global 90: %v", err)
 	}
-	if _, err = d.ApplyRetention(ctx, time.Now().Add(91*day), 90); err != nil || !exists(open) {
-		t.Fatalf("purged before the editor drop: %v", err)
+	// Euro-Office is removed (D10): a leftover undropped editor row no longer holds the purge back.
+	if _, err = d.ApplyRetention(ctx, time.Now().Add(91*day), 90); err != nil || exists(open) {
+		t.Fatalf("a leftover editor row held the purge back: %v", err)
 	}
 }
 
