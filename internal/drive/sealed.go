@@ -68,6 +68,9 @@ func (k Keys) sealedSize(plain int64) int64 {
 	return SealedSize(plain) + int64(len("-org ")+len(k.org))
 }
 
+// OrgSealedSize is SealedSize for a blob sealed under org's data key (multi-tenant).
+func OrgSealedSize(org string, plain int64) int64 { return Keys{org: org}.sealedSize(plain) }
+
 func sealedSizeV1(plain int64) int64 {
 	return int64(headerV1) + plain + chunks(plain)*blobTag
 }
