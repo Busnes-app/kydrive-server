@@ -301,7 +301,118 @@ Decided by lichenford on 28 November 2026. The owner may override it.
   from the server.
 - **What it does not protect.** The server can still destroy ciphertext. Availability is
   not protected. Only detection is: a deletion can't be made to look member-made.
-- S2's signed change feed reuses the same statement type for the encrypted tree.
+- S2's signed change feed reuses the same statement type for the encrypted tree (Encrypted
+  tree (S2), below).
+
+### Encrypted tree (S2)
+
+Decided and built by marram on 29 November 2026, for whole-drive E2E (decisions, section 4:
+the catalogue grows folders, encrypted names, a change feed and trash). The owner may
+override it. Where this section and Names (Formats) differ, this section is what is built.
+
+- **Items.** A vault holds files and folders, each with a client-chosen UUID. An item has a
+  kind (`file` or `folder`), a parent folder (`""` is the vault's root), a sealed name and a
+  name tag. The server stores the sealed name and the tag, never a plaintext name. A file's
+  versions are the existing signed revisions. A version uploaded before its file is placed is
+  accepted, as before, but no tree shows it until a `create` places the file.
+- **Sealed names.** The client encrypts a name with AES-256-GCM (random 96-bit nonce) under
+  HKDF-SHA256 of the current generation's vault key (`kydrive-vault-name-key-v1`). The
+  associated data binds the org, vault, item and generation, so a name cannot be moved to
+  another item. A reader of an older name walks `previous` back to its generation.
+- **Name tags.** The tag is HMAC-SHA256 under the name-index key of
+  `kydrive-vault-name-tag-v1`, the parent and the exact name. It is unique among the live
+  items of a folder. Binding the parent means equal names in two folders have unrelated tags,
+  so the server learns less than with a tag of the name alone. Names are exact and
+  case-sensitive, as in the plaintext drive: 1 to 255 bytes of UTF-8, with no `/` or NUL,
+  and not `.` or `..`.
+- **Statements.** Every change to the tree is a `vault.Deletion`, the S1 statement type,
+  extended. Its `kind` marks a tree statement. The actions are:
+  - `create` and `move`, which carry `parent`, `name` (sealed) and `tag`. A rename is a move
+    to the same parent;
+  - `trash`, `restore` and `purge`, as in S1. `purge` with revision n > 0 purges one older
+    version of a file.
+
+  Each statement also carries `sequence` and `previous`, the hash (SHA-256 of its JSON) of
+  the statement before it, `""` for the first. So the tree's statements form one hash chain
+  per vault, signed link by link by members. An S1 statement has none of these fields, so
+  its signed bytes are unchanged. The server no longer accepts one: trash, restore and purge
+  now need a placed item. A file that S1 trashed or restored has an unplaced row, and a
+  member's `create` places it, live, like any unplaced file. A file that S1 purged stays
+  purged.
+- **What the server checks.**
+  - The S1 checks: the signer is the caller, an editor or manager at the exact current
+    membership head (a manager for a purge), with a fresh witness checkpoint and a
+    single-use nonce.
+  - The statement extends the tree head: `sequence` is one more and `previous` is its hash.
+    It is applied in one compare-and-swap with the membership fence, so two statements built
+    on one head cannot both win. The loser reads the feed and rebuilds. Posting the head
+    statement again changes nothing.
+  - The tree rules:
+    - A parent must be a live folder whose ancestors are all live.
+    - A folder never moves into its own subtree.
+    - No path holds more than 256 folders. A create or move is refused when the new
+      parent's path, plus a placed folder itself and the folder levels under it, would pass
+      that. Folders count whatever their state, purged ones included. The trash age purges
+      without a statement, so members' trees cannot tell a purged folder from a trashed one,
+      and counting every state keeps them in agreement with the server.
+    - A live name is unique in its folder.
+    - An item inside a trashed folder takes no version, no statement and no new child, until
+      the folder is restored.
+    - Restore is refused while a live sibling holds the name.
+    - Purge needs the trash, and purging a folder purges its whole subtree, even items that
+      were trashed on their own. The retention purge of a trashed folder does the same, under
+      its trash statement.
+    - A folder never takes a version.
+- **The feed.** `GET /api/vaults/{id}/feed?after=` pages every accepted tree statement and
+  every version's signed revision manifest in commit order, with the tree head. The cursor
+  (`seq`) is the server's and is not signed. The feed is never pruned, so a new device
+  verifies the whole tree from the first entry. Schema 38 backfills the versions a vault
+  already holds. For each file it adds every revision in order, as its manifest or, for a
+  version S1 purged, as that member-signed purge statement. Entries are ordered by the
+  membership head each version cites. A client accepts such an unchained S1 purge only in its
+  revision's exact place, and only from a manager. It moves neither the chain nor the heads. A
+  version an editor purged under S1, before purge needed a manager, leaves that vault's feed
+  unverifiable. No vault holds one, since every install starts empty (decision D14).
+- **The snapshot.** `GET /api/vaults/{id}/tree?after=` pages the placed, unpurged items, each
+  with the statement that placed it, the statement behind its state and its newest revision,
+  with the tree head and feed cursor.
+- **What a client verifies** (`pkg/vaultclient` `Tree`, `VerifyFeed`, `CheckSnapshot`):
+  - each statement is signed by a member who could edit at the membership head it cites, and
+    that head is one the device verified. A purge must come from a manager there;
+  - membership heads never go back along the feed;
+  - each statement's `sequence` and `previous` extend the tree the device has verified.
+    A dropped, reordered, replayed or cross-vault statement breaks the chain, and is refused;
+  - each file's versions number 1, 2, 3 … with no gap. A dropped or reordered version is
+    refused. A purged version keeps its feed entry, and its purge is a statement;
+  - every statement obeys the tree rules above, so one the server could not have accepted is
+    refused too;
+  - a snapshot equals the verified tree at the same head. It may lack a trashed item and
+    anything under a trashed folder, which the trash age may have purged. It may lack no
+    other item, and nothing may differ. A snapshot alone
+    proves nothing: a device trusts it only against a tree it verified from the feed;
+  - `OpenName` checks the tag against the name it opens, so a client that sealed one name and
+    tagged another is caught.
+- **Choices left open, taken so that members can detect tampering:**
+  - a member-signed chain rather than a server-numbered feed. A server-numbered feed is
+    simpler, and lets two members change the tree at once, but its server could drop or
+    reorder entries unseen. The cost is that every tree change waits on the tree head;
+  - the parent is bound into the tag, as above.
+- **What it does not protect.** The tree head is not witnessed, so the feed is fork
+  consistent, not fresh. A server can withhold the newest entries from a device, or show two
+  devices two forks of the chain. It cannot hide this for long:
+  - a device on a withheld head sees its next tree change refused, until the server shows it
+    the entries;
+  - a fork shows as soon as two members compare tree heads.
+
+  Versions are not in the chain, so the newest version of a file can be withheld the same way.
+  Availability is not protected, as for deletions: the server can still destroy ciphertext.
+- **The plaintext digest is not on the wire.** The server never sees a vault file's plaintext,
+  so it cannot compute its SHA-256. Every vault digest (`drive_vault_versions.digest`, the
+  `KyDrive-Content-SHA256` an upload carries, the revision manifest) is the ciphertext's.
+  `TestVaultRoutesCarryNoPlaintextDigest` checks every route a member reads.
+- **Workspace and vault.** The routes are keyed by vault. A vault's quota is its workspace's
+  (`drive_vaults.workspace`, S1). Pointing a workspace's own routes at its vault is client and
+  later work.
 
 ### After a capsule restore
 
@@ -445,6 +556,11 @@ Key transparency (a signed, append-only log of public keys) is a later step, not
   key, so a user who keeps a device but loses the recovery key has no recovery until the
   owner decides how a device alone may re-register one (2026-11-28 Recovery key).
 - **The server can withhold a recovery chain** or a copy. It cannot forge a replacement.
+- **The vault tree is fork consistent, not fresh** (Encrypted tree (S2)). A server can keep a
+  device on an older tree, or two devices on two forks, until the device's next tree change or
+  a comparison of tree heads. Witnessing the tree head, as membership is, would close this.
+- **Tree changes are serial.** Each statement must extend the tree head, so two members
+  changing one vault at once retry.
 
 ## Build plan
 
