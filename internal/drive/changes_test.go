@@ -256,6 +256,7 @@ var noChange = map[string]string{
 	"KeysFor":                 "read",
 	"UserKeys":                "read",
 	"Multi":                   "read",
+	"LocalOrg":                "read",
 	"OrgGroups":               "read",
 	"OrgSelectable":           "read",
 	"Staff":                   "read",

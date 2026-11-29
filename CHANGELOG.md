@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Multi-mode bootstrap (F2, L20).** An empty multi-tenant database gets its bootstrap
+  administrator in the staff org; replicas starting together create exactly one, under a
+  PostgreSQL advisory lock, and none fails. `init-admin` accounts land in the staff org too.
+  Multi mode defaults `KY_SCIM_ENABLED` to false and needs no SCIM token. Multi-tenant startup
+  stays refused in release builds.
+- **Vault browser staging is test-build only (F13).** Release builds refuse
+  `KYDRIVE_VAULT_BROWSER_ORIGIN` at startup; only the `-tags kye2e` test build accepts it.
 - **Removed: organisation links, KyPost's links and fetch, and Email a link** (whole-drive
   E2E decision 6, owner's OQ4 answer (a)). `GET`/`POST /api/drive/{files|folders}/{id}/links`,
   `POST /api/drive/links/open`, the `/l/` page, `POST /api/suite/kypost/links` (both
