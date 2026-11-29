@@ -39,7 +39,7 @@ To build from source instead, add the build overlay to every command, which tags
 - 0.4.3: the Compose default moves from `:0.4.2` to `:stable`, so `docker compose pull` takes each new release, daily dependency releases included. An install that wants to stay on a version sets `KY_IMAGE` to it (or pins the digest).
 - To move to a new release on `:stable`, check out its tag, then `docker compose pull` and `docker compose up -d`. With a pinned `KY_IMAGE`, set it to the new version or digest first.
 
-The root Compose package serves KyDrive only. It binds HTTP to loopback for the existing HTTPS proxy. Euro-Office runs on Docker with `docker-compose.office.yml` (see [Docker setup](EURO-DOCKER.md)), or in Kubernetes. Use an explicit Docker-network bind address only when the proxy requires one. SQLite's WAL and durable flushes require a local filesystem with working file locks/fsync, not an SMB-mounted database. A NAS data share is not an independent backup; mount bulk storage from a separate failure domain. Trash and versions count toward quota until purged (see Retention and permanent delete). Restic snapshot pruning (Recovery screen, Document retention) is opt-in, off by default, never forgets the newest KY_BACKUP_KEEP deposit snapshots. KyRecovery-held capsules older than the policy may name forgotten snapshots: set the policy to outlive KyRecovery's retention. An append-only rest-server or Object Lock repository refuses prune by design.
+The root Compose package serves KyDrive only. It binds HTTP to loopback for the existing HTTPS proxy. Use an explicit Docker-network bind address only when the proxy requires one. SQLite's WAL and durable flushes require a local filesystem with working file locks/fsync, not an SMB-mounted database. A NAS data share is not an independent backup; mount bulk storage from a separate failure domain. Trash and versions count toward quota until purged (see Retention and permanent delete). Restic snapshot pruning (Recovery screen, Document retention) is opt-in, off by default, never forgets the newest KY_BACKUP_KEEP deposit snapshots. KyRecovery-held capsules older than the policy may name forgotten snapshots: set the policy to outlive KyRecovery's retention. An append-only rest-server or Object Lock repository refuses prune by design.
 
 ### Moving to PostgreSQL
 
@@ -70,19 +70,17 @@ List only networks you control. Everyone behind a listed address loses the per-a
 
 ## Kubernetes rendering
 
-`deploy/render.py` renders Euro-Office's single-instance deployment, persistence, service and TLS ingress. It performs no installation. Optionally render the drive profile with a digest-pinned drive image and an already provisioned independent bulk PVC.
+`deploy/render.py` renders the single-instance Kubernetes drive: persistence, service and TLS ingress. It performs no installation. It needs a digest-pinned drive image and an already provisioned independent bulk PVC.
 
 ```sh
 python deploy/render.py --drive-url https://kydrive.example.test \
-  --editor-url https://euro-office.example.test --editor-secret-file /private/editor-jwt \
+  --drive-image REGISTRY/IMAGE@sha256:DIGEST --bulk-pvc EXISTING_INDEPENDENT_CLAIM \
   --storage-class YOUR_CLASS --output /private/kydrive-rendered
 ```
 
-The secret file must have mode 0600. Output contains a Secret and is protected at 0700/0600; never commit it. Supply TLS Secrets through existing ingress/certificate tooling. For a Kubernetes drive, pass `--kubernetes-drive --drive-image REGISTRY/IMAGE@sha256:DIGEST --bulk-pvc EXISTING_INDEPENDENT_CLAIM` and create `drive-integrations` with OIDC/SCIM/bootstrap configuration. Read generated `INSTALL.txt` before applying.
+Output is protected at 0700/0600; never commit it. Create `drive-integrations` with OIDC/SCIM/bootstrap configuration, supply TLS Secrets through existing ingress/certificate tooling, and read the generated `INSTALL.txt` before applying.
 
-The optional [`docker-compose.office.yml` production editor service](EURO-DOCKER.md) packages the same pinned image for Docker, with private JWT input, persistent bundled services and explicit resource bounds. Kubernetes remains supported.
-
-Private-IP fetching stays disabled in the editor package (`ALLOW_PRIVATE_IP_ADDRESS=false`, `ALLOW_META_IP_ADDRESS=false`). If NAS DNS resolves privately, as on a LAN-only drive, Euro-Office cannot fetch `KYDRIVE_EDITOR_DRIVE_URL` until `ALLOW_PRIVATE_IP_ADDRESS=true`. That lifts the editor's private-address block for every fetch, so first constrain editor egress to the intended drive/proxy endpoints and record the explicit exception before enabling it. This delivery does not choose actual ingress/TLS or NAS filesystem settings without testing that infrastructure.
+Euro-Office, its Compose overlay and its Kubernetes deployment are removed (whole-drive E2E decision 10). Documents are edited in CryptPad on the client; see [VAULT-INTEGRATION.md](VAULT-INTEGRATION.md).
 
 
 ## Shared replica configuration groundwork
@@ -94,11 +92,10 @@ and its storage-root fingerprint must land before the startup gate opens. There 
 shared disk fallback and no new replica-mode flag.
 
 Before bootstrap, a multi-mode PostgreSQL process compares its effective configuration
-(including installer-supplied settings and validated Euro-Office defaults) with the private
+(including installer-supplied settings) with the private
 `replica_config_fingerprint` row. It records HMAC-SHA256 checks under the retained deployment
 key, with a product and field label; raw values never enter the record. Fields cover the
-session/cookie, CAPTCHA, provisioning and KyIdentity settings, KyPost pairing, Euro-Office
-origins/secret, limits, backup schedule/private-recovery policy and tenancy/staff
+session/cookie, CAPTCHA, provisioning and KyIdentity settings, KyPost pairing, limits, backup schedule/private-recovery policy and tenancy/staff
 identity. Device identity and KyPost checks cover key/secret bytes, not host-specific file
 paths. `SESSION_TTL` is an internal fixed field, not an environment option.
 
@@ -134,7 +131,7 @@ backup/restore or remove any other R3/R4/hosted qualification gate.
 
 
 In multi mode on PostgreSQL, replicas coordinate through two session locks. The replica
-holding `scheduled-worker` runs every background job (editor revocations, retention and
+holding `scheduled-worker` runs every background job (retention and
 purge, suite groups, the org poll, blob sealing, expired-row cleanup and
 the backup schedule); the others retry every 10 seconds, and a new holder waits 3 seconds
 before starting so a worker that lost its session has stopped its jobs. Scheduled, manual

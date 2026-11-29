@@ -95,15 +95,16 @@ func TestNewDocumentsUseWorkspacePermissions(t *testing.T) {
 	if _, err := st.Drive().CreateServiceToken(ctx, "documents", w.ID, "New docs", "editor", token); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"document", "spreadsheet", "presentation", "markdown", "rtf", "whiteboard", "invalid"} {
+	// Blank Office, Markdown and RTF files went with Euro-Office (D10).
+	for _, kind := range []string{"whiteboard", "diagram", "document", "spreadsheet", "presentation", "markdown", "rtf", "invalid"} {
 		body, _ := json.Marshal(map[string]string{"name": "Blank " + kind, "kind": kind, "parent": ""})
 		r := httptest.NewRequest("POST", "/api/drive/workspaces/"+w.ID+"/documents", bytes.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
 		out := httptest.NewRecorder()
 		s.ServeHTTP(out, r)
-		expected := 201
-		if kind == "invalid" {
-			expected = 400
+		expected := 400
+		if kind == "whiteboard" || kind == "diagram" {
+			expected = 201
 		}
 		if out.Code != expected {
 			t.Fatalf("%s: %d %s", kind, out.Code, out.Body.String())
@@ -113,7 +114,7 @@ func TestNewDocumentsUseWorkspacePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("POST", "/api/drive/workspaces/"+other.ID+"/documents", strings.NewReader(`{"name":"Forbidden","kind":"document"}`))
+	r := httptest.NewRequest("POST", "/api/drive/workspaces/"+other.ID+"/documents", strings.NewReader(`{"name":"Forbidden","kind":"whiteboard"}`))
 	r.Header.Set("Authorization", "Bearer "+token)
 	out := httptest.NewRecorder()
 	s.ServeHTTP(out, r)

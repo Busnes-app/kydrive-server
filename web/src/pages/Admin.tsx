@@ -56,7 +56,7 @@ export function AdminWorkspaces({ workspaces, onWorkspacesChange, onOpen }: { wo
 }
 
 type AuditEvent = { action: string; created: string };
-type Status = { scim: boolean; editor: boolean; pending: number; bulk: boolean };
+type Status = { scim: boolean; bulk: boolean };
 
 export function AdminActivity() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -67,8 +67,8 @@ export function AdminActivity() {
     const refresh = async () => {
       try {
         const v = await response(await fetch('/api/drive/status'));
-        if (record(v) && record(v.editor_revocations) && typeof v.editor_revocations.pending === 'number' && active) {
-          setStatus({ scim: v.scim_enabled === true, editor: v.editor_configured === true, pending: v.editor_revocations.pending, bulk: v.bulk_repository_configured === true });
+        if (record(v) && typeof v.scim_enabled === 'boolean' && active) {
+          setStatus({ scim: v.scim_enabled, bulk: v.bulk_repository_configured === true });
           setFailed(false);
         }
         const events = await response(await fetch('/api/drive/audit'));
@@ -83,7 +83,7 @@ export function AdminActivity() {
     <header className="ky-page-head">
       <div>
         <h1 className="ky-page-title">Activity</h1>
-        <p className="ky-page-lede">Directory, editor and backup status, and the latest audit events. Refreshes every 5 seconds.</p>
+        <p className="ky-page-lede">Directory and backup status, and the latest audit events. Refreshes every 5 seconds.</p>
       </div>
     </header>
     <div className="stack">
@@ -92,8 +92,6 @@ export function AdminActivity() {
         {failed && <Alert>Operational status unavailable; refresh before assuming access changes have reconciled.</Alert>}
         {status ? <dl className="settings-facts" role="status">
           <dt>Directory</dt><dd>{status.scim ? 'SCIM enabled' : 'SCIM disabled'}</dd>
-          <dt>Editor</dt><dd>{status.editor ? 'Configured' : 'Not configured'}</dd>
-          <dt>Pending editor revocations</dt><dd>{status.pending}</dd>
           <dt>Bulk backup</dt><dd>{status.bulk ? 'Configured' : 'Not configured'}</dd>
         </dl> : !failed && <p className="hint">Loading…</p>}
       </section>

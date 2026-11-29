@@ -4,6 +4,20 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Removed: Euro-Office and KyPost viewing copies** (whole-drive E2E decision 10, and 6 for
+  viewing copies). `/editor.html`, `/editor-bootstrap.js`, `POST /api/drive/files/{id}/editor`,
+  `/api/editor/download/{id}`, `/api/editor/callback`, `/view.html`, `/view-bootstrap.js`,
+  `/api/drive/view-copies/{id}/editor` and `/close`, `/api/editor/view/{id}`,
+  `POST /api/suite/kypost/view-tickets` and `PUT /api/suite/view/<ticket>` answer 404. The
+  `KYDRIVE_EDITOR_*` settings, `docker-compose.office.yml`, the Euro-Office Kubernetes render
+  profile (`deploy/render.py` now renders the drive only and drops `--editor-*` and
+  `--kubernetes-drive`), `docs/EURO-DOCKER.md` and `docs/EURO-PROVENANCE.md` are gone. New file
+  creates whiteboards only (the other `documents` kinds are 400); in the web app every file
+  other than a whiteboard downloads. `GET /api/drive/status` drops `editor_configured` and
+  `editor_revocations`, and KyPost status drops `viewer`. `drive_editor_sessions`,
+  `drive_editor_documents`, `drive_editor_saves`, `drive_view_copies` and
+  `drive_files.editor_epoch` stay, unused, until a later schema version drops them. The
+  hourly retention pass removes viewing copies left in `<data>/view` once they are an hour old.
 - **Multi mode keeps suspended orgs' data and founders' vaults (F9, F10, F12).** Retention,
   vault retention and the deleted-workspace purge pause for an org that is not active and
   enabled. Erasing a member keeps the vaults others are still in, charged to a remaining

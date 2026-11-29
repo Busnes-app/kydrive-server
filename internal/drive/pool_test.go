@@ -281,8 +281,8 @@ func TestPoolRacingReplicasKeepTheGrant(t *testing.T) {
 	}
 }
 
-// Every path that adds bytes ends in fits: the only inserts into drive_versions and
-// drive_view_copies are in publishTX and behind fits in IssueViewTicket.
+// Every path that adds bytes ends in fits: the only insert into drive_versions is in
+// publishTX, and nothing inserts into drive_view_copies (viewing copies are removed, D10).
 func TestOnlyFitsAddsBytes(t *testing.T) {
 	files, err := os.ReadDir(".")
 	noErr(t, "read dir", err)
@@ -298,7 +298,7 @@ func TestOnlyFitsAddsBytes(t *testing.T) {
 			found[f.Name()+" "+m]++
 		}
 	}
-	want := map[string]int{"store.go INSERT INTO drive_versions": 1, "viewcopies.go INSERT INTO drive_view_copies": 1}
+	want := map[string]int{"store.go INSERT INTO drive_versions": 1}
 	if fmt.Sprint(found) != fmt.Sprint(want) {
 		t.Fatalf("byte-adding inserts %v, want %v: a new one must call fits", found, want)
 	}

@@ -86,19 +86,8 @@ func TestConcurrentPublicationPermissionsAndOffboarding(t *testing.T) {
 	if success != 1 || conflict != 1 {
 		t.Fatalf("success %d conflict %d", success, conflict)
 	}
-	session, err := d.EditorSession(ctx, "worker", f.ID)
-	if err != nil {
+	if err := st.Users().DeleteUser(ctx, "worker"); err != nil {
 		t.Fatal(err)
-	}
-	if err = st.Users().DeleteUser(ctx, "worker"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.EditorDownload(ctx, session.ID); !errors.Is(err, drive.ErrDenied) {
-		t.Fatal(err)
-	}
-	pending, err := d.PendingRevocations(ctx)
-	if err != nil || len(pending) != 1 {
-		t.Fatalf("deleted user pending: %v %v", pending, err)
 	}
 	// Workspace data and immutable history survive employee deletion.
 	users, _, err := st.Users().ListUsers(ctx, 0, 100, "")
@@ -119,44 +108,6 @@ func TestConcurrentPublicationPermissionsAndOffboarding(t *testing.T) {
 		if _, err = os.Stat(p); err != nil {
 			t.Fatal(err)
 		}
-	}
-}
-func TestEditorForceSaveRetriesAndCompetingUpload(t *testing.T) {
-	st, w, root := fixture(t)
-	ctx := context.Background()
-	d := st.Drive()
-	f, err := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "report.docx"}, blob(t, root, "base"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e, err := d.EditorSession(ctx, "worker", f.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v := blob(t, root, "first edit")
-	duplicate, err := d.PublishEditor(ctx, "worker", f, v, e.Key, false)
-	if err != nil || duplicate {
-		t.Fatal(err)
-	}
-	duplicate, err = d.PublishEditor(ctx, "worker", f, v, e.Key, false)
-	if err != nil || !duplicate {
-		t.Fatalf("retry: %v %v", duplicate, err)
-	}
-	_, err = d.PublishEditor(ctx, "worker", f, blob(t, root, "second edit"), e.Key, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	current, _ := d.File(ctx, "worker", f.ID, 2)
-	if current.Revision != 3 {
-		t.Fatal(current)
-	}
-	_, err = d.Publish(ctx, "worker", current, blob(t, root, "outside update"), 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = d.PublishEditor(ctx, "worker", f, blob(t, root, "stale editor save"), e.Key, true)
-	if !errors.Is(err, drive.ErrConflict) {
-		t.Fatalf("silent stale save: %v", err)
 	}
 }
 func TestQuotaTrashAndAtomicGroups(t *testing.T) {
@@ -273,35 +224,8 @@ func TestPersonalWorkspaceIsolationAndOffboarding(t *testing.T) {
 	if !personal || !team {
 		t.Fatal(ws)
 	}
-	session, err := d.EditorSession(ctx, "worker", file.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pending, err := d.PendingRevocations(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range pending {
-		if e.ID == session.ID {
-			t.Fatal("active personal session revoked")
-		}
-	}
 	if err := st.Users().DeleteUser(ctx, "worker"); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := d.EditorDownload(ctx, session.ID); !errors.Is(err, drive.ErrDenied) {
-		t.Fatal("offboarded personal download", err)
-	}
-	pending, err = d.PendingRevocations(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, e := range pending {
-		found = found || e.ID == session.ID
-	}
-	if !found {
-		t.Fatal("offboarding failed to queue editor revocation")
 	}
 }
 

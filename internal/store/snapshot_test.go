@@ -172,7 +172,7 @@ func TestPostgresSnapshotRestoresEveryRow(t *testing.T) {
 	if _, err := st.Drive().ApplyOrgs(ctx, []suitedir.Org{{ID: "org-a", Status: suitedir.OrgDeleted, Revision: 2, Enabled: true}}, 2); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.Drive().PurgeOrgs(ctx); err != nil {
+	if _, err := st.Drive().PurgeOrgs(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var keys int

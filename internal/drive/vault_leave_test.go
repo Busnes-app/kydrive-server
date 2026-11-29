@@ -56,7 +56,7 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 	o.exec(t, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body) VALUES('org-a','a1',1,'r1')`)
 	o.exec(t, `INSERT INTO drive_vault_uploads(id,org_id,vault_id,file_id,revision,owner,device,manifest,size,expires) VALUES(?,'org-a',?,?,1,'a1','dev','{}',4,4102444800)`, uuid.NewString(), shared, uuid.NewString())
 
-	blobs, _, err := o.d.EraseMembers(o.ctx)
+	blobs, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
 	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
 		t.Fatal("a1 not erased")
@@ -78,7 +78,7 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 	// a2, the last member with an account, is erased too: the shared vault goes with them.
 	o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a2' WHERE id='a2'`)
 	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-a2','org-a',2)`)
-	_, _, err = o.d.EraseMembers(o.ctx)
+	_, err = o.d.EraseMembers(o.ctx)
 	noErr(t, "erase a2", err)
 	if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, shared) != 0 {
 		t.Fatal("a vault whose members are all erased survived")

@@ -209,18 +209,15 @@ func runServer() {
 	if err := srv.StorageConfigurationError(); err != nil {
 		log.Fatalf("Object storage: %v", err)
 	}
-	if err := srv.EditorConfigurationError(); err != nil {
-		log.Fatalf("Editor configuration: %v", err)
-	}
 	if st.Drive() == nil {
 		log.Fatal("KyDrive requires SQLite")
 	}
 	srv.StartKyPost(ctx)
-	jobsDone := startJobs(ctx, st, srv.RunEditorRevocations, srv.RunRetention, srv.RunSuiteGroups,
+	jobsDone := startJobs(ctx, st, srv.RunRetention, srv.RunSuiteGroups,
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
 		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool)
-	editorDone, retentionDone, suiteGroupsDone, suiteOrgsDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
-	sealingDone, cleanupDone, backupDone, storagePoolDone := jobsDone[4], jobsDone[5], jobsDone[6], jobsDone[7]
+	retentionDone, suiteGroupsDone, suiteOrgsDone, sealingDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
+	cleanupDone, backupDone, storagePoolDone := jobsDone[4], jobsDone[5], jobsDone[6]
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpServer := &http.Server{
@@ -278,11 +275,6 @@ func runServer() {
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), backupWaitTimeout)
 	defer waitCancel()
 	waitForBackupWork(waitCtx, backupDone, srv.WaitDetached)
-	select {
-	case <-editorDone:
-	case <-waitCtx.Done():
-		log.Print("Editor shutdown timed out")
-	}
 	select {
 	case <-retentionDone:
 	case <-waitCtx.Done():

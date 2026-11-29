@@ -1,6 +1,6 @@
 # KyDrive Server manual
 
-Private personal files and group-owned shared workspaces, with uploads, versions, trash, quotas and Euro-Office document editing. KyIdentity owns people/groups; KyDrive owns file access grants.
+Private personal files and group-owned shared workspaces, with uploads, versions, trash and quotas. KyIdentity owns people/groups; KyDrive owns file access grants.
 
 Start with [Getting started](getting-started.md), then [Everyday tasks](using.md).
 Use [Troubleshooting](troubleshooting.md) when something fails. [Reference](reference.md)

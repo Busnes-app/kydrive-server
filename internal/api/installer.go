@@ -35,9 +35,9 @@ func (s *Server) ApplyInstaller(ctx context.Context, raw []byte, check bool) (ap
 }
 
 // Dedicated installer administrators can manage shared workspace access, but
-// cannot create personal data, read files or obtain an editing/service credential.
+// cannot create personal data, read files or obtain a service credential.
 func (s *Server) allowInstallerActor(w http.ResponseWriter, r *http.Request, user *store.User) bool {
-	if !strings.HasPrefix(r.URL.Path, "/api/drive/") && r.URL.Path != "/editor.html" {
+	if !strings.HasPrefix(r.URL.Path, "/api/drive/") {
 		return true
 	}
 	dedicated, err := s.store.InstallerAdministrator(r.Context(), user.ID)

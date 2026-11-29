@@ -429,7 +429,7 @@ func (s *Server) kypostStatusRoute(r *http.Request, user *store.User, p *kypostP
 		log.Printf("kypost status: %v", err)
 		return refuse(503, "unavailable")
 	}
-	return kypostReply{status: 200, body: map[string]any{"enabled": on, "free_bytes": free, "max_file_bytes": s.config.Drive.MaxFileSize, "viewer": s.editor != nil}}
+	return kypostReply{status: 200, body: map[string]any{"enabled": on, "free_bytes": free, "max_file_bytes": s.config.Drive.MaxFileSize}}
 }
 
 // ticketRefuse answers a ticket upload refusal; nothing about the ticket reaches a log.

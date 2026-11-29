@@ -15,8 +15,7 @@ import (
 )
 
 func TestReplicaConfigSingleModeNoop(t *testing.T) {
-	// No store call or editor parsing in single mode, even with an invalid unused editor URL.
-	t.Setenv("KYDRIVE_EDITOR_URL", "invalid")
+	// No store call in single mode.
 	for _, mode := range []string{"", "single"} {
 		cfg := &config.Config{Database: config.DatabaseConfig{Tenancy: mode}}
 		if _, err := replicaConfig(t.Context(), cfg, nil, false); err != nil {
@@ -46,7 +45,6 @@ func TestRejectedReplicaCellsLeaveServingStateUntouched(t *testing.T) {
 		t.Skip("requires PostgreSQL replica configuration")
 	}
 	ctx := t.Context()
-	t.Setenv("KYDRIVE_EDITOR_URL", "")
 	cfg := &config.Config{Database: testdb.Config(t)}
 	cfg.Database.Tenancy = "multi"
 	cfg.Database.StaffOrg = uuid.NewString()
