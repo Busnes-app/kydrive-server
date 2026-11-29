@@ -93,6 +93,20 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				pin, _ = before.State.Member(record.Signer)
 			}
 			signer := keys[pin.Fingerprint]
+			if record.Change == "rekey" {
+				// Only the target's own recovery chain moves their pin, as clients check.
+				old, _ := before.State.Member(record.Target)
+				next, _ := record.State.Member(record.Target)
+				key, err := vaultRekeyed(ctx, tx, org, record.Target, old.Fingerprint, next.Fingerprint)
+				if err != nil {
+					return err
+				}
+				if record.Signer == record.Target {
+					if signer, err = hybridsig.ParsePublicKey(key.Signing); err != nil {
+						return err
+					}
+				}
+			}
 			if signer == nil {
 				enrolled, err := vaultUserKey(ctx, tx, org, record.Signer)
 				if err != nil || enrolled.Fingerprint() != pin.Fingerprint {
@@ -124,8 +138,9 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			return vault.ErrConflict
 		}
 		still = head != cp.Head
-		if still && len(in.Records) == 0 {
-			return vault.ErrConflict // nothing to stage, and not the witness's head
+		// A staged batch only lengthens the log, so a removal it holds is never cut off again.
+		if still && head.Sequence <= current.Sequence {
+			return vault.ErrConflict
 		}
 		if len(in.Records) > 0 {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>=?`, org, id, in.Records[0].Sequence); err != nil {
@@ -182,4 +197,34 @@ func vaultRecordAt(ctx context.Context, q queryer, org, id string, sequence int6
 	}
 	err = json.Unmarshal(data, &record)
 	return record, err
+}
+
+// vaultRekeyed is the key target's stored recovery chain replaced from with, the pin a rekey
+// moves to. The server verified each link of the chain when it was committed.
+func vaultRekeyed(ctx context.Context, q *sql.Tx, org, target, from, to string) (vault.Key, error) {
+	rows, err := q.QueryContext(ctx, `SELECT body FROM drive_vault_recovery WHERE org_id=? AND user_id=? ORDER BY sequence`, org, target)
+	if err != nil {
+		return vault.Key{}, err
+	}
+	defer rows.Close()
+	seen := false
+	for rows.Next() {
+		var body string
+		var record vault.RecoveryRecord
+		if err := rows.Scan(&body); err != nil {
+			return vault.Key{}, err
+		}
+		if err := json.Unmarshal([]byte(body), &record); err != nil {
+			return vault.Key{}, err
+		}
+		fp := record.Key.Fingerprint()
+		seen = seen || fp == from
+		if seen && fp == to && to != from {
+			return record.Key, rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return vault.Key{}, err
+	}
+	return vault.Key{}, vault.ErrConflict
 }

@@ -153,15 +153,20 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	replay(manager, nil, snapshot, 409)  // not restored: nothing to replay
 	replay(outsider, nil, snapshot, 404) // and a non-member learns nothing
 
-	// Two records the backup will lose: the remove, then a rotation.
-	fourth := ident()
+	// Three records the backup will lose: the remove, then two rotations.
+	fourth, fifth := ident(), ident()
 	rotate := remove
 	rotate.Sequence, rotate.Previous, rotate.Change, rotate.Target = 4, remove.Link().Hash(), "rotate", ""
 	rotate.State = vault.State{Generation: 3, Recipient: fourth.Recipient().String(), Previous: wrap(fourth.Recipient(), second.String()),
 		NameIndex: wrap(fourth.Recipient(), "index"), Members: []vault.Member{{User: "usr_rmgr", Fingerprint: mgrKey.Fingerprint(), Role: vault.Manager, Wrap: wrap(mgrID.Recipient(), fourth.String())}}}
 	rotate = sign(rotate, mgrSigning)
+	rotate2 := rotate
+	rotate2.Sequence, rotate2.Previous = 5, rotate.Link().Hash()
+	rotate2.State = vault.State{Generation: 4, Recipient: fifth.Recipient().String(), Previous: wrap(fifth.Recipient(), fourth.String()),
+		NameIndex: wrap(fifth.Recipient(), "index"), Members: []vault.Member{{User: "usr_rmgr", Fingerprint: mgrKey.Fingerprint(), Role: vault.Manager, Wrap: wrap(mgrID.Recipient(), fifth.String())}}}
+	rotate2 = sign(rotate2, mgrSigning)
 	var lost []vault.Receipt
-	for _, r := range []vault.Record{remove, rotate} {
+	for _, r := range []vault.Record{remove, rotate, rotate2} {
 		var receipt vault.Receipt
 		json.Unmarshal(request(manager, "POST", path+"/records", r, 200).Body.Bytes(), &receipt)
 		lost = append(lost, receipt)
@@ -208,7 +213,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	unsigned := remove
 	unsigned.Signature = sign(remove, memberSigning).Signature
 	replay(manager, []vault.Record{unsigned}, latest, 400)
-	replay(manager, []vault.Record{rotate}, latest, 409)      // a gap
+	replay(manager, []vault.Record{rotate2}, latest, 409)     // a gap
 	replay(manager, []vault.Record{add, remove}, latest, 409) // rewrites the snapshot's own record
 	// Dropping the lost records does not reach the witness's head.
 	replay(manager, nil, latest, 409)
@@ -234,22 +239,41 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		json.Unmarshal(request(manager, "POST", path+"/replay", vault.Replay{Records: records, Keys: []vault.Key{}, Checkpoint: cp}, 200).Body.Bytes(), &got)
 		return got
 	}
-	// A fork below the witness's sequence is only staged: the vault stays read-only, and the
-	// true records replace it.
+	// A manager's self-rekey without the recovery chain that moves their pin is refused.
+	sixth, newSigning := ident(), gen()
+	newKey := drive.VaultKey{Recipient: mgrID.Recipient().String(), Signing: newSigning.Public().Bytes()}
+	rekey := add
+	rekey.Sequence, rekey.Previous, rekey.Change, rekey.Target = 3, add.Link().Hash(), "rekey", "usr_rmgr"
+	rekey.State.Generation, rekey.State.Recipient = 2, sixth.Recipient().String()
+	rekey.State.Previous, rekey.State.NameIndex = wrap(sixth.Recipient(), first.String()), wrap(sixth.Recipient(), "index")
+	rekey.State.Members = slices.Clone(add.State.Members)
+	rekey.State.Members[0].Fingerprint = newKey.Fingerprint()
+	rekey.State.Members[0].Wrap, rekey.State.Members[1].Wrap = wrap(mgrID.Recipient(), sixth.String()), wrap(memberID.Recipient(), sixth.String())
+	request(manager, "POST", path+"/replay", vault.Replay{Records: []vault.Record{sign(rekey, newSigning)}, Keys: []vault.Key{newKey}, Checkpoint: latest}, 409)
+
+	// A fork below the witness's sequence is only staged: the vault stays read-only.
 	if got := batch([]vault.Record{fork}, latest); !got.Restored || got.Sequence != 3 {
 		t.Fatalf("staged fork %+v", got)
 	}
 	check(manager, snapshot, true, 409)
-	// Batches: the first stays staged, the one reaching the witness's head clears the mark.
-	if got := batch([]vault.Record{remove}, latest); !got.Restored || got.Sequence != 3 {
-		t.Fatalf("first batch %+v", got)
+	// Staged records are replaced only by a longer log, never one as short.
+	replay(manager, []vault.Record{remove}, latest, 409)
+	if got := batch([]vault.Record{remove, rotate}, latest); !got.Restored || got.Sequence != 4 {
+		t.Fatalf("staged batch %+v", got)
 	}
-	check(member, latest, false, 404)
+	if _, err := doc.fetch(member, "latest", 404); err != nil {
+		t.Fatal(err)
+	}
+	// The removed member cannot cut the staged removal off with an older branch.
+	request(member, "POST", path+"/replay", vault.Replay{Records: []vault.Record{fork}, Keys: []vault.Key{}, Checkpoint: latest}, 409)
+	if _, err := doc.fetch(member, "latest", 404); err != nil {
+		t.Fatal("a removed member read again after a replay:", err)
+	}
 	check(manager, latest, true, 409)
-	forkTop := rotate
-	forkTop.State.NameIndex = wrap(fourth.Recipient(), "another index")
+	forkTop := rotate2
+	forkTop.State.NameIndex = wrap(fifth.Recipient(), "another index")
 	replay(manager, []vault.Record{sign(forkTop, mgrSigning)}, latest, 409) // a fork at the witness's sequence
-	if got := batch([]vault.Record{rotate}, latest); got.Restored || got.Head != latest.Head {
+	if got := batch([]vault.Record{rotate2}, latest); got.Restored || got.Head != latest.Head {
 		t.Fatalf("replayed head %+v, witness %+v", got, latest.Head)
 	}
 	check(manager, latest, true, 204)

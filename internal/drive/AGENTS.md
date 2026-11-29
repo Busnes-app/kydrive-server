@@ -102,7 +102,9 @@ Own drive schema and domain operations over the application's database and blob 
   binding) and `checkVaultRelay`. `ReplayVault` accepts batches only for a restored vault,
   from a member of the batch's starting state or one of its records. A batch starts after
   `restored_seq` (the snapshot's records are never rewritten), replaces staged records from
-  there, and extends the log under `vault.VerifyRecord`, with the signer's pinned key from the
+  there (a staged batch must end past the current head, so a staged removal is never cut
+  off), checks each `rekey` against the target's stored recovery chain (`vaultRekeyed`), and
+  extends the log under `vault.VerifyRecord`, with the signer's pinned key from the
   request or the enrolled key. A witness checkpoint issued after the reset bounds it: ending
   below its sequence it is staged and the vault stays restored, and ending at its sequence it
   must be its head, which clears the mark in one conditional update

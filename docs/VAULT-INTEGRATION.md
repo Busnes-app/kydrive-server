@@ -62,8 +62,11 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
 - The checkpoint must be issued after the restore. A batch may end below its sequence: the
   records are staged and the vault stays read-only. A batch ending at its sequence must end at
   exactly its head, which clears the mark. A batch may start anywhere after the snapshot's own
-  records and replaces the staged records from there, so a staged fork never blocks the true
-  records. A replay that drops or forks a later `remove` never makes the vault writable, and
+  records and replaces the staged records from there, but a staged batch must end past the
+  current head: staging only lengthens the log, so a staged removal is never cut off again.
+  The true records, which end at the witness's head, still replace a staged fork.
+- A replayed `rekey` must match the target's recovery chain on the server, which moves their
+  pin from the old key to the new one; a self-rekey is verified under that chain's key. A replay that drops or forks a later `remove` never makes the vault writable, and
   the removal stays applied. An empty replay clears the mark only when the witness names the
   current head. The normal commit's target-key checks do not apply.
 - If no device holds the later records, the vault stays read-only: there is no re-baseline.
