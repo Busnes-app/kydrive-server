@@ -101,7 +101,7 @@ Own drive schema and domain operations over the application's database and blob 
   PostgreSQL advisory lock per cell serializes the grant). `Admission` caps leases per cell
   (`home_region` of the org; '' single-tenant) and per org, and waiting requests per org;
   defaults `DefaultAdmission` (8, 2, 16, 20 s wait). A freed slot goes to the waiting org
-  holding the fewest leases, its oldest live waiter first; a waiter keeps its place for a
+  holding the fewest leases, then the fewest waiting, its oldest live waiter first; a waiter keeps its place for a
   minute across retries. Past the wait the call returns `ErrBusy` with the session intact. A
   lease ends with its completion or one minute after its budget (a dead replica's).
   `admission_test.go` covers fairness, the org cap, busy retries, the budget and a noisy-org

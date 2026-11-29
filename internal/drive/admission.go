@@ -8,13 +8,16 @@ import (
 	"io"
 	"math/rand/v2"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // Completion admission (Daybreak DB-H3). A completion re-reads and re-seals a whole file, so a
 // cell runs at most Admission.Cell of them at once and an org at most Admission.Org, through
 // leases in drive_completions that every replica shares. A waiter keeps its place in the queue
-// across retries; a free slot goes to the waiting org holding the fewest leases, oldest waiter
-// first, so one org's many completions cannot starve another's. A lease ends with its
+// across retries; a free slot goes to the waiting org holding the fewest leases, then the one
+// with the fewest waiting, oldest waiter first, so one org's many completions cannot starve
+// another's. A slot stays free until the chosen waiter's next poll (under a second). A lease ends with its
 // completion, or at its deadline if the replica running it died.
 const completionsSchema = `CREATE TABLE drive_completions(session TEXT PRIMARY KEY,cell TEXT NOT NULL,org TEXT NOT NULL,queued BIGINT NOT NULL,seen BIGINT NOT NULL,lease BIGINT NOT NULL DEFAULT 0);
 CREATE INDEX drive_completions_cell ON drive_completions(cell,lease);`
@@ -48,17 +51,21 @@ var completionBudget = func(size int64) time.Duration {
 	return 2*time.Minute + time.Duration(size/minCompletionRate)*time.Second
 }
 
-// admit waits for session's lease while ctx lasts, up to Wait. Only the wait heeds ctx's
-// cancellation: a free slot is taken even for a dropped connection, and the returned context,
-// which runs the work, ignores it (a dropped connection must not waste a re-seal) but ends at
-// the budget, after which the session is still there to retry. done ends the lease.
+// admit waits for session's lease while ctx lasts, up to Wait; every attempt ends by then too.
+// The first attempt ignores ctx's cancellation, so a free slot is taken even for a dropped
+// connection; later ones heed it. The returned context, which runs the work, ignores it (a
+// dropped connection must not waste a re-seal) but ends at the budget, after which the session
+// is still there to retry. done ends the lease.
 func (s *Store) admit(ctx context.Context, org, session string, size int64) (work context.Context, done func(), err error) {
 	waitCtx, ctx := ctx, context.WithoutCancel(ctx)
-	budget := completionBudget(size)
-	give := time.NewTimer(s.admission.Wait)
-	defer give.Stop()
-	for {
-		ok, err := s.tryAdmit(ctx, org, session, budget)
+	budget, giveUp := completionBudget(size), time.Now().Add(s.admission.Wait)
+	for attempt := ctx; ; attempt = waitCtx {
+		bounded, cancel := context.WithDeadline(attempt, giveUp)
+		ok, err := s.tryAdmit(bounded, org, session, budget)
+		cancel()
+		if err != nil && time.Now().After(giveUp) {
+			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -68,7 +75,7 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 		select {
 		case <-waitCtx.Done():
 			return nil, nil, waitCtx.Err()
-		case <-give.C:
+		case <-time.After(time.Until(giveUp)):
 			return nil, nil, ErrBusy
 		case <-time.After(admitPoll/2 + rand.N(admitPoll)):
 		}
@@ -83,9 +90,8 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 // tryAdmit queues session (or marks it still waiting) and grants it the lease if it is next.
 func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.Duration) (ok bool, err error) {
 	a := s.admission
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.admissionTx(ctx, func(tx *sql.Tx) error {
 		ok = false
-		now := time.Now().UnixMilli()
 		var cell string
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT home_region FROM drive_orgs WHERE id=?),'')`, org).Scan(&cell); err != nil {
 			return err
@@ -95,6 +101,7 @@ func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.D
 				return err
 			}
 		}
+		now := time.Now().UnixMilli()
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_completions WHERE cell=? AND ((lease>0 AND lease<=?) OR (lease=0 AND seen<=?))`, cell, now, now-waiterTTL.Milliseconds()); err != nil {
 			return err
 		}
@@ -121,13 +128,14 @@ func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.D
 			}
 		}
 		// Next: nothing while the cell is full; else, of the orgs under their cap, the one
-		// holding the fewest leases, its oldest live waiter.
+		// holding the fewest leases, then the one with the fewest waiting, its oldest live waiter.
 		var next string
 		err := tx.QueryRowContext(ctx, `SELECT w.session FROM drive_completions w
  WHERE w.cell=?1 AND w.lease=0 AND w.seen>?2
  AND (SELECT COUNT(*) FROM drive_completions c WHERE c.cell=?1 AND c.lease>0)<?3
  AND (SELECT COUNT(*) FROM drive_completions h WHERE h.org=w.org AND h.lease>0)<?4
- ORDER BY (SELECT COUNT(*) FROM drive_completions h WHERE h.org=w.org AND h.lease>0),w.queued,w.session LIMIT 1`,
+ ORDER BY (SELECT COUNT(*) FROM drive_completions h WHERE h.org=w.org AND h.lease>0),
+ (SELECT COUNT(*) FROM drive_completions q WHERE q.org=w.org AND q.lease=0),w.queued,w.session LIMIT 1`,
 			cell, now-waiterLive.Milliseconds(), a.Cell, a.Org).Scan(&next)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && next != session {
 			return nil
@@ -141,6 +149,26 @@ func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.D
 		return err
 	})
 	return ok, err
+}
+
+// admissionTx runs f in a transaction. On PostgreSQL it is READ COMMITTED: the per-cell
+// advisory lock serializes admissions, and each statement after it sees the last holder's
+// commit, where a serializable snapshot taken before the lock would fail and retry.
+func (s *Store) admissionTx(ctx context.Context, f func(*sql.Tx) error) error {
+	if !s.pg {
+		return s.transaction(ctx, f)
+	}
+	return qmark.Retry(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := f(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // ctxReader stops a long copy once ctx ends.

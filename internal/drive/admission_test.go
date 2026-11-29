@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // admitted is one Admit call run in the background, reporting when its lease came.
@@ -108,6 +109,35 @@ func TestCompletionAdmissionBusyKeepsItsPlace(t *testing.T) {
 	waiting(t, b)
 	first.done()
 	lease(t, b).done()
+}
+
+// An attempt blocked in the database (here, on the cell's lock) still ends at Wait with ErrBusy.
+func TestCompletionAdmissionWaitBoundsTheDatabase(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only: the per-cell advisory lock")
+	}
+	o := multiTenant(t)
+	o.d.SetAdmission(drive.Admission{Cell: 2, Org: 1, Queue: 16, Wait: time.Second})
+	conn, err := o.db.Conn(o.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(o.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('kydrive completions '||'',0))`); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if _, _, err := drive.Admit(context.Background(), o.d, "org-a", "blocked", 1); !errors.Is(err, drive.ErrBusy) {
+		t.Fatalf("blocked admission: %v, want ErrBusy", err)
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("blocked admission took %v, wait is 1s", took)
+	}
 }
 
 // A completion past its wall-time budget stops, and its session stays to be completed again.
