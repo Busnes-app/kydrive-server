@@ -33,7 +33,7 @@ var (
 	deviceRefused = []string{
 		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "Quota",
 		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
-		"SetPeerSetting", "Share", "Unshare", "RecordPicks", "ViewCopy", "CloseViewCopy",
+		"SetPeerSetting", "Share", "Unshare", "ViewCopy", "CloseViewCopy",
 	}
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
@@ -165,7 +165,6 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		},
 		"SetPeerSetting": func(c context.Context) error { return d.SetPeerSetting(c, "worker", false) },
 		"SetRetention":   func(c context.Context) error { return d.SetRetention(c, "admin", w.ID, 30, 0) },
-		"RecordPicks":    func(c context.Context) error { return d.RecordPicks(c, "worker", []string{f.ID}) },
 	}
 	for _, name := range deviceRefused {
 		call, ok := calls[name]

@@ -25,8 +25,8 @@ answer (a)). Their routes answer 404, and KyPost must stop calling them:
   replacement is a guest link the person's own client makes, with the key in the URL
   fragment; it comes with the encrypted tree.
 
-The picker's link mode went too ([SUITE.md](SUITE.md)). `drive_peer_guest` and
-`drive_link_users` stay unused until a later schema version drops them; `drive_links` keeps
+The picker went too ([SUITE.md](SUITE.md)): its link mode made organisation links and its
+copy mode fed fetch. `drive_peer_guest`, `drive_peer_picks` and `drive_link_users` stay unused until a later schema version drops them; `drive_links` keeps
 guest links.
 
 ## Pairing
@@ -210,7 +210,7 @@ can name together. A single-tenant KyDrive ignores `org_id`.
 ## What KyPost can do with the pair secret
 
 The routes act through a peer context (`internal/drive/access.go`). It holds no rank:
-reading (picked files included), listing, downloading, moving, trashing, purging, sharing,
+reading, listing, downloading, moving, trashing, purging, sharing,
 links of any kind, credentials, editor sessions, settings and every shared workspace are
 refused, and `peer_access_test.go` proves each refusal. It may only add new files directly in
 the person's Mail attachments folder, and reserve and store a viewing copy

@@ -9,10 +9,11 @@ Interface and behaviour changes, newest first.
   `POST /api/drive/links/open`, the `/l/` page, `POST /api/suite/kypost/links` (both
   audiences) and `POST /api/suite/kypost/fetch` answer 404; a link made before grants nothing.
   The Share dialog has no organisation link section, the file menu no **Email a link**, and
-  the picker refuses link mode (`bad_mode`; only `copy` is left). KyPost's guest-link switch
+  the picker (`/pick`, `GET`/`POST /api/drive/pick`) is gone: its link mode made organisation
+  links and its copy mode fed fetch. KyPost's guest-link switch
   goes: `/api/drive/kypost` is `{paired,enabled}` and PUT takes only `enabled`, and KyPost
   status drops `guest_links` and `guest_max_days`. `DELETE /api/drive/links/{id}` still
-  revokes guest links. `drive_link_users` and `drive_peer_guest` stay, unused, until a later
+  revokes guest links. `drive_link_users`, `drive_peer_guest` and `drive_peer_picks` stay, unused, until a later
   schema version drops them.
 - **Vault recovery key (server).** Signed native devices register a recovery key and an
   encrypted copy of their vault key, fetch their own copy, rotate the recovery key, and replace

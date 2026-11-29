@@ -469,9 +469,9 @@ func (s *Server) routes() {
 		fonts.ServeHTTP(w, r)
 	})
 
-	// Retired integrations (WebDAV, MCP, the agent skill, organisation links' /l/ page) answer
-	// 404, not the SPA shell, so an old client or link fails plainly.
-	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/", "/l", "/l/"} {
+	// Retired integrations (WebDAV, MCP, the agent skill, organisation links' /l/ page, the
+	// picker) answer 404, not the SPA shell, so an old client or link fails plainly.
+	for _, p := range []string{"/dav", "/dav/", "/mcp", "/agent/", "/l", "/l/", "/pick"} {
 		s.mux.HandleFunc(p, http.NotFound)
 	}
 

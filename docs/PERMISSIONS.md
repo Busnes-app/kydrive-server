@@ -55,10 +55,7 @@ a link**, are removed (whole-drive E2E decision 6, OQ4 (a)). Details and the wir
 
 ## Picker
 
-Another suite app can ask a person to choose files in KyDrive (`/pick`). Only the person's
-confirming click sends anything: the chosen files' names, sizes and IDs, to KyPost only (copy
-mode; link mode is removed with organisation links). Only files the person may share are offered, and
-only apps in their KyIdentity suite list can ask. Details: [SUITE.md](SUITE.md).
+The picker that let another suite app ask a person to choose files in KyDrive (`/pick`) is removed (whole-drive E2E decision 6, OQ4 (a)): its links and file copies needed the server to read files. Details: [SUITE.md](SUITE.md).
 
 ## Leavers
 

@@ -27,7 +27,7 @@ var (
 		"Folders", "Grant", "Grants", "GuestLinks", "Lookup", "MoveFile", "MoveFolder",
 		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
 		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
-		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "RecordPicks", "ViewCopy", "CloseViewCopy",
+		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "ViewCopy", "CloseViewCopy",
 	}
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
@@ -304,7 +304,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			_, err := d.CloseViewCopy(c, "worker", storeView(t, d, e.peer, "worker", e.blobs).ID)
 			return err
 		},
-		"RecordPicks":  func(c context.Context) error { return d.RecordPicks(c, "worker", []string{e.mail.ID}) },
 		"SetRetention": func(c context.Context) error { return d.SetRetention(c, "admin", e.shared, 30, 0) },
 		"SetTrash":     func(c context.Context) error { return d.SetTrash(c, "worker", fresh(c).ID, 1, true) },
 		"Share": func(c context.Context) error {
@@ -354,11 +353,8 @@ func TestPeerAllowedMethodsStayInTheFolder(t *testing.T) {
 	_, refusals["Upload of a session at the root"] = d.Upload(p, "worker", u.ID)
 	_, _, refusals["IssueTicket without a peer context"] = d.IssueTicket(e.ctx, "worker", "a.txt", 1, 10)
 	// KyPost's links and fetch are removed (whole-drive E2E 6, OQ4 a): a peer reads nothing,
-	// even a file the user picked for it, and makes no link.
-	if err := d.RecordPicks(e.ctx, "worker", []string{e.mail.ID}); err != nil {
-		t.Fatal(err)
-	}
-	_, refusals["File, a picked one"] = d.File(p, "worker", e.mail.ID, 1)
+	// even a file in Mail attachments, and makes no link.
+	_, refusals["File in Mail attachments"] = d.File(p, "worker", e.mail.ID, 1)
 	week, life := time.Now().Add(7*24*time.Hour).Unix(), 30*24*time.Hour
 	_, _, refusals["CreateGuestLink in Mail attachments"] = d.CreateGuestLink(p, "worker", "file", e.mail.ID, week, "", false, life)
 	for what, err := range refusals {

@@ -266,3 +266,12 @@ func (s *Server) viewScript(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	io.WriteString(w, `(async()=>{const message=document.getElementById('message');try{const id=new URLSearchParams(location.search).get('copy');if(!id)throw Error('No document selected');const c=document.cookie.split('; ');const csrf=decodeURIComponent((c.find(x=>x.startsWith('__Host-ky_csrf='))||c.find(x=>x.startsWith('ky_csrf='))||'').replace(/^(__Host-)?ky_csrf=/,''));const base='/api/drive/view-copies/'+encodeURIComponent(id);const resp=await fetch(base+'/editor',{method:'POST',headers:{'X-CSRF-Token':csrf}});const data=await resp.json();if(!resp.ok)throw Error(data.error||'Viewer unavailable');addEventListener('pagehide',()=>fetch(base+'/close',{method:'POST',keepalive:true,headers:{'X-CSRF-Token':csrf}}),{once:true});const script=document.createElement('script');script.src=data.origin+'/web-apps/apps/api/documents/api.js';await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=()=>reject(Error('Euro-Office could not be reached'));document.head.append(script)});data.config.events={onError:e=>{message.hidden=false;message.textContent='Euro-Office error: '+JSON.stringify(e.data)}};message.hidden=true;new DocsAPI.DocEditor('editor',data.config);}catch(e){message.textContent=e instanceof Error?e.message:'Viewer unavailable';}})();`)
 }
+
+// rfc3339 is an expiry for the wire: nil for none.
+func rfc3339(expires int64) *string {
+	if expires == 0 {
+		return nil
+	}
+	v := time.Unix(expires, 0).UTC().Format(time.RFC3339)
+	return &v
+}
