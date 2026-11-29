@@ -413,7 +413,11 @@ func (s *Store) dropIn(ctx context.Context, t uploadTables, staging objects.Tree
 // sessionOrg reads upload session id's org, so its staging is removed in that org alone (F12).
 // A session already gone keeps org empty.
 func sessionOrg(ctx context.Context, tx *sql.Tx, t uploadTables, id string, org *string) error {
-	err := tx.QueryRowContext(ctx, `SELECT org_id FROM `+t.sessions+` WHERE id=?`, id).Scan(org)
+	q := `SELECT org_id FROM drive_vault_uploads WHERE id=?`
+	if t == fileUploads { // a file session's org is its workspace's
+		q = `SELECT w.org_id FROM drive_upload_sessions u JOIN drive_workspaces w ON w.id=u.workspace WHERE u.id=?`
+	}
+	err := tx.QueryRowContext(ctx, q, id).Scan(org)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

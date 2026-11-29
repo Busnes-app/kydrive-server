@@ -40,20 +40,20 @@ func (c countingTree) RemoveAll(ctx context.Context, name string) error {
 	return c.Tree.RemoveAll(ctx, name)
 }
 
-// twoOrgs is a scoped store and tree over orgs a and b, as the hosted backend selects them.
+// twoOrgs is a scoped store and tree over orgs org-a and org-b, as the hosted backend selects them.
 func twoOrgs(t *testing.T) (objects.ScopedStore, objects.ScopedTree, map[string]string, *removals) {
 	root, r := t.TempDir(), &removals{}
-	dirs := map[string]string{"a": filepath.Join(root, "a"), "b": filepath.Join(root, "b")}
+	dirs := map[string]string{"org-a": filepath.Join(root, "a"), "org-b": filepath.Join(root, "b")}
 	st := objects.ScopedStore{
 		Select: func(org string) (objects.Store, error) { return countingStore{objects.Dir(dirs[org]), org, r}, nil },
 		All: func(context.Context) ([]objects.Store, error) {
-			return []objects.Store{countingStore{objects.Dir(dirs["a"]), "a", r}, countingStore{objects.Dir(dirs["b"]), "b", r}}, nil
+			return []objects.Store{countingStore{objects.Dir(dirs["org-a"]), "org-a", r}, countingStore{objects.Dir(dirs["org-b"]), "org-b", r}}, nil
 		},
 	}
 	tree := objects.ScopedTree{
 		Select: func(org string) (objects.Tree, error) { return countingTree{objects.DirTree(dirs[org]), org, r}, nil },
 		All: func(context.Context) ([]objects.Tree, error) {
-			return []objects.Tree{countingTree{objects.DirTree(dirs["a"]), "a", r}, countingTree{objects.DirTree(dirs["b"]), "b", r}}, nil
+			return []objects.Tree{countingTree{objects.DirTree(dirs["org-a"]), "org-a", r}, countingTree{objects.DirTree(dirs["org-b"]), "org-b", r}}, nil
 		},
 	}
 	return st, tree, dirs, r
@@ -90,26 +90,35 @@ func TestRemovalsStayInTheirOrg(t *testing.T) {
 	ctx := context.Background()
 	st, tree, dirs, r := twoOrgs(t)
 	x, y := uuid.NewString(), uuid.NewString()
-	if err := drive.RemoveOrgBlobs(st, []drive.OrgBlob{{Org: "a", ID: x}, {Org: "b", ID: y}, {Org: "a", ID: y}}); err != nil {
+	if err := drive.RemoveOrgBlobs(st, []drive.OrgBlob{{Org: "org-a", ID: x}, {Org: "org-b", ID: y}, {Org: "org-a", ID: y}}); err != nil {
 		t.Fatal(err)
 	}
-	sameRemovals(t, "RemoveOrgBlobs", r, "a/"+x, "b/"+y, "a/"+y)
+	sameRemovals(t, "RemoveOrgBlobs", r, "org-a/"+x, "org-b/"+y, "org-a/"+y)
 
 	// The orphan sweep removes an orphan in the namespace it listed it in.
 	d, _, _ := fixture(t)
 	r.got = nil
-	aged(t, filepath.Join(dirs["a"], x), false)
-	aged(t, filepath.Join(dirs["b"], y), false)
+	aged(t, filepath.Join(dirs["org-a"], x), false)
+	aged(t, filepath.Join(dirs["org-b"], y), false)
 	if n, err := d.Drive().SweepOrphans(ctx, st, time.Hour); err != nil || n != 2 {
 		t.Fatalf("swept %d, %v", n, err)
 	}
-	sameRemovals(t, "SweepOrphans", r, "a/"+x, "b/"+y)
+	sameRemovals(t, "SweepOrphans", r, "org-a/"+x, "org-b/"+y)
 
 	// So does upload expiry for staging residue.
 	r.got = nil
-	aged(t, filepath.Join(dirs["a"], x), true)
+	aged(t, filepath.Join(dirs["org-a"], x), true)
 	if _, err := d.Drive().ExpireUploads(ctx, tree); err != nil {
 		t.Fatal(err)
 	}
-	sameRemovals(t, "ExpireUploads", r, "a/"+x)
+	sameRemovals(t, "ExpireUploads", r, "org-a/"+x)
+
+	// A cancelled upload's staging goes in its session's org only.
+	o := poolOrgs(t)
+	u := startUpload(t, o.d, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "big.bin", Size: 5})
+	r.got = nil
+	if err := o.d.CancelUpload(ctx, tree, "a1", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	sameRemovals(t, "CancelUpload", r, "org-a/"+u.ID)
 }
