@@ -684,3 +684,33 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 		t.Fatal("WaitDetached returned with a vault completion still running")
 	}
 }
+
+// Membership records and deletion statements are charged to the org and count against the
+// vault's hourly transitions: past either, the write is refused with 413 (DB-H2).
+func TestVaultTransitionsAreMetered(t *testing.T) {
+	v := newUploadVault(t) // two records: create and add
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))
+	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 1000, Bytes: 1 << 30, Transitions: 4, Bindings: 240})
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Restore, 0), 204)
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 413)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_nonces`); n != 2 {
+		t.Fatalf("%d nonces stored, want 2: a refused statement stores nothing", n)
+	}
+	if n := v.count(`SELECT items FROM drive_vault_usage`); n != 2+2*2 {
+		t.Fatalf("charged %d rows, want 6", n)
+	}
+	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 6, Bytes: 1 << 30, Transitions: 100, Bindings: 240})
+	gen := mustAge(t)
+	next := v.head
+	next.Sequence, next.Previous, next.Change, next.Target, next.Signature = v.head.Sequence+1, v.head.Link().Hash(), "remove", "usr_upzed", nil
+	next.State = vault.State{Generation: v.head.State.Generation + 1, Recipient: gen.Recipient().String(),
+		Previous: v.wrap(gen, v.gen.String()), NameIndex: v.wrap(gen, "index2"),
+		Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, gen.String())}}}
+	signed, err := next.Sign(v.mgrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.call(v.mgrA, "POST", "/api/vaults/"+signed.Vault+"/records", vaultJSON(signed), 413)
+}

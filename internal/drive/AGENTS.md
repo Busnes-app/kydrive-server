@@ -96,6 +96,13 @@ Own drive schema and domain operations over the application's database and blob 
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
+- `vault_meter.go` (Daybreak DB-H2, drive schema 39): `CommitVaultRecord`, `BindVaultEditor`
+  and `ApplyVaultOp` (tree statements, `vault_tree.go`) call `chargeVault` in their transaction, charging rows and bytes to the
+  org (`drive_vault_usage`, never refunded) and one write to the vault's hourly rate for its
+  kind (`drive_vault_rates`). `VaultMeter` sets the limits (`DefaultVaultMeter`); past one the
+  write is `ErrQuota` and rolls back. A new vault metadata write charges here too. Compaction
+  is designed, not built (`2026-11-22-e2e-vault-design.md`, "Metadata metering and
+  compaction").
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement
   is stored with the state it produced (`drive_vault_file_states`,

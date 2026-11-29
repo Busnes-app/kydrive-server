@@ -359,3 +359,8 @@ func BackfillVaultFeed(ctx context.Context, s *Store) error {
 func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
 }
+
+// ChargeVault is the metering a vault metadata write runs, in a transaction of its own.
+func ChargeVault(ctx context.Context, s *Store, org, vault, kind string, items, bytes int64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.chargeVault(ctx, tx, org, vault, kind, items, bytes) })
+}

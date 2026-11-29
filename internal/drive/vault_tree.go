@@ -177,6 +177,10 @@ WHERE org_id=? AND id=? AND sequence=? AND hash=? AND tree_sequence=? AND tree_h
 			}
 			return err
 		}
+		// The nonce, the feed entry and the statement kept with the item.
+		if err := s.chargeVault(ctx, tx, d.Org, d.Vault, vaultTransition, 3, int64(len(d.Nonce)+2*len(statement))); err != nil {
+			return err
+		}
 		if blobs, err = applyVaultOp(ctx, tx, d, string(statement)); err != nil {
 			if uniqueViolation(err) {
 				return vault.ErrConflict // a live sibling has this name
