@@ -204,8 +204,9 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 	var mu sync.Mutex
 	var lastNoisy time.Time
 	maxNoisy := 0
-	stop := make(chan struct{})
+	stop, sampled := make(chan struct{}), make(chan struct{})
 	go func() { // sample org A's leases
+		defer close(sampled)
 		for {
 			select {
 			case <-stop:
@@ -251,6 +252,7 @@ func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
 	}
 	wg.Wait()
 	close(stop)
+	<-sampled
 	slices.Sort(ops)
 	if maxNoisy > limits.Org {
 		t.Fatalf("org A held %d leases at once, cap %d", maxNoisy, limits.Org)
