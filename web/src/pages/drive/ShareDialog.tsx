@@ -5,8 +5,8 @@ import { useStepUp } from '../../components/StepUp';
 import { When } from '../../components/When';
 import { secureFetch } from '../../api';
 import { change, list, person, record, response, share } from './client';
-import { guestLink, link } from './links';
-import type { GuestLink, Link } from './links';
+import { guestLink } from './links';
+import type { GuestLink } from './links';
 import { guestPolicy } from '../GuestLinkSettings';
 import type { GuestPolicy } from '../GuestLinkSettings';
 import type { Group, Person, Share } from './client';
@@ -17,10 +17,6 @@ export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind
   const item = `/api/drive/${kind === 'file' ? 'files' : 'folders'}/${id}`;
   const base = `${item}/shares`;
   const [shares, setShares] = useState<Share[]>([]);
-  const [links, setLinks] = useState<Link[]>([]);
-  const [linkRole, setLinkRole] = useState('reader');
-  const [linkDays, setLinkDays] = useState('7');
-  const [newLink, setNewLink] = useState('');
   const [policy, setPolicy] = useState<GuestPolicy | null>(null);
   const [guests, setGuests] = useState<GuestLink[]>([]);
   const [guestDays, setGuestDays] = useState(7);
@@ -37,7 +33,6 @@ export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind
 
   const load = useCallback(async () => {
     setShares(await list(base, share));
-    setLinks(await list(`${item}/links`, link));
     const p = await response(await fetch('/api/drive/guest-links-policy'));
     if (guestPolicy(p)) { setPolicy(p); setGuestDays(d => Math.min(d, p.max_days)); }
     if (guestPolicy(p) && p.enabled) setGuests(await list(`${item}/guest-links`, guestLink));
@@ -56,12 +51,6 @@ export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind
   const add = (principal_kind: 'user' | 'group', principal_id: string) => run(async () => { await change(base, 'PUT', { principal_kind, principal_id, role }); setQ(''); setGroup(''); });
   const removeShare = (s: Share) => run(async () => { const r = await secureFetch(`/api/drive/shares/${s.id}`, { method: 'DELETE' }); if (!r.ok) await response(r); });
   const roles = maxRole === 'manager' ? ['reader', 'editor', 'manager'] : ['reader', 'editor'];
-  const createLink = () => run(async () => {
-    const expires = linkDays === '0' ? 0 : Math.floor(Date.now() / 1000) + Number(linkDays) * 86400;
-    const v = await change(`${item}/links`, 'POST', { role: linkRole, expires });
-    if (!record(v) || typeof v.url !== 'string') throw new Error('Invalid link response');
-    setNewLink(v.url);
-  });
   const revokeLink = (l: { id: string }) => run(async () => { const r = await secureFetch(`/api/drive/links/${l.id}`, { method: 'DELETE' }); if (!r.ok) await response(r); });
   const createGuest = () => run(async () => {
     // A guest link outlives the session, so the server asks for a fresh step-up first.
@@ -92,17 +81,6 @@ export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind
     <section className="dialog-section" aria-labelledby="shared-with-heading">
       <h3 id="shared-with-heading">Shared with</h3>
       {shares.length === 0 ? <p>Not shared with anyone yet.</p> : <ul aria-label="Shared with" className="item-list">{shares.map(s => <li key={s.id}><div className="item-main"><span className="item-title">{s.name} <span className="badge">{cap(s.role)}</span></span><span className="item-meta">{s.principal_kind === 'group' ? 'Group' : 'Person'}</span></div><div className="item-actions"><button type="button" className="btn-danger-quiet btn-sm" disabled={busy} onClick={() => void removeShare(s)}>Remove</button></div></li>)}</ul>}
-    </section>
-    <section className="dialog-section" aria-labelledby="org-link-heading">
-      <h3 id="org-link-heading">Organization link</h3>
-      <p>Anyone signed in to KyDrive who opens the link gets this access until it expires or you revoke it.</p>
-      <form className="form-row" onSubmit={e => { e.preventDefault(); void createLink(); }}>
-        <label className="field">Link access<select value={linkRole} onChange={e => setLinkRole(e.target.value)}><option value="reader">Reader</option><option value="editor">Editor</option></select></label>
-        <label className="field">Expires<select value={linkDays} onChange={e => setLinkDays(e.target.value)}><option value="1">In 1 day</option><option value="7">In 7 days</option><option value="30">In 30 days</option><option value="0">Never</option></select></label>
-        <button className="btn-secondary" disabled={busy}>Create link</button>
-      </form>
-      {newLink && <div className="reveal" role="status"><strong>Copy this link now; it is not shown again.</strong><code className="secret font-mono">{newLink}</code></div>}
-      {links.length > 0 && <ul aria-label="Links" className="item-list">{links.map(l => <li key={l.id}><div className="item-main"><span className="item-title">{cap(l.role)} link</span><span className="item-meta">{l.expires ? <>Expires <When value={l.expires} dateOnly /></> : 'Never expires'} · opened by {l.opened}</span></div><div className="item-actions"><button type="button" className="btn-danger-quiet btn-sm" disabled={busy} onClick={() => void revokeLink(l)}>Revoke</button></div></li>)}</ul>}
     </section>
     {policy?.enabled && <section className="dialog-section" aria-labelledby="guest-link-heading">
       <h3 id="guest-link-heading">Guest link</h3>

@@ -437,7 +437,8 @@ func load(existing bool) (*Config, error) {
 			AutoProvision:      envBool("KY_SSO_AUTO_PROVISION", false),
 		},
 		SCIM: SCIMConfig{
-			Enabled:     envBool("KY_SCIM_ENABLED", true),
+			// Multi mode has no inbound SCIM (/scim/v2 answers 404), so it needs no token.
+			Enabled:     envBool("KY_SCIM_ENABLED", !multi),
 			BearerToken: getEnv("KY_SCIM_TOKEN", generateRandomHex(24)),
 		},
 		Backup: BackupConfig{
@@ -477,6 +478,9 @@ func load(existing bool) (*Config, error) {
 		}
 	}
 	if raw := getEnv("KYDRIVE_VAULT_BROWSER_ORIGIN", ""); raw != "" {
+		if !vaultBrowserBuild {
+			return nil, errors.New("KYDRIVE_VAULT_BROWSER_ORIGIN is not available in this release")
+		}
 		if cfg.Vault.Publisher == nil || cfg.Vault.Witness == nil {
 			return nil, errors.New("KYDRIVE_VAULT_BROWSER_ORIGIN requires vault publisher and witness keys")
 		}

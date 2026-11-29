@@ -3,13 +3,35 @@
 Draft for Q13 of the [whole-drive E2E decisions](2026-11-28-whole-drive-e2e-decisions.md).
 Desktop is the first release client. This design covers Chrome, Firefox and Edge.
 
+The extension is **KyVerify**, designed in `Busnes-app/kyverify`
+`docs/specs/2026-11-29-kyverify-design.md`. "The extension" below means KyVerify.
+
+> **Amended 29 Nov (owner).** KyVerify is optional. Without it the web app still decrypts,
+> with a persistent "Code not verified" notice. An Enterprise can require it, enforced
+> through a policy signed by the Key Steward key. This replaces "decryption is unavailable"
+> below. See "Trust boundary". Once a browser's script gates pass, KyVerify may also give
+> plaintext to a verified server page on that browser (KyVerify spec, owner Q4). Until then it
+> presents plaintext only in its own editor, as below.
+
 ## Trust boundary
 
 The server hosts file management. Its pages can request an open by opaque file ID; the
 browser extension shows the authenticated account, vault, file and requested action in
-extension UI before opening. With the extension absent, file management still works and
-decryption is unavailable. KyDrive and the relay see ciphertext, routing metadata and
+extension UI before opening. KyDrive and the relay see ciphertext, routing metadata and
 short-lived grants. The witness sees opaque membership receipts.
+
+With the extension absent, file management still works (amended 29 Nov):
+
+- **The web app still decrypts**, in the server's page. It shows a persistent notice, "Code
+  not verified: you're trusting Zentri's server for this page." On a self-hosted install it
+  says "this server". The user is then trusting the server for that page.
+- **An Enterprise can require KyVerify.** The policy is a `policy` statement signed by the
+  Key Steward key (KyIdentity-server `docs/superpowers/specs/2026-11-28-key-steward-design.md`,
+  "Keys and statements"), so a server can't forge or drop it. The web app then refuses to
+  decrypt without KyVerify. Members' clients (KyVerify and the native apps) wrap no vault keys
+  to a browser device whose signed kind isn't KyVerify, so a hostile server can't get around
+  the policy with a page-held key. What stays open is in the KyVerify spec, §5.
+- **Key Steward use always requires KyVerify.**
 
 The signed extension contains the vault crypto, an isolated editor page and the editor
 assets. The server page receives only coarse action results. Keep the vault identity,

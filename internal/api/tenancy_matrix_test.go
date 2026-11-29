@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -134,11 +135,11 @@ func setupMultiServer(t *testing.T) *multiAPI {
 			t.Fatal(err)
 		}
 		ids["share"] = share.ID
-		link, token, err := d.CreateLink(ctx, member, "file", f.ID, "reader", 0)
+		link, _, err := d.CreateGuestLink(ctx, member, "file", f.ID, time.Now().Add(time.Hour).Unix(), "", false, 24*time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids["link"], ids["linkToken"] = link.ID, token
+		ids["link"] = link.ID
 		if ids["personal"], err = d.EnsurePersonalWorkspace(ctx, o+"-gone"); err != nil {
 			t.Fatal(err)
 		}

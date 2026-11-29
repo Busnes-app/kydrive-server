@@ -82,6 +82,16 @@ func (s *Store) DeleteVaultFile(ctx context.Context, user string, d vault.Deleti
 		if err := d.Verify(signer); err != nil {
 			return err
 		}
+		// Editors trash and restore; only a manager destroys (root AGENTS.md: "explicit manager purge").
+		if d.Action == vault.Purge {
+			record, _, err := vaultDocumentScope(ctx, tx, user, d.Vault, true)
+			if err != nil {
+				return err
+			}
+			if member, _ := record.State.Member(user); member.Role != vault.Manager {
+				return vault.ErrDenied
+			}
+		}
 		// Fence membership changes, as a version commit does.
 		n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=? AND sequence=? AND hash=?`,
 			d.Org, d.Vault, d.Head.Sequence, d.Head.Hash))

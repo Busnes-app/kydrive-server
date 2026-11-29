@@ -62,47 +62,6 @@ func (s *Store) SetPeerSetting(ctx context.Context, user string, enabled bool) e
 	})
 }
 
-// ErrPeerGuestOff is a KyPost guest link refused because the user's guest switch is off.
-var ErrPeerGuestOff = errors.New("kypost guest links off")
-
-// PeerGuestSetting is "Let KyPost create guest links for people outside the organisation":
-// off unless the user turned it on.
-func (s *Store) PeerGuestSetting(ctx context.Context, user string) (bool, error) {
-	err := peerGuest(ctx, s.db, user)
-	if errors.Is(err, ErrPeerGuestOff) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-func peerGuest(ctx context.Context, q queryer, user string) error {
-	var on int
-	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_peer_guest WHERE user_id=?`, user).Scan(&on); err != nil {
-		return err
-	}
-	if on == 0 {
-		return ErrPeerGuestOff
-	}
-	return nil
-}
-
-// SetPeerGuestSetting stores the user's own choice. Only the user's sign-in reaches it.
-func (s *Store) SetPeerGuestSetting(ctx context.Context, user string, enabled bool) error {
-	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
-		return ErrDenied
-	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		q := `DELETE FROM drive_peer_guest WHERE user_id=?`
-		if enabled {
-			q = `INSERT INTO drive_peer_guest(user_id,org_id) VALUES(?1,` + userOrg("?1") + `) ON CONFLICT DO NOTHING`
-		}
-		if _, err := tx.ExecContext(ctx, q, user); err != nil {
-			return err
-		}
-		return event(ctx, tx, user, "kypost.guest_switch_changed", fmt.Sprintf("enabled=%t", enabled))
-	})
-}
-
 // PeerFree is the free quota of the user's My files, or a new one's quota when there is none.
 func (s *Store) PeerFree(ctx context.Context, user string) (int64, error) {
 	var free int64
@@ -342,58 +301,11 @@ func (s *Store) peerFolder(ctx context.Context, tx *sql.Tx, user string) (worksp
 	return workspace, folder, err
 }
 
-// ExpireTickets deletes expired tickets and picks. Their sessions expire with them (ExpireUploads).
+// ExpireTickets deletes expired tickets, and picks left from the removed picker. Their sessions expire with them (ExpireUploads).
 func (s *Store) ExpireTickets(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_peer_tickets WHERE expires<=?`, time.Now().Unix()); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_peer_picks WHERE expires<=?`, time.Now().Unix())
 	return err
-}
-
-// PickLife is how long KyPost may fetch a file the user chose in the picker's copy mode.
-const PickLife = 24 * time.Hour
-
-// RecordPicks lets KyPost fetch files for PickLife: the user chose them in the picker's copy
-// mode, in their own session. Each must be a live file the user may share.
-func (s *Store) RecordPicks(ctx context.Context, user string, ids []string) error {
-	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
-		return ErrDenied
-	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := liveLogin(ctx, tx); err != nil {
-			return err
-		}
-		for _, id := range ids {
-			workspace, folder, file, trashed, err := resource(ctx, tx, user, "file", id)
-			if err != nil {
-				return err
-			}
-			if err = mayShare(ctx, tx, user, workspace, folder, file, "reader"); err != nil {
-				return err
-			}
-			if trashed {
-				return ErrConflict
-			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO drive_peer_picks(owner,file,expires,org_id) VALUES(?,?,?,`+userOrg("?")+`) ON CONFLICT(owner,file) DO UPDATE SET expires=excluded.expires`, user, id, time.Now().Add(PickLife).Unix(), user); err != nil {
-				return err
-			}
-			if err = event(ctx, tx, user, "kypost.file_picked", id); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-// PeerFetch (a peer context) is a file KyPost may read for user: picked, live and still readable.
-func (s *Store) PeerFetch(ctx context.Context, user, id string) (File, error) {
-	if !isPeer(ctx) {
-		return File{}, ErrDenied
-	}
-	f, err := s.File(peerOp(ctx, peerRead), user, id, 1)
-	if err == nil && f.Trashed {
-		err = ErrDenied
-	}
-	return f, err
 }

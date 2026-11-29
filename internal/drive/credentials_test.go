@@ -213,7 +213,7 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 
 // Q3: guest links are session-outliving credentials. A password replacement, operator reset or
 // directory deactivation revokes the account's guest links, and reactivation does not bring them
-// back; organisation links, which need a signed-in opener, stay.
+// back.
 func TestAccountSecurityRevokesGuestLinks(t *testing.T) {
 	ctx := context.Background()
 	local := func(st store.Store) error {
@@ -253,10 +253,6 @@ func TestAccountSecurityRevokesGuestLinks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, org, err := d.CreateLink(ctx, "worker", "folder", folder.ID, "reader", 0)
-			if err != nil {
-				t.Fatal(err)
-			}
 			if _, err = d.GuestView(ctx, guest, "", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -265,9 +261,6 @@ func TestAccountSecurityRevokesGuestLinks(t *testing.T) {
 			}
 			if _, err = d.GuestView(ctx, guest, "", ""); !errors.Is(err, drive.ErrNotFound) {
 				t.Fatalf("guest link survived: %v", err)
-			}
-			if _, err = d.OpenLink(ctx, "stranger", org); err != nil {
-				t.Fatalf("organisation link ended: %v", err)
 			}
 		})
 	}

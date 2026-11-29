@@ -96,7 +96,8 @@ extension. See [the extension design](superpowers/specs/2026-11-28-vault-browser
 Choose a trusted editor HTTPS origin with deployment control separate from KyDrive.
 Start at that origin directly. Its publisher controls the code that handles vault keys
 in the browser. Set `KYDRIVE_VAULT_BROWSER_ORIGIN` to that origin on staging KyDrive
-along with the two vault keys described above. Development accepts separate loopback HTTP
+along with the two vault keys described above. Only a `-tags kye2e` test build accepts it;
+every release build and image refuses it at startup (`scripts/check-release-image.sh`). Development accepts separate loopback HTTP
 origins. The browser's linked device works only on the vault API and uses a request signature.
 
 Build the site from the repository root. Supply the public witness key from its independent
@@ -206,11 +207,11 @@ relay keeps channel logs in its own volumes, and the gateway cannot report store
 binding. The quota needs a per-binding byte count at the gateway, or a size report from the
 relay, and a release when a retired binding's rooms are removed.
 
-To trash, restore or purge a file, a linked device of an editor or manager posts
+To trash or restore a file, a linked device of an editor or manager posts
 `{"deletion": ..., "checkpoint": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
 The deletion is a member-signed statement (`vault.Deletion`) naming the current head and a
 single-use nonce. See the vault design's "Deletion statements". Revision 0 means the whole
-file. A purge of revision n removes one older version. A trashed file still counts against
+file. Only a manager may purge: a whole file, or revision n to remove one older version. A trashed file still counts against
 quota, takes no new version and can be restored. Only a trashed file can be purged. The
 drive-wide trash age, or a shared workspace's own, purges trashed vault files hourly, and
 the trash statement covers that purge. A purge removes the versions, editor bindings,

@@ -46,8 +46,8 @@ func liveLogin(ctx context.Context, tx *sql.Tx) error {
 
 // RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
 // outlive a password: pending computer links are deleted,
-// linked computers revoked (no wipe), and service tokens and guest links revoked. Organisation
-// links stay: they need a signed-in opener. Nil (no drive store) is a no-op.
+// linked computers revoked (no wipe), and service tokens and guest links revoked. Nil (no
+// drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil

@@ -37,8 +37,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	must(d.SetTrash(ctx, "worker", old.ID, old.Revision, true))
 	_, err = d.Share(ctx, "worker", "file", f.ID, "user", "stranger", "reader")
 	must(err)
-	_, link, err := d.CreateLink(ctx, "worker", "folder", folder.ID, "reader", 0)
-	must(err)
 	_, guest, err := d.CreateGuestLink(ctx, "worker", "folder", folder.ID, inDays(1), "", false, week)
 	must(err)
 	_, err = d.CreateServiceToken(ctx, "worker", w.ID, "Robot", "reader", "svc-recoverable")
@@ -83,9 +81,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 	if _, _, _, err := d.Changes(ctx, "worker", w.ID, 0, 10); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("changes: %v", err)
-	}
-	if _, err := d.OpenLink(ctx, "stranger", link); !errors.Is(err, drive.ErrNotFound) {
-		t.Fatalf("organisation link: %v", err)
 	}
 	if _, err := d.GuestView(ctx, guest, "", ""); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("guest link: %v", err)
@@ -140,9 +135,6 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	if _, err := d.File(ctx, "stranger", f.ID, 1); err != nil {
 		t.Fatalf("share lost on restore: %v", err)
 	}
-	if _, err := d.OpenLink(ctx, "stranger", link); !errors.Is(err, drive.ErrNotFound) {
-		t.Fatalf("organisation link revived: %v", err)
-	}
 	if _, _, err := d.ServiceToken(ctx, "svc-recoverable"); err == nil {
 		t.Fatal("service token revived")
 	}
@@ -151,7 +143,7 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 
 	del := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=2 service_tokens=1`
+	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=1 service_tokens=1`
 	if len(del) != 1 || del[0] != want {
 		t.Fatalf("delete events %q, want [%q]", del, want)
 	}
