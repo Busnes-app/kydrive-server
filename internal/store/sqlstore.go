@@ -283,8 +283,11 @@ func (u *userStore) CreateFirstUser(ctx context.Context, user *User) (created bo
 		if err = u.insertUser(ctx, tx, user); err != nil {
 			return err
 		}
-		created = true
-		return tx.Commit()
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		created = true // only once committed: the caller keeps the password file only then
+		return nil
 	})
 	return created, err
 }
