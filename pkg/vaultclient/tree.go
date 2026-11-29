@@ -75,12 +75,41 @@ func (t *Tree) pathLive(folder, item string) (live, contains, ok bool) {
 	live = true
 	for depth := 0; folder != ""; depth++ {
 		it, found := t.items[folder]
-		if !found || it.Kind != vault.FolderItem || it.State == "purged" || depth == 256 {
+		if !found || it.Kind != vault.FolderItem || it.State == "purged" || depth == maxDepth {
 			return false, false, false
 		}
 		live, contains, folder = live && it.State == "live", contains || it.ID == item, it.Parent
 	}
 	return live, contains, true
+}
+
+// maxDepth bounds a folder path, as the server's maxVaultDepth does.
+const maxDepth = 256
+
+// depth counts the folders from folder to the root; height the levels under item.
+func (t *Tree) depth(folder string) int {
+	n := 0
+	for it := t.items[folder]; it != nil && n <= maxDepth; it = t.items[it.Parent] {
+		n++
+	}
+	return n
+}
+
+func (t *Tree) height(item string) int {
+	children := map[string][]string{}
+	for _, it := range t.items {
+		children[it.Parent] = append(children[it.Parent], it.ID)
+	}
+	h, level := 0, children[item]
+	for len(level) > 0 && h <= maxDepth {
+		h++
+		var next []string
+		for _, id := range level {
+			next = append(next, children[id]...)
+		}
+		level = next
+	}
+	return h
 }
 
 func (t *Tree) nameTaken(parent, tag, except string) bool {
@@ -116,7 +145,7 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 	switch {
 	case op.Action == vault.Move && it.State == "live" && placed:
 		live, cycle, ok := t.pathLive(op.Parent, op.File)
-		if !ok || !live || cycle || t.nameTaken(op.Parent, op.Tag, op.File) {
+		if !ok || !live || cycle || t.depth(op.Parent)+t.height(op.File) > maxDepth || t.nameTaken(op.Parent, op.Tag, op.File) {
 			return refused
 		}
 		if commit {
@@ -171,6 +200,9 @@ func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybrid
 	last := records[len(records)-1]
 	if doc.Org != last.Org || doc.Vault != last.Vault || doc.Vault != t.vault || doc.Head.Log != b.active.head.Log ||
 		ordered && doc.Head.Sequence < t.membership {
+		return nil, refused
+	}
+	if doc.Head.Sequence < 1 {
 		return nil, refused
 	}
 	if doc.Head.Sequence > int64(len(records)) {
@@ -265,7 +297,8 @@ func (t *Tree) CheckSnapshot(items []vault.TreeItem, head vault.TreeHead) error 
 	}
 	for id, it := range t.items {
 		// The trash age purges a trashed item and everything under it.
-		if live, _, _ := t.pathLive(it.Parent, id); it.State == "live" && live && !seen[id] {
+		live, _, ok := t.pathLive(it.Parent, id)
+		if !ok && it.State != "purged" || it.State == "live" && live && !seen[id] {
 			return refused
 		}
 	}

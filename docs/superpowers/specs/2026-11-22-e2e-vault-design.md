@@ -347,6 +347,8 @@ override it. Where this section and Names (Formats) differ, this section is what
   - The tree rules:
     - A parent must be a live folder whose ancestors are all live.
     - A folder never moves into its own subtree.
+    - No path holds more than 256 folders. A move is refused when the new parent's path
+      plus the height of the moved subtree would pass that.
     - A live name is unique in its folder.
     - An item inside a trashed folder takes no version, no statement and no new child, until
       the folder is restored.

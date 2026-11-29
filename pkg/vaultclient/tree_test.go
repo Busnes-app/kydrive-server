@@ -1,6 +1,7 @@
 package vaultclient
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -325,6 +326,54 @@ func TestTreeFeedBackfilledPurge(t *testing.T) {
 	} {
 		if _, err := v.verify(renumber(entries)); err == nil {
 			t.Fatalf("%s: verified", name)
+		}
+	}
+}
+
+// TestTreeDepthLimit: no move puts any item past the 256-folder path limit, and a snapshot is
+// refused when the verified tree's path walk fails, so nothing deep can be omitted unseen.
+func TestTreeDepthLimit(t *testing.T) {
+	v := newTreeVault(t)
+	parent := ""
+	for i := range maxDepth {
+		id := uuid.NewString()
+		v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: id, Parent: parent, Name: fmt.Sprint("d", i)})
+		parent = id
+	}
+	folder, child := uuid.NewString(), uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "x"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: child, Parent: folder, Name: "y"})
+	if _, err := v.mgr.SignTreeChange(v.tree, TreeChange{Action: Move, Kind: FolderItem, Item: folder, Parent: parent, Name: "x"}); err == nil {
+		t.Fatal("a move past the depth limit was signed")
+	}
+	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FileItem, Item: child, Parent: parent, Name: "y"})
+	// A tree deeper than the limit, as a lenient client might have built it.
+	deep := uuid.NewString()
+	v.tree.items[deep] = &vault.TreeItem{ID: deep, Kind: FileItem, Parent: child, State: "live"}
+	v.tree.items[child].Kind = FolderItem
+	var snap []vault.TreeItem
+	for id := range v.tree.items {
+		if id != deep {
+			snap = append(snap, *v.tree.items[id])
+		}
+	}
+	if err := v.tree.CheckSnapshot(snap, v.tree.Head()); err == nil {
+		t.Fatal("a snapshot omitting an item past the depth limit verified")
+	}
+}
+
+// TestTreeFeedRefusesMalformedHeads: a membership head below 1 is refused, not a panic.
+func TestTreeFeedRefusesMalformedHeads(t *testing.T) {
+	v := newTreeVault(t)
+	op := v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "a"})
+	r := v.version(uuid.NewString(), 1)
+	for _, seq := range []int64{0, -1} {
+		bad, rev := op, r
+		bad.Head.Sequence, rev.Head.Sequence = seq, seq
+		for _, e := range []vault.FeedEntry{{Seq: 1, Op: &bad}, {Seq: 1, Revision: &rev}} {
+			if _, err := v.verify([]vault.FeedEntry{e}); err == nil {
+				t.Fatalf("head %d verified", seq)
+			}
 		}
 	}
 }

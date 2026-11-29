@@ -56,6 +56,24 @@ func vaultPath(ctx context.Context, q queryer, org, id, folder, item string) (li
 	return live, contains, nil
 }
 
+// vaultMoveFits reports whether moving item under parent keeps every folder path under it
+// within maxVaultDepth: the parent's path plus the item's own subtree height.
+func vaultMoveFits(ctx context.Context, q queryer, org, id, parent, item string) (bool, error) {
+	depth := 0
+	for folder := parent; folder != ""; depth++ {
+		it, _, err := vaultItemRow(ctx, q, org, id, folder)
+		if err != nil {
+			return false, err
+		}
+		folder = it.parent
+	}
+	var height int
+	err := q.QueryRowContext(ctx, `WITH RECURSIVE sub(id,h) AS (SELECT CAST(?3 AS TEXT),0
+ UNION ALL SELECT s.file_id,sub.h+1 FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2 AND sub.h<=?4)
+SELECT COALESCE(MAX(h),0) FROM sub`, org, id, item, maxVaultDepth).Scan(&height)
+	return depth+height <= maxVaultDepth, err
+}
+
 // vaultTreeHead is the newest tree statement and the feed cursor.
 func vaultTreeHead(ctx context.Context, q queryer, org, id string) (vault.TreeHead, int64, error) {
 	var head vault.TreeHead
@@ -197,6 +215,9 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 	case d.Action == vault.Move && item.state == vaultLive && placed:
 		live, cycle, err := vaultPath(ctx, tx, org, id, d.Parent, d.File)
 		if err != nil || !live || cycle {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		if fits, err := vaultMoveFits(ctx, tx, org, id, d.Parent, d.File); err != nil || !fits {
 			return nil, cmp.Or(err, vault.ErrConflict)
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET parent=?,tag=?,placement=? WHERE org_id=? AND vault_id=? AND file_id=?`,

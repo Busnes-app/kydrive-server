@@ -302,3 +302,24 @@ func TestVaultS1RowsArePlaceable(t *testing.T) {
 	}
 	v.state(vault.FileItem, trashed, vault.Trash, 204)
 }
+
+// TestVaultMoveDepthLimit: a folder move is refused when the parent's path plus the moved
+// subtree's height would pass the 256-folder limit; a file still fits at the deepest folder.
+func TestVaultMoveDepthLimit(t *testing.T) {
+	v := newUploadVault(t)
+	db := testdb.Open(t, v.cfg.Database)
+	parent := ""
+	for range 256 {
+		id := uuid.NewString()
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement,kind,parent,tag,placement)
+VALUES(?,?,?,'live',0,'{}','folder',?,?,'{}')`, drive.DefaultOrg, v.head.Vault, id, parent, vault.Digest([]byte(id))); err != nil {
+			t.Fatal(err)
+		}
+		parent = id
+	}
+	folder, file := uuid.NewString(), uuid.NewString()
+	v.create(vault.FolderItem, folder, "", "x", 204)
+	v.create(vault.FileItem, file, folder, "y", 204)
+	v.move(folder, parent, "x", 409)
+	v.move(file, parent, "y", 204)
+}
