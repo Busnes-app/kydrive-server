@@ -318,7 +318,17 @@ func TestTreeFeedBackfilledPurge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An editor's S1 purge: the manager rule covers backfilled purges too.
+	edDoc, err := v.ed.currentDocument(file, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPurge, err := (vault.Deletion{Document: edDoc, Action: Purge, Revision: 2, Nonce: vault.Digest([]byte("e1"))}).Sign(v.ed.signing)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, entries := range map[string][]vault.FeedEntry{
+		"editor's S1 purge":  {{Revision: &one}, {Op: &edPurge}, {Revision: &sealed.Manifest}},
 		"purge out of place": {{Op: &purge}, {Revision: &one}},
 		// Only the place check catches a purge of a revision the feed already showed.
 		"purge of a shown version": {{Revision: &one}, {Revision: &two.Manifest}, {Op: &purge}, {Revision: &sealed.Manifest}},

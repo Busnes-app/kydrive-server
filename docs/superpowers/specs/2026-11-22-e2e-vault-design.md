@@ -370,7 +370,9 @@ override it. Where this section and Names (Formats) differ, this section is what
   already holds. For each file it adds every revision in order, as its manifest or, for a
   version S1 purged, as that member-signed purge statement. Entries are ordered by the
   membership head each version cites. A client accepts such an unchained S1 purge only in its
-  revision's exact place, and it moves neither the chain nor the heads.
+  revision's exact place, and only from a manager. It moves neither the chain nor the heads. A
+  version an editor purged under S1, before purge needed a manager, leaves that vault's feed
+  unverifiable. No vault holds one, since every install starts empty (decision D14).
 - **The snapshot.** `GET /api/vaults/{id}/tree?after=` pages the placed, unpurged items, each
   with the statement that placed it, the statement behind its state and its newest revision,
   with the tree head and feed cursor.

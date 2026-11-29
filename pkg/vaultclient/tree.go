@@ -265,6 +265,10 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 			if err != nil {
 				return err
 			}
+			// Editors trash and restore; only a manager purges, backfilled S1 purges included.
+			if op.Action == vault.Purge && role != vault.Manager {
+				return errors.New("A vault purge must come from a manager")
+			}
 			if op.Kind == "" {
 				// A version purged under S1, backfilled in its revision's place (schema 38). It
 				// stands for exactly the next revision and touches neither chain nor heads.
@@ -279,8 +283,7 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 				t.cursor = e.Seq
 				continue
 			}
-			// Editors trash and restore; only a manager purges.
-			if op.Verify(key) != nil || (op.Action == vault.Purge && role != vault.Manager) || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
+			if op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
 				return errors.New("The vault tree statement did not verify or does not follow the tree head")
 			}
 			if err := t.apply(op, true); err != nil {
