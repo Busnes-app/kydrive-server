@@ -18,7 +18,7 @@ import (
 // compaction exists (the 2026-11-29 section of the E2E vault design). An org's charges touch
 // only its own rows, so one org at its limit neither slows nor refuses another; a member's
 // share keeps one member from spending the whole org's allowance.
-const vaultMeterSchema = `CREATE TABLE drive_vault_usage(org_id TEXT NOT NULL REFERENCES drive_orgs(id),pool TEXT NOT NULL DEFAULT '',user_id TEXT NOT NULL DEFAULT '',items BIGINT NOT NULL DEFAULT 0,bytes BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(org_id,pool,user_id));
+const vaultMeterSchema = `CREATE TABLE drive_vault_usage(org_id TEXT NOT NULL REFERENCES drive_orgs(id) ON DELETE CASCADE,pool TEXT NOT NULL DEFAULT '',user_id TEXT NOT NULL DEFAULT '',items BIGINT NOT NULL DEFAULT 0,bytes BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(org_id,pool,user_id));
 CREATE TABLE drive_vault_rates(org_id TEXT NOT NULL,vault_id TEXT NOT NULL,kind TEXT NOT NULL,since BIGINT NOT NULL,n BIGINT NOT NULL,PRIMARY KEY(org_id,vault_id,kind),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE);`
 

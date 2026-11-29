@@ -114,8 +114,9 @@ Own drive schema and domain operations over the application's database and blob 
   load run (`KYDRIVE_LOAD_MIB=<n>` for a measured run).
 - `vault_meter.go` (Daybreak DB-H2, drive schema 42): `CommitVaultRecord`, `BindVaultEditor`
   and `ApplyVaultOp` (tree statements, `vault_tree.go`) call `chargeVault` in their transaction, charging rows and bytes to the
-  org and to the signer's share of it (`drive_vault_usage`, user '' for the org; never
-  refunded) and one write to the vault's hourly rate for its
+  org and to the signer's share of it (`drive_vault_usage`, user '' for the org). Usage is
+  retained across vault deletion and normal org purge; it cascades only if the org row itself
+  is deleted. Each write also counts against the vault's hourly rate for its
   kind (`drive_vault_rates`: statements, membership records and bindings counted apart).
   `VaultMeter` sets the limits (`DefaultVaultMeter`); past one the write is `ErrQuota` and
   rolls back. A revocation record (`remove`, or a `role` that lowers one) is charged but never

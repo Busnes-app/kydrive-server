@@ -162,3 +162,32 @@ func TestVaultKeyMaintenanceHasItsOwnAllowance(t *testing.T) {
 		}
 	}
 }
+
+func TestVaultMeterUsageSurvivesVaultButNotOrgDeletion(t *testing.T) {
+	o := multiTenant(t)
+	org, id := uuid.NewString(), uuid.NewString()
+	if _, err := o.db.Exec(`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, org); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.db.Exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'hash')`, org, id, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := drive.ChargeVault(o.ctx, o.d, org, id, "member", "transition", 2, 10); err != nil {
+		t.Fatal(err)
+	}
+	usage := func(want int) {
+		t.Helper()
+		var n int
+		if err := o.db.QueryRow(`SELECT COUNT(*) FROM drive_vault_usage WHERE org_id=?`, org).Scan(&n); err != nil || n != want {
+			t.Fatalf("usage rows = %d, %v; want %d", n, err, want)
+		}
+	}
+	if _, err := o.db.Exec(`DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id); err != nil {
+		t.Fatal(err)
+	}
+	usage(2) // The org and member charges are lifetime, not tied to one vault.
+	if _, err := o.db.Exec(`DELETE FROM drive_orgs WHERE id=?`, org); err != nil {
+		t.Fatalf("delete org row: %v", err)
+	}
+	usage(0)
+}
