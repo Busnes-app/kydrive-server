@@ -54,12 +54,12 @@ func main() {
 			repo := fs.String("repo", "", "restic repository (default: the one the capsule names, with its credentials)")
 			to := fs.String("to", "", "nonexistent blobs destination")
 			fs.Parse(os.Args[2:])
-			// A multi-tenant capsule pins S3 versions: restore them in the bucket this host's
-			// configuration names (KYDRIVE_S3_*), not into a directory.
+			// A multi-tenant capsule pins S3 versions: restore them in the bucket KYDRIVE_S3_*
+			// names, not into a directory. A fresh recovery host has no deployment to load.
 			if pinned, err := backup.Pinned(*opened); *opened != "" && err == nil && pinned {
-				cfg, err := config.LoadExisting()
+				s3, err := config.HostedObjectStorage()
 				if err == nil {
-					err = backup.RestorePinned(context.Background(), *opened, cfg.ObjectStorage.S3(), false)
+					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), false)
 				}
 				if err != nil {
 					log.Fatal(err)

@@ -54,8 +54,8 @@ Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you k
 An org purge erases all of that org's versions, so a capsule from before the purge cannot
 bring its blobs back.
 
-Instead of step 4, run `bulk-restore -opened /private/opened` with the restored host's
-`KYDRIVE_S3_*` settings. It checks every pin against the database, then removes the delete
+Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
+`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database, then removes the delete
 markers above each pinned version so it is current again. It refuses a pinned version that is
 gone, or a name that holds another version, and that blob is left as it was. The drill checks
 only that every pinned version exists at its size: it never writes to the bucket and does not
