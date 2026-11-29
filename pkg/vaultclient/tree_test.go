@@ -381,3 +381,35 @@ func TestTreeFeedRefusesMalformedHeads(t *testing.T) {
 		}
 	}
 }
+
+// TestTreeNameIndex: a trashed name is free, a restore needs its name free again, and a
+// purged folder frees the names inside it.
+func TestTreeNameIndex(t *testing.T) {
+	v := newTreeVault(t)
+	f, g, dir, inner := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	refused := func(in TreeChange) {
+		t.Helper()
+		if _, err := v.mgr.SignTreeChange(v.tree, in); err == nil {
+			t.Fatalf("%s of %s accepted", in.Action, in.Item)
+		}
+	}
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: f, Name: "n"})
+	refused(TreeChange{Action: Create, Kind: FileItem, Item: g, Name: "n"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FileItem, Item: f})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: g, Name: "n"})
+	refused(TreeChange{Action: Restore, Kind: FileItem, Item: f})
+	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FileItem, Item: g, Name: "m"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Restore, Kind: FileItem, Item: f})
+	refused(TreeChange{Action: Move, Kind: FileItem, Item: g, Name: "n"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: dir, Name: "d"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FileItem, Item: f, Parent: dir, Name: "n"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: inner, Name: "n"})
+	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FolderItem, Item: dir})
+	v.change(v.mgr, v.tree, TreeChange{Action: Purge, Kind: FolderItem, Item: dir})
+	if _, ok := v.tree.Item(f); ok || len(v.tree.Children(dir)) != 0 || len(v.tree.Children("")) != 2 {
+		t.Fatalf("purge left %d children in the folder, %d at the root", len(v.tree.Children(dir)), len(v.tree.Children("")))
+	}
+	if _, err := v.verify(v.entries); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -39,10 +39,32 @@ type Tree struct {
 	items      map[string]*vault.TreeItem
 	latest     map[string]int64 // newest revision per file, placed or not
 	purged     map[string]map[int64]bool
+	kids       map[string]map[string]bool // unpurged items by parent
+	names      map[[2]string]string       // live items by parent and tag
 }
 
 func NewTree(vaultID string) *Tree {
-	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, purged: map[string]map[int64]bool{}}
+	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, purged: map[string]map[int64]bool{},
+		kids: map[string]map[string]bool{}, names: map[[2]string]string{}}
+}
+
+// place adds or removes an item in the indexes: its parent's children, and its live name.
+func (t *Tree) place(it *vault.TreeItem, on bool) {
+	name := [2]string{it.Parent, it.Placement.Tag}
+	if !on {
+		delete(t.kids[it.Parent], it.ID)
+		if t.names[name] == it.ID {
+			delete(t.names, name)
+		}
+		return
+	}
+	if t.kids[it.Parent] == nil {
+		t.kids[it.Parent] = map[string]bool{}
+	}
+	t.kids[it.Parent][it.ID] = true
+	if it.State == "live" {
+		t.names[name] = it.ID
+	}
 }
 
 // Head is the verified tree head; Cursor is the feed position to ask for next.
@@ -61,10 +83,8 @@ func (t *Tree) Item(id string) (vault.TreeItem, bool) {
 // Children lists the unpurged items placed directly under parent ("" is the root).
 func (t *Tree) Children(parent string) []vault.TreeItem {
 	var out []vault.TreeItem
-	for _, it := range t.items {
-		if it.Parent == parent && it.State != "purged" {
-			out = append(out, *it)
-		}
+	for id := range t.kids[parent] {
+		out = append(out, *t.items[id])
 	}
 	return out
 }
@@ -96,18 +116,20 @@ func (t *Tree) depthFits(parent, item, kind string) bool {
 	if kind != vault.FolderItem {
 		return depth <= maxDepth
 	}
-	children := map[string][]string{}
-	for _, it := range t.items {
-		if it.Kind == vault.FolderItem {
-			children[it.Parent] = append(children[it.Parent], it.ID)
+	folders := func(parent string) (out []string) {
+		for id := range t.kids[parent] {
+			if t.items[id].Kind == vault.FolderItem {
+				out = append(out, id)
+			}
 		}
+		return out
 	}
-	height, level := 0, children[item]
+	height, level := 0, folders(item)
 	for len(level) > 0 && height <= maxDepth {
 		height++
 		var next []string
 		for _, id := range level {
-			next = append(next, children[id]...)
+			next = append(next, folders(id)...)
 		}
 		level = next
 	}
@@ -115,12 +137,8 @@ func (t *Tree) depthFits(parent, item, kind string) bool {
 }
 
 func (t *Tree) nameTaken(parent, tag, except string) bool {
-	for _, it := range t.items {
-		if it.ID != except && it.State == "live" && it.Parent == parent && it.Placement.Tag == tag {
-			return true
-		}
-	}
-	return false
+	id, taken := t.names[[2]string{parent, tag}]
+	return taken && id != except
 }
 
 // apply checks op against the tree's rules and, when commit is set, applies it.
@@ -135,6 +153,7 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 		}
 		if commit {
 			t.items[op.File] = &vault.TreeItem{ID: op.File, Kind: op.Kind, Parent: op.Parent, State: "live", Placement: op, Statement: op, Latest: t.latest[op.File]}
+			t.place(t.items[op.File], true)
 		}
 		return nil
 	}
@@ -152,11 +171,15 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 			return refused
 		}
 		if commit {
+			t.place(it, false)
 			it.Parent, it.Placement = op.Parent, op
+			t.place(it, true)
 		}
 	case op.Action == vault.Trash && it.State == "live" && placed:
 		if commit {
+			t.place(it, false)
 			it.State, it.Statement = "trashed", op
+			t.place(it, true)
 		}
 	case op.Action == vault.Restore && it.State == "trashed" && placed:
 		if t.nameTaken(it.Parent, it.Placement.Tag, op.File) {
@@ -164,6 +187,7 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 		}
 		if commit {
 			it.State, it.Statement = "live", op
+			t.place(it, true)
 		}
 	case op.Action == vault.Purge && op.Revision == 0 && it.State == "trashed":
 		if commit {
@@ -184,12 +208,12 @@ func (t *Tree) apply(op vault.Deletion, commit bool) error {
 }
 
 func (t *Tree) purgeSubtree(id string) {
-	t.items[id].State = "purged"
-	for _, it := range t.items {
-		if it.Parent == id && it.State != "purged" {
-			t.purgeSubtree(it.ID)
-		}
+	for child := range t.kids[id] {
+		t.purgeSubtree(child)
 	}
+	it := t.items[id]
+	t.place(it, false)
+	it.State = "purged"
 }
 
 // signer checks a document's scope and returns the signing key of a member who could edit at
