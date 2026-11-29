@@ -13,17 +13,19 @@ import (
 	"github.com/Busnes-app/ky-primitives/capsule"
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	_ "modernc.org/sqlite"
 )
 
 // Checks validates the recipe from the capsule that was actually opened. A malformed
 // recipe is a failed drill, never permission to omit a required product check.
 func Checks(dir string, opened capsule.Manifest) []recoveryclient.Check {
-	return checks(context.Background(), dir, opened)
+	return checks(context.Background(), dir, opened, objects.S3Config{})
 }
 
-// checks is Checks with the drill's context, which bounds the bulk restore.
-func checks(ctx context.Context, dir string, opened capsule.Manifest) []recoveryclient.Check {
+// checks is Checks with the drill's context, which bounds the bulk restore, and the bucket a
+// multi-tenant capsule's pins name.
+func checks(ctx context.Context, dir string, opened capsule.Manifest, s3 objects.S3Config) []recoveryclient.Check {
 	recipe, ok := opened.VerificationRecipe.(map[string]any)
 	if !ok {
 		return recipeFailure("Expected a recipe object")
@@ -101,7 +103,16 @@ func checks(ctx context.Context, dir string, opened capsule.Manifest) []recovery
 		}
 		checks = append(checks, recoveryclient.Check{Name: "Environment: " + name, Passed: found, Message: message})
 	}
-	if members[BulkManifestPath] {
+	if pinned, err := Pinned(dir); members[BulkManifestPath] && (pinned || err != nil) {
+		if err == nil {
+			err = RestorePinned(ctx, dir, s3, true)
+		}
+		check := recoveryclient.Check{Name: "Drive bulk restore", Passed: err == nil, Message: "Every referenced blob's pinned version is in the bucket"}
+		if err != nil {
+			check.Message = err.Error()
+		}
+		checks = append(checks, check)
+	} else if members[BulkManifestPath] {
 		// The capsule's own repository and credentials, so a pass proves a fresh host needs
 		// nothing else; capsules sealed before they carried them use this host's setting.
 		repo, ok, err := CapsuleRepository(dir)

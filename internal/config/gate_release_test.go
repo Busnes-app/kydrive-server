@@ -55,3 +55,16 @@ func TestReleaseBuildRefusesMultiTenant(t *testing.T) {
 		})
 	}
 }
+
+// A pinned bulk-restore reads the bucket settings alone, and a release build still refuses them.
+func TestReleaseBuildRefusesHostedObjectStorage(t *testing.T) {
+	t.Setenv("KY_CELLS", "e2e-1")
+	t.Setenv("KY_DB_DRIVER", "postgres")
+	t.Setenv("KYDRIVE_S3_ENDPOINT", "https://s3.e2e.test")
+	t.Setenv("KYDRIVE_S3_BUCKET", "drive")
+	t.Setenv("KYDRIVE_S3_ACCESS_KEY", "id")
+	t.Setenv("KYDRIVE_S3_SECRET_KEY", "secret")
+	if _, err := HostedObjectStorage(); err == nil || !strings.Contains(err.Error(), "not available in this release") {
+		t.Fatalf("release build read hosted object storage: %v", err)
+	}
+}

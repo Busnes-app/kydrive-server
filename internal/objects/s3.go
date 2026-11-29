@@ -367,7 +367,7 @@ func wrap(op, key string, err error) error {
 	var ae smithy.APIError
 	if errors.As(err, &ae) {
 		switch ae.ErrorCode() {
-		case "NotFound", "NoSuchKey":
+		case "NotFound", "NoSuchKey", "NoSuchVersion":
 			return fmt.Errorf("s3 %s %s: %w", op, key, fs.ErrNotExist)
 		}
 		return fmt.Errorf("s3 %s %s: %s", op, key, ae.ErrorCode())
