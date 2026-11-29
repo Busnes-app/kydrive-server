@@ -26,28 +26,36 @@ for (const [index, raw] of text.split('\n').entries()) {
 const self = relative(process.cwd(), dirname(fileURLToPath(import.meta.url)));
 const userFacing = /(?:\.(?:html|webmanifest|tsx?|jsx?|mjs|go|hbs|tmpl)|(?:^|\/)manifest\.json)$/;
 const skipped = /\.(?:test|spec)\.|_test\.go$|(?:^|\/)(?:tests?|e2e|__tests__|testdata|node_modules|dist|vendor)\//;
-// Only whole-line comments are skipped, never code before or after one: an inline `//` may be
-// JSX text, and `/* x */ code` still holds code. A block opened at the start of a line is
-// skipped until it closes (on the same line or a later one), and the rest of that line is scanned.
+// Comments are skipped, code never: a block comment (`/*`, `<!--`) is cut out wherever it
+// opens outside a quoted string on its line, across lines until it closes, and the code around
+// it is scanned. Of `//` comments only whole lines are skipped, since an inline `//` may be
+// JSX text. The quote test is a per-line count, so an apostrophe in text keeps a block shut
+// (more flags); a `/*` inside a string after an odd apostrophe can still open one.
 const lineComment = /^\s*(?:\/\/|\*(?!\/))/;
-const blockOpen = /^\s*(?:\{\s*)?(\/\*|<!--)/;
+const quoted = prefix => ["'", '"', '`'].some(q => prefix.split(q).length % 2 === 0);
+function code(line, state) {
+  let out = '';
+  for (;;) {
+    if (state.close) {
+      const end = line.indexOf(state.close);
+      if (end < 0) return out;
+      line = line.slice(end + state.close.length);
+      state.close = null;
+    }
+    const open = [...line.matchAll(/\/\*|<!--/g)].find(match => !quoted(line.slice(0, match.index)));
+    if (!open) return out + line;
+    out += `${line.slice(0, open.index)} `;
+    state.close = open[0] === '/*' ? '*/' : '-->';
+    line = line.slice(open.index + open[0].length);
+  }
+}
 const files = execFileSync('git', ['ls-files', '-z', '--', ...dirs], { encoding: 'utf8' }).split('\0')
   .filter(file => file && userFacing.test(file) && !skipped.test(file) && !(self && file.startsWith(`${self}/`)));
 const found = [];
 for (const file of files) {
-  let close = null;
+  const state = { close: null };
   for (const [index, raw] of (await readFile(file, 'utf8')).split('\n').entries()) {
-    let line = raw;
-    if (!close && !lineComment.test(line)) {
-      const open = line.match(blockOpen);
-      if (open) close = open[1] === '/*' ? '*/' : '-->';
-    }
-    if (close) {
-      const end = line.indexOf(close);
-      if (end < 0) continue;
-      line = line.slice(end + close.length);
-      close = null;
-    }
+    const line = code(raw, state);
     if (!old.test(line) || lineComment.test(line)) continue;
     if (allow.some(([path, pattern]) => path.test(file) && pattern.test(line))) continue;
     found.push(`${file}:${index + 1}: ${raw.trim()}`);
