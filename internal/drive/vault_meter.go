@@ -44,8 +44,6 @@ const (
 	vaultBinding    = "binding"    // editor bindings
 )
 
-var roleRank = map[string]int{vault.Reader: 1, vault.Editor: 2, vault.Manager: 3}
-
 // membershipKind is the kind record charges: a revocation when it takes a member out or lowers
 // a role.
 func membershipKind(before *vault.Record, record vault.Record) string {
