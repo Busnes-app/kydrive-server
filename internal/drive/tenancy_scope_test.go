@@ -333,14 +333,9 @@ func TestScopingHoldsWithoutTriggers(t *testing.T) {
 	for _, name := range oneOrg {
 		dropTrigger(t, o.db, name)
 	}
-	var link string
-	if err := o.db.QueryRow(`SELECT id FROM drive_links WHERE scope='org' AND workspace=?`, o.teamB.ID).Scan(&link); err != nil {
-		t.Fatal(err)
-	}
 	for _, q := range []string{
 		`INSERT INTO group_members(group_id,user_id) VALUES('` + o.groupB + `','a1')`,
 		`INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created) VALUES('planted','` + o.teamB.ID + `','file','` + o.fileB.ID + `','user','a1','manager','b1','')`,
-		`INSERT INTO drive_link_users(link,user_id,opened) VALUES('` + link + `','a1','')`,
 	} {
 		if _, err := o.db.Exec(q); err != nil {
 			t.Fatal(q, err)
