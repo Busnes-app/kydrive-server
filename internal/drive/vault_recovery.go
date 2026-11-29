@@ -203,17 +203,18 @@ func (s *Store) VaultRecoveryHistory(ctx context.Context, user, target, key stri
 		if err != nil {
 			return err
 		}
+		from := after
 		if key != "" {
-			var start sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT MIN(sequence) FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND key_fingerprint=?`, org, target, key).Scan(&start); err != nil {
+			var first sql.NullInt64
+			if err := tx.QueryRowContext(ctx, `SELECT MIN(sequence) FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND key_fingerprint=?`, org, target, key).Scan(&first); err != nil {
 				return err
 			}
-			if !start.Valid {
+			if !first.Valid {
 				return vault.ErrMissing
 			}
-			after = start.Int64 - 1
+			from = first.Int64 - 1
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND sequence>? ORDER BY sequence LIMIT ?`, org, target, after, RecoveryPage+1)
+		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND sequence>? ORDER BY sequence LIMIT ?`, org, target, from, RecoveryPage+1)
 		if err != nil {
 			return err
 		}
