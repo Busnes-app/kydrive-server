@@ -99,8 +99,10 @@ Own drive schema and domain operations over the application's database and blob 
 - `vault_meter.go` (Daybreak DB-H2, drive schema 39): `CommitVaultRecord`, `BindVaultEditor`
   and `ApplyVaultOp` (tree statements, `vault_tree.go`) call `chargeVault` in their transaction, charging rows and bytes to the
   org (`drive_vault_usage`, never refunded) and one write to the vault's hourly rate for its
-  kind (`drive_vault_rates`). `VaultMeter` sets the limits (`DefaultVaultMeter`); past one the
-  write is `ErrQuota` and rolls back. A new vault metadata write charges here too. Compaction
+  kind (`drive_vault_rates`: statements, membership records and bindings counted apart).
+  `VaultMeter` sets the limits (`DefaultVaultMeter`); past one the write is `ErrQuota` and
+  rolls back. A revocation record (`remove`, or a `role` that lowers one) is charged but never
+  refused, so spent limits cannot keep a member in. A new vault metadata write charges here too. Compaction
   is designed, not built (`2026-11-22-e2e-vault-design.md`, "Metadata metering and
   compaction").
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a

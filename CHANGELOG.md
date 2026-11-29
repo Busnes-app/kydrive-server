@@ -7,8 +7,9 @@ Interface and behaviour changes, newest first.
 - **Vault metadata is metered** (Daybreak DB-H2). Membership records, editor bindings with
   their rooms and blob reservations, and deletion statements with their nonces are charged to
   the org's lifetime vault metadata allowance (a million rows and 1 GiB), and each vault may
-  make 600 membership or file-state changes and 240 editor bindings an hour. Past either the
-  write answers 413 and stores nothing. Drive schema 39 (`drive_vault_usage`,
+  take 600 deletion statements, 600 membership records and 240 editor bindings an hour. Past
+  either the write answers 413 and stores nothing. A removal or demotion is charged but never
+  refused. Drive schema 39 (`drive_vault_usage`,
   `drive_vault_rates`).
 - **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
   vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a

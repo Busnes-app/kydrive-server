@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
 // Vault control-plane metering (Daybreak DB-H2). Membership records, editor bindings with their
@@ -22,21 +24,40 @@ CREATE TABLE drive_vault_rates(org_id TEXT NOT NULL,vault_id TEXT NOT NULL,kind 
 // VaultMeter is an org's lifetime vault metadata allowance and each vault's hourly rates.
 type VaultMeter struct {
 	Items, Bytes          int64
-	Transitions, Bindings int64 // per vault per hour
+	Transitions, Bindings int64 // per vault per hour; Transitions bounds statements and records apart
 }
 
-// DefaultVaultMeter is what Open sets: a million rows and 1 GiB per org; a vault may change
-// membership or file state 600 times and bind editors 240 times an hour.
+// DefaultVaultMeter is what Open sets: a million rows and 1 GiB per org; a vault may take 600
+// deletion statements, 600 membership records and 240 editor bindings an hour.
 var DefaultVaultMeter = VaultMeter{Items: 1_000_000, Bytes: 1 << 30, Transitions: 600, Bindings: 240}
 
 // SetVaultMeter replaces the store's allowance; call it before serving.
 func (s *Store) SetVaultMeter(m VaultMeter) { s.meter = m }
 
-// Kinds of vault write a rate counts.
+// Kinds of vault write a rate counts. Only managers sign membership records, so editors'
+// statements and bindings cannot spend the budget a removal needs; and a revocation (a removal
+// or a demotion) is charged but never refused, so a spent allowance cannot keep a member in.
 const (
-	vaultTransition = "transition" // membership records and deletion statements
+	vaultTransition = "transition" // deletion statements
+	vaultMembership = "membership" // membership records
+	vaultRevocation = "revocation" // records that remove a member or lower a role
 	vaultBinding    = "binding"    // editor bindings
 )
+
+var roleRank = map[string]int{vault.Reader: 1, vault.Editor: 2, vault.Manager: 3}
+
+// membershipKind is the kind record charges: a revocation when it takes a member out or lowers
+// a role.
+func membershipKind(before *vault.Record, record vault.Record) string {
+	if before != nil {
+		old, _ := before.State.Member(record.Target)
+		next, remains := record.State.Member(record.Target)
+		if record.Change == "remove" || record.Change == "role" && remains && roleRank[next.Role] < roleRank[old.Role] {
+			return vaultRevocation
+		}
+	}
+	return vaultMembership
+}
 
 // chargeVault reserves items rows and bytes for org and one write of kind for vault, in tx,
 // or refuses with ErrQuota.
@@ -52,7 +73,7 @@ func (s *Store) chargeVault(ctx context.Context, tx *sql.Tx, org, vault, kind st
  since=CASE WHEN drive_vault_rates.since<=?4-3600 THEN ?4 ELSE drive_vault_rates.since END RETURNING n`, org, vault, kind, now).Scan(&n); err != nil {
 		return err
 	}
-	if n > limit {
+	if n > limit && kind != vaultRevocation {
 		return fmt.Errorf("%w: too many vault %ss this hour", ErrQuota, kind)
 	}
 	var used, size int64
@@ -60,7 +81,7 @@ func (s *Store) chargeVault(ctx context.Context, tx *sql.Tx, org, vault, kind st
  ON CONFLICT(org_id) DO UPDATE SET items=drive_vault_usage.items+?2,bytes=drive_vault_usage.bytes+?3 RETURNING items,bytes`, org, items, bytes).Scan(&used, &size); err != nil {
 		return err
 	}
-	if used > s.meter.Items || size > s.meter.Bytes {
+	if (used > s.meter.Items || size > s.meter.Bytes) && kind != vaultRevocation {
 		return fmt.Errorf("%w: vault metadata allowance used", ErrQuota)
 	}
 	return nil

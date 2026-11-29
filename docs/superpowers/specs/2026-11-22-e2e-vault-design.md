@@ -426,8 +426,12 @@ owner and is not built.
 - **Built now: metering** (`internal/drive/vault_meter.go`, drive schema 39). Each such write
   charges its rows and bytes to its org in the same transaction, in `drive_vault_usage`,
   against a lifetime allowance (default a million rows and 1 GiB per org), and counts against
-  its vault's hourly rate: 600 transitions (records and deletion statements) and 240 editor
-  bindings. Past either, the write is refused (`ErrQuota`, 413) and stores nothing. An org's
+  its vault's hourly rate: 600 deletion statements, 600 membership records and 240 editor
+  bindings, each counted apart, so editors cannot spend the budget only managers' records use.
+  Past either, the write is refused (`ErrQuota`, 413) and stores nothing. A revocation (a
+  `remove`, or a `role` change that lowers a role) is charged but never refused: a spent
+  allowance must never keep a member in. Removals are bounded by the adds before them, and
+  demotions by the promotions. An org's
   charges touch only its own rows, so an org at its allowance does not slow or refuse another
   (`TestVaultMeterIsPerOrg`). Rows written before schema 39 are not back-charged. Nothing is
   refunded, so the allowance is a lifetime one until compaction releases rows.
