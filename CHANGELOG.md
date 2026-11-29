@@ -7,6 +7,16 @@ Interface and behaviour changes, newest first.
 - **Vault restore replay** can use retained witness and recovery evidence to restore
   verified membership history across multiple requests.
 
+- **The web app shows as Zentri Drive** (ky-ui 0.13.0 brand config, branding spec batch 1).
+  The page and whiteboard titles, the install name, sign-in, the sidebar, About and the web
+  copy use the Zentri names (Zentri Drive, Zentri Mail, Zentri Account); references to the
+  desktop and Android apps keep KyDrive until those apps are renamed. Sign-in ends with the
+  brand line and About's "Developed by Busnes.app" becomes it: "Built on Ky Technologies.",
+  or "Operated by busnes.app LLC and built on Ky Technologies." when the new
+  `KY_OPERATED_BY_BUSNES` (default false) is set; public `/api/settings` reports it as
+  `operated_by_busnes`. `KY_APP_NAME` (the KyRecovery capsule identity), the `app_name`
+  setting, env vars, headers and the image stay Ky. CI runs ky-ui's `check-brand.mjs` on
+  `web/`.
 - **Vault metadata is metered** (Daybreak DB-H2). Membership records, editor bindings with
   their rooms and blob reservations, and tree statements (create, move, trash, restore, purge) with their nonces are charged to
   the org's lifetime vault metadata allowance (a million rows and 1 GiB, a tenth of that per

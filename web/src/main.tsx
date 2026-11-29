@@ -4,6 +4,7 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { watchForUpdate } from './ky-ui/update.js';
 import { GuestPage } from './pages/GuestPage';
+import { names } from './brand';
 
 // Keep registration in the bundled script so script-src 'self' permits it.
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
@@ -12,7 +13,7 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   }, { once: true });
 }
 
-watchForUpdate({ name: 'KyDrive' });
+watchForUpdate({ name: names.drive });
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

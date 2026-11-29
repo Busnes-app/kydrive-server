@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Loader2, AlertCircle } from 'lucide-react';
+import { names } from '../brand';
 
 interface CaptchaProps {
   onToken: (token: string) => void;
@@ -70,7 +71,7 @@ export const CaptchaWidget: React.FC<CaptchaProps> = ({ onToken }) => {
         if (!cancelled) {
           setStatus('failed');
           // WebCrypto exists only on HTTPS (or localhost); say so instead of a script error.
-          setErrorMsg(typeof crypto === 'undefined' || !crypto.subtle ? 'The sign-in check needs a secure connection. Open KyDrive over HTTPS.' : err instanceof Error ? err.message : 'Security check failed');
+          setErrorMsg(typeof crypto === 'undefined' || !crypto.subtle ? `The sign-in check needs a secure connection. Open ${names.drive} over HTTPS.` : err instanceof Error ? err.message : 'Security check failed');
         }
       }
     };

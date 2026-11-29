@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { change } from './drive/client';
 import { Alert } from '../components/Alert';
+import { names } from '../brand';
 
 // OwnPassword lets a local account change its password after proving the current one. The
 // server then ends every session and credential, so the page reloads to the sign-in screen.
@@ -10,7 +11,7 @@ export function OwnPassword({ local }: { local: boolean }) {
   const [confirmation, setConfirmation] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  if (!local) return <section className="panel" aria-labelledby="own-password-heading"><h2 id="own-password-heading">Password</h2><p>Your password is managed in KyIdentity.</p></section>;
+  if (!local) return <section className="panel" aria-labelledby="own-password-heading"><h2 id="own-password-heading">Password</h2><p>Your password is managed in {names.account}.</p></section>;
   async function submit() {
     setError('');
     if (next !== confirmation) { setError('The new passwords do not match.'); return; }

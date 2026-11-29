@@ -5,6 +5,7 @@ import type { Workspace } from '../pages/Drive';
 import mitLicenseText from '../mit.txt?raw';
 import { appMark } from '../ky-ui/appmarks.js';
 import { SettingsMenu } from './SettingsMenu';
+import { names, brandLine } from '../brand';
 
 function revealNavItem(row: HTMLElement, item: Element) {
   if (row.scrollWidth <= row.clientWidth) return;
@@ -16,6 +17,8 @@ function revealNavItem(row: HTMLElement, item: Element) {
 
 interface AppHeaderProps {
   appName: string;
+  /** The install is operated by busnes.app LLC (KY_OPERATED_BY_BUSNES). */
+  operated?: boolean;
   activeTab: string;
   onTabChange: (tab: string) => void;
   user: { display_name: string; username: string; role: string };
@@ -60,12 +63,12 @@ export function StorageBar({ used, quota }: { used: number; quota: number }) {
 }
 
 /** The ky-ui app frame: sidebar (a sticky header on phones) around the page in `children`. */
-export const AppHeader: React.FC<AppHeaderProps> = ({ appName, activeTab, onTabChange, user, onLogout, workspaces, selectedWorkspace, onWorkspaceSelect, version, apps = [], children }) => {
+export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false, activeTab, onTabChange, user, onLogout, workspaces, selectedWorkspace, onWorkspaceSelect, version, apps = [], children }) => {
   const navRef = useRef<HTMLElement>(null);
   const aboutRef = useRef<HTMLDialogElement>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const year = new Date().getFullYear();
-  const name = appName || 'KyDrive';
+  const name = appName || names.drive;
   const role = user.role === 'admin' ? 'Administrator' : 'Everyday account';
   // Never the same word twice: a display name that repeats the role shows the username instead.
   const shownName = user.display_name && user.display_name.toLowerCase() !== role.toLowerCase() ? user.display_name : user.username;
@@ -146,7 +149,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, activeTab, onTabC
         <div className="ky-about-head">
           <div>
             <h2 className="ky-about-name">{name}{version && <span className="ky-about-version">v{version}</span>}</h2>
-            <p className="ky-about-meta">Developed by Busnes.app</p>
+            <p className="ky-about-meta">{brandLine(operated)}</p>
             <p className="ky-about-meta">&copy; {year} &middot; Licensed under the MIT License</p>
           </div>
           <button type="button" className="ky-about-close" onClick={closeAbout}>Close</button>

@@ -10,6 +10,7 @@ import type { GuestLink } from './links';
 import { guestPolicy } from '../GuestLinkSettings';
 import type { GuestPolicy } from '../GuestLinkSettings';
 import type { Group, Person, Share } from './client';
+import { names } from '../../brand';
 
 // ShareDialog shares one file or folder with people (found by name) or, where the user can see
 // the workspace directory, groups. A folder share covers everything inside it.
@@ -60,7 +61,7 @@ export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind
   });
 
   const cap = (r: string) => r[0].toUpperCase() + r.slice(1);
-  return <><Dialog wide title={`Share ${name}`} description={`${kind === 'folder' ? 'People you add can open everything in this folder.' : 'People you add can open this file.'} They need a KyDrive account.`} onClose={onClose}
+  return <><Dialog wide title={`Share ${name}`} description={`${kind === 'folder' ? 'People you add can open everything in this folder.' : 'People you add can open this file.'} They need a ${names.drive} account.`} onClose={onClose}
     footer={<button type="button" className="btn-secondary" onClick={onClose}>Done</button>}>
     <div className="form-row share-person-row">
       <div className="field grow">

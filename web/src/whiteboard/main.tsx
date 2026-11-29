@@ -6,6 +6,7 @@ import { Excalidraw, MainMenu, loadFromBlob, serializeAsJSON } from '@excalidraw
 import type { ExcalidrawInitialDataState } from '@excalidraw/excalidraw/types';
 import { secureFetch } from '../api';
 import './whiteboard.css';
+import { names } from '../brand';
 
 type Meta = { id: string; workspace: string; parent: string; name: string; revision: number; editable: boolean };
 type Scene = Parameters<NonNullable<React.ComponentProps<typeof Excalidraw>['onChange']>>;
@@ -101,7 +102,7 @@ function Board({ file, scene }: { file: Meta; scene: ExcalidrawInitialDataState 
       renderTopRightUI={isMobile => isMobile ? null : <span className="wb-status" role="status">{status}</span>}
     >
       <MainMenu>
-        <MainMenu.Item onSelect={() => window.location.assign('/')}>Back to KyDrive</MainMenu.Item>
+        <MainMenu.Item onSelect={() => window.location.assign('/')}>Back to {names.drive}</MainMenu.Item>
         <MainMenu.DefaultItems.LoadScene />
         <MainMenu.DefaultItems.Export />
         <MainMenu.DefaultItems.SaveAsImage />
@@ -125,7 +126,7 @@ function App() {
   }, []);
   if (state === null) return <p className="wb-message">Opening…</p>;
   if (typeof state === 'string') return <p className="wb-message" role="alert">{state}</p>;
-  document.title = `${state.file.name} · KyDrive`;
+  document.title = `${state.file.name} · ${names.drive}`;
   return <Board file={state.file} scene={state.scene} />;
 }
 

@@ -148,3 +148,20 @@ it('lists My files in the sidebar when the first page is Settings', async () => 
   expect(await within(nav).findByRole('button', { name: 'My files' })).toBeTruthy();
   expect(screen.getByRole('checkbox', { name: 'Open files in a new tab' })).toBeTruthy();
 });
+
+// app_name is KY_APP_NAME, the KyRecovery capsule identity ("KyDrive"); the shell shows the brand.
+it('names the app from the brand config, never from the app_name setting', async () => {
+  const { App } = await import('./App');
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === '/api/auth/me') return Response.json({ authenticated: true, user: admin });
+    if (url === '/api/settings') return Response.json({ app_name: 'KyDrive', operated_by_busnes: true });
+    return Response.json(url.startsWith('/api/drive/workspaces') ? [] : {});
+  }));
+  render(<App />);
+  await screen.findAllByRole('button', { name: 'Sign out' });
+  expect(screen.queryByText('KyDrive')).toBeNull();
+  expect(screen.getAllByText('Zentri Drive').length).toBeGreaterThan(0);
+  fireEvent.click(screen.getAllByRole('button', { name: `© ${new Date().getFullYear()} · MIT License` })[0]);
+  expect(within(screen.getByRole('dialog')).getByText('Operated by busnes.app LLC and built on Ky Technologies.')).toBeTruthy();
+});

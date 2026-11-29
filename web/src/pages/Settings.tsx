@@ -7,6 +7,7 @@ import { GuestLinkSettings } from './GuestLinkSettings';
 import { DevicePolicySettings } from './Devices';
 import { OfficeNetworks } from './OfficeNetworks';
 import { KyPostStatus } from './KyPost';
+import { names } from '../brand';
 
 const trashURL = '/api/drive/trash-retention';
 
@@ -107,7 +108,7 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onOpenAppearance }
           <div className="panel-header"><div><Database size={20} aria-hidden="true" /><h2 id="system-heading" className="panel-title" style={{ margin: 0 }}>System</h2></div></div>
           <dl className="settings-facts">
             <dt>Database</dt><dd><span className="badge font-mono">{driver}</span> One SQLite database, one writer</dd>
-            <dt>KyPost</dt><KyPostStatus />
+            <dt>{names.mail}</dt><KyPostStatus />
             <dt>Theme on this browser</dt><dd><button type="button" className="btn-secondary" onClick={onOpenAppearance}>Open Appearance</button></dd>
           </dl>
           <p className="hint" style={{ marginTop: '.75rem' }}>The theme follows this device until someone picks one; each browser keeps its own choice.</p>

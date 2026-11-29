@@ -7,6 +7,7 @@ import { Alert } from '../components/Alert';
 import { Dialog } from '../components/Dialog';
 import { When } from '../components/When';
 import { useStepUp } from '../components/StepUp';
+import { names } from '../brand';
 
 type Device = { id: string; name: string; platform: string; created: string; last_used: number };
 type Policy = { wipe_default: boolean; wipe_locked: boolean };
@@ -69,9 +70,9 @@ function RevokeDialog({ device, rules, busy, onCancel, onRevoke }: { device: Dev
   return <Dialog title={`Revoke ${device.name}?`} description="It loses access at once." onClose={onCancel} onSubmit={() => onRevoke(rules.wipe_locked ? rules.wipe_default : wipe)}
     footer={<><button type="button" className="btn-secondary" onClick={onCancel}>Cancel</button><button type="submit" className="btn-danger" disabled={busy}>Revoke {kind(device)}</button></>}>
     <label className="check">
-      <input type="checkbox" checked={rules.wipe_locked ? rules.wipe_default : wipe} disabled={rules.wipe_locked} onChange={e => setWipe(e.target.checked)} /><span>Also remove KyDrive files from this {kind(device)}{rules.wipe_locked && <small>Your administrator has set this.</small>}</span>
+      <input type="checkbox" checked={rules.wipe_locked ? rules.wipe_default : wipe} disabled={rules.wipe_locked} onChange={e => setWipe(e.target.checked)} /><span>Also remove {names.drive} files from this {kind(device)}{rules.wipe_locked && <small>Your administrator has set this.</small>}</span>
     </label>
-    <p>Files are removed the next time the {kind(device)} reaches KyDrive. One that stays offline for 30 days is never told, and removal is not guaranteed.{isPhone(device) ? '' : ' Edits that never uploaded are kept in an Unsynced folder.'}</p>
+    <p>Files are removed the next time the {kind(device)} reaches {names.drive}. One that stays offline for 30 days is never told, and removal is not guaranteed.{isPhone(device) ? '' : ' Edits that never uploaded are kept in an Unsynced folder.'}</p>
   </Dialog>;
 }
 
@@ -144,7 +145,7 @@ export function DevicePolicySettings() {
 
   return <section className="panel" aria-labelledby="computers-settings-heading">
     <div className="panel-header"><div><Laptop size={20} aria-hidden="true" /><h2 id="computers-settings-heading" className="panel-title" style={{ margin: 0 }}>Computers</h2></div></div>
-    <p className="panel-desc">When someone revokes a computer linked with the desktop app, KyDrive can tell it to remove its synced files. A computer offline for 30 days is never told.</p>
+    <p className="panel-desc">When someone revokes a computer linked with the desktop app, {names.drive} can tell it to remove its synced files. A computer offline for 30 days is never told.</p>
     {!rules ? (error ? <Alert>{error}</Alert> : <p className="hint">Loading…</p>) : <form onSubmit={save} className="form">
       <label className="check"><input type="checkbox" checked={rules.wipe_default} onChange={e => setRules({ ...rules, wipe_default: e.target.checked })} /> Remove files when a computer is revoked (default)</label>
       <label className="check"><input type="checkbox" checked={rules.wipe_locked} onChange={e => setRules({ ...rules, wipe_locked: e.target.checked })} /> Users cannot change this</label>

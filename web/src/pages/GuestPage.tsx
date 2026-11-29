@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { bytes, record } from './drive/client';
 import { ChevronRight, Download, FolderOpen, Upload } from 'lucide-react';
 import { FolderIcon, iconFor } from './drive/FileIcon';
+import { names } from '../brand';
 
 type Item = { kind: 'file' | 'folder'; id: string; name: string; size: number };
 type Listing = { name: string; kind: string; upload_only: boolean; path: Item[]; items: Item[] };
@@ -56,7 +57,7 @@ export function GuestPage() {
   const unlock = (e: FormEvent) => { e.preventDefault(); void load(folder, password); };
 
   return <main className="guest-page">
-    <div className="guest-brand"><img src="/app-icon.png" width={28} height={28} alt="" style={{ borderRadius: 8 }} />KyDrive</div>
+    <div className="guest-brand"><img src="/app-icon.png" width={28} height={28} alt="" style={{ borderRadius: 8 }} />{names.drive}</div>
     <header><h1 className="page-title">{view?.name ?? 'Shared with you'}</h1>{view && !view.upload_only && <p className="page-desc">Shared with you through a guest link.</p>}</header>
     {needPassword && <form onSubmit={unlock} className="panel form">
       <p>This link needs a password. Ask whoever sent it.</p>
@@ -82,6 +83,6 @@ export function GuestPage() {
       <input type="hidden" name="password" value={password} readOnly />
       <input type="hidden" name="file" ref={fileField} />
     </form>
-    <p className="guest-note">Shared through KyDrive. Only open files you expect.</p>
+    <p className="guest-note">Shared through {names.drive}. Only open files you expect.</p>
   </main>;
 }

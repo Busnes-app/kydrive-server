@@ -163,6 +163,26 @@ func TestBackupKeepBelowOneIsRefused(t *testing.T) {
 	}
 }
 
+// The operator line is false on a self-hosted install, so only an explicit setting turns it on.
+func TestOperatedByBusnesDefaultsOff(t *testing.T) {
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	cfg, err := config.LoadFromEnv()
+	if err != nil || cfg.Server.OperatedByBusnes {
+		t.Fatalf("default: operated=%v err=%v", cfg != nil && cfg.Server.OperatedByBusnes, err)
+	}
+	t.Setenv("KY_OPERATED_BY_BUSNES", "true")
+	if cfg, err = config.LoadFromEnv(); err != nil || !cfg.Server.OperatedByBusnes {
+		t.Fatalf("set: err=%v", err)
+	}
+	if cfg.Server.AppName != config.DefaultAppName || config.DefaultAppName != "KyDrive" {
+		t.Fatalf("capsule identity moved: %q", cfg.Server.AppName)
+	}
+	t.Setenv("KY_OPERATED_BY_BUSNES", "maybe")
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_OPERATED_BY_BUSNES") {
+		t.Fatalf("want KY_OPERATED_BY_BUSNES error, got %v", err)
+	}
+}
+
 func TestExcalidrawFontsDirMustExist(t *testing.T) {
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	dir := t.TempDir()

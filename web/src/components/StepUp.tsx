@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { change, HttpError } from '../pages/drive/client';
 import { Alert } from './Alert';
 import { Dialog } from './Dialog';
+import { names } from '../brand';
 
 type Ask = { method: 'password' | 'sso'; resolve: (ok: boolean) => void; beforeLeave?: () => void };
 
@@ -40,8 +41,8 @@ export function useStepUp(): [<T>(action: () => Promise<T>, beforeLeave?: () => 
       {error && <Alert>{error}</Alert>}
     </Dialog>
     : <Dialog title="Confirm it's you" onClose={() => done(false)}
-      footer={<><button type="button" className="btn-secondary" onClick={() => done(false)}>Cancel</button><button type="button" autoFocus onClick={toKyIdentity}>Continue to KyIdentity</button></>}>
-      <p>KyIdentity will ask you to sign in again, then bring you back here to finish.</p>
+      footer={<><button type="button" className="btn-secondary" onClick={() => done(false)}>Cancel</button><button type="button" autoFocus onClick={toKyIdentity}>Continue to {names.account}</button></>}>
+      <p>{names.account} will ask you to sign in again, then bring you back here to finish.</p>
     </Dialog>);
   return [guarded, node];
 }

@@ -134,7 +134,9 @@ describe('AppHeader licence footer', () => {
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByText('KyDrive')).toBeTruthy();
     expect(within(dialog).getByText('v1.2.3')).toBeTruthy();
-    expect(within(dialog).getByText('Developed by Busnes.app')).toBeTruthy();
+    // A self-hosted install is not operated by busnes.app LLC, so About says only this.
+    expect(within(dialog).getByText('Built on Ky Technologies.')).toBeTruthy();
+    expect(within(dialog).queryByText(/busnes\.app LLC/)).toBeNull();
     const text = (within(dialog).getByRole('textbox', { name: 'MIT License' }) as HTMLTextAreaElement).value;
     expect(text).toMatch(/^MIT License\n\nCopyright \(c\) \d{4} Busnes\.app/);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
@@ -223,6 +225,18 @@ describe('Login', () => {
     rerender(<Login appName="KyDrive" sso onSuccess={() => {}} />);
     expect(screen.getByRole('link', { name: 'Continue with single sign-on' }).getAttribute('href')).toBe('/api/sso/kysignon/login');
     expect(container.querySelector('.ky-auth-divider')).toBeTruthy();
+    vi.unstubAllGlobals();
+  });
+
+  it('ends with the brand line, naming busnes.app LLC only where it operates the install', () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+    const { container, rerender } = render(<Login appName="Zentri Drive" onSuccess={() => {}} />);
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Zentri Drive');
+    const legal = () => container.querySelector('.ky-auth-body > :last-child');
+    expect(legal()?.className).toBe('ky-auth-legal');
+    expect(legal()?.textContent).toBe('Built on Ky Technologies.');
+    rerender(<Login appName="Zentri Drive" operated onSuccess={() => {}} />);
+    expect(legal()?.textContent).toBe('Operated by busnes.app LLC and built on Ky Technologies.');
     vi.unstubAllGlobals();
   });
 });

@@ -3,15 +3,18 @@ import { Key, LogIn } from 'lucide-react';
 import { Alert } from '../components/Alert';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { brandLine } from '../brand';
 
 interface LoginProps {
   onSuccess: (user: any) => void;
   appName: string;
+  /** The install is operated by busnes.app LLC (KY_OPERATED_BY_BUSNES). */
+  operated?: boolean;
   /** Only a configured provider gets the divider and SSO button. */
   sso?: boolean;
 }
 
-export const Login: React.FC<LoginProps> = ({ onSuccess, appName, sso }) => {
+export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = false, sso }) => {
   const [username, setUsername] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [captchaToken, setCaptchaToken] = useState<string>('');
@@ -59,7 +62,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, sso }) => {
       <div className="ky-auth-body">
         <div className="ky-auth-brand">
           <img className="brand-mark" src="/app-icon.png" width={56} height={56} alt="" />
-          <h1>{appName || 'KyDrive'}</h1>
+          <h1>{appName}</h1>
           <p>Organization files and shared workspaces.</p>
         </div>
         <div className="ky-auth-card">
@@ -87,6 +90,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, sso }) => {
             </>}
           </form>
         </div>
+        <p className="ky-auth-legal">{brandLine(operated)}</p>
       </div>
     </main>
   );
