@@ -3,6 +3,7 @@ package drive_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -131,6 +132,46 @@ func TestRecoveryChainPastTheOldLimit(t *testing.T) {
 	for seq, v := range committed {
 		if filled[seq] != v {
 			t.Fatalf("fill of record %d: %q, want %q", seq, filled[seq], v)
+		}
+	}
+
+	// Real SQLite upgrades to 40 from 39 and from 38: the version dispatch, not a direct call,
+	// must add the columns and fill rows that existed before them, and era reads must work.
+	if cfg.Driver != "postgres" {
+		rollback := map[int][]string{
+			39: {`DROP INDEX drive_vault_recovery_keys`,
+				`ALTER TABLE drive_vault_recovery DROP COLUMN key_fingerprint`,
+				`ALTER TABLE drive_vault_recovery DROP COLUMN chain_bytes`},
+			38: {`DROP INDEX drive_vault_rooms_binding`,
+				`ALTER TABLE drive_vault_rooms DROP COLUMN history_bytes`,
+				`ALTER TABLE drive_vault_rooms DROP COLUMN history_pending`,
+				`ALTER TABLE drive_vault_rooms DROP COLUMN history_pending_at`,
+				`ALTER TABLE drive_vault_retired_rooms DROP COLUMN removed`},
+		}
+		for _, from := range []int{39, 38} {
+			steps := rollback[39]
+			if from == 38 {
+				steps = append(append([]string{}, steps...), rollback[38]...)
+			}
+			for _, q := range append(steps, fmt.Sprintf(`DELETE FROM drive_schema WHERE version>%d`, from)) {
+				if _, err := db.ExecContext(ctx, q); err != nil {
+					t.Fatal(from, q, err)
+				}
+			}
+			up, err := drive.OpenAt(ctx, db, testdb.Key, 40)
+			if err != nil {
+				t.Fatalf("upgrade from %d: %v", from, err)
+			}
+			upgraded := snapshot()
+			for seq, v := range committed {
+				if upgraded[seq] != v {
+					t.Fatalf("upgrade from %d, record %d: %q, want %q", from, seq, upgraded[seq], v)
+				}
+			}
+			got, _, err := up.VaultRecoveryHistory(ctx, "reader", "chainer", fresh.Fingerprint, 0)
+			if err != nil || len(got) != len(era) {
+				t.Fatalf("upgrade from %d: era read %d records, want %d (%v)", from, len(got), len(era), err)
+			}
 		}
 	}
 

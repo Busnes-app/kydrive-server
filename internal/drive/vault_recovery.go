@@ -27,7 +27,7 @@ ALTER TABLE drive_vault_recovery ADD COLUMN chain_bytes BIGINT NOT NULL DEFAULT 
 CREATE INDEX drive_vault_recovery_keys ON drive_vault_recovery(org_id,user_id,key_fingerprint,sequence);`
 
 // recoveryErasVersion is the schema version whose transaction fills those columns.
-const recoveryErasVersion = 39
+const recoveryErasVersion = 40
 
 const (
 	// MaxRecoveryChainBytes caps an account's stored chain: 4,105 rotations at the measured
