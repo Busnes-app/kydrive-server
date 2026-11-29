@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,7 +15,10 @@ import (
 )
 
 // removals records every removal as "<org>/<name>".
-type removals struct{ got []string }
+type removals struct {
+	got  []string
+	fail bool // every tree removal fails
+}
 
 type countingStore struct {
 	objects.Store
@@ -37,6 +41,9 @@ type countingTree struct {
 
 func (c countingTree) RemoveAll(ctx context.Context, name string) error {
 	c.r.got = append(c.r.got, c.org+"/"+name)
+	if c.r.fail {
+		return errors.New("removal refused")
+	}
 	return c.Tree.RemoveAll(ctx, name)
 }
 
@@ -112,6 +119,13 @@ func TestRemovalsStayInTheirOrg(t *testing.T) {
 		t.Fatal(err)
 	}
 	sameRemovals(t, "ExpireUploads", r, "org-a/"+x)
+	// A failed residue removal is reported, not lost.
+	r.fail = true
+	aged(t, filepath.Join(dirs["org-b"], y), true)
+	if _, err := d.Drive().ExpireUploads(ctx, tree); err == nil {
+		t.Fatal("ExpireUploads hid a failed residue removal")
+	}
+	r.fail = false
 
 	// A cancelled upload's staging goes in its session's org only.
 	o := poolOrgs(t)

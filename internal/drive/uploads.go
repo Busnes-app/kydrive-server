@@ -471,7 +471,7 @@ func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, e
 	}
 	cutoff := time.Now().Add(-time.Hour)
 	// Residue is removed in the org it was listed in.
-	errs = append(errs, objects.EachTree(ctx, staging, func(staging objects.Tree) error {
+	err := objects.EachTree(ctx, staging, func(staging objects.Tree) error {
 		return staging.List(ctx, func(name string, modified time.Time) error {
 			if modified.After(cutoff) {
 				return nil
@@ -484,6 +484,7 @@ func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, e
 			errs = append(errs, staging.RemoveAll(ctx, name))
 			return nil
 		})
-	}))
+	})
+	errs = append(errs, err) // after the callbacks' own appends
 	return count, errors.Join(errs...)
 }

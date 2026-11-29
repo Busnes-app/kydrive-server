@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -101,6 +102,14 @@ func TestHostedVaultFitsTheOrgPool(t *testing.T) {
 	noErr(t, "within the grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
 	o.exec(t, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0 WHERE id='org-a'`)
 	wantQuota(t, "no grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
+	// Its trash still ages out under the drive-wide trash age.
+	file := uuid.NewString()
+	o.exec(t, `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement) VALUES('org-a',?,?,'trashed',?,'{}')`, id, file, time.Now().Add(-48*time.Hour).Unix())
+	_, err := o.d.ApplyVaultRetention(o.ctx, time.Now(), 1)
+	noErr(t, "vault retention", err)
+	if o.str(t, `SELECT state FROM drive_vault_file_states WHERE file_id=?`, file) != "purged" {
+		t.Fatal("a trashed file of a vault without a workspace never expires")
+	}
 }
 
 // F9, single-tenant: a vault whose charged My files is gone moves to its strongest remaining
