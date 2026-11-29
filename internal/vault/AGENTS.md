@@ -22,6 +22,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   The server's file size limit applies on top of that.
 - Deletion statements (`vault.Deletion`) sign trash, restore and purge under their own domain
   with a single-use nonce. A purge of revision 0 covers the whole file.
+- A `vault.Deletion` with a `kind` is a tree statement (S2): it also signs `create` and
+  `move` with a parent, sealed name and tag, and chains by `sequence` and `previous`
+  (`Hash`). Its tree fields are `omitempty`, so S1 statements keep their signed bytes.
 
 - Recovery records (`recovery.go`) chain per account. Each is signed under separate domains by
   its account key and recovery key, and after registration by the previous recovery key. A

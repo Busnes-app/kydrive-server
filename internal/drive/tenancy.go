@@ -201,6 +201,13 @@ func activePrincipal(user string) string {
 	return `EXISTS(SELECT 1 FROM users apu JOIN drive_orgs apo ON apo.id=apu.org_id WHERE apu.id=` + user + ` AND apu.status='active' AND ` + orgServing("apo") + `)`
 }
 
+// orgRetains is true while the org of row $W (any org-owned alias) is served: active, enabled
+// and fresh (orgServing). Retention and deleted-workspace purges touch nothing else, so they
+// pause for a suspended org (tenancy D11).
+func orgRetains(w string) string {
+	return `EXISTS(SELECT 1 FROM drive_orgs ro WHERE ro.id=` + w + `.org_id AND ` + orgServing("ro") + `)`
+}
+
 // OrgsFreshUntil is the server_settings key holding the unix time until which the last
 // successful org poll is trusted (OrgsMaxAge after it).
 const OrgsFreshUntil = "orgs_fresh_until"
@@ -293,6 +300,15 @@ func (s *Store) singleTenant() error {
 
 // Multi reports whether the store is multi-tenant.
 func (s *Store) Multi() bool { return s.tenancy.Mode == TenancyMulti }
+
+// LocalOrg is the org of locally created accounts (the bootstrap and init-admin
+// administrators): the staff org on a multi-tenant store, else the default org.
+func (s *Store) LocalOrg() string {
+	if s.Multi() {
+		return s.tenancy.StaffOrg
+	}
+	return DefaultOrg
+}
 
 // Staff reports whether user may hold role='admin': always on a single-tenant store, only
 // in the staff org on a multi-tenant one.

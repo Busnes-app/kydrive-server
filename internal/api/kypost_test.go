@@ -161,10 +161,7 @@ func TestKyPostSignedRefusals(t *testing.T) {
 	w := newKyPostWorld(t, "kyidentity")
 	routes := map[string]string{
 		"/api/suite/kypost/upload-tickets": "kypost.drive.ticket",
-		"/api/suite/kypost/links":          "kypost.drive.link",
 		"/api/suite/kypost/status":         "kypost.drive.status",
-		"/api/suite/kypost/fetch":          "kypost.drive.fetch",
-		"/api/suite/kypost/view-tickets":   "kypost.drive.view",
 	}
 	alice := map[string]any{"sub": "sub-alice", "issuer": kypostIssuer, "name": "a.txt", "size": 1, "file_id": "x", "max_bytes": 10}
 	for path, event := range routes {
@@ -232,7 +229,6 @@ func TestKyPostSwitch(t *testing.T) {
 		path := w.uploadURL("sub-alice", "a.txt", 1)
 		w.setSwitch("alice", false)
 		code(t, w.ticket("sub-alice", "a.txt", 1), 409, "sharing_off")
-		code(t, w.signed("/api/suite/kypost/links", "kypost.drive.link", "", map[string]any{"sub": "sub-alice", "issuer": kypostIssuer, "file_id": "x"}, kypostSecret), 409, "sharing_off")
 		code(t, w.put(path, "", "", "x"), 409, "sharing_off")
 		if got := status(); got["enabled"] != false || got["free_bytes"] != float64(0) {
 			t.Errorf("%s off: %v", source, got)
@@ -371,47 +367,6 @@ func TestKyPostCORSIsTheTicketRouteOnly(t *testing.T) {
 	}
 }
 
-func TestKyPostLink(t *testing.T) {
-	w := newKyPostWorld(t, "kyidentity")
-	rec := w.put(w.uploadURL("sub-alice", "a.txt", 1), "", "", "a")
-	var saved struct {
-		FileID string `json:"file_id"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &saved)
-	link := func(sub, file string, days any) *httptest.ResponseRecorder {
-		body := map[string]any{"sub": sub, "issuer": kypostIssuer, "file_id": file}
-		if days != nil {
-			body["days"] = days
-		}
-		return w.signed("/api/suite/kypost/links", "kypost.drive.link", "", body, kypostSecret)
-	}
-	for days, want := range map[any]time.Duration{nil: 30 * 24 * time.Hour, 1: 24 * time.Hour, 7: 7 * 24 * time.Hour, 30: 30 * 24 * time.Hour} {
-		rec := link("sub-alice", saved.FileID, days)
-		var out struct{ URL, Expires string }
-		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || !strings.HasPrefix(out.URL, "https://drive.example/l/#") {
-			t.Fatalf("link %v: %d %s", days, rec.Code, rec.Body.String())
-		}
-		exp, err := time.Parse(time.RFC3339, out.Expires)
-		if err != nil || exp.Sub(time.Now().Add(want)).Abs() > time.Minute {
-			t.Errorf("days %v: expires %q", days, out.Expires)
-		}
-	}
-	if rec := link("sub-alice", saved.FileID, 0); rec.Code != 201 || !strings.Contains(rec.Body.String(), `"expires":null`) {
-		t.Errorf("no expiry: %d %s", rec.Code, rec.Body.String())
-	}
-	code(t, link("sub-alice", saved.FileID, 2), 400, "bad_body")
-	code(t, link("sub-alice", "", nil), 400, "bad_body")
-	code(t, link("sub-bob", saved.FileID, nil), 404, "not_found") // not Bob's
-	code(t, link("sub-alice", "no-such-file", nil), 404, "not_found")
-	// A file Alice owns outside Mail attachments is not KyPost's to share.
-	home, err := w.st.Drive().EnsurePersonalWorkspace(context.Background(), "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := uploadSmall(t, w, "alice", home)
-	code(t, link("sub-alice", f, nil), 404, "not_found")
-}
-
 func uploadSmall(t *testing.T, w *kypostWorld, user, workspace string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -436,7 +391,7 @@ func TestKyPostSettingsAndAdminStatus(t *testing.T) {
 	get := func() string {
 		return strings.TrimSpace(do(t, w.srv, http.MethodGet, "/api/drive/kypost", carol).Body.String())
 	}
-	if got := get(); got != `{"enabled":false,"guest_links":false,"guest_policy":false,"paired":true}` {
+	if got := get(); got != `{"enabled":false,"paired":true}` {
 		t.Errorf("environment default: %s", got)
 	}
 	req := httptest.NewRequest(http.MethodPut, "/api/drive/kypost", strings.NewReader(`{"enabled":true}`))
@@ -445,7 +400,7 @@ func TestKyPostSettingsAndAdminStatus(t *testing.T) {
 	api.SignCSRFForTest(w.srv, req)
 	rec := httptest.NewRecorder()
 	w.srv.ServeHTTP(rec, req)
-	if rec.Code != 200 || get() != `{"enabled":true,"guest_links":false,"guest_policy":false,"paired":true}` {
+	if rec.Code != 200 || get() != `{"enabled":true,"paired":true}` {
 		t.Errorf("set: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := do(t, w.srv, http.MethodGet, "/api/settings/kypost", carol); rec.Code != 403 {
@@ -458,7 +413,7 @@ func TestKyPostSettingsAndAdminStatus(t *testing.T) {
 		t.Errorf("admin status: %d %s", rec.Code, rec.Body.String())
 	}
 	api.SetKyPostForTest(w.srv, "", nil, "")
-	if got := get(); got != `{"enabled":false,"guest_links":false,"guest_policy":false,"paired":false}` {
+	if got := get(); got != `{"enabled":false,"paired":false}` {
 		t.Errorf("unpaired: %s", got)
 	}
 }

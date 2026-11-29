@@ -10,4 +10,4 @@ Configure the HTTPS origin, a durable session secret and the documented KyIdenti
 
 Use the audited `set-directory-role` operator command documented in the product reference to grant the installation owner's exact directory subject application administrator access. This is separate from SCIM provisioning. Verify administrator access before retiring any recovery login.
 
-Create or select a workspace, grant the appropriate directory group access, then test upload and download with an everyday member. Configure Euro-Office separately before testing document editing.
+Create or select a workspace, grant the appropriate directory group access, then test upload and download with an everyday member.

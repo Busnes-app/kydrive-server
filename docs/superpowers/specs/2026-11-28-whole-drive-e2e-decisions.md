@@ -25,7 +25,7 @@ below them is kept as the record of what was weighed.
 | 6 | Shares, links, guests, KyPost | **Groups A:** a manager's client expands a group into its members. **Guest links A:** the link key sits in the URL fragment. **Organisation links are dropped.** **KyPost A:** a drop box only the owner can open; **viewing copies are dropped.** |
 | 7 | Backup and restore | **7B**, with N between 1 and 5 minutes: clients export automatically, and a restore returns each document to its last export. N is set by a test, which is a gate (below). |
 | 8 | Malware scanning | **8A.** No server-side scanning is promised. The device's OS scanner covers downloads. |
-| 9 | Dedup and quota | **9A.** The workspace quota counts ciphertext, CryptPad history included. Dedup across vaults is lost. **Built:** ciphertext in #218; history in drive schema 38 (`docs/VAULT-INTEGRATION.md`). |
+| 9 | Dedup and quota | **9A.** The workspace quota counts ciphertext, CryptPad history included. Dedup across vaults is lost. **Built:** ciphertext in #218; history in drive schema 39 (`docs/VAULT-INTEGRATION.md`). |
 | 10 | Euro-Office | **Removed (10a yes).** Other formats are **converted on import, on the client** (below). PDF stays view-only on the device. |
 | 11 | Vault caps | **11A.** Ciphertext uses the resumable upload path. The ordinary 10 GiB file limit, quota, trash and retention rules apply. |
 | 12 | Key recovery | **12A + 12C** on the hosted service: a recovery key shown once, and members re-adding a user's new key to shared vaults. **No passphrase copy (12B rejected).** Escrow exists only on Enterprise deployments, as the **Key Steward** (12D, renamed). |
@@ -80,7 +80,7 @@ below them is kept as the record of what was weighed.
 
   > **Amended 29 Nov (owner).** This replaces the 28 Nov rule that the web app can open
   > encrypted files only when the extension is installed. The extension is now Zentri Guard,
-  > designed in `Busnes-app/zentri-guard` `docs/specs/2026-11-29-guard-design.md`. Why: making
+  > designed in `Busnes-app/kyverify` `docs/specs/2026-11-29-kyverify-design.md`. Why: making
   > it mandatory for everyone causes churn. The same change is made to the web trust decision
   > in the KyIdentity Key Steward design.
 
@@ -424,7 +424,7 @@ good.
 
 **Built (29 Nov).** Vault ciphertext counts toward the workspace quota (#218). CryptPad room
 history counts too: the gateway measures each room on the relay and reports it, signed, and
-a purge releases the bytes and deletes the history on the relay (drive schema 38,
+a purge releases the bytes and deletes the history on the relay (drive schema 39,
 `docs/VAULT-INTEGRATION.md`). Files uploaded to CryptPad's own blob store are not counted:
 the gateway refuses CryptPad uploads, so the relay stores no client blobs.
 

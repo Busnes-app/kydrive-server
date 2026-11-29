@@ -71,8 +71,13 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	if current != r.Number-1 {
 		return vault.ErrConflict
 	}
-	// A trashed or purged file takes no new version until it is restored.
-	if state, _, err := vaultFileState(ctx, q, r.Org, r.Vault, r.File); err != nil || state != vaultLive {
+	// A trashed or purged file, or one inside a trashed folder, takes no new version until it
+	// is restored. A folder takes none.
+	item, _, err := vaultItemRow(ctx, q, r.Org, r.Vault, r.File)
+	if err != nil || item.state != vaultLive || item.kind == vault.FolderItem {
+		return cmp.Or(err, vault.ErrConflict)
+	}
+	if live, _, err := vaultPath(ctx, q, r.Org, r.Vault, item.parent, r.File); err != nil || !live {
 		return cmp.Or(err, vault.ErrConflict)
 	}
 	var active string
@@ -235,6 +240,9 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	if err != nil {
 		return err
 	}
+	if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, "version", manifest); err != nil {
+		return err
+	}
 	return event(WithOrg(ctx, r.Org), tx, user, "vault.version_published", r.File)
 }
 
@@ -250,7 +258,11 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 		return "", err
 	}
 	if ws.String != "" {
-		return ws.String, nil
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_workspaces WHERE id=? AND org_id=?`, ws.String, org).Scan(&n); err != nil || n == 1 {
+			return ws.String, err
+		}
+		return rehomeVault(ctx, tx, org, id, "") // F9: its My files went with its owner
 	}
 	var data []byte
 	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
@@ -263,6 +275,9 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
 		ws.String, err = ensurePersonal(ctx, tx, genesis.Signer)
+		if errors.Is(err, ErrDenied) {
+			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
+		}
 	}
 	if err != nil {
 		return "", err
@@ -274,6 +289,16 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 // vaultFits charges extra ciphertext bytes to the vault's workspace quota (single-tenant) or
 // its org's storage pool (multi-tenant), exactly as an ordinary file version.
 func vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64) error {
+	var multi bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+multiTenantSQL).Scan(&multi); err != nil {
+		return err
+	}
+	if multi { // F9: the org pool, by org_id, whoever founded the vault
+		if extra <= 0 {
+			return nil
+		}
+		return poolFits(ctx, tx, org, extra)
+	}
 	ws, err := vaultWorkspace(ctx, tx, org, id)
 	if err != nil {
 		return err

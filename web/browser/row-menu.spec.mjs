@@ -24,14 +24,14 @@ test('row menu: keyboard, focus return through a dialog, stays in the window, ad
   expect((await page.request.post('/api/drive/personal-workspace', { headers, data: {} })).ok()).toBe(true);
   const mine = (await (await page.request.get('/api/drive/workspaces')).json()).find(w => w.kind === 'personal');
   const name = `menu ${testInfo.project.name.replace(/\W/g, '')}`;
-  expect((await page.request.post(`/api/drive/workspaces/${mine.id}/documents`, { headers, data: { name, kind: 'markdown', parent: '' } })).ok()).toBe(true);
+  expect((await page.request.post(`/api/drive/workspaces/${mine.id}/documents`, { headers, data: { name, kind: 'whiteboard', parent: '' } })).ok()).toBe(true);
   await page.goto('/');
 
-  const trigger = page.getByRole('button', { name: `Actions for ${name}.md` });
+  const trigger = page.getByRole('button', { name: `Actions for ${name}.excalidraw` });
   const styles = await page.locator('style').count();
   await trigger.focus();
   await page.keyboard.press('Enter');
-  const menu = page.getByRole('menu', { name: `Actions for ${name}.md` });
+  const menu = page.getByRole('menu', { name: `Actions for ${name}.excalidraw` });
   await expect(menu).toBeVisible();
   const items = menu.getByRole('menuitem');
   await expect(items.first()).toBeFocused();

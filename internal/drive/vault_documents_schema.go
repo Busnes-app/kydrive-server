@@ -77,7 +77,29 @@ CREATE TABLE drive_vault_nonces (
 );
 `
 
-// Schema 38 (decision 9A): the stored bytes of each room's CryptPad history, as the gateway
+// Schema 38 (S2, the encrypted tree): drive_vault_file_states becomes the vault's item table.
+// A placed item has a kind, a parent folder ("" is the root), its keyed name tag and the
+// member-signed create or move behind them (placement); rows from S1 have no kind. Live names
+// are unique per parent. drive_vaults keeps the tree chain's head and the feed's cursor, and
+// drive_vault_feed holds every tree statement and version manifest in commit order.
+const vaultTreeSchema = `
+ALTER TABLE drive_vault_file_states ADD COLUMN kind TEXT CHECK(kind IN ('file','folder'));
+ALTER TABLE drive_vault_file_states ADD COLUMN parent TEXT;
+ALTER TABLE drive_vault_file_states ADD COLUMN tag TEXT;
+ALTER TABLE drive_vault_file_states ADD COLUMN placement TEXT;
+CREATE UNIQUE INDEX drive_vault_live_names ON drive_vault_file_states(org_id,vault_id,parent,tag) WHERE state='live' AND tag IS NOT NULL;
+CREATE INDEX drive_vault_items_parent ON drive_vault_file_states(org_id,vault_id,parent);
+ALTER TABLE drive_vaults ADD COLUMN tree_sequence BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_vaults ADD COLUMN tree_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_vaults ADD COLUMN feed_sequence BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE drive_vault_feed (
+ org_id TEXT NOT NULL, vault_id TEXT NOT NULL, seq BIGINT NOT NULL CHECK(seq>0), body TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('op','version')), PRIMARY KEY(org_id,vault_id,seq),
+ FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
+);
+`
+
+// Schema 39 (decision 9A): the stored bytes of each room's CryptPad history, as the gateway
 // last measured them on the relay, the bytes admitted since and when, and whether the relay
 // has deleted a retired room.
 const vaultHistorySchema = `

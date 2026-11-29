@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
-import { ArrowLeft, ChevronRight, Copy, Download, ExternalLink, FolderInput, Mail, FolderOpen, FolderPlus, FolderUp, History, PenLine, RefreshCw, RotateCcw, Share2, Trash2, Upload, X } from 'lucide-react';
-import { HttpError, bytes, breadcrumb, change, ownFilesRefused, editorURL, file, folder, hasEditor, opensInEditor, grant, group, list, record, remove, response, version, workspace } from './drive/client';
+import { ArrowLeft, ChevronRight, Copy, Download, ExternalLink, FolderInput, FolderOpen, FolderPlus, FolderUp, History, PenLine, RefreshCw, RotateCcw, Share2, Trash2, Upload, X } from 'lucide-react';
+import { HttpError, bytes, breadcrumb, change, ownFilesRefused, editorURL, file, folder, hasEditor, grant, group, list, record, remove, response, version, workspace } from './drive/client';
 import { WorkspaceAdmin } from './drive/WorkspaceAdmin';
 import { MoveDialog } from './drive/MoveDialog';
 import { ShareDialog } from './drive/ShareDialog';
-import { EmailLink, kypostOrigin } from './drive/EmailLink';
-import type { SuiteApp } from '../components/AppHeader';
 import { FileIcon, FolderIcon, iconFor } from './drive/FileIcon';
 import { Versions } from './drive/Versions';
 import { UploadList, useUploads } from './drive/Uploads';
@@ -24,9 +22,9 @@ import { When } from '../components/When';
 
 export type { Workspace } from './drive/client';
 
-export type DocumentKind = 'document' | 'spreadsheet' | 'presentation' | 'markdown' | 'rtf' | 'whiteboard';
-export const extensions: Record<DocumentKind, string> = { document: 'docx', spreadsheet: 'xlsx', presentation: 'pptx', markdown: 'md', rtf: 'rtf', whiteboard: 'excalidraw' };
-export const documentKinds: [DocumentKind, string][] = [['document', 'New document'], ['spreadsheet', 'New spreadsheet'], ['presentation', 'New presentation'], ['markdown', 'New markdown'], ['rtf', 'New rich text'], ['whiteboard', 'New whiteboard']];
+export type DocumentKind = 'whiteboard';
+export const extensions: Record<DocumentKind, string> = { whiteboard: 'excalidraw' };
+export const documentKinds: [DocumentKind, string][] = [['whiteboard', 'New whiteboard']];
 
 // trashNotice tells what happens to trash. A workspace's trash_days of 0 follows the drive-wide
 // setting (default 90 days), which only administrators can read, so it never promises forever.
@@ -67,7 +65,7 @@ export async function setTrashBatch(workspace: string, folders: Folder[], files:
   for (const f of files) await put('files', f.id, { revision: f.revision });
 }
 
-export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, apps = [] }: { apps?: SuiteApp[]; admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean }) {
+export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean }) {
   const fileTarget = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [newDocument, setNewDocument] = useState<{ kind: DocumentKind; name: string } | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -91,8 +89,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   const [history, setHistory] = useState<{ file: DriveFile; versions: Version[] } | null>(null);
   const [dialog, setDialog] = useState<{ mode: Mode; item: Item } | null>(null);
   const [sharing, setSharing] = useState<{ kind: 'file' | 'folder'; id: string; name: string } | null>(null);
-  const [emailing, setEmailing] = useState<DriveFile | null>(null);
-  const mailOrigin = kypostOrigin(apps);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: Choice) => void } | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -186,7 +182,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     ...(hasEditor(f.name) ? [{ label: 'Open editor', icon: <ExternalLink size={16} />, href: editorURL(f), newTab: openInNewTab }] : []),
     { label: 'Download', icon: <Download size={16} />, href: `/api/drive/files/${f.id}/download` },
     ...(canShare ? [{ label: 'Share', icon: <Share2 size={16} />, onSelect: () => setSharing({ kind: 'file', id: f.id, name: f.name }) }] : []),
-    ...(canShare && mailOrigin ? [{ label: 'Email a link', icon: <Mail size={16} />, onSelect: () => setEmailing(f) }] : []),
     'separator',
     ...(canEdit ? [{ label: 'Rename', icon: <PenLine size={16} />, onSelect: () => setDialog({ mode: 'rename', item: { kind: 'file', file: f } }) },
       { label: 'Move', icon: <FolderInput size={16} />, onSelect: () => setDialog({ mode: 'move', item: { kind: 'file', file: f } }) }] : []),
@@ -265,7 +260,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         </tr>; })}
         {visibleFiles.map(f => { const key = keyOf('file', f.id); return <tr key={key} className={picked.has(key) ? 'is-selected' : undefined}>
           {selectable && <td className="col-select"><input type="checkbox" aria-label={`Select ${f.name}`} checked={picked.has(key)} onChange={e => toggle(key, e.target.checked)} /></td>}
-          <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{f.trashed ? <span className="drive-file-name">{f.name}</span> : opensInEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...fileTarget}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{f.modified && <><When value={f.modified} relativeOnly /> · </>}{bytes(f.size)}</span></span></span></td>
+          <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{f.trashed ? <span className="drive-file-name">{f.name}</span> : hasEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...fileTarget}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{f.modified && <><When value={f.modified} relativeOnly /> · </>}{bytes(f.size)}</span></span></span></td>
           <td className="col-modified">{f.modified ? <When value={f.modified} relativeOnly /> : '—'}</td><td className="num">{bytes(f.size)}</td>
           <td className="col-actions">{f.trashed ? <div className="button-row">{restoreButton(() => void run(() => change(`/api/drive/files/${f.id}/trash`, 'PUT', { revision: f.revision, trashed: false })))}{purgeButton(() => void purge(`/api/drive/files/${f.id}`, f.name))}</div>
             : <Menu className="row-menu" label={`Actions for ${f.name}`} items={fileActions(f)} />}</td>
@@ -396,7 +391,6 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       {clash.names.length > 1 && <ul className="drive-conflict-list" aria-label="Files that already exist">{clash.names.map((n, i) => <li key={i}>{n}</li>)}</ul>}
     </Dialog>}
     {dialog && current && <MoveDialog {...dialog} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
-    {emailing && <EmailLink file={emailing} origin={mailOrigin} onClose={() => setEmailing(null)} />}
     {sharing && <ShareDialog {...sharing} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
     {history && <Versions file={history.file} versions={history.versions} busy={busy} canRestore={canEdit && !history.file.trashed} canDelete={canPurge}
       onClose={() => setHistory(null)}

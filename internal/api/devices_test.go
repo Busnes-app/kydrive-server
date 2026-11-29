@@ -235,12 +235,9 @@ func TestDeviceToken(t *testing.T) {
 
 }
 
-// A device token syncs files; it never opens an editor session or creates a share or link, so
-// revoking it leaves nothing that still works.
+// A device token syncs files; it never creates a share or link, so revoking it leaves nothing
+// that still works.
 func TestDeviceTokenCreatesNoAccess(t *testing.T) {
-	t.Setenv("KYDRIVE_EDITOR_URL", "http://editor.test")
-	t.Setenv("KYDRIVE_EDITOR_DRIVE_URL", "http://drive.test")
-	t.Setenv("KYDRIVE_EDITOR_SECRET", strings.Repeat("s", 32))
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	admin := loginAs(t, srv, st, "accadmin", "admin")
@@ -273,15 +270,12 @@ func TestDeviceTokenCreatesNoAccess(t *testing.T) {
 		t.Fatalf("upload body %s", up.Body.String())
 	}
 	files := "/api/drive/files/" + f.ID
-	expect(send(t, srv, "POST", files+"/editor", "", nil, token), 403, "device editor session")
 	expect(send(t, srv, "PUT", files+"/shares", `{"principal_kind":"group","principal_id":"accgroup","role":"reader"}`, nil, token), 403, "device share")
-	expect(send(t, srv, "POST", files+"/links", `{"role":"reader","expires":0}`, nil, token), 403, "device org link")
 	expect(send(t, srv, "POST", files+"/guest-links", `{"days":7}`, nil, token), 403, "device guest link")
 	expect(send(t, srv, "PUT", "/api/drive/workspaces/"+w.ID+"/sharing", `{"editors_share":true}`, nil, token), 403, "device editors_share")
 	expect(send(t, srv, "PUT", "/api/drive/workspaces/"+w.ID+"/grants/accgroup", `{"role":"manager"}`, nil, token), 403, "device grant change")
 
 	// The same requests from the user's session succeed, so the device is what is refused.
-	expect(send(t, srv, "POST", files+"/editor", "", user, ""), 200, "session editor session")
 	expect(send(t, srv, "POST", files+"/guest-links", `{"days":7}`, user, ""), 201, "session guest link")
 }
 

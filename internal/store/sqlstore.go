@@ -109,15 +109,6 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0,report_due=1`); err != nil {
 			return err
 		}
-		// A new opener must not reuse a document key held by an editor from before restoration.
-		// A random positive 56-bit epoch also separates repeated restores of the same capsule.
-		epoch, err := strconv.ParseInt(crypto.RandomHex(7), 16, 64)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_files SET editor_epoch=?`, epoch+1); err != nil {
-			return err
-		}
 		// A restored copy must not deposit over the history of the server still in service: scheduled
 		// deposits stay off (a stored 0 overrides KY_BACKUP_DEPOSIT_INTERVAL) until an admin turns them on.
 		now := time.Now().UTC()
@@ -256,6 +247,45 @@ func caseVariantTaken(ctx context.Context, q interface {
 }
 
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
+	return u.insertUser(ctx, u.store.db, user)
+}
+
+// bootstrapLock serializes CreateFirstUser across PostgreSQL replicas.
+const bootstrapLock = `SELECT pg_advisory_xact_lock(hashtext('kydrive bootstrap admin'))`
+
+func (u *userStore) CreateFirstUser(ctx context.Context, user *User) (created bool, err error) {
+	err = qmark.Retry(ctx, func() error {
+		created = false
+		// READ COMMITTED: the count after the lock must see a replica's commit made while this one waited.
+		tx, err := u.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if u.store.driver == "postgres" {
+			if _, err = tx.ExecContext(ctx, bootstrapLock); err != nil {
+				return err
+			}
+		}
+		var n int
+		if err = tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM users").Scan(&n); err != nil || n > 0 {
+			return err
+		}
+		if err = u.insertUser(ctx, tx, user); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		created = true // only once committed: the caller keeps the password file only then
+		return nil
+	})
+	return created, err
+}
+
+func (u *userStore) insertUser(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, user *User) error {
 	now := time.Now().UTC()
 	if user.CreatedAt.IsZero() {
 		user.CreatedAt = now
@@ -267,25 +297,26 @@ func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 		user.RecoveryCodesHash = "[]"
 	}
 
+	// A local account belongs to the staff org on a multi-tenant drive (LocalOrg).
 	q := u.store.rebind(`
 INSERT INTO users (
     id, username, email, display_name, password_hash, role, status,
     sso_provider, sso_subject, totp_secret_enc, totp_enabled,
     recovery_codes_hash, must_change_password,
-    created_at, updated_at, last_login_at
-) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ` + caseVariantFree)
+    created_at, updated_at, last_login_at, org_id
+) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ` + caseVariantFree)
 
 	var lastLogin sql.NullTime
 	if user.LastLoginAt != nil {
 		lastLogin = sql.NullTime{Time: *user.LastLoginAt, Valid: true}
 	}
 
-	res, err := u.store.db.ExecContext(ctx, q,
+	res, err := db.ExecContext(ctx, q,
 		user.ID, user.Username, user.Email, user.DisplayName, user.PasswordHash,
 		user.Role, user.Status, user.SSOProvider, user.SSOSubject,
 		user.TOTPSecretEnc, user.TOTPEnabled, user.RecoveryCodesHash,
 		user.MustChangePassword,
-		user.CreatedAt, user.UpdatedAt, lastLogin,
+		user.CreatedAt, user.UpdatedAt, lastLogin, u.store.drive.LocalOrg(),
 		user.Username, user.ID, user.ID, user.Username,
 	)
 	if err != nil {
@@ -525,9 +556,6 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 		if err := u.directoryRowMissing(ctx, tx, res, id, revision); err != nil {
 			return err
 		}
-		if err := u.store.drive.RevokeUserEditors(ctx, tx, id); err != nil {
-			return err
-		}
 		return tx.Commit()
 	})
 }
@@ -659,7 +687,7 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 		if rows, err := res.RowsAffected(); err != nil || rows == 0 {
 			return cmp.Or(err, ErrNotFound)
 		}
-		return u.store.drive.RevokeUserEditors(ctx, tx, id)
+		return nil
 	})
 }
 
@@ -812,8 +840,7 @@ func (s *SQLStore) inTx(ctx context.Context, apply func(*sql.Tx) error) error {
 	})
 }
 
-// revokeGrants ends every credential-derived grant of an account: sessions, MFA challenges
-// and editor sessions.
+// revokeGrants ends every credential-derived grant of an account: sessions and MFA challenges.
 
 func (s *SQLStore) revokeGrants(ctx context.Context, tx *sql.Tx, userID string) error {
 	for _, table := range []string{"sessions", "mfa_challenges"} {
@@ -821,7 +848,7 @@ func (s *SQLStore) revokeGrants(ctx context.Context, tx *sql.Tx, userID string) 
 			return err
 		}
 	}
-	return s.drive.RevokeUserEditors(ctx, tx, userID)
+	return nil
 }
 
 func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expectedPasswordHash string, mfaEnabled bool) error {
@@ -879,17 +906,13 @@ func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fence
 		return 0, err
 	}
 	if org == "" {
-		return 0, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
-			return s.store.drive.RevokeSSOEditors(ctx, tx, sid, "")
-		}, `sso_sid = ?`, sid)
+		return 0, s.deleteSessions(ctx, token, `sso_sid = ?`, sid)
 	}
 	var other int
 	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.sso_sid = ? AND u.org_id <> ?`), sid, org).Scan(&other); err != nil {
 		return 0, err
 	}
-	return other, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
-		return s.store.drive.RevokeSSOEditors(ctx, tx, sid, org)
-	}, `sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, sid, org)
+	return other, s.deleteSessions(ctx, token, `sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, sid, org)
 }
 
 // spendLogoutToken records token's jti until it expires, or answers ErrLogoutTokenSpent.
@@ -928,67 +951,17 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 		return err
 	}
 	subjectUsers := `SELECT u.id FROM users u, sso_subject_logouts f WHERE f.provider = ? AND f.subject = ? AND ` + ssoSubjectUser
-	return s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, s.store.rebind(subjectUsers), provider, subject)
-		if err != nil {
-			return err
-		}
-		var users []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			users = append(users, id)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return err
-		}
-		for _, id := range users {
-			if err := s.store.drive.RevokeUserEditorsBefore(ctx, tx, id, cutoff); err != nil {
-				return err
-			}
-		}
-		return nil
-	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
+	return s.deleteSessions(ctx, token, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-// deleteSessions spends token and deletes the sessions matching where and, in the same
-// transaction, the editor sessions of their accounts. revokeLogin also revokes, in that
-// transaction, the editor sessions bound to the logged-out login, which outlive its expired
-// browser sessions.
-
-func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, revokeLogin func(*sql.Tx) error, where string, args ...any) error {
+// deleteSessions spends token and deletes the sessions matching where, in one transaction.
+func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, where string, args ...any) error {
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
-		if err := revokeLogin(tx); err != nil {
-			return err
-		}
-		rows, err := tx.QueryContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where+` RETURNING user_id`), args...)
-		if err != nil {
-			return err
-		}
-		users := map[string]bool{}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			users[id] = true
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return err
-		}
-		for id := range users {
-			if err := s.store.drive.RevokeUserEditors(ctx, tx, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		_, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...)
+		return err
 	})
 }
 
@@ -1098,32 +1071,14 @@ func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) erro
 	return err
 }
 
-// EndSession is sign-out: it deletes the session and revokes the account's editor sessions.
-
+// EndSession is sign-out: it deletes the session.
 func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
-	return s.store.inTx(ctx, func(tx *sql.Tx) error {
-		var userID string
-		err := tx.QueryRowContext(ctx, s.store.rebind("SELECT user_id FROM sessions WHERE token_hash = ?"), tokenHash).Scan(&userID)
-		if errorsIs(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE token_hash = ?"), tokenHash); err != nil {
-			return err
-		}
-		return s.store.drive.RevokeUserEditors(ctx, tx, userID)
-	})
+	return s.DeleteSession(ctx, tokenHash)
 }
 
 func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) error {
-	return s.store.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE user_id = ?"), userID); err != nil {
-			return err
-		}
-		return s.store.drive.RevokeUserEditors(ctx, tx, userID)
-	})
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE user_id = ?"), userID)
+	return err
 }
 
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {

@@ -44,6 +44,7 @@ type uploadVault struct {
 	receipts          []vault.Receipt
 	cp                vault.Checkpoint
 	mgrPrint, edPrint string
+	tree              vault.TreeHead
 }
 
 func newUploadVault(t *testing.T) *uploadVault {
@@ -453,18 +454,49 @@ func (v *uploadVault) put(d *signer, user string, key *hybridsig.PrivateKey, fil
 
 func (v *uploadVault) deletion(user string, key *hybridsig.PrivateKey, file, action string, revision int64) vault.Deletion {
 	v.t.Helper()
-	d, err := (vault.Deletion{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
-		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, Action: action, Revision: revision,
-		Nonce: vault.Digest([]byte(uuid.NewString()))}).Sign(key)
+	return v.op(user, key, vault.Deletion{Action: action, Kind: vault.FileItem, Revision: revision}, file)
+}
+
+// op signs a tree statement about item on top of the tree head as user. Create and move get a
+// stand-in sealed name and tag; the server sees only opaque bytes either way.
+func (v *uploadVault) op(user string, key *hybridsig.PrivateKey, d vault.Deletion, item string) vault.Deletion {
+	v.t.Helper()
+	d.Document = vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: item,
+		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}
+	d.Nonce, d.Sequence, d.Previous = vault.Digest([]byte(uuid.NewString())), v.tree.Sequence+1, v.tree.Hash
+	if (d.Action == vault.Create || d.Action == vault.Move) && d.Name == nil {
+		d.Name, d.Tag = []byte("sealed "+item), vault.Digest([]byte(d.Parent+"/"+item))
+	}
+	d, err := d.Sign(key)
 	if err != nil {
 		v.t.Fatal(err)
 	}
 	return d
 }
 
+// apply posts a trash, restore or purge statement; post takes any tree statement.
 func (v *uploadVault) apply(dev *signer, d vault.Deletion, want int) {
 	v.t.Helper()
 	v.call(dev, "POST", "/api/vaults/"+d.Vault+"/files/"+d.File+"/deletions", vaultJSON(map[string]any{"deletion": d, "checkpoint": v.cp}), want)
+	v.advance(d, want)
+}
+
+func (v *uploadVault) post(dev *signer, d vault.Deletion, want int) {
+	v.t.Helper()
+	v.call(dev, "POST", "/api/vaults/"+d.Vault+"/items/"+d.File, vaultJSON(map[string]any{"op": d, "checkpoint": v.cp}), want)
+	v.advance(d, want)
+}
+
+func (v *uploadVault) advance(d vault.Deletion, want int) {
+	if want/100 == 2 {
+		v.tree = vault.TreeHead{Sequence: d.Sequence, Hash: d.Hash()}
+	}
+}
+
+// place creates a file item at the root as the manager.
+func (v *uploadVault) place(file string) {
+	v.t.Helper()
+	v.post(v.mgrA, v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, file), 204)
 }
 
 // TestVaultDeletionStatements: trash, restore and purge need a member-signed statement from
@@ -477,6 +509,7 @@ func TestVaultDeletionStatements(t *testing.T) {
 	body := v.seal([]byte("version one"))
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, body)
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 2, v.seal([]byte("version two")))
+	v.place(file)
 	used := func() int {
 		return v.count(`SELECT COALESCE(SUM(size),0) FROM drive_vault_versions`)
 	}
@@ -549,6 +582,7 @@ func TestVaultUploadCompletionOfTrashedFile(t *testing.T) {
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("version one")))
+	v.place(file)
 	next := v.seal([]byte("version two"))
 	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 2, vault.Digest(next), int64(len(next))), 201)
 	v.chunk(v.mgrA, u.ID, 0, next, u.Size, 204)
@@ -570,6 +604,7 @@ func TestVaultRetentionOfLegacyVault(t *testing.T) {
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("legacy")))
+	v.place(file)
 	db := testdb.Open(t, v.cfg.Database)
 	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET workspace=NULL`); err != nil {
 		t.Fatal(err)
@@ -601,10 +636,51 @@ func TestVaultPurgeRetiresRooms(t *testing.T) {
 		v.call(v.mgrA, "PUT", "/api/vaults/"+v.head.Vault+"/files/"+file+"/editor", vaultJSON(map[string]any{"binding": b, "checkpoint": v.cp}), want)
 	}
 	bind(file, room, 204)
+	v.place(file)
 	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Trash, 0), 204)
 	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 204)
 	other := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, other, 1, v.seal([]byte("other")))
 	bind(other, room, 409)
 	bind(other, strings.Repeat("b", 32), 204)
+}
+
+// TestVaultPurgeNeedsManager: editors trash and restore, but only a manager destroys a vault
+// file or an older version, even straight after the editor's own trash.
+func TestVaultPurgeNeedsManager(t *testing.T) {
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 2, v.seal([]byte("two")))
+	v.place(file)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Purge, 1), 403)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0), 204)
+	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Purge, 0), 403)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, file); n != 2 {
+		t.Fatalf("an editor's purge removed versions: %d left", n)
+	}
+	v.apply(v.mgrA, v.deletion("usr_upmgr", v.mgrKey, file, vault.Purge, 0), 204)
+}
+
+// A vault completion runs on after its connection drops, so shutdown must wait for it before
+// the store closes (WaitDetached), as for ordinary completions.
+func TestVaultCompletionIsTracked(t *testing.T) {
+	v := newUploadVault(t)
+	body := v.seal(bytes.Repeat([]byte("t"), 48<<20))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), 201)
+	const piece = 32 << 20
+	v.chunk(v.mgrA, u.ID, 0, body[:piece], u.Size, 204)
+	v.chunk(v.mgrA, u.ID, piece, body[piece:], u.Size, 204)
+	complete := func() int {
+		return serve(v.srv, v.mgrA.request("POST", "/api/vault-uploads/"+u.ID+"/complete", nil, "KyDrive-Vault-Checkpoint", header(v.cp))).Code
+	}
+	go complete()
+	time.Sleep(20 * time.Millisecond) // let it take the claim
+	if got := complete(); got != 409 {
+		t.Skipf("the completion was not observed in flight: %d", got)
+	}
+	v.srv.WaitDetached()
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 1 {
+		t.Fatal("WaitDetached returned with a vault completion still running")
+	}
 }

@@ -4,6 +4,51 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault folders, sealed names and a signed change feed** (whole-drive E2E storage S2). A
+  vault's files and folders form a tree: `POST /api/vaults/{id}/items/{item}` takes a
+  member-signed `create`, `move`, `trash`, `restore` or `purge` statement, chained to the tree
+  head, with client-sealed names and keyed name tags. A folder's trash and purge cover its
+  subtree. `GET /api/vaults/{id}/feed` and `GET /api/vaults/{id}/tree` serve the feed and a
+  snapshot, which `pkg/vaultclient` verifies. Trash, restore and purge now need a placed item
+  and a chained statement; S1's unchained statements are refused. Drive schema 38.
+- **Removed: Euro-Office and KyPost viewing copies** (whole-drive E2E decision 10, and 6 for
+  viewing copies). `/editor.html`, `/editor-bootstrap.js`, `POST /api/drive/files/{id}/editor`,
+  `/api/editor/download/{id}`, `/api/editor/callback`, `/view.html`, `/view-bootstrap.js`,
+  `/api/drive/view-copies/{id}/editor` and `/close`, `/api/editor/view/{id}`,
+  `POST /api/suite/kypost/view-tickets` and `PUT /api/suite/view/<ticket>` answer 404. The
+  `KYDRIVE_EDITOR_*` settings, `docker-compose.office.yml`, the Euro-Office Kubernetes render
+  profile (`deploy/render.py` now renders the drive only and drops `--editor-*` and
+  `--kubernetes-drive`), `docs/EURO-DOCKER.md` and `docs/EURO-PROVENANCE.md` are gone. New file
+  creates whiteboards only (the other `documents` kinds are 400); in the web app every file
+  other than a whiteboard downloads. `GET /api/drive/status` drops `editor_configured` and
+  `editor_revocations`, and KyPost status drops `viewer`. `drive_editor_sessions`,
+  `drive_editor_documents`, `drive_editor_saves`, `drive_view_copies` and
+  `drive_files.editor_epoch` stay, unused, until a later schema version drops them. The
+  hourly retention pass removes viewing copies left in `<data>/view` once they are an hour old.
+- **Multi mode keeps suspended orgs' data and founders' vaults (F9, F10, F12).** Retention,
+  vault retention and the deleted-workspace purge pause for an org that is not active and
+  enabled. Erasing a member keeps the vaults others are still in, charged to a remaining
+  member's My files (hosted vaults are charged to the org pool), deletes the vaults no other
+  member with an account is in, and their vault keys, recovery copies and uploads. Blob, checkpoint and staging
+  removal happens in the owning org's namespace rather than across every org.
+- **Multi-mode bootstrap (F2, L20).** An empty multi-tenant database gets its bootstrap
+  administrator in the staff org; replicas starting together create exactly one, under a
+  PostgreSQL advisory lock, and none fails. `init-admin` accounts land in the staff org too.
+  Multi mode defaults `KY_SCIM_ENABLED` to false and needs no SCIM token. Multi-tenant startup
+  stays refused in release builds.
+- **Vault browser staging is test-build only (F13).** Release builds refuse
+  `KYDRIVE_VAULT_BROWSER_ORIGIN` at startup; only the `-tags kye2e` test build accepts it.
+- **Removed: organisation links, KyPost's links and fetch, and Email a link** (whole-drive
+  E2E decision 6, owner's OQ4 answer (a)). `GET`/`POST /api/drive/{files|folders}/{id}/links`,
+  `POST /api/drive/links/open`, the `/l/` page, `POST /api/suite/kypost/links` (both
+  audiences) and `POST /api/suite/kypost/fetch` answer 404; a link made before grants nothing.
+  The Share dialog has no organisation link section, the file menu no **Email a link**, and
+  the picker (`/pick`, `GET`/`POST /api/drive/pick`) is gone: its link mode made organisation
+  links and its copy mode fed fetch. KyPost's guest-link switch
+  goes: `/api/drive/kypost` is `{paired,enabled}` and PUT takes only `enabled`, and KyPost
+  status drops `guest_links` and `guest_max_days`. `DELETE /api/drive/links/{id}` still
+  revokes guest links. `drive_link_users`, `drive_peer_guest` and `drive_peer_picks` stay, unused, until a later
+  schema version drops them.
 - **Vault recovery key (server).** Signed native devices register a recovery key and an
   encrypted copy of their vault key, fetch their own copy, rotate the recovery key, and replace
   their vault key with a recovery-signed request. Managers re-add a replaced member with a

@@ -56,6 +56,43 @@ func (s ScopedStore) List(ctx context.Context, fn func(string, time.Time) error)
 	return nil
 }
 
+// Each calls fn with every org namespace of a ScopedStore, else with st itself, so maintenance
+// that lists objects removes each one in the namespace it was listed in.
+func Each(ctx context.Context, st Store, fn func(Store) error) error {
+	s, ok := st.(ScopedStore)
+	if !ok {
+		return fn(st)
+	}
+	stores, err := s.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, st := range stores {
+		if err := fn(st); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EachTree is Each for a ScopedTree.
+func EachTree(ctx context.Context, t Tree, fn func(Tree) error) error {
+	s, ok := t.(ScopedTree)
+	if !ok {
+		return fn(t)
+	}
+	trees, err := s.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range trees {
+		if err := fn(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type failedStore struct{ err error }
 
 func (s failedStore) Create(context.Context) (Draft, error)                     { return nil, s.err }

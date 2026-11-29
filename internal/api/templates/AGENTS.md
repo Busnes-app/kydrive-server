@@ -1,22 +1,21 @@
-# Blank Document and Office templates
+# Blank drawing template
 
 ## Purpose
-Embedded starting bytes for new DOCX, XLSX, PPTX, MD, RTF and Excalidraw files.
+Embedded starting bytes for new Excalidraw whiteboards.
 
 ## Ownership
-The parent API package owns `driveNewDocument`, publication and authentication. This directory owns blank template assets.
+The parent API package owns `driveNewDocument`, publication and authentication. This directory owns the blank template asset.
 
 ## Local Contracts
-- Keep templates blank, macro-free and without external relationships or user metadata.
-- `blank.docx` is minimal Office Open XML. XLSX/PPTX were generated as blank files with the pinned Euro-Office local fixture editor; core metadata was cleared and ZIP timestamps normalized.
-- `blank.md` and `blank.rtf` are minimal text/markdown templates.
+- Keep the template blank, without scripts, external resources or user metadata.
 - `blank.excalidraw` is minimal standard Excalidraw scene JSON.
+- Blank DOCX, XLSX, PPTX, Markdown and RTF templates went with Euro-Office (whole-drive E2E decision 10).
 - Template bytes are published through normal workspace authorization, quotas and immutable versions.
 
 ## Work Guidance
 
 ## Verification
-- `TestNewDocumentsUseWorkspacePermissions` exercises template types through the real API and rejects other workspace credentials. Verify editor opening/saving on the running integration when replacing a template.
+- `TestNewDocumentsUseWorkspacePermissions` exercises the template through the real API, refuses the removed kinds and rejects other workspace credentials.
 
 ## Child DOX Index
 None.

@@ -70,9 +70,6 @@ func (s *Store) RevokeServiceToken(ctx context.Context, user, id string) error {
 		if err != nil {
 			return err
 		}
-		if err := s.revokeEditors(ctx, tx, `service_token=?`, id); err != nil {
-			return err
-		}
 		return event(ctx, tx, user, "service.token_revoked", id)
 	})
 }

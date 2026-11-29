@@ -39,7 +39,7 @@ To build from source instead, add the build overlay to every command, which tags
 - 0.4.3: the Compose default moves from `:0.4.2` to `:stable`, so `docker compose pull` takes each new release, daily dependency releases included. An install that wants to stay on a version sets `KY_IMAGE` to it (or pins the digest).
 - To move to a new release on `:stable`, check out its tag, then `docker compose pull` and `docker compose up -d`. With a pinned `KY_IMAGE`, set it to the new version or digest first.
 
-The root Compose package serves KyDrive only. It binds HTTP to loopback for the existing HTTPS proxy. Euro-Office runs on Docker with `docker-compose.office.yml` (see [Docker setup](EURO-DOCKER.md)), or in Kubernetes. Use an explicit Docker-network bind address only when the proxy requires one. SQLite's WAL and durable flushes require a local filesystem with working file locks/fsync, not an SMB-mounted database. A NAS data share is not an independent backup; mount bulk storage from a separate failure domain. Trash and versions count toward quota until purged (see Retention and permanent delete). Restic snapshot pruning (Recovery screen, Document retention) is opt-in, off by default, never forgets the newest KY_BACKUP_KEEP deposit snapshots. KyRecovery-held capsules older than the policy may name forgotten snapshots: set the policy to outlive KyRecovery's retention. An append-only rest-server or Object Lock repository refuses prune by design.
+The root Compose package serves KyDrive only. It binds HTTP to loopback for the existing HTTPS proxy. Use an explicit Docker-network bind address only when the proxy requires one. SQLite's WAL and durable flushes require a local filesystem with working file locks/fsync, not an SMB-mounted database. A NAS data share is not an independent backup; mount bulk storage from a separate failure domain. Trash and versions count toward quota until purged (see Retention and permanent delete). Restic snapshot pruning (Recovery screen, Document retention) is opt-in, off by default, never forgets the newest KY_BACKUP_KEEP deposit snapshots. KyRecovery-held capsules older than the policy may name forgotten snapshots: set the policy to outlive KyRecovery's retention. An append-only rest-server or Object Lock repository refuses prune by design.
 
 ### Moving to PostgreSQL
 
@@ -62,7 +62,7 @@ The command never writes the SQLite database or your settings. Until PostgreSQL 
 
 ### Office networks and sign-in limits
 
-KyDrive limits sign-in failures per client address: 20 sign-ins a minute and 10 password changes a minute. Staff in one office usually share one public NAT address, so a busy morning can trip those limits for everyone there. List the office's networks, comma-separated (`203.0.113.0/24,2001:db8:1::/48`), in `KY_RATE_LIMIT_EXEMPT_NETWORKS`, or one per line under **Server settings → Office networks**; the two lists are combined. Requests from a listed network skip those per-address limits only, and only up to a shared office budget: all listed networks together get 200 sign-ins and 200 password changes a minute past the per-address windows, after which each office address meets its ordinary per-address window again. These still apply to them: the per-account windows (10 guesses at one account per 15 minutes, 5 password changes per account a minute), the CAPTCHA, step-up, KyIdentity sign-in with its MFA, and every per-address limit on device tokens, desktop linking, organisation links and guest links.
+KyDrive limits sign-in failures per client address: 20 sign-ins a minute and 10 password changes a minute. Staff in one office usually share one public NAT address, so a busy morning can trip those limits for everyone there. List the office's networks, comma-separated (`203.0.113.0/24,2001:db8:1::/48`), in `KY_RATE_LIMIT_EXEMPT_NETWORKS`, or one per line under **Server settings → Office networks**; the two lists are combined. Requests from a listed network skip those per-address limits only, and only up to a shared office budget: all listed networks together get 200 sign-ins and 200 password changes a minute past the per-address windows, after which each office address meets its ordinary per-address window again. These still apply to them: the per-account windows (10 guesses at one account per 15 minutes, 5 password changes per account a minute), the CAPTCHA, step-up, KyIdentity sign-in with its MFA, and every per-address limit on device tokens, desktop linking and guest links.
 
 The list is empty by default. Ranges broader than /16 (IPv4) or /48 (IPv6), loopback, invalid entries and more than 256 networks are refused: by the variable at startup, and with 400 when saved in the UI. A saved list that no longer parses at startup is dropped with a log line; the variable's list stays. The match uses the client address resolved through `KY_TRUSTED_PROXIES`, so a forged `X-Forwarded-For` cannot claim a listed network. Changes are audited as **Office networks changed**, and the screen counts the requests that skipped the limit since the last change or restart.
 
@@ -70,19 +70,17 @@ List only networks you control. Everyone behind a listed address loses the per-a
 
 ## Kubernetes rendering
 
-`deploy/render.py` renders Euro-Office's single-instance deployment, persistence, service and TLS ingress. It performs no installation. Optionally render the drive profile with a digest-pinned drive image and an already provisioned independent bulk PVC.
+`deploy/render.py` renders the single-instance Kubernetes drive: persistence, service and TLS ingress. It performs no installation. It needs a digest-pinned drive image and an already provisioned independent bulk PVC.
 
 ```sh
 python deploy/render.py --drive-url https://kydrive.example.test \
-  --editor-url https://euro-office.example.test --editor-secret-file /private/editor-jwt \
+  --drive-image REGISTRY/IMAGE@sha256:DIGEST --bulk-pvc EXISTING_INDEPENDENT_CLAIM \
   --storage-class YOUR_CLASS --output /private/kydrive-rendered
 ```
 
-The secret file must have mode 0600. Output contains a Secret and is protected at 0700/0600; never commit it. Supply TLS Secrets through existing ingress/certificate tooling. For a Kubernetes drive, pass `--kubernetes-drive --drive-image REGISTRY/IMAGE@sha256:DIGEST --bulk-pvc EXISTING_INDEPENDENT_CLAIM` and create `drive-integrations` with OIDC/SCIM/bootstrap configuration. Read generated `INSTALL.txt` before applying.
+Output is protected at 0700/0600; never commit it. Create `drive-integrations` with OIDC/SCIM/bootstrap configuration, supply TLS Secrets through existing ingress/certificate tooling, and read the generated `INSTALL.txt` before applying.
 
-The optional [`docker-compose.office.yml` production editor service](EURO-DOCKER.md) packages the same pinned image for Docker, with private JWT input, persistent bundled services and explicit resource bounds. Kubernetes remains supported.
-
-Private-IP fetching stays disabled in the editor package (`ALLOW_PRIVATE_IP_ADDRESS=false`, `ALLOW_META_IP_ADDRESS=false`). If NAS DNS resolves privately, as on a LAN-only drive, Euro-Office cannot fetch `KYDRIVE_EDITOR_DRIVE_URL` until `ALLOW_PRIVATE_IP_ADDRESS=true`. That lifts the editor's private-address block for every fetch, so first constrain editor egress to the intended drive/proxy endpoints and record the explicit exception before enabling it. This delivery does not choose actual ingress/TLS or NAS filesystem settings without testing that infrastructure.
+Euro-Office, its Compose overlay and its Kubernetes deployment are removed (whole-drive E2E decision 10). Documents are edited in CryptPad on the client; see [VAULT-INTEGRATION.md](VAULT-INTEGRATION.md).
 
 
 ## Shared replica configuration groundwork
@@ -94,11 +92,10 @@ and its storage-root fingerprint must land before the startup gate opens. There 
 shared disk fallback and no new replica-mode flag.
 
 Before bootstrap, a multi-mode PostgreSQL process compares its effective configuration
-(including installer-supplied settings and validated Euro-Office defaults) with the private
+(including installer-supplied settings) with the private
 `replica_config_fingerprint` row. It records HMAC-SHA256 checks under the retained deployment
 key, with a product and field label; raw values never enter the record. Fields cover the
-session/cookie, CAPTCHA, provisioning and KyIdentity settings, KyPost pairing, Euro-Office
-origins/secret, limits, backup schedule/private-recovery policy and tenancy/staff
+session/cookie, CAPTCHA, provisioning and KyIdentity settings, KyPost pairing, limits, backup schedule/private-recovery policy and tenancy/staff
 identity. Device identity and KyPost checks cover key/secret bytes, not host-specific file
 paths. `SESSION_TTL` is an internal fixed field, not an environment option.
 
@@ -119,6 +116,14 @@ key, device identity key, tenancy mode and staff org are immutable here. A corru
 also fails closed: restore a valid record rather than accepting over an unknown key check.
 The command currently reaches the same closed multi-mode loader gate as startup.
 
+After that check, an empty multi-mode database gets one local `admin` in the staff org
+(`KYDRIVE_STAFF_ORG`). Replicas starting together count and create it in one transaction under
+a PostgreSQL advisory lock, so exactly one creates it and writes `initial-admin-password` to its
+own data directory; the others start without one. A database that already holds any account,
+such as a pre-seeded disabled staff administrator, creates nothing; `init-admin` resets that
+row's password. Multi mode has no inbound SCIM, so `KY_SCIM_ENABLED` defaults to false there
+and needs no `KY_SCIM_TOKEN`.
+
 The private row is omitted from all bulk settings responses (including administrators).
 Restore reset removes it atomically with restored grants, so a restored database must
 establish its configuration again before serving. This does not implement PostgreSQL
@@ -126,7 +131,7 @@ backup/restore or remove any other R3/R4/hosted qualification gate.
 
 
 In multi mode on PostgreSQL, replicas coordinate through two session locks. The replica
-holding `scheduled-worker` runs every background job (editor revocations, retention and
+holding `scheduled-worker` runs every background job (retention and
 purge, suite groups, the org poll, blob sealing, expired-row cleanup and
 the backup schedule); the others retry every 10 seconds, and a new holder waits 3 seconds
 before starting so a worker that lost its session has stopped its jobs. Scheduled, manual

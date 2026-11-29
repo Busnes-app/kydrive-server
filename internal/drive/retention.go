@@ -42,8 +42,9 @@ func (s *Store) SetRetention(ctx context.Context, user, workspace string, trashD
 const trashLimit = `COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
 
 // Expiry queries take (at, global trash days). A deleted workspace keeps everything until
-// RestoreWorkspace or PurgeDeletedWorkspaces, as its delete dialog promises.
-const expiredFolders = `SELECT d.id FROM drive_folders d JOIN drive_workspaces w ON w.id=d.workspace WHERE w.deleted_at='' AND d.trashed=true AND julianday(?)-julianday(d.trashed_at)>` + trashLimit + ` AND NOT EXISTS(SELECT 1 FROM drive_files f WHERE f.parent=d.id) AND NOT EXISTS(SELECT 1 FROM drive_folders c WHERE c.parent=d.id)`
+// RestoreWorkspace or PurgeDeletedWorkspaces, as its delete dialog promises, and an org that
+// is not served keeps everything (orgRetains).
+var expiredFolders = `SELECT d.id FROM drive_folders d JOIN drive_workspaces w ON w.id=d.workspace WHERE w.deleted_at='' AND ` + orgRetains("w") + ` AND d.trashed=true AND julianday(?)-julianday(d.trashed_at)>` + trashLimit + ` AND NOT EXISTS(SELECT 1 FROM drive_files f WHERE f.parent=d.id) AND NOT EXISTS(SELECT 1 FROM drive_folders c WHERE c.parent=d.id)`
 
 // expiredVersion counts the newer versions that exist, since a manual purge leaves gaps in the
 // revision numbers. The revision arithmetic first is a necessary condition (newer versions are
@@ -54,11 +55,12 @@ const (
 	maxKeep         = "1000"
 )
 
-const (
-	expiredFile    = `FROM drive_files f JOIN drive_workspaces w ON w.id=f.workspace WHERE w.deleted_at='' AND f.trashed=true AND julianday(?)-julianday(f.trashed_at)>` + trashLimit
-	expiredVersion = `FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.deleted_at='' AND w.keep_versions>0 AND v.revision<=f.revision-w.keep_versions AND (SELECT COUNT(*) FROM (SELECT 1 FROM drive_versions n WHERE n.file_id=v.file_id AND n.revision>v.revision LIMIT ` + maxKeep + `))>=w.keep_versions`
-	page           = 500
+var (
+	expiredFile    = `FROM drive_files f JOIN drive_workspaces w ON w.id=f.workspace WHERE w.deleted_at='' AND ` + orgRetains("w") + ` AND f.trashed=true AND julianday(?)-julianday(f.trashed_at)>` + trashLimit
+	expiredVersion = `FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.deleted_at='' AND ` + orgRetains("w") + ` AND w.keep_versions>0 AND v.revision<=f.revision-w.keep_versions AND (SELECT COUNT(*) FROM (SELECT 1 FROM drive_versions n WHERE n.file_id=v.file_id AND n.revision>v.revision LIMIT ` + maxKeep + `))>=w.keep_versions`
 )
+
+const page = 500
 
 // retainFile purges one file if the trash policy still expires it; no match is ErrInvalid.
 func retainFile(ctx context.Context, tx *sql.Tx, id, stamp string, days int) ([]string, error) {
@@ -91,11 +93,11 @@ func retainVersion(ctx context.Context, tx *sql.Tx, id string, revision int64) (
 // empties the trash of every workspace, personal ones included, whose own trash_days is 0.
 // Each item commits on
 // its own and is re-checked against the policy in force inside that transaction, so one
-// document still open in an editor does not hold back the rest. Selection pages by cursor,
+// refused item does not hold back the rest. Selection pages by cursor,
 // so permanently skipped items cannot starve later ones.
-func (s *Store) ApplyRetention(ctx context.Context, at time.Time, trashDays int) ([]string, error) {
+func (s *Store) ApplyRetention(ctx context.Context, at time.Time, trashDays int) ([]OrgBlob, error) {
 	stamp := at.UTC().Format(time.RFC3339Nano)
-	var blobs []string
+	var blobs []OrgBlob
 	skipped := 0
 	defer func() {
 		if skipped > 0 {
@@ -103,16 +105,19 @@ func (s *Store) ApplyRetention(ctx context.Context, at time.Time, trashDays int)
 		}
 	}()
 	each := func(file, action, resource string, purge func(*sql.Tx) ([]string, error)) error {
-		var b []string
+		var b []OrgBlob
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
 			in, err := inOrgOf(ctx, tx, fileOrg, file)
 			if err != nil {
 				return err
 			}
-			if b, err = purge(tx); err != nil {
+			ids, err := purge(tx)
+			if err != nil {
 				return err
 			}
+			org, _ := in.Value(orgKey{}).(string)
+			b = inOrg(org, ids)
 			return event(in, tx, "system", action, resource)
 		})
 		if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrDenied) {

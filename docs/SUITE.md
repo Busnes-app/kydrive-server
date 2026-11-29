@@ -5,49 +5,13 @@
 This is KyDrive's durable copy of section I of the suite integration contract (wave 2,
 2026-11-14). Both sides change together.
 
-## The picker
+## The picker (removed)
 
-Another suite app opens `https://<kydrive>/pick?origin=<caller origin>&mode=link|copy` as a
-popup on a user click. The page moves the query to session storage and out of the address bar
-at once, so it survives a KyIdentity sign-in, then asks the server whether it may serve it:
-
-`GET /api/drive/pick?origin=&mode=` → 200 `{"app":"KyPost","origin":"…","mode":"link"}`, or a
-refusal, after which the page shows only a plain refusal and sends nothing.
-
-| Status | Code | When |
-|---|---|---|
-| 401 | | Not signed in (the page shows sign-in first). |
-| 403 | (message) | A dedicated installer administrator: `/api/drive/` refuses them. |
-| 400 | `bad_mode` | `mode` other than `link`, `copy` or empty (`link`). |
-| 403 | `bad_origin` | `origin` is not exactly `https://host[:port]` as the origin of an app's `url` in the user's suite app list from KyIdentity (cached a minute). Local accounts have no list. |
-| 403 | `copy_not_allowed` | `copy` for any origin but the paired KyPost's. |
-| 409 | `sharing_off` | `copy` while the user's KyPost switch is off. |
-
-The user browses their workspaces whose files they may share (My files; a shared workspace
-where they are manager, or editor with editors sharing on), ticks up to 20 files and confirms.
-That click alone, and only while `window.opener` is open, sends
-`POST /api/drive/pick` `{"origin","mode","files":[<file ids>],"days"}` (CSRF as every session
-write; same checks as above; 30 a minute per user, else 429 `rate_limited`). The page then
-calls `window.opener.postMessage({type:"kydrive.picked", files}, origin)` with the validated
-origin, never `*`, and closes.
-
-- `link`: an organisation reader link per file through KyDrive's ordinary link code, listed
-  with the file's other links. `days` is 1, 7, 30 or 0 for none; absent means 30.
-  `files:[{name,size,url,expires}]`, `expires` RFC 3339 or `null`.
-- `copy`: no link. `files:[{name,size,file_id}]`. Each file is recorded as picked
-  (`drive_peer_picks`) for 24 hours; KyPost's fetch route reads only picked files (KYPOST.md).
-  `days` is refused.
-- Each file may also carry `mime`, the media type KyDrive serves the file as (from its name),
-  without parameters: sent only when it matches
-  `^[a-z0-9]+/[a-z0-9.+-]+$` and is at most 127 bytes, else omitted. The server sets it; the
-  page passes the response on unchanged. Receivers must treat it as optional and re-validate it.
-- All or nothing: a file the user cannot read or share, trashed, or named twice answers 404
-  `not_found`, and links already made in that call are revoked.
-- Each picked file is audited (`suite.pick`, `file:<id>`, `app=<id> mode=<mode>` and the link
-  ID), never a name, URL or token.
-
-KyDrive sends no `Cross-Origin-Opener-Policy`, so the opener survives without any relaxation;
-`/pick` keeps `frame-ancestors 'none'` and `X-Frame-Options: DENY` like every page.
+The picker (`/pick`, `GET`/`POST /api/drive/pick`) is removed (whole-drive E2E decision 6 and
+the owner's OQ4 answer (a)). Its link mode made organisation links, which are dropped, and its
+copy mode fed KyPost's fetch route, which needed the server to read the file and is gone too.
+All three answer 404. Attaching from KyDrive will come back through a signed client that
+decrypts first. `drive_peer_picks` stays unused until a later schema version drops it.
 
 ## Suite groups
 
@@ -63,7 +27,7 @@ slug:
   others are added at a later poll after their first sign-in. KyDrive administrators and the
   local recovery account are never members, and nobody is made manager.
 - `archived`: members removed, then the workspace is deleted recoverably (Workspaces > Deleted
-  workspaces): links, service tokens and open editors are revoked, files kept. Turning the group
+  workspaces): links and service tokens are revoked, files kept. Turning the group
   on again restores the same workspace.
 - A group missing from the list, or a call that fails or is refused, changes nothing.
 
@@ -71,14 +35,58 @@ Suite group workspaces are kept for good: never purged by the trash age and neve
 even empty. An administrator can restore an archived one from Deleted workspaces, but while
 KyIdentity still lists the group as archived the next poll archives it again; likewise an
 administrator's delete of an active one is undone at the next poll. Removal delay: a member
-removed in KyIdentity loses access within one poll (60 s) plus one reconcile pass
+removed in KyIdentity loses access within one poll (60 s; longer past 30 orgs, below) plus one reconcile pass
 (about a millisecond for one group in the tests). Each change is audited as a
 `suite_group.*` drive event with IDs and counts only.
 
+### Multi-tenant polling
+
+KyIdentity has no read across orgs, so a multi-tenant install asks `GET /api/suite/groups`
+once per org. Only the elected worker polls (`cmd/server` `startJobs`, the `scheduled-worker`
+replica lock), so the load does not grow with replicas. Each 60 s pass asks at most 30 orgs
+(`api.SuiteGroupsBudget`), in org ID order after the last one asked (`suite_groups_after` in
+`server_settings`, so a new elected worker carries on where the last stopped), wrapping round.
+KyIdentity's suite bucket refills 2 calls a second for all of KyDrive's suite calls; a pass
+spends at most a quarter of a minute's refill and leaves the rest for the org, erasure and
+storage reads. The cost: with more than 30 orgs, a member removed in KyIdentity loses access
+within ceil(orgs / 30) minutes, not one (19 minutes at 560 orgs). Before this bound, every org
+past about the 120th was refused (HTTP 429) on every pass and never reconciled, and the
+refusals starved the org poll.
+
+The endpoint below lifts the bound. It is KyDrive's request to KyIdentity, not yet built.
+
+### Requested: `GET /api/suite/groups` across orgs (`since`/`cursor`)
+
+- **Auth and limits:** as `GET /api/suite/groups` today (client credentials, suite rate
+  bucket, `no-store`). Multi-tenant only; a single-tenant install answers `404 not_found` when
+  `org_id` is absent and `since` is present, and keeps today's answer otherwise.
+- **Request:** no `org_id`; `since=<revision>` (0 lists everything) or `cursor=<next>` from the
+  previous page, never both; `limit` 1 to 500, default 100; `restore_generation=<value>` as
+  `/api/suite/orgs` defines it, with the same `409 org_resync_required`.
+- **Listed:** the caller's suite groups (same entries and rules as today, tombstones included),
+  across every org `/api/suite/orgs` tells the caller about, as a full snapshot of each group
+  that changed after `since`.
+- **Revision:** one install-wide counter. A group's revision rises with every change that
+  changes its entry for any caller: name, state, the group's app switches, the org's apps,
+  and any change to the entry's `members` (a membership, an account's role, status or
+  `effective_app_access`, an account erased). Missing one means a member who keeps access.
+- **Response:** ordered by `revision`, then `id`; a full page carries `next`:
+
+```json
+{"groups": [{"org_id": "…", "id": "…", "name": "Sales", "slug": "sales", "state": "active",
+             "members": ["sub-…"], "revision": 812}],
+ "next": "812.…"}
+```
+
+- **KyDrive's use:** one call (or one per page) per pass from the elected worker. Each page is
+  split by `org_id` and handed to `ReconcileSuiteGroups`, which already acts per group and
+  never on absence. The cursor advances only after the page's groups are reconciled, so a
+  failed or refused call changes nothing and the next pass asks again from the same place.
+  An entry for an org the registry does not hold means KyIdentity listed an org it does not
+  tell the caller about (KyDrive reads `/api/suite/orgs` first): it is skipped with an alert.
+- **Client:** `ky-primitives/suitedir`, beside `Orgs` (same paging and cursor checks).
+
 ## Deviations from the contract text
 
-- Fetch (I2) reads only files the user picked in copy mode within the last 24 hours, not any
-  file they may read, so the pair secret alone never reads a user's drive. The wire is
-  unchanged.
-- KyDrive stores no media type, so `mime` (added 2026-11-15, additive) is the type it derives
-  from the file name.
+- The picker and fetch (I2) are removed (whole-drive E2E, OQ4 (a)): `/pick`,
+  `/api/drive/pick` and `POST /api/suite/kypost/fetch` answer 404.

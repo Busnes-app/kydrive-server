@@ -99,7 +99,8 @@ extension. See [the extension design](superpowers/specs/2026-11-28-vault-browser
 Choose a trusted editor HTTPS origin with deployment control separate from KyDrive.
 Start at that origin directly. Its publisher controls the code that handles vault keys
 in the browser. Set `KYDRIVE_VAULT_BROWSER_ORIGIN` to that origin on staging KyDrive
-along with the two vault keys described above. Development accepts separate loopback HTTP
+along with the two vault keys described above. Only a `-tags kye2e` test build accepts it;
+every release build and image refuses it at startup (`scripts/check-release-image.sh`). Development accepts separate loopback HTTP
 origins. The browser's linked device works only on the vault API and uses a request signature.
 
 Build the site from the repository root. Supply the public witness key from its independent
@@ -243,18 +244,31 @@ before the purge committed can still land after the deletion and recreate a shor
 No binding can name it, so it is never served, but it stays on the relay disk (unproven how
 often this happens).
 
-To trash, restore or purge a file, a linked device of an editor or manager posts
-`{"deletion": ..., "checkpoint": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
-The deletion is a member-signed statement (`vault.Deletion`) naming the current head and a
-single-use nonce. See the vault design's "Deletion statements". Revision 0 means the whole
-file. A purge of revision n removes one older version. A trashed file still counts against
-quota, takes no new version and can be restored. Only a trashed file can be purged. The
-drive-wide trash age, or a shared workspace's own, purges trashed vault files hourly, and
-the trash statement covers that purge. A purge removes the versions, editor bindings,
-checkpoints and open uploads of the file and releases their quota. `GET
-/api/vaults/{id}/deletions` lists trashed and purged files and purged versions with their
-statements, so any member can verify who deleted what. The server can still destroy
-ciphertext: availability is not protected, only detection.
+A vault's files and folders form a tree (the vault design's "Encrypted tree (S2)"). A
+linked device of an editor or manager changes it by posting `{"op": ..., "checkpoint": ...}`
+to `POST /api/vaults/{id}/items/{item}`. The op is a member-signed tree statement
+(`vault.Deletion` with a `kind`): `create` or `move` with the new parent, the client-sealed
+name and its keyed tag, or `trash`, `restore` or `purge`. It names the current membership
+head and a single-use nonce, and chains to the tree head by `sequence` and `previous`. A
+statement built on a stale tree head gets 409; read the feed and rebuild it. Trash, restore and
+purge can also be posted as `{"deletion": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
+Revision 0 means the whole item, and a purge of revision n removes one older version. Editors
+trash and restore; only a manager purges.
+
+The ordinary rules apply. A trashed item still counts against quota, takes no new version and
+can be restored. A folder's trash covers its subtree. Only a trashed item can be purged, and
+purging a folder purges its subtree. The drive-wide trash age, or a shared workspace's own,
+purges trashed vault items hourly, and the trash statement covers that purge. A purge removes
+the versions, editor bindings, checkpoints and open uploads of its files and releases their
+quota. The server can still destroy ciphertext: availability is not protected, only detection.
+
+`GET /api/vaults/{id}/feed?after=<seq>` pages every accepted statement and version manifest in
+commit order, with the tree head; it is never pruned. `GET /api/vaults/{id}/tree?after=<id>`
+pages the placed items with the statements behind them. `pkg/vaultclient` (`Tree`,
+`VerifyFeed`, `CheckSnapshot`, `SignTreeChange`, `OpenName`) verifies both and refuses a
+dropped, reordered, replayed or forged entry. `GET /api/vaults/{id}/deletions` still lists
+trashed and purged items and purged versions with their statements. No vault route carries a
+plaintext digest; every digest is the ciphertext's.
 
 `GET /api/vaults/{id}/files/{file}/versions/{revision|latest}` returns ciphertext plus
 its signed manifest. The native client checks its pinned signer, the exact requested

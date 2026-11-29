@@ -29,17 +29,17 @@ test('rename, move, trash a folder, restore it and delete it permanently', async
   const tag = testInfo.project.name.replace(/\W/g, '');
   const folderName = `Box ${tag}`;
   expect((await page.request.post(`/api/drive/workspaces/${mine.id}/folders`, { headers, data: { parent: '', name: folderName } })).ok()).toBe(true);
-  expect((await page.request.post(`/api/drive/workspaces/${mine.id}/documents`, { headers, data: { name: `note ${tag}`, kind: 'markdown', parent: '' } })).ok()).toBe(true);
+  expect((await page.request.post(`/api/drive/workspaces/${mine.id}/documents`, { headers, data: { name: `note ${tag}`, kind: 'whiteboard', parent: '' } })).ok()).toBe(true);
   await page.reload();
 
-  await page.getByLabel(`Actions for note ${tag}.md`).click();
+  await page.getByLabel(`Actions for note ${tag}.excalidraw`).click();
   await page.getByRole('menuitem', { name: 'Move', exact: true }).click();
-  await page.getByRole('dialog').getByLabel('Name').fill(`moved ${tag}.md`);
+  await page.getByRole('dialog').getByLabel('Name').fill(`moved ${tag}.excalidraw`);
   await page.getByRole('dialog').getByLabel('Folder').selectOption({ label: folderName });
   await page.getByRole('dialog').getByRole('button', { name: 'Move', exact: true }).click();
   await page.getByRole('button', { name: folderName, exact: true }).click();
   await expect(page.getByRole('heading', { name: folderName, level: 1, exact: true })).toBeVisible();
-  await expect(page.getByRole('link', { name: `moved ${tag}.md` })).toBeVisible();
+  await expect(page.getByRole('link', { name: `moved ${tag}.excalidraw` })).toBeVisible();
 
   await page.getByRole('navigation', { name: 'Folder path' }).getByRole('button', { name: mine.name }).click();
   await page.getByLabel(`Actions for folder ${folderName}`).click();

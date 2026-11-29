@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 )
@@ -80,8 +79,8 @@ type DeletedWorkspace struct {
 //   - Empty (no live or trashed file or folder): it is removed at once with every access to it.
 //     An upload in progress refuses it (ErrConflict).
 //   - Holding items: confirm must be its exact name, else ErrConflict. It is deleted
-//     recoverably: every grant and share lapses (they come back on restore), and its links,
-//     service tokens and editor sessions are revoked for good.
+//     recoverably: every grant and share lapses (they come back on restore), and its links
+//     and service tokens are revoked for good.
 //     Its files stay until RestoreWorkspace or PurgeDeletedWorkspaces.
 func (s *Store) DeleteWorkspace(ctx context.Context, user, workspace, confirm string) (recoverable bool, err error) {
 	if err := s.singleTenant(); err != nil {
@@ -176,16 +175,13 @@ func restoreWorkspace(ctx context.Context, tx *sql.Tx, workspace string) (string
 	return name, err
 }
 
-// archiveWorkspace deletes a shared workspace recoverably: its links, service tokens and
-// editor sessions are revoked for good, grants and shares lapse, items stay.
+// archiveWorkspace deletes a shared workspace recoverably: its links and service tokens are
+// revoked for good, grants and shares lapse, items stay.
 // It returns the revoked counts for the caller's event.
 func archiveWorkspace(ctx context.Context, tx *sql.Tx, actor, workspace string, now time.Time) (string, error) {
 	counts, err := run(ctx, tx, workspace, []step{
 		{"links", `UPDATE drive_links SET revoked=1 WHERE workspace=? AND revoked=0`},
 		{"service_tokens", `UPDATE drive_service_tokens SET revoked=true WHERE workspace=? AND revoked=false`},
-		{"editor_sessions", `UPDATE drive_editor_sessions SET revoked=true WHERE revoked=false AND file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-		{"", `UPDATE drive_editor_documents SET closed=true WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-		{"", `UPDATE drive_files SET editor_epoch=editor_epoch+1 WHERE workspace=?`},
 	})
 	if err != nil {
 		return "", err
@@ -224,22 +220,22 @@ func (s *Store) DeletedWorkspaces(ctx context.Context, user string) ([]DeletedWo
 
 // PurgeDeletedWorkspaces permanently removes workspaces deleted more than days ago (0 = never),
 // as actor system, one transaction each, and returns the blobs left unreferenced for the caller
-// to remove after commit (the orphan sweep catches any it misses). A workspace with a file
-// still open in an editor (an undelivered drop) is skipped until a later run.
-func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days int) ([]string, error) {
+// to remove after commit (the orphan sweep catches any it misses).
+func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days int) ([]OrgBlob, error) {
 	if days <= 0 {
 		return nil, nil
 	}
 	stamp := at.UTC().Format(time.RFC3339Nano)
 	// Suite group workspaces are kept forever (suitegroups.go).
-	const expired = `deleted_at!='' AND julianday(?)-julianday(deleted_at)>? AND id NOT IN (SELECT workspace FROM drive_suite_groups)`
+	// A suspended org's deleted workspaces wait (orgRetains).
+	expired := `deleted_at!='' AND julianday(?)-julianday(deleted_at)>? AND id NOT IN (SELECT workspace FROM drive_suite_groups) AND ` + orgRetains("drive_workspaces")
 	ids, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE `+expired+` ORDER BY deleted_at`, stamp, days)
 	if err != nil {
 		return nil, err
 	}
-	var blobs []string
+	var blobs []OrgBlob
 	for _, id := range ids {
-		var b []string
+		var b []OrgBlob
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
 			var name, org string
@@ -250,19 +246,12 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 			if err != nil {
 				return err
 			}
-			var open int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_editor_sessions WHERE drop_done=false AND file_id IN (SELECT id FROM drive_files WHERE workspace=?)`, id).Scan(&open); err != nil {
-				return err
-			}
-			if open > 0 {
-				log.Printf("workspace purge: %s skipped, %d editor sessions not yet dropped", id, open)
-				return nil
-			}
 			candidates, err := column(ctx, tx, `SELECT DISTINCT v.blob FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?`, id)
 			if err != nil {
 				return err
 			}
 			counts, err := run(ctx, tx, id, []step{
+				// Rows left by the removed Euro-Office (D10), until a schema version drops the tables.
 				{"", `DELETE FROM drive_editor_saves WHERE key IN (SELECT key FROM drive_editor_documents WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?))`},
 				{"", `DELETE FROM drive_editor_documents WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
 				{"", `DELETE FROM drive_editor_sessions WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
@@ -277,9 +266,11 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 			if err != nil {
 				return err
 			}
-			if b, err = unreferenced(ctx, tx, candidates); err != nil {
+			ids, err := unreferenced(ctx, tx, candidates)
+			if err != nil {
 				return err
 			}
+			b = inOrg(org, ids)
 			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", fmt.Sprintf("%s name=%q", id, name)+counts+rest)
 		})
 		if err != nil {

@@ -201,62 +201,23 @@ func runServer() {
 		log.Fatal("Replica configuration refused: ", err)
 	}
 
-	// Ensure default admin user exists if database is empty
-	count, err := st.Users().CountUsers(ctx)
-	if err != nil {
-		log.Fatalf("Failed to count users: %v", err)
-	}
-	if count == 0 {
-		adminPass := os.Getenv("KY_ADMIN_PASSWORD")
-		passwordFile := ""
-		if adminPass == "" {
-			adminPass = crypto.RandomHex(12)
-			if passwordFile, err = writeInitialAdminPassword(cfg.Database.DataDir, adminPass); err != nil {
-				log.Fatalf("Failed to record bootstrap admin password: %v", err)
-			}
-		}
-		hash, err := password.Hash(adminPass)
-		if err == nil {
-			err = st.Users().CreateUser(ctx, &store.User{
-				ID:                 fmt.Sprintf("usr_%s", crypto.RandomHex(12)),
-				Username:           "admin",
-				DisplayName:        "Administrator",
-				PasswordHash:       hash,
-				Role:               "admin",
-				Status:             "active",
-				SSOProvider:        "local",
-				MustChangePassword: true,
-			})
-		}
-		if err != nil {
-			if passwordFile != "" {
-				if rerr := os.Remove(passwordFile); rerr != nil {
-					log.Printf("[SECURITY] remove %s by hand: %v", passwordFile, rerr)
-				}
-			}
-			log.Fatalf("Failed to create bootstrap admin: %v", err)
-		}
-		if passwordFile != "" {
-			log.Printf("[SECURITY] Initial bootstrap: created admin account %q; its password is in %s (delete the file after first sign-in)", "admin", passwordFile)
-		}
+	if err := bootstrapAdmin(ctx, cfg.Database.DataDir, st); err != nil {
+		log.Fatal(err)
 	}
 
 	srv := api.NewServer(cfg, st)
 	if err := srv.StorageConfigurationError(); err != nil {
 		log.Fatalf("Object storage: %v", err)
 	}
-	if err := srv.EditorConfigurationError(); err != nil {
-		log.Fatalf("Editor configuration: %v", err)
-	}
 	if st.Drive() == nil {
 		log.Fatal("KyDrive requires SQLite")
 	}
 	srv.StartKyPost(ctx)
-	jobsDone := startJobs(ctx, st, srv.RunEditorRevocations, srv.RunRetention, srv.RunSuiteGroups,
+	jobsDone := startJobs(ctx, st, srv.RunRetention, srv.RunSuiteGroups,
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
 		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool)
-	editorDone, retentionDone, suiteGroupsDone, suiteOrgsDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
-	sealingDone, cleanupDone, backupDone, storagePoolDone := jobsDone[4], jobsDone[5], jobsDone[6], jobsDone[7]
+	retentionDone, suiteGroupsDone, suiteOrgsDone, sealingDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
+	cleanupDone, backupDone, storagePoolDone := jobsDone[4], jobsDone[5], jobsDone[6]
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpServer := &http.Server{
@@ -315,11 +276,6 @@ func runServer() {
 	defer waitCancel()
 	waitForBackupWork(waitCtx, backupDone, srv.WaitDetached)
 	select {
-	case <-editorDone:
-	case <-waitCtx.Done():
-		log.Print("Editor shutdown timed out")
-	}
-	select {
 	case <-retentionDone:
 	case <-waitCtx.Done():
 		log.Print("Retention shutdown timed out")
@@ -354,6 +310,53 @@ func runServer() {
 
 // writeInitialAdminPassword stores a generated bootstrap password in a new 0600 file, so it never
 // reaches a log. O_EXCL refuses to overwrite a file left by an earlier bootstrap.
+// bootstrapAdmin creates the administrator of an empty database, in the staff org on a
+// multi-tenant one. Count and create are one locked transaction (CreateFirstUser), so of
+// replicas starting together exactly one creates it and the rest start without it.
+func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
+	if count, err := st.Users().CountUsers(ctx); err != nil || count > 0 {
+		if err != nil {
+			return fmt.Errorf("failed to count users: %w", err)
+		}
+		return nil
+	}
+	adminPass := os.Getenv("KY_ADMIN_PASSWORD")
+	initialFile := ""
+	var err error
+	if adminPass == "" {
+		adminPass = crypto.RandomHex(12)
+		if initialFile, err = writeInitialAdminPassword(dataDir, adminPass); err != nil {
+			return fmt.Errorf("failed to record bootstrap admin password: %w", err)
+		}
+	}
+	created := false
+	hash, err := password.Hash(adminPass)
+	if err == nil {
+		created, err = st.Users().CreateFirstUser(ctx, &store.User{
+			ID:                 fmt.Sprintf("usr_%s", crypto.RandomHex(12)),
+			Username:           "admin",
+			DisplayName:        "Administrator",
+			PasswordHash:       hash,
+			Role:               "admin",
+			Status:             "active",
+			SSOProvider:        "local",
+			MustChangePassword: true,
+		})
+	}
+	if !created && initialFile != "" {
+		if rerr := os.Remove(initialFile); rerr != nil {
+			log.Printf("[SECURITY] remove %s by hand: %v", initialFile, rerr)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("failed to create bootstrap admin: %w", err)
+	}
+	if created && initialFile != "" {
+		log.Printf("[SECURITY] Initial bootstrap: created admin account %q; its password is in %s (delete the file after first sign-in)", "admin", initialFile)
+	}
+	return nil
+}
+
 func writeInitialAdminPassword(dataDir, pass string) (string, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", err

@@ -223,35 +223,6 @@ func TestPersonalShareStopsWhenOwnerDeactivated(t *testing.T) {
 	}
 }
 
-func TestShareRevocationRevokesEditor(t *testing.T) {
-	st, w, blobs := fixture(t)
-	d, ctx := st.Drive(), context.Background()
-	managers(t, d, w)
-	tr := layout(t, d, w, blobs)
-	if err := st.Groups().ReplaceGroup(ctx, &store.Group{ID: "partners", DisplayName: "Partners", ExternalID: "x-partners", Members: []string{"stranger"}}, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Share(ctx, "worker", "folder", tr.a.ID, "group", "partners", "editor"); err != nil {
-		t.Fatal(err)
-	}
-	e, err := d.EditorSession(ctx, "stranger", tr.inB.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if editable, err := drive.QueryInt(ctx, d, `SELECT CASE WHEN editable THEN 1 ELSE 0 END FROM drive_editor_sessions WHERE id=?`, e.ID); err != nil || editable != 1 {
-		t.Fatalf("editor through a folder share not editable: %d %v", editable, err)
-	}
-	if _, err = d.PendingRevocations(ctx); err != nil || revoked(t, d, e.ID) {
-		t.Fatalf("live shared editor revoked: %v", err)
-	}
-	if err = st.Groups().ReplaceGroup(ctx, &store.Group{ID: "partners", DisplayName: "Partners", ExternalID: "x-partners"}, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.PendingRevocations(ctx); err != nil || !revoked(t, d, e.ID) {
-		t.Fatalf("editor kept after leaving the group: %v", err)
-	}
-}
-
 func TestSharedWithMe(t *testing.T) {
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()

@@ -20,7 +20,7 @@ describe('SharedView', () => {
     render(<SharedView openInNewTab={false} />);
     expect((await screen.findAllByText('Finance · Editor')).length).toBeGreaterThan(0);
     expect(screen.getAllByText('Ann Lee · Reader').length).toBeGreaterThan(0);
-    expect(screen.getByRole('link', { name: 'draft.docx' }).getAttribute('href')).toBe('/editor.html?file=f9');
+    expect(screen.getByRole('link', { name: 'draft.docx' }).getAttribute('href')).toBe('/api/drive/files/f9/download');
     fireEvent.click(screen.getByRole('button', { name: 'Budgets' }));
     expect(await screen.findByRole('link', { name: 'q1.xlsx' })).toBeTruthy();
     expect(screen.getAllByText('2.0 KiB').length).toBeGreaterThan(0);

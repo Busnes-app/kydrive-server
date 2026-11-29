@@ -436,3 +436,31 @@ func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
 		t.Fatalf("genuinely full org waited %v instead of failing without retry backoff", elapsed)
 	}
 }
+
+// A pass asks at most api.SuiteGroupsBudget orgs, the next ones after the last asked, so every
+// org is asked within ceil(orgs / budget) passes. An org whose list cannot be read changes
+// nothing and does not stop the round.
+func TestMultiTenantSuiteGroupsReadABudgetPerPass(t *testing.T) {
+	m, f := multiSSO(t)
+	var ids []string
+	for i := range 100 {
+		ids = append(ids, fmt.Sprintf("org-%03d", i))
+	}
+	recordOrgs(t, m.st.Drive(), m.db, ids...)
+	f.byOrg = map[string]string{"org-010": `{}`} // no groups list: an error
+	all := append(slices.Clone(ids), "org-a", "org-b", testStaffOrg)
+	slices.Sort(all)
+	passes := (len(all) + api.SuiteGroupsBudget - 1) / api.SuiteGroupsBudget
+	for p := range passes {
+		before := len(f.orgOf)
+		api.SyncSuiteGroupsForTest(m.srv, context.Background())
+		if n := len(f.orgOf) - before; n != api.SuiteGroupsBudget {
+			t.Fatalf("pass %d asked %d orgs", p, n)
+		}
+	}
+	// The round covered every org once, then wrapped round to the first ones.
+	n := len(all)
+	if !slices.Equal(f.orgOf[:n], all) || !slices.Equal(f.orgOf[n:], all[:passes*api.SuiteGroupsBudget-n]) {
+		t.Fatalf("asked %v", f.orgOf)
+	}
+}
