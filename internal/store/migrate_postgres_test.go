@@ -158,6 +158,8 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_nonces(org_id,vault_id,nonce) VALUES('` + drive.DefaultOrg + `','vault-fixture','nonce')`,
 		`INSERT INTO drive_vault_retired_rooms(room) VALUES('retired-room')`,
 		`INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind) VALUES('` + drive.DefaultOrg + `','vault-fixture',1,'{}','op')`,
+		`INSERT INTO drive_vault_usage(org_id,items,bytes) VALUES('` + drive.DefaultOrg + `',3,300)`,
+		`INSERT INTO drive_vault_rates(org_id,vault_id,kind,since,n) VALUES('` + drive.DefaultOrg + `','vault-fixture','transition',1,2)`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('erased','org',1)`,
 	} {
 		if _, err := db.Exec(q); err != nil {
