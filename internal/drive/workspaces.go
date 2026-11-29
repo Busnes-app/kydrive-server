@@ -226,20 +226,21 @@ func (s *Store) DeletedWorkspaces(ctx context.Context, user string) ([]DeletedWo
 // as actor system, one transaction each, and returns the blobs left unreferenced for the caller
 // to remove after commit (the orphan sweep catches any it misses). A workspace with a file
 // still open in an editor (an undelivered drop) is skipped until a later run.
-func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days int) ([]string, error) {
+func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days int) ([]OrgBlob, error) {
 	if days <= 0 {
 		return nil, nil
 	}
 	stamp := at.UTC().Format(time.RFC3339Nano)
 	// Suite group workspaces are kept forever (suitegroups.go).
-	const expired = `deleted_at!='' AND julianday(?)-julianday(deleted_at)>? AND id NOT IN (SELECT workspace FROM drive_suite_groups)`
+	// A suspended org's deleted workspaces wait (orgRetains).
+	expired := `deleted_at!='' AND julianday(?)-julianday(deleted_at)>? AND id NOT IN (SELECT workspace FROM drive_suite_groups) AND ` + orgRetains("drive_workspaces")
 	ids, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE `+expired+` ORDER BY deleted_at`, stamp, days)
 	if err != nil {
 		return nil, err
 	}
-	var blobs []string
+	var blobs []OrgBlob
 	for _, id := range ids {
-		var b []string
+		var b []OrgBlob
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
 			var name, org string
@@ -277,9 +278,11 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 			if err != nil {
 				return err
 			}
-			if b, err = unreferenced(ctx, tx, candidates); err != nil {
+			ids, err := unreferenced(ctx, tx, candidates)
+			if err != nil {
 				return err
 			}
+			b = inOrg(org, ids)
 			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", fmt.Sprintf("%s name=%q", id, name)+counts+rest)
 		})
 		if err != nil {

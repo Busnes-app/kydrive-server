@@ -113,11 +113,12 @@ func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDelet
 }
 
 // ApplyVaultRetention purges vault items trashed longer than their workspace's trash age (its
-// own trash_days, else trashDays; 0 is off). The trash statement covers the purge.
-func (s *Store) ApplyVaultRetention(ctx context.Context, at time.Time, trashDays int) ([]string, error) {
-	const expired = `FROM drive_vault_file_states s JOIN drive_vaults va ON va.org_id=s.org_id AND va.id=s.vault_id
-JOIN drive_workspaces w ON w.id=va.workspace
-WHERE s.state='trashed' AND w.deleted_at='' AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
+// own trash_days, else trashDays; 0 is off). The trash statement covers the purge. A vault
+// whose workspace is gone (its founder erased, nobody active to take it) takes trashDays.
+func (s *Store) ApplyVaultRetention(ctx context.Context, at time.Time, trashDays int) ([]OrgBlob, error) {
+	expired := `FROM drive_vault_file_states s JOIN drive_vaults va ON va.org_id=s.org_id AND va.id=s.vault_id
+LEFT JOIN drive_workspaces w ON w.id=va.workspace
+WHERE s.state='trashed' AND COALESCE(w.deleted_at,'')='' AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
 	now := at.Unix()
 	rows, err := s.db.QueryContext(ctx, `SELECT s.org_id,s.vault_id,s.file_id `+expired+` ORDER BY s.at LIMIT 500`, now, trashDays)
 	if err != nil {
@@ -137,7 +138,7 @@ WHERE s.state='trashed' AND w.deleted_at='' AND ?-s.at>86400*COALESCE(NULLIF(w.t
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	var blobs []string
+	var blobs []OrgBlob
 	for _, k := range due {
 		var b []string
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -159,7 +160,7 @@ WHERE s.state='trashed' AND w.deleted_at='' AND ?-s.at>86400*COALESCE(NULLIF(w.t
 		if err != nil {
 			return blobs, err
 		}
-		blobs = append(blobs, b...)
+		blobs = append(blobs, inOrg(k.org, b)...)
 	}
 	return blobs, nil
 }

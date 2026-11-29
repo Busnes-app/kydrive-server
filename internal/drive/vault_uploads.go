@@ -185,7 +185,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	switch {
 	case err == nil:
 		done = true
-		if err := staging.RemoveAll(ctx, id); err != nil {
+		if err := objects.ScopeTree(staging, r.Org).RemoveAll(ctx, id); err != nil {
 			log.Printf("vault upload %s: committed, cleanup failed: %v", id, err)
 		}
 		return nil
