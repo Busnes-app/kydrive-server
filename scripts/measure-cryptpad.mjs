@@ -212,7 +212,8 @@ function sdkFrame(page) {
 }
 // One steady typing loop per real editor. DOCX types keys; XLSX and PPTX edit through the SDK
 // (as deploy/vault-browser/cryptpad-proof.mjs does), then push the change as CryptPad's save does.
-async function typeLoop(client, format, cps, stopAt, label) {
+// Types until control.stop is set at the end of the measurement window.
+async function typeLoop(client, format, cps, control, label) {
   const { page } = client;
   const sdk = sdkFrame(page);
   let typed = 0;
@@ -234,9 +235,9 @@ async function typeLoop(client, format, cps, stopAt, label) {
     }, label);
   }
   const interval = format === 'docx' ? 1000 / cps : 1000;
-  for (let next = Date.now(); Date.now() < stopAt; next += interval) {
+  for (let next = Date.now(); !control.stop; next += interval) {
     await new Promise(resolve => setTimeout(resolve, Math.max(0, next - Date.now())));
-    if (client.paused) { await client.paused; continue; }
+    if (control.stop) break;
     const chars = format === 'docx' ? 'x' : 'x'.repeat(cps);
     typed += chars.length;
     if (format === 'docx') await page.keyboard.insertText(chars);
@@ -349,8 +350,8 @@ async function run(stack, profile) {
       await client.page.getByRole('button', { name: 'Edit together' }).click();
       await status(client).filter({ hasText: label + ' editor ready' }).waitFor({ timeout: 60000 });
     }
-    const typingStop = Date.now() + (WARMUP_SECONDS + profile.seconds + 120) * 1000;
-    const typing = clients.filter(c => c.real).map(c => typeLoop(c, profile.format, profile.charsPerSecond, typingStop, 'editor' + c.i)
+    const typingControl = { stop: false };
+    const typing = clients.filter(c => c.real).map(c => typeLoop(c, profile.format, profile.charsPerSecond, typingControl, 'editor' + c.i)
       .catch(error => { result.errors.push('typing ' + c.i + ': ' + error.message); return 0; }));
     // Calibrate protocol editors on the real editors' own traffic.
     await new Promise(resolve => setTimeout(resolve, WARMUP_SECONDS * 1000));
@@ -433,8 +434,11 @@ async function run(stack, profile) {
         received: window.filter(f => f[1] === 'received').length,
       };
     });
-    for (const c of clients) c.paused = new Promise(() => {});
-    void typing;
+    typingControl.stop = true;
+    await Promise.all(typing);
+    // A loop that stopped early (an error, a closed page) would understate the load.
+    const expected = result.calibration.msgPerEditorPerSecond * profile.seconds;
+    for (const r of real) if (!r.closes && r.sent < 0.9 * expected) result.errors.push(`editor on doc ${r.doc} sent ${r.sent} of ~${Math.round(expected)} messages`);
     result.window = summarizeSamples(samples, profile.seconds);
     result.driveTotals = samples.at(-1).drive; // since KyDrive started, setup included
     result.history = Object.fromEntries(Object.keys(storage1).map(key => [key, storage1[key] - storage0[key]]));
