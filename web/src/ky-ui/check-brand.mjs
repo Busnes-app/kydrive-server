@@ -28,8 +28,8 @@ const userFacing = /(?:\.(?:html|webmanifest|tsx?|jsx?|mjs|go|hbs|tmpl)|(?:^|\/)
 const skipped = /\.(?:test|spec)\.|_test\.go$|(?:^|\/)(?:tests?|e2e|__tests__|testdata|node_modules|dist|vendor)\//;
 // Only whole-line comments are skipped, never code before or after one: an inline `//` may be
 // JSX text, and `/* x */ code` still holds code. A block opened at the start of a line is
-// skipped until it closes, and the rest of the closing line is scanned.
-const lineComment = /^\s*(?:\/\/|\*(?!\/)|\/\*.*\*\/\s*$|\{\s*\/\*.*\*\/\s*\}\s*$|<!--.*-->\s*$)/;
+// skipped until it closes (on the same line or a later one), and the rest of that line is scanned.
+const lineComment = /^\s*(?:\/\/|\*(?!\/))/;
 const blockOpen = /^\s*(?:\{\s*)?(\/\*|<!--)/;
 const files = execFileSync('git', ['ls-files', '-z', '--', ...dirs], { encoding: 'utf8' }).split('\0')
   .filter(file => file && userFacing.test(file) && !skipped.test(file) && !(self && file.startsWith(`${self}/`)));
