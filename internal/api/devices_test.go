@@ -275,7 +275,6 @@ func TestDeviceTokenCreatesNoAccess(t *testing.T) {
 	files := "/api/drive/files/" + f.ID
 	expect(send(t, srv, "POST", files+"/editor", "", nil, token), 403, "device editor session")
 	expect(send(t, srv, "PUT", files+"/shares", `{"principal_kind":"group","principal_id":"accgroup","role":"reader"}`, nil, token), 403, "device share")
-	expect(send(t, srv, "POST", files+"/links", `{"role":"reader","expires":0}`, nil, token), 403, "device org link")
 	expect(send(t, srv, "POST", files+"/guest-links", `{"days":7}`, nil, token), 403, "device guest link")
 	expect(send(t, srv, "PUT", "/api/drive/workspaces/"+w.ID+"/sharing", `{"editors_share":true}`, nil, token), 403, "device editors_share")
 	expect(send(t, srv, "PUT", "/api/drive/workspaces/"+w.ID+"/grants/accgroup", `{"role":"manager"}`, nil, token), 403, "device grant change")

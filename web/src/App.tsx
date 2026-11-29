@@ -4,8 +4,7 @@ import type { SuiteApp } from './components/AppHeader';
 import { Drive } from './pages/Drive';
 import type { Workspace } from './pages/Drive';
 import { SharedView } from './pages/drive/SharedView';
-import { SHARED_WITH_ME, change, ownFilesRefused, editorURL, list, workspace } from './pages/drive/client';
-import { openPendingLink, opensLinkInEditor, takeLinkFromURL } from './pages/drive/links';
+import { SHARED_WITH_ME, change, ownFilesRefused, list, workspace } from './pages/drive/client';
 import { Login } from './pages/Login';
 import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
@@ -30,7 +29,7 @@ const SETTINGS_TABS = SETTINGS_SECTIONS.map(s => `settings/${s.id}`);
 const MOVED: Record<string, string> = { settings: 'settings/account', account: 'settings/account', appearance: 'settings/appearance' };
 
 // Each page is a hash URL (#/drive, #/settings/devices), so links and Back work. Only on `/`:
-// shared links (/l#…), device linking (/link) and the picker (/pick) own theirs.
+// device linking (/link) and the picker (/pick) own theirs.
 function hashTab(): string | null {
   if (location.pathname !== '/') return null;
   const id = location.hash.replace(/^#\/?/, '');
@@ -62,7 +61,6 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    takeLinkFromURL();
     const checkAuth = async () => {
       try {
         const authResp = await fetch('/api/auth/me');
@@ -90,16 +88,6 @@ export const App: React.FC = () => {
 
     checkAuth();
   }, []);
-
-  // A link opened before signing in waits until there is a user.
-  useEffect(() => {
-    if (!user || user.must_change_password) return;
-    void openPendingLink().then(item => {
-      if (!item) return;
-      if (opensLinkInEditor(item)) { location.assign(editorURL(item)); return; }
-      setSelectedWorkspace(SHARED_WITH_ME); go('drive');
-    }, () => setNotice('This link is no longer valid. Ask whoever sent it for a new one.'));
-  }, [user]);
 
   // The app rail: once per signed-in account. Any failure leaves it hidden.
   useEffect(() => {
@@ -225,7 +213,7 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
-      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive apps={apps} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} />)}
+      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} />)}
 
       {activeTab === 'workspaces' && <AdminWorkspaces workspaces={workspaces} onWorkspacesChange={setWorkspaces} onOpen={openWorkspace} />}
       {activeTab === 'activity' && <AdminActivity />}

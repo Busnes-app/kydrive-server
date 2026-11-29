@@ -4,10 +4,11 @@ import { Alert } from '../components/Alert';
 import { FileIcon, FolderIcon } from './drive/FileIcon';
 import { bytes, change, file, folder, list, record, response, workspace, type DriveFile, type Folder, type Workspace } from './drive/client';
 
-// Another suite app opens /pick?origin=&mode=link|copy in a popup (docs/SUITE.md, contract I).
-// The query moves to session storage at once, so it survives sign-in. The server decides
-// whether the origin may be served; only the confirming click makes links (or records the
-// copy) and posts {type:'kydrive.picked', files} to the opener at exactly that origin.
+// Another suite app opens /pick?origin=&mode=copy in a popup (docs/SUITE.md, contract I). Link
+// mode is removed with organisation links (whole-drive E2E 6): the server refuses it. The query
+// moves to session storage at once, so it survives sign-in. The server decides whether the
+// origin may be served; only the confirming click records the copy and posts
+// {type:'kydrive.picked', files} to the opener at exactly that origin.
 const pending = 'ky-pending-pick';
 
 export function takePickRequestFromURL(): void {
@@ -24,7 +25,7 @@ const shareable = (w: Workspace) => w.role === 'manager' || (w.role === 'editor'
 export function Picker({ onClose }: { onClose: () => void }) {
   const [query] = useState(() => new URLSearchParams(sessionStorage.getItem(pending) ?? ''));
   const origin = query.get('origin') ?? '';
-  const mode = query.get('mode') || 'link';
+  const mode = query.get('mode') ?? '';
   const [app, setApp] = useState<string | null>(null);
   const [refused, setRefused] = useState('');
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -33,7 +34,6 @@ export function Picker({ onClose }: { onClose: () => void }) {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [files, setFiles] = useState<DriveFile[]>([]);
   const [chosen, setChosen] = useState<Map<string, DriveFile>>(new Map());
-  const [days, setDays] = useState(30);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const once = useRef(false);
@@ -67,18 +67,18 @@ export function Picker({ onClose }: { onClose: () => void }) {
     if (once.current) return;
     once.current = true; setBusy(true); setError('');
     try {
-      const v = await change('/api/drive/pick', 'POST', { origin, mode, files: [...chosen.keys()], ...(mode === 'link' ? { days } : {}) });
+      const v = await change('/api/drive/pick', 'POST', { origin, mode, files: [...chosen.keys()] });
       if (!record(v) || !Array.isArray(v.files)) throw new Error('Unexpected server response.');
       opener.postMessage({ type: 'kydrive.picked', files: v.files }, origin);
       close();
     } catch (e) { once.current = false; setBusy(false); setError(e instanceof Error ? e.message : 'Sharing failed.'); }
   };
 
-  const verb = mode === 'copy' ? 'Attach' : 'Share';
+  const verb = 'Attach';
   const n = chosen.size;
   return <main className="page" style={{ maxWidth: '48rem', margin: '0 auto' }}>
     <header className="page-header"><div><h1>Choose files from KyDrive</h1>
-      {app && <p className="page-desc">{mode === 'copy' ? `${app} will receive a copy of each file you choose.` : `${app} will receive an organisation link to each file you choose. Only signed-in people in your organisation can open it.`}</p>}
+      {app && <p className="page-desc">{`${app} will receive a copy of each file you choose.`}</p>}
     </div></header>
     {refused ? <>
       <Alert>{refused}</Alert>
@@ -100,9 +100,6 @@ export function Picker({ onClose }: { onClose: () => void }) {
         </tr>)}
       </tbody></table></div> : <div className="drive-empty"><h3>No files here</h3><p>{workspaces.length ? 'Open another folder or workspace.' : 'You have no workspace whose files you may share.'}</p></div>}
       <div className="form-row" style={{ padding: '1rem' }}>
-        {mode === 'link' && <label className="field">Link expires<select value={days} onChange={e => setDays(Number(e.target.value))}>
-          <option value={1}>In 1 day</option><option value={7}>In 7 days</option><option value={30}>In 30 days</option><option value={0}>Never</option>
-        </select></label>}
         <div className="button-row">
           <button type="button" className="btn-secondary" onClick={close}>Cancel</button>
           <button type="button" disabled={busy || n === 0} onClick={() => void confirm()}>{n === 0 ? verb : `${verb} ${n} ${n === 1 ? 'file' : 'files'}`}</button>

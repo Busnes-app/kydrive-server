@@ -37,31 +37,27 @@ This preserves the directory account and revokes its existing sessions; sign in 
 
 Beyond workspace group grants, any folder or file can be shared with a person or a group as reader, editor or manager from its Actions menu. A folder share covers everything inside it. Shares only add access; they never take away what a workspace grant gives. Workspace managers share; editors can share up to editor access when a manager turns on "Editors may share" in Workspace settings. People who received a share, even as manager, cannot pass it on. The owner of My files can share from it too; those shares stop while the owner's account is deactivated and are dropped when an administrator hands the files over. Moving a file to another workspace drops its shares.
 
-An **organisation link** gives anyone signed in to KyDrive who opens it reader or editor access to one file or folder, until it expires (1, 7 or 30 days, or never) or is revoked; create and revoke links in the same Share dialog. The link is shown once. Its secret sits after the `#`, which browsers never send to a server, so it does not appear in proxy logs; every opening is audited.
+Organisation links are removed (whole-drive E2E decision 6): the Share dialog no longer makes them, their routes and the `/l/` page answer 404, and a link made before grants nothing.
 
-A **guest link** shares one file or folder with people who have no account. It is off until an administrator turns it on under Settings > Guest links, which also sets the longest a link may last (default 30 days). A guest link is view and download only, or upload-only into a folder, where guests send files without seeing what is there. It always expires, can need a password (send it separately), and stops working if its creator loses the right to share the item. Because it outlives your sign-in, creating one asks you to confirm it's you (your password, or a fresh KyIdentity sign-in) unless you did so in the last five minutes. A password change, reset or replacement, or deactivation of the creator's account, ends their guest links for good: reactivation does not bring them back. Organisation links stay. Guest pages send no referrer, ask search engines not to index them and set no cookies; turning guest links off stops all of them at once.
+A **guest link** shares one file or folder with people who have no account. It is off until an administrator turns it on under Settings > Guest links, which also sets the longest a link may last (default 30 days). A guest link is view and download only, or upload-only into a folder, where guests send files without seeing what is there. It always expires, can need a password (send it separately), and stops working if its creator loses the right to share the item. Because it outlives your sign-in, creating one asks you to confirm it's you (your password, or a fresh KyIdentity sign-in) unless you did so in the last five minutes. A password change, reset or replacement, or deactivation of the creator's account, ends their guest links for good: reactivation does not bring them back. Guest pages send no referrer, ask search engines not to index them and set no cookies; turning guest links off stops all of them at once.
 
 Items shared with you outside your own workspaces, or at a higher role than your workspace access gives you, appear under **Shared with me**, where you can browse shared folders and open or download files. Inside a folder shared with you as editor or manager you can also upload files, create folders and documents, and rename or move to trash what is in it (Move to trash asks first: the item goes to the trash of the drive it was shared from, which you cannot open, so ask whoever shared it to restore it); the shared folder itself, and a file shared on its own, stay where and as the owner put them (you cannot rename, move, trash or permanently delete them, or delete their old versions), and you cannot share them further. Removing a share, or removing someone from a shared group, ends their open editor at once.
 
 ## KyPost
 
 When KyPost is paired, each person decides under **Settings → Files** whether KyPost may save
-and share their files (on by default when KyIdentity paired the apps, off when the operator
+their mail attachments (on by default when KyIdentity paired the apps, off when the operator
 did). KyPost then saves mail attachments into a `Mail attachments` folder in that person's My
-files, as their own ordinary files, and can share one of them by a reader organisation link.
-It can also read a copy of a file the person chose for it in the picker, for 24 hours. It
-cannot open, list, download, move, delete or share anything else and never reaches shared
-workspaces. Guest links for people outside the organisation it can make only while the
-administrator allows guest links and the person has also turned on **Let KyPost create guest
-links for people outside the organisation** (off by default), and only view links to files in
-`Mail attachments`, listed in the file's Share dialog for revoking; dedicated installer administrators and local
-accounts cannot be named by it. Details and the wire contract: [KYPOST.md](KYPOST.md).
+files, as their own ordinary files. It cannot open, list, download, move, delete or share
+anything and never reaches shared workspaces; dedicated installer administrators and local
+accounts cannot be named by it. Its links, guest links and file fetch, and KyDrive's **Email
+a link**, are removed (whole-drive E2E decision 6, OQ4 (a)). Details and the wire contract: [KYPOST.md](KYPOST.md).
 
 ## Picker
 
 Another suite app can ask a person to choose files in KyDrive (`/pick`). Only the person's
-confirming click shares anything: an organisation link to each chosen file, or, for KyPost,
-the right to fetch a copy of it for 24 hours. Only files the person may share are offered, and
+confirming click sends anything: the chosen files' names, sizes and IDs, to KyPost only (copy
+mode; link mode is removed with organisation links). Only files the person may share are offered, and
 only apps in their KyIdentity suite list can ask. Details: [SUITE.md](SUITE.md).
 
 ## Leavers

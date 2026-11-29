@@ -19,7 +19,7 @@ var (
 	deviceAllowed = []string{
 		"AddFolder", "AppendUpload", "Authorize", "AuthorizeItem", "CancelUpload", "Changes", "Children", "CompleteUpload",
 		"CopyFile", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath", "Folders",
-		"GuestLinks", "Grants", "Links", "Lookup", "MoveFile", "MoveFolder", "People", "Publish", "PurgeFile",
+		"GuestLinks", "Grants", "Lookup", "MoveFile", "MoveFolder", "People", "Publish", "PurgeFile",
 		"PurgeFolder", "PurgeVersion", "RestoreVersion", "SetFolderTrash", "SetFolderTrashSince", "SetTrash", "SharedWithMe",
 		"Shares", "Snapshot", "StartUpload", "UnlinkDevice", "Upload", "Versions", "Workspaces",
 		// Device-only vault routes. Membership writes also verify the vault manager's signature.
@@ -31,11 +31,9 @@ var (
 	}
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
-		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateLink",
-		"CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "OpenLink", "Quota",
+		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "EditorSession", "Grant", "Quota",
 		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
-		"SetPeerSetting", "Share", "Unshare", "RecordPicks", "SetPeerGuestSetting",
-		"ViewCopy", "CloseViewCopy",
+		"SetPeerSetting", "Share", "Unshare", "RecordPicks", "ViewCopy", "CloseViewCopy",
 	}
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
@@ -48,7 +46,7 @@ var (
 		"PruneChanges", "PruneDevices", "PublishEditor", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevocationStatus", "RevokeSSOEditors", "RevokeUserCredentials", "RevokeUserEditors", "RevokeUserEditorsBefore", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// KyPost's signed routes and ticket uploads.
-		"ExpireTickets", "IssueTicket", "PeerFetch", "PeerFree", "PeerGuestLink", "PeerGuestSetting", "PeerSetting", "Ticket", "TicketUpload",
+		"ExpireTickets", "IssueTicket", "PeerFree", "PeerSetting", "Ticket", "TicketUpload",
 		"IssueViewTicket", "StoreViewCopy", "ViewTicket", "ExpireViewCopies", "ViewClosed", "ViewDownload", "PendingViewDrops", "MarkViewDropped",
 	}
 )
@@ -89,7 +87,8 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	orgLink, linkToken, err := d.CreateLink(ctx, "worker", "file", f.ID, "reader", 0)
+	week := time.Now().Add(7 * 24 * time.Hour).Unix()
+	guestLink, _, err := d.CreateGuestLink(ctx, "worker", "file", f.ID, week, "", false, 30*24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +98,6 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 	}
 	link(t, d, "worker")
 	dev := mustDevices(t, d, "worker")[0].ID
-	week := time.Now().Add(7 * 24 * time.Hour).Unix()
 
 	spare := ""
 	calls := map[string]func(context.Context) error{
@@ -116,13 +114,8 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 			_, err := d.Share(c, "worker", "file", f.ID, "group", "team", "reader")
 			return err
 		},
-		"Unshare": func(c context.Context) error { return d.Unshare(c, "worker", share.ID) },
-		"CreateLink": func(c context.Context) error {
-			_, _, err := d.CreateLink(c, "worker", "file", f.ID, "editor", 0)
-			return err
-		},
-		"OpenLink":   func(c context.Context) error { _, err := d.OpenLink(c, "stranger", linkToken); return err },
-		"RevokeLink": func(c context.Context) error { return d.RevokeLink(c, "worker", orgLink.ID) },
+		"Unshare":    func(c context.Context) error { return d.Unshare(c, "worker", share.ID) },
+		"RevokeLink": func(c context.Context) error { return d.RevokeLink(c, "worker", guestLink.ID) },
 		"CreateGuestLink": func(c context.Context) error {
 			_, _, err := d.CreateGuestLink(c, "worker", "file", f.ID, week, "", false, 30*24*time.Hour)
 			return err
@@ -170,10 +163,9 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 			}
 			return d.RestoreWorkspace(c, "admin", x.ID)
 		},
-		"SetPeerSetting":      func(c context.Context) error { return d.SetPeerSetting(c, "worker", false) },
-		"SetRetention":        func(c context.Context) error { return d.SetRetention(c, "admin", w.ID, 30, 0) },
-		"RecordPicks":         func(c context.Context) error { return d.RecordPicks(c, "worker", []string{f.ID}) },
-		"SetPeerGuestSetting": func(c context.Context) error { return d.SetPeerGuestSetting(c, "worker", true) },
+		"SetPeerSetting": func(c context.Context) error { return d.SetPeerSetting(c, "worker", false) },
+		"SetRetention":   func(c context.Context) error { return d.SetRetention(c, "admin", w.ID, 30, 0) },
+		"RecordPicks":    func(c context.Context) error { return d.RecordPicks(c, "worker", []string{f.ID}) },
 	}
 	for _, name := range deviceRefused {
 		call, ok := calls[name]

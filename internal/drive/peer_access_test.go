@@ -13,22 +13,21 @@ import (
 )
 
 // KyPost acting for a user (a peer context) may add new files to that user's Mail attachments
-// folder and put a reader organisation link on one of them. Everything else is refused. Every
+// folder. Everything else is refused. Every
 // exported Store method is in exactly one list.
 var (
 	peerAllowed = []string{
-		"AppendUpload", "CompleteUpload", "CreateLink", "IssueTicket", "PeerFetch", "PeerFree", "PeerGuestLink", "PeerGuestSetting", "PeerSetting", "Publish", "StartUpload",
+		"AppendUpload", "CompleteUpload", "IssueTicket", "PeerFree", "PeerSetting", "Publish", "StartUpload",
 		"Ticket", "TicketUpload", "Upload", "IssueViewTicket", "StoreViewCopy", "ViewTicket",
 	}
 	peerRefused = []string{
 		"AddFolder", "ApproveLink", "ApprovePhone", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
 		"CopyFile", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
 		"DeletedWorkspaces", "Devices", "EditorSession", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
-		"Folders", "Grant", "Grants", "GuestLinks", "Links", "Lookup", "MoveFile", "MoveFolder",
-		"OpenLink", "People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
+		"Folders", "Grant", "Grants", "GuestLinks", "Lookup", "MoveFile", "MoveFolder",
+		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
 		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
-		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "RecordPicks", "SetPeerGuestSetting",
-		"ViewCopy", "CloseViewCopy",
+		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces", "RecordPicks", "ViewCopy", "CloseViewCopy",
 	}
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
@@ -133,7 +132,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	orgLink, linkToken, err := d.CreateLink(ctx, "worker", "file", e.mail.ID, "reader", 0)
+	guestLink, _, err := d.CreateGuestLink(ctx, "worker", "file", e.mail.ID, week, "", false, 30*24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +209,6 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"Grant":      func(c context.Context) error { return d.Grant(c, "worker", e.shared, "team", "manager") },
 		"Grants":     func(c context.Context) error { _, err := d.Grants(c, "worker", e.shared); return err },
 		"GuestLinks": func(c context.Context) error { _, err := d.GuestLinks(c, "worker", "file", e.mail.ID); return err },
-		"Links":      func(c context.Context) error { _, err := d.Links(c, "worker", "file", e.mail.ID); return err },
 		"Lookup": func(c context.Context) error {
 			_, err := d.Lookup(c, "worker", e.home, e.attachments, "mail.pdf")
 			return err
@@ -224,8 +222,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			_, err := d.MoveFolder(c, "worker", e.attachments, "", drive.PeerFolderName)
 			return err
 		},
-		"OpenLink": func(c context.Context) error { _, err := d.OpenLink(c, "stranger", linkToken); return err },
-		"People":   func(c context.Context) error { _, err := d.People(c, "worker", "stra"); return err },
+		"People": func(c context.Context) error { _, err := d.People(c, "worker", "stra"); return err },
 		"PurgeFile": func(c context.Context) error {
 			f := fresh(c)
 			if err := d.SetTrash(ctx, "worker", f.ID, 1, true); err != nil {
@@ -281,7 +278,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			return d.RestoreWorkspace(c, "admin", x.ID)
 		},
 		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false) },
-		"RevokeLink":         func(c context.Context) error { return d.RevokeLink(c, "worker", orgLink.ID) },
+		"RevokeLink":         func(c context.Context) error { return d.RevokeLink(c, "worker", guestLink.ID) },
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },
 		"SetEditorsShare":    func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },
 		"SetFolderTrash": func(c context.Context) error {
@@ -307,10 +304,9 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			_, err := d.CloseViewCopy(c, "worker", storeView(t, d, e.peer, "worker", e.blobs).ID)
 			return err
 		},
-		"RecordPicks":         func(c context.Context) error { return d.RecordPicks(c, "worker", []string{e.mail.ID}) },
-		"SetPeerGuestSetting": func(c context.Context) error { return d.SetPeerGuestSetting(c, "worker", true) },
-		"SetRetention":        func(c context.Context) error { return d.SetRetention(c, "admin", e.shared, 30, 0) },
-		"SetTrash":            func(c context.Context) error { return d.SetTrash(c, "worker", fresh(c).ID, 1, true) },
+		"RecordPicks":  func(c context.Context) error { return d.RecordPicks(c, "worker", []string{e.mail.ID}) },
+		"SetRetention": func(c context.Context) error { return d.SetRetention(c, "admin", e.shared, 30, 0) },
+		"SetTrash":     func(c context.Context) error { return d.SetTrash(c, "worker", fresh(c).ID, 1, true) },
 		"Share": func(c context.Context) error {
 			_, err := d.Share(c, "worker", "file", e.mail.ID, "group", "team", "reader")
 			return err
@@ -338,7 +334,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 }
 
 // The allowed methods are narrower than they look: only a new file in the user's own Mail
-// attachments folder, and only a reader organisation link on a file directly in it.
+// attachments folder, and nothing else: no link and no read.
 func TestPeerAllowedMethodsStayInTheFolder(t *testing.T) {
 	e := newPeerEnv(t)
 	d, p := e.d, e.peer
@@ -356,36 +352,19 @@ func TestPeerAllowedMethodsStayInTheFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, refusals["Upload of a session at the root"] = d.Upload(p, "worker", u.ID)
-	_, _, refusals["CreateLink editor"] = d.CreateLink(p, "worker", "file", e.mail.ID, "editor", 0)
-	_, _, refusals["CreateLink on the folder"] = d.CreateLink(p, "worker", "folder", e.attachments, "reader", 0)
-	_, _, refusals["CreateLink on a file at the root"] = d.CreateLink(p, "worker", "file", e.root.ID, "reader", 0)
-	_, _, refusals["CreateLink on a shared workspace file"] = d.CreateLink(p, "worker", "file", e.team.ID, "reader", 0)
-	_, _, refusals["CreateLink as another user"] = d.CreateLink(p, "stranger", "file", e.mail.ID, "reader", 0)
 	_, _, refusals["IssueTicket without a peer context"] = d.IssueTicket(e.ctx, "worker", "a.txt", 1, 10)
-	if err := d.SetPeerGuestSetting(e.ctx, "worker", true); err != nil {
+	// KyPost's links and fetch are removed (whole-drive E2E 6, OQ4 a): a peer reads nothing,
+	// even a file the user picked for it, and makes no link.
+	if err := d.RecordPicks(e.ctx, "worker", []string{e.mail.ID}); err != nil {
 		t.Fatal(err)
 	}
+	_, refusals["File, a picked one"] = d.File(p, "worker", e.mail.ID, 1)
 	week, life := time.Now().Add(7*24*time.Hour).Unix(), 30*24*time.Hour
-	_, _, refusals["PeerGuestLink without a peer context"] = d.PeerGuestLink(e.ctx, "worker", e.mail.ID, week, life)
-	_, _, refusals["PeerGuestLink on a file at the root"] = d.PeerGuestLink(p, "worker", e.root.ID, week, life)
-	_, _, refusals["PeerGuestLink on a shared workspace file"] = d.PeerGuestLink(p, "worker", e.team.ID, week, life)
-	_, _, refusals["PeerGuestLink as another user"] = d.PeerGuestLink(p, "stranger", e.mail.ID, week, life)
+	_, _, refusals["CreateGuestLink in Mail attachments"] = d.CreateGuestLink(p, "worker", "file", e.mail.ID, week, "", false, life)
 	for what, err := range refusals {
 		if !errors.Is(err, drive.ErrDenied) {
 			t.Errorf("%s: %v", what, err)
 		}
-	}
-	if _, _, err := d.CreateLink(p, "worker", "file", e.mail.ID, "reader", 0); err != nil {
-		t.Fatalf("reader link in Mail attachments: %v", err)
-	}
-	if _, _, err := d.PeerGuestLink(p, "worker", e.mail.ID, week, life); err != nil {
-		t.Fatalf("guest link in Mail attachments: %v", err)
-	}
-	if err := d.SetPeerGuestSetting(e.ctx, "worker", false); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := d.PeerGuestLink(p, "worker", e.mail.ID, week, life); !errors.Is(err, drive.ErrPeerGuestOff) {
-		t.Errorf("guest switch off: %v", err)
 	}
 	if _, err := d.Publish(p, "worker", drive.File{Workspace: e.home, Parent: e.attachments, Name: "direct.txt"}, v(), 0); err != nil {
 		t.Fatalf("new file in Mail attachments: %v", err)
