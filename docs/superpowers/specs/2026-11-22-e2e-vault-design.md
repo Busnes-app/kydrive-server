@@ -420,13 +420,14 @@ Decided by turnstone on 29 November 2026 for the metering; compaction is a quest
 owner and is not built.
 
 - **What grows.** Membership records, editor bindings with their rooms and blob reservations,
-  retired rooms, deletion statements and their nonces. None is freed when its file goes:
+  retired rooms, tree statements (S2's create, move, trash, restore and purge) with their
+  nonces and feed entries. None is freed when its file goes:
   records and statements are the vault's history, nonces stop replays and retired rooms stop a
   room being bound twice.
 - **Built now: metering** (`internal/drive/vault_meter.go`, drive schema 39). Each such write
   charges its rows and bytes to its org in the same transaction, in `drive_vault_usage`,
   against a lifetime allowance (default a million rows and 1 GiB per org), and counts against
-  its vault's hourly rate: 600 deletion statements, 600 membership records and 240 editor
+  its vault's hourly rate: 600 tree statements, 600 membership records and 240 editor
   bindings, each counted apart, so editors cannot spend the budget only managers' records use.
   Past either, the write is refused (`ErrQuota`, 413) and stores nothing. A revocation (a
   `remove`, or a `role` change that lowers a role) is charged but never refused: a spent
@@ -448,11 +449,12 @@ owner and is not built.
   - *Key history.* Rotation records carry the previous generation's key wrapped to the new one
     (`State.Previous`). They stay for as long as any version, checkpoint or room history
     encrypted under an older generation exists.
-  - *Replay protection.* A deletion statement must cite the exact current head, so a nonce
-    only matters while the head it was used under is current. A nonce table keyed by head can
-    drop every nonce of an older head when the head moves; until it moves, rates bound it. A
-    head that never moves needs either a forced rotation or a signed time in the statement with
-    a bounded acceptance window: an owner decision, since it changes the statement format.
+  - *Replay protection.* A tree statement must cite the exact current membership head and
+    extend the tree head by one, so the chain already refuses a replay; the nonce is a second
+    guard. Compacting nonces is therefore safe for every statement below the tree head, but
+    compacting the feed is not: clients verify the tree from the feed (S2), so a compacted feed
+    needs a member-signed checkpoint of the tree state that devices accept in place of the
+    entries it replaces, with the same rule as the log for devices older than it.
   - *Room tombstones.* A retired room must never be bound again while the relay still holds its
     history or any grant for it can be live. Tombstones can be partitioned by retirement month
     and dropped only once the relay has deleted the room (9A's `REMOVE_DOCUMENT`) and the

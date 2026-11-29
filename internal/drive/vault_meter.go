@@ -10,7 +10,7 @@ import (
 )
 
 // Vault control-plane metering (Daybreak DB-H2). Membership records, editor bindings with their
-// rooms and blob reservations, deletion statements and their nonces stay in the database, and
+// rooms and blob reservations, tree statements with their nonces and feed entries stay in the database, and
 // a purge moves rooms to the retired list rather than freeing them. Each write charges its rows
 // and bytes to its org in the same transaction, against VaultMeter's allowance, and counts
 // against the vault's hourly rate for its kind. Charges are not refunded: these rows outlive
@@ -28,7 +28,7 @@ type VaultMeter struct {
 }
 
 // DefaultVaultMeter is what Open sets: a million rows and 1 GiB per org; a vault may take 600
-// deletion statements, 600 membership records and 240 editor bindings an hour.
+// tree statements, 600 membership records and 240 editor bindings an hour.
 var DefaultVaultMeter = VaultMeter{Items: 1_000_000, Bytes: 1 << 30, Transitions: 600, Bindings: 240}
 
 // SetVaultMeter replaces the store's allowance; call it before serving.
@@ -38,7 +38,7 @@ func (s *Store) SetVaultMeter(m VaultMeter) { s.meter = m }
 // statements and bindings cannot spend the budget a removal needs; and a revocation (a removal
 // or a demotion) is charged but never refused, so a spent allowance cannot keep a member in.
 const (
-	vaultTransition = "transition" // deletion statements
+	vaultTransition = "transition" // tree statements (create, move, trash, restore, purge)
 	vaultMembership = "membership" // membership records
 	vaultRevocation = "revocation" // records that remove a member or lower a role
 	vaultBinding    = "binding"    // editor bindings

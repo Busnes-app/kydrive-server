@@ -685,7 +685,7 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 	}
 }
 
-// Deletion statements and membership records are charged to the org and count against the
+// Tree statements and membership records are charged to the org and count against the
 // vault's hourly rates: past either, the write is refused with 413 and stores nothing. A
 // manager's removal still commits once editors' statements have spent both, and the removed
 // member is then refused (DB-H2).
@@ -693,18 +693,19 @@ func TestVaultTransitionsAreMetered(t *testing.T) {
 	v := newUploadVault(t) // two membership records: create and add
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))
-	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 1000, Bytes: 1 << 30, Transitions: 2, Bindings: 240})
+	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 1000, Bytes: 1 << 30, Transitions: 3, Bindings: 240})
+	v.place(file)
 	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0), 204)
 	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Restore, 0), 204)
 	v.apply(v.ed, v.deletion("usr_upzed", v.edKey, file, vault.Trash, 0), 413)
-	if n := v.count(`SELECT COUNT(*) FROM drive_vault_nonces`); n != 2 {
-		t.Fatalf("%d nonces stored, want 2: a refused statement stores nothing", n)
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_nonces`); n != 3 {
+		t.Fatalf("%d nonces stored, want 3: a refused statement stores nothing", n)
 	}
-	if n := v.count(`SELECT items FROM drive_vault_usage`); n != 2+2*2 {
-		t.Fatalf("charged %d rows, want 6", n)
+	if n := v.count(`SELECT items FROM drive_vault_usage`); n != 2+3*3 {
+		t.Fatalf("charged %d rows, want 11", n)
 	}
 	// The editor's statements spent the hourly rate and the whole allowance: the removal commits.
-	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 6, Bytes: 1 << 30, Transitions: 2, Bindings: 240})
+	v.st.Drive().SetVaultMeter(drive.VaultMeter{Items: 11, Bytes: 1 << 30, Transitions: 3, Bindings: 240})
 	statement := v.deletion("usr_upzed", v.edKey, file, vault.Restore, 0)
 	v.remove()
 	v.apply(v.ed, statement, 404)
