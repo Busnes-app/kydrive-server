@@ -79,7 +79,7 @@ below them is kept as the record of what was weighed.
 
   > **Amended 29 Nov (owner).** This replaces the 28 Nov rule that the web app can open
   > encrypted files only when the extension is installed. The extension is now Zentri Guard,
-  > designed in `Busnes-app/zentri-guard` `docs/specs/2026-11-29-guard-design.md`. Why: making
+  > designed in `Busnes-app/kyverify` `docs/specs/2026-11-29-kyverify-design.md`. Why: making
   > it mandatory for everyone causes churn. The same change is made to the web trust decision
   > in the KyIdentity Key Steward design.
 
