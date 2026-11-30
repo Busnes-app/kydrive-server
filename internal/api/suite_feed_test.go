@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -164,6 +165,16 @@ func TestBulkGroupsRescansAndOnlyExplicitlyArchives(t *testing.T) {
 	api.SyncSuiteGroupsForTest(m.srv, ctx)
 	archived := feedWorkspace(t, m, "archive")
 	absent := feedWorkspace(t, m, "absent")
+	var groupID string
+	if err := m.db.QueryRow(`SELECT grp FROM drive_suite_groups WHERE kyid='archive'`).Scan(&groupID); err != nil {
+		t.Fatal(err)
+	}
+	staffCtx := drive.WithOrg(ctx, feedOrgA)
+	for _, role := range []string{"manager", ""} {
+		if err := m.st.Drive().Grant(staffCtx, "staff", archived, groupID, role); !errors.Is(err, drive.ErrDenied) {
+			t.Fatalf("staff changed the directory editor grant to %q: %v", role, err)
+		}
+	}
 	if n := m.count(t, `SELECT COUNT(*) FROM group_members gm JOIN drive_suite_groups g ON g.grp=gm.group_id WHERE g.kyid='archive' AND gm.user_id=?`, bob); n != 0 {
 		t.Fatal("foreign subject became a member")
 	}
@@ -196,6 +207,9 @@ func TestBulkGroupsRescansAndOnlyExplicitlyArchives(t *testing.T) {
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_workspaces WHERE id=? AND deleted_at<>''`, archived); n != 1 {
 		t.Fatal("explicit tombstone did not archive the workspace")
 	}
+	if err := m.st.Drive().RestoreWorkspace(staffCtx, "staff", archived); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("staff could override a directory archive: %v", err)
+	}
 	if err := m.st.Drive().Authorize(ctx, alice, absent, 2); err != nil {
 		t.Fatalf("absence or foreign entry changed materialized membership: %v", err)
 	}
@@ -206,6 +220,20 @@ func TestBulkGroupsRescansAndOnlyExplicitlyArchives(t *testing.T) {
 	}
 	if v, err := m.st.Drive().SuiteFeedCursor(ctx); err != nil || v != (drive.SuiteFeedCursor{Position: "2.absent", Generation: "restored"}) {
 		t.Fatalf("resume cursor: %+v, %v", v, err)
+	}
+	reply(feedReply(groupResponse{Groups: []suitedir.GroupChange{groupChange(feedOrgA, "archive", 3, "alice")}, Generation: "restored"}))
+	api.SyncSuiteGroupsForTest(m.srv, ctx)
+	if err := m.st.Drive().Authorize(ctx, alice, archived, 2); err != nil {
+		t.Fatalf("directory did not unarchive the same workspace: %v", err)
+	}
+	if _, err := m.db.Exec(`UPDATE drive_workspaces SET deleted_at='already trashed',deleted_by='staff' WHERE id=? AND org_id=?`, archived, feedOrgA); err != nil {
+		t.Fatal(err)
+	}
+	tombstone.Revision = 4
+	reply(feedReply(groupResponse{Groups: []suitedir.GroupChange{tombstone}, Generation: "restored"}))
+	api.SyncSuiteGroupsForTest(m.srv, ctx)
+	if err := m.st.Drive().RestoreWorkspace(staffCtx, "staff", archived); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("directory archive retained the local override on an already trashed workspace: %v", err)
 	}
 }
 

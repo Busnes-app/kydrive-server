@@ -443,6 +443,15 @@ func (s *Store) Grant(ctx context.Context, user, workspace, group, role string) 
 				return err
 			}
 		}
+		if s.Multi() && role != "editor" {
+			var managed bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_suite_groups WHERE workspace=? AND grp=?)`, workspace, group).Scan(&managed); err != nil {
+				return err
+			}
+			if managed {
+				return ErrDenied
+			}
+		}
 		if role == "" {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_grants WHERE workspace=? AND group_id=?`, workspace, group); err != nil {
 				return err

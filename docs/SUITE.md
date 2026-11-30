@@ -35,7 +35,9 @@ Suite group workspaces are kept even when empty and are never purged by the tras
 Directory changes are audited as `suite_group.*` events with IDs and counts only.
 Single-tenant installs still read the complete list each pass. An administrator's local
 restore or deletion of a suite workspace is undone on the next single-tenant pass if
-the directory still lists the opposite state.
+the directory still lists the opposite state. In multi mode the directory owns the
+suite group's editor grant and an explicit archive; staff cannot override those two
+settings locally.
 
 ### Multi-tenant polling
 

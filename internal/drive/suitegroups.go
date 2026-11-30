@@ -110,6 +110,11 @@ func (s *Store) reconcileSuiteGroup(ctx context.Context, tx *sql.Tx, org string,
 			r.Archived++
 			return event(ctx, tx, "system", "suite_group.archived", fmt.Sprintf("%s members_removed=%d%s", resource, removed, counts))
 		}
+		if s.Multi() {
+			if _, err := tx.ExecContext(ctx, `UPDATE drive_workspaces SET deleted_by='system' WHERE id=? AND org_id=? AND deleted_by<>'system'`, workspace, org); err != nil {
+				return err
+			}
+		}
 		if removed > 0 {
 			r.MembersChanged++
 			return event(ctx, tx, "system", "suite_group.members_changed", fmt.Sprintf("%s added=0 removed=%d", resource, removed))
