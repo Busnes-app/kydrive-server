@@ -50,6 +50,9 @@ type Keys struct {
 	org string // "" on a single-tenant install
 }
 
+// OrgID is the trusted storage org, or empty for the single-tenant deployment key.
+func (k Keys) OrgID() string { return k.org }
+
 // Deployment is the single-tenant Keys: the deployment key itself.
 func Deployment(key []byte) Keys { return Keys{key: key} }
 

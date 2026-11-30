@@ -61,7 +61,7 @@ type multiAPI struct {
 	ids     map[string]map[string]string // org -> kind -> ID
 }
 
-func setupEmptyMultiServer(t *testing.T) *multiAPI {
+func setupEmptyMultiServer(t *testing.T, cells ...string) *multiAPI {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "drive-api-")
 	if err != nil {
@@ -73,6 +73,7 @@ func setupEmptyMultiServer(t *testing.T) *multiAPI {
 	db := testdb.Config(t)
 	db.DataDir = cfg.Database.DataDir
 	db.Tenancy, db.StaffOrg = drive.TenancyMulti, testStaffOrg
+	db.Cells = cells
 	cfg.Database = db
 	cfg.Captcha.Provider = "none"
 	ctx := context.Background()

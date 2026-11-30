@@ -348,16 +348,40 @@ func (s *Server) viewRoot() objects.Store {
 	return objects.Dir(filepath.Join(s.config.Database.DataDir, "view"))
 }
 
-// discardBlob removes a blob that never became a version. A failure is logged; the orphan
-// sweep retries it.
-func (s *Server) discardBlob(id string) {
-	if err := drive.RemoveBlobs(s.blobRoot(), []string{id}); err != nil {
-		log.Printf("discard blob %s: %v", id, err)
+func (s *Server) discardBlob(ctx context.Context, st objects.Store, id string, publishErr error) {
+	if s.bucket == nil {
+		if err := drive.RemoveBlobs(st, []string{id}); err != nil {
+			log.Printf("discard blob %s: %v", id, err)
+		}
+		return
+	}
+	// A transport error at COMMIT can mean it succeeded. Only remove blobs after known rollbacks.
+	switch {
+	case errors.Is(publishErr, drive.ErrConflict), errors.Is(publishErr, drive.ErrQuota),
+		errors.Is(publishErr, drive.ErrDenied), errors.Is(publishErr, drive.ErrNotFound),
+		errors.Is(publishErr, drive.ErrInvalid), errors.Is(publishErr, drive.ErrPassword):
+	default:
+		return // the orphan sweep checks committed references before deleting
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := st.Remove(cleanup, id); err != nil {
+		log.Print("discard upload blob: removal deferred to orphan sweep")
 	}
 }
 
 func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	s.answerAfterBody(w)
+	started := time.Now()
+	var preflight, blob, publish, cleanup time.Duration
+	stage := "preflight"
+	if s.bucket != nil {
+		defer func() {
+			if elapsed := time.Since(started); elapsed >= time.Second {
+				log.Printf("drive upload: stage=%s total=%s preflight=%s blob=%s publish=%s cleanup=%s", stage, elapsed, preflight, blob, publish, cleanup)
+			}
+		}()
+	}
 	user := s.driveUser(r).ID
 	f := drive.File{Workspace: r.PathValue("id"), Parent: r.URL.Query().Get("parent"), Name: r.URL.Query().Get("name"), ID: r.URL.Query().Get("file")}
 	expected, err := strconv.ParseInt(r.URL.Query().Get("revision"), 10, 64)
@@ -391,11 +415,15 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, drive.ErrInvalid)
 		return
 	}
-	v, err := s.writeBlob(r.Context(), f.Workspace, r.Body, uploadLimit)
+	preflight = time.Since(started)
+	stage = "blob"
+	v, st, err := s.writeBlob(r.Context(), f.Workspace, r.Body, uploadLimit)
+	blob = time.Since(started) - preflight
 	if err != nil {
 		s.driveError(w, err)
 		return
 	}
+	stage = "publish"
 	v.Mtime = mtime
 	var out drive.File
 	err = drive.RetryPool(r.Context(), func() error {
@@ -403,11 +431,14 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 		out, perr = s.store.Drive().Publish(r.Context(), user, f, v, expected)
 		return perr
 	})
+	publish = time.Since(started) - preflight - blob
 	if err != nil {
-		s.discardBlob(v.Blob)
+		s.discardBlob(r.Context(), st, v.Blob, err)
+		cleanup = time.Since(started) - preflight - blob - publish
 		s.driveError(w, err)
 		return
 	}
+	stage = "published"
 	s.writeJSON(w, 201, out)
 }
 
@@ -420,13 +451,27 @@ func (s *Server) openBlob(ctx context.Context, f drive.File) (io.ReadSeekCloser,
 	return drive.OpenBlob(s.blobRoot(), f.Blob, k, f.Sealed, f.Size)
 }
 
-// writeBlob seals r as a new blob for workspace.
-func (s *Server) writeBlob(ctx context.Context, workspace string, r io.Reader, limit int64) (drive.Version, error) {
+// writeBlob returns the exact store used for the write, for cleanup if metadata rejects it.
+func (s *Server) writeBlob(ctx context.Context, workspace string, r io.Reader, limit int64) (drive.Version, objects.Store, error) {
 	k, err := s.store.Drive().KeysFor(ctx, workspace)
 	if err != nil {
-		return drive.Version{}, err
+		return drive.Version{}, nil, err
 	}
-	return drive.WriteBlob(s.blobRoot(), k, r, limit)
+	return s.writeBlobWithKeys(ctx, k, r, limit)
+}
+
+func (s *Server) writeBlobWithKeys(ctx context.Context, k drive.Keys, r io.Reader, limit int64) (drive.Version, objects.Store, error) {
+	if s.bucket == nil {
+		st := s.blobRoot()
+		v, err := drive.WriteBlob(st, k, r, limit)
+		return v, st, err
+	}
+	st, err := s.orgStore(ctx, k.OrgID(), "blobs")
+	if err != nil {
+		return drive.Version{}, nil, err
+	}
+	v, err := drive.WriteBlobContext(ctx, st, k, r, limit)
+	return v, st, err
 }
 
 // openFile opens f's current bytes, answering the request itself when it cannot.
