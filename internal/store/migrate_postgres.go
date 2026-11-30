@@ -45,6 +45,7 @@ var migrationTables = []string{
 	"drive_vault_version_purges", "drive_vault_nonces", "drive_vault_retired_rooms", "drive_vault_feed",
 	"drive_completions",
 	"drive_vault_usage", "drive_vault_rates",
+	"drive_suite_feed", "drive_suite_subjects", "drive_suite_foreign_orgs",
 }
 
 // multiTables exist on a multi-tenant database only, created at each open. They are copied

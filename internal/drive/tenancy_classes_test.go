@@ -15,7 +15,8 @@ var (
 	// NullableOrgID tables may hold platform rows (org_id NULL).
 	NullableOrgID = map[string]bool{"audit_records": true, "drive_events": true}
 	DerivedTables = map[string]string{
-		"drive_search_index": "drive_orgs", "drive_search_queue": "drive_orgs",
+		"drive_suite_subjects": "drive_suite_feed",
+		"drive_search_index":   "drive_orgs", "drive_search_queue": "drive_orgs",
 		"drive_vault_versions": "drive_vaults", "drive_vault_bindings": "drive_vaults",
 		"drive_vault_rooms": "drive_vault_bindings", "drive_vault_editor_blobs": "drive_vault_bindings",
 		"drive_vault_recovery": "drive_vault_user_keys",
@@ -30,11 +31,13 @@ var (
 		"drive_shares": "drive_workspaces", "drive_links": "drive_workspaces",
 		"drive_link_users": "drive_links", "drive_suite_groups": "drive_workspaces",
 	}
-	PlatformTables = []string{
+	// The inbound feed can name an org before its mirror row exists.
+	StagedOrgTables = []string{"drive_suite_feed"}
+	PlatformTables  = []string{
 		"schema_migrations", "server_settings", "sso_logout_tokens", "sso_logouts", "sso_subject_logouts",
 		"drive_schema", "drive_key", "drive_name_scrub", "drive_blob_retire", "drive_blob_kyb1",
 		"drive_orgs", "drive_erasures", "drive_cells", "drive_vault_retired_rooms",
-		"drive_completions", // admission state (admission.go): org IDs, no content
+		"drive_completions", "drive_suite_foreign_orgs", // admission and routing state: org IDs, no content
 	}
 	// MultiTenantTables exist on a multi-tenant database only (orgKeysDDL), each reaching an
 	// org through its foreign key to the table named: the org data keys (D14).

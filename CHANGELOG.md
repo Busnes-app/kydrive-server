@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Multi-tenant suite groups** now use the elected worker's bulk revision feed instead of
+  polling every org. Drive resumes across replica failover, stages changes until the org can
+  serve them, and reconciles pending memberships after first sign-in (drive schema 44).
+  Single-tenant group polling and the multi-tenant startup gate are unchanged.
+
 - **Vault restore replay** can use retained witness and recovery evidence to restore
   verified membership history across multiple requests.
 

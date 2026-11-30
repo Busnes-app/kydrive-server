@@ -218,6 +218,7 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_rates`,
 		`DROP TABLE drive_vault_usage`,
 		`DROP TABLE drive_completions`,
+		`DROP TABLE drive_suite_subjects, drive_suite_feed, drive_suite_foreign_orgs`,
 		`DROP TABLE drive_vault_upload_segments`,
 		`DROP TABLE drive_vault_uploads`,
 		`DROP TABLE drive_vault_file_states`,
@@ -266,6 +267,9 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`SELECT COUNT(*) FROM drive_cells`,
 		`SELECT COUNT(*) FROM drive_search_index`,
 		`SELECT COUNT(*) FROM drive_search_queue`,
+		`SELECT COUNT(*) FROM drive_suite_feed`,
+		`SELECT COUNT(*) FROM drive_suite_subjects`,
+		`SELECT COUNT(*) FROM drive_suite_foreign_orgs`,
 	} {
 		if _, err := db.ExecContext(ctx, query); err != nil {
 			t.Fatalf("post-upgrade query %q failed: %v", query, err)

@@ -3,11 +3,13 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
@@ -145,5 +147,38 @@ func TestResetAfterRestoreRollsBackOnFailure(t *testing.T) {
 	var audits int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM audit_records WHERE action='system.restore_reset'`).Scan(&audits); err != nil || audits != 0 {
 		t.Fatal("failed reset was audited as success", audits, err)
+	}
+}
+
+func TestRestoreClearsStagedSuiteFeedAndCursor(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "drive.db"), Tenancy: "multi", StaffOrg: "00000000-0000-4000-8000-000000000001"}
+	st, err := Open(ctx, cfg, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	d := st.Drive()
+	g := suitedir.GroupChange{OrgID: cfg.StaffOrg, Revision: 1, Group: suitedir.Group{ID: "staged", Name: "Staged", Slug: "staged", State: suitedir.GroupActive, Members: []string{"late"}}}
+	var start drive.SuiteFeedCursor
+	cursor := drive.SuiteFeedCursor{Position: "1.staged", Generation: "epoch"}
+	if err := d.StageSuiteFeed(ctx, start, cursor, []suitedir.GroupChange{g}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.StageSuiteFeed(ctx, start, drive.SuiteFeedCursor{Generation: "stale"}, nil); !errors.Is(err, drive.ErrConflict) {
+		t.Fatalf("stale fetch advanced the cursor: %v", err)
+	}
+	if err := st.ResetAfterRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.SuiteFeedCursor(ctx); err != nil || got != start {
+		t.Fatalf("restored Drive retained group cursor %+v: %v", got, err)
+	}
+	if err := d.ReconcileSuiteFeed(ctx, start); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.(*SQLStore).db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_suite_groups`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("old staged group survived restore: %d, %v", n, err)
 	}
 }

@@ -113,6 +113,9 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO sso_logout_tokens(jti,expires_at) VALUES('jti',CURRENT_TIMESTAMP)`,
 		`INSERT INTO sso_subject_logouts(provider,subject,cutoff,expires_at) VALUES('kysignon','s',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
 		`INSERT INTO drive_suite_groups(kyid,workspace,grp) VALUES('kyid','` + w.ID + `','team')`,
+		`INSERT INTO drive_suite_feed(org_id,kyid,name,slug,state,pending) VALUES('not-mirrored','pending','Pending','pending','active',true)`,
+		`INSERT INTO drive_suite_subjects(org_id,kyid,subject) VALUES('not-mirrored','pending','late')`,
+		`INSERT INTO drive_suite_foreign_orgs(org_id) VALUES('other-cell')`,
 		// Change seqs with gaps, as purged history leaves them.
 		`INSERT INTO drive_changes(seq,workspace,kind,item,created) VALUES(90,'` + w.ID + `','file','` + f.ID + `',1),(95,'` + w.ID + `','folder','` + folder.ID + `',1)`,
 		`INSERT INTO drive_change_floor(workspace,seq) VALUES('` + w.ID + `',0)`,

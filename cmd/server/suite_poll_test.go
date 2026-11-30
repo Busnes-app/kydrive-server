@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,53 +15,54 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
-// groupsDirectory is a KyIdentity that answers every /api/suite/groups call with no groups and
-// records which replica (its client ID) asked for which org.
-type groupsDirectory struct {
-	mu    sync.Mutex
-	calls [][2]string // client ID, org_id
-}
+type groupCall struct{ replica, since, cursor, generation string }
 
-func (g *groupsDirectory) snapshot() [][2]string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return slices.Clone(g.calls)
-}
-
-// waitCalls waits for n calls, then a little longer, and returns every call seen.
-func (g *groupsDirectory) waitCalls(t *testing.T, n int) [][2]string {
+func readGroupCall(t *testing.T, calls <-chan groupCall) groupCall {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); len(g.snapshot()) < n; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d of %d directory calls", len(g.snapshot()), n)
-		}
+	select {
+	case c := <-calls:
+		return c
+	case <-time.After(20 * time.Second):
+		t.Fatal("no suite group request")
+		return groupCall{}
 	}
-	time.Sleep(500 * time.Millisecond) // a pass that kept going, or a second replica, shows here
-	return g.snapshot()
 }
 
-// One interval's suite group polling costs KyIdentity the same however many replicas run, and
-// at most api.SuiteGroupsBudget calls however many orgs there are. When the polling replica
-// fails, the next one carries on after the last org read: no org is read twice or skipped.
+// The elected poller makes one request per page. Killing its PostgreSQL lock session
+// hands the next poller the stored position and restore generation, not a new scan.
 func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {
 	if !testdb.Postgres() {
 		t.Skip("replica election needs PostgreSQL")
 	}
+	oldRetry := electRetry
 	electRetry = 100 * time.Millisecond
+	t.Cleanup(func() { electRetry = oldRetry })
 	for _, replicas := range []int{1, 3} {
-		for _, orgs := range []int{1, 10, 100} {
+		for _, orgs := range []int{1, 100} {
 			t.Run(fmt.Sprintf("replicas=%d/orgs=%d", replicas, orgs), func(t *testing.T) {
-				dir := &groupsDirectory{}
+				calls := make(chan groupCall, 500)
+				const staff = "00000000-0000-0000-0000-000000000099"
 				idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					id, _, _ := r.BasicAuth()
 					if r.URL.Path != "/api/suite/groups" {
 						http.NotFound(w, r)
 						return
 					}
-					dir.mu.Lock()
-					dir.calls = append(dir.calls, [2]string{id, r.URL.Query().Get("org_id")})
-					dir.mu.Unlock()
-					_, _ = w.Write([]byte(`{"groups":[]}`))
+					q := r.URL.Query()
+					if q.Has("org_id") || q.Has("since") == q.Has("cursor") {
+						t.Error("not a bulk groups request:", q)
+						w.WriteHeader(400)
+						return
+					}
+					id, _, _ := r.BasicAuth()
+					calls <- groupCall{id, q.Get("since"), q.Get("cursor"), q.Get("restore_generation")}
+					switch q.Get("cursor") {
+					case "":
+						fmt.Fprintf(w, `{"groups":[{"org_id":%q,"id":"one","name":"One","slug":"one","state":"active","members":[],"revision":1}],"next":"1.one","restore_generation":"epoch"}`, staff)
+					case "1.one":
+						fmt.Fprintf(w, `{"groups":[{"org_id":%q,"id":"two","name":"Two","slug":"two","state":"active","members":[],"revision":2}],"restore_generation":"epoch"}`, staff)
+					default:
+						_, _ = w.Write([]byte(`{"groups":[],"restore_generation":"epoch"}`))
+					}
 				}))
 				t.Cleanup(idp.Close)
 
@@ -73,7 +72,7 @@ func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {
 					t.Fatal(err)
 				}
 				db := testdb.Config(t)
-				db.Tenancy, db.StaffOrg = "multi", "00000000-0000-0000-0000-000000000099"
+				db.Tenancy, db.StaffOrg = "multi", staff
 				// The seeded staff org is one of the orgs.
 				ids := []string{db.StaffOrg}
 				for i := 1; i < orgs; i++ {
@@ -81,10 +80,14 @@ func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				var done [][]chan struct{}
+				var stores []store.Store
 				t.Cleanup(func() {
 					cancel()
 					for _, d := range done {
 						<-d[0]
+					}
+					for _, st := range stores {
+						_ = st.Close()
 					}
 				})
 				apps := make([]string, replicas)
@@ -96,7 +99,7 @@ func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					t.Cleanup(func() { st.Close() })
+					stores = append(stores, st)
 					if r == 0 {
 						var list []suitedir.Org
 						for _, id := range ids[1:] {
@@ -116,48 +119,34 @@ func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {
 					done = append(done, startJobs(ctx, st, api.NewServer(&rc, st).RunSuiteGroups))
 				}
 
-				per := min(orgs, api.SuiteGroupsBudget)
-				calls := dir.waitCalls(t, per)
-				if len(calls) != per {
-					t.Fatalf("%d directory calls in one interval, want %d", len(calls), per)
+				first := readGroupCall(t, calls)
+				leader := first.replica
+				if first != (groupCall{replica: leader, since: "0"}) {
+					t.Fatalf("first request: %+v", first)
 				}
-				leader := calls[0][0]
-				for _, c := range calls {
-					if c[0] != leader {
-						t.Fatalf("replicas %s and %s both polled", leader, c[0])
-					}
+				if second := readGroupCall(t, calls); second != (groupCall{replica: leader, cursor: "1.one", generation: "epoch"}) {
+					t.Fatalf("second request: %+v", second)
 				}
-				var asked []string
-				for _, c := range calls {
-					asked = append(asked, c[1])
+				select {
+				case c := <-calls:
+					t.Fatalf("extra request for two pages: %+v", c)
+				case <-time.After(500 * time.Millisecond):
 				}
-				if !slices.Equal(asked, ids[:per]) {
-					t.Fatalf("first pass asked %v", asked)
-				}
-				if replicas == 1 || orgs <= api.SuiteGroupsBudget {
+				if replicas == 1 {
 					return
 				}
-
-				// The polling replica's session dies; another takes over and reads the next orgs.
 				var r int
-				fmt.Sscanf(leader, "replica-%d", &r)
-				raw := testdb.Open(t, db)
-				if _, err := raw.ExecContext(ctx, `SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.application_name=? AND l.locktype='advisory' AND l.classid=3 AND l.granted`, apps[r]); err != nil {
+				if _, err := fmt.Sscanf(leader, "replica-%d", &r); err != nil {
 					t.Fatal(err)
 				}
-				calls = dir.waitCalls(t, 2*per)
-				if len(calls) != 2*per {
-					t.Fatalf("%d directory calls over two passes, want %d", len(calls), 2*per)
+				raw := testdb.Open(t, db)
+				var stopped bool
+				if err := raw.QueryRowContext(ctx, `SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.application_name=? AND l.locktype='advisory' AND l.classid=3 AND l.granted`, apps[r]).Scan(&stopped); err != nil || !stopped {
+					t.Fatalf("end elected test backend: %v, %v", stopped, err)
 				}
-				asked = asked[:0]
-				for _, c := range calls[per:] {
-					if c[0] == leader || c[0] != calls[per][0] {
-						t.Fatalf("second pass by %s after %s failed", c[0], leader)
-					}
-					asked = append(asked, c[1])
-				}
-				if !slices.Equal(asked, ids[per:2*per]) {
-					t.Fatalf("second pass asked %v, want the next %d orgs", asked, per)
+				takeover := readGroupCall(t, calls)
+				if takeover.replica == leader || takeover.cursor != "2.two" || takeover.generation != "epoch" || takeover.since != "" {
+					t.Fatalf("takeover request: %+v (old leader %s)", takeover, leader)
 				}
 			})
 		}

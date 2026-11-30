@@ -25,17 +25,16 @@ type fakeKySignOn struct {
 	key        *rsa.PrivateKey
 	issuer     string
 	idToken    string
-	exportOnly bool              // export_only in the next ID token
-	org        string            // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
-	orgs       string            // the /api/suite/orgs answer
-	polls      int               // /api/suite/orgs calls
-	groups     int               // /api/suite/groups calls
-	orgOf      []string          // each /api/suite/groups call's org_id
-	byOrg      map[string]string // the /api/suite/groups answer per org_id, else no groups
-	erased     string            // the /api/suite/erased answer, else none
-	asked      []string          // each /api/suite/erased call's since
-	down       bool              // /api/suite/erased fails
-	stored     int               // reports in /api/suite/storage calls, each answered ok
+	exportOnly bool   // export_only in the next ID token
+	org        string // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
+	orgs       string // the /api/suite/orgs answer
+	polls      int    // /api/suite/orgs calls
+	groupFeed  http.HandlerFunc
+
+	erased string   // the /api/suite/erased answer, else none
+	asked  []string // each /api/suite/erased call's since
+	down   bool     // /api/suite/erased fails
+	stored int      // reports in /api/suite/storage calls, each answered ok
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -60,14 +59,11 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 				"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB",
 			}}})
 		case "/api/suite/groups":
-			f.groups++
-			org := r.URL.Query().Get("org_id")
-			f.orgOf = append(f.orgOf, org)
-			body, ok := f.byOrg[org]
-			if !ok {
-				body = `{"groups":[]}`
+			if f.groupFeed != nil {
+				f.groupFeed(w, r)
+				return
 			}
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write([]byte(`{"groups":[]}`))
 		case "/api/suite/erased":
 			f.asked = append(f.asked, r.URL.Query().Get("since"))
 			body := f.erased

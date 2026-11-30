@@ -88,3 +88,9 @@ them (logged `ALERT storage pool`). Never change a sequence by hand: list them w
 `kydrive-server storage-seq` (org, KyDrive's sequence, KyIdentity's), then run
 `kydrive-server storage-seq -org <org ID> -past <KyIdentity's sequence>` for each. The next
 report applies, and the org writes again once it is answered.
+
+The restore reset clears the bulk suite-group cursor and staged memberships. Before
+exposing the restored cell, let the elected worker scan KyIdentity's group feed from
+`since=0` through its tail and check that the staged changes applied. The scan does not
+archive a workspace whose group is absent rather than explicitly archived. Reconcile
+such workspaces and any restored permissions with the current directory before reopening.
