@@ -17,7 +17,7 @@ import (
 func fixture(t *testing.T) (store.Store, drive.Workspace, string) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, testdb.Config(t), testdb.Key)
+	st, err := store.Open(ctx, testdb.Migrated(t), testdb.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

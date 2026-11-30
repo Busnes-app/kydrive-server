@@ -38,10 +38,12 @@ type orgs struct {
 	groupA, groupB string
 }
 
+var multiConfig = testdb.NewTemplate(drive.Tenancy{Mode: drive.TenancyMulti, StaffOrg: drive.TestStaffOrg})
+
 func multiTenant(t *testing.T) *orgs {
 	t.Helper()
 	ctx := context.Background()
-	cfg := testdb.Config(t)
+	cfg := multiConfig(t)
 	db := testdb.Open(t, cfg)
 	if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
 		t.Fatal(err)
