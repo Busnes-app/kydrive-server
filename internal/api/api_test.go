@@ -31,6 +31,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 )
 
 func setupTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
@@ -42,7 +43,7 @@ func setupTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("KY_DATA_DIR", dir)
-	db := testdb.Migrated(t)
+	db := migrated.Single(t)
 	if db.Driver == "sqlite" {
 		t.Setenv("KY_ENCRYPTION_KEY", "")
 		if err := os.WriteFile(filepath.Join(dir, "encryption.key"), []byte(hex.EncodeToString(testdb.Key)+"\n"), 0600); err != nil {

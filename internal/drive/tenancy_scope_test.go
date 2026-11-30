@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store/migrations"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 	"github.com/google/uuid"
 )
 
@@ -38,7 +39,7 @@ type orgs struct {
 	groupA, groupB string
 }
 
-var multiConfig = testdb.NewTemplate(drive.Tenancy{Mode: drive.TenancyMulti, StaffOrg: drive.TestStaffOrg})
+var multiConfig = migrated.New(drive.Tenancy{Mode: drive.TenancyMulti, StaffOrg: drive.TestStaffOrg})
 
 func multiTenant(t *testing.T) *orgs {
 	t.Helper()

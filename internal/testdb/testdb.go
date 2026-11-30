@@ -46,21 +46,16 @@ func Open(t testing.TB, cfg config.DatabaseConfig) *sql.DB {
 	if cfg.Driver == "postgres" {
 		db, err = qmark.Open(cfg.DSN)
 	} else {
-		db, err = openSQLite(cfg.DSN)
+		db, err = sql.Open("sqlite", cfg.DSN+"?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
-
-func openSQLite(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
-	if err == nil {
+	if cfg.Driver != "postgres" {
 		db.SetMaxOpenConns(1)
 	}
-	return db, err
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 // Postgres reports whether tests run against PostgreSQL.

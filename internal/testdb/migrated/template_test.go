@@ -1,4 +1,4 @@
-package testdb_test
+package migrated_test
 
 import (
 	"database/sql"
@@ -9,6 +9,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 )
 
 func TestSQLiteTemplateMatchesFreshStoreAndIsIsolated(t *testing.T) {
@@ -16,7 +17,7 @@ func TestSQLiteTemplateMatchesFreshStoreAndIsIsolated(t *testing.T) {
 	const staff = "5ea1f000-0000-4000-8000-000000000001"
 	for _, tenancy := range []drive.Tenancy{{Mode: drive.TenancySingle}, {Mode: drive.TenancyMulti, StaffOrg: staff}} {
 		t.Run(tenancy.Mode, func(t *testing.T) {
-			clone := testdb.NewTemplate(tenancy)
+			clone := migrated.New(tenancy)
 			a, b := testdb.Open(t, clone(t)), testdb.Open(t, clone(t))
 			fresh := testdb.Config(t)
 			fresh.Tenancy, fresh.StaffOrg = tenancy.Mode, tenancy.StaffOrg

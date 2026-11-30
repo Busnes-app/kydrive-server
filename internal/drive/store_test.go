@@ -12,12 +12,13 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 )
 
 func fixture(t *testing.T) (store.Store, drive.Workspace, string) {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, testdb.Migrated(t), testdb.Key)
+	st, err := store.Open(ctx, migrated.Single(t), testdb.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
