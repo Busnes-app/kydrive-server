@@ -61,7 +61,7 @@ type multiAPI struct {
 	ids     map[string]map[string]string // org -> kind -> ID
 }
 
-func setupMultiServer(t *testing.T) *multiAPI {
+func setupEmptyMultiServer(t *testing.T) *multiAPI {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "drive-api-")
 	if err != nil {
@@ -82,7 +82,15 @@ func setupMultiServer(t *testing.T) *multiAPI {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	raw := testdb.Open(t, cfg.Database)
-	m := &multiAPI{srv: api.NewServer(cfg, st), cfg: cfg, st: st, db: raw, session: map[string]*http.Cookie{}, ids: map[string]map[string]string{}}
+	return &multiAPI{cfg: cfg, st: st, db: raw, session: map[string]*http.Cookie{}, ids: map[string]map[string]string{}}
+}
+
+func setupMultiServer(t *testing.T) *multiAPI {
+	t.Helper()
+	m := setupEmptyMultiServer(t)
+	ctx := context.Background()
+	st, raw, dir := m.st, m.db, m.cfg.Database.DataDir
+	m.srv = api.NewServer(m.cfg, st)
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := raw.Exec(q, args...); err != nil {

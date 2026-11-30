@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
 const (
@@ -92,7 +93,7 @@ func feedLogin(t *testing.T, m *multiAPI, f *fakeKySignOn, org, user string) str
 func TestBulkGroupsStagesBeforeOrgAndMemberExist(t *testing.T) {
 	for _, eligibility := range []string{"missing", "suspended", "disabled"} {
 		t.Run(eligibility, func(t *testing.T) {
-			m, f := multiSSO(t)
+			m, f := multiSSOWith(t, setupEmptyMultiServer(t))
 			ctx := t.Context()
 			d := m.st.Drive()
 			mirror := func(status string, enabled bool, rev int64) {
@@ -153,9 +154,12 @@ func TestBulkGroupsStagesBeforeOrgAndMemberExist(t *testing.T) {
 }
 
 func TestBulkGroupsRescansAndOnlyExplicitlyArchives(t *testing.T) {
-	m, f := multiSSO(t)
+	m, f := multiSSOWith(t, setupEmptyMultiServer(t))
 	ctx := t.Context()
 	recordOrgs(t, m.st.Drive(), m.db, feedOrgA, feedOrgB)
+	if err := m.st.Users().CreateUser(ctx, &store.User{ID: "staff", Username: "staff", Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {
+		t.Fatal(err)
+	}
 	alice := feedLogin(t, m, f, feedOrgA, "alice")
 	bob := feedLogin(t, m, f, feedOrgB, "bob")
 	reply := groupFeed(t, f)
@@ -238,7 +242,7 @@ func TestBulkGroupsRescansAndOnlyExplicitlyArchives(t *testing.T) {
 }
 
 func TestBulkGroupsRetriesFetchStageAndApply(t *testing.T) {
-	m, f := multiSSO(t)
+	m, f := multiSSOWith(t, setupEmptyMultiServer(t))
 	recordOrgs(t, m.st.Drive(), m.db, feedOrgA)
 	ctx := t.Context()
 	reply := groupFeed(t, f)
@@ -273,21 +277,17 @@ func TestBulkGroupsRetriesFetchStageAndApply(t *testing.T) {
 	alter("drive_suite_feed", "slug", "unavailable_slug")
 	poll("1.first")
 	alter("drive_suite_feed", "unavailable_slug", "slug")
-	for i := range 100 {
-		name := "Team second"
-		if i > 0 {
-			name += fmt.Sprintf(" (%d)", i+1)
-		}
-		if _, err := m.db.Exec(`INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES(?,?,1,?)`, fmt.Sprintf("clash-%d", i), name, feedOrgA); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := m.db.Exec(`WITH RECURSIVE names(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM names WHERE n<100)
+ INSERT INTO drive_workspaces(id,name,quota,org_id)
+ SELECT 'clash-'||CAST(n AS TEXT),CASE WHEN n=1 THEN 'Team second' ELSE 'Team second ('||CAST(n AS TEXT)||')' END,1,CAST(? AS TEXT) FROM names`, feedOrgA); err != nil {
+		t.Fatal(err)
 	}
 	poll("2.second")
 	feedWorkspace(t, m, "first")
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_suite_feed WHERE org_id=? AND kyid='second' AND pending`, feedOrgA); n != 1 {
 		t.Fatal("failed apply did not retain the staged group")
 	}
-	if _, err := m.db.Exec(`DELETE FROM drive_workspaces WHERE id='clash-0' AND org_id=?`, feedOrgA); err != nil {
+	if _, err := m.db.Exec(`DELETE FROM drive_workspaces WHERE id='clash-1' AND org_id=?`, feedOrgA); err != nil {
 		t.Fatal(err)
 	}
 	calls := reply(feedReply(groupResponse{}))

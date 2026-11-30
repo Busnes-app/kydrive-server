@@ -24,7 +24,11 @@ const webhookSecret = "hook-secret-16-bytes"
 // provisioning is left off: multi-tenant mode forces it.
 func multiSSO(t *testing.T) (*multiAPI, *fakeKySignOn) {
 	t.Helper()
-	m := setupMultiServer(t)
+	return multiSSOWith(t, setupMultiServer(t))
+}
+
+func multiSSOWith(t *testing.T, m *multiAPI) (*multiAPI, *fakeKySignOn) {
+	t.Helper()
 	f := newFakeKySignOn(t)
 	f.orgs = `{"orgs":[]}`
 	m.cfg.SSO.KySignOnIssuer, m.cfg.SSO.KySignOnClientID, m.cfg.SSO.KySignOnSecret = f.issuer, "client", "secret"
