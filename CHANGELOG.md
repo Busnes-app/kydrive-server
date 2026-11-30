@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted upload conflicts** clean up the rejected blob only in its own organization, with a
+  five-second cleanup budget. A disconnected upload client cancels the active object write.
+  Slow uploads log separate timings for blob storage and metadata publication.
+
 - **Multi-tenant suite groups** now use the elected worker's bulk revision feed instead of
   polling every org. Drive resumes across replica failover, stages changes until the org can
   serve them, and reconciles pending memberships after first sign-in (drive schema 44).

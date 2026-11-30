@@ -25,13 +25,17 @@ func (s *Server) StorageConfigurationError() error { return s.storageErr }
 func (s *Server) orgPrefix(ctx context.Context, org string) (string, error) {
 	return s.store.Drive().ObjectPrefix(ctx, org)
 }
+func (s *Server) orgStore(ctx context.Context, org, kind string) (objects.Store, error) {
+	prefix, err := s.orgPrefix(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	return s.bucket.Store(prefix + kind + "/"), nil
+}
+
 func (s *Server) hostedStore(kind string) objects.Store {
 	selectOrg := func(org string) (objects.Store, error) {
-		prefix, err := s.orgPrefix(context.Background(), org)
-		if err != nil {
-			return nil, err
-		}
-		return s.bucket.Store(prefix + kind + "/"), nil
+		return s.orgStore(context.Background(), org, kind)
 	}
 	return objects.ScopedStore{Select: selectOrg, All: func(ctx context.Context) ([]objects.Store, error) {
 		orgs, err := s.store.Drive().StorageOrgs(ctx, false)

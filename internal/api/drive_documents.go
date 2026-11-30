@@ -51,7 +51,7 @@ func (s *Server) driveNewDocument(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
-	version, err := s.writeBlob(r.Context(), workspace, bytes.NewReader(data), uploadLimit)
+	version, st, err := s.writeBlob(r.Context(), workspace, bytes.NewReader(data), uploadLimit)
 	if err != nil {
 		s.driveError(w, err)
 		return
@@ -63,7 +63,7 @@ func (s *Server) driveNewDocument(w http.ResponseWriter, r *http.Request) {
 		return perr
 	})
 	if err != nil {
-		s.discardBlob(version.Blob)
+		s.discardBlob(r.Context(), st, version.Blob, err)
 		if errors.Is(err, drive.ErrConflict) {
 			s.writeError(w, http.StatusConflict, "A file with that name already exists; choose another name")
 			return

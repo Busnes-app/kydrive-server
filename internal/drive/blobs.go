@@ -22,6 +22,11 @@ func WriteBlob(st objects.Store, k Keys, r io.Reader, limit int64) (Version, err
 	return writeBlob(context.Background(), st, k, r, limit)
 }
 
+// WriteBlobContext is WriteBlob with cancellation propagated to object publication.
+func WriteBlobContext(ctx context.Context, st objects.Store, k Keys, r io.Reader, limit int64) (Version, error) {
+	return writeBlob(ctx, st, k, r, limit)
+}
+
 func writeBlob(ctx context.Context, st objects.Store, k Keys, r io.Reader, limit int64) (Version, error) {
 	id := uuid.NewString()
 	v, err := writeObject(ctx, st, k, id, blobBinding(id), r, limit)
