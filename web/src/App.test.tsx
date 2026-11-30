@@ -9,6 +9,18 @@ vi.mock('./pages/Login', () => ({
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); history.replaceState(null, '', '/'); });
 
+it('uses hosted SSO recovery rather than the local prompt when there is no session', async () => {
+  history.replaceState(null, '', '/login?sso_failed=1');
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => Response.json(
+    String(input) === '/api/settings' ? { sso_required: true, sso_enabled: true } : { authenticated: false },
+  )));
+  const { App } = await import('./App');
+  render(<App />);
+  await screen.findByRole('button', { name: 'Try again' });
+  expect(screen.queryByRole('button', { name: 'Fake sign in' })).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+});
+
 it('keeps the session on a failed sign-out and resets the shell on success', async () => {
   const { App } = await import('./App');
   const logouts = [new Response('{}', { status: 500 }), new Response('{}', { status: 200 })];

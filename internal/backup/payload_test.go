@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,6 +24,25 @@ func payloadConfig(t *testing.T) (*config.Config, []byte) {
 	t.Helper()
 	cfg, _ := sqliteInstance(t)
 	return cfg, cfg.Security.EncryptionKey
+}
+
+func TestCollectCarriesSSOEmailDomains(t *testing.T) {
+	cfg, _ := payloadConfig(t)
+	cfg.SSO.EmailDomains = "suite.test,office.test"
+	payload, err := backup.Collect(t.Context(), cfg, "1.0.0", backup.PurposeDeposit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range payload.Files {
+		if f.Path == "config/integrations.json" {
+			var env map[string]string
+			if err := json.Unmarshal(f.Data, &env); err != nil || env["KYDRIVE_SSO_EMAIL_DOMAINS"] != cfg.SSO.EmailDomains {
+				t.Fatalf("did not carry the configured SSO email domains: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("missing integration configuration")
 }
 
 // The encryption key must ride in the capsule: users.totp_secret_enc is AES-GCM under it, so

@@ -20,14 +20,31 @@ import (
 )
 
 func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	stepUp := q.Get("step_up") == "1"
+	browser := s.multi() && !stepUp && q.Get("web") == "1"
+	back := signInReturn(q.Get("return"))
+	fail := func(status int, message string) {
+		if browser {
+			http.Redirect(w, r, signInPage(back, true), http.StatusSeeOther)
+		} else {
+			s.writeError(w, status, message)
+		}
+	}
 	if !s.config.SSO.Enabled {
-		s.writeError(w, http.StatusNotFound, "Sign-on is disabled")
+		fail(http.StatusNotFound, "Sign-on is disabled")
 		return
 	}
 	state := crypto.RandomHex(16)
+	if browser {
+		if _, err := r.Cookie(s.flowCookie(ssoRecentCookie)); err == nil && q.Get("retry") != "1" {
+			fail(http.StatusConflict, "Sign-in already attempted")
+			return
+		}
+		state = browserSSOState + state
+	}
 	nonce := crypto.RandomHex(16)
 	verifier := oauth2.GenerateVerifier()
-	stepUp := r.URL.Query().Get("step_up") == "1"
 	if stepUp {
 		// A step-up re-proves the signed-in directory account; the callback returns to the page.
 		user, _, err := s.sessions.AuthenticateRequest(r)
@@ -39,7 +56,7 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusConflict, "Confirm it's you with your password")
 			return
 		}
-		back := r.URL.Query().Get("return")
+		back := q.Get("return")
 		if !localPath(back) {
 			back = "/"
 		}
@@ -55,10 +72,17 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kysignon/callback", s.config.Server.AppURL)
-	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp)
+	var opts []oauth2.AuthCodeOption
+	if hint := q.Get("login_hint"); !s.multi() && !stepUp && s.config.SSO.Configured() {
+		if useSSO, _ := s.config.SSO.EmailRoute(hint); useSSO {
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			opts = append(opts, oauth2.SetAuthURLParam("login_hint", hint))
+		}
+	}
+	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp, opts...)
 	if err != nil {
 		log.Printf("sso: authorization URL: %v", err)
-		s.writeError(w, http.StatusBadGateway, "Sign-on provider unavailable")
+		fail(http.StatusBadGateway, "Sign-on provider unavailable")
 		return
 	}
 
@@ -82,39 +106,60 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 
+	if browser {
+		s.browserSSOCookie(w, ssoRecentCookie, "1", 60)
+		s.browserSSOCookie(w, ssoReturnCookie+state, base64.RawURLEncoding.EncodeToString([]byte(back)), 300)
+	}
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	state := q.Get("state")
+	browser := s.multi() && (strings.HasPrefix(state, browserSSOState) || state == "" && r.Header.Get("Sec-Fetch-Mode") == "navigate")
+	back := "/"
+	if browser {
+		back = s.browserSSOReturn(w, r, state)
+	}
+	fail := func(status int, message string) {
+		if browser {
+			http.Redirect(w, r, signInPage(back, true), http.StatusSeeOther)
+		} else {
+			s.writeError(w, status, message)
+		}
+	}
 	// KY_SSO_ENABLED=false closes sign-in, not just the button; back-channel logout stays open.
 	if !s.config.SSO.Enabled {
-		s.writeError(w, http.StatusNotFound, "Sign-on is disabled")
+		fail(http.StatusNotFound, "Sign-on is disabled")
 		return
 	}
-	code := r.URL.Query().Get("code")
-	state := r.URL.Query().Get("state")
+	code := q.Get("code")
+	if browser && (code == "" || q.Has("error")) {
+		fail(http.StatusBadRequest, "Sign-in was not completed")
+		return
+	}
 
 	cookie, err := r.Cookie(s.flowCookie("ky_pkce_") + state)
 	if err != nil || cookie.Value == "" {
-		s.writeError(w, http.StatusBadRequest, "Invalid or expired SSO state")
+		fail(http.StatusBadRequest, "Invalid or expired SSO state")
 		return
 	}
 	verifier := cookie.Value
 	nonceCookie, err := r.Cookie(s.flowCookie("ky_nonce_") + state)
 	if err != nil || nonceCookie.Value == "" {
-		s.writeError(w, http.StatusBadRequest, "Invalid or expired SSO nonce")
+		fail(http.StatusBadRequest, "Invalid or expired SSO nonce")
 		return
 	}
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kysignon/callback", s.config.Server.AppURL)
 	claims, err := s.kysignon.ExchangeCode(r.Context(), code, verifier, redirectURI, nonceCookie.Value)
 	if err != nil {
-		s.writeError(w, http.StatusUnauthorized, "SSO verification failed")
+		fail(http.StatusUnauthorized, "SSO verification failed")
 		return
 	}
 	if c, err := r.Cookie("ky_stepup_" + state); err == nil {
 		if s.multi() && claims.ExportOnly {
-			s.writeError(w, http.StatusForbidden, "Export-only sign-in cannot step up")
+			fail(http.StatusForbidden, "Export-only sign-in cannot step up")
 			return
 		}
 		s.finishSSOStepUp(w, r, state, c.Value, claims)
@@ -127,22 +172,22 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	exportOnly := multi && claims.ExportOnly
 	if multi {
 		if org = claims.OrgID; org == "" {
-			s.writeError(w, http.StatusForbidden, "User account not provisioned")
+			fail(http.StatusForbidden, "User account not provisioned")
 			return
 		}
 		if !exportOnly {
 			if active, err := s.orgActive(r.Context(), org); err != nil {
-				s.writeError(w, http.StatusInternalServerError, "Authentication error")
+				fail(http.StatusInternalServerError, "Authentication error")
 				return
 			} else if !active {
-				s.writeError(w, http.StatusForbidden, "Account is inactive")
+				fail(http.StatusForbidden, "Account is inactive")
 				return
 			}
 		}
 	}
 	user, err := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject)
 	if err == nil && !s.inOrg(r, user, org, "sign-in") {
-		s.writeError(w, http.StatusForbidden, "User account not provisioned")
+		fail(http.StatusForbidden, "User account not provisioned")
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) && (s.config.SSO.AutoProvision || multi) && !exportOnly {
@@ -151,21 +196,21 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org,
 		})
 		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) {
-			s.writeError(w, http.StatusForbidden, "User account not provisioned")
+			fail(http.StatusForbidden, "User account not provisioned")
 			return
 		}
 		if err != nil {
 			log.Printf("sso: auto-provision: %v", err)
-			s.writeError(w, http.StatusInternalServerError, "Failed to provision SSO user")
+			fail(http.StatusInternalServerError, "Failed to provision SSO user")
 			return
 		}
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		s.writeError(w, http.StatusForbidden, "User account not provisioned")
+		fail(http.StatusForbidden, "User account not provisioned")
 		return
 	}
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Authentication error")
+		fail(http.StatusInternalServerError, "Authentication error")
 		return
 	}
 
@@ -176,10 +221,10 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		active, err = store.ActivePrincipal(r.Context(), s.store, user)
 	}
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Authentication error")
+		fail(http.StatusInternalServerError, "Authentication error")
 		return
 	} else if !active {
-		s.writeError(w, 403, "Account is inactive")
+		fail(403, "Account is inactive")
 		return
 	}
 	if exportOnly {
@@ -188,17 +233,22 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		_, _, err = s.sessions.IssueSSOSession(r.Context(), w, r, user, claims.SessionID, claims.IssuedAt)
 	}
 	if errors.Is(err, store.ErrSSOSessionEnded) {
-		s.writeError(w, http.StatusUnauthorized, "SSO session already ended")
+		fail(http.StatusUnauthorized, "SSO session already ended")
 		return
 	}
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Session creation failed")
+		fail(http.StatusInternalServerError, "Session creation failed")
 		return
 	}
 
-	back := "/"
 	if exportOnly {
 		back = "/api/export"
+	}
+	if browser {
+		// Keep the validated path and fragment intact instead of cleaning them together.
+		w.Header().Set("Location", back)
+		w.WriteHeader(http.StatusFound)
+		return
 	}
 	http.Redirect(w, r, back, http.StatusFound)
 }

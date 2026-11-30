@@ -3,6 +3,28 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+
+const sso = process.argv.includes('--sso');
+const port = sso ? '5392' : '5391';
+let issuer;
+if (sso) {
+  const provider = createServer((req, res) => {
+    if (req.url === '/.well-known/openid-configuration') {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/keys` }));
+    } else if (req.url?.startsWith('/authorize?')) {
+      res.end('Test identity provider');
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  const listening = once(provider, 'listening');
+  provider.listen(0, '127.0.0.1');
+  await listening;
+  issuer = `http://127.0.0.1:${provider.address().port}`;
+}
 
 // Always own disposable data. Never reuse a running development/production server.
 const dir = await mkdtemp(join(tmpdir(), 'ky-browser-'));
@@ -12,8 +34,9 @@ const server = spawn(fileURLToPath(new URL('../../.browser/server', import.meta.
   cwd: dir,
   env: {
     PATH: process.env.PATH,
-    KY_APP_URL: 'http://127.0.0.1:5391',
-    KY_HOST: '127.0.0.1', KY_PORT: '5391', KY_DB_DRIVER: 'sqlite',
+    KY_APP_URL: `http://127.0.0.1:${port}`,
+    KY_HOST: '127.0.0.1', KY_PORT: port, KY_DB_DRIVER: 'sqlite',
+    ...(sso && { KY_KYSIGNON_ISSUER: issuer, KY_KYSIGNON_CLIENT_ID: 'browser-test', KYDRIVE_SSO_EMAIL_DOMAINS: 'suite.test' }),
     KY_DATA_DIR: join(dir, 'data'), KY_BACKUP_DIR: join(dir, 'backups'),
     KY_ADMIN_PASSWORD: 'BrowserInitial123!', KY_CAPTCHA_PROVIDER: 'none',
     KYDRIVE_KYPOST_URL: 'https://post.example', KYDRIVE_KYPOST_SECRET_FILE: join(dir, 'kypost.secret'),

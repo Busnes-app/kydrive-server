@@ -34,9 +34,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"captcha_provider": s.config.Captcha.Provider,
 		// The sign-in brand line names busnes.app LLC only where it runs the install.
 		"operated_by_busnes": s.config.Server.OperatedByBusnes,
-		// KY_SSO_ENABLED defaults on: report SSO only when a provider is set up, so an
-		// unconfigured install shows no SSO button that would answer 502.
-		"sso_enabled": s.config.SSO.Enabled && s.config.SSO.KySignOnIssuer != "" && s.config.SSO.KySignOnClientID != "",
+		"sso_enabled":        s.config.SSO.Configured(),
+	}
+	if s.multi() {
+		out["sso_required"] = true
 	}
 
 	user, _, err := s.sessions.AuthenticateRequest(r)

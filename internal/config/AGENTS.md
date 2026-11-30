@@ -7,6 +7,7 @@ Manages environment and file-based configuration loading, defaults, and type con
 Owns environment variable parsing, configuration validation, default fallbacks, and security key generations.
 
 ## Local Contracts
+- `KYDRIVE_SSO_EMAIL_DOMAINS` is an optional comma-separated exact DNS-name list for self-hosted browser sign-in. Load it lowercase, reject invalid names, and ignore it in multi mode. It is routing policy, not account authority; see `docs/PERMISSIONS.md`.
 - `KY_SCIM_TOKEN_FILE` reads an existing private target-owned credential through `applysetup.Secret`; conflicting token sources fail. Installer configuration references credentials, never embeds them. Startup merges only absent SSO settings, refusing operator conflicts and automatic provisioning; SCIM must already have the matching durable token.
 - `LoadFromEnv() (*Config, error)` must supply safe, valid defaults for all subsystems. A blank variable means its default; an unparseable integer or boolean fails startup naming the variable. `KY_ENV` is `production` or `development` only. Any of `KY_SESSION_SECRET`, `KY_KYSIGNON_SECRET`, `KY_KYSIGNON_HMAC_SECRET`, `KY_SCIM_TOKEN`, `KY_ADMIN_PASSWORD` containing `replace-with` fails startup in every environment; `.env.runtime.example` ships them empty. An unreadable keyfile path or drill directory (other than absent) fails startup.
 - Never log plaintext secrets or sensitive tokens.
