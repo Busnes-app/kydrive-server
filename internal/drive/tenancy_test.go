@@ -66,6 +66,9 @@ func TestEveryTableIsClassified(t *testing.T) {
 	for n := range drive.DerivedTables {
 		add(n, "derived")
 	}
+	for _, n := range drive.StagedOrgTables {
+		add(n, "staged org data")
+	}
 	for _, n := range drive.PlatformTables {
 		add(n, "platform")
 	}

@@ -31,60 +31,40 @@ slug:
   on again restores the same workspace.
 - A group missing from the list, or a call that fails or is refused, changes nothing.
 
-Suite group workspaces are kept for good: never purged by the trash age and never removed,
-even empty. An administrator can restore an archived one from Deleted workspaces, but while
-KyIdentity still lists the group as archived the next poll archives it again; likewise an
-administrator's delete of an active one is undone at the next poll. Removal delay: a member
-removed in KyIdentity loses access within one poll (60 s; longer past 30 orgs, below) plus one reconcile pass
-(about a millisecond for one group in the tests). Each change is audited as a
-`suite_group.*` drive event with IDs and counts only.
+Suite group workspaces are kept even when empty and are never purged by the trash age.
+Directory changes are audited as `suite_group.*` events with IDs and counts only.
+Single-tenant installs still read the complete list each pass. An administrator's local
+restore or deletion of a suite workspace is undone on the next single-tenant pass if
+the directory still lists the opposite state.
 
 ### Multi-tenant polling
 
-KyIdentity has no read across orgs, so a multi-tenant install asks `GET /api/suite/groups`
-once per org. Only the elected worker polls (`cmd/server` `startJobs`, the `scheduled-worker`
-replica lock), so the load does not grow with replicas. Each 60 s pass asks at most 30 orgs
-(`api.SuiteGroupsBudget`), in org ID order after the last one asked (`suite_groups_after` in
-`server_settings`, so a new elected worker carries on where the last stopped), wrapping round.
-KyIdentity's suite bucket refills 2 calls a second for all of KyDrive's suite calls; a pass
-spends at most a quarter of a minute's refill and leaves the rest for the org, erasure and
-storage reads. The cost: with more than 30 orgs, a member removed in KyIdentity loses access
-within ceil(orgs / 30) minutes, not one (19 minutes at 560 orgs). Before this bound, every org
-past about the 120th was refused (HTTP 429) on every pass and never reconciled, and the
-refusals starved the org poll.
+Only the elected `scheduled-worker` reads the bulk `GET /api/suite/groups` feed, through
+`suitedir.GroupChanges`. The first scan starts at `since=0`. The worker then resumes with
+the last entry's `revision.id` cursor and the restore generation, including after elected
+replica failover. A pass makes one request per page (500 groups per page, up to 30 requests
+per 60-second pass), regardless of how many orgs have no changes. There is no fallback to
+per-org HTTP reads.
 
-The endpoint below lifts the bound. It is KyDrive's request to KyIdentity, not yet built.
+Drive commits each page and its cursor together, then reconciles staged entries per group
+once it successfully reaches the tail. A failed fetch or stage is retried at the same
+cursor; a failed apply leaves the entry staged and other groups can still apply. A newer
+entry replaces the older desired state, including the complete list of desired subjects.
+During a backlog or outage, a previously applied grant can remain until reconciliation
+catches up. Failed reads do not apply staged grants. Production load and removal latency
+at the hosted cell's target size are **unproven**; the load rerun must measure both.
 
-### Requested: `GET /api/suite/groups` across orgs (`since`/`cursor`)
+Only active, enabled orgs in served cells with a fresh mirror can apply entries. Entries can
+arrive before the org mirror; they stay staged until the mirror admits the org or identifies
+it as outside the cell. Never create a workspace or grant a membership across orgs. After
+applying a group, keep only subjects with no local account; once a first sign-in creates the
+account, an empty successful feed read can materialize that membership. Resolved ineligible
+accounts are not retried from the cache. Erasure removes pending subjects and blocks replay.
 
-- **Auth and limits:** as `GET /api/suite/groups` today (client credentials, suite rate
-  bucket, `no-store`). Multi-tenant only; a single-tenant install answers `404 not_found` when
-  `org_id` is absent and `since` is present, and keeps today's answer otherwise.
-- **Request:** no `org_id`; `since=<revision>` (0 lists everything) or `cursor=<next>` from the
-  previous page, never both; `limit` 1 to 500, default 100; `restore_generation=<value>` as
-  `/api/suite/orgs` defines it, with the same `409 org_resync_required`.
-- **Listed:** the caller's suite groups (same entries and rules as today, tombstones included),
-  across every org `/api/suite/orgs` tells the caller about, as a full snapshot of each group
-  that changed after `since`.
-- **Revision:** one install-wide counter. A group's revision rises with every change that
-  changes its entry for any caller: name, state, the group's app switches, the org's apps,
-  and any change to the entry's `members` (a membership, an account's role, status or
-  `effective_app_access`, an account erased). Missing one means a member who keeps access.
-- **Response:** ordered by `revision`, then `id`; a full page carries `next`:
-
-```json
-{"groups": [{"org_id": "…", "id": "…", "name": "Sales", "slug": "sales", "state": "active",
-             "members": ["sub-…"], "revision": 812}],
- "next": "812.…"}
-```
-
-- **KyDrive's use:** one call (or one per page) per pass from the elected worker. Each page is
-  split by `org_id` and handed to `ReconcileSuiteGroups`, which already acts per group and
-  never on absence. The cursor advances only after the page's groups are reconciled, so a
-  failed or refused call changes nothing and the next pass asks again from the same place.
-  An entry for an org the registry does not hold means KyIdentity listed an org it does not
-  tell the caller about (KyDrive reads `/api/suite/orgs` first): it is skipped with an alert.
-- **Client:** `ky-primitives/suitedir`, beside `Orgs` (same paging and cursor checks).
+On `409 org_resync_required` discard unapplied snapshots and unresolved subjects from the
+old generation, then rescan from `since=0` with the new generation. This does not archive
+or otherwise change a workspace solely because the group is absent from the feed. Only
+explicit archived entries archive a workspace. `RESTORE.md` covers a restore of Drive itself.
 
 ## Deviations from the contract text
 

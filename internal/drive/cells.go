@@ -40,6 +40,12 @@ func (s *Store) ConfigureCells(ctx context.Context) error {
 		}
 		// A newly served cell may have been skipped by the previous directory cursor.
 		// Restart from a complete listing, and serve customer orgs only after it succeeds.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_suite_foreign_orgs`); err != nil {
+			return err
+		}
+		if err := ResetSuiteFeed(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key IN ('orgs_since','orgs_fresh_until')`); err != nil {
 			return err
 		}

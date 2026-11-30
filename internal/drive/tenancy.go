@@ -435,6 +435,9 @@ func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) 
 				return fmt.Errorf("org %s: home_region is immutable", o.ID)
 			}
 			if len(s.tenancy.Cells) > 0 && !slices.Contains(s.tenancy.Cells, o.HomeRegion) && errors.Is(err, sql.ErrNoRows) {
+				if err := excludeSuiteOrg(ctx, tx, o.ID); err != nil {
+					return err
+				}
 				continue
 			}
 			// A deleted org stays deleted: no later answer brings it back.

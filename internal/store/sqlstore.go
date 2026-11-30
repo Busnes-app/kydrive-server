@@ -104,6 +104,11 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 				return err
 			}
 		}
+		if s.drive.Multi() {
+			if err := drive.ResetSuiteFeed(ctx, tx); err != nil {
+				return err
+			}
+		}
 		// Restored storage grants are old: KyIdentity may have replaced them since. Every org asks
 		// again; a restored sequence answered stale waits for the operator (drive.AdvanceReportSeq).
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0,report_due=1`); err != nil {
@@ -592,6 +597,9 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			}
 		}
 		if _, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO drive_erasures(subject, org_id, revision) VALUES(?, ?, ?) ON CONFLICT(subject) DO NOTHING`), subject, org, revision); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM drive_suite_subjects WHERE subject=? AND org_id=?`), subject, org); err != nil {
 			return err
 		}
 		return tx.Commit()

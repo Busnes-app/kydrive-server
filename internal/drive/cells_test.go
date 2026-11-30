@@ -27,6 +27,12 @@ func TestCellsRequireFreshListingAndKeepHomeFixed(t *testing.T) {
 	}
 	local, remote := uuid.NewString(), uuid.NewString()
 	listed := []suitedir.Org{{ID: local, HomeRegion: "e2e-1", Status: suitedir.OrgActive, Enabled: true, Revision: 1}, {ID: remote, HomeRegion: "e2e-2", Status: suitedir.OrgActive, Enabled: true, Revision: 2}}
+	remoteGroup := suitedir.GroupChange{OrgID: remote, Revision: 1, Group: suitedir.Group{ID: "remote", Name: "Remote", Slug: "remote", State: suitedir.GroupActive, Members: []string{"unprovisioned"}}}
+	var initial drive.SuiteFeedCursor
+	first := drive.SuiteFeedCursor{Position: "1.remote"}
+	if err := st.Drive().StageSuiteFeed(ctx, initial, first, []suitedir.GroupChange{remoteGroup}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.Drive().ApplyOrgs(ctx, listed, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -36,6 +42,21 @@ func TestCellsRequireFreshListingAndKeepHomeFixed(t *testing.T) {
 	if known, _, err := st.Drive().OrgActive(ctx, remote); err != nil || known {
 		t.Fatal("unknown foreign cell created", err)
 	}
+	raw := testdb.Open(t, cfg)
+	noRemote := func() {
+		t.Helper()
+		var n int
+		if err := raw.QueryRow(`SELECT COUNT(*) FROM drive_suite_subjects WHERE org_id=?`, remote).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("foreign org retained %d subjects: %v", n, err)
+		}
+	}
+	noRemote()
+	second := drive.SuiteFeedCursor{Position: "2.remote"}
+	remoteGroup.Revision = 2
+	if err := st.Drive().StageSuiteFeed(ctx, first, second, []suitedir.GroupChange{remoteGroup}); err != nil {
+		t.Fatal(err)
+	}
+	noRemote()
 	cfg.Cells = []string{"e2e-2", "e2e-1"}
 	grown, err := store.Open(ctx, cfg, testdb.Key)
 	if err != nil {
@@ -56,6 +77,16 @@ func TestCellsRequireFreshListingAndKeepHomeFixed(t *testing.T) {
 	}
 	if known, active, err := grown.Drive().OrgActive(ctx, remote); err != nil || !known || !active {
 		t.Fatal("added cell missing", err)
+	}
+	if err := grown.Drive().StageSuiteFeed(ctx, initial, second, []suitedir.GroupChange{remoteGroup}); err != nil {
+		t.Fatal("new cell did not reset group cursor", err)
+	}
+	if err := grown.Drive().ReconcileSuiteFeed(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM drive_suite_groups g JOIN drive_workspaces w ON w.id=g.workspace WHERE g.kyid='remote' AND w.org_id=?`, remote).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("newly served cell has %d suite workspaces: %v", n, err)
 	}
 	a, _ := grown.Drive().ObjectPrefix(ctx, local)
 	b, _ := grown.Drive().ObjectPrefix(ctx, remote)

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -236,48 +235,6 @@ func TestMultiTenantRefusesTheInstaller(t *testing.T) {
 	}
 }
 
-// A multi-tenant install reads suite groups once per active, enabled org, and each org's
-// answer lands in that org.
-func TestMultiTenantReadsSuiteGroupsPerOrg(t *testing.T) {
-	m, f := multiSSO(t)
-	if _, err := m.db.Exec(`INSERT INTO drive_orgs(id,status,enabled) VALUES('org-off','active',0),('org-s','suspended',1)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.db.Exec(`UPDATE users SET sso_provider='kysignon',sso_subject='sub-'||id WHERE id IN ('a1','b1')`); err != nil {
-		t.Fatal(err)
-	}
-	family := `{"groups":[{"id":"g-%s","name":"Family","slug":"family","state":"active","members":["sub-a1","sub-b1"]}]}`
-	f.byOrg = map[string]string{"org-a": fmt.Sprintf(family, "a"), "org-b": fmt.Sprintf(family, "b")}
-	api.SyncSuiteGroupsForTest(m.srv, context.Background())
-	asked := strings.Join(f.orgOf, " ")
-	if !strings.Contains(asked, "org-a org-b") || strings.Contains(asked, "org-off") || strings.Contains(asked, "org-s") || slices.Contains(f.orgOf, "") {
-		t.Fatalf("asked for %q", asked)
-	}
-	for _, c := range [][3]string{{"g-a", "org-a", "a1"}, {"g-b", "org-b", "b1"}} {
-		if n := m.count(t, `SELECT COUNT(*) FROM drive_suite_groups s JOIN drive_workspaces w ON w.id=s.workspace JOIN group_members gm ON gm.group_id=s.grp WHERE s.kyid=? AND w.org_id=?`, c[0], c[1]); n != 1 {
-			t.Fatalf("%s: %d members in %s", c[0], n, c[1])
-		}
-		if n := m.count(t, `SELECT COUNT(*) FROM drive_suite_groups s JOIN group_members gm ON gm.group_id=s.grp WHERE s.kyid=? AND gm.user_id=?`, c[0], c[2]); n != 1 {
-			t.Fatalf("%s lacks %s", c[0], c[2])
-		}
-	}
-}
-
-// A single-tenant install asks once, without an org.
-func TestSingleTenantReadsSuiteGroupsOnce(t *testing.T) {
-	srv, st, cfg := setupTestServer(t)
-	if st.Drive() == nil {
-		t.Skip("suite groups live in the SQLite drive store")
-	}
-	f := newFakeKySignOn(t)
-	cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = f.issuer, "client", "secret"
-	srv = api.NewServer(cfg, st)
-	api.SyncSuiteGroupsForTest(srv, context.Background())
-	if len(f.orgOf) != 1 || f.orgOf[0] != "" {
-		t.Fatalf("asked for %q", f.orgOf)
-	}
-}
-
 // A multi-tenant KyPost names the account's org in every signed body; KyDrive acts only for an
 // account in that org.
 func TestMultiTenantKyPostChecksTheOrg(t *testing.T) {
@@ -434,33 +391,5 @@ func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed >= 1200*time.Millisecond {
 		t.Fatalf("genuinely full org waited %v instead of failing without retry backoff", elapsed)
-	}
-}
-
-// A pass asks at most api.SuiteGroupsBudget orgs, the next ones after the last asked, so every
-// org is asked within ceil(orgs / budget) passes. An org whose list cannot be read changes
-// nothing and does not stop the round.
-func TestMultiTenantSuiteGroupsReadABudgetPerPass(t *testing.T) {
-	m, f := multiSSO(t)
-	var ids []string
-	for i := range 100 {
-		ids = append(ids, fmt.Sprintf("org-%03d", i))
-	}
-	recordOrgs(t, m.st.Drive(), m.db, ids...)
-	f.byOrg = map[string]string{"org-010": `{}`} // no groups list: an error
-	all := append(slices.Clone(ids), "org-a", "org-b", testStaffOrg)
-	slices.Sort(all)
-	passes := (len(all) + api.SuiteGroupsBudget - 1) / api.SuiteGroupsBudget
-	for p := range passes {
-		before := len(f.orgOf)
-		api.SyncSuiteGroupsForTest(m.srv, context.Background())
-		if n := len(f.orgOf) - before; n != api.SuiteGroupsBudget {
-			t.Fatalf("pass %d asked %d orgs", p, n)
-		}
-	}
-	// The round covered every org once, then wrapped round to the first ones.
-	n := len(all)
-	if !slices.Equal(f.orgOf[:n], all) || !slices.Equal(f.orgOf[n:], all[:passes*api.SuiteGroupsBudget-n]) {
-		t.Fatalf("asked %v", f.orgOf)
 	}
 }
