@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri
+  Account, with an explicit retry if sign-in fails. Only local staff administrators can
+  use the hosted, rate-limited password API for recovery, and every use is audited.
+  Self-hosted installs with SSO ask for an email first and route by
+  `KYDRIVE_SSO_EMAIL_DOMAINS`; installations without SSO keep the existing password form.
+
 - **Vault restore replay** can use retained witness and recovery evidence to restore
   verified membership history across multiple requests.
 
