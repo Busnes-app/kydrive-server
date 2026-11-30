@@ -152,6 +152,19 @@ func (s *Store) RestoreWorkspace(ctx context.Context, user, workspace string) er
 		} else if err != nil {
 			return err
 		}
+		if s.Multi() {
+			org, err := adminOrg(ctx, tx, user)
+			if err != nil {
+				return err
+			}
+			var archivedByDirectory bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_suite_groups g JOIN drive_workspaces w ON w.id=g.workspace WHERE w.id=? AND w.deleted_by='system' AND w.deleted_at<>'' AND w.org_id=?)`, workspace, org).Scan(&archivedByDirectory); err != nil {
+				return err
+			}
+			if archivedByDirectory {
+				return ErrDenied
+			}
+		}
 		name, err := restoreWorkspace(ctx, tx, workspace)
 		if err != nil {
 			return err

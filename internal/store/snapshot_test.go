@@ -80,6 +80,11 @@ func multiPostgres(t *testing.T) (config.DatabaseConfig, store.Store, *sql.DB, s
 		}
 	}
 	exec(`UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	if err := d.StageSuiteFeed(ctx, drive.SuiteFeedCursor{}, drive.SuiteFeedCursor{Position: "10.pending", Generation: "epoch"}, []suitedir.GroupChange{{
+		OrgID: "org-a", Revision: 10, Group: suitedir.Group{ID: "pending", Name: "Pending", Slug: "pending", State: suitedir.GroupActive, Members: []string{"late"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	return cfg, st, db, fileA
 }
 

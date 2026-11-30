@@ -58,6 +58,7 @@ var orgRows = []step{
 	{"", retireRooms + ` WHERE b.org_id=? ON CONFLICT DO NOTHING`},
 	{"vaults", `DELETE FROM drive_vaults WHERE org_id=?`},
 	{"", `DELETE FROM drive_vault_user_keys WHERE org_id=?`},
+	{"", `DELETE FROM drive_suite_feed WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_queue WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_index WHERE org_id=?`},
 	{"", `DELETE FROM drive_view_copies WHERE org_id=?`},

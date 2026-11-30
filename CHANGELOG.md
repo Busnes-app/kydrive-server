@@ -10,6 +10,11 @@ Interface and behaviour changes, newest first.
   Self-hosted installs with SSO ask for an email first and route by
   `KYDRIVE_SSO_EMAIL_DOMAINS`; installations without SSO keep the existing password form.
 
+- **Multi-tenant suite groups** now use the elected worker's bulk revision feed instead of
+  polling every org. Drive resumes across replica failover, stages changes until the org can
+  serve them, and reconciles pending memberships after first sign-in (drive schema 44).
+  Single-tenant group polling and the multi-tenant startup gate are unchanged.
+
 - **Vault restore replay** can use retained witness and recovery evidence to restore
   verified membership history across multiple requests.
 

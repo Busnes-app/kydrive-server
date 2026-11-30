@@ -191,6 +191,13 @@ exactly-once execution or fencing of an external write already in flight, and st
 qualification remains required.
 
 
+The elected bulk suite-group poller holds unapplied snapshots and subjects not yet
+provisioned as private database state. The org mirror must admit the org and the local
+account must be active, ordinary and in that org before reconciliation can grant access.
+The mirror discards cached data for foreign cells, and erasure discards pending subjects.
+A failed fetch never applies staged access; previously applied memberships can remain
+until KyIdentity and Drive reconcile. See [suite groups](SUITE.md#multi-tenant-polling).
+
 ## Hosted object and index boundary
 
 Test-build hosted storage selects `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` from the immutable

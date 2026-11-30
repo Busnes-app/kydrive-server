@@ -427,15 +427,13 @@ alert. Logouts are not refused for it, since a logout only takes access away.
 
 ### Suite groups
 
-- Today one poll lists every suite group (`suite_groups.go:33-47`) and maps members by `sub`
-  alone (`suitegroups.go:211-227`).
-- In multi-tenant mode `/api/suite/groups` needs `org_id` (T "Suite directory"). So the
-  poll walks `drive_orgs` (active and enabled orgs) and asks per org.
-- A new group's workspace and local group take that org (`suitegroups.go:71-79`).
-  `suiteMembers` keeps only accounts in the same org. A `sub` from another org is skipped
-  and audited, never added.
-- Cost: one request per org per pass. Unverified whether T's `/api/suite/groups` pages or
-  takes `since`.
+- Single-tenant mode reads the full suite group list. Multi-tenant mode uses the elected
+  bulk `GroupChanges` consumer ([SUITE.md](../../SUITE.md)). Stage the page with its cursor
+  and restore generation before applying changes. A different restore generation invalidates
+  old staging but never implies archive.
+- Apply only to active, enabled orgs with a fresh mirror in a served cell. Stage changes
+  before the org is mirrored and keep unresolved subjects until local provisioning. A known
+  foreign org is not staged; a group or subject in another org is never granted access.
 
 ### Local accounts
 
@@ -1053,10 +1051,8 @@ the release before. No R step starts before the owner approves this amendment.
      - The poll mirrors status, `enabled` and `storage_bytes` (since 2026-11-23 the pool, D7), which `activePrincipal`
        already enforces. The status transaction's audit row (`tenancy.org_status`) and
        editor revocation are step 5's.
-   - 4b as built: suite groups per org through `suitedir.OrgGroups` (ky-primitives #73),
-     over `ActiveOrgs`, and KyPost `org_id` (KyPost-Server `docs/KYDRIVE.md` already sends
-     it). One departure: a member from another org is audited on every pass that lists
-     them, not once, since KyIdentity should never list one.
+   - 4b as built: KyPost sends `org_id` (KyPost-Server `docs/KYDRIVE.md`); the elected
+     suite-group worker uses `suitedir.GroupChanges` (drive schema 44, see Suite groups).
 - **R1. PostgreSQL drive store.**
   - `drive.Open` on both drivers (today SQLite only, `internal/store/sqlstore.go:54-60`).
     The drive store's 312 statements use `?` and need the main store's rebind. Its SQLite-only
@@ -1483,8 +1479,8 @@ this server plan creates no duplicate mobile owner or implementation.
 8. **What an organisation link is called on the hosted service.** "Household link" (2026-11-20). Reopened by the 2026-11-23 plans: question 16.
 9. **Webhook compatibility.** Checked: the two sides do not interoperate (Signed webhook).
    Fixed ahead of PR 4 by #154, in both modes.
-10. **Suite group poll cost.** Measure first, as part of question 6, before asking
-    KyIdentity for one request across orgs.
+10. **Suite group poll cost.** The bulk feed replaces per-org polling. Repeat the
+    production load test from question 6 to qualify request load and membership removal lag.
 11. **Per-workspace retention on the hosted service.** Stays refused (D10). Revisit only if
     customers ask, Business teams included. Owner decision 2026-11-23: no automatic version
     pruning at launch. Versions are pruned only through a workspace's `keep_versions`

@@ -14,6 +14,9 @@ and disclosure.
 
 - The server stores file contents and metadata; keep the data volume, database, and backups private.
 - Access is per-identity and per-workspace. Personal workspaces are private to their account; group workspaces are scoped to the group.
+- The hosted suite-group worker stages directory data before applying it. Pending grants
+  are tenant-scoped; existing membership can remain during a directory outage. See
+  [the bulk feed contract](docs/SUITE.md#multi-tenant-polling).
 - Service API tokens are credentials for the calling application; scope them to what that application needs and never log them.
 - The opt-in vault catalogue uses signed device requests and an independently administered
   checkpoint witness. Trusted clients must pin both member and witness keys. A copied or
