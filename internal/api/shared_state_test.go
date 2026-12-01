@@ -45,7 +45,7 @@ func TestReplicasShareSignInWindows(t *testing.T) {
 		}
 	}
 	login := func(srv *api.Server, ip, pass string) int {
-		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"a2","password":"`+pass+`"}`, ip, "", nil).Code
+		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"staff","password":"`+pass+`"}`, ip, "", nil).Code
 	}
 	for i := 1; i <= 10; i++ {
 		if code := login(replicas[i%2], "198.51.100.21:1", "WrongPass123!"); code != http.StatusUnauthorized {

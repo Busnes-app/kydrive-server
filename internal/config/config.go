@@ -135,6 +135,7 @@ type SSOConfig struct {
 	GenericOIDCIssuer  string `json:"generic_oidc_issuer"`
 	SAMLMetadataURL    string `json:"saml_metadata_url"`
 	AutoProvision      bool   `json:"auto_provision"`
+	EmailDomains       string `json:"email_domains,omitempty"`
 }
 
 // SCIMConfig holds settings for RFC 7643/7644 inbound user provisioning.
@@ -382,6 +383,13 @@ func load(existing bool) (*Config, error) {
 	if multi && !multiTenantBuild {
 		return nil, fmt.Errorf("KYDRIVE_TENANCY=multi is not available in this release")
 	}
+	var domains string
+	if !multi {
+		domains, err = parseSSOEmailDomains(os.Getenv(ssoEmailDomainsEnv))
+		if err != nil {
+			return nil, err
+		}
+	}
 	if multiTenantBuild && (multi || issuer != "") {
 		if err := testIssuer(issuer); err != nil {
 			return nil, err
@@ -444,6 +452,7 @@ func load(existing bool) (*Config, error) {
 			GenericOIDCIssuer:  getEnv("KY_OIDC_ISSUER", ""),
 			SAMLMetadataURL:    getEnv("KY_SAML_METADATA_URL", ""),
 			AutoProvision:      envBool("KY_SSO_AUTO_PROVISION", false),
+			EmailDomains:       domains,
 		},
 		SCIM: SCIMConfig{
 			// Multi mode has no inbound SCIM (/scim/v2 answers 404), so it needs no token.

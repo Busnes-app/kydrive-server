@@ -1,10 +1,8 @@
 package api_test
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -158,26 +156,20 @@ func setupMultiServer(t *testing.T) *multiAPI {
 		exec(`UPDATE users SET status='inactive' WHERE id=?`, o+"-gone")
 		exec(`UPDATE drive_workspaces SET deleted_at='2026-11-01T00:00:00Z',deleted_by=? WHERE id=?`, member, ids["deleted"])
 	}
-	for _, u := range []string{"staff", "a1", "b1"} {
-		m.session[u] = m.signIn(t, u)
+	// The authorization matrix needs stepped-up sessions independently of any sign-in route.
+	sessions := auth.NewSessionManager(st, m.cfg.Security)
+	for _, id := range []string{"staff", "a1", "b1"} {
+		u, err := st.Users().GetUserByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		if _, _, err := sessions.IssueSession(ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), u); err != nil {
+			t.Fatal(err)
+		}
+		m.session[id] = sessionCookie(w)
 	}
 	return m
-}
-
-func (m *multiAPI) signIn(t *testing.T, username string) *http.Cookie {
-	t.Helper()
-	body, _ := json.Marshal(map[string]string{"username": username, "password": "SuperSecretPass123!"})
-	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	m.srv.ServeHTTP(w, req)
-	for _, c := range w.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			return c
-		}
-	}
-	t.Fatalf("sign in %s: %d %s", username, w.Code, w.Body.String())
-	return nil
 }
 
 // call sends method path as user's session, with org in X-Ky-Org when set, and a JSON body

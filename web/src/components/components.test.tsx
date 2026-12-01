@@ -216,15 +216,17 @@ describe('AppHeader app rail', () => {
 });
 
 describe('Login', () => {
-  it('shows single sign-on under a divider only when it is configured', () => {
+  it('keeps the original password form when single sign-on is not configured', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
     const { container, rerender } = render(<Login appName="KyDrive" onSuccess={() => {}} />);
     expect(screen.getByRole('button', { name: 'Sign in' }).querySelector('svg')).toBeTruthy();
-    expect(screen.queryByRole('link', { name: 'Continue with single sign-on' })).toBeNull();
+    expect(screen.getByLabelText('Username')).toBeTruthy();
+    expect(screen.getByLabelText('Password')).toBeTruthy();
+    expect(screen.queryByLabelText('Email address')).toBeNull();
     expect(container.querySelector('.ky-auth-divider')).toBeNull();
     rerender(<Login appName="KyDrive" sso onSuccess={() => {}} />);
-    expect(screen.getByRole('link', { name: 'Continue with single sign-on' }).getAttribute('href')).toBe('/api/sso/kysignon/login');
-    expect(container.querySelector('.ky-auth-divider')).toBeTruthy();
+    expect(screen.getByLabelText('Email address')).toBeTruthy();
+    expect(screen.queryByLabelText('Password')).toBeNull();
     vi.unstubAllGlobals();
   });
 

@@ -95,6 +95,9 @@ func Collect(ctx context.Context, cfg *config.Config, appVersion string, purpose
 	files = append(files, recoveryclient.File{Path: "config/settings.json", Data: cfgJSON, Mode: 0600})
 
 	integrations := map[string]string{"KY_SESSION_SECRET": cfg.Security.SessionSecret, "KY_SSO_ENABLED": strconv.FormatBool(cfg.SSO.Enabled), "KY_SSO_AUTO_PROVISION": strconv.FormatBool(cfg.SSO.AutoProvision), "KY_KYSIGNON_ISSUER": cfg.SSO.KySignOnIssuer, "KY_KYSIGNON_CLIENT_ID": cfg.SSO.KySignOnClientID, "KY_KYSIGNON_SECRET": cfg.SSO.KySignOnSecret, "KY_KYSIGNON_HMAC_SECRET": cfg.SSO.KySignOnHMACSecret, "KY_SCIM_ENABLED": strconv.FormatBool(cfg.SCIM.Enabled), "KY_SCIM_TOKEN": cfg.SCIM.BearerToken, "KY_APP_URL": cfg.Server.AppURL, "KY_APP_NAME": cfg.Server.AppName, "KY_BACKUP_ALLOW_PRIVATE_RECOVERY": strconv.FormatBool(cfg.Backup.AllowPrivateRecovery)}
+	if cfg.SSO.EmailDomains != "" {
+		integrations["KYDRIVE_SSO_EMAIL_DOMAINS"] = cfg.SSO.EmailDomains
+	}
 	for _, name := range []string{"KYDRIVE_IDENTITY_URL"} {
 		integrations[name] = os.Getenv(name)
 	}

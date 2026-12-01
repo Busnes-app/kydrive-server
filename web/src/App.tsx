@@ -6,6 +6,7 @@ import type { Workspace } from './pages/Drive';
 import { SharedView } from './pages/drive/SharedView';
 import { SHARED_WITH_ME, change, ownFilesRefused, list, workspace } from './pages/drive/client';
 import { Login } from './pages/Login';
+import { HostedSignIn, SignInNotice } from './pages/HostedSignIn';
 import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
 
@@ -41,6 +42,7 @@ const go = (tab: string) => { location.hash = `/${tab}`; };
 export const App: React.FC = () => {
   const [user, setUser] = useState<DriveUser | null>(null);
   const [notice, setNotice] = useState('');
+  const [hostedSignedOut, setHostedSignedOut] = useState(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
@@ -143,6 +145,7 @@ export const App: React.FC = () => {
       return;
     }
     // Drop everything the previous account loaded; settings may hold admin-only fields.
+    setHostedSignedOut(settings?.sso_required === true);
     setNotice('');
     setUser(null);
     setWorkspaces([]);
@@ -164,6 +167,10 @@ export const App: React.FC = () => {
   }
 
   if (!user) {
+    if (hostedSignedOut || settings?.sso_required === true) return <HostedSignIn signedOut={hostedSignedOut} />;
+    if (!settings) return <SignInNotice title="Couldn’t load sign-in">
+      <button type="button" onClick={() => location.reload()}>Try again</button>
+    </SignInNotice>;
     return (
       <>
       {notice && <div className="app-notice" style={{ maxWidth: '24rem', margin: '1.5rem auto 0' }}><Alert tone="info">{notice}</Alert></div>}

@@ -44,9 +44,11 @@ and disclosure.
 ## Two-factor sign-in
 
 Two-factor sign-in is provided by KyIdentity sign-in; KyDrive has no local two-factor. Local
-password accounts (the bootstrap and recovery administrator) sign in with their password.
-TOTP secrets and recovery codes stored by earlier releases stay in the database, sealed and
-unused.
+password accounts sign in with their password on self-hosted installs. Hosted customers must use
+KyIdentity. During a KyIdentity outage, active local staff administrators can sign in through the
+rate-limited password API, which requires a recovery audit entry before issuing a session. The
+hosted web UI offers no password sign-in. TOTP secrets and recovery codes stored by earlier
+releases stay in the database, sealed and unused.
 
 ## Key strength and TLS
 

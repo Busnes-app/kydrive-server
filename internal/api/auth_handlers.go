@@ -101,12 +101,31 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
-	if active, err := store.ActivePrincipal(r.Context(), s.store, user); err != nil {
+	breakGlass := s.multi()
+	eligible := store.ActivePrincipal
+	if breakGlass {
+		if user.SSOProvider != "local" {
+			s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
+			return
+		}
+		eligible = store.Administrator
+	}
+	if active, err := eligible(r.Context(), s.store, user); err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Authentication error")
 		return
 	} else if !active {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
+	}
+	if breakGlass {
+		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
+			UserID: user.ID, Action: "auth.break_glass_login", Resource: "session", IPAddress: s.requestIP(r),
+		}); err != nil {
+			log.Printf("break-glass sign-in refused: audit not recorded: %v", err)
+			s.refundAttempt(accountKey)
+			s.writeError(w, http.StatusInternalServerError, "Authentication error")
+			return
+		}
 	}
 	s.resetAttempts(accountKey) // the account window counts guesses, not sign-ins
 

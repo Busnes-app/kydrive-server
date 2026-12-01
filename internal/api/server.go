@@ -428,6 +428,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/auth/step-up", s.requireAuthenticated(s.handleStepUp))
 
 	// SSO
+	s.mux.HandleFunc("POST /api/sso/route", s.handleSignInRoute)
 	s.mux.HandleFunc("/api/sso/kysignon/login", s.handleKySignOnLogin)
 	s.mux.HandleFunc("/api/sso/kysignon/callback", s.handleKySignOnCallback)
 	s.mux.HandleFunc("/api/sso/kysignon/sync", s.handleKySignOnSyncWebhook)
@@ -485,8 +486,19 @@ func (s *Server) routes() {
 		s.writeError(w, http.StatusNotFound, "Not found")
 	})
 
-	// Embedded React PWA Frontend
-	s.mux.Handle("/", web.Handler())
+	// The whiteboard is a separate HTML entry, not part of the signed-in SPA.
+	frontend := web.Handler()
+	if s.multi() {
+		s.mux.HandleFunc("GET /whiteboard.html", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if _, _, err := s.sessions.AuthenticateRequest(r); err != nil {
+				http.Redirect(w, r, signInPage(r.URL.RequestURI(), false), http.StatusFound)
+				return
+			}
+			frontend.ServeHTTP(w, r)
+		})
+	}
+	s.mux.Handle("/", frontend)
 }
 
 // requireAdmin rejects requests without a valid session, or with a non-admin one.
@@ -727,9 +739,9 @@ func isUnsafeMethod(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
-// credentialRoute is the pre-session sign-in step.
+// credentialRoute is a pre-session sign-in step that accepts only JSON.
 func credentialRoute(path string) bool {
-	return path == "/api/auth/login"
+	return path == "/api/auth/login" || path == "/api/sso/route"
 }
 
 // guestPath is a guest link page (/g/) or its public API.

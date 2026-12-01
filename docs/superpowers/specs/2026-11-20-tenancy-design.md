@@ -437,8 +437,10 @@ alert. Logouts are not refused for it, since a logout only takes access away.
 
 ### Local accounts
 
-- The bootstrap and recovery local administrator (`docs/PERMISSIONS.md:32`) are staff
-  accounts in multi-tenant mode, in the staff org (D9).
+- The bootstrap and recovery local administrators are in the staff org (D9). Only those
+  active local administrators can use the hosted password API. It retains the login limits,
+  CAPTCHA and existing password replacement/step-up rules, with a required audit write before
+  session issuance. Hosted web sign-in offers only KyIdentity. See `docs/PERMISSIONS.md`.
 - **Seeding the staff org.** On the first start of an empty multi-tenant database, before
   bootstrap creates its administrator, KyDrive inserts one `drive_orgs` row for
   `KYDRIVE_STAFF_ORG`: `active`, `seeded=1`, no storage limit. That row exists before any
