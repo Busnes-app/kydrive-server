@@ -18,10 +18,9 @@ import (
 // fill until the grant expires. Every grant figure lives on the org's drive_orgs row, so every
 // replica checks the same one inside the write's own transaction.
 
-// ErrPoolRefreshing reports that an org's unexpired storage grant has room for a write, but an
-// in-flight storage report to KyIdentity currently caps spending at report_used until the answer
-// lands. It wraps ErrQuota so callers that do not retry still treat it as quota exceeded.
-var ErrPoolRefreshing = fmt.Errorf("%w: storage grant refreshing", ErrQuota)
+// ErrPoolRefreshing reports that a write is waiting for an unanswered storage report,
+// not that a confirmed grant has run out of room.
+var ErrPoolRefreshing = errors.New("storage grant refreshing")
 
 var poolRetryDelays = []time.Duration{
 	25 * time.Millisecond,
@@ -29,9 +28,11 @@ var poolRetryDelays = []time.Duration{
 	100 * time.Millisecond,
 	200 * time.Millisecond,
 	400 * time.Millisecond,
+	800 * time.Millisecond,
 }
 
-const poolRetryCap = 1500 * time.Millisecond
+// Allow the suite client's 10 s request timeout plus time to apply the answer.
+const poolRetryCap = 11 * time.Second
 
 // RetryPool retries fn while it returns ErrPoolRefreshing, using short bounded backoff up to
 // poolRetryCap so concurrent writes wait out an in-flight storage-pool report instead of failing
@@ -127,8 +128,7 @@ type execQueryer interface {
 
 // poolFits admits extra > 0 more bytes for org only within an unexpired grant. While a report
 // is unanswered its frozen snapshot is the limit, so the grant that answer replaces is never
-// spent twice; when the write still fits in the unexpired ceiling, it returns ErrPoolRefreshing
-// so write-boundary callers can wait out the report instead of refusing with quota exceeded.
+// spent twice. A missing or expired grant can be retried while its report is unanswered.
 // A write past half the grant marks the org due, committing with the write.
 func poolFits(ctx context.Context, q execQueryer, org string, extra int64) error {
 	var seeded, inflight bool
@@ -142,6 +142,9 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64) error
 		return nil
 	}
 	if !ceiling.Valid || expires <= now {
+		if inflight {
+			return ErrPoolRefreshing
+		}
 		return ErrQuota
 	}
 	budget := ceiling.Int64

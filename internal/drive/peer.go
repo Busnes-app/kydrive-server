@@ -167,7 +167,12 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 		if start != 0 {
 			return 0, nil, ErrConflict
 		}
-		if t.Session, err = s.ticketSession(ctx, staging, t); err != nil {
+		err = RetryPool(ctx, func() error {
+			var startErr error
+			t.Session, startErr = s.ticketSession(ctx, staging, t)
+			return startErr
+		})
+		if err != nil {
 			return 0, nil, err
 		}
 	}

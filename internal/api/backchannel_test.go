@@ -31,10 +31,11 @@ type fakeKySignOn struct {
 	polls      int    // /api/suite/orgs calls
 	groupFeed  http.HandlerFunc
 
-	erased string   // the /api/suite/erased answer, else none
-	asked  []string // each /api/suite/erased call's since
-	down   bool     // /api/suite/erased fails
-	stored int      // reports in /api/suite/storage calls, each answered ok
+	erased  string   // the /api/suite/erased answer, else none
+	asked   []string // each /api/suite/erased call's since
+	down    bool     // /api/suite/erased fails
+	stored  int      // reports in /api/suite/storage calls, each answered ok
+	storage http.HandlerFunc
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -75,6 +76,10 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			}
 			_, _ = w.Write([]byte(body))
 		case "/api/suite/storage":
+			if f.storage != nil {
+				f.storage(w, r)
+				return
+			}
 			var req struct {
 				Reports []struct {
 					OrgID string `json:"org_id"`
