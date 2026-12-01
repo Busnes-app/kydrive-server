@@ -1,17 +1,19 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
@@ -36,11 +38,20 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := crypto.RandomHex(16)
+	var loopMarker string
 	if browser {
-		if _, err := r.Cookie(s.flowCookie(ssoRecentCookie)); err == nil && q.Get("retry") != "1" {
+		mac := hmac.New(sha256.New, []byte(s.config.Security.SessionSecret))
+		_, _ = mac.Write([]byte("kydrive:sso-loop:v1"))
+		key, now := mac.Sum(nil), s.now()
+		var marker string
+		if c, err := r.Cookie(ssoRecentCookie); err == nil {
+			marker = c.Value
+		}
+		if q.Get("retry") != "1" && !ssoroute.ShouldAutoRedirect(key, marker, now, q.Get("sso_failed") == "1") {
 			fail(http.StatusConflict, "Sign-in already attempted")
 			return
 		}
+		loopMarker, _ = ssoroute.NewLoopMarker(key, now)
 		state = browserSSOState + state
 	}
 	nonce := crypto.RandomHex(16)
@@ -56,10 +67,6 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusConflict, "Confirm it's you with your password")
 			return
 		}
-		back := q.Get("return")
-		if !localPath(back) {
-			back = "/"
-		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     "ky_stepup_" + state,
 			Value:    s.stepUpCookie(state, strconv.FormatInt(s.now().Unix(), 10)+"|"+back),
@@ -72,18 +79,18 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kysignon/callback", s.config.Server.AppURL)
-	var opts []oauth2.AuthCodeOption
-	if hint := q.Get("login_hint"); !s.multi() && !stepUp && s.config.SSO.Configured() {
-		if useSSO, _ := s.config.SSO.EmailRoute(hint); useSSO {
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			opts = append(opts, oauth2.SetAuthURLParam("login_hint", hint))
-		}
-	}
-	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp, opts...)
+	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp)
 	if err != nil {
 		log.Printf("sso: authorization URL: %v", err)
 		fail(http.StatusBadGateway, "Sign-on provider unavailable")
 		return
+	}
+	if hint := q.Get("login_hint"); hint != "" && !s.multi() && !stepUp && s.config.SSO.Configured() &&
+		ssoroute.Decide(hint, s.signInDomains(r.Context())) == ssoroute.SSO {
+		if withHint, err := ssoroute.WithLoginHint(authURL, hint); err == nil {
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			authURL = withHint
+		}
 	}
 
 	// Store verifier in short-lived cookie
@@ -107,7 +114,7 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if browser {
-		s.browserSSOCookie(w, ssoRecentCookie, "1", 60)
+		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 		s.browserSSOCookie(w, ssoReturnCookie+state, base64.RawURLEncoding.EncodeToString([]byte(back)), 300)
 	}
 	http.Redirect(w, r, authURL, http.StatusFound)
@@ -245,6 +252,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		back = "/api/export"
 	}
 	if browser {
+		writeSSOLoopCookie(w, "", -1)
 		// Keep the validated path and fragment intact instead of cleaning them together.
 		w.Header().Set("Location", back)
 		w.WriteHeader(http.StatusFound)
@@ -275,14 +283,6 @@ func (s *Server) flowCookie(base string) string {
 		return "__Host-" + base
 	}
 	return base
-}
-
-// localPath reports whether back is a path on this site: no scheme, host, backslash or control
-// character (browsers drop tabs and newlines, so "/\t/evil" would read as "//evil").
-func localPath(back string) bool {
-	u, err := url.Parse(back)
-	return err == nil && u.Scheme == "" && u.Host == "" && strings.HasPrefix(back, "/") && !strings.HasPrefix(back, "//") &&
-		!strings.ContainsFunc(back, func(r rune) bool { return r == '\\' || r < 0x20 || r == 0x7f })
 }
 
 // stepUpCookie carries the step-up start and return path, MACed with the session secret and

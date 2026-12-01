@@ -6,14 +6,22 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 
-const sso = process.argv.includes('--sso');
-const port = sso ? '5392' : '5391';
+const legacySSO = process.argv.includes('--legacy-sso');
+const sso = legacySSO || process.argv.includes('--sso');
+const port = legacySSO ? '5393' : sso ? '5392' : '5391';
 let issuer;
 if (sso) {
   const provider = createServer((req, res) => {
     if (req.url === '/.well-known/openid-configuration') {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/keys` }));
+    } else if (!legacySSO && req.url === '/api/suite/email-domains') {
+      if (req.headers.authorization !== `Basic ${Buffer.from('browser-test:browser-client-secret').toString('base64')}`) {
+        res.writeHead(401).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ domains: ['suite.test'] }));
     } else if (req.url?.startsWith('/authorize?')) {
       res.end('Test identity provider');
     } else {
@@ -36,7 +44,7 @@ const server = spawn(fileURLToPath(new URL('../../.browser/server', import.meta.
     PATH: process.env.PATH,
     KY_APP_URL: `http://127.0.0.1:${port}`,
     KY_HOST: '127.0.0.1', KY_PORT: port, KY_DB_DRIVER: 'sqlite',
-    ...(sso && { KY_KYSIGNON_ISSUER: issuer, KY_KYSIGNON_CLIENT_ID: 'browser-test', KYDRIVE_SSO_EMAIL_DOMAINS: 'suite.test' }),
+    ...(sso && { KY_KYSIGNON_ISSUER: issuer, KY_KYSIGNON_CLIENT_ID: 'browser-test', KY_KYSIGNON_SECRET: 'browser-client-secret' }),
     KY_DATA_DIR: join(dir, 'data'), KY_BACKUP_DIR: join(dir, 'backups'),
     KY_ADMIN_PASSWORD: 'BrowserInitial123!', KY_CAPTCHA_PROVIDER: 'none',
     KYDRIVE_KYPOST_URL: 'https://post.example', KYDRIVE_KYPOST_SECRET_FILE: join(dir, 'kypost.secret'),

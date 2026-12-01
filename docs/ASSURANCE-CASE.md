@@ -65,6 +65,10 @@ deployment key (they are the server); and a malicious administrator. KyDrive is 
    Outbound, the app rail asks KyIdentity `/api/suite/apps` with the KyDrive client credentials
    (`ky-primitives/suitedir`: HTTPS or loopback issuer, redirects refused, body capped); entries need an HTTPS
    URL, and the browser renders them as plain links, never markup (`internal/api/suite_apps.go`).
+   Self-hosted sign-in uses the same credentials and transport constraints for
+   `/api/suite/email-domains` (`internal/api/suite_domains.go`). This request carries no
+   user input. Domains select a sign-in screen, not an account, and never replace verification
+   of the OIDC token or its subject.
 4. **KyDrive → KyRecovery and the bulk repository.** Capsules are sealed with
    `ky-primitives/recoveryclient`; a private-network KyRecovery URL is refused unless
    `KY_BACKUP_ALLOW_PRIVATE_RECOVERY` is set (`internal/api/backup_handlers.go`). Bulk-repository

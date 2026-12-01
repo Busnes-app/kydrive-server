@@ -26,7 +26,7 @@ key, separated by product and field labels. Only checks are stored, never values
 | Boundary | Default | Smaller keys |
 | --- | --- | --- |
 | Deployment key (blobs, names, Restic password) | 32 random bytes in `data/encryption.key`, or `KY_ENCRYPTION_KEY` | Refused: the key must decode to exactly 32 bytes; a wrong-length file is refused, never overwritten. Blobs use age v1 with AES-256-GCM-wrapped file keys; names use AES-256-GCM under HKDF-SHA256 subkeys. |
-| Session secret (CSRF and proof-of-work HMAC-SHA256) | 32 random bytes (development); production requires an explicit value | Refused at startup below 16 bytes (`KY_SESSION_SECRET`). Use `openssl rand -hex 32`. |
+| Session secret (CSRF, proof-of-work and hosted sign-in loop marker HMAC-SHA256) | 32 random bytes (development); production requires an explicit value | Refused at startup below 16 bytes (`KY_SESSION_SECRET`). Use `openssl rand -hex 32`. |
 | Directory webhook HMAC-SHA256 | Unset (webhook off) | `KY_KYSIGNON_HMAC_SECRET` below 16 bytes is refused at startup, and the webhook refuses to verify with one before touching any account. |
 | OIDC ID tokens | Verified by `coreos/go-oidc` against the provider's JWKS | Every RSA key in the fetched JWKS must have at least 2048 modulus bits, or the whole set is refused and sign-in fails. The check reads JWK members the way the verifier does. EC/Ed25519 key handling stays with go-jose. |
 | Recovery capsules | Sealed by `ky-primitives/recoveryclient` to the pinned fixed-suite public key | No size is selectable; the suite is fixed. |
@@ -38,8 +38,9 @@ key, separated by product and field labels. Only checks are stored, never values
 `KY_SCIM_TOKEN` (default 24 random bytes) and `KY_KYSIGNON_SECRET` are bearer
 credentials presented to or by a peer, not keys KyDrive computes with; generate
 them with `openssl rand -hex 32`. Changing `KY_SESSION_SECRET` only invalidates
-outstanding CSRF tokens (re-issued by the next `/api/auth/me`) and proof-of-work
-challenges; sessions survive. A refused OIDC key needs rotation at the provider;
+outstanding CSRF tokens (re-issued by the next `/api/auth/me`), proof-of-work
+challenges and hosted automatic sign-in markers. A browser with an old marker can
+retry explicitly; sessions survive. A refused OIDC key needs rotation at the provider;
 nothing in KyDrive changes.
 
 ## Enable the Go TLS profile
@@ -53,6 +54,9 @@ P-256/P-384/P-521 or Ed25519 keys. This covers each TLS client in KyDrive's code
 - OIDC discovery, token exchange and JWKS (`internal/sso`). The profile also
   requires HTTPS issuer, authorization, token and JWKS URLs without URL credentials,
   and refuses discovery and token redirects.
+- KyIdentity's self-hosted suite domain list (`internal/api/suite_domains.go`):
+  HTTPS with standard certificate verification, or loopback HTTP for development.
+  Redirects are refused and the read has a two-second deadline.
 - KyRecovery deposits and restore (`ky-primitives/recoveryclient`), always HTTPS.
 - The TLS pin probe (`internal/api/tls_pin.go`): a handshake with `KY_APP_URL`, TLS 1.2+,
   system roots, 2-second timeout, to read the leaf it signs for `GET /api/devices/tls-pin`.

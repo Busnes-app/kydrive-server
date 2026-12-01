@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net/mail"
 	"regexp"
 	"strings"
 )
@@ -40,17 +39,4 @@ func validEmailDomain(domain string) bool {
 
 func (c SSOConfig) Configured() bool {
 	return c.Enabled && c.KySignOnIssuer != "" && c.KySignOnClientID != ""
-}
-
-// EmailRoute returns the routing decision and whether the input is a bare mailbox.
-func (c SSOConfig) EmailRoute(email string) (useSSO, valid bool) {
-	if len(email) > 254 || strings.ContainsAny(email, "\r\n") {
-		return false, false
-	}
-	addr, err := mail.ParseAddress(email)
-	if err != nil || addr.Address != email {
-		return false, false
-	}
-	domain := email[strings.LastIndexByte(email, '@')+1:]
-	return validEmailDomain(domain) && strings.Contains(","+c.EmailDomains+",", ","+strings.ToLower(domain)+","), true
 }

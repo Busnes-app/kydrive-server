@@ -34,7 +34,8 @@ func NewKySignOnClient(cfg config.SSOConfig, st store.Store) *KySignOnClient {
 
 // BuildAuthURL generates the authorization code URL with PKCE for KySignOn. A step-up sends
 // max_age=0 so KyIdentity makes the user sign in again rather than reuse its session.
-func (k *KySignOnClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, stepUp bool, opts ...oauth2.AuthCodeOption) (string, error) {
+func (k *KySignOnClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, stepUp bool) (string, error) {
+	var opts []oauth2.AuthCodeOption
 	if stepUp {
 		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"))
 	}

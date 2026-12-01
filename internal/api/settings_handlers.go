@@ -42,6 +42,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 	user, _, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
+		if !s.multi() && s.config.SSO.Configured() && r.URL.Query().Get("sso_route") == "1" {
+			out["sso_domain_routing"] = len(s.signInDomains(r.Context())) != 0
+		}
 		s.writeJSON(w, http.StatusOK, out)
 		return
 	}

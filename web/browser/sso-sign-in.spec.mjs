@@ -9,6 +9,18 @@ async function route(page, email) {
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
 }
 
+test('an existing SSO install without suite domains offers both sign-in methods immediately', async ({ page }) => {
+  await page.goto('http://127.0.0.1:5393');
+  await expect(page.getByLabel('Username')).toBeVisible();
+  await expect(page.getByLabel('Password')).toBeVisible();
+  await expect(page.getByLabel('Email address')).toHaveCount(0);
+  const next = page.getByRole('link', { name: 'Continue with single sign-on' });
+  await next.focus();
+  await next.press('Enter');
+  await expect(page.getByText('Test identity provider')).toBeVisible();
+  expect(new URL(page.url()).searchParams.has('login_hint')).toBe(false);
+});
+
 test('email in the suite domain continues to the identity provider with a login hint', async ({ page }) => {
   const email = 'member+drive@Suite.Test';
   await route(page, email);

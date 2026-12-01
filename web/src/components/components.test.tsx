@@ -225,6 +225,9 @@ describe('Login', () => {
     expect(screen.queryByLabelText('Email address')).toBeNull();
     expect(container.querySelector('.ky-auth-divider')).toBeNull();
     rerender(<Login appName="KyDrive" sso onSuccess={() => {}} />);
+    expect(screen.getByLabelText('Password')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Continue with single sign-on' }).getAttribute('href')).toBe('/api/sso/kysignon/login');
+    rerender(<Login appName="KyDrive" sso domainRouting onSuccess={() => {}} />);
     expect(screen.getByLabelText('Email address')).toBeTruthy();
     expect(screen.queryByLabelText('Password')).toBeNull();
     vi.unstubAllGlobals();

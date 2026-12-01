@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 const admin = { id: 'admin-test', username: 'admin', display_name: 'Administrator', role: 'admin' };
 
 vi.mock('./pages/Login', () => ({
-  Login: ({ onSuccess }: { onSuccess: (u: unknown) => void }) => <button onClick={() => onSuccess(admin)}>Fake sign in</button>,
+  Login: ({ onSuccess, domainRouting }: { onSuccess: (u: unknown) => void; domainRouting: boolean }) =>
+    <button data-domain-routing={domainRouting} onClick={() => onSuccess(admin)}>Fake sign in</button>,
 }));
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); history.replaceState(null, '', '/'); });
@@ -12,13 +13,38 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); history.replaceState(null, '
 it('uses hosted SSO recovery rather than the local prompt when there is no session', async () => {
   history.replaceState(null, '', '/login?sso_failed=1');
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => Response.json(
-    String(input) === '/api/settings' ? { sso_required: true, sso_enabled: true } : { authenticated: false },
+    String(input) === '/api/settings?sso_route=1' ? { sso_required: true, sso_enabled: true } : { authenticated: false },
   )));
   const { App } = await import('./App');
   render(<App />);
   await screen.findByRole('button', { name: 'Try again' });
   expect(screen.queryByRole('button', { name: 'Fake sign in' })).toBeNull();
   expect(screen.queryByRole('textbox')).toBeNull();
+});
+
+it('loads sign-in routing again after replacing a temporary password', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    switch (String(input)) {
+      case '/api/auth/me':
+        return Response.json({ authenticated: true, user: { ...admin, must_change_password: true } });
+      case '/api/settings':
+        return Response.json({ sso_enabled: true });
+      case '/api/auth/change-password':
+        return Response.json({});
+      case '/api/settings?sso_route=1':
+        return Response.json({ sso_enabled: true, sso_domain_routing: true });
+      default:
+        throw new Error('Unexpected request');
+    }
+  }));
+  const { App } = await import('./App');
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText('Current password'), { target: { value: 'disposable-old-password' } });
+  for (const label of ['New password', 'Confirm new password']) {
+    fireEvent.change(screen.getByLabelText(label, { exact: true }), { target: { value: 'disposable-new-password' } });
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
+  expect((await screen.findByRole('button', { name: 'Fake sign in' })).getAttribute('data-domain-routing')).toBe('true');
 });
 
 it('keeps the session on a failed sign-out and resets the shell on success', async () => {
@@ -28,7 +54,7 @@ it('keeps the session on a failed sign-out and resets the shell on success', asy
     const url = String(input);
     if (url === '/api/auth/logout') return logouts.shift()!;
     if (url === '/api/auth/me') return Response.json({ authenticated: true, user: admin, open_in_new_tab: true });
-    if (url === '/api/settings') return Response.json({ app_name: 'Test Server' });
+    if (url === '/api/settings' || url === '/api/settings?sso_route=1') return Response.json({ app_name: 'Test Server' });
     if (url.startsWith('/api/drive/workspaces') && init?.method === undefined) return Response.json([]);
     return Response.json({});
   });

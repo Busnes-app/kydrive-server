@@ -65,20 +65,14 @@ export const App: React.FC = () => {
     const checkAuth = async () => {
       try {
         const authResp = await fetch('/api/auth/me');
-        const setResp = await fetch('/api/settings');
-
-        if (setResp.ok) {
-          const s: unknown = await setResp.json();
-          if (isRecord(s)) setSettings(s);
-        }
-
-        if (authResp.ok) {
-          const a: unknown = await authResp.json();
-          if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
-            setUser(a.user);
-            if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
-            if (typeof a.version === 'string') setVersion(a.version);
-          }
+        const a: unknown = authResp.ok ? await authResp.json() : null;
+        if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
+          setUser(a.user);
+          if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
+          if (typeof a.version === 'string') setVersion(a.version);
+          await loadSettings();
+        } else {
+          await loadSettings(true);
         }
       } catch (err) {
         console.error('Initialization error:', err);
@@ -115,8 +109,8 @@ export const App: React.FC = () => {
   }, [listFor, workspaces.length]);
 
   // /api/settings returns more fields once authenticated, so re-read it after login.
-  const loadSettings = async () => {
-    const resp = await fetch('/api/settings');
+  const loadSettings = async (signIn = false) => {
+    const resp = await fetch(signIn ? '/api/settings?sso_route=1' : '/api/settings');
     if (resp.ok) {
       const s: unknown = await resp.json();
       if (isRecord(s)) setSettings(s);
@@ -155,7 +149,7 @@ export const App: React.FC = () => {
     setSettings(null);
     setOpenInNewTab(true);
     setVersion('');
-    void loadSettings().catch(() => {});
+    void loadSettings(true).catch(() => {});
   };
 
   if (loading) {
@@ -177,7 +171,8 @@ export const App: React.FC = () => {
       <Login
         appName={names.drive}
         operated={settings?.operated_by_busnes === true}
-        sso={settings?.sso_enabled === true}
+        sso={settings.sso_enabled === true}
+        domainRouting={settings.sso_domain_routing === true}
         onSuccess={(u) => {
           setNotice('');
           if (isDriveUser(u)) setUser(u);
@@ -191,8 +186,10 @@ export const App: React.FC = () => {
 
   if (user.must_change_password) {
     return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ChangePassword onLogout={handleLogout} onComplete={() => {
+      setLoading(true);
       setUser(null);
       setNotice('Password changed. Sign in with your new password.');
+      void loadSettings(true).catch(() => {}).finally(() => setLoading(false));
     }} /></>;
   }
 

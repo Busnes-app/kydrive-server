@@ -76,6 +76,7 @@ type Server struct {
 	bucket         *objects.Bucket
 	storageErr     error
 	suiteApps      suiteAppsCache
+	suiteDomains   suiteDomainCache
 	kypost         kypostLink // KyPost pairing (kypost.go)
 	// TLS pin probe (tls_pin.go): roots nil is the system pool; tests inject a CA.
 	pinProbeRoots    *x509.CertPool
