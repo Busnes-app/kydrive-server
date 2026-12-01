@@ -13,8 +13,8 @@ export default defineConfig({
     name: `${colorScheme}-${width}`,
     use: { browserName: 'chromium', colorScheme, viewport: { width, height: 900 } },
   }))),
-  webServer: [5391, 5392].map(port => ({
-    command: `node browser/server.mjs${port === 5392 ? ' --sso' : ''}`,
+  webServer: [[5391, ''], [5392, '--sso'], [5393, '--legacy-sso']].map(([port, mode]) => ({
+    command: `node browser/server.mjs ${mode}`,
     url: `http://127.0.0.1:${port}`,
     reuseExistingServer: false,
     gracefulShutdown: { signal: 'SIGTERM', timeout: 10000 },

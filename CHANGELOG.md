@@ -7,8 +7,9 @@ Interface and behaviour changes, newest first.
 - **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri
   Account, with an explicit retry if sign-in fails. Only local staff administrators can
   use the hosted, rate-limited password API for recovery, and every use is audited.
-  Self-hosted installs with SSO ask for an email first and route by
-  `KYDRIVE_SSO_EMAIL_DOMAINS`; installations without SSO keep the existing password form.
+  Self-hosted installs get the sign-in domains from KyIdentity's Suite settings, with
+  `KYDRIVE_SSO_EMAIL_DOMAINS` as an optional override. With no readable domain list,
+  the password form keeps its single sign-on button. Installs without SSO keep the password-only form.
 
 - **Hosted upload conflicts** clean up the rejected blob only in its own organization, with a
   five-second cleanup budget. A disconnected upload client cancels the active object write.

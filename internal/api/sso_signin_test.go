@@ -7,7 +7,9 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -59,6 +61,65 @@ func TestSSOEmailRoute(t *testing.T) {
 	}
 }
 
+func TestSelfHostedSSODirectoryDomains(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, override string
+		status               int
+		routing, match       bool
+	}{
+		{"configured at KyIdentity", `{"domains":["xn--bcher-kva.test"]}`, "", 200, true, true},
+		{"override wins", `{"domains":["xn--bcher-kva.test"]}`, "other.test", 200, true, false},
+		{"older KyIdentity", "", "", 404, false, false},
+		{"empty list", `{"domains":[]}`, "", 200, false, false},
+		{"unavailable", "", "", 503, false, false},
+		{"unreadable", `{"domains":["xn--bcher-kva.test",1]}`, "", 200, false, false},
+		{"redirect refused", "", "", 302, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make(chan struct{}, 4)
+			idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls <- struct{}{}
+				if id, secret, ok := r.BasicAuth(); r.Method != http.MethodGet || r.URL.String() != "/api/suite/email-domains" || !ok || id != "drive" || secret != "test-secret" {
+					w.WriteHeader(http.StatusBadRequest)
+					t.Error("expected the directory request with app credentials and no user input")
+					return
+				}
+				if tc.status == http.StatusFound {
+					w.Header().Set("Location", "/other")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(idp.Close)
+			t.Setenv("KYDRIVE_SSO_EMAIL_DOMAINS", tc.override)
+			_, st, cfg := setupTestServer(t)
+			cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = true, idp.URL, "drive", "test-secret"
+			srv := api.NewServer(cfg, st)
+			plain := do(t, srv, http.MethodGet, "/api/settings", nil)
+			if len(calls) != 0 || strings.Contains(plain.Body.String(), "sso_domain_routing") {
+				t.Fatal("ordinary settings should not consult the directory")
+			}
+			settings := do(t, srv, http.MethodGet, "/api/settings?sso_route=1", nil)
+			if settings.Code != 200 || !strings.Contains(settings.Body.String(), `"sso_enabled":true`) ||
+				strings.Contains(settings.Body.String(), `"sso_domain_routing":true`) != tc.routing || strings.Contains(settings.Body.String(), "xn--bcher") {
+				t.Fatalf("login settings: %d %s", settings.Code, settings.Body)
+			}
+			w := exemptCall(t, srv, http.MethodPost, "/api/sso/route", `{"email":"member@bücher.test"}`, "192.0.2.1:1", "", nil)
+			want, _ := json.Marshal(map[string]bool{"sso": tc.match})
+			if w.Code != 200 || w.Body.String() != string(want)+"\n" {
+				t.Fatalf("route: %d %s; want %s", w.Code, w.Body, want)
+			}
+			wantCalls := 1
+			if tc.override != "" {
+				wantCalls = 0
+			}
+			if len(calls) != wantCalls {
+				t.Fatalf("directory calls: %d, want %d", len(calls), wantCalls)
+			}
+		})
+	}
+}
+
 func TestSSOEmailHintUsesExistingStart(t *testing.T) {
 	_, st, cfg := setupTestServer(t)
 	f := newFakeKySignOn(t)
@@ -85,8 +146,8 @@ func TestHostedSSOBrowserFlow(t *testing.T) {
 	f := newFakeKySignOn(t)
 	m.cfg.SSO.Enabled, m.cfg.SSO.KySignOnIssuer, m.cfg.SSO.KySignOnClientID = true, f.issuer, "client"
 	srv := api.NewServer(m.cfg, m.st)
-	w := do(t, srv, http.MethodGet, "/api/settings", nil)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"sso_required":true`) {
+	w := do(t, srv, http.MethodGet, "/api/settings?sso_route=1", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"sso_required":true`) || strings.Contains(w.Body.String(), "sso_domain_routing") {
 		t.Fatalf("public hosted mode: %d %s", w.Code, w.Body)
 	}
 	if w := exemptCall(t, srv, http.MethodPost, "/api/sso/route", `{"email":"a@suite.test"}`, "192.0.2.1:1", "", nil); w.Code != 404 {
@@ -101,6 +162,14 @@ func TestHostedSSOBrowserFlow(t *testing.T) {
 	}
 	start := func(back string) string {
 		return ssoStart + "?web=1&return=" + url.QueryEscape(back)
+	}
+	redirectCookie := func(w *httptest.ResponseRecorder) *http.Cookie {
+		for _, c := range w.Result().Cookies() {
+			if c.Name == "__Host-ky_sso_recent" {
+				return c
+			}
+		}
+		return nil
 	}
 	const board = "/whiteboard.html?file=test-file"
 	if w := open(board, nil); w.Code != 302 || w.Header().Get("Location") != "/login?return="+url.QueryEscape(board) {
@@ -132,15 +201,25 @@ func TestHostedSSOBrowserFlow(t *testing.T) {
 			if w.Code != 302 || w.Header().Get("Location") != tc.want || sessionCookie(w) == nil {
 				t.Fatalf("SSO callback: %d %s %s, want session and %s", w.Code, w.Header().Get("Location"), w.Body, tc.want)
 			}
+			if marker := redirectCookie(w); marker == nil || marker.MaxAge >= 0 {
+				t.Fatal("successful sign-in did not clear the redirect marker")
+			}
 		})
 	}
 	t.Run("failed and repeated redirects need an explicit retry", func(t *testing.T) {
+		started := time.Now()
+		api.SetClockForTest(srv, func() time.Time { return started })
 		w := open(start(board), nil)
 		loc, err := url.Parse(w.Header().Get("Location"))
 		if err != nil || w.Code != 302 || loc.Path != "/authorize" {
 			t.Fatalf("initial start: %d %s", w.Code, w.Header().Get("Location"))
 		}
 		cookies := w.Result().Cookies()
+		marker := redirectCookie(w)
+		if marker == nil || !marker.Secure || !marker.HttpOnly || marker.Domain != "" || marker.Path != "/" ||
+			marker.MaxAge != int(ssoroute.LoopWindow/time.Second) || marker.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("redirect marker: %+v", marker)
+		}
 		cb := "/api/sso/kysignon/callback?error=access_denied&state=" + loc.Query().Get("state")
 		wantError := "/login?return=" + url.QueryEscape(board) + "&sso_failed=1"
 		for _, target := range []string{start(board), cb} {
@@ -153,6 +232,10 @@ func TestHostedSSOBrowserFlow(t *testing.T) {
 		}
 		if w := open(start(board)+"&retry=1", cookies); w.Code != 302 || !strings.HasPrefix(w.Header().Get("Location"), f.issuer+"/authorize?") {
 			t.Fatalf("retry: %d %s", w.Code, w.Header().Get("Location"))
+		}
+		api.SetClockForTest(srv, func() time.Time { return started.Add(ssoroute.LoopWindow) })
+		if w := open(start(board), cookies); w.Code != 302 || !strings.HasPrefix(w.Header().Get("Location"), f.issuer+"/authorize?") {
+			t.Fatalf("expired marker: %d %s", w.Code, w.Header().Get("Location"))
 		}
 	})
 }

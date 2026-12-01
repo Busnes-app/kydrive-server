@@ -4,16 +4,18 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"path"
 	"strings"
 	"time"
-	"unicode"
+
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 )
 
 const (
 	browserSSOState = "web-"
-	ssoRecentCookie = "ky_sso_recent"
+	ssoRecentCookie = "__Host-ky_sso_recent"
 	ssoReturnCookie = "ky_sso_return_"
 )
 
@@ -31,26 +33,41 @@ func (s *Server) handleSignInRoute(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "Enter an email address")
 		return
 	}
-	useSSO, valid := s.config.SSO.EmailRoute(strings.TrimSpace(in.Email))
-	if !valid {
+	email := strings.TrimSpace(in.Email)
+	if addr, err := mail.ParseAddress(email); err != nil || addr.Address != email || strings.ContainsAny(email, "\r\n") {
 		s.writeError(w, http.StatusBadRequest, "Enter an email address")
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]bool{"sso": useSSO})
+	s.writeJSON(w, http.StatusOK, map[string]bool{"sso": ssoroute.Decide(email, s.signInDomains(r.Context())) == ssoroute.SSO})
 }
 
+var nonPathSlash = strings.NewReplacer("%2f", "%2e", "%2F", "%2E")
+
 func signInReturn(back string) string {
-	if len(back) > 2048 || !localPath(back) {
+	checked := back
+	if i := strings.IndexAny(back, "?#"); i >= 0 {
+		// Existing deep links use escaped slashes in query values, not in the path.
+		checked = back[:i] + nonPathSlash.Replace(back[i:])
+	}
+	if _, ok := ssoroute.SafeReturnPath(checked); !ok {
 		return "/"
 	}
-	u, _ := url.Parse(back)
-	// Do not turn a successful sign-in into a second credential request.
+	u, err := url.Parse(back)
+	if err != nil {
+		return "/"
+	}
 	clean := path.Clean(u.Path)
-	if strings.HasPrefix(u.Path, "//") || strings.ContainsRune(u.Path, '\\') || strings.ContainsFunc(u.Path, unicode.IsControl) ||
-		clean == "/api" || strings.HasPrefix(clean, "/api/") || clean == "/login" {
+	if clean == "/api" || strings.HasPrefix(clean, "/api/") || clean == "/login" {
 		return "/"
 	}
-	return u.String()
+	return back
+}
+
+func writeSSOLoopCookie(w http.ResponseWriter, marker string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: ssoRecentCookie, Value: marker, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func signInPage(back string, failed bool) string {

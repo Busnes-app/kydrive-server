@@ -12,7 +12,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); history.replaceState(null, '
 it('uses hosted SSO recovery rather than the local prompt when there is no session', async () => {
   history.replaceState(null, '', '/login?sso_failed=1');
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => Response.json(
-    String(input) === '/api/settings' ? { sso_required: true, sso_enabled: true } : { authenticated: false },
+    String(input) === '/api/settings?sso_route=1' ? { sso_required: true, sso_enabled: true } : { authenticated: false },
   )));
   const { App } = await import('./App');
   render(<App />);
@@ -28,7 +28,7 @@ it('keeps the session on a failed sign-out and resets the shell on success', asy
     const url = String(input);
     if (url === '/api/auth/logout') return logouts.shift()!;
     if (url === '/api/auth/me') return Response.json({ authenticated: true, user: admin, open_in_new_tab: true });
-    if (url === '/api/settings') return Response.json({ app_name: 'Test Server' });
+    if (url === '/api/settings' || url === '/api/settings?sso_route=1') return Response.json({ app_name: 'Test Server' });
     if (url.startsWith('/api/drive/workspaces') && init?.method === undefined) return Response.json([]);
     return Response.json({});
   });

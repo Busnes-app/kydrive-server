@@ -11,11 +11,12 @@ interface LoginProps {
   /** The install is operated by busnes.app LLC (KY_OPERATED_BY_BUSNES). */
   operated?: boolean;
   sso?: boolean;
+  domainRouting?: boolean;
 }
 
 type Step = { kind: 'email' } | { kind: 'sso'; email: string } | { kind: 'password' };
 
-export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = false, sso }) => {
+export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = false, sso, domainRouting }) => {
   const [step, setStep] = useState<Step>({ kind: 'email' });
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState<string>('');
@@ -102,7 +103,7 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = fal
           <p>Organization files and shared workspaces.</p>
         </div>
         <div className="ky-auth-card">
-          {sso && step.kind === 'email' ? (
+          {sso && domainRouting && step.kind === 'email' ? (
             <form key="email" onSubmit={chooseRoute}>
               {error && <Alert>{error}</Alert>}
               <div className="ky-auth-field">
@@ -137,7 +138,14 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = fal
                 <LogIn aria-hidden="true" />
                 <span>{loading ? 'Signing in…' : 'Sign in'}</span>
               </button>
-              {sso && <button type="button" className="ky-auth-link" disabled={loading} onClick={changeEmail}>Use a different email address</button>}
+              {sso && domainRouting && <button type="button" className="ky-auth-link" disabled={loading} onClick={changeEmail}>Use a different email address</button>}
+              {sso && <>
+                <hr className="ky-auth-divider" />
+                <a href="/api/sso/kysignon/login" className="ky-auth-sso">
+                  <Key aria-hidden="true" />
+                  <span>Continue with single sign-on</span>
+                </a>
+              </>}
             </form>
           )}
         </div>
