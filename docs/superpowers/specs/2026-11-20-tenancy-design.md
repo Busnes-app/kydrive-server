@@ -717,7 +717,10 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     so the grant its answer replaces is never spent twice. During a KyIdentity outage, growth
     therefore stops at the next report (within about 60 s while the org is writing, and once the
     grant is half expired otherwise) instead of at the grant's expiry. Reads, moves, deletes and
-    handovers are unaffected.
+    handovers are unaffected. The file API waits up to 11 s if only the freeze blocks the
+    write or the report is renewing a missing or expired grant. It retries the quota check,
+    not the object write. A still-pending report returns 503 with `Retry-After: 10`; a write
+    above a live ceiling still returns 413.
   - The `seq` is a column, `drive_orgs.report_seq`, raised in a serializable transaction, not a
     PostgreSQL sequence object; one elected worker sends reports, and an overlapping one resends
     the same frozen report.

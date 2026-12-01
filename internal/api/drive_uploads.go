@@ -97,12 +97,7 @@ func (s *Server) driveCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	// published and its 201 lost. Lift the write deadline; the completion budget bounds the work. A
 	// dropped connection does not stop it either (CompleteUpload ignores cancellation).
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	var f drive.File
-	err := drive.RetryPool(r.Context(), func() error {
-		var cerr error
-		f, cerr = s.store.Drive().CompleteUpload(r.Context(), s.stagingRoot(), s.blobRoot(), s.driveUser(r).ID, r.PathValue("sid"))
-		return cerr
-	})
+	f, err := s.store.Drive().CompleteUpload(r.Context(), s.stagingRoot(), s.blobRoot(), s.driveUser(r).ID, r.PathValue("sid"))
 	if err != nil {
 		s.driveError(w, err)
 		return
