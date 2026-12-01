@@ -105,7 +105,7 @@ These ship beside KyDrive or are reached by it, but are stock upstream software
 with their own key and TLS policy. This guide makes no claim about them:
 
 - **Object storage** (hosted install, `internal/objects`): AWS's Go S3 client over HTTPS with Go's TLS, so it follows `GODEBUG=fips140=on` like the rest of the binary. Requests are SigV4-signed. Objects are KYB2-sealed before upload, so the provider stores ciphertext. Plain HTTP is refused except to a loopback host.
-- **Restic** (the image's Alpine package): bulk backups to `s3:https://` or
+- **Restic** (the official static build, `restic/restic`, pinned in the Dockerfile): bulk backups to `s3:https://` or
   `rest:https://` use Restic's TLS client and repository crypto. It inherits
   `GODEBUG`, but its behavior under it is Restic's.
 - **Reverse proxies** in front of KyDrive, and their certificates.

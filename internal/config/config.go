@@ -281,6 +281,17 @@ func load(existing bool) (*Config, error) {
 	}
 
 	sessionSecret := getEnv("KY_SESSION_SECRET", "")
+	// The file form lets a shell-less image take the secret from a Docker or Kubernetes secret.
+	if file := os.Getenv("KY_SESSION_SECRET_FILE"); file != "" {
+		secret, err := applysetup.Secret(file)
+		if err != nil {
+			return nil, fmt.Errorf("KY_SESSION_SECRET_FILE: %w", err)
+		}
+		if sessionSecret != "" && sessionSecret != secret {
+			return nil, fmt.Errorf("KY_SESSION_SECRET and KY_SESSION_SECRET_FILE disagree")
+		}
+		sessionSecret = secret
+	}
 	if env == "production" && sessionSecret == "" {
 		return nil, fmt.Errorf("KY_SESSION_SECRET is required in production")
 	}

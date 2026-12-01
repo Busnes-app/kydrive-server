@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The image is distroless** (`gcr.io/distroless/static-debian12`, 122 MB, from 227 MB). It
+  has no shell, `apk` or `wget`. Restic is the official static build, still 0.18.1.
+  `/app/kydrive-server healthcheck` checks `/readyz` and is the image's `HEALTHCHECK`.
+  **Upgrade:** a Compose file with the old `wget` health check marks the container unhealthy.
+  Change it to `["CMD", "/app/kydrive-server", "healthcheck"]` as in `docker-compose.yml`.
+  `docker exec … sh` no longer works. The uid (1000), paths, volumes, ports and environment
+  are unchanged, and existing data and bulk repositories open as before.
+  `KY_SESSION_SECRET_FILE` takes the session secret from a private file (a Docker secret), for
+  deployments that read it with a shell entrypoint today.
+
 - **The image is 73 MB smaller** (227 MB to 154 MB). Files are owned by uid 1000 when they
   are copied in, so a later `chown -R` no longer stores the binary and fonts twice. The uid,
   file modes, paths and volumes are unchanged; no upgrade step.
