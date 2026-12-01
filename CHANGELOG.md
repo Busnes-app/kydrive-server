@@ -4,7 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri
+- **The web app shows as Zentri.me Drive** (ky-ui 0.14.0). Titles, the install name,
+  sign-in, About and web copy use Zentri.me Drive, Zentri.me Mail and Zentri.me Account; the
+  install's short name stays Drive. The page titles and manifest name are now filled in at
+  build time from ky-ui's `brand-build.json`. The Devices and link pages name the desktop
+  and Android apps as Zentri.me Drive. `KY_APP_NAME`, headers, URLs and other IDs stay KyDrive.
+
+- **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri.me
   Account, with an explicit retry if sign-in fails. Only local staff administrators can
   use the hosted, rate-limited password API for recovery, and every use is audited.
   Self-hosted installs get the sign-in domains from KyIdentity's Suite settings, with

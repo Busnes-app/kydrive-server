@@ -64,7 +64,7 @@ export function LinkDevice({ onClose }: { onClose: () => void }) {
     <section className="panel" style={{ width: '100%', maxWidth: '32rem' }} aria-labelledby="link-device-heading">
       <h2 id="link-device-heading">{request?.platform === 'vault-browser' ? 'Link a vault browser' : 'Link a computer'}</h2>
       {!request ? <>
-        <Alert>This link request is not valid. Start linking again from the KyDrive app on your computer.</Alert>
+        <Alert>This link request is not valid. Start linking again from the {names.drive} app on your computer.</Alert>
         <div className="button-row"><button type="button" className="btn-secondary" onClick={cancel}>Close</button></div>
       </> : <>
         <p>Link <strong>{request.name}</strong> ({platforms[request.platform]}) to your {names.drive}?</p>
@@ -74,12 +74,12 @@ export function LinkDevice({ onClose }: { onClose: () => void }) {
         </dl>
         {request.platform === 'vault-browser'
           ? <p className="alert alert-warn">Approve only if you started linking from {request.redirect}. This browser can access your vaults until you revoke it in Settings → Phones & apps.</p>
-          : <p className="alert alert-warn">The computer can open and change every file you can, until you revoke it in Settings → Phones & apps. Approve only if you just chose Link in the KyDrive app on this computer.</p>}
+          : <p className="alert alert-warn">The computer can open and change every file you can, until you revoke it in Settings → Phones & apps. Approve only if you just chose Link in the {names.drive} app on this computer.</p>}
         <div className="button-row">
           <button type="button" className="btn-secondary" onClick={cancel} disabled={sent && !error}>Cancel</button>
           <button type="button" onClick={() => void approve()} disabled={sent}>Approve</button>
         </div>
-        {error && <div style={{ marginTop: '1rem' }}><Alert>{error} Start linking again from the KyDrive app.</Alert></div>}
+        {error && <div style={{ marginTop: '1rem' }}><Alert>{error} Start linking again from the {names.drive} app.</Alert></div>}
       </>}
       {stepUpNode}
     </section>

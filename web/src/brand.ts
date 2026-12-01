@@ -1,4 +1,4 @@
-// Zentri display names and the brand line, from ky-ui's brand.json. The display name never
+// Zentri.me display names and the brand line, from ky-ui's brand.json. The display name never
 // comes from KY_APP_NAME: that is the KyRecovery capsule identity and stays "KyDrive".
 import brand from './ky-ui/brand.json';
 

@@ -199,7 +199,7 @@ it('names the app from the brand config, never from the app_name setting', async
   render(<App />);
   await screen.findAllByRole('button', { name: 'Sign out' });
   expect(screen.queryByText('KyDrive')).toBeNull();
-  expect(screen.getAllByText('Zentri Drive').length).toBeGreaterThan(0);
+  expect(screen.getAllByText('Zentri.me Drive').length).toBeGreaterThan(0);
   fireEvent.click(screen.getAllByRole('button', { name: `© ${new Date().getFullYear()} · MIT License` })[0]);
   expect(within(screen.getByRole('dialog')).getByText('Operated by busnes.app LLC and built on Ky Technologies.')).toBeTruthy();
 });
