@@ -186,8 +186,10 @@ export const App: React.FC = () => {
 
   if (user.must_change_password) {
     return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ChangePassword onLogout={handleLogout} onComplete={() => {
+      setLoading(true);
       setUser(null);
       setNotice('Password changed. Sign in with your new password.');
+      void loadSettings(true).catch(() => {}).finally(() => setLoading(false));
     }} /></>;
   }
 
