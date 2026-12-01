@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/netip"
 	"net/url"
 	"os"
@@ -119,7 +120,7 @@ type s3Draft struct {
 	done bool
 }
 
-func (w *s3Draft) Publish(name string) error {
+func (w *s3Draft) Publish(name string) (err error) {
 	defer w.Discard()
 	key, err := w.st.key(name)
 	if err != nil {
@@ -129,6 +130,12 @@ func (w *s3Draft) Publish(name string) error {
 	if err != nil {
 		return err
 	}
+	started := time.Now()
+	defer func() {
+		if elapsed := time.Since(started); elapsed >= time.Second {
+			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", size > partSize, elapsed, err == nil)
+		}
+	}()
 	if size > partSize {
 		return wrap("put", key, w.putParts(key, size))
 	}

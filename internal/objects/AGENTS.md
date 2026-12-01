@@ -20,6 +20,7 @@ Owns the `Store`, `Draft`, `Object` and `Local` interfaces and the directory bac
 - **S3 (`NewBucket`, `Bucket.Store(prefix)`, `Bucket.Tree(prefix)`):**
   - The endpoint must be a bare `https://host[:port]`; `http` is accepted only for a loopback host (tests). A region, bucket, access key ID and secret are required. Credentials come from the config struct, never from the SDK's environment or file chain.
   - A draft is a file in the bucket's private local spool directory, uploaded on `Publish`: one PUT up to `partSize` (64 MiB), else a multipart upload with parts sized to stay within 10,000, aborted on any failure, cancellation included (`TestS3PublishesInParts`). Either is atomic, so a reader never sees half an object. A process killed mid-upload leaves its parts until the bucket's lifecycle rule for incomplete multipart uploads removes them, so set one on the bucket.
+  - Slow `Publish` calls log elapsed time, whether multipart was used, and the outcome, not object names. This timing excludes local spooling.
   - `Open` is a HEAD; reads are ranged GETs of at least 4 MiB (`readAhead`), pinned to the ETag the HEAD saw, so an object replaced meanwhile fails instead of mixing versions.
   - A Tree's Sub is the key prefix `<prefix><name>/`; `List` dates a Sub by its newest object, and an empty Sub is not listed (S3 has no empty directories).
   - Errors name the operation, the key and the service's error code, never a request or the secret; NotFound and NoSuchKey are `fs.ErrNotExist` (`TestS3ErrorsNeverCarryTheSecret`).
