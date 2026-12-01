@@ -525,6 +525,10 @@ step-up, so a device takes the approving user's org and can never change it.
 - **Layout.** Flat, `<data>/blobs/<uuid>` (D8). Every new blob gets a fresh random ID
   (`blobs.go:21`). `BlobPath` accepts only a canonical UUID (`blobs.go:85-90`), so no path
   from a request reaches the filesystem.
+- **Hosted PUT tail (owner, 2026-12-01).** An in-flight single PUT for a new sealed blob
+  can race one identical PUT. Only S3 success allows the existing metadata/quota transaction;
+  single mode, staging and multipart are unchanged. See [deployment](../../DEPLOYMENT.md)
+  for delay, per-replica cap, logs and versioned-storage cost. Live improvement is unproven.
 - **No content addressing.** The SHA-256 digest is stored on the version (`blobs.go:59-74`)
   but never used as a name or a lookup key. Thumbnails and text are named by blob, "never
   by digest, so the cache cannot confirm what a file holds" (`thumbs.go:294-295`). Two orgs

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
@@ -14,13 +15,14 @@ import (
 
 // ObjectStorageConfig is the hosted object destination. Secrets never serialize.
 type ObjectStorageConfig struct {
-	Endpoint  string
-	Region    string
-	Bucket    string
-	AccessKey string
-	SecretKey string `json:"-"`
-	PathStyle bool
-	Prefix    string // KYDRIVE_S3_PREFIX, default "kydrive"
+	Endpoint   string
+	Region     string
+	Bucket     string
+	AccessKey  string
+	SecretKey  string `json:"-"`
+	PathStyle  bool
+	Prefix     string        // KYDRIVE_S3_PREFIX, default "kydrive"
+	HedgeDelay time.Duration // KYDRIVE_S3_HEDGE_DELAY; zero disables
 }
 
 func (o ObjectStorageConfig) Configured() bool { return o.Endpoint != "" }
@@ -60,7 +62,7 @@ func hostedStorage(multi bool) ([]string, ObjectStorageConfig, error) {
 	var o ObjectStorageConfig
 	rawCells := getEnv("KY_CELLS", "")
 	configured := false
-	for _, name := range []string{"ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY", "SECRET_KEY", "SECRET_KEY_FILE", "PATH_STYLE", "PREFIX"} {
+	for _, name := range []string{"ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY", "SECRET_KEY", "SECRET_KEY_FILE", "PATH_STYLE", "PREFIX", "HEDGE_DELAY"} {
 		configured = configured || getEnv("KYDRIVE_S3_"+name, "") != ""
 	}
 	if getEnv("KY_REGION", "") != "" {
@@ -87,6 +89,10 @@ func hostedStorage(multi bool) ([]string, ObjectStorageConfig, error) {
 	o.PathStyle, err = getEnvBool("KYDRIVE_S3_PATH_STYLE", true)
 	if err != nil {
 		return nil, o, err
+	}
+	o.HedgeDelay, err = getEnvDuration("KYDRIVE_S3_HEDGE_DELAY", 800*time.Millisecond)
+	if err != nil {
+		return nil, o, fmt.Errorf("KYDRIVE_S3_HEDGE_DELAY: %w", err)
 	}
 	o.SecretKey = os.Getenv("KYDRIVE_S3_SECRET_KEY")
 	if file := getEnv("KYDRIVE_S3_SECRET_KEY_FILE", ""); file != "" {

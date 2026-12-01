@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted S3 blob uploads** can race one identical PUT after `800ms` to avoid a stalled
+  request. Concurrent hedges are capped at one per replica. Set `KYDRIVE_S3_HEDGE_DELAY=0`
+  to disable. Multipart, staging and single-tenant uploads are unchanged.
+
 - **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri
   Account, with an explicit retry if sign-in fails. Only local staff administrators can
   use the hosted, rate-limited password API for recovery, and every use is audited.
