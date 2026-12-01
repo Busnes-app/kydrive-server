@@ -10,6 +10,10 @@ Interface and behaviour changes, newest first.
   build time from ky-ui's `brand-build.json`. The Devices and link pages name the desktop
   and Android apps as Zentri.me Drive. `KY_APP_NAME`, headers, URLs and other IDs stay KyDrive.
 
+- **Hosted uploads wait for a pending storage grant** instead of reporting a quota error.
+  They return a retryable 503 if the report still has not landed after 11 seconds. Writes
+  over a confirmed storage ceiling still return 413.
+
 - **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri.me
   Account, with an explicit retry if sign-in fails. Only local staff administrators can
   use the hosted, rate-limited password API for recovery, and every use is audited.

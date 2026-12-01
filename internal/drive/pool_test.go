@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
@@ -112,13 +114,19 @@ func TestPoolGrantAdmitsGrowth(t *testing.T) {
 	grant(t, o.db, "org-a", 1<<30)
 	old := r
 	r, _ = o.freeze(t, true, "org-a")
-	wantQuota(t, "past an unanswered snapshot", o.put("a1", o.teamA.ID, 1))
+	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
+		t.Fatalf("past an unanswered snapshot: %v", err)
+	}
 	o.apply(t, okAnswer(old, 1000)) // a late answer to the earlier sequence
-	wantQuota(t, "after a late answer to an earlier report", o.put("a1", o.teamA.ID, 1))
+	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
+		t.Fatalf("after a late answer to an earlier report: %v", err)
+	}
 	o.apply(t, okAnswer(r, 100))
 	noErr(t, "after the answer", o.put("a1", o.teamA.ID, 1))
 	// The other org's pool is its own.
-	wantQuota(t, "org-b has no grant", o.put("b1", o.teamB.ID, 1))
+	if err := o.put("b1", o.teamB.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
+		t.Fatalf("org-b is still waiting for its first grant: %v", err)
+	}
 }
 
 // A grant expires GrantTTL after its report was frozen, however late the answer: one sent 15
@@ -359,9 +367,8 @@ func (o *orgs) count(t *testing.T, q string, args ...any) int {
 	return n
 }
 
-// ErrPoolRefreshing (wrapping ErrQuota) is returned only when an unexpired grant has room for
-// the write and an in-flight report is the sole blocker. Writes genuinely over the ceiling,
-// expired grants, and missing grants return plain ErrQuota so callers do not wait.
+// An unanswered report is retryable when the freeze blocks the write or the grant is
+// missing or expired. A write above a confirmed ceiling is still a quota refusal.
 func TestPoolRefreshingError(t *testing.T) {
 	o := poolOrgs(t)
 	// First grant: 1000 bytes of headroom above current usage (0).
@@ -378,11 +385,10 @@ func TestPoolRefreshingError(t *testing.T) {
 		t.Fatal("due report not frozen")
 	}
 
-	// Fits in unexpired ceiling (500 + 500 <= 1000), blocked only by report_inflight=1:
-	// must match both ErrPoolRefreshing and ErrQuota.
+	// Fits in the unexpired ceiling but exceeds the frozen report's usage.
 	err := o.put("a1", o.teamA.ID, 500)
-	if !errors.Is(err, drive.ErrPoolRefreshing) || !errors.Is(err, drive.ErrQuota) {
-		t.Fatalf("blocked only by inflight report: want ErrPoolRefreshing(ErrQuota), got %v", err)
+	if !errors.Is(err, drive.ErrPoolRefreshing) || errors.Is(err, drive.ErrQuota) {
+		t.Fatalf("blocked only by inflight report: want ErrPoolRefreshing, got %v", err)
 	}
 
 	// Genuinely over ceiling (500 + 501 > 1000) while report_inflight=1: plain ErrQuota only.
@@ -391,22 +397,18 @@ func TestPoolRefreshingError(t *testing.T) {
 		t.Fatalf("over ceiling while inflight: want plain ErrQuota, got %v", err)
 	}
 
-	// Expired grant while report_inflight=1: plain ErrQuota only.
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()-1 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	err = o.put("a1", o.teamA.ID, 1)
-	if !errors.Is(err, drive.ErrQuota) || errors.Is(err, drive.ErrPoolRefreshing) {
-		t.Fatalf("expired grant while inflight: want plain ErrQuota, got %v", err)
+	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
+		t.Fatalf("expired grant while inflight: want ErrPoolRefreshing, got %v", err)
 	}
 
-	// Missing grant while report_inflight=1: plain ErrQuota only.
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=unixepoch()+3600 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	err = o.put("a1", o.teamA.ID, 1)
-	if !errors.Is(err, drive.ErrQuota) || errors.Is(err, drive.ErrPoolRefreshing) {
-		t.Fatalf("missing grant while inflight: want plain ErrQuota, got %v", err)
+	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
+		t.Fatalf("missing grant while inflight: want ErrPoolRefreshing, got %v", err)
 	}
 
 	// Over ceiling with report_inflight=0: plain ErrQuota only.
@@ -414,6 +416,51 @@ func TestPoolRefreshingError(t *testing.T) {
 	err = o.put("a1", o.teamA.ID, 101)
 	if !errors.Is(err, drive.ErrQuota) || errors.Is(err, drive.ErrPoolRefreshing) {
 		t.Fatalf("over ceiling without inflight: want plain ErrQuota, got %v", err)
+	}
+}
+
+func TestCompleteUploadWaitsForGrantWithoutRewritingBlob(t *testing.T) {
+	o := poolOrgs(t)
+	staging := objects.DirTree(filepath.Join(t.TempDir(), "staging"))
+	u, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "resume.bin", Size: 4}, 4)
+	noErr(t, "start", err)
+	_, err = o.d.AppendUpload(o.ctx, staging, "a1", u.ID, 0, 4, strings.NewReader("data"))
+	noErr(t, "append", err)
+	rep, ok := o.freeze(t, true, "org-a")
+	if !ok {
+		t.Fatal("no report")
+	}
+	var writes int
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	close(release)
+	blobs := completionStartStore{Store: objects.Dir(o.root), started: func() {
+		writes++
+		if writes == 1 {
+			started <- struct{}{}
+		}
+	}, release: release}
+	done := make(chan error, 1)
+	go func() {
+		_, err := o.d.CompleteUpload(o.ctx, staging, blobs, "a1", u.ID)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("completion before writing a blob: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("completion did not write a blob")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("completion before the grant landed: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	o.apply(t, okAnswer(rep, u.Size))
+	noErr(t, "complete", <-done)
+	if writes != 1 {
+		t.Fatalf("one completion wrote %d blobs", writes)
 	}
 }
 

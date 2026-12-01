@@ -127,6 +127,8 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusConflict, "Vault state changed")
 	case errors.Is(err, drive.ErrBusy):
 		s.writeError(w, http.StatusServiceUnavailable, completionsBusy(w))
+	case errors.Is(err, drive.ErrPoolRefreshing):
+		s.writeError(w, http.StatusServiceUnavailable, storageGrantPending(w))
 	default:
 		s.writeError(w, http.StatusServiceUnavailable, "Vault unavailable")
 	}

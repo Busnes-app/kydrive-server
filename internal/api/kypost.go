@@ -277,6 +277,9 @@ func (s *Server) kypostSigned(event string, limit int, h func(r *http.Request, u
 			if out.status == http.StatusTooManyRequests {
 				w.Header().Set("Retry-After", "60")
 			}
+			if out.code == "storage_grant_pending" {
+				storageGrantPending(w)
+			}
 		}
 		rec := &store.AuditRecord{UserID: cmp.Or(user, "kypost"), Action: "kypost." + strings.TrimPrefix(event, "kypost.drive."), Resource: "event:" + id, Details: "outcome=ok", IPAddress: s.requestIP(r)}
 		if out.code != "" && out.code != "duplicate" {
@@ -402,6 +405,8 @@ func (s *Server) kypostTicket(r *http.Request, user *store.User, _ *kypostPeer, 
 		return refuse(400, "bad_body")
 	case errors.Is(err, drive.ErrTooLarge):
 		return refuse(413, "too_large")
+	case errors.Is(err, drive.ErrPoolRefreshing):
+		return refuse(503, "storage_grant_pending")
 	case errors.Is(err, drive.ErrQuota):
 		return refuse(507, "quota")
 	case errors.Is(err, drive.ErrTicketLimit):
@@ -515,22 +520,8 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
 	peerCtx := s.peerContext(r.Context(), p)
-	var body io.Reader = http.MaxBytesReader(w, r.Body, chunkLimit+1)
-	var received int64
-	var f *drive.File
-	err = drive.RetryPool(r.Context(), func() error {
-		var uerr error
-		received, f, uerr = d.TicketUpload(peerCtx, s.stagingRoot(), s.blobRoot(), t, start, length, body)
-		if errors.Is(uerr, drive.ErrPoolRefreshing) {
-			if refreshed, lerr := d.Ticket(r.Context(), token); lerr == nil {
-				t = refreshed
-			}
-			if length > 0 && received == t.Size {
-				length, body = 0, nil
-			}
-		}
-		return uerr
-	})
+	stagedBody := http.MaxBytesReader(w, r.Body, chunkLimit+1)
+	received, f, err := d.TicketUpload(peerCtx, s.stagingRoot(), s.blobRoot(), t, start, length, stagedBody)
 	switch {
 	case errors.Is(err, drive.ErrPeerOff):
 		s.ticketRefuse(w, http.StatusConflict, "sharing_off")
@@ -541,6 +532,9 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		s.ticketRefuse(w, http.StatusConflict, "conflict")
 	case errors.Is(err, drive.ErrInvalid):
 		s.ticketRefuse(w, http.StatusBadRequest, "size_mismatch")
+	case errors.Is(err, drive.ErrPoolRefreshing):
+		storageGrantPending(w)
+		s.ticketRefuse(w, http.StatusServiceUnavailable, "storage_grant_pending")
 	case errors.Is(err, drive.ErrQuota):
 		s.ticketRefuse(w, http.StatusInsufficientStorage, "quota")
 	case errors.Is(err, drive.ErrDenied):
