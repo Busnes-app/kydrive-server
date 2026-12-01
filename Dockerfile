@@ -46,11 +46,12 @@ LABEL org.opencontainers.image.source=$SOURCE_URL \
       org.opencontainers.image.revision=$SOURCE_REVISION \
       org.opencontainers.image.licenses=MIT
 WORKDIR /app
-COPY --from=backend-builder /app/kydrive-server /app/kydrive-server
-COPY --from=frontend-builder /app/web/dist-fonts /app/excalidraw-fonts
+# --chown at copy time: a later chown -R would store a second copy of these files.
+COPY --from=backend-builder --chown=1000:1000 /app/kydrive-server /app/kydrive-server
+COPY --from=frontend-builder --chown=1000:1000 /app/web/dist-fonts /app/excalidraw-fonts
 # /app/backups is the optional mount for sealed local capsules; KY_BACKUP_DIR is set by the
 # operator (compose does), so an image run bare keeps no local copies.
-RUN mkdir -p /app/data /app/backups /app/bulk && chown -R 1000:1000 /app
+RUN mkdir -p /app/data /app/backups /app/bulk && chown 1000:1000 /app /app/data /app/backups /app/bulk
 USER 1000:1000
 
 ENV KY_PORT=8080

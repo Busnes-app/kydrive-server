@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The image is 73 MB smaller** (227 MB to 154 MB). Files are owned by uid 1000 when they
+  are copied in, so a later `chown -R` no longer stores the binary and fonts twice. The uid,
+  file modes, paths and volumes are unchanged; no upgrade step.
+
 - **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri
   Account, with an explicit retry if sign-in fails. Only local staff administrators can
   use the hosted, rate-limited password API for recovery, and every use is audited.
