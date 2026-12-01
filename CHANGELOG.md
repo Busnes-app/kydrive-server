@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted S3 blob uploads** can race one identical PUT after `800ms` to avoid a stalled
+  request. Concurrent hedges are capped at one per replica. Set `KYDRIVE_S3_HEDGE_DELAY=0`
+  to disable. Multipart, staging and single-tenant uploads are unchanged.
+
 - **Hosted uploads wait for a pending storage grant** instead of reporting a quota error.
   They return a retryable 503 if the report still has not landed after 11 seconds. Writes
   over a confirmed storage ceiling still return 413.
