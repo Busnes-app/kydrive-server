@@ -21,7 +21,7 @@ describe('KyPostSwitch', () => {
       return Response.json({ paired: true, enabled });
     }));
     render(<KyPostSwitch />);
-    const box = await screen.findByLabelText<HTMLInputElement>('Let Zentri Mail save my mail attachments');
+    const box = await screen.findByLabelText<HTMLInputElement>('Let Krotri Mail save my mail attachments');
     expect(box.checked).toBe(true);
     fireEvent.click(box);
     await vi.waitFor(() => expect(box.checked).toBe(false));
@@ -31,7 +31,7 @@ describe('KyPostSwitch', () => {
   it('offers no guest-link switch, even from a server that still reports one', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ paired: true, enabled: true, guest_policy: true, guest_links: false })));
     render(<KyPostSwitch />);
-    await screen.findByLabelText('Let Zentri Mail save my mail attachments');
+    await screen.findByLabelText('Let Krotri Mail save my mail attachments');
     expect(screen.queryByLabelText(/guest links/)).toBeNull();
   });
 });
@@ -40,10 +40,10 @@ describe('KyPostStatus', () => {
   it('names the source and address, or why it is not connected', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ connected: true, source: 'kyidentity', url: 'https://post.example' })));
     render(<dl><KyPostStatus /></dl>);
-    expect(await screen.findByText(/Connected through Zentri Account/)).toBeTruthy();
+    expect(await screen.findByText(/Connected through Krotri Account/)).toBeTruthy();
     cleanup();
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ connected: false, reason: 'no_peer' })));
     render(<dl><KyPostStatus /></dl>);
-    expect(await screen.findByText('Not connected: Zentri Account has not paired Zentri Mail with Zentri Drive')).toBeTruthy();
+    expect(await screen.findByText('Not connected: Krotri Account has not paired Krotri Mail with Krotri Drive')).toBeTruthy();
   });
 });

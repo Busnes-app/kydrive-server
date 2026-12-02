@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { brandHtml, brandManifest } from './src/brandBuild';
 
 // Excalidraw falls back to esm.sh for canvas fonts. Point that fallback at our own copy, served under
 // /excalidraw/, so the page never names a CDN. Xiaolai (CJK, 13 MB) goes to dist-fonts/ instead of the
@@ -48,8 +49,19 @@ function serviceWorkerBuildId(): Plugin {
   };
 }
 
+// Product name in the HTML titles and the install manifest, from ky-ui brand-build.json.
+function brandNames(): Plugin {
+  return {
+    name: 'brand-names',
+    transformIndexHtml: { order: 'pre', handler: brandHtml },
+    writeBundle() {
+      writeFileSync('dist/manifest.json', brandManifest(readFileSync('dist/manifest.json', 'utf8')));
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), excalidrawSelfHosted(), serviceWorkerBuildId()],
+  plugins: [react(), excalidrawSelfHosted(), serviceWorkerBuildId(), brandNames()],
   server: {
     port: 5173,
     proxy: {
