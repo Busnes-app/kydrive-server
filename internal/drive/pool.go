@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -22,6 +23,12 @@ import (
 // ErrPoolRefreshing reports that a write is waiting for an unanswered storage report,
 // not that a confirmed grant has run out of room.
 var ErrPoolRefreshing = errors.New("storage grant refreshing")
+
+var (
+	ErrGrantMissing   = fmt.Errorf("%w: no storage grant", ErrQuota)
+	ErrGrantExpired   = fmt.Errorf("%w: storage grant expired", ErrQuota)
+	ErrGrantExhausted = fmt.Errorf("%w: storage grant exhausted", ErrQuota)
+)
 
 var poolRetryDelays = []time.Duration{
 	25 * time.Millisecond,
@@ -97,10 +104,11 @@ const reportWant = 1 << 30
 // maxReportBytes bounds used_bytes and want_bytes (the contract's 2^53).
 const maxReportBytes = 1 << 53
 
-// orgBytes, given the org as ?1, is the org's drive_bytes: every version row of its
-// workspaces, its vault ciphertext, its rooms' CryptPad history (measured and admitted) and
-// the space its open vault uploads reserve, the figure fits checks and the reporter sends.
-const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)+(SELECT COALESCE(SUM(r.history_bytes+r.history_pending),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1)`
+// orgBytes counts retained versions, vault data and history, and space reserved for uploads.
+// The idle reconciliation scan uses the same sum.
+const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)+(SELECT COALESCE(SUM(r.history_bytes+r.history_pending),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1)+(SELECT COALESCE(SUM(u.size),0) FROM drive_upload_sessions u JOIN drive_workspaces w ON w.id=u.workspace WHERE w.org_id=?1 AND u.reserved=true)`
+
+var orgUsageForReport = strings.ReplaceAll(orgBytes, "?1", "o.id")
 
 // poolSchema is drive schema 30: the grant and the report state per org, and the indexes the
 // org sum reads. report_due is set by a write that used half its grant and by every org poll
@@ -169,7 +177,10 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64) error
 		if inflight {
 			return ErrPoolRefreshing
 		}
-		return ErrQuota
+		if !ceiling.Valid {
+			return ErrGrantMissing
+		}
+		return ErrGrantExpired
 	}
 	budget := ceiling.Int64
 	if inflight {
@@ -183,7 +194,7 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64) error
 		if inflight && extra <= ceiling.Int64-used {
 			return ErrPoolRefreshing
 		}
-		return ErrQuota
+		return ErrGrantExhausted
 	}
 	if grant := ceiling.Int64 - reported; used+extra-reported >= (grant+1)/2 {
 		_, err = q.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=? AND report_due=0`, org)
@@ -209,7 +220,22 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	if !s.Multi() {
 		return nil, ErrNotFound
 	}
-	orgs, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE seeded=0 AND status<>'deleted' AND report_stale=0 AND (report_inflight=1 OR report_due=1 OR ?) AND id>? ORDER BY id`, full, after)
+	const candidates = `SELECT id FROM drive_orgs o WHERE seeded=0 AND status<>'deleted' AND report_stale=0 AND id>? AND `
+	const due = `report_inflight=1 OR report_due=1`
+	where := due
+	if full {
+		// Batch the idle reconciliation reads; only candidates need an individual transaction.
+		where = `CASE WHEN ` + due + ` OR grant_ceiling IS NULL OR grant_expires-unixepoch()<=? THEN true ELSE (` + orgUsageForReport + `)<>report_used END`
+	}
+	args := []any{after}
+	if full {
+		args = append(args, GrantTTL/2)
+	}
+	orgs, err := column(ctx, s.db, candidates+`(`+where+`) ORDER BY id`, args...)
+	if err != nil && full && ctx.Err() == nil {
+		// One unreadable sum must not keep the other orgs from renewing.
+		orgs, err = column(ctx, s.db, candidates+`true ORDER BY id`, after)
+	}
 	if err != nil {
 		return nil, err
 	}

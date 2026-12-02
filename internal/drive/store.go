@@ -599,6 +599,10 @@ func (s *Store) Files(ctx context.Context, user, workspace string, trashed bool)
 
 // Publish makes a durably stored immutable blob visible. Caller owns that blob until success.
 func (s *Store) Publish(ctx context.Context, user string, f File, v Version, expected int64) (File, error) {
+	return s.publish(ctx, user, f, v, expected, "")
+}
+
+func (s *Store) publish(ctx context.Context, user string, f File, v Version, expected int64, session string) (File, error) {
 	if !ValidName(f.Name) || v.Size < 0 || len(v.Digest) != 64 || v.Blob == "" {
 		return f, ErrInvalid
 	}
@@ -621,7 +625,20 @@ func (s *Store) Publish(ctx context.Context, user string, f File, v Version, exp
 		}
 		defer release()
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error { return s.publishTX(ctx, tx, user, f, v, expected) })
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		if session != "" {
+			// Replace the reservation with retained bytes atomically. The normal authorization
+			// and grant checks still run; any refusal rolls the session and its segments back.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, session); err != nil {
+				return err
+			}
+			n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM drive_upload_sessions WHERE id=? AND owner=? AND workspace=? AND received=size AND size=? AND completing>=?`, session, user, f.Workspace, v.Size, time.Now().Add(-completionClaim).Unix()))
+			if err != nil || n != 1 {
+				return cmp.Or(err, ErrConflict)
+			}
+		}
+		return s.publishTX(ctx, tx, user, f, v, expected)
+	})
 	if err != nil {
 		return f, err
 	}

@@ -36,6 +36,12 @@ var (
 	allUploads   = []uploadTables{fileUploads, vaultUploads}
 )
 
+// Older sessions did not reserve bytes and still have to acquire space at completion.
+const fileReservationSchema = `ALTER TABLE drive_upload_sessions ADD COLUMN reserved BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX drive_upload_reserved_workspace ON drive_upload_sessions(workspace) WHERE reserved=true;`
+
+var ErrUploadSessions = fmt.Errorf("%w: too many uploads in progress", ErrQuota)
+
 type UploadSession struct {
 	ID        string `json:"id"`
 	Workspace string `json:"workspace"`
@@ -50,8 +56,8 @@ type UploadSession struct {
 }
 
 // StartUpload opens a session for a new file (File empty, Expected 0) or a new version of
-// File at revision Expected. Size must fit max and the workspace's free quota now; Publish
-// checks quota again at completion.
+// File at revision Expected. Hosted sessions reserve their size against the org grant;
+// single-tenant sessions only check workspace quota. Both recheck at completion.
 func (s *Store) StartUpload(ctx context.Context, user string, u UploadSession, max int64) (UploadSession, error) {
 	return s.startUpload(ctx, user, u, max, time.Now().Add(uploadTTL))
 }
@@ -65,7 +71,7 @@ func (s *Store) startUpload(ctx context.Context, user string, u UploadSession, m
 		return u, ErrInvalid
 	}
 	if u.Size > max {
-		return u, fmt.Errorf("%w: file is larger than the upload limit", ErrQuota)
+		return u, ErrTooLarge
 	}
 	var err error
 	if u.Mtime, err = Mtime(u.Mtime); err != nil {
@@ -109,7 +115,7 @@ func (s *Store) startUpload(ctx context.Context, user string, u UploadSession, m
 			return err
 		}
 		if open >= uploadsPerUser {
-			return fmt.Errorf("%w: too many uploads in progress", ErrQuota)
+			return ErrUploadSessions
 		}
 		stored, mac, err := s.sealName(ctx, tx, "drive_upload_sessions", u.ID, u.Workspace, u.Name)
 		if err != nil {
@@ -125,8 +131,8 @@ func (s *Store) startUpload(ctx context.Context, user string, u UploadSession, m
 				return errNameTaken
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires,mtime) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			u.ID, user, u.Workspace, u.Parent, stored, mac, u.File, u.Expected, u.Size, u.Expires, u.Mtime); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires,mtime,reserved) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			u.ID, user, u.Workspace, u.Parent, stored, mac, u.File, u.Expected, u.Size, u.Expires, u.Mtime, s.Multi()); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "upload.started", u.ID)
@@ -258,10 +264,14 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 		return File{}, err
 	}
 	v.Mtime = u.Mtime
+	var session string
+	if s.Multi() {
+		session = id
+	}
 	var f File
 	err = RetryPool(ctx, func() error {
 		var publishErr error
-		f, publishErr = s.Publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected)
+		f, publishErr = s.publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected, session)
 		return publishErr
 	})
 	if err != nil {
@@ -276,7 +286,12 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	// retry publishes again. ExpireUploads removes what is left.
 	cleanup, cancel := completionCleanup(ctx)
 	defer cancel()
-	if err := s.dropUpload(cleanup, staging, id, nil); err != nil {
+	if session != "" {
+		err = objects.ScopeTree(staging, key.org).RemoveAll(cleanup, id)
+	} else {
+		err = s.dropUpload(cleanup, staging, id, nil)
+	}
+	if err != nil {
 		log.Printf("upload %s: published, cleanup failed: %v", id, err)
 	}
 	return f, nil

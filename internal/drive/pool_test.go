@@ -289,12 +289,12 @@ func TestPoolRacingReplicasKeepTheGrant(t *testing.T) {
 	}
 }
 
-// Every path that adds bytes ends in fits: the only insert into drive_versions is in
-// publishTX, and nothing inserts into drive_view_copies (viewing copies are removed, D10).
+// Every path that adds file bytes ends in fits: publishTX adds versions, startUpload
+// reserves sessions, and nothing adds removed viewing copies (D10).
 func TestOnlyFitsAddsBytes(t *testing.T) {
 	files, err := os.ReadDir(".")
 	noErr(t, "read dir", err)
-	re := regexp.MustCompile(`INSERT INTO drive_(versions|view_copies)\b`)
+	re := regexp.MustCompile(`INSERT INTO drive_(versions|upload_sessions|view_copies)\b`)
 	found := map[string]int{}
 	for _, f := range files {
 		if !strings.HasSuffix(f.Name(), ".go") || strings.HasSuffix(f.Name(), "_test.go") {
@@ -306,7 +306,7 @@ func TestOnlyFitsAddsBytes(t *testing.T) {
 			found[f.Name()+" "+m]++
 		}
 	}
-	want := map[string]int{"store.go INSERT INTO drive_versions": 1}
+	want := map[string]int{"store.go INSERT INTO drive_versions": 1, "uploads.go INSERT INTO drive_upload_sessions": 1}
 	if fmt.Sprint(found) != fmt.Sprint(want) {
 		t.Fatalf("byte-adding inserts %v, want %v: a new one must call fits", found, want)
 	}
@@ -426,6 +426,8 @@ func TestCompleteUploadWaitsForGrantWithoutRewritingBlob(t *testing.T) {
 	noErr(t, "start", err)
 	_, err = o.d.AppendUpload(o.ctx, staging, "a1", u.ID, 0, 4, strings.NewReader("data"))
 	noErr(t, "append", err)
+	_, err = o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()-1 WHERE id='org-a'`)
+	noErr(t, "expire grant", err)
 	rep, ok := o.freeze(t, true, "org-a")
 	if !ok {
 		t.Fatal("no report")
@@ -518,4 +520,45 @@ func TestPoolCountsOpenVaultUploads(t *testing.T) {
 		t.Fatal(err)
 	}
 	noErr(t, "after the session ends", o.put("a1", o.teamA.ID, 10))
+}
+
+func TestPoolReconcilesUploadReservations(t *testing.T) {
+	o := poolOrgs(t)
+	staging := objects.DirTree(filepath.Join(t.TempDir(), "staging"))
+	r, ok := o.freeze(t, true, "org-a")
+	if !ok {
+		t.Fatal("no initial report")
+	}
+	o.apply(t, okAnswer(r, 1000))
+	if _, ok := o.freeze(t, true, "org-a"); ok {
+		t.Fatal("unchanged usage with a fresh grant did not stay idle")
+	}
+	u, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "reserve.bin", Size: 4}, 4)
+	noErr(t, "start", err)
+	if _, ok := o.freeze(t, false, "org-a"); ok {
+		t.Fatal("sub-threshold reservation reported before reconciliation")
+	}
+	added, ok := o.freeze(t, true, "org-a")
+	if !ok || added.UsedBytes != r.UsedBytes+4 {
+		t.Fatalf("reconciliation missed the reservation: %+v", added)
+	}
+	o.apply(t, okAnswer(added, 0))
+	noErr(t, "cancel", o.d.CancelUpload(o.ctx, staging, "a1", u.ID))
+	u, err = o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "reuse.bin", Size: 4}, 4)
+	noErr(t, "reuse cancelled reservation", err)
+	_, err = o.db.Exec(`UPDATE drive_upload_sessions SET expires=0 WHERE id=?`, u.ID)
+	noErr(t, "age session", err)
+	if n, err := o.d.ExpireUploads(o.ctx, staging); n != 1 || err != nil {
+		t.Fatalf("expire: %d, %v", n, err)
+	}
+	removed, ok := o.freeze(t, true, "org-a")
+	if !ok || removed.UsedBytes != r.UsedBytes {
+		t.Fatalf("reconciliation missed the release: %+v", removed)
+	}
+	o.apply(t, okAnswer(removed, 100))
+	_, err = o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+? WHERE id='org-a'`, drive.GrantTTL/2)
+	noErr(t, "age grant", err)
+	if renew, ok := o.freeze(t, true, "org-a"); !ok || renew.UsedBytes != removed.UsedBytes {
+		t.Fatalf("unchanged org near grant expiry was not renewed: %+v", renew)
+	}
 }

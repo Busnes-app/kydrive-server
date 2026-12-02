@@ -631,9 +631,15 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     - Old versions and trashed files count until they are purged.
     - A copy counts again, since each file version counts.
     - A vault version counts its ciphertext size, which is what is stored.
+    - A hosted file upload reserves its declared size when the session opens (schema 45).
+      It is charged once, not per chunk. Publication consumes the reservation and creates
+      the version atomically, subject to authorization, revision and current grant checks.
+      Cancellation or expiry cleanup releases the reservation. A session stops accepting
+      requests after 24 h; the hourly sweep releases expired, unclaimed reservations. An
+      active completion can retain its claim. See [hosted upgrade](../../DEPLOYMENT.md#hosted-object-storage-and-cells-end-to-end-test-builds-only)
+      for pre-upgrade sessions and replica compatibility.
   - Not counted:
-    - staging chunks of unfinished uploads (bounded by the uploads-in-progress cap,
-      `uploads.go:100`, and `KYDRIVE_MAX_FILE_SIZE`, `config.go:328`; question 7);
+    - staging objects separately from the declared-size reservation;
     - thumbnails, text caches and the search index, which are derived and rebuildable;
     - the sealing overhead of KYB2;
     - the storage provider's backup copy.
@@ -670,7 +676,7 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
   | Path | Call |
   |---|---|
   | New version: upload, DAV `PUT`, MCP `write_file`, new document, editor save, copy, guest upload | `publishTX` (`store.go:630-640`), from `store.go:494,602`, `sessions.go:316`, `move.go:132`, `guest.go:319` |
-  | Resumable upload, at start and again at publish | `uploads.go:92`, then `publishTX` |
+  | Resumable upload, reserve at start and transfer at publish | `startUpload` then `publishTX` |
   | Move to another workspace | `move.go:63`. Inside one org the net change is 0, so the org check always passes. The single-tenant workspace check is unchanged. |
   | Handover | `handover.go:139`. Same as move: net 0 inside one org. |
   | KyPost upload ticket | `peer.go:141` |
@@ -725,6 +731,19 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     write or the report is renewing a missing or expired grant. It retries the quota check,
     not the object write. A still-pending report returns 503 with `Retry-After: 10`; a write
     above a live ceiling still returns 413.
+  - **Idle reconciliation.** The 10 s fast pass still handles due and unanswered reports. The
+    60 s pass finds changed usage and half-expired or missing grants in one candidate query,
+    then rechecks each candidate in the original serializable freeze transaction. An unreadable
+    batch falls back to per-org reads so one org cannot block renewals for others. The cadence,
+    grant window and frozen snapshot are unchanged.
+  - **Hosted file API 413s** retain the human-readable `error` and include a stable `reason`:
+    `storage_grant_exhausted` (existing retained and reserved bytes plus the write exceed the
+    current grant), `storage_grant_missing`, `storage_grant_expired`, `upload_session_limit`
+    (eight open sessions per user), `file_size_limit`, `chunk_size_limit`,
+    `request_body_limit`, or `workspace_quota` for a workspace limit. A pending grant is still
+    a retryable 503, not a quota refusal. In load tests, record the `reason`, request phase,
+    and size; a proxy-generated 413 need not have this JSON field. Budget fixture capacity
+    for retained versions and in-flight reservations across all apps, and cancel abandoned sessions.
   - The `seq` is a column, `drive_orgs.report_seq`, raised in a serializable transaction, not a
     PostgreSQL sequence object; one elected worker sends reports, and an overlapping one resends
     the same frozen report.
