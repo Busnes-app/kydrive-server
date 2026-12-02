@@ -81,7 +81,7 @@ describe('LinkDevice', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/healthz' ? json({ clientIp: '203.0.113.7' }) : json({ error: "Confirm it's you to continue", code: 'step_up_required', method: 'sso' }, 403)));
     render(<LinkDevice onClose={() => {}} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue to Zentri Account' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue to Krotri Account' }));
     expect(String(assign.mock.calls[0][0])).toMatch(/^\/api\/sso\/kysignon\/login\?step_up=1&return=%2F/);
     expect(hasLinkRequest()).toBe(true);
   });

@@ -52,7 +52,7 @@ export function Devices() {
 
   return <section className="panel" aria-labelledby="devices-heading">
     <h2 id="devices-heading">Devices</h2>
-    <p>Computers linked with the KyDrive desktop app keep your files in sync; link one from the app and approve it here. Phones with KyDrive for Android link by scanning a code shown here.</p>
+    <p>Computers linked with the {names.drive} desktop app keep your files in sync; link one from the app and approve it here. Phones with the {names.drive} Android app link by scanning a code shown here.</p>
     <div className="button-row"><button type="button" className="btn-secondary" onClick={() => setLinking(true)}><Smartphone size={16} aria-hidden="true" />Link a phone</button></div>
     {list.length > 0 ? <ul className="item-list" aria-label="Your devices">{list.map(d => <li key={d.id}>
       <div className="item-main"><span className="item-title">{isPhone(d) ? <Smartphone size={16} aria-hidden="true" /> : <Laptop size={16} aria-hidden="true" />}{d.name}</span>
@@ -111,7 +111,7 @@ function LinkPhoneDialog({ known, onClose, onRevoke }: { known: string[]; onClos
     return () => { clearInterval(tick); clearInterval(poll); };
   }, [waiting, before]);
 
-  return <Dialog title="Link a phone" description="Open KyDrive for Android and scan this code. It works once, for two minutes." onClose={onClose}
+  return <Dialog title="Link a phone" description={`Open the ${names.drive} Android app and scan this code. It works once, for two minutes.`} onClose={onClose}
     footer={linked ? <><button type="button" className="btn-danger-quiet" onClick={() => onRevoke(linked)}>Revoke</button><button type="button" onClick={onClose}>Done</button></>
       : <><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>{qr && left <= 0 && <button type="button" onClick={() => void fresh()}>New code</button>}</>}>
     {linked ? <p role="status"><strong>{linked.name}</strong> ({platforms[linked.platform]}) is linked. If you don't recognise it, revoke it now.</p>

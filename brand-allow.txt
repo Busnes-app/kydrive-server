@@ -1,3 +1,2 @@
 # Old product names that stay, each with its reason (ky-ui check-brand.mjs).
-web/src/pages/(Devices|LinkDevice)\.tsx:KyDrive (desktop app|for Android|app\b)  # names the desktop and Android apps, renamed in their own batches (spec §6)
 web/src/pages/(Settings|PersonalSettings)\.tsx:from '\./KyPost'  # module path, not copy

@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The web app shows as Krotri Drive** (ky-ui 0.15.0). Titles, the install name,
+  sign-in, About and web copy use Krotri Drive, Krotri Mail and Krotri Account; the
+  install's short name stays Drive. The page titles and manifest name are now filled in at
+  build time from ky-ui's `brand-build.json`. The Devices and link pages name the desktop
+  and Android apps as Krotri Drive. `KY_APP_NAME`, headers, URLs and other IDs stay KyDrive.
+
 - **The image is 73 MB smaller** (227 MB to 154 MB). Files are owned by uid 1000 when they
   are copied in, so a later `chown -R` no longer stores the binary and fonts twice. The uid,
   file modes, paths and volumes are unchanged; no upgrade step.
@@ -16,7 +22,7 @@ Interface and behaviour changes, newest first.
   They return a retryable 503 if the report still has not landed after 11 seconds. Writes
   over a confirmed storage ceiling still return 413.
 
-- **Web sign-in starts with SSO on hosted installs.** Customers go straight to Zentri
+- **Web sign-in starts with SSO on hosted installs.** Customers go straight to Krotri
   Account, with an explicit retry if sign-in fails. Only local staff administrators can
   use the hosted, rate-limited password API for recovery, and every use is audited.
   Self-hosted installs get the sign-in domains from KyIdentity's Suite settings, with
