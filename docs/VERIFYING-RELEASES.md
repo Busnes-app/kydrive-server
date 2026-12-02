@@ -86,6 +86,6 @@ sha256sum kydrive-server-from-source kydrive-server-from-image
 
 The two hashes must match. `-buildvcs=false` is needed only because a clone has a `.git`
 directory; the image build context excludes `.git`, so Go stamps nothing there. `podman` works in
-place of `docker` for the last two commands. The image layers around the binary (Alpine, CA
-certificates, time zones, Restic, the whiteboard fonts) are not rebuilt bit for bit; the binary is
+place of `docker` for the last two commands. The image layers around the binary (distroless static: CA
+certificates, time zones; Restic, the whiteboard fonts) are not rebuilt bit for bit; the binary is
 what you are checking.

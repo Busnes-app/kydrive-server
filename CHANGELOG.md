@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The image is distroless** (`gcr.io/distroless/static-debian12`, 122 MB, from 227 MB). It
+  has no shell, `apk` or `wget`. Restic is the official static build, still 0.18.1.
+  `/app/kydrive-server healthcheck` checks `/readyz` and is the image's `HEALTHCHECK`.
+  **Upgrade:** a Compose file with the old `wget` health check marks the container unhealthy.
+  Change it to `["CMD", "/app/kydrive-server", "healthcheck"]` as in `docker-compose.yml`.
+  `docker exec … sh` no longer works. The uid (1000), paths, volumes, ports and environment
+  are unchanged, and existing data and bulk repositories open as before.
+  `KY_SESSION_SECRET_FILE` takes the session secret from a private file (a Docker secret), for
+  deployments that read it with a shell entrypoint today.
+
 - **The web app shows as Krotri Drive** (ky-ui 0.15.0). Titles, the install name,
   sign-in, About and web copy use Krotri Drive, Krotri Mail and Krotri Account; the
   install's short name stays Drive. The page titles and manifest name are now filled in at

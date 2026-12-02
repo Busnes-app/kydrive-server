@@ -375,3 +375,28 @@ func TestTenancyMode(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionSecretFile(t *testing.T) {
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	secret := strings.Repeat("s", 40)
+	file := filepath.Join(t.TempDir(), "session_secret")
+	if err := os.WriteFile(file, []byte(secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KY_SESSION_SECRET_FILE", file)
+	cfg, err := config.LoadFromEnv()
+	if err != nil || cfg.Security.SessionSecret != secret {
+		t.Fatalf("file secret not used: %v", err)
+	}
+	t.Setenv("KY_SESSION_SECRET", strings.Repeat("t", 40))
+	if _, err := config.LoadFromEnv(); err == nil {
+		t.Fatal("conflicting KY_SESSION_SECRET accepted")
+	}
+	t.Setenv("KY_SESSION_SECRET", "")
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_SESSION_SECRET_FILE") {
+		t.Fatalf("world-readable secret file accepted: %v", err)
+	}
+}
