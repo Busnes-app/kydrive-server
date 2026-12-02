@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted downloads start one object-storage round trip sooner.** Opening a blob now GETs its
+  first 4 MiB straight away and takes the size and ETag from that reply, instead of a HEAD
+  first; later reads stay pinned to that ETag. A small file is one request (was two). A file
+  over 4 MiB no longer fetches its start twice around the sealed reader's final-chunk check (a
+  6 MiB file: three requests, was five). PUT bodies over 2 MB no longer wait for
+  `100 Continue`. Multi-tenant publications in one org take turns per replica instead of
+  aborting and retrying each other's serializable transactions; every check is unchanged. No
+  configuration or upgrade step.
+
 - **The image is distroless** (`gcr.io/distroless/static-debian12`, 122 MB, from 227 MB). It
   has no shell, `apk` or `wget`. Restic is the official static build, still 0.18.1.
   `/app/kydrive-server healthcheck` checks `/readyz` and is the image's `HEALTHCHECK`.

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"strconv"
 	"time"
 
@@ -60,6 +61,29 @@ func RetryPool(ctx context.Context, fn func() error) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+}
+
+// publishTurns orders publications per org within this process. Under SERIALIZABLE, two
+// publications in one org always conflict: each reads the org's stored bytes (poolFits) and
+// adds to them. Taking turns before the transaction begins replaces abort-and-retry with a
+// queue; every check still runs in the transaction. Other replicas still conflict and retry.
+// ponytail: 64 stripes, so two orgs can share one; per-org entries if that ever shows up.
+var publishTurns, publishSeed = func() (t [64]chan struct{}) {
+	for i := range t {
+		t[i] = make(chan struct{}, 1)
+	}
+	return t
+}(), maphash.MakeSeed()
+
+// orgTurn waits for org's turn to publish, or for ctx; call release when the transaction ends.
+func orgTurn(ctx context.Context, org string) (release func(), err error) {
+	turn := publishTurns[maphash.String(publishSeed, org)%uint64(len(publishTurns))]
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
