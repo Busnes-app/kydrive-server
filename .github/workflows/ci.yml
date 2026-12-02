@@ -153,6 +153,8 @@ jobs:
       - run: docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$GITHUB_SHA" -t kydrive-server:ci .
       - name: Image is a release build
         run: scripts/check-release-image.sh kydrive-server:ci
+      - name: Image stores each /app file once, owned by 1000:1000
+        run: docker save kydrive-server:ci | python3 scripts/check-image-layers.py
       - if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: docker save kydrive-server:ci | gzip > tested-image.tar.gz
       - if: github.event_name == 'push' && github.ref == 'refs/heads/master'

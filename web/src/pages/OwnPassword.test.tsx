@@ -32,7 +32,7 @@ describe('OwnPassword', () => {
 
   it('points a KyIdentity account to KyIdentity', () => {
     render(<OwnPassword local={false} />);
-    expect(screen.getByText('Your password is managed in Zentri.me Account.')).toBeTruthy();
+    expect(screen.getByText('Your password is managed in Krotri Account.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Change password' })).toBeNull();
   });
 });
