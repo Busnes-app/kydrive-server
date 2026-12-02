@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +75,9 @@ func NewBucket(cfg S3Config, spool string) (*Bucket, error) {
 		Region:       cfg.Region,
 		UsePathStyle: cfg.PathStyle,
 		Credentials:  aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return creds, nil }),
+		// Send PUT bodies at once: waiting for 100 Continue costs a round trip on every body
+		// over 2 MB, and a refusal then only wastes bytes already bounded by the part size.
+		ContinueHeaderThresholdBytes: -1,
 	})
 	if err := os.MkdirAll(spool, 0700); err != nil {
 		return nil, err
@@ -202,19 +206,21 @@ func (st s3Store) Open(ctx context.Context, name string) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := st.b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(st.b.bucket), Key: aws.String(key)})
-	if err != nil {
+	rctx, cancel := context.WithCancel(ctx)
+	o := &s3Object{st: st, key: key, ctx: rctx, cancel: cancel}
+	if err := o.first(); err != nil {
+		cancel()
 		return nil, wrap("open", key, err)
 	}
-	rctx, cancel := context.WithCancel(ctx)
-	return &s3Object{st: st, key: key, etag: aws.ToString(h.ETag), size: aws.ToInt64(h.ContentLength), ctx: rctx, cancel: cancel}, nil
+	return o, nil
 }
 
 // readAhead is how much one ranged GET fetches: sealed blobs are read in 64 KiB chunks.
 const readAhead = 4 << 20
 
 // s3Object reads one version of an object (its ETag), a window at a time, under Open's
-// context; Close cancels a read still in flight.
+// context; Close cancels a read still in flight. It keeps the last two windows, so the
+// sealed reader's check of the final chunk does not evict the start it streams next.
 type s3Object struct {
 	st     s3Store
 	key    string
@@ -223,13 +229,60 @@ type s3Object struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu  sync.Mutex
-	off int64
-	buf []byte
+	mu        sync.Mutex
+	off, poff int64
+	buf, prev []byte
 }
 
 func (o *s3Object) Size() int64  { return o.size }
 func (o *s3Object) Close() error { o.cancel(); return nil }
+
+// first fetches the first window. Its response carries the size and the ETag later windows
+// are pinned to, so no HEAD precedes it.
+func (o *s3Object) first() error {
+	out, err := o.st.b.c.GetObject(o.ctx, &s3.GetObjectInput{
+		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), Range: aws.String(fmt.Sprintf("bytes=0-%d", readAhead-1)),
+	})
+	var ae smithy.APIError
+	if errors.As(err, &ae) && ae.ErrorCode() == "InvalidRange" {
+		// Only an empty object has no byte 0.
+		h, err := o.st.b.c.HeadObject(o.ctx, &s3.HeadObjectInput{Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key)})
+		if err != nil {
+			return err
+		}
+		o.etag, o.size = aws.ToString(h.ETag), aws.ToInt64(h.ContentLength)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer out.Body.Close()
+	o.etag, o.size = aws.ToString(out.ETag), aws.ToInt64(out.ContentLength) // a whole-object reply
+	if r := aws.ToString(out.ContentRange); r != "" {
+		if o.size, err = strconv.ParseInt(r[strings.LastIndexByte(r, '/')+1:], 10, 64); err != nil {
+			return fmt.Errorf("content range %q", r)
+		}
+	}
+	if o.etag == "" {
+		return errors.New("no ETag")
+	}
+	return o.keep(0, out.Body, min(o.size, readAhead))
+}
+
+// keep reads n bytes at off from r as the current window. The current one is kept as the
+// previous only after a jump; a stream reading on holds one window.
+func (o *s3Object) keep(off int64, r io.Reader, n int64) error {
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return err
+	}
+	o.poff, o.prev = o.off, o.buf
+	if off == o.off+int64(len(o.buf)) {
+		o.prev = nil
+	}
+	o.off, o.buf = off, buf
+	return nil
+}
 
 func (o *s3Object) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
@@ -243,12 +296,16 @@ func (o *s3Object) ReadAt(p []byte, off int64) (int, error) {
 	}
 	n := 0
 	for n < len(p) && off < o.size {
-		if off < o.off || off >= o.off+int64(len(o.buf)) {
-			if err := o.fill(off, int64(len(p)-n)); err != nil {
-				return n, err
+		buf, at := o.buf, o.off
+		if off < at || off >= at+int64(len(buf)) {
+			if buf, at = o.prev, o.poff; off < at || off >= at+int64(len(buf)) {
+				if err := o.fill(off, int64(len(p)-n)); err != nil {
+					return n, err
+				}
+				buf, at = o.buf, o.off
 			}
 		}
-		c := copy(p[n:], o.buf[off-o.off:])
+		c := copy(p[n:], buf[off-at:])
 		n += c
 		off += int64(c)
 	}
@@ -268,12 +325,7 @@ func (o *s3Object) fill(off, want int64) error {
 		return wrap("read", o.key, err)
 	}
 	defer out.Body.Close()
-	buf := make([]byte, end-off+1)
-	if _, err = io.ReadFull(out.Body, buf); err != nil {
-		return wrap("read", o.key, err)
-	}
-	o.off, o.buf = off, buf
-	return nil
+	return wrap("read", o.key, o.keep(off, out.Body, end-off+1))
 }
 
 func (st s3Store) Remove(ctx context.Context, names ...string) error {

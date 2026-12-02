@@ -612,6 +612,15 @@ func (s *Store) Publish(ctx context.Context, user string, f File, v Version, exp
 	v.FileID = f.ID
 	v.Revision = expected + 1
 	v.Created = time.Now().UTC().Format(time.RFC3339Nano)
+	// An unknown workspace takes no turn; the transaction refuses it as before.
+	var org sql.NullString
+	if s.pg && s.Multi() && s.db.QueryRowContext(ctx, `SELECT org_id FROM drive_workspaces WHERE id=?`, f.Workspace).Scan(&org) == nil && org.Valid {
+		release, err := orgTurn(ctx, org.String)
+		if err != nil {
+			return f, err
+		}
+		defer release()
+	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error { return s.publishTX(ctx, tx, user, f, v, expected) })
 	if err != nil {
 		return f, err

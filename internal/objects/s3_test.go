@@ -95,6 +95,57 @@ func TestS3ReadsAcrossWindows(t *testing.T) {
 	st.Remove(ctx, "big")
 }
 
+// Open reads the first window without a HEAD, so the version it pins is the one that window
+// came from: a replacement fails the next window instead of mixing versions. An empty object
+// has no first byte and still opens.
+func TestS3PinsTheVersionOpenRead(t *testing.T) {
+	b, err := objects.NewBucket(s3Config(t), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ctx := b.Store(prefix(t)), context.Background()
+	put := func(name string, body []byte) {
+		w, err := st.Create(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(body)
+		if err := w.Publish(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("empty", nil)
+	o, err := st.Open(ctx, "empty")
+	if err != nil || o.Size() != 0 {
+		t.Fatalf("empty object: %v", err)
+	}
+	if n, err := o.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("read of an empty object: %d, %v", n, err)
+	}
+	o.Close()
+
+	old := make([]byte, 6<<20)
+	rand.Read(old)
+	put("v", old)
+	o, err = st.Open(ctx, "v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	if o.Size() != int64(len(old)) {
+		t.Fatalf("size %d", o.Size())
+	}
+	put("v", bytes.Repeat([]byte{'x'}, len(old)))
+	p := make([]byte, 16)
+	if _, err := o.ReadAt(p, 1); err != nil || !bytes.Equal(p, old[1:17]) {
+		t.Fatalf("first window: %v", err)
+	}
+	if _, err := o.ReadAt(p, 5<<20); err == nil {
+		t.Fatal("read the replacement's bytes through the old version's handle")
+	}
+	st.Remove(ctx, "empty", "v")
+}
+
 // A request the service refuses names the operation and key, never the secret.
 func TestS3ErrorsNeverCarryTheSecret(t *testing.T) {
 	cfg := s3Config(t)

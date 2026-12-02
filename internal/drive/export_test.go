@@ -381,3 +381,6 @@ func FillRecoveryEras(ctx context.Context, s *Store) error {
 func ChargeVault(ctx context.Context, s *Store, org, vault, user, kind string, items, bytes int64) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error { return s.chargeVault(ctx, tx, org, vault, user, kind, items, bytes) })
 }
+
+// OrgTurnForTest is orgTurn. Test-only.
+var OrgTurnForTest = orgTurn
