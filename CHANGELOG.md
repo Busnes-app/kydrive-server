@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The image is 73 MB smaller** (227 MB to 154 MB). Files are owned by uid 1000 when they
+  are copied in, so a later `chown -R` no longer stores the binary and fonts twice. The uid,
+  file modes, paths and volumes are unchanged; no upgrade step.
+
 - **Hosted S3 blob uploads** can race one identical PUT after `800ms` to avoid a stalled
   request. Concurrent hedges are capped at one per replica. Set `KYDRIVE_S3_HEDGE_DELAY=0`
   to disable. Multipart, staging and single-tenant uploads are unchanged.
