@@ -219,6 +219,7 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_usage`,
 		`DROP TABLE drive_completions`,
 		`DROP TABLE drive_suite_subjects, drive_suite_feed, drive_suite_foreign_orgs`,
+		`ALTER TABLE drive_upload_sessions DROP COLUMN reserved`,
 		`DROP TABLE drive_vault_upload_segments`,
 		`DROP TABLE drive_vault_uploads`,
 		`DROP TABLE drive_vault_file_states`,
@@ -238,6 +239,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 			drive_vaults_org_exists(), drive_vaults_org_fixed(),
 			drive_vault_user_keys_org_exists(), drive_vault_user_keys_org_fixed()`,
 		`DELETE FROM drive_schema WHERE version >= 31`,
+		`INSERT INTO drive_workspaces(id,name,quota) VALUES('upgrade-workspace','Upgrade workspace',1024)`,
+		`INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires) VALUES('upgrade-session','owner','upgrade-workspace','','Upload','test','',0,4,unixepoch()+3600)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
@@ -261,6 +264,10 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 	}
 	if version != drive.PostgresVersion {
 		t.Fatalf("drive_schema max version = %d, want %d", version, drive.PostgresVersion)
+	}
+	var reserved bool
+	if err := db.QueryRowContext(ctx, `SELECT reserved FROM drive_upload_sessions WHERE id='upgrade-session'`).Scan(&reserved); err != nil || reserved {
+		t.Fatalf("legacy session must survive without a reservation: reserved=%t, %v", reserved, err)
 	}
 	for _, query := range []string{
 		`SELECT home_region FROM drive_orgs LIMIT 1`,
