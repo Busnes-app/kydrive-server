@@ -162,6 +162,7 @@ A hosted fixture requires retained external keys (as described above), PostgreSQ
 | `KYDRIVE_S3_SECRET_KEY_FILE` | Private credential file; alternatively `KYDRIVE_S3_SECRET_KEY` |
 | `KYDRIVE_S3_PATH_STYLE` | Boolean, default `true`; set false for virtual-hosted bucket addressing |
 | `KYDRIVE_S3_PREFIX` | The app's first key segment, default `kydrive`: lowercase letters, digits, `.`, `_` or `-`, no slash, no `..`. Set but invalid or empty fails startup |
+| `KYDRIVE_S3_HEDGE_DELAY` | Hosted blob PUT delay (Go duration, default `800ms`; `0` disables). Change it by restarting the replica with the new value; no rebuild or replica fingerprint rotation is required. |
 
 Conflicting secret sources and incomplete storage settings fail startup. Secrets are never
 logged. Single mode refuses hosted settings, and the old `KY_REGION` name is refused.
@@ -173,6 +174,27 @@ startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost
 peer resolves only through that org's `home_region`. Configure a bucket lifecycle rule to
 abort incomplete multipart uploads left by a killed process.
+
+Only a sealed blob of at most 64 MiB gets a hedged PUT. A primary still pending at the
+configured delay can start one second PUT, with the same key and sealed bytes. The first
+successful S3 response wins; the server cancels the other request before returning to
+metadata publication. SDK retries are unchanged. Each replica allows at most one in-flight
+hedge across all organizations and buckets. If the slot is busy, the upload continues
+without a hedge; it does not queue for one. Staging, caches and multipart are unchanged.
+
+`S3 PUT hedge:` log events provide counters (`event=started`, `hedge_won`, `primary_won`,
+`cap_rejected`, with process-lifetime `total`). A win is counted only for a race that
+started; `started` and wins are logged when the race ends. Events have sealed byte counts
+but no object identifiers. Track them by replica; `started` also counts races that fail.
+
+A cancelled request may already have committed. In a versioned bucket, two commits leave
+one extra noncurrent version with the same bytes. Use the cell's 35-day noncurrent-version
+lifecycle, subject to the [capsule retention requirements](RESTORE.md). Budget the sum of
+`sealed_bytes` on `started` events across all replicas over 35 days as extra provider storage
+if every hedge commits; allow additional headroom for SDK retries after ambiguous responses.
+For example, 10 GiB/day of hedged bytes adds up to 350 GiB before that retry allowance.
+These copies affect the provider bill, not logical tenant quota. Check actual noncurrent
+bytes against the estimate during cell qualification.
 
 Erasure recursively removes the org prefix; failed cleanup
 retries from the tombstone. Erasure requires bucket version-list/delete permissions and removes accessible versions

@@ -30,6 +30,9 @@ func (s *Server) orgStore(ctx context.Context, org, kind string) (objects.Store,
 	if err != nil {
 		return nil, err
 	}
+	if kind == "blobs" {
+		return s.bucket.BlobStore(prefix+"blobs/", s.config.ObjectStorage.HedgeDelay), nil
+	}
 	return s.bucket.Store(prefix + kind + "/"), nil
 }
 

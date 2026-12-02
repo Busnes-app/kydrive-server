@@ -63,6 +63,9 @@ refuses an OIDC provider publishing an RSA key below 2048 bits until the provide
 - Run behind authenticated HTTPS; never add a default that downgrades to cleartext.
 - Keep the data volume, database, and backups private; stop the server before copying the data directory.
 - Configure quotas and rate limits for uploads, downloads, and auth endpoints.
+- Hosted S3 hedges replay only sealed blobs under fresh keys. A provider may commit a
+  cancelled PUT; retain and expire the extra encrypted version under the
+  [bucket lifecycle policy](docs/DEPLOYMENT.md#hosted-object-storage-and-cells-end-to-end-test-builds-only).
 
 ## Security-sensitive changes
 
