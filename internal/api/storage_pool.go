@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -21,6 +23,11 @@ const (
 	storagePoolTick  = 10 * time.Second
 	storageFullEvery = 6
 )
+
+func storageGrantPending(w http.ResponseWriter) string {
+	w.Header().Set("Retry-After", strconv.Itoa(int(storagePoolTick/time.Second)))
+	return "Storage grant is being refreshed; try again shortly"
+}
 
 // RunStoragePool reports each org's drive bytes to KyIdentity and records its grant
 // (POST /api/suite/storage, tenancy design "Quotas") until ctx ends. cmd/server runs it on the

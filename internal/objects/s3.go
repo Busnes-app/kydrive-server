@@ -87,14 +87,21 @@ func loopback(host string) bool {
 }
 
 // Store is the Store of the objects whose keys start with prefix, which ends in "/".
-func (b *Bucket) Store(prefix string) Store { return s3Store{b, b.app + prefix} }
+func (b *Bucket) Store(prefix string) Store { return s3Store{b: b, prefix: b.app + prefix} }
+
+// BlobStore is a Store for sealed blobs published under fresh, immutable names.
+// A positive delay allows hedging single PUTs; callers must not reuse names for different bytes.
+func (b *Bucket) BlobStore(prefix string, delay time.Duration) Store {
+	return s3Store{b: b, prefix: b.app + prefix, hedgeDelay: delay}
+}
 
 // Tree is the Tree whose Subs are the "directories" under prefix.
 func (b *Bucket) Tree(prefix string) Tree { return s3Tree{b, b.app + prefix} }
 
 type s3Store struct {
-	b      *Bucket
-	prefix string
+	b          *Bucket
+	prefix     string
+	hedgeDelay time.Duration
 }
 
 func (st s3Store) key(name string) (string, error) {
@@ -139,10 +146,7 @@ func (w *s3Draft) Publish(name string) (err error) {
 	if size > partSize {
 		return wrap("put", key, w.putParts(key, size))
 	}
-	_, err = w.st.b.c.PutObject(w.ctx, &s3.PutObjectInput{
-		Bucket: aws.String(w.st.b.bucket), Key: aws.String(key), Body: io.NewSectionReader(w.File, 0, size), ContentLength: aws.Int64(size),
-	})
-	return wrap("put", key, err)
+	return wrap("put", key, w.putSingle(key, size))
 }
 
 // putParts uploads the draft as a multipart upload, and aborts it on any failure so no parts
@@ -323,7 +327,7 @@ func (t s3Tree) Sub(name string) Store {
 	if _, err := dir("").path(name); err != nil {
 		return badName{}
 	}
-	return s3Store{t.b, t.prefix + name + "/"}
+	return s3Store{b: t.b, prefix: t.prefix + name + "/"}
 }
 
 // List reports each Sub with its newest object's time: S3 has no directories to date.

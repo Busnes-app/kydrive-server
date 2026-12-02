@@ -525,6 +525,10 @@ step-up, so a device takes the approving user's org and can never change it.
 - **Layout.** Flat, `<data>/blobs/<uuid>` (D8). Every new blob gets a fresh random ID
   (`blobs.go:21`). `BlobPath` accepts only a canonical UUID (`blobs.go:85-90`), so no path
   from a request reaches the filesystem.
+- **Hosted PUT tail (owner, 2026-12-01).** An in-flight single PUT for a new sealed blob
+  can race one identical PUT. Only S3 success allows the existing metadata/quota transaction;
+  single mode, staging and multipart are unchanged. See [deployment](../../DEPLOYMENT.md)
+  for delay, per-replica cap, logs and versioned-storage cost. Live improvement is unproven.
 - **No content addressing.** The SHA-256 digest is stored on the version (`blobs.go:59-74`)
   but never used as a name or a lookup key. Thumbnails and text are named by blob, "never
   by digest, so the cache cannot confirm what a file holds" (`thumbs.go:294-295`). Two orgs
@@ -717,7 +721,10 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     so the grant its answer replaces is never spent twice. During a KyIdentity outage, growth
     therefore stops at the next report (within about 60 s while the org is writing, and once the
     grant is half expired otherwise) instead of at the grant's expiry. Reads, moves, deletes and
-    handovers are unaffected.
+    handovers are unaffected. The file API waits up to 11 s if only the freeze blocks the
+    write or the report is renewing a missing or expired grant. It retries the quota check,
+    not the object write. A still-pending report returns 503 with `Retry-After: 10`; a write
+    above a live ceiling still returns 413.
   - The `seq` is a column, `drive_orgs.report_seq`, raised in a serializable transaction, not a
     PostgreSQL sequence object; one elected worker sends reports, and an overlapping one resends
     the same frozen report.

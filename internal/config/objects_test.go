@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCellsAndObjectConfiguration(t *testing.T) {
@@ -27,8 +28,13 @@ func TestCellsAndObjectConfiguration(t *testing.T) {
 	if _, _, err := hostedStorage(false); err == nil {
 		t.Fatal("single mode accepted KYDRIVE_S3_PREFIX")
 	}
-	t.Setenv("KY_CELLS", "e2e-1")
 	os.Unsetenv("KYDRIVE_S3_PREFIX") // restored by the Setenv above
+	t.Setenv("KYDRIVE_S3_HEDGE_DELAY", "0")
+	if _, _, err := hostedStorage(false); err == nil {
+		t.Fatal("single mode accepted KYDRIVE_S3_HEDGE_DELAY")
+	}
+	t.Setenv("KYDRIVE_S3_HEDGE_DELAY", "")
+	t.Setenv("KY_CELLS", "e2e-1")
 	if !multiTenantBuild {
 		return
 	}
@@ -46,9 +52,22 @@ func TestCellsAndObjectConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.Prefix != "kydrive" {
-		t.Fatal("default prefix", o.Prefix)
+	if o.Prefix != "kydrive" || o.HedgeDelay != 800*time.Millisecond {
+		t.Fatalf("defaults: prefix=%q hedge delay=%s", o.Prefix, o.HedgeDelay)
 	}
+	for raw, want := range map[string]time.Duration{"0": 0, "1200ms": 1200 * time.Millisecond} {
+		t.Setenv("KYDRIVE_S3_HEDGE_DELAY", raw)
+		if _, o, err := hostedStorage(true); err != nil || o.HedgeDelay != want {
+			t.Fatalf("hedge delay %q: got %s, %v", raw, o.HedgeDelay, err)
+		}
+	}
+	for _, bad := range []string{"-1ms", "bad"} {
+		t.Setenv("KYDRIVE_S3_HEDGE_DELAY", bad)
+		if _, _, err := hostedStorage(true); err == nil || !strings.Contains(err.Error(), "KYDRIVE_S3_HEDGE_DELAY") {
+			t.Fatalf("hedge delay %q: got %v", bad, err)
+		}
+	}
+	t.Setenv("KYDRIVE_S3_HEDGE_DELAY", "")
 	t.Setenv("KYDRIVE_S3_PREFIX", "drive-eu")
 	if _, o, err := hostedStorage(true); err != nil || o.Prefix != "drive-eu" {
 		t.Fatal("set prefix", o.Prefix, err)
