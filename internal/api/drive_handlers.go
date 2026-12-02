@@ -121,6 +121,8 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		message = "Upload or workspace quota exceeded"
 	case errors.Is(err, drive.ErrBusy):
 		status, message = 503, completionsBusy(w)
+	case errors.Is(err, drive.ErrPoolRefreshing):
+		status, message = 503, storageGrantPending(w)
 	}
 	s.writeError(w, status, message)
 }
@@ -359,7 +361,8 @@ func (s *Server) discardBlob(ctx context.Context, st objects.Store, id string, p
 	switch {
 	case errors.Is(publishErr, drive.ErrConflict), errors.Is(publishErr, drive.ErrQuota),
 		errors.Is(publishErr, drive.ErrDenied), errors.Is(publishErr, drive.ErrNotFound),
-		errors.Is(publishErr, drive.ErrInvalid), errors.Is(publishErr, drive.ErrPassword):
+		errors.Is(publishErr, drive.ErrInvalid), errors.Is(publishErr, drive.ErrPassword),
+		errors.Is(publishErr, drive.ErrPoolRefreshing):
 	default:
 		return // the orphan sweep checks committed references before deleting
 	}

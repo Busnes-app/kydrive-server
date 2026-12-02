@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +71,11 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	var putTime, deleteTime time.Duration
 	blockPut, putting, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	blockDelete, deleteCancelled := make(chan struct{}), make(chan struct{}, 1)
+	var hedgeTest atomic.Bool
+	var hedgeAttempts atomic.Int32
+	hedgeReady, releaseHedge := make(chan struct{}), make(chan struct{})
+	primaryCancelled := make(chan struct{})
+	var putOnce, cancelOnce sync.Once
 	s3Proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		key := r.URL.Path
@@ -79,13 +85,36 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 		}
 		switch r.Method {
 		case http.MethodPut:
+			if hedgeTest.Load() {
+				switch hedgeAttempts.Add(1) {
+				case 1:
+					_, _ = io.Copy(io.Discard, r.Body)
+					select {
+					case <-r.Context().Done():
+						close(primaryCancelled)
+					case <-release:
+					}
+					return
+				case 2:
+					close(hedgeReady)
+					select {
+					case <-releaseHedge:
+					case <-r.Context().Done():
+						return
+					}
+				default:
+					t.Error("more than two PUTs for one sealed blob")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+			}
 			select {
 			case <-blockPut:
 				_, _ = io.Copy(io.Discard, r.Body)
-				close(putting)
+				putOnce.Do(func() { close(putting) })
 				select {
 				case <-r.Context().Done():
-					close(cancelled)
+					cancelOnce.Do(func() { close(cancelled) })
 				case <-release:
 				}
 				w.WriteHeader(http.StatusBadRequest)
@@ -135,6 +164,7 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	defer s3Proxy.Close()
 	m := setupEmptyMultiServer(t, cell)
 	cfg.Endpoint = s3Proxy.URL
+	cfg.HedgeDelay = 500 * time.Millisecond
 	m.cfg.ObjectStorage = cfg
 	m.srv = api.NewServer(m.cfg, m.st)
 	if err := m.srv.StorageConfigurationError(); err != nil {
@@ -240,9 +270,50 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	}
 
 	s := saves[0]
+	hedgeTest.Store(true)
+	hedged := make(chan reply, 1)
+	go func() {
+		status, _, err := call(t.Context(), s.user, http.MethodPost, strings.Replace(s.route, "revision=1&", "revision=2&", 1), "hedged payload")
+		hedged <- reply{status, err}
+	}()
+	select {
+	case <-hedgeReady:
+	case got := <-hedged:
+		t.Fatalf("save ended before the hedge reached S3: %+v", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no hedge reached S3")
+	}
+	checkPublication := func(wantVersions, wantUsed int) {
+		t.Helper()
+		versions, err := d.Versions(t.Context(), s.user, s.file)
+		if err != nil || len(versions) != wantVersions {
+			t.Fatalf("want %d published versions, got %d (%v)", wantVersions, len(versions), err)
+		}
+		workspaces, err := d.Workspaces(t.Context(), s.user, false)
+		if err != nil || len(workspaces) != 1 || workspaces[0].Used != int64(wantUsed) {
+			t.Fatalf("want %d used bytes, got %+v (%v)", wantUsed, workspaces, err)
+		}
+	}
+	checkPublication(2, len("original")+len(payload))
+	close(releaseHedge)
+	if got := <-hedged; got.err != nil || got.status != http.StatusCreated {
+		t.Fatalf("hedged save did not publish: %+v", got)
+	}
+	select {
+	case <-primaryCancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("successful hedge did not cancel the primary")
+	}
+	hedgeTest.Store(false)
+	checkPublication(3, len("original")+len(payload)+len("hedged payload"))
+	status, content, err := call(t.Context(), s.user, http.MethodGet, "/api/drive/files/"+s.file+"/download", "")
+	if err != nil || status != http.StatusOK || string(content) != "hedged payload" {
+		t.Fatalf("hedged blob did not download: status=%d err=%v", status, err)
+	}
+
 	close(blockDelete)
 	cleanupStart := time.Now()
-	status, _, err := call(t.Context(), s.user, http.MethodPost, s.route, payload)
+	status, _, err = call(t.Context(), s.user, http.MethodPost, s.route, payload)
 	if err != nil || status != http.StatusConflict {
 		t.Fatalf("stalled S3 cleanup hid the conflict: status=%d err=%v", status, err)
 	}
@@ -258,7 +329,7 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	defer cancel()
 	requestDone := make(chan error, 1)
 	go func() {
-		_, _, err := call(ctx, s.user, http.MethodPost, strings.Replace(s.route, "revision=1&", "revision=2&", 1), payload)
+		_, _, err := call(ctx, s.user, http.MethodPost, strings.Replace(s.route, "revision=1&", "revision=3&", 1), payload)
 		requestDone <- err
 	}()
 	select {
@@ -277,7 +348,5 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("S3 PUT outlived the disconnected upload client")
 	}
-	if versions, err := d.Versions(t.Context(), s.user, s.file); err != nil || len(versions) != 2 {
-		t.Fatalf("cancelled save changed versions: %+v (%v)", versions, err)
-	}
+	checkPublication(3, len("original")+len(payload)+len("hedged payload"))
 }

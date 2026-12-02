@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -395,5 +396,101 @@ func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed >= 1200*time.Millisecond {
 		t.Fatalf("genuinely full org waited %v instead of failing without retry backoff", elapsed)
+	}
+}
+
+func TestUploadDuringSlowStorageGrant(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		name := "delayed"
+		if stalled {
+			name = "stalled"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, f := multiSSOWith(t, setupEmptyMultiServer(t))
+			f.org = "00000000-0000-4000-8000-00000000000a"
+			recordOrgs(t, m.st.Drive(), m.db, f.org)
+			login := ssoLogin(t, m.srv, f, "member", "login")
+			m.session["member"] = sessionCookie(login)
+			if m.session["member"] == nil {
+				t.Fatalf("sign-in: %d %s", login.Code, login.Body)
+			}
+			var user string
+			if err := m.db.QueryRow(`SELECT id FROM users WHERE sso_subject=?`, "member").Scan(&user); err != nil {
+				t.Fatal(err)
+			}
+			ws, err := m.st.Drive().EnsurePersonalWorkspace(t.Context(), user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const payload = "data"
+			answer, requested := make(chan struct{}), make(chan struct{})
+			f.storage = func(w http.ResponseWriter, r *http.Request) {
+				var in struct{ Reports []suitedir.StorageReport }
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Reports) != 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				close(requested)
+				select {
+				case <-answer:
+				case <-r.Context().Done():
+					return
+				}
+				rep := in.Reports[0]
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{
+					"org_id": rep.OrgID, "result": "ok", "seq": rep.Seq, "ceiling_bytes": rep.UsedBytes + int64(len(payload)),
+					"ttl_seconds": drive.GrantTTL, "pool_bytes": len(payload), "org_used_bytes": rep.UsedBytes,
+				}}})
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			reportDone := make(chan error, 1)
+			go func() { reportDone <- api.ReportStorageForTest(m.srv, ctx) }()
+			t.Cleanup(func() {
+				cancel()
+				<-reportDone
+			})
+			select {
+			case <-requested:
+			case <-time.After(5 * time.Second):
+				t.Fatal("KyIdentity never received the frozen report")
+			}
+			used := func() int {
+				return m.count(t, `SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?`, ws)
+			}
+			upload := func(filename string) *httptest.ResponseRecorder {
+				return m.callBody("member", "", http.MethodPost, "/api/drive/workspaces/"+ws+"/uploads?revision=0&name="+filename, payload)
+			}
+			if stalled {
+				rec := upload("stalled.txt")
+				if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+					t.Errorf("unanswered report: want retryable 503, got %d %s", rec.Code, rec.Body)
+				}
+				if n := used(); n != 0 {
+					t.Errorf("published %d bytes without the new grant", n)
+				}
+				return
+			}
+			results := make(chan *httptest.ResponseRecorder, 2)
+			go func() { results <- upload("first.txt") }()
+			go func() { results <- upload("second.txt") }()
+			timer := time.NewTimer(2300 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case rec := <-results:
+				t.Errorf("upload ended before the delayed grant: %d %s", rec.Code, rec.Body)
+				close(answer)
+				<-results
+				return
+			case <-timer.C:
+				close(answer)
+			}
+			a, b := <-results, <-results
+			if min(a.Code, b.Code) != http.StatusCreated || max(a.Code, b.Code) != http.StatusRequestEntityTooLarge {
+				t.Fatalf("grant has room for one upload: got %d %s and %d %s", a.Code, a.Body, b.Code, b.Body)
+			}
+			if n := used(); n != len(payload) {
+				t.Fatalf("published %d bytes with a %d-byte ceiling", n, len(payload))
+			}
+		})
 	}
 }

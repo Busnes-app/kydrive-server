@@ -258,7 +258,12 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 		return File{}, err
 	}
 	v.Mtime = u.Mtime
-	f, err := s.Publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected)
+	var f File
+	err = RetryPool(ctx, func() error {
+		var publishErr error
+		f, publishErr = s.Publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected)
+		return publishErr
+	})
 	if err != nil {
 		// A timed-out commit may have published the blob. Let orphan GC check it.
 		if ctx.Err() == nil {
