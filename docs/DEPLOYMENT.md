@@ -150,6 +150,12 @@ Release builds still refuse `KYDRIVE_TENANCY=multi`. An explicit `kye2e` build a
 an HTTPS KyIdentity issuer under `.test`; it is for isolated suite fixtures, not deployment.
 Single-tenant installs keep their existing filesystem storage.
 
+**Upgrade hosted fixtures to drive schema 45 offline.** Drain and stop every Drive replica
+before starting the new build, and bring all replicas back on the new version. A running
+older replica does not count the new upload reservations and must not share this database.
+Pre-upgrade sessions remain resumable without a reservation; cancel and reopen to reserve
+before transferring more bytes. Single-tenant installations use their normal upgrade path.
+
 A hosted fixture requires retained external keys (as described above), PostgreSQL, and:
 
 | Variable | Value |

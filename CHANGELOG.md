@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted resumable uploads reserve quota before sending chunks.** Concurrent sessions can no
+  longer both claim the same free grant bytes. The hosted file API adds a stable `reason` to
+  HTTP 413 responses. The idle storage reporter selects changed or renewal-due orgs in one
+  read, with the existing grant window and report cadence. For hosted fixtures, stop all
+  replicas before the schema 45 upgrade; do not mix versions. Single-tenant uploads are unchanged.
+
 - **Hosted downloads start one object-storage round trip sooner.** Opening a blob now GETs its
   first 4 MiB straight away and takes the size and ETag from that reply, instead of a HEAD
   first; later reads stay pinned to that ETag. A small file is one request (was two). A file

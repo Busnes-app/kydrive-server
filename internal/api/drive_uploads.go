@@ -15,6 +15,8 @@ import (
 // chunkLimit caps one resumable upload request body.
 const chunkLimit int64 = 64 << 20
 
+var errChunkLimit = errors.New("upload chunk exceeds the body limit")
+
 func (s *Server) stagingRoot() objects.Tree {
 	if s.bucket != nil {
 		return s.hostedTree("staging")
@@ -68,7 +70,7 @@ func (s *Server) driveAppendUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if end-start+1 > chunkLimit {
-		s.driveError(w, drive.ErrQuota)
+		s.driveError(w, errChunkLimit)
 		return
 	}
 	u, err := s.store.Drive().Upload(r.Context(), user, id)

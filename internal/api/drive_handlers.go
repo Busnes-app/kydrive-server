@@ -116,15 +116,40 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrConflict):
 		status = 409
 		message = err.Error()
-	case errors.Is(err, drive.ErrQuota), errors.As(err, new(*http.MaxBytesError)):
+	case errors.Is(err, drive.ErrQuota), errors.Is(err, errChunkLimit), errors.As(err, new(*http.MaxBytesError)):
 		status = 413
 		message = "Upload or workspace quota exceeded"
+		if s.multi() {
+			s.writeJSON(w, status, map[string]string{"error": message, "reason": uploadRefusalReason(err)})
+			return
+		}
 	case errors.Is(err, drive.ErrBusy):
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
 		status, message = 503, storageGrantPending(w)
 	}
 	s.writeError(w, status, message)
+}
+
+func uploadRefusalReason(err error) string {
+	switch {
+	case errors.Is(err, drive.ErrGrantMissing):
+		return "storage_grant_missing"
+	case errors.Is(err, drive.ErrGrantExpired):
+		return "storage_grant_expired"
+	case errors.Is(err, drive.ErrGrantExhausted):
+		return "storage_grant_exhausted"
+	case errors.Is(err, drive.ErrUploadSessions):
+		return "upload_session_limit"
+	case errors.Is(err, errChunkLimit):
+		return "chunk_size_limit"
+	case errors.Is(err, drive.ErrTooLarge):
+		return "file_size_limit"
+	case errors.As(err, new(*http.MaxBytesError)):
+		return "request_body_limit"
+	default:
+		return "workspace_quota"
+	}
 }
 
 // completionsBusy asks the client to retry a completion that waited for a slot in vain; its

@@ -494,3 +494,102 @@ func TestUploadDuringSlowStorageGrant(t *testing.T) {
 		})
 	}
 }
+
+func TestHostedResumableUploadReservesQuota(t *testing.T) {
+	m := setupMultiServer(t)
+	ws := m.ids["org-a"]["workspace"]
+	const payload = "data"
+	const sessions = "/api/drive/upload-sessions/"
+	set := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := m.db.Exec(sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(`UPDATE drive_orgs SET grant_ceiling=? WHERE id='org-a'`, 2*len("secret plan of org-a")+len(payload))
+	start := func(name string, size int64) *httptest.ResponseRecorder {
+		return m.callBody("a1", "", "POST", "/api/drive/workspaces/"+ws+"/upload-sessions", fmt.Sprintf(`{"name":%q,"size":%d}`, name, size))
+	}
+	stage := func(open *httptest.ResponseRecorder) drive.UploadSession {
+		t.Helper()
+		var u drive.UploadSession
+		if err := json.Unmarshal(open.Body.Bytes(), &u); err != nil || u.ID == "" {
+			t.Fatalf("session: %v %s", err, open.Body)
+		}
+		chunk := httptest.NewRequest("PUT", sessions+u.ID, strings.NewReader(payload))
+		chunk.Header.Set("Content-Range", "bytes 0-3/4")
+		chunk.AddCookie(m.session["a1"])
+		api.SignCSRFForTest(m.srv, chunk)
+		staged := httptest.NewRecorder()
+		m.srv.ServeHTTP(staged, chunk)
+		if staged.Code != 204 {
+			t.Fatalf("append: %d %s", staged.Code, staged.Body)
+		}
+		return u
+	}
+	complete := func(u drive.UploadSession) *httptest.ResponseRecorder {
+		return m.call("a1", "", "POST", sessions+u.ID+"/complete")
+	}
+	results := make(chan *httptest.ResponseRecorder, 2)
+	go func() { results <- start("first.bin", int64(len(payload))) }()
+	go func() { results <- start("second.bin", int64(len(payload))) }()
+	a, b := <-results, <-results
+	if a.Code == 201 && b.Code == 201 {
+		// Establish where a baseline accepting both starts actually fails.
+		x, y := stage(a), stage(b)
+		first, second := complete(x), complete(y)
+		t.Fatalf("both sessions accepted start and chunks; completion returned %d and %d (%s)", first.Code, second.Code, second.Body)
+	}
+	if a.Code == 413 {
+		a, b = b, a
+	}
+	if a.Code != 201 || b.Code != 413 {
+		t.Fatalf("room for one session: got %d %s and %d %s", a.Code, a.Body, b.Code, b.Body)
+	}
+	reason := func(r *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		var body map[string]string
+		if err := json.Unmarshal(r.Body.Bytes(), &body); r.Code != 413 || err != nil || body["reason"] != want {
+			t.Errorf("want 413 %s, got %d %s", want, r.Code, r.Body)
+		}
+	}
+	reason(b, "storage_grant_exhausted")
+	reason(start("too-large.bin", m.cfg.Drive.MaxFileSize+1), "file_size_limit")
+	u := stage(a)
+	other := m.callBody("a1", "", "POST", "/api/drive/workspaces/"+ws+"/uploads?name=direct.bin&revision=0", payload)
+	reason(other, "storage_grant_exhausted")
+	set(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`)
+	reports, err := m.st.Drive().BeginReports(t.Context(), false, "")
+	if err != nil || len(reports) == 0 || reports[0].OrgID != "org-a" || reports[0].UsedBytes != int64(2*len("secret plan of org-a")+len(payload)) {
+		t.Fatalf("frozen report must include staged bytes: %+v %v", reports, err)
+	}
+	for _, tc := range []struct{ ceiling, expires, want string }{
+		{"NULL", "0", "storage_grant_missing"},
+		{"report_used", "unixepoch()-1", "storage_grant_expired"},
+	} {
+		set(`UPDATE drive_orgs SET report_inflight=0,grant_ceiling=` + tc.ceiling + `,grant_expires=` + tc.expires + ` WHERE id='org-a'`)
+		reason(complete(u), tc.want)
+	}
+	set(`UPDATE drive_orgs SET report_inflight=1,grant_ceiling=report_used,grant_expires=unixepoch()+900 WHERE id='org-a'`)
+	if out := complete(u); out.Code != 201 {
+		t.Fatalf("complete with exactly the reserved space during a freeze: %d %s", out.Code, out.Body)
+	}
+	if n := m.count(t, `SELECT count(*) FROM drive_upload_sessions WHERE id=?`, u.ID); n != 0 {
+		t.Fatal("completed session still charges a reservation")
+	}
+	reason(start("no-double-spend.bin", 1), "storage_grant_exhausted")
+
+	for i := range 8 {
+		if out := start(fmt.Sprintf("empty-%d.bin", i), 0); out.Code != 201 {
+			t.Fatalf("empty session %d: %d %s", i, out.Code, out.Body)
+		}
+	}
+	reason(start("one-too-many.bin", 0), "upload_session_limit")
+	chunk := httptest.NewRequest("PUT", sessions+u.ID, nil)
+	chunk.Header.Set("Content-Range", "bytes 0-67108864/67108865")
+	chunk.AddCookie(m.session["a1"])
+	api.SignCSRFForTest(m.srv, chunk)
+	staged := httptest.NewRecorder()
+	m.srv.ServeHTTP(staged, chunk)
+	reason(staged, "chunk_size_limit")
+}
