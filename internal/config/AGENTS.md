@@ -49,6 +49,7 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   Startup refuses the same key in both roles. Replica checks fingerprint the two public keys.
 
 ## Verification
+- `FuzzParseCells` and `FuzzParseTrustedProxies` check canonical round-trips and accepted-output invariants. CI’s existing `checks` job runs each for 10,000 inputs with two workers and retains crashers as an artifact; inputs over 4 KiB are outside this bounded harness.
 - `go test -v ./internal/config/...`
 - `scripts/check-test-build-tag.sh` (keeps `kye2e` inside the gate files, forbids build tags in release paths, and runs `internal/config` under `-tags kye2e`)
 - `go test -v ./internal/auth/ -run TestClientIP` (the helper that consumes the allowlist)

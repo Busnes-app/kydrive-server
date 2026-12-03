@@ -31,6 +31,11 @@ Run the checks that apply to the files you changed, and the repository's
 full required checks before hand-off. Record the exact commands and their
 results in the pull request.
 
+The existing CI `checks` job runs `FuzzParseCells` and `FuzzParseTrustedProxies`
+for 10,000 inputs each with two workers. Repeat its two fuzz commands locally for
+configuration-parser changes. The harness bounds strings to 4 KiB and retains
+failure inputs; it complements the full race suites.
+
 ## AI attribution
 
 AI-assisted contributions are welcome; undisclosed ones are not. Disclose
