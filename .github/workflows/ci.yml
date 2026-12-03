@@ -145,7 +145,23 @@ jobs:
           done
           sha256sum "$RUNNER_TEMP/a/kydrive-server" "$RUNNER_TEMP/elsewhere/b/kydrive-server"
           cmp "$RUNNER_TEMP/a/kydrive-server" "$RUNNER_TEMP/elsewhere/b/kydrive-server"
-      - run: test -z "$(gofmt -l $(git ls-files '*.go'))" && go mod verify
+      - name: Fuzz configuration parsers
+        run: |
+          go test -run '^$' -fuzz '^FuzzParseCells$' -fuzztime=10000x -fuzzminimizetime=5s -parallel=2 ./internal/config
+          go test -run '^$' -fuzz '^FuzzParseTrustedProxies$' -fuzztime=10000x -fuzzminimizetime=5s -parallel=2 ./internal/config
+      - name: Keep fuzz crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: config-fuzz-crashers
+          path: internal/config/testdata/fuzz/
+          if-no-files-found: ignore
+      - name: Check formatting and module integrity
+        shell: bash
+        run: |
+          unformatted_go=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          test -z "$unformatted_go"
+          go mod verify
       - run: go mod tidy && git diff --exit-code go.mod go.sum
       - run: go build -o .browser/server ./cmd/server && cd web && npx playwright install --with-deps chromium && npm run test:browser
       - run: python -m unittest discover -s deploy -p '*_test.py'

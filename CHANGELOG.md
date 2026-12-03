@@ -4,6 +4,8 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
+
 - **The web release can be rebuilt for KyVerify.** The drive and whiteboard now serve static
   HTML with integrity-checked scripts and block inline code and workers. The obsolete offline
   shell cache is retired; existing installs unregister it on an online visit. Whiteboard fonts
