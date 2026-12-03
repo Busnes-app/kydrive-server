@@ -9,6 +9,7 @@ function excalidrawSelfHosted(): Plugin {
   const patches = [
     [/`https:\/\/esm\.sh\/.*?\/dist\/prod\/`/, 'window.location.origin + "/excalidraw/"'],
     ['features:["js","wasm"]', 'features:["js"]'],
+    ['.setAttribute("style","white-space: pre;")', '.style.whiteSpace = "pre"'],
     // SVG export embeds whole fonts instead of subsetting with a worker or WebAssembly.
     ['return await qd(i,t)', `return await new Promise((resolve, reject) => {
       const reader = new FileReader();
