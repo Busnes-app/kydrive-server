@@ -1,0 +1,51 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readdirSync } from 'node:fs';
+import { expect, test } from '@playwright/test';
+
+const sri = bytes => `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
+
+test('the embedded server serves every manifest byte and enforces SRI on the entries', async ({ page, request }) => {
+  const manifest = JSON.parse(execFileSync(process.execPath, [
+    'release-assets.mjs', 'manifest', '0.0.0', 'stable', '2', '1', 'a'.repeat(40), '2026-12-02T12:00:00Z',
+  ], { encoding: 'utf8' }));
+  expect(manifest.type).toBe('kyverify-release/1');
+  const expectedPaths = readdirSync('dist', { recursive: true, withFileTypes: true })
+    .filter(e => e.isFile() && !/^(\.gitkeep|\.kyverify-csp)$|\.(html|png|ico)$/i.test(e.name))
+    .map(e => `${e.parentPath.slice('dist'.length)}/${e.name}`).sort();
+  expect(Object.keys(manifest.files).sort()).toEqual(expectedPaths);
+  for (const [path, hash] of Object.entries({ ...manifest.files, ...manifest.documents })) {
+    const response = await request.get(path === '/index.html' ? '/' : path);
+    expect(response.ok(), path).toBe(true);
+    expect(sri(await response.body()), path).toBe(hash);
+    await response.dispose();
+  }
+  for (const path of ['/.kyverify-csp', '/sw.js', '/excalidraw/fonts/Xiaolai/', '/excalidraw/fonts/Xiaolai/missing.woff2']) {
+    expect((await request.get(path)).status(), path).toBe(404);
+  }
+  for (const path of ['/', '/whiteboard.html']) {
+    const response = await page.goto(path);
+    expect(response.headers()['content-security-policy']).toBe(manifest.csp);
+    expect(response.headers()['integrity-policy']).toBe('blocked-destinations=(script)');
+    const script = page.locator('script');
+    await expect(script).toHaveCount(1);
+    await expect(script).toHaveAttribute('integrity', manifest.files[await script.getAttribute('src')]);
+  }
+});
+
+test('the production CSP blocks a static inline script while loading the integrity-tagged entry module', async ({ page }) => {
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', event => {
+      if (event.blockedURI === 'inline') document.documentElement.dataset.inlineViolation = event.effectiveDirective;
+    });
+  });
+  await page.route('/', async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace('</body>', '<script>document.documentElement.dataset.inlineRan = "yes";</script></body>');
+    await route.fulfill({ response, body });
+  });
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
+  await expect(page.locator('html')).toHaveAttribute('data-inline-violation', 'script-src-elem');
+  expect(await page.locator('html').getAttribute('data-inline-ran')).toBeNull();
+});

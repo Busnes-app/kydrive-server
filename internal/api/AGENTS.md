@@ -1,7 +1,7 @@
 # API
 
 ## Purpose
-Exposes HTTP REST routes, authentication endpoints, Single Sign-On callbacks, SCIM endpoints, backup restore drill handlers, and static React PWA hosting.
+Exposes HTTP REST routes, authentication endpoints, Single Sign-On callbacks, SCIM endpoints, backup restore drill handlers, and static React frontend hosting.
 
 ## Ownership
 Owns HTTP routing, request parsing, session cookie validation, CORS headers, and error response formatting.
@@ -68,7 +68,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - Euro-Office is removed (whole-drive E2E 10): `/editor.html`, `/editor-bootstrap.js`, `POST /api/drive/files/{id}/editor`, `/api/editor/download/{id}` and `/api/editor/callback` answer 404 (`removed_office_test.go`), and `GET /api/drive/status` has no editor fields.
 - Hosted single-request uploads, guest uploads and blank templates pass request cancellation to S3. `writeBlobWithKeys` returns the exact cell/org blob store it wrote to. `discardBlob` uses that store for at most five seconds on a known metadata refusal. An uncertain commit outcome or a failed delete is left to the reference-checking orphan sweep. The ordinary upload POST bypasses resumable completion admission and logs stage timings for slow requests without user or object identifiers. `TestHostedUploadSaveIsolation` uses real PostgreSQL and S3 to verify saves racing across orgs, bounded scoped cleanup, and cancellation.
 
-- `GET /excalidraw/fonts/Xiaolai/` serves files from `<KY_EXCALIDRAW_FONTS_DIR>/Xiaolai` only, unauthenticated like the embedded fonts, with no directory listings; unset returns 404 rather than the SPA shell. `excalidraw_fonts_test.go` pins confinement.
+- Whiteboard fonts are embedded in `web/dist` and hashed with the app, not read from an operator-supplied directory. `web.Handler` serves the static bytes and rejects missing font paths and directory listings; the browser tests exercise the packaged CJK fonts.
 
 - POST `/api/drive/personal-workspace` idempotently ensures the authenticated account’s private workspace; service credentials are refused. GET workspace lists distinguish `kind: personal|shared` and exclude other accounts’ personal workspaces, even from administrative browsing.
 - POST `/api/drive/workspaces/{id}/documents` accepts `{name, kind: whiteboard|diagram, parent}`, adds `.excalidraw`, and publishes the bundled blank template (`templates/`) through the normal authorization/quota/version path. Blank DOCX/XLSX/PPTX/MD/RTF went with Euro-Office (D10); those kinds are 400.

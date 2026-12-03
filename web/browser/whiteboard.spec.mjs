@@ -17,6 +17,17 @@ const fixture = {
 };
 
 test('whiteboard opens, edits and saves Excalidraw scenes without loss', async ({ page }, testInfo) => {
+  await page.addInitScript(() => {
+    window.showSaveFilePicker = async () => ({
+      createWritable: async () => ({
+        async write(blob) {
+          const svg = await blob.text();
+          document.documentElement.dataset.svgFont = String(svg.includes('data:font/woff2;base64,'));
+        },
+        async close() {},
+      }),
+    });
+  });
   const violations = [];
   const external = [];
   page.on('console', m => { if (/Content Security Policy|violates.*directive/i.test(m.text())) violations.push(m.text()); });
@@ -47,6 +58,12 @@ test('whiteboard opens, edits and saves Excalidraw scenes without loss', async (
   await expect(canvas).toBeVisible();
   await page.waitForTimeout(1500); // Longer than the autosave debounce.
   expect(await revision()).toBe(opened);
+
+  await page.getByTestId('main-menu-trigger').click();
+  await page.getByText('Export image...', { exact: true }).click();
+  await page.getByRole('button', { name: 'Export to SVG' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-svg-font', 'true');
+  await page.keyboard.press('Escape');
 
   const box = await canvas.boundingBox();
   await page.getByTitle(/^Rectangle/).click();

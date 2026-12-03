@@ -256,3 +256,13 @@ The site is a disposable staging fixture. Under Q13, release clients obtain decr
 and editor code from signed native apps or a signed browser extension. See the
 [browser extension design](superpowers/specs/2026-11-28-vault-browser-extension.md).
 See [Vault integration](VAULT-INTEGRATION.md).
+
+## KyVerify web release boundary
+
+The static frontend build binds release HTML, scripts, styles and fonts to SHA-384 digests and
+serves the script hashes as the browser's Content Security Policy. Each entry names exactly
+one integrity-tagged module; inline scripts, WebAssembly compilation and workers are denied.
+The manifest must match a clean independent rebuild before the owner signs it offline. The
+running server alone is not a source of release trust: it can change both the response body
+and its headers. The independently signed, logged envelope and the browser extension's
+verification gates are separate from this build (see [Verifying releases](VERIFYING-RELEASES.md)).

@@ -73,7 +73,7 @@ command below fetches it through `GOTOOLCHAIN`), and Node from its `FROM node:` 
 ```bash
 v=<release version>
 git clone --branch v$v https://github.com/Busnes-app/kydrive-server.git kydrive-v$v && cd kydrive-v$v
-sed -n 's/^FROM node:\([0-9.]*\)-.*/Node \1 required; you have:/p' Dockerfile && node --version
+sed -n 's/^FROM .*node:\([0-9.]*\)-.*/Node \1 required; you have:/p' Dockerfile && node --version
 (cd web && npm ci --no-audit --no-fund && npm run build)
 go_version=$(sed -n 's/^FROM golang:\([0-9.]*\)-.*/\1/p' Dockerfile)
 GOTOOLCHAIN=go$go_version CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath \
@@ -89,3 +89,38 @@ directory; the image build context excludes `.git`, so Go stamps nothing there. 
 place of `docker` for the last two commands. The image layers around the binary (distroless static: CA
 certificates, time zones; Restic, the whiteboard fonts) are not rebuilt bit for bit; the binary is
 what you are checking.
+
+## Rebuild the KyVerify web manifest
+
+The `web-release-manifest` Docker target uses the same pinned frontend builder as the image.
+It exports the RFC 8785 `kyverify-release/1` manifest, **not** a signed release envelope. It
+covers the built HTML (including `/`, `/g`, `/g/` and `/link` aliases), scripts, CSS, fonts and
+other non-media static files; inert PNGs and icons are excluded. The server uses the same
+hash-only CSP. Arbitrary SPA fallback URLs are not declared release documents.
+
+Run the **KyVerify web manifest** workflow on the release tag. Give it the channel, the next
+sequence for this app and channel, and the oldest sequence the signer still accepts. CI also
+runs the workflow with fixture metadata. Both runs compare independent, clean builds from
+separate runners. Use the same inputs to rebuild outside CI before signing:
+
+```sh
+# In a clean checkout of the release tag; use the signer's agreed inputs.
+version=<tag-without-v>
+channel=<stable-or-beta>
+sequence=<next-sequence>
+min_sequence=<signer-chosen-floor>
+docker build --no-cache --platform linux/amd64 --target web-release-manifest \
+  --build-arg VERSION="$version" --build-arg CHANNEL="$channel" \
+  --build-arg SEQUENCE="$sequence" --build-arg MIN_SEQUENCE="$min_sequence" \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+  --build-arg CREATED="$(date -u -d "@$(git show -s --format=%ct HEAD)" +%FT%TZ)" \
+  --output type=local,dest=./manifest-rebuild .
+cmp manifest-rebuild/kyverify-release.json <path-to-ci-manifest>
+```
+
+`created` comes from the commit timestamp, not the runner’s clock. Any byte difference stops
+signing. **The production release key belongs only in the owner's offline KyVerify signer.**
+It never goes in this repository, the image, or a CI secret. The signer creates the signed
+Sigsum-logged envelope separately; this build does not publish it or serve an unsigned
+substitute at `/.well-known/kyverify/`. Until the envelope is published and the extension's
+browser gates pass, these artifacts do not establish a verified browser session.

@@ -183,20 +183,6 @@ func TestOperatedByBusnesDefaultsOff(t *testing.T) {
 	}
 }
 
-func TestExcalidrawFontsDirMustExist(t *testing.T) {
-	t.Setenv("KY_DATA_DIR", t.TempDir())
-	dir := t.TempDir()
-	t.Setenv("KY_EXCALIDRAW_FONTS_DIR", dir)
-	cfg, err := config.LoadFromEnv()
-	if err != nil || cfg.Server.ExcalidrawFontsDir != dir {
-		t.Fatalf("cfg=%+v err=%v", cfg, err)
-	}
-	t.Setenv("KY_EXCALIDRAW_FONTS_DIR", dir+"/missing")
-	if _, err := config.LoadFromEnv(); err == nil {
-		t.Fatal("missing fonts directory accepted")
-	}
-}
-
 func TestUnparseableValuesAreRefusedByName(t *testing.T) {
 	for _, tc := range []struct{ key, value string }{
 		{"KY_PORT", "80a"},

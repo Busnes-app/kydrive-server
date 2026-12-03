@@ -48,7 +48,6 @@ const server = spawn(fileURLToPath(new URL('../../.browser/server', import.meta.
     KY_DATA_DIR: join(dir, 'data'), KY_BACKUP_DIR: join(dir, 'backups'),
     KY_ADMIN_PASSWORD: 'BrowserInitial123!', KY_CAPTCHA_PROVIDER: 'none',
     KYDRIVE_KYPOST_URL: 'https://post.example', KYDRIVE_KYPOST_SECRET_FILE: join(dir, 'kypost.secret'),
-    KY_EXCALIDRAW_FONTS_DIR: fileURLToPath(new URL('../dist-fonts', import.meta.url)),
   },
   stdio: 'inherit',
 });

@@ -29,3 +29,4 @@
 /deploy/rendered/
 /web/dist-fonts/
 **/__pycache__/
+/web/dist/

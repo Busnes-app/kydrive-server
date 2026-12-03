@@ -1,6 +1,6 @@
 # Multi-stage build for kydrive-server
 
-# Stage 1: Build React PWA Frontend
+# Stage 1: Build React frontend
 # Builders run on the build host and cross-compile, so an arm64 image needs no emulation.
 FROM --platform=$BUILDPLATFORM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend-builder
 WORKDIR /app/web
@@ -9,9 +9,23 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
+# Export only the unsigned release manifest; the signer and its keys never run in this build.
+FROM frontend-builder AS manifest-builder
+ARG VERSION
+ARG CHANNEL
+ARG SEQUENCE
+ARG MIN_SEQUENCE
+ARG SOURCE_REVISION
+ARG CREATED
+RUN node release-assets.mjs manifest "$VERSION" "$CHANNEL" "$SEQUENCE" "$MIN_SEQUENCE" "$SOURCE_REVISION" "$CREATED" > /kyverify-release.json
+
+FROM scratch AS web-release-manifest
+COPY --from=manifest-builder /kyverify-release.json /kyverify-release.json
+
 # Stage 2: Build Go Standalone Binary
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS go-base
-ARG TARGETOS=linux TARGETARCH
+ARG TARGETOS=linux
+ARG TARGETARCH
 ENV GOOS=$TARGETOS GOARCH=$TARGETARCH
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -60,14 +74,12 @@ COPY --from=restic /usr/bin/restic /usr/bin/restic
 # Owned by 1000:1000 as they are copied in: a later chown would store them twice.
 COPY --from=dirs --chown=1000:1000 /out/app /app
 COPY --from=backend-builder --chown=1000:1000 /app/kydrive-server /app/kydrive-server
-COPY --from=frontend-builder --chown=1000:1000 /app/web/dist-fonts /app/excalidraw-fonts
 WORKDIR /app
 USER 1000:1000
 
 ENV KY_PORT=8080
 ENV KY_HOST=0.0.0.0
 ENV KY_DATA_DIR=/app/data
-ENV KY_EXCALIDRAW_FONTS_DIR=/app/excalidraw-fonts
 
 EXPOSE 8080
 VOLUME ["/app/data", "/app/backups"]
