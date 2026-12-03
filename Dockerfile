@@ -11,7 +11,12 @@ RUN npm run build
 
 # Export only the unsigned release manifest; the signer and its keys never run in this build.
 FROM frontend-builder AS manifest-builder
-ARG VERSION CHANNEL SEQUENCE MIN_SEQUENCE SOURCE_REVISION CREATED
+ARG VERSION
+ARG CHANNEL
+ARG SEQUENCE
+ARG MIN_SEQUENCE
+ARG SOURCE_REVISION
+ARG CREATED
 RUN node release-assets.mjs manifest "$VERSION" "$CHANNEL" "$SEQUENCE" "$MIN_SEQUENCE" "$SOURCE_REVISION" "$CREATED" > /kyverify-release.json
 
 FROM scratch AS web-release-manifest
@@ -19,7 +24,8 @@ COPY --from=manifest-builder /kyverify-release.json /kyverify-release.json
 
 # Stage 2: Build Go Standalone Binary
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS go-base
-ARG TARGETOS=linux TARGETARCH
+ARG TARGETOS=linux
+ARG TARGETARCH
 ENV GOOS=$TARGETOS GOARCH=$TARGETARCH
 WORKDIR /app
 COPY go.mod go.sum ./
