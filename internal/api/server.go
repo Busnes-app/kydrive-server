@@ -10,9 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -461,19 +459,6 @@ func (s *Server) routes() {
 	} else {
 		s.scim.RegisterRoutes(s.mux)
 	}
-
-	// CJK whiteboard fonts (13 MB) stay out of the binary; without a directory they are absent.
-	fonts := http.NotFoundHandler()
-	if dir := s.config.Server.ExcalidrawFontsDir; dir != "" {
-		fonts = http.StripPrefix("/excalidraw/fonts/Xiaolai", http.FileServerFS(os.DirFS(filepath.Join(dir, "Xiaolai"))))
-	}
-	s.mux.HandleFunc("GET /excalidraw/fonts/Xiaolai/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/") {
-			http.NotFound(w, r) // no directory listings
-			return
-		}
-		fonts.ServeHTTP(w, r)
-	})
 
 	// Retired integrations (WebDAV, MCP, the agent skill, the Euro-Office editor and viewer
 	// pages, organisation links' /l/ page, the picker) answer 404, not the SPA shell, so an

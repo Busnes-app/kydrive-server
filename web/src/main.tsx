@@ -6,11 +6,16 @@ import { watchForUpdate } from './ky-ui/update.js';
 import { GuestPage } from './pages/GuestPage';
 import { names } from './brand';
 
-// Keep registration in the bundled script so script-src 'self' permits it.
+// Upgrades unregister only this app's legacy worker; a verified page cannot install one.
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    void navigator.serviceWorker.register('/sw.js').catch(err => console.warn('Service worker registration failed:', err));
-  }, { once: true });
+  void navigator.serviceWorker.getRegistration('/').then(async (registration) => {
+    const worker = registration?.active ?? registration?.waiting ?? registration?.installing;
+    if (worker?.scriptURL !== new URL('/sw.js', location.origin).href || !registration) return;
+    await registration.unregister();
+    for (const key of await caches.keys()) {
+      if (key.startsWith('kydrive-')) await caches.delete(key);
+    }
+  }).catch(err => console.warn('Legacy service worker cleanup failed:', err));
 }
 
 watchForUpdate({ name: names.drive });

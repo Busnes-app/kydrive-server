@@ -4,23 +4,14 @@ async function fits(page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 }
 
-test('production CSP, worker, themes, keyboard and responsive shell', async ({ page, context }, testInfo) => {
+test('production CSP, themes, keyboard and responsive shell', async ({ page, context }, testInfo) => {
   const violations = [];
   page.on('console', message => {
     if (/Content Security Policy|violates.*directive/i.test(message.text())) violations.push(message.text());
   });
   const response = await page.goto('/');
-  expect(response.headers()['content-security-policy']).toContain("script-src 'self'");
-  expect(response.headers()['content-security-policy']).not.toContain("script-src 'self' 'unsafe-inline'");
-  await expect.poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.active?.state)).toBe('activated');
-  await page.evaluate(async () => {
-    const key = (await caches.keys())[0];
-    await (await caches.open(key)).put('/', new Response('<h1>Stale shell</h1>', {
-      headers: { 'Content-Type': 'text/html' },
-    }));
-  });
-  // Online navigation must refresh the shell rather than pinning a previous deploy.
-  await page.reload();
+  expect(response.headers()['content-security-policy']).toContain("worker-src 'none'");
+  expect(await page.evaluate(() => navigator.serviceWorker.getRegistrations())).toEqual([]);
   // SSO is not configured here: no divider and no SSO button.
   await expect(page.getByText(/Single Sign[- ]?On/i)).toHaveCount(0);
   await expect(page.locator('.ky-auth-divider')).toHaveCount(0);
@@ -144,9 +135,4 @@ test('production CSP, worker, themes, keyboard and responsive shell', async ({ p
   expect(cachedDynamic).toBe(false);
   expect(violations).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath('settings.png'), fullPage: true });
-  await context.setOffline(true);
-  const offline = await page.reload();
-  expect(offline.ok()).toBe(true);
-  expect(await offline.text()).toContain('id="root"');
-  await context.setOffline(false);
 });

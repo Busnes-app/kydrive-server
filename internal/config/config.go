@@ -67,8 +67,6 @@ type ServerConfig struct {
 	ReadTimeout  time.Duration `json:"read_timeout"`
 	WriteTimeout time.Duration `json:"write_timeout"`
 	Environment  string        `json:"environment"`
-	// ExcalidrawFontsDir holds the CJK whiteboard fonts kept out of the binary; empty serves none.
-	ExcalidrawFontsDir string `json:"excalidraw_fonts_dir"`
 	// OperatedByBusnes (KY_OPERATED_BY_BUSNES, default off) shows "Operated by busnes.app LLC"
 	// on sign-in and About; a self-hosted install shows only "Built on Ky Technologies.".
 	OperatedByBusnes bool `json:"operated_by_busnes"`
@@ -411,24 +409,17 @@ func load(existing bool) (*Config, error) {
 		return nil, err
 	}
 
-	fontsDir := getEnv("KY_EXCALIDRAW_FONTS_DIR", "")
-	if fontsDir != "" {
-		if info, err := os.Stat(fontsDir); err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("KY_EXCALIDRAW_FONTS_DIR: %s is not a directory", fontsDir)
-		}
-	}
 	cfg := &Config{
 		ObjectStorage: storage,
 		Server: ServerConfig{
-			Host:               host,
-			Port:               port,
-			AppURL:             strings.TrimRight(appURL, "/"),
-			AppName:            appName,
-			ReadTimeout:        readTimeout,
-			WriteTimeout:       writeTimeout,
-			Environment:        env,
-			ExcalidrawFontsDir: fontsDir,
-			OperatedByBusnes:   envBool("KY_OPERATED_BY_BUSNES", false),
+			Host:             host,
+			Port:             port,
+			AppURL:           strings.TrimRight(appURL, "/"),
+			AppName:          appName,
+			ReadTimeout:      readTimeout,
+			WriteTimeout:     writeTimeout,
+			Environment:      env,
+			OperatedByBusnes: envBool("KY_OPERATED_BY_BUSNES", false),
 		},
 		Database: DatabaseConfig{
 			Driver:          driver,

@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The web release can be rebuilt for KyVerify.** The drive and whiteboard now serve static
+  HTML with integrity-checked scripts and block inline code and workers. The obsolete offline
+  shell cache is retired; existing installs unregister it on an online visit. Whiteboard fonts
+  are part of the build, including CJK; remove any `KY_EXCALIDRAW_FONTS_DIR` override. The release
+  manifest is unsigned build output until the separate offline signing and logging step.
+
 - **Hosted resumable uploads reserve quota before sending chunks.** Concurrent sessions can no
   longer both claim the same free grant bytes. The hosted file API adds a stable `reason` to
   HTTP 413 responses. The idle storage reporter selects changed or renewal-due orgs in one

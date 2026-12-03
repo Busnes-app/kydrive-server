@@ -31,7 +31,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: 26
+          node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
       # web/dist is built, not committed; the Go packages embed it.
       - run: cd web && npm ci && npm run build
@@ -50,7 +50,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: 26
+          node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
       - run: cd web && npm ci && npm run build
       - name: test supported strong-key profile
@@ -79,7 +79,7 @@ jobs:
           go-version-file: go.mod
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: 26
+          node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
       - run: cd web && npm ci && npm run build
       # The hosted install's object storage: an S3-compatible server that checks signatures. A
@@ -116,7 +116,7 @@ jobs:
             web/package-lock.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: 26
+          node-version: 26.13.1
       - run: scripts/check-no-binaries.sh
       - run: node --test deploy/vault-gateway/*.test.mjs
       - name: verify vault revision size limits in WebAssembly
@@ -124,7 +124,7 @@ jobs:
       - run: scripts/check-test-build-tag.sh
       - run: node web/src/ky-ui/check-brand.mjs web
       # web/dist is built here, not committed, so the Go steps embed the bundle from this commit.
-      - run: cd web && npm ci && npm test && npm run build && npm audit --audit-level=high
+      - run: cd web && npm ci && npm test && npm run build && node --test release-assets.test.mjs && npm audit --audit-level=high
       - name: profile preserves Compose configuration
         run: python3 docs/check-strong-crypto-compose.py
       - name: verify hybrid PQ TLS and refuse classical overrides
@@ -164,9 +164,13 @@ jobs:
           path: tested-image.tar.gz
           retention-days: 7
 
+  kyverify:
+    if: github.event.pull_request.draft != true
+    uses: ./.github/workflows/kyverify-manifest.yml
+
   # The required check and release-image.yml's REQUIRED name: green only if every leg passed.
   test:
-    needs: [race, fips, postgres, checks]
+    needs: [race, fips, postgres, checks, kyverify]
     if: (always()) && github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
