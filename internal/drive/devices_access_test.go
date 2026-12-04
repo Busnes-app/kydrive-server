@@ -31,7 +31,7 @@ var (
 	}
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
-		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "Grant", "Quota",
+		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreatePublicLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "Grant", "Quota",
 		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
 		"SetPeerSetting", "Share", "Unshare"}
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
@@ -42,6 +42,9 @@ var (
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "ExpireUploads", "GuestFile", "GuestUpload",
 		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
+		// Public links: browser-session, anonymous, staff and retention routes only; creating one
+		// is refused above.
+		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
 		// KyPost's signed routes and ticket uploads.
 		"ExpireTickets", "IssueTicket", "PeerFree", "PeerSetting", "Ticket", "TicketUpload",
 	}
@@ -103,6 +106,10 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		},
 		"Unshare":    func(c context.Context) error { return d.Unshare(c, "worker", share.ID) },
 		"RevokeLink": func(c context.Context) error { return d.RevokeLink(c, "worker", guestLink.ID) },
+		"CreatePublicLink": func(c context.Context) error {
+			_, err := d.CreatePublicLink(c, "worker", 5, 7, 100, 1<<20)
+			return err
+		},
 		"CreateGuestLink": func(c context.Context) error {
 			_, _, err := d.CreateGuestLink(c, "worker", "file", f.ID, week, "", false, 30*24*time.Hour)
 			return err

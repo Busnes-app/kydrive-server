@@ -198,8 +198,18 @@ func TestPublicLinkStaffRoutesAreOrgBound(t *testing.T) {
 	if got := m.callBody("a1", "org-b", "POST", "/api/staff/public-strikes", body); got.Code != 403 {
 		t.Fatalf("a member: %d", got.Code)
 	}
-	if got := m.callBody("staff", "org-b", "POST", "/api/staff/public-strikes", body); got.Code != 201 {
-		t.Fatalf("staff in org B: %d %s", got.Code, got.Body.String())
+	struck := m.callBody("staff", "org-b", "POST", "/api/staff/public-strikes", body)
+	var k drive.Strike
+	if struck.Code != 201 || json.Unmarshal(struck.Body.Bytes(), &k) != nil {
+		t.Fatalf("staff in org B: %d %s", struck.Code, struck.Body.String())
+	}
+	// Org B's strike is not found from org A, and stays.
+	restore := "/api/staff/public-strikes/" + k.ID + "/restore"
+	if got := m.callBody("staff", "org-a", "POST", restore, `{"notice":"CN1"}`); got.Code != 404 {
+		t.Fatalf("restore from org A: %d %s", got.Code, got.Body.String())
+	}
+	if got := m.callBody("staff", "org-b", "GET", "/api/staff/public-strikes?account=b1", ""); got.Code != 200 || strings.Contains(got.Body.String(), `"removed_at"`) {
+		t.Fatalf("org A removed org B's strike: %s", got.Body.String())
 	}
 	// No payment published yet: a hosted member may not create one.
 	got := m.callBody("a1", "", "POST", "/api/public-links", `{"size":5}`)

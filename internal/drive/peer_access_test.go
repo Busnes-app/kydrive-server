@@ -21,7 +21,7 @@ var (
 		"Ticket", "TicketUpload", "Upload"}
 	peerRefused = []string{
 		"AddFolder", "ApproveLink", "ApprovePhone", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
-		"CopyFile", "CreateGuestLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
+		"CopyFile", "CreateGuestLink", "CreatePublicLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
 		"DeletedWorkspaces", "Devices", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
 		"Folders", "Grant", "Grants", "GuestLinks", "Lookup", "MoveFile", "MoveFolder",
 		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
@@ -40,6 +40,9 @@ var (
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
+		// Public links: browser-session, anonymous, staff and retention routes only; creating one
+		// is refused above.
+		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
 		"PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 	}
 )
@@ -168,6 +171,10 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"Children": func(c context.Context) error { _, _, err := d.Children(c, "worker", e.home, e.attachments); return err },
 		"CopyFile": func(c context.Context) error {
 			_, err := d.CopyFile(c, "worker", e.mail.ID, drive.Location{Workspace: e.home, Parent: e.attachments, Name: name("copy")})
+			return err
+		},
+		"CreatePublicLink": func(c context.Context) error {
+			_, err := d.CreatePublicLink(c, "worker", 5, 7, 100, 1<<20)
 			return err
 		},
 		"CreateGuestLink": func(c context.Context) error {

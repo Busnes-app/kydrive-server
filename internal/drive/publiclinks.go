@@ -551,6 +551,7 @@ func (s *Store) TakeDown(ctx context.Context, staff, account, link, notice strin
 	}
 	var n int64
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		n = 0
 		account, org, err := staffTarget(ctx, tx, staff, account, link)
 		if err != nil {
 			return err
@@ -584,7 +585,8 @@ func (s *Store) RecordStrike(ctx context.Context, staff, account, link, notice s
 	rand.Read(raw)
 	k.ID = base64.RawURLEncoding.EncodeToString(raw)
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		account, org, err := staffTarget(ctx, tx, staff, k.Account, link)
+		k.Account = account
+		account, org, err := staffTarget(ctx, tx, staff, account, link)
 		if err != nil {
 			return err
 		}
