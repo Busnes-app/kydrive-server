@@ -4,7 +4,7 @@ all: build-web build
 
 build-web:
 	@echo "==> Building frontend web assets..."
-	@cd web && npm ci && npm run build
+	@cd web && npm ci && npm run build:vault && npm run build
 
 build:
 	@echo "==> Compiling kydrive-server binary..."
