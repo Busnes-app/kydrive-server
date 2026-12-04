@@ -167,6 +167,7 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	cfg.HedgeDelay = 500 * time.Millisecond
 	m.cfg.ObjectStorage = cfg
 	m.srv = api.NewServer(m.cfg, m.st)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	if err := m.srv.StorageConfigurationError(); err != nil {
 		t.Fatal(err)
 	}

@@ -21,15 +21,15 @@ const (
 
 func (s *Server) guestRoutes() {
 	for _, kind := range []string{"files", "folders"} {
-		s.mux.HandleFunc("GET /api/drive/"+kind+"/{id}/guest-links", s.requireAuthenticated(s.driveGuestLinks))
-		s.mux.HandleFunc("POST /api/drive/"+kind+"/{id}/guest-links", s.requireAuthenticated(s.requireStepUp(s.driveCreateGuestLink)))
+		s.mux.HandleFunc("GET /api/drive/"+kind+"/{id}/guest-links", s.plaintext(s.requireAuthenticated(s.driveGuestLinks)))
+		s.mux.HandleFunc("POST /api/drive/"+kind+"/{id}/guest-links", s.plaintext(s.requireAuthenticated(s.requireStepUp(s.driveCreateGuestLink))))
 	}
 	s.mux.HandleFunc("GET /api/drive/guest-links-policy", s.requireAuthenticated(s.driveGuestPolicy))
 	s.mux.HandleFunc("PUT /api/drive/guest-links-policy", s.platformAdmin(s.driveSetGuestPolicy))
 	// Public: no session. The token rides in the body (or a header for raw uploads), never a URL.
-	s.mux.HandleFunc("POST /api/public/links/view", s.guestView)
-	s.mux.HandleFunc("POST /api/public/links/download", s.guestDownload)
-	s.mux.HandleFunc("POST /api/public/links/upload", s.guestUpload)
+	s.mux.HandleFunc("POST /api/public/links/view", s.plaintext(s.guestView))
+	s.mux.HandleFunc("POST /api/public/links/download", s.plaintext(s.guestDownload))
+	s.mux.HandleFunc("POST /api/public/links/upload", s.plaintext(s.guestUpload))
 }
 
 func (s *Server) guestPolicy(ctx context.Context) (bool, int, error) {

@@ -270,6 +270,7 @@ var pathParam = regexp.MustCompile(`\{[a-z]+\.{0,3}\}`)
 // may succeed for both), and changes nothing of B's.
 func TestCrossOrgMatrix(t *testing.T) {
 	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	before := m.orgBState(t)
 	kinds := []string{"workspace", "file", "folder", "share", "link", "group", "personal", "deleted"}
 	callers := []struct{ user, org string }{{"a1", ""}, {"staff", "org-a"}}
