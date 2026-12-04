@@ -1,0 +1,382 @@
+import { record, response } from '../pages/drive/client';
+import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
+import type { Bridge } from './bridge';
+
+// The browser's vault client: every vault request is signed by the browser's linked device key
+// inside the WebAssembly, every name and byte is sealed or opened there, and every membership
+// head is checked against a witness checkpoint the WebAssembly verifies with the witness key
+// from /api/vault/config. Nothing here sends a plaintext name or byte, the passphrase, the
+// recovery key or key material: the WebAssembly keeps those.
+
+export type VaultConfig = { enabled: boolean; witness_key: string; origin: string };
+// name_error marks an item whose sealed name did not verify; it lists without a usable name.
+export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; name: string; name_error?: boolean };
+export type Entitled = { user_id: string; name: string; role: string };
+export type TreeChange = { Action: 'create' | 'move' | 'trash' | 'restore' | 'purge'; Kind: 'file' | 'folder'; Item: string; Parent?: string; Name?: string; Revision?: number };
+type Key = { recipient: string; signing: string };
+type Pin = { user: string; fingerprint: string };
+type Member = { user: string; fingerprint: string; role: string };
+type Head = { log: string; sequence: number; hash: string };
+type Checkpoint = { head: Head; issued_ms: number; signature: string };
+type VaultRecord = { vault: string; sequence: number; signer: string; state: { members: Member[] } };
+type Receipt = { log: string; link: { sequence: number } };
+type State = { generation: number; members: Member[] };
+type Manifest = { number: number; size: number };
+type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
+
+export const CHUNK = 8 << 20; // each chunk is signed whole, so keep it well under the 64 MiB limit
+const SLICE = 1 << 20;
+const keyName = (user: string) => `kydrive-vault-key:${user}`;
+const pinName = (user: string) => `kydrive-vault-pins:${user}`;
+const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
+const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const b64url = (bytes: Uint8Array) => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const isMember = (v: unknown): v is Member => record(v) && typeof v.user === 'string' && typeof v.fingerprint === 'string' && typeof v.role === 'string';
+const isKey = (v: unknown): v is Key => record(v) && typeof v.recipient === 'string' && typeof v.signing === 'string';
+export const isItem = (v: unknown): v is Item => record(v) && typeof v.id === 'string' && (v.kind === 'file' || v.kind === 'folder') && typeof v.parent === 'string' &&
+  typeof v.state === 'string' && typeof v.latest === 'number' && typeof v.name === 'string' && (v.name_error === undefined || typeof v.name_error === 'boolean');
+const isCheckpoint = (v: unknown): v is Checkpoint => record(v) && record(v.head) && typeof v.head.log === 'string' && typeof v.head.sequence === 'number';
+const invalid = () => new Error('Invalid vault response');
+
+// PinChanged is a key that differs from the one this browser saw first (trust on first use).
+export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
+
+// fingerprint is the server's and the vault log's: hex SHA-256 of the key's JSON.
+export async function fingerprint(k: Key): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({ recipient: k.recipient, signing: k.signing })));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export class VaultSession {
+  private unlocked = false;
+  private active?: { vault: string; checkpoint: Checkpoint; state: State };
+  private cursor = 0;
+  constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
+
+  hasKey(): boolean { return localStorage.getItem(keyName(this.user)) !== null; }
+  isUnlocked(): boolean { return this.unlocked; }
+  role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
+
+  // request signs method, path and body with the device key and sends them without cookies.
+  async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<Response> {
+    const binary = ArrayBuffer.isView(body);
+    const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
+    const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => name.toLowerCase() === 'content-range'));
+    const headers = this.b.call<Record<string, string>>('sign', { Origin: this.origin, Method: method, Path: path, Body: toBase64(bytes), Headers: signed });
+    if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
+    return fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
+  }
+  async api(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> { return response(await this.request(method, path, body, extra)); }
+
+  // link makes this browser a vault device of the signed-in account through the PKCE approval
+  // (approve posts /api/devices/approve, with step-up) and reports whether a key is enrolled.
+  async link(approve: (request: Record<string, string>) => Promise<unknown>): Promise<'new' | 'existing'> {
+    const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+    const state = crypto.randomUUID(), redirect = this.origin + '/';
+    const v = await approve({ redirect, challenge, state, name: 'Web browser', platform: 'vault-browser' });
+    if (!record(v) || typeof v.redirect !== 'string' || !v.redirect.startsWith(redirect + '?')) throw new Error('Unexpected server response.');
+    const query = new URL(v.redirect).searchParams, code = query.get('code');
+    if (!code || query.get('state') !== state) throw new Error('Unexpected server response.');
+    const publicKey = this.b.call<string>('device');
+    const account = await response(await fetch('/api/vault-browser/token', { method: 'POST', body: new URLSearchParams({ code, verifier, publicKey }), credentials: 'omit', redirect: 'error' }));
+    if (this.b.call<string>('link', account) !== this.user) throw new Error('This browser was linked to another account.');
+    const existing = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
+    if (existing.status === 404) return 'new';
+    await response(existing);
+    return 'existing';
+  }
+
+  // createKey makes the account's key, keeps it sealed under the passphrase in this browser,
+  // enrolls its public half and registers a recovery key, which it returns to show once.
+  async createKey(passphrase: string): Promise<string> {
+    if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
+    const sealed = this.b.call<string>('createKey', passphrase);
+    localStorage.setItem(keyName(this.user), sealed);
+    localStorage.setItem(pendingName(this.user), '1');
+    this.unlocked = true;
+    const key = this.b.call<Key>('publicKey');
+    await this.api('PUT', '/api/vault-keys', key);
+    await this.checkEnrolled(key);
+    return this.registerRecovery();
+  }
+
+  private async registerRecovery(): Promise<string> {
+    const made = this.b.call<{ recovery: string; upload: unknown }>('recoveryCreate');
+    await this.api('POST', '/api/vault-recovery', made.upload);
+    localStorage.removeItem(pendingName(this.user));
+    return made.recovery;
+  }
+
+  private async checkEnrolled(key: Key) {
+    const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
+    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new Error('The enrolled encryption key does not match this browser.');
+  }
+
+  // unlock opens the sealed key for this page; it returns a recovery key when registering one
+  // failed earlier, to show once.
+  async unlock(passphrase: string): Promise<string | null> {
+    const sealed = localStorage.getItem(keyName(this.user));
+    if (!sealed) throw new Error('This browser has no encryption key.');
+    if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser key belongs to another account.');
+    this.unlocked = true;
+    return localStorage.getItem(pendingName(this.user)) ? this.registerRecovery() : null;
+  }
+
+  // restore opens the account's key on a newly linked browser with the recovery key.
+  async restore(recovery: string, passphrase: string): Promise<void> {
+    if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
+    const copy = await this.api('GET', '/api/vault-recovery');
+    const sealed = this.b.call<string>('recoveryRestore', { Recovery: recovery.trim(), Upload: copy, Passphrase: passphrase });
+    if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('The recovery key belongs to another account.');
+    await this.checkEnrolled(this.b.call<Key>('publicKey'));
+    localStorage.setItem(keyName(this.user), sealed);
+    this.unlocked = true;
+  }
+
+  private pins(): Pins {
+    try { const v: unknown = JSON.parse(localStorage.getItem(pinName(this.user)) ?? ''); if (record(v) && record(v.vaults) && record(v.keys)) return v as Pins; } catch { /* none yet */ }
+    return { vaults: {}, keys: {} };
+  }
+  private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
+  private pinKey(user: string, fp: string) {
+    const p = this.pins();
+    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user);
+    p.keys[user] = fp;
+    this.savePins(p);
+  }
+  // forgetPin drops a changed pin after the user confirmed the change out of band.
+  forgetPin(kind: 'vault' | 'key', id: string) { const p = this.pins(); if (kind === 'vault') delete p.vaults[id]; else delete p.keys[id]; this.savePins(p); }
+
+  private witnessPath(log: string) { return `/api/vault-witness/${encodeURIComponent(log)}`; }
+  private async checkpoint(log: string): Promise<Checkpoint> { const v = await this.api('GET', this.witnessPath(log)); if (!isCheckpoint(v)) throw invalid(); return v; }
+
+  // forward gives the witness the receipts it has not seen; another member may have sent them.
+  private async forward(log: string, receipts: Receipt[]) {
+    const current = await this.request('GET', this.witnessPath(log));
+    const seen = current.status === 404 ? 0 : (await response(current) as Checkpoint).head.sequence;
+    const needed = receipts.filter(r => r.link.sequence > seen);
+    for (let i = 0; i < needed.length; i += 32) {
+      const r = await this.request('POST', this.witnessPath(log), needed.slice(i, i + 32));
+      if (r.status === 409) break;
+      await response(r);
+    }
+  }
+
+  private async commit(vault: string, rec: unknown) {
+    const receipt = await this.api('POST', `/api/vaults/${vault}/records`, rec);
+    if (!record(receipt) || typeof receipt.log !== 'string') throw invalid();
+    await this.forward(receipt.log, [receipt as Receipt]);
+  }
+
+  // createWorkspaceVault creates a vault this account manages and binds it to the empty workspace.
+  async createWorkspaceVault(workspace: string): Promise<string> {
+    this.close();
+    const rec = this.b.call<VaultRecord>('createVault');
+    const owner = this.b.call<Pin>('identity');
+    await this.commit(rec.vault, rec);
+    const p = this.pins();
+    p.vaults[rec.vault] = owner;
+    this.savePins(p);
+    await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
+    return rec.vault;
+  }
+
+  close() { this.b.call('closeVault'); this.active = undefined; }
+
+  // open verifies the vault's whole signed history from its pinned founder, gets the witness
+  // a checkpoint of its head and opens it at that checkpoint.
+  async open(vault: string): Promise<State> {
+    this.close();
+    const records: VaultRecord[] = [], receipts: Receipt[] = [];
+    let head: Head;
+    do {
+      const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`);
+      if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
+      records.push(...page.records as VaultRecord[]);
+      receipts.push(...page.receipts as Receipt[]);
+      head = page.head as Head;
+    } while (records.length < head.sequence);
+    const genesis = records[0], pins = this.pins();
+    const founder = { user: genesis.signer, fingerprint: genesis.state.members.find(m => m.user === genesis.signer)?.fingerprint ?? '' };
+    const owner = pins.vaults[vault] ?? founder;
+    if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new PinChanged('This workspace\'s encrypted history no longer starts from the key this browser saw first. Someone may have replaced it. Do not add files here; tell your administrator.', 'vault', vault);
+    const users = [...new Set(records.flatMap(r => r.state.members.map(m => m.user)))];
+    const keys: Record<string, Key> = {};
+    for (const user of users) { const k = await this.api('GET', `/api/vault-keys/${encodeURIComponent(user)}`); if (!isKey(k)) throw invalid(); keys[user] = k; }
+    const input = { Invite: { vault, owner }, Records: records, Keys: keys, WitnessKey: this.config.witness_key };
+    const verified = this.b.call<Head>('verifyHistory', input);
+    if (verified.log !== head.log || verified.hash !== head.hash || verified.sequence !== head.sequence) throw new Error('The vault head does not match its verified history.');
+    await this.forward(head.log, receipts);
+    const checkpoint = await this.checkpoint(head.log);
+    const state = this.b.call<State>('openVault', { ...input, Checkpoint: checkpoint });
+    if (!record(state) || !Array.isArray(state.members) || !state.members.every(isMember)) throw invalid();
+    try { for (const m of state.members) this.pinKey(m.user, m.fingerprint); } catch (e) { this.close(); throw e; }
+    const saved = this.pins();
+    saved.vaults[vault] = owner;
+    this.savePins(saved);
+    this.active = { vault, checkpoint, state };
+    return state;
+  }
+
+  private need() { if (!this.active) throw new Error('Open the encrypted workspace first.'); return this.active; }
+
+  // fresh asks the witness for its newest checkpoint and has the WebAssembly verify it.
+  private async fresh(): Promise<Checkpoint> {
+    const active = this.need();
+    const cp = await this.checkpoint(active.checkpoint.head.log);
+    this.b.call('refreshCheckpoint', cp);
+    active.checkpoint = cp;
+    return cp;
+  }
+
+  // reconcile, run by a manager, makes the vault's members match the workspace's: it adds
+  // entitled people with enrolled keys, changes roles and removes (rotating the key) the rest.
+  // It returns the people still waiting to set up encryption.
+  async reconcile(): Promise<Entitled[]> {
+    const { vault } = this.need();
+    if (this.role() !== 'manager') return [];
+    const v = await this.api('GET', `/api/vaults/${vault}/workspace-members`);
+    if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && typeof m.user_id === 'string' && typeof m.role === 'string')) throw invalid();
+    const entitled = v.members as Entitled[], waiting: Entitled[] = [];
+    const change = async (input: Record<string, unknown>) => { await this.commit(vault, this.b.call('changeMembership', input)); await this.open(vault); };
+    for (const m of entitled) {
+      if (m.user_id === this.user) continue;
+      const current = this.need().state.members.find(x => x.user === m.user_id);
+      if (current) {
+        if (current.role !== m.role) await change({ Action: 'role', Target: { user: current.user, fingerprint: current.fingerprint }, Role: m.role });
+        continue;
+      }
+      const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(m.user_id)}`);
+      if (r.status === 404) { waiting.push(m); continue; }
+      const key = await response(r);
+      if (!isKey(key)) throw invalid();
+      const fp = await fingerprint(key);
+      this.pinKey(m.user_id, fp);
+      await change({ Action: 'add', Target: { user: m.user_id, fingerprint: fp }, Key: key, Role: m.role });
+    }
+    const keep = new Set(entitled.map(m => m.user_id));
+    for (const m of [...this.need().state.members]) if (m.user !== this.user && !keep.has(m.user)) await change({ Action: 'remove', Target: { user: m.user, fingerprint: m.fingerprint } });
+    return waiting;
+  }
+
+  // loadTree verifies the whole tree feed from the start.
+  async loadTree() { const { vault } = this.need(); this.b.call('treeReset', { Vault: vault }); this.cursor = 0; await this.sync(); }
+
+  // sync verifies the feed entries after the last one verified.
+  async sync() {
+    const { vault } = this.need();
+    for (;;) {
+      const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${this.cursor}`);
+      if (!record(page) || !Array.isArray(page.entries)) throw invalid();
+      if (!page.entries.length) break;
+      const r = this.b.call<{ cursor?: number }>('treeVerify', { Entries: page.entries });
+      this.cursor = typeof r?.cursor === 'number' ? r.cursor : Number(page.next);
+      if (page.more !== true) break;
+    }
+  }
+
+  list(parent: string): Item[] {
+    const items = this.b.call<unknown[]>('treeList', { Parent: parent });
+    if (!Array.isArray(items) || !items.every(isItem)) throw invalid();
+    return items;
+  }
+
+  // all lists every item that is not purged, folders before what they hold.
+  all(): Item[] {
+    const out: Item[] = [], queue = [''], seen = new Set<string>();
+    while (queue.length) for (const it of this.list(queue.shift()!)) if (!seen.has(it.id)) { seen.add(it.id); out.push(it); if (it.kind === 'folder') queue.push(it.id); }
+    return out;
+  }
+
+  // change signs a tree statement on the verified head and posts it; a stale head is re-read.
+  async change(input: TreeChange): Promise<void> {
+    const { vault } = this.need();
+    for (let attempt = 0; ; attempt++) {
+      const op = this.b.call('treeChange', input);
+      const r = await this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint: await this.fresh() });
+      if (r.status === 409 && attempt < 2) { await this.sync(); continue; }
+      await response(r);
+      break;
+    }
+    await this.sync();
+  }
+
+  // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
+  // resumable session and places it (a new file) or adds it as the next version (replace).
+  async upload(parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
+    const { vault } = this.need();
+    const id = replace?.id ?? crypto.randomUUID();
+    const handle = this.b.call<number>('sealBegin', { File: id, Number: replace ? replace.latest + 1 : 1 });
+    const parts: Blob[] = [];
+    for (let at = 0; at < file.size; at += SLICE) {
+      parts.push(new Blob([this.b.bytes('sealWrite', handle, new Uint8Array(await file.slice(at, at + SLICE).arrayBuffer())) as Uint8Array<ArrayBuffer>]));
+      progress(Math.min(at + SLICE, file.size) / file.size / 2);
+    }
+    const end = this.b.call<{ manifest: Manifest; tail: string }>('sealEnd', { Handle: handle });
+    parts.push(new Blob([fromBase64(end.tail ?? '')]));
+    const sealed = new Blob(parts);
+    if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
+    await this.send(vault, id, end.manifest, sealed, done => progress(0.5 + done / sealed.size / 2));
+    if (replace) await this.sync();
+    else await this.change({ Action: 'create', Kind: 'file', Item: id, Parent: parent, Name: name });
+  }
+
+  private async send(vault: string, id: string, manifest: Manifest, sealed: Blob, progress: (done: number) => void) {
+    const start = await this.api('POST', `/api/vaults/${vault}/files/${id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+    if (!record(start)) throw invalid();
+    if (start.committed === true) return;
+    if (typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();
+    const url = `/api/vault-uploads/${start.id}`;
+    let offset = start.received, failures = 0;
+    while (offset < sealed.size) {
+      const end = Math.min(offset + CHUNK, sealed.size);
+      const chunk = new Uint8Array(await sealed.slice(offset, end).arrayBuffer());
+      let r: Response;
+      try { r = await this.request('PUT', url, chunk, { 'Content-Range': `bytes ${offset}-${end - 1}/${sealed.size}` }); } catch (e) {
+        if (++failures > 3) throw e;
+        await pause(1000 * 2 ** failures);
+        const s = await this.api('GET', url).catch(() => null);
+        if (record(s) && typeof s.received === 'number') offset = s.received;
+        continue;
+      }
+      const resume = Number(r.headers.get('Upload-Offset'));
+      if (r.status === 409 && r.headers.has('Upload-Offset') && Number.isSafeInteger(resume) && resume !== offset) { offset = resume; continue; }
+      await response(r);
+      offset = end; failures = 0;
+      progress(offset);
+    }
+    await this.api('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+  }
+
+  // download streams the latest version through the WebAssembly and returns the plaintext only
+  // once the whole ciphertext matched its signed manifest; anything opened before is dropped.
+  async download(item: Item): Promise<Blob> {
+    const { vault } = this.need();
+    const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/latest`);
+    if (!r.ok) await response(r);
+    const header = r.headers.get('KyDrive-Vault-Revision');
+    if (!header) throw invalid();
+    const manifest: unknown = JSON.parse(new TextDecoder().decode(fromBase64(header)));
+    if (!record(manifest) || typeof manifest.number !== 'number') throw invalid();
+    const handle = this.b.call<number>('openBegin', { File: item.id, Number: manifest.number, Manifest: manifest });
+    const parts: Blob[] = [];
+    const reader = r.body?.getReader();
+    if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([this.b.bytes('openWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
+    const last = this.b.call<string | null>('openEnd', { Handle: handle });
+    parts.push(new Blob([fromBase64(last ?? '')]));
+    return new Blob(parts);
+  }
+}
+
+let shared: { user: string; session: Promise<VaultSession> } | undefined;
+
+// vaultSession is this page's one session: the WebAssembly holds one unlocked account.
+export function vaultSession(user: string, config: VaultConfig, load: () => Promise<Bridge> = loadBridge): Promise<VaultSession> {
+  if (shared && shared.user !== user) return Promise.reject(new Error('Reload the page to use encryption with this account.'));
+  const session = shared?.session ?? load().then(b => new VaultSession(user, config, b));
+  shared = { user, session: session.catch(e => { shared = undefined; throw e; }) };
+  return shared.session;
+}
+
+export function resetVaultSession() { shared = undefined; }

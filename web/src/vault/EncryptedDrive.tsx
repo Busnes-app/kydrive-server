@@ -1,0 +1,369 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { Tabs } from '@base-ui/react/tabs';
+import { HttpError, change } from '../pages/drive/client';
+import type { Workspace } from '../pages/drive/client';
+import { FileIcon, FolderIcon } from '../pages/drive/FileIcon';
+import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/upload';
+import type { Entry } from '../pages/drive/upload';
+import { Alert } from '../components/Alert';
+import { Dialog, useConfirm } from '../components/Dialog';
+import { Menu } from '../components/Menu';
+import type { MenuEntry } from '../components/Menu';
+import { useStepUp } from '../components/StepUp';
+import { PinChanged, vaultSession } from './client';
+import type { Entitled, Item, VaultConfig, VaultSession } from './client';
+
+// The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
+export const NOTICE = "Code not verified: you're trusting Zentri's server for this page.";
+
+type Phase = 'loading' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'ready';
+type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; run: () => Promise<void> };
+type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
+type Tree = { dirs: string[][]; files: Entry[] };
+
+// The WebAssembly holds one open vault, so every session call runs one at a time, and a vault
+// is created for a workspace at most once per page (React may run an effect twice).
+let queue: Promise<unknown> = Promise.resolve();
+function serial<T>(work: () => Promise<T>): Promise<T> { const next = queue.then(work, work); queue = next.catch(() => {}); return next; }
+const binding = new Map<string, Promise<string>>();
+
+const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
+
+function saveAs(blob: Blob, name: string) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+// EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
+// are sealed and opened in this browser, and the tree is the verified feed's.
+export function EncryptedDrive({ workspace, user, config, settings, onBound, onPlaintext }: {
+  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; onBound: () => void; onPlaintext: () => void;
+}) {
+  const [session, setSession] = useState<VaultSession | null>(null);
+  const [phase, setPhase] = useState<Phase>('loading');
+  const [message, setMessage] = useState('');
+  const [pin, setPin] = useState<PinChanged | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [passphrase, setPassphrase] = useState('');
+  const [again, setAgain] = useState('');
+  const [recoveryInput, setRecoveryInput] = useState('');
+  const [recovery, setRecovery] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [waiting, setWaiting] = useState<Entitled[]>([]);
+  const [parent, setParent] = useState('');
+  const [path, setPath] = useState<{ id: string; name: string }[]>([]);
+  const [trash, setTrash] = useState(false);
+  const [items, setItems] = useState<Item[]>([]);
+  const [folders, setFolders] = useState<Item[]>([]);
+  const [view, setView] = useState<'files' | 'settings'>('files');
+  const [newFolder, setNewFolder] = useState<string | null>(null);
+  const [edit, setEdit] = useState<Edit | null>(null);
+  const [uploads, setUploads] = useState<Upload[]>([]);
+  const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [stepUp, stepUpNode] = useStepUp();
+  const [confirm, confirmNode] = useConfirm();
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
+  const shown = useRef({ workspace: workspace.id, vault: workspace.vault });
+  shown.current = { workspace: workspace.id, vault: workspace.vault };
+  const role = session && phase === 'ready' ? session.role() : '';
+  const canEdit = role === 'editor' || role === 'manager';
+  const canPurge = role === 'manager';
+
+  const fail = useCallback((e: unknown) => {
+    if (e instanceof PinChanged) { setPin(e); return; }
+    setMessage(e instanceof Error ? e.message : 'Encrypted files are unavailable');
+  }, []);
+
+  const show = useCallback((s: VaultSession, place = parent, inTrash = trash) => {
+    const all = s.all();
+    setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
+    setItems(inTrash ? all.filter(i => i.state === 'trashed') : s.list(place).filter(i => i.state === 'live'));
+  }, [parent, trash]);
+
+  // open creates and binds the vault (a manager, for an empty workspace) or verifies and opens it.
+  const open = useCallback(async (s: VaultSession) => {
+    const { workspace: id, vault } = shown.current;
+    if (!vault) {
+      setPhase('opening');
+      let made = binding.get(id);
+      if (!made) { made = serial(() => s.createWorkspaceVault(id)); binding.set(id, made); }
+      try { await made; } catch (e) { binding.delete(id); if (e instanceof HttpError && e.status === 409) { onPlaintext(); return; } throw e; }
+      onBound();
+      return;
+    }
+    setPhase('opening');
+    const left = await serial(async () => {
+      await s.open(vault);
+      const w = workspace.kind === 'shared' ? await s.reconcile() : [];
+      await s.loadTree();
+      return w;
+    });
+    if (shown.current.vault !== vault) return;
+    setWaiting(left); setParent(''); setPath([]); setTrash(false);
+    show(s, '', false);
+    setPhase('ready');
+  }, [workspace.kind, onBound, onPlaintext, show]);
+
+  useEffect(() => {
+    let live = true;
+    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setView('files');
+    if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
+    setPhase('loading');
+    vaultSession(user, config).then(async s => {
+      if (!live) return;
+      setSession(s);
+      if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
+      await open(s);
+    }).catch(e => { if (live) fail(e); });
+    return () => { live = false; };
+    // Only a change of workspace or vault reopens; open reads the rest when it runs.
+  }, [user, config, workspace.id, workspace.vault, workspace.role]);
+
+  async function run(action: () => Promise<unknown>) {
+    setBusy(true); setMessage('');
+    try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
+  }
+  // act runs a tree change and shows the verified result.
+  const act = (action: (s: VaultSession) => Promise<unknown>) => session && run(() => serial(async () => { await action(session); show(session); }));
+
+  const keyStep = (work: (s: VaultSession) => Promise<string | null | void>) => session && run(async () => {
+    const shown = await work(session);
+    setPassphrase(''); setAgain(''); setRecoveryInput('');
+    if (typeof shown === 'string') { setRecovery(shown); setPhase('recovery'); } else await open(session);
+  });
+  const link = () => session && run(async () => {
+    const kind = await session.link(body => stepUp(() => change('/api/devices/approve', 'POST', body)));
+    setPhase(kind === 'new' ? 'new-key' : 'restore');
+  });
+
+  const go = (id: string, name?: string) => {
+    if (!session) return;
+    const next = id === '' ? [] : path.some(p => p.id === id) ? path.slice(0, path.findIndex(p => p.id === id) + 1) : [...path, { id, name: name ?? '' }];
+    setPath(next); setParent(id); setTrash(false);
+    show(session, id, false);
+  };
+  const enterTrash = () => { if (session) { setTrash(true); show(session, parent, true); } };
+  const leaveTrash = () => { if (session) { setTrash(false); show(session, parent, false); } };
+
+  const saveFile = (item: Item) => session && run(() => serial(async () => saveAs(await session.download(item), item.name_error ? 'download' : item.name)));
+
+  // Uploads run one file at a time, each sealed in this browser before any byte is sent.
+  function upload(tree: Tree | Promise<Tree>) {
+    const s = session;
+    if (!s) return;
+    const target = parent;
+    void run(async () => {
+      const { dirs, files } = await tree;
+      const ids = new Map<string, string>([['', target]]);
+      await serial(async () => {
+        for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
+          const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
+          let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
+          if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }); }
+          ids.set(dir.join('/'), found);
+        }
+      });
+      const taken = files.map(e => ({ e, under: ids.get(e.dirs.join('/')) ?? target })).map(x => ({ ...x, existing: s.list(x.under).find(i => i.state === 'live' && i.name === x.e.file.name) }));
+      const clashes = taken.filter(x => x.existing);
+      const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
+      for (const { e, under, existing } of taken) {
+        if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
+        const replace = existing && choice === 'replace' ? existing : undefined;
+        const name = existing && !replace ? freeName(e.file.name, new Set(s.list(under).map(i => i.name))) : e.file.name;
+        const key = Math.random();
+        const work = async () => {
+          setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
+          try {
+            await serial(() => s.upload(under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
+            setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
+          } catch (err) { setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u)); }
+        };
+        setUploads(us => [...us, { key, name, fraction: 0, done: false, error: '', run: work }]);
+        await work();
+      }
+      show(s);
+    });
+  }
+
+  const folderPath = (id: string): string => {
+    const names: string[] = [];
+    for (let at = folders.find(f => f.id === id), n = 0; at && n < 64; at = folders.find(f => f.id === at!.parent), n++) names.unshift(at.name);
+    return [workspace.name, ...names].join(' / ');
+  };
+  const inside = (id: string, folder: string): boolean => {
+    for (let at: string | undefined = id, n = 0; at && n < 64; at = folders.find(f => f.id === at)?.parent, n++) if (at === folder) return true;
+    return false;
+  };
+
+  const actions = (item: Item): MenuEntry[] => [
+    ...(item.kind === 'folder' ? [{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => go(item.id, item.name) }] : [{ label: 'Download', icon: <Download size={16} />, onSelect: () => void saveFile(item) }]),
+    ...(canEdit ? ['separator' as const,
+      { label: 'Rename', icon: <PenLine size={16} />, onSelect: () => setEdit({ mode: 'rename', item, name: item.name, parent: item.parent }) },
+      { label: 'Move', icon: <FolderInput size={16} />, onSelect: () => setEdit({ mode: 'move', item, name: item.name, parent: item.parent }) },
+      'separator' as const,
+      { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void act(s => s.change({ Action: 'trash', Kind: item.kind, Item: item.id })) }] : []),
+  ];
+  const purge = async (item: Item) => {
+    if (await confirm({ title: `Delete ${item.name} permanently?`, body: 'It is removed from the drive at once and cannot be restored here; only a backup can bring it back.', confirm: 'Delete permanently', danger: true }))
+      void act(s => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }));
+  };
+
+  const ready = phase === 'ready';
+  const pageTitle = view === 'settings' ? 'Workspace settings' : trash ? 'Trash' : path.at(-1)?.name ?? workspace.name;
+  const crumbs = view === 'settings' || trash ? [{ key: 'root', name: workspace.name, go: () => { setView('files'); go(''); } }]
+    : path.length ? [{ key: 'root', name: workspace.name, go: () => go('') }, ...path.slice(0, -1).map(p => ({ key: p.id, name: p.name, go: () => go(p.id) }))] : [];
+  const newMenu: MenuEntry[] = [
+    { label: 'New folder', icon: <FolderPlus size={16} />, onSelect: () => setNewFolder('') },
+    'separator',
+    { label: 'Upload folder', icon: <FolderUp size={16} />, onSelect: () => folderInput.current?.click() },
+  ];
+  const finished = uploads.filter(u => u.done).length;
+  const canDrop = (dt: DataTransfer) => ready && canEdit && !trash && view === 'files' && dt.types.includes('Files');
+
+  const keyPanel = (title: string, body: ReactNode) => <section className="panel" aria-labelledby="vault-key-heading" style={{ maxWidth: '36rem' }}>
+    <h2 id="vault-key-heading"><Lock size={18} aria-hidden="true" /> {title}</h2>{body}</section>;
+  const passphraseFields = (confirmIt: boolean) => <>
+    <label className="field">Passphrase<input type="password" autoFocus required minLength={12} autoComplete={confirmIt ? 'new-password' : 'current-password'} value={passphrase} onChange={e => setPassphrase(e.target.value)} /></label>
+    {confirmIt && <label className="field">Passphrase again<input type="password" required autoComplete="new-password" value={again} onChange={e => setAgain(e.target.value)} /></label>}
+  </>;
+  const newOk = passphrase.length >= 12 && passphrase === again;
+
+  const stage: ReactNode = pin ? <section className="panel" role="alert" aria-labelledby="vault-pin-heading">
+    <h2 id="vault-pin-heading">Warning: an encryption key changed</h2>
+    <p className="alert alert-error">{pin.message}</p>
+    {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.forgetPin('key', pin.id); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
+  </section>
+    : phase === 'loading' || phase === 'opening' ? <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>
+    : phase === 'needs-manager' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Encryption is not set up yet</h3><p>A manager of this workspace must open it once to turn on end-to-end encryption. Then its files open here.</p></div>
+    : phase === 'link' ? keyPanel('Set up encryption on this browser', <>
+      <p>Files in this workspace are end-to-end encrypted: this browser seals and opens them, and the server never sees their names or contents. First link this browser to your account and protect its key with a passphrase.</p>
+      <div className="button-row"><button disabled={busy} onClick={() => void link()}>Set up encryption</button></div></>)
+    : phase === 'new-key' ? keyPanel('Choose a passphrase', <form className="form" onSubmit={e => { e.preventDefault(); if (newOk) void keyStep(s => s.createKey(passphrase)); }}>
+      <p>The passphrase protects your encryption key on this browser. It never leaves this browser, and you enter it each time you open encrypted files. Use at least 12 characters.</p>
+      {passphraseFields(true)}
+      <div className="button-row"><button disabled={busy || !newOk}>Create encryption key</button></div></form>)
+    : phase === 'restore' ? keyPanel('Restore your encryption key', <form className="form" onSubmit={e => { e.preventDefault(); if (newOk && recoveryInput.trim()) void keyStep(s => s.restore(recoveryInput, passphrase)); }}>
+      <p>Your account already has an encryption key. Enter the recovery key you saved when you set it up, then choose a passphrase for this browser.</p>
+      <label className="field">Recovery key<input autoFocus required autoComplete="off" spellCheck={false} value={recoveryInput} onChange={e => setRecoveryInput(e.target.value)} /></label>
+      {passphraseFields(true)}
+      <div className="button-row"><button disabled={busy || !newOk || !recoveryInput.trim()}>Restore key</button></div></form>)
+    : phase === 'unlock' ? keyPanel('Unlock encrypted files', <form className="form" onSubmit={e => { e.preventDefault(); if (passphrase) void keyStep(s => s.unlock(passphrase)); }}>
+      <p>Enter the passphrase that protects your encryption key on this browser.</p>
+      {passphraseFields(false)}
+      <div className="button-row"><button disabled={busy || !passphrase}>Unlock</button></div></form>)
+    : phase === 'recovery' ? keyPanel('Save your recovery key', <>
+      <p>This is the only time your recovery key is shown. Store it somewhere safe, away from this device: on paper or in a password manager.</p>
+      <p className="alert alert-warn">If you lose every device with your encryption key and this recovery key, nobody can open your personal files again, not even your administrator.</p>
+      <pre className="font-mono" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }} aria-label="Recovery key">{recovery}</pre>
+      <div className="button-row">
+        <button className="btn-secondary" onClick={() => void navigator.clipboard.writeText(recovery).then(() => setCopied(true), () => setMessage('Copy failed; select the key and copy it.'))}><Copy size={16} aria-hidden="true" />{copied ? 'Copied' : 'Copy'}</button>
+        <button onClick={() => { setRecovery(''); setCopied(false); if (session) void run(() => open(session)); }}>I saved my recovery key</button>
+      </div></>)
+    : null;
+
+  const filesPanel = <div className={dragging ? 'panel drive-files-panel drive-drop-active' : 'panel drive-files-panel'}
+    onDragOver={e => { if (canDrop(e.dataTransfer)) { e.preventDefault(); setDragging(true); } }}
+    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
+    onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); upload(fromDataTransfer(e.dataTransfer)); }}>
+    {trash && <div className="drive-trash-banner"><p>Restore deleted items or delete them permanently.</p>
+      <div className="drive-toolbar-actions"><button className="btn-secondary" onClick={leaveTrash}><ArrowLeft size={16} aria-hidden="true" />Back to files</button></div></div>}
+    {uploads.length > 0 && <section className="drive-uploads" aria-label="Uploads">
+      <div className="drive-uploads-head"><span role="status">{finished === uploads.length ? `${finished} ${finished === 1 ? 'file' : 'files'} uploaded` : `Uploading ${finished} of ${uploads.length}`}</span>
+        {finished > 0 && <button className="btn-ghost btn-sm" onClick={() => setUploads(us => us.filter(u => !u.done))}>Clear finished</button>}</div>
+      <ul>{uploads.map(u => <li key={u.key}>
+        <span title={u.name}>{u.name}</span>
+        <progress max={1} value={u.fraction} aria-label={`Upload progress for ${u.name}`} />
+        <span>{u.done ? 'Done' : u.error ? '' : `${Math.round(u.fraction * 100)}%`}</span>
+        {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => session && show(session))}>Retry</button></div>}
+      </li>)}</ul></section>}
+    {items.length > 0 ? <div className="drive-table"><table>
+      <thead><tr><th>Name</th><th className="num">Size</th><th className="col-actions"><span className="sr-only">Actions</span></th></tr></thead>
+      <tbody>{[...items].sort((a, b) => a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'folder' ? -1 : 1).map(item => <tr key={item.id}>
+        <td><span className="drive-name-cell">{item.kind === 'folder' ? <FolderIcon /> : <FileIcon file={item} />}<span className="drive-name-text">
+          {trash ? <span className="drive-file-name">{label(item)}</span>
+            : <button className="drive-file-name btn-link" onClick={() => item.kind === 'folder' ? go(item.id, item.name) : void saveFile(item)}>{label(item)}</button>}
+          <span className="drive-row-meta">{item.kind === 'folder' ? 'Folder' : 'Encrypted file'}</span></span></span></td>
+        <td className="num">—</td>
+        <td className="col-actions">{trash ? <div className="button-row">
+          {canEdit && <button className="btn-secondary" disabled={busy} onClick={() => void act(s => s.change({ Action: 'restore', Kind: item.kind, Item: item.id }))}><RotateCcw size={16} aria-hidden="true" />Restore</button>}
+          {canPurge && <button className="btn-danger-quiet" disabled={busy} onClick={() => void purge(item)}>Delete permanently</button>}</div>
+          : <Menu className="row-menu" label={`Actions for ${item.kind === 'folder' ? 'folder ' : ''}${label(item)}`} items={actions(item)} />}</td>
+      </tr>)}</tbody></table></div>
+      : <div className="drive-empty">{trash ? <Trash2 size={32} aria-hidden="true" /> : <FolderOpen size={32} aria-hidden="true" />}
+        <h3>{trash ? 'Trash is empty' : parent ? 'This folder is empty' : 'No files here yet'}</h3>
+        <p>{trash ? 'Deleted items appear here until restored or deleted permanently.' : canEdit ? 'Drop files here or upload them. They are encrypted in this browser first.' : 'Files shared with this workspace will appear here.'}</p>
+        {!trash && canEdit && <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button></div>}</div>}
+  </div>;
+
+  const filesView = ready ? <>
+    {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
+    <div className="drive-commands">
+      {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}
+      <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void act(s => s.sync())}><RefreshCw size={16} aria-hidden="true" /></button>
+    </div>
+    {filesPanel}
+  </> : stage;
+
+  return <section className="page drive-page">
+    <header className="ky-page-head drive-head">
+      <div>
+        <nav className="drive-crumbs" aria-label="Folder path">
+          {crumbs.map(c => <span key={c.key} className="drive-crumb"><button className="btn-link" onClick={c.go}>{c.name}</button><ChevronRight size={18} aria-hidden="true" /></span>)}
+          <h1 className="ky-page-title">{pageTitle}</h1>
+        </nav>
+        <p className="ky-page-lede">{trash ? 'Restore deleted items or delete them permanently.' : view === 'settings' ? 'Group permissions, storage and retention for this workspace.' : 'End-to-end encrypted files'}</p>
+      </div>
+      {ready && canEdit && !trash && view === 'files' && <div className="page-actions">
+        <button className="btn-secondary drive-upload-button" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button>
+        <Menu label="New" trigger="primary" items={newMenu} />
+      </div>}
+      {ready && canEdit && <>
+        <input ref={uploadInput} type="file" multiple hidden aria-label="Choose files to upload" onChange={e => { const chosen = Array.from(e.target.files ?? []); e.target.value = ''; upload({ dirs: [], files: chosen.map(file => ({ dirs: [], file })) }); }} />
+        <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; upload(tree); } }} />
+      </>}
+    </header>
+    <p className="alert alert-warn" role="note" style={{ marginBottom: '1rem' }}>{NOTICE}</p>
+    {message && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
+    {settings ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>
+      <Tabs.List className="tabs" aria-label="Workspace views">
+        <Tabs.Tab value="files" className="tab">Files</Tabs.Tab>
+        <Tabs.Tab value="settings" className="tab">Workspace settings</Tabs.Tab>
+      </Tabs.List>
+      <Tabs.Panel value="files">{filesView}</Tabs.Panel>
+      <Tabs.Panel value="settings">{settings}</Tabs.Panel>
+    </Tabs.Root> : filesView}
+
+    {newFolder !== null && <Dialog title="New folder" description={`Create in ${parent ? folderPath(parent) : workspace.name}`} onClose={() => setNewFolder(null)}
+      onSubmit={() => void act(async s => { await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: parent, Name: newFolder.trim() }); setNewFolder(null); })}
+      footer={<><button type="button" className="btn-secondary" onClick={() => setNewFolder(null)}>Cancel</button><button disabled={busy || !newFolder.trim()}>Create</button></>}>
+      <label className="field">Folder name<input autoFocus required value={newFolder} onChange={e => setNewFolder(e.target.value)} /></label>
+    </Dialog>}
+    {edit && <Dialog title={edit.mode === 'rename' ? `Rename ${edit.item.name}` : `Move ${edit.item.name}`} onClose={() => setEdit(null)}
+      onSubmit={() => void act(async s => { await s.change({ Action: 'move', Kind: edit.item.kind, Item: edit.item.id, Parent: edit.parent, Name: edit.name.trim() }); setEdit(null); })}
+      footer={<><button type="button" className="btn-secondary" onClick={() => setEdit(null)}>Cancel</button><button disabled={busy || !edit.name.trim()}>{edit.mode === 'rename' ? 'Rename' : 'Move'}</button></>}>
+      {edit.mode === 'rename' ? <label className="field">Name<input autoFocus required value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></label>
+        : <label className="field">Move to<select value={edit.parent} onChange={e => setEdit({ ...edit, parent: e.target.value })}>
+          <option value="">{workspace.name}</option>
+          {folders.filter(f => !(edit.item.kind === 'folder' && inside(f.id, edit.item.id))).map(f => <option key={f.id} value={f.id}>{folderPath(f.id)}</option>)}
+        </select></label>}
+    </Dialog>}
+    {clash && <Dialog title={clash.names.length === 1 ? `${clash.names[0]} already exists` : `${clash.names.length} files already exist`}
+      onClose={() => { clash.answer('cancel'); setClash(null); }}
+      footer={<>
+        <button type="button" className="btn-ghost" onClick={() => { clash.answer('cancel'); setClash(null); }}>Cancel</button>
+        <button type="button" className="btn-secondary" onClick={() => { clash.answer('keep'); setClash(null); }}>Keep both</button>
+        <button type="button" autoFocus onClick={() => { clash.answer('replace'); setClash(null); }}>Replace (new version)</button>
+      </>}>
+      <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
+    </Dialog>}
+    {stepUpNode}
+    {confirmNode}
+  </section>;
+}
