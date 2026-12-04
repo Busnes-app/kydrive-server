@@ -222,6 +222,23 @@ var mutators = []mutatorCase{
 // noChange lists every exported Store method that writes no change row, and why. A new method
 // fails TestEveryMutatorWritesAChange until it is classified here or added to mutators.
 var noChange = map[string]string{
+	"RecordFirstPayment":      "the org registry is not items",
+	"PublicSharing":           "read",
+	"CreatePublicLink":        "public links hold ciphertext copies, never items",
+	"PublicLinks":             "read",
+	"PublicLinkUpload":        "read",
+	"AppendPublicLink":        "stages a public link's ciphertext",
+	"CompletePublicLink":      "public links hold ciphertext copies, never items",
+	"RevokePublicLink":        "public links are not items",
+	"AcknowledgeStrike":       "strikes are not items",
+	"PublicLinkInfo":          "read",
+	"OpenPublicLink":          "download counters only",
+	"StaffPublicLinks":        "read",
+	"Strikes":                 "read",
+	"TakeDown":                "public links are not items",
+	"RecordStrike":            "public links, strikes and the account; never items",
+	"RestoreStrike":           "public links and strikes are not items",
+	"SweepPublicLinks":        "public links and staging only",
 	"SetAdmission":            "completion limits, set before serving",
 	"SetVaultMeter":           "vault metadata limits, set before serving",
 	"ConfigureCells":          "validated deployment serving state, not drive items",

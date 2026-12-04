@@ -56,8 +56,8 @@ func (s *Server) driveTrashRetention(w http.ResponseWriter, r *http.Request) {
 // changeRetention is how long change rows are kept; an older cursor gets 410 and re-enumerates.
 const changeRetention = 90 * 24 * time.Hour
 
-// RunRetention applies retention, sweeps orphaned blobs, expires upload sessions and prunes the
-// change log now and then hourly. Blobs are
+// RunRetention applies retention, releases spent public links, sweeps orphaned blobs, expires
+// upload sessions and prunes the change log now and then hourly. Blobs are
 // removed after their metadata commits; a failed removal leaves an unreferenced file, never a
 // dangling version.
 func (s *Server) RunRetention(ctx context.Context) {
@@ -90,6 +90,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 		}
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("workspace purge blob cleanup: %v", err)
+		}
+		blobs, err = s.store.Drive().SweepPublicLinks(ctx, s.stagingRoot())
+		if err != nil && ctx.Err() == nil {
+			log.Printf("public link sweep: %v", err)
+		}
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			log.Printf("public link blob cleanup: %v", err)
 		}
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil && ctx.Err() == nil {
 			log.Printf("orphan sweep: %v", err)
