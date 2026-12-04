@@ -1,0 +1,176 @@
+package drive
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// Workspace vaults (spec 2026-12-04-workspace-vaults.md): a workspace with no files may be
+// bound to one fresh vault, for as long as the vault exists. Its members' workspace roles then
+// cap their vault roles, and it takes no plaintext.
+
+// workspaceVaultsSchema is drive schema 46. A workspace row cannot go while bound
+// (removeWorkspace deletes the binding first); the binding goes with its vault.
+func workspaceVaultsSchema(d dialect) string {
+	return `CREATE TABLE drive_workspace_vaults(
+ workspace TEXT PRIMARY KEY REFERENCES drive_workspaces(id), org_id TEXT NOT NULL REFERENCES drive_orgs(id), vault_id TEXT NOT NULL,
+ UNIQUE(org_id,vault_id), FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
+);
+` + d.trigger("drive_workspace_vaults_org_fixed", "UPDATE", "drive_workspace_vaults", "NEW.org_id"+d.isNot()+"OLD.org_id OR NEW.workspace"+d.isNot()+"OLD.workspace OR NEW.vault_id"+d.isNot()+"OLD.vault_id", errOrg+" a workspace vault binding is immutable")
+}
+
+// ErrEncrypted refuses plaintext into a workspace bound to a vault.
+var ErrEncrypted = fmt.Errorf("%w: this workspace is end-to-end encrypted", ErrConflict)
+
+// plaintextOK refuses plaintext into a bound workspace. fits and moveFits call it, so every
+// plaintext write, upload session, copy and move into a workspace meets it.
+func plaintextOK(ctx context.Context, q queryer, workspace string) error {
+	var bound bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspace_vaults wv JOIN drive_workspaces w ON w.id=wv.workspace AND w.org_id=wv.org_id WHERE wv.workspace=?)`, workspace).Scan(&bound); err != nil {
+		return err
+	}
+	if bound {
+		return ErrEncrypted
+	}
+	return nil
+}
+
+// vaultCeiling is the highest vault role rank user may use in vault id: their rank in the
+// workspace the vault is bound to (0 without access), or manager for an unbound vault.
+func vaultCeiling(ctx context.Context, q queryer, org, id, user string) (int, error) {
+	var rank int
+	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "wv.workspace")+` FROM drive_workspace_vaults wv,(SELECT CAST(? AS TEXT) AS u) q WHERE wv.org_id=? AND wv.vault_id=?`, user, org, id).Scan(&rank)
+	if errors.Is(err, sql.ErrNoRows) {
+		return roleRank[vault.Manager], nil
+	}
+	return rank, err
+}
+
+// boundMembership refuses, in a bound vault, a record not signed by a workspace manager, or
+// one that adds, re-roles or re-keys a member to a vault role above their workspace role.
+func boundMembership(ctx context.Context, q queryer, org string, record vault.Record) error {
+	signer, err := vaultCeiling(ctx, q, org, record.Vault, record.Signer)
+	if err != nil {
+		return err
+	}
+	if signer < roleRank[vault.Manager] {
+		return vault.ErrDenied
+	}
+	switch record.Change {
+	case "add", "role", "rekey":
+		member, _ := record.State.Member(record.Target)
+		rank, err := vaultCeiling(ctx, q, org, record.Vault, record.Target)
+		if err != nil {
+			return err
+		}
+		if rank == 0 || roleRank[member.Role] > rank {
+			return vault.ErrDenied
+		}
+	}
+	return nil
+}
+
+// BindVaultWorkspace binds vault id to workspace for good. The caller manages both, both are
+// in the caller's org, the workspace has no vault and no file in any state, and the vault has
+// no version, upload or editor binding. The vault's quota moves to the workspace.
+func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
+		if err != nil {
+			return err
+		}
+		org := record.Org
+		var live bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspaces WHERE id=? AND org_id=? AND deleted_at='')`, workspace, org).Scan(&live); err != nil {
+			return err
+		}
+		if !live {
+			return vault.ErrMissing
+		}
+		if err := authorize(ctx, tx, user, workspace, roleRank[vault.Manager]); err != nil {
+			return err
+		}
+		var used bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspace_vaults WHERE org_id=?1 AND (workspace=?2 OR vault_id=?3))
+ OR EXISTS(SELECT 1 FROM drive_files WHERE workspace=?2)
+ OR EXISTS(SELECT 1 FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?3)
+ OR EXISTS(SELECT 1 FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?3)
+ OR EXISTS(SELECT 1 FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?3)`, org, workspace, id).Scan(&used); err != nil {
+			return err
+		}
+		if used {
+			return vault.ErrConflict
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES(?,?,?)`, workspace, org, id); err != nil {
+			if uniqueViolation(err) {
+				return vault.ErrConflict
+			}
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET workspace=? WHERE org_id=? AND id=?`, workspace, org, id); err != nil {
+			return err
+		}
+		return event(WithOrg(ctx, org), tx, user, "vault.bind_workspace", id+" workspace="+workspace)
+	})
+}
+
+// WorkspaceMember is an account entitled to a workspace, with its workspace role.
+type WorkspaceMember struct {
+	User string `json:"user_id"`
+	Name string `json:"name"`
+	Role string `json:"role"`
+}
+
+// VaultWorkspaceMembers lists, for a member of a bound vault, the active accounts entitled to
+// its workspace, groups expanded, with their workspace roles (rankSQL).
+func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (string, []WorkspaceMember, error) {
+	var workspace string
+	var members []WorkspaceMember
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		workspace, members = "", []WorkspaceMember{}
+		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT workspace FROM drive_workspace_vaults WHERE org_id=? AND vault_id=?`, record.Org, id).Scan(&workspace)
+		if errors.Is(err, sql.ErrNoRows) {
+			return vault.ErrMissing
+		}
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id,name,r FROM (SELECT u.id AS id,COALESCE(NULLIF(u.display_name,''),u.username) AS name,`+rankSQL("u.id", "q.w")+` AS r
+ FROM users u,(SELECT CAST(? AS TEXT) AS w) q WHERE u.org_id=? AND u.id IN (
+  SELECT gm.user_id FROM drive_grants g JOIN group_members gm ON gm.group_id=g.group_id WHERE g.workspace=q.w
+  UNION SELECT p.owner FROM drive_personal_workspaces p WHERE p.workspace=q.w)) m WHERE r>0 ORDER BY id`, workspace, record.Org)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var m WorkspaceMember
+			var rank int
+			if err := rows.Scan(&m.User, &m.Name, &rank); err != nil {
+				return err
+			}
+			m.Role = []string{"", vault.Reader, vault.Editor, vault.Manager}[rank]
+			members = append(members, m)
+		}
+		return rows.Err()
+	})
+	return workspace, members, err
+}
+
+// WorkspaceVault is the vault bound to workspace, or "".
+func (s *Store) WorkspaceVault(ctx context.Context, workspace string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT wv.vault_id FROM drive_workspace_vaults wv JOIN drive_workspaces w ON w.id=wv.workspace AND w.org_id=wv.org_id WHERE wv.workspace=?`, workspace).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}

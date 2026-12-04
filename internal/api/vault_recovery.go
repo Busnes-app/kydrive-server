@@ -19,18 +19,6 @@ const (
 	recoveryWindow  = time.Hour
 )
 
-// vaultNative admits signed native devices only: no browser origin, staging included.
-func (s *Server) vaultNative(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
-	device := s.vaultDevice(handle)
-	return func(w http.ResponseWriter, r *http.Request) {
-		if len(r.Header.Values("Origin")) != 0 {
-			s.writeError(w, http.StatusUnauthorized, "Signed device credential required")
-			return
-		}
-		device(w, r)
-	}
-}
-
 func (s *Server) auditRecovery(ctx context.Context, r *http.Request, user, action string, err error) {
 	result := "ok"
 	if err != nil {

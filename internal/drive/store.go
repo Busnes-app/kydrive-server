@@ -46,8 +46,9 @@ type Workspace struct {
 	TrashDays    int    `json:"trash_days"`
 	KeepVersions int    `json:"keep_versions"`
 	EditorsShare bool   `json:"editors_share"`
-	Items        int64  `json:"items"` // files and folders, trashed ones included; 0 deletes at once
-	Head         int64  `json:"head"`  // newest change seq; unchanged means nothing to fetch
+	Items        int64  `json:"items"`           // files and folders, trashed ones included; 0 deletes at once
+	Head         int64  `json:"head"`            // newest change seq; unchanged means nothing to fetch
+	Vault        string `json:"vault,omitempty"` // the vault bound to it (vault_workspace.go)
 }
 type Grant struct {
 	GroupID string `json:"group_id"`
@@ -294,7 +295,7 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 			return nil, err
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0),COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
+	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0),COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +304,7 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 	for rows.Next() {
 		var w Workspace
 		var rank int
-		if err = rows.Scan(&w.ID, &w.Name, &w.Quota, &w.TrashDays, &w.KeepVersions, &w.EditorsShare, &w.Kind, &w.Used, &w.Head, &w.Items, &rank); err != nil {
+		if err = rows.Scan(&w.ID, &w.Name, &w.Quota, &w.TrashDays, &w.KeepVersions, &w.EditorsShare, &w.Kind, &w.Used, &w.Head, &w.Items, &w.Vault, &rank); err != nil {
 			return nil, err
 		}
 		w.Role = []string{"", "reader", "editor", "manager"}[rank]
@@ -836,12 +837,18 @@ const vaultBytes = `(SELECT COALESCE(SUM(vv.size),0) FROM drive_vault_versions v
 // fits returns ErrQuota unless workspace can take extra more bytes of retained versions: its
 // quota, or in multi-tenant mode its org's pool grant (pool.go).
 func fits(ctx context.Context, q execQueryer, workspace string, extra int64) error {
+	if err := plaintextOK(ctx, q, workspace); err != nil {
+		return err
+	}
 	return quotaFits(ctx, q, workspace, extra, true)
 }
 
 // moveFits checks bytes moving into workspace from another workspace of the same org: its
 // quota in single-tenant mode, nothing in multi-tenant mode (the org's net change is 0).
 func moveFits(ctx context.Context, q execQueryer, workspace string, extra int64) error {
+	if err := plaintextOK(ctx, q, workspace); err != nil {
+		return err
+	}
 	return quotaFits(ctx, q, workspace, extra, false)
 }
 

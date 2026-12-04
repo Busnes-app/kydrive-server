@@ -18,6 +18,18 @@ import (
 )
 
 func vaultDocumentScope(ctx context.Context, q queryer, user, id string, editable bool) (vault.Record, vault.Head, error) {
+	need := roleRank[vault.Reader]
+	if editable {
+		need = roleRank[vault.Editor]
+	}
+	return vaultAccess(ctx, q, user, id, need)
+}
+
+// vaultAccess is where every ciphertext, tree and editor route resolves vault access: user is
+// an active member whose role, capped by their workspace role while the vault is bound
+// (vaultCeiling), ranks at least need. A member without workspace access is refused here, so
+// only the membership records stay readable to them. Editing needs a writable vault.
+func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vault.Record, vault.Head, error) {
 	org, err := vaultPrincipal(ctx, q, user)
 	if err != nil {
 		return vault.Record{}, vault.Head{}, err
@@ -30,10 +42,14 @@ func vaultDocumentScope(ctx context.Context, q queryer, user, id string, editabl
 	if !found {
 		return vault.Record{}, vault.Head{}, vault.ErrMissing
 	}
-	if editable && member.Role == vault.Reader {
+	ceiling, err := vaultCeiling(ctx, q, org, id, user)
+	if err != nil {
+		return vault.Record{}, vault.Head{}, err
+	}
+	if min(roleRank[member.Role], ceiling) < need {
 		return vault.Record{}, vault.Head{}, vault.ErrDenied
 	}
-	if editable {
+	if need >= roleRank[vault.Editor] {
 		if err := vaultWritable(ctx, q, org, id); err != nil {
 			return vault.Record{}, vault.Head{}, err
 		}
@@ -316,7 +332,7 @@ func vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64) err
 	if err != nil {
 		return err
 	}
-	return fits(ctx, tx, ws, extra)
+	return quotaFits(ctx, tx, ws, extra, true) // ciphertext: a bound workspace takes it
 }
 
 func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id, file string, number int64) (io.ReadSeekCloser, vault.Revision, error) {
@@ -473,6 +489,10 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
 	}
 	if !ok {
 		return vault.ErrDenied
+	}
+	// A member who lost the bound workspace is refused at once, as vaultAccess refuses them.
+	if ceiling, err := vaultCeiling(ctx, q, org, id, user); err != nil || ceiling == 0 {
+		return cmp.Or(err, vault.ErrDenied)
 	}
 	return nil
 }

@@ -112,8 +112,12 @@ func TestVaultBrowserScope(t *testing.T) {
 		{linked, "/api/drive/device", "", 401},
 		{native, keys, origin, 401},
 		{native, keys, "", 404},
-		// Recovery is native-only: the staging browser device is refused even from its origin.
-		{linked, "/api/vault-recovery", origin, 401},
+		// Recovery takes the browser device from its origin (no copy yet: 404); any other
+		// origin, or a native device from a browser origin, is refused.
+		{linked, "/api/vault-recovery", origin, 404},
+		{linked, "/api/vault-recovery", evilOrigin, 401},
+		{linked, "/api/vault-recovery", "", 401},
+		{native, "/api/vault-recovery", origin, 401},
 		{native, "/api/vault-recovery", "", 404},
 	} {
 		r := c.who.request("GET", c.path, nil)

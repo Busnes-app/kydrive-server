@@ -1,0 +1,664 @@
+package api_test
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"filippo.io/age"
+	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/auth"
+	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// workspaceVault is an uploadVault (manager usr_upmgr, editor usr_upzed) beside a shared
+// workspace "Team" whose roles come from two groups, as a directory sets them.
+type workspaceVault struct {
+	*uploadVault
+	admin *http.Cookie
+	ws    string
+}
+
+func newWorkspaceVault(t *testing.T, mgrRole, edRole string) *workspaceVault {
+	t.Helper()
+	v := &workspaceVault{uploadVault: newUploadVault(t)}
+	v.admin = loginAs(t, v.srv, v.st, "wvadmin", "admin")
+	w, err := v.st.Drive().CreateWorkspace(t.Context(), "usr_wvadmin", "Team", 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ws = w.ID
+	v.group("team-managers", "usr_upmgr", mgrRole)
+	v.group("team-editors", "usr_upzed", edRole)
+	return v
+}
+
+// group puts user alone in group and grants it role on the workspace ("" takes the grant away).
+func (v *workspaceVault) group(id, user, role string) {
+	v.t.Helper()
+	if err := v.st.Groups().ReplaceGroup(v.t.Context(), &store.Group{ID: id, DisplayName: id, Members: []string{user}}, true); err != nil && !strings.Contains(err.Error(), "exists") {
+		if err := v.st.Groups().ReplaceGroup(v.t.Context(), &store.Group{ID: id, DisplayName: id, Members: []string{user}}, false); err != nil {
+			v.t.Fatal(err)
+		}
+	}
+	if err := v.st.Drive().Grant(v.t.Context(), "usr_wvadmin", v.ws, id, role); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+func (v *workspaceVault) bind(d *signer, id, ws string, want int) {
+	v.t.Helper()
+	v.call(d, "PUT", "/api/vaults/"+id+"/workspace", vaultJSON(map[string]string{"workspace": ws}), want)
+}
+
+// try signs record as the manager and commits it, expecting want; a commit advances the witness.
+func (v *uploadVault) try(record vault.Record, want int) {
+	v.t.Helper()
+	signed, err := record.Sign(v.mgrKey)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	out := v.call(v.mgrA, "POST", "/api/vaults/"+signed.Vault+"/records", vaultJSON(signed), want)
+	if want != 200 {
+		return
+	}
+	var receipt vault.Receipt
+	if err := json.Unmarshal(out.Body.Bytes(), &receipt); err != nil {
+		v.t.Fatal(err)
+	}
+	v.head, v.receipts = signed, append(v.receipts, receipt)
+	if v.cp, err = v.witness.Advance(v.t.Context(), receipt.Log, v.receipts); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+// adding is an add record for user (key print, age identity to) at role.
+func (v *uploadVault) adding(user, print, role string, to *age.HybridIdentity) vault.Record {
+	r := v.head
+	r.Sequence, r.Previous, r.Change, r.Target, r.Signature = v.head.Sequence+1, v.head.Link().Hash(), "add", user, nil
+	r.State.Members = append(slices.Clone(r.State.Members), vault.Member{User: user, Fingerprint: print, Role: role, Wrap: v.wrap(to, v.gen.String())})
+	slices.SortFunc(r.State.Members, func(a, b vault.Member) int { return strings.Compare(a.User, b.User) })
+	return r
+}
+
+// reroling is a role record giving target role, rotating the key as every role change does.
+func (v *uploadVault) reroling(target, role string, ids map[string]*age.HybridIdentity) (vault.Record, *age.HybridIdentity) {
+	next := mustAge(v.t)
+	r := v.head
+	r.Sequence, r.Previous, r.Change, r.Target, r.Signature = v.head.Sequence+1, v.head.Link().Hash(), "role", target, nil
+	r.State = vault.State{Generation: v.head.State.Generation + 1, Recipient: next.Recipient().String(),
+		Previous: v.wrap(next, v.gen.String()), NameIndex: v.wrap(next, uuid.NewString())}
+	for _, m := range v.head.State.Members {
+		if m.User == target {
+			m.Role = role
+		}
+		m.Wrap = v.wrap(ids[m.User], next.String())
+		r.State.Members = append(r.State.Members, m)
+	}
+	return r, next
+}
+
+// newVault creates a second vault founded by the manager, without touching v's head.
+func (v *uploadVault) newVault() string {
+	v.t.Helper()
+	gen := mustAge(v.t)
+	r, err := (vault.Record{Org: drive.DefaultOrg, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
+		State: vault.State{Generation: 1, Recipient: gen.Recipient().String(), NameIndex: v.wrap(gen, "index"),
+			Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, gen.String())}}}}).Sign(v.mgrKey)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	v.call(v.mgrA, "POST", "/api/vaults/"+r.Vault+"/records", vaultJSON(r), 200)
+	return r.Vault
+}
+
+// TestBindVaultWorkspaceConditions: a vault binds only to a workspace of its org that the
+// caller manages, with no file in any state and no vault; the vault must be fresh and the
+// caller its manager. Binding moves the quota and is audited; the workspace JSON names it.
+func TestBindVaultWorkspaceConditions(t *testing.T) {
+	v := newWorkspaceVault(t, "editor", "editor")
+	id := v.head.Vault
+	v.bind(v.ed, id, v.ws, 403)                 // a vault editor
+	v.bind(v.mgrA, id, v.ws, 403)               // a workspace editor
+	v.bind(v.mgrA, id, uuid.NewString(), 404)   // no such workspace
+	v.bind(v.mgrA, uuid.NewString(), v.ws, 404) // no such vault
+	v.call(v.mgrA, "PUT", "/api/vaults/"+id+"/workspace", []byte(`{"workspace":"x"}`), 400)
+	v.group("team-managers", "usr_upmgr", "manager")
+
+	// A trashed file is still a file.
+	ctx := t.Context()
+	f, err := v.st.Drive().Publish(ctx, "usr_upmgr", drive.File{Workspace: v.ws, Name: "old.txt"}, drive.Version{Blob: uuid.NewString(), Digest: strings.Repeat("a", 64), Size: 1}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.st.Drive().SetTrash(ctx, "usr_upmgr", f.ID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	v.bind(v.mgrA, id, v.ws, 409)
+	empty, err := v.st.Drive().CreateWorkspace(ctx, "usr_wvadmin", "Empty", 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ws = empty.ID
+	v.group("empty-managers", "usr_upmgr", "manager")
+
+	// A vault with an open upload or a version is not fresh.
+	file := uuid.NewString()
+	v.place(file)
+	body := v.seal([]byte("first"))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body))), 201)
+	v.bind(v.mgrA, id, v.ws, 409)
+	v.call(v.mgrA, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, body)
+	v.bind(v.mgrA, id, v.ws, 409)
+
+	fresh := v.newVault()
+	v.bind(v.mgrA, fresh, v.ws, 204)
+	v.bind(v.mgrA, fresh, v.ws, 409) // for good: no rebinding, even to the same workspace
+	other, err := v.st.Drive().CreateWorkspace(ctx, "usr_wvadmin", "Other", 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ws = other.ID
+	v.group("other-managers", "usr_upmgr", "manager")
+	v.bind(v.mgrA, fresh, other.ID, 409)        // one workspace per vault
+	v.bind(v.mgrA, v.newVault(), empty.ID, 409) // one vault per workspace
+
+	if got := v.count(`SELECT COUNT(*) FROM drive_vaults WHERE id=? AND workspace=?`, fresh, empty.ID); got != 1 {
+		t.Fatal("the vault's quota did not move to its workspace")
+	}
+	if got := v.count(`SELECT COUNT(*) FROM drive_events WHERE action='vault.bind_workspace' AND user_id='usr_upmgr' AND resource=?`, fresh+" workspace="+empty.ID); got != 1 {
+		t.Fatalf("binding audited %d times", got)
+	}
+	var listed []drive.Workspace
+	out := v.call(v.mgrA, "GET", "/api/drive/workspaces", nil, 200)
+	if json.Unmarshal(out.Body.Bytes(), &listed) != nil {
+		t.Fatal(out.Body)
+	}
+	for _, w := range listed {
+		if want := map[string]string{empty.ID: fresh}[w.ID]; w.Vault != want {
+			t.Errorf("workspace %s lists vault %q, want %q", w.Name, w.Vault, want)
+		}
+	}
+	if strings.Contains(out.Body.String(), `"vault":""`) {
+		t.Error("an unbound workspace carries an empty vault")
+	}
+}
+
+// TestBindVaultWorkspaceInAnotherOrgIsRefused: a workspace of another org is unknown.
+func TestBindVaultWorkspaceInAnotherOrgIsRefused(t *testing.T) {
+	v := newWorkspaceVault(t, "manager", "editor")
+	db := testdbOpen(v.uploadVault)
+	org := uuid.NewString()
+	if _, err := db.Exec(`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, org); err != nil {
+		t.Fatal(err)
+	}
+	theirs := uuid.NewString()
+	if _, err := db.Exec(`INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES(?,'Theirs',1073741824,?)`, theirs, org); err != nil {
+		t.Fatal(err)
+	}
+	v.bind(v.mgrA, v.head.Vault, theirs, 404)
+	v.bind(v.mgrA, v.head.Vault, v.ws, 204) // its own org's managed workspace binds
+}
+
+// TestBoundVaultMembershipCeiling: in a bound vault nobody joins without workspace access,
+// no record gives a vault role above the workspace role, and only a workspace manager signs.
+func TestBoundVaultMembershipCeiling(t *testing.T) {
+	w := newWorkspaceVault(t, "manager", "reader")
+	outAge := mustAge(t)
+	ok := drive.VaultKey{Recipient: outAge.Recipient().String(), Signing: mustHybrid(t).Public().Bytes()}
+	w.remove() // the fixture added usr_upzed as editor; bind with the manager alone
+	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
+	ids := map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge}
+	w.try(w.adding("usr_upzed", w.edPrint, vault.Editor, w.edAge), 403) // reader in the workspace
+	w.try(w.adding("usr_upzed", w.edPrint, vault.Manager, w.edAge), 403)
+	w.try(w.adding("usr_upzed", w.edPrint, vault.Reader, w.edAge), 200)
+	r, _ := w.reroling("usr_upzed", vault.Editor, ids)
+	w.try(r, 403)
+	w.group("team-editors", "usr_upzed", "editor")
+	r, next := w.reroling("usr_upzed", vault.Editor, ids)
+	w.try(r, 200)
+	w.gen = next
+	r, _ = w.reroling("usr_upzed", vault.Manager, ids)
+	w.try(r, 403)
+	// Someone with no workspace access at all, even with an enrolled key.
+	out := linkSigned(t, w.srv, loginAs(t, w.srv, w.st, "upout", "user"), api.DeviceOriginForTest(w.srv))
+	w.call(out, "PUT", "/api/vault-keys", vaultJSON(ok), 204)
+	w.try(w.adding("usr_upout", ok.Fingerprint(), vault.Reader, outAge), 403)
+	// A vault manager demoted to workspace editor signs no membership record.
+	w.group("team-managers", "usr_upmgr", "editor")
+	r, _ = w.reroling("usr_upzed", vault.Reader, ids)
+	w.try(r, 403)
+	w.group("team-managers", "usr_upmgr", "manager")
+	r, next = w.reroling("usr_upzed", vault.Reader, ids)
+	w.try(r, 200)
+	w.gen = next
+}
+
+// TestBoundVaultRefusesMembersWithoutAccess: a member who loses the workspace is refused every
+// ciphertext, tree and editor route at once while the records stay readable; a member whose
+// workspace role drops below editor reads but no longer writes.
+func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
+	w := newWorkspaceVault(t, "manager", "editor")
+	w.remove()
+	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
+	w.try(w.adding("usr_upzed", w.edPrint, vault.Editor, w.edAge), 200)
+	id := w.head.Vault
+	file := uuid.NewString()
+	w.place(file)
+	w.put(w.mgrA, "usr_upmgr", w.mgrKey, file, 1, w.seal([]byte("one")))
+	ed := func(method, path string, want int, headers ...string) {
+		t.Helper()
+		w.call(w.ed, method, "/api/vaults/"+id+path, nil, want, headers...)
+	}
+	check := vaultJSON(map[string]any{"checkpoint": w.cp, "edit": true})
+	reads := func(want int) {
+		t.Helper()
+		ed("GET", "/feed", want)
+		ed("GET", "/tree", want)
+		ed("GET", "/deletions", want)
+		ed("GET", "/files/"+file+"/versions/1", want)
+		ed("GET", "/workspace-members", want)
+	}
+	reads(200)
+	body := w.seal([]byte("two"))
+	rev := w.revision("usr_upzed", w.edKey, file, 2, vault.Digest(body), int64(len(body)))
+	u := w.open(w.ed, rev, 201)
+	w.call(w.ed, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
+
+	// Workspace editor to reader: reads stay, writes go.
+	w.group("team-editors", "usr_upzed", "reader")
+	reads(200)
+	w.open(w.ed, rev, 403)
+	w.post(w.ed, w.op("usr_upzed", w.edKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, uuid.NewString()), 403)
+
+	// No workspace access: everything but the records.
+	w.group("team-editors", "usr_upzed", "")
+	reads(403)
+	w.open(w.ed, rev, 403)
+	w.call(w.ed, "POST", "/api/vaults/"+id+"/check", check, 403)
+	ed("GET", "/files/"+file+"/editor", 403)
+	ed("GET", "/records", 200)
+	// The manager removes them, rotating the key.
+	w.remove()
+	ed("GET", "/records", 404)
+
+	// The workspace deleted (recoverably): even its manager is refused until it is restored.
+	if out := send(t, w.srv, "DELETE", "/api/drive/workspaces/"+w.ws, `{"confirm":"nope"}`, w.admin, ""); out.Code != 409 {
+		t.Fatalf("a bound workspace was not treated as holding items: %d %s", out.Code, out.Body)
+	}
+	if _, err := w.st.Drive().DeleteWorkspace(t.Context(), "usr_wvadmin", w.ws, "Team"); err != nil {
+		t.Fatal(err)
+	}
+	w.call(w.mgrA, "GET", "/api/vaults/"+id+"/feed", nil, 403)
+	if err := w.st.Drive().RestoreWorkspace(t.Context(), "usr_wvadmin", w.ws); err != nil {
+		t.Fatal(err)
+	}
+	w.call(w.mgrA, "GET", "/api/vaults/"+id+"/feed", nil, 200)
+}
+
+// TestVaultWorkspaceMembers: the entitled accounts of the bound workspace, groups expanded,
+// with workspace roles; an unbound vault has none (404), a non-member gets nothing.
+func TestVaultWorkspaceMembers(t *testing.T) {
+	w := newWorkspaceVault(t, "manager", "editor")
+	id := w.head.Vault
+	w.call(w.mgrA, "GET", "/api/vaults/"+id+"/workspace-members", nil, 404)
+	loginAs(t, w.srv, w.st, "upthird", "user")
+	loginAs(t, w.srv, w.st, "upgone", "user")
+	if err := w.st.Groups().ReplaceGroup(t.Context(), &store.Group{ID: "team-readers", DisplayName: "Readers", Members: []string{"usr_upthird", "usr_upzed", "usr_upgone"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.st.Drive().Grant(t.Context(), "usr_wvadmin", w.ws, "team-readers", "reader"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testdbOpen(w.uploadVault).Exec(`UPDATE users SET status='disabled' WHERE id='usr_upgone'`); err != nil {
+		t.Fatal(err)
+	}
+	w.bind(w.mgrA, id, w.ws, 204)
+	var got struct {
+		Workspace string                  `json:"workspace"`
+		Members   []drive.WorkspaceMember `json:"members"`
+	}
+	if err := json.Unmarshal(w.call(w.ed, "GET", "/api/vaults/"+id+"/workspace-members", nil, 200).Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []drive.WorkspaceMember{{User: "usr_upmgr", Name: "upmgr", Role: "manager"}, {User: "usr_upthird", Name: "upthird", Role: "reader"}, {User: "usr_upzed", Name: "upzed", Role: "editor"}}
+	if got.Workspace != w.ws || !slices.Equal(got.Members, want) {
+		t.Fatalf("members %+v, want %+v in %s", got, want, w.ws)
+	}
+	third := linkSigned(t, w.srv, loginAsExisting(t, w.srv, "upthird"), api.DeviceOriginForTest(w.srv))
+	w.call(third, "GET", "/api/vaults/"+id+"/workspace-members", nil, 404) // not a vault member
+}
+
+// TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
+// "This workspace is end-to-end encrypted"; the vault's ciphertext still goes in.
+func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
+	w := newWorkspaceVault(t, "manager", "editor")
+	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
+	mgr := loginAsExisting(t, w.srv, "upmgr")
+	personal := send(t, w.srv, "POST", "/api/drive/personal-workspace", `{}`, mgr, "")
+	var mine struct{ ID, Vault string }
+	if personal.Code != 200 || json.Unmarshal(personal.Body.Bytes(), &mine) != nil || mine.Vault != "" {
+		t.Fatalf("personal workspace: %d %s", personal.Code, personal.Body)
+	}
+	up := send(t, w.srv, "POST", "/api/drive/workspaces/"+mine.ID+"/uploads?name=a.txt&revision=0", "plain", mgr, "")
+	var file struct{ ID string }
+	if up.Code != 201 || json.Unmarshal(up.Body.Bytes(), &file) != nil {
+		t.Fatalf("upload to My files: %d %s", up.Code, up.Body)
+	}
+	base := "/api/drive/workspaces/" + w.ws
+	loc, _ := json.Marshal(map[string]any{"revision": 1, "workspace": w.ws, "parent": "", "name": "a.txt"})
+	to, _ := json.Marshal(map[string]any{"workspace": w.ws, "parent": "", "name": "a.txt"})
+	for _, c := range []struct{ method, path, body string }{
+		{"POST", base + "/uploads?name=b.txt&revision=0", "plain"},
+		{"POST", base + "/upload-sessions", `{"name":"big.bin","size":5}`},
+		{"POST", base + "/upload-sessions", `{"name":"empty.bin","size":0}`},
+		{"POST", base + "/documents", `{"name":"Board","kind":"whiteboard"}`},
+		{"POST", "/api/drive/files/" + file.ID + "/copy", string(to)},
+		{"PUT", "/api/drive/files/" + file.ID + "/location", string(loc)},
+	} {
+		out := send(t, w.srv, c.method, c.path, c.body, mgr, "")
+		if out.Code != 409 || !strings.Contains(out.Body.String(), "This workspace is end-to-end encrypted") {
+			t.Errorf("%s %s: %d %s", c.method, c.path, out.Code, out.Body)
+		}
+	}
+	if n := w.count(`SELECT COUNT(*) FROM drive_files WHERE workspace=?`, w.ws); n != 0 {
+		t.Fatalf("%d plaintext files reached the bound workspace", n)
+	}
+	file2 := uuid.NewString()
+	w.place(file2)
+	w.put(w.mgrA, "usr_upmgr", w.mgrKey, file2, 1, w.seal([]byte("ciphertext still fits")))
+}
+
+// testdbOpen is the fixture's database.
+func testdbOpen(v *uploadVault) *sql.DB { return testdb.Open(v.t, v.cfg.Database) }
+
+// loginAsExisting signs an existing account in with loginAs's password.
+func loginAsExisting(t *testing.T, srv *api.Server, username string) *http.Cookie {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": username, "password": "SuperSecretPass123!"})
+	req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	w := serve(srv, req)
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			return c
+		}
+	}
+	t.Fatalf("login %s: %d %s", username, w.Code, w.Body)
+	return nil
+}
+
+// vaultWebServer has both vault keys and a witness relay, with the app's own origin as the
+// vault browser origin.
+func vaultWebServer(t *testing.T, witness string) (*api.Server, store.Store, *config.Config) {
+	t.Helper()
+	_, st, cfg := setupTestServer(t)
+	cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), WitnessURL: witness}
+	return api.NewServer(cfg, st), st, cfg
+}
+
+// linkBrowser links a vault-browser device through the PKCE approval from origin.
+func linkBrowser(t *testing.T, srv *api.Server, user *http.Cookie, origin string) *signer {
+	t.Helper()
+	digest := sha256.Sum256([]byte(linkVerifier))
+	data, _ := json.Marshal(map[string]string{"redirect": origin + "/", "state": "s", "name": "Browser", "platform": "vault-browser",
+		"challenge": base64.RawURLEncoding.EncodeToString(digest[:])})
+	out := send(t, srv, "POST", "/api/devices/approve", string(data), user, "")
+	var approval struct{ Redirect string }
+	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &approval) != nil {
+		t.Fatalf("approval: %d %s", out.Code, out.Body)
+	}
+	callback, _ := url.Parse(approval.Redirect)
+	if !strings.HasPrefix(approval.Redirect, origin+"/?") {
+		t.Fatalf("approval redirect %q", approval.Redirect)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	spki, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	form := url.Values{"code": {callback.Query().Get("code")}, "verifier": {linkVerifier}, "publicKey": {base64.StdEncoding.EncodeToString(spki)}}
+	r := httptest.NewRequest("POST", "/api/vault-browser/token", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", origin)
+	out = serve(srv, r)
+	var got struct{ Token string }
+	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &got) != nil {
+		t.Fatalf("browser token: %d %s", out.Code, out.Body)
+	}
+	return &signer{key: key, token: got.Token, origin: api.DeviceOriginForTest(srv), now: time.Now}
+}
+
+// TestAppOriginIsTheVaultBrowser: with both vault keys and no staging origin, the app's own
+// origin links a vault-browser device, which signs vault and recovery requests from that
+// origin only; a native device is refused from it, and cookie routes keep their CSRF check.
+func TestAppOriginIsTheVaultBrowser(t *testing.T) {
+	srv, st, cfg := vaultWebServer(t, "")
+	app := api.DeviceOriginForTest(srv)
+	user := loginAs(t, srv, st, "webvault", "user")
+	data, _ := json.Marshal(map[string]string{"redirect": evilOrigin + "/", "state": "s", "platform": "vault-browser", "challenge": strings.Repeat("A", 43)})
+	if out := send(t, srv, "POST", "/api/devices/approve", string(data), user, ""); out.Code != 400 {
+		t.Fatalf("a foreign callback was approved: %d", out.Code)
+	}
+	browser := linkBrowser(t, srv, user, app)
+	native := linkSigned(t, srv, user, app)
+	const keys = "/api/vault-keys/usr_webvault"
+	for _, c := range []struct {
+		who     *signer
+		path    string
+		headers []string
+		code    int
+	}{
+		{browser, keys, []string{"Origin", app}, 404},
+		{browser, keys, []string{"Sec-Fetch-Site", "same-origin"}, 404}, // a same-origin GET sends no Origin
+		{browser, keys, nil, 401},
+		{browser, keys, []string{"Origin", evilOrigin}, 401},
+		{browser, keys, []string{"Origin", evilOrigin, "Sec-Fetch-Site", "same-origin"}, 401},
+		{browser, keys, []string{"Sec-Fetch-Site", "cross-site"}, 401},
+		{browser, "/api/drive/workspaces", []string{"Origin", app}, 401},
+		{browser, "/api/vault-recovery", []string{"Origin", app}, 404},
+		{browser, "/api/vault-recovery", []string{"Origin", evilOrigin}, 401},
+		{browser, "/api/vault-recovery/usr_webvault/records?key=" + strings.Repeat("a", 64), []string{"Origin", "null"}, 401},
+		{native, keys, []string{"Origin", app}, 401},
+		{native, "/api/vault-recovery", []string{"Origin", app}, 401},
+		{native, "/api/vault-recovery", nil, 404},
+	} {
+		if out := serve(srv, c.who.request("GET", c.path, nil, c.headers...)); out.Code != c.code {
+			t.Errorf("%s %v: %d, want %d", c.path, c.headers, out.Code, c.code)
+		}
+	}
+	// Same origin never bypasses CSRF on a cookie route; the vault branch is for signed devices.
+	for _, path := range []string{"/api/devices/approve", "/api/drive/personal-workspace", "/api/vault/config"} {
+		r := httptest.NewRequest("POST", path, strings.NewReader("{}"))
+		r.Header.Set("Origin", app)
+		r.Header.Set("Content-Type", "application/json")
+		r.AddCookie(user)
+		if out := serve(srv, r); out.Code != 403 || !strings.Contains(out.Body.String(), "CSRF") {
+			t.Errorf("POST %s from the app without a CSRF token: %d %s", path, out.Code, out.Body)
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/vault-recovery", strings.NewReader("{}"))
+	r.Header.Set("Origin", app)
+	r.AddCookie(user)
+	if out := serve(srv, r); out.Code != 401 {
+		t.Errorf("a session cookie reached recovery: %d", out.Code)
+	}
+	_ = cfg
+}
+
+// TestVaultWebConfig: the signed-in app learns whether the web vault is on, the witness key and
+// its origin; the Steward is always off.
+func TestVaultWebConfig(t *testing.T) {
+	get := func(srv *api.Server, user *http.Cookie) map[string]any {
+		t.Helper()
+		out := send(t, srv, "GET", "/api/vault/config", "", user, "")
+		var got map[string]any
+		if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &got) != nil {
+			t.Fatalf("config: %d %s", out.Code, out.Body)
+		}
+		return got
+	}
+	srv, st, cfg := setupTestServer(t)
+	if out := send(t, srv, "GET", "/api/vault/config", "", nil, ""); out.Code != 401 {
+		t.Fatalf("anonymous config: %d", out.Code)
+	}
+	user := loginAs(t, srv, st, "cfgweb", "user")
+	app := api.DeviceOriginForTest(srv)
+	if got := get(srv, user); got["enabled"] != false || got["steward"] != false || got["origin"] != app || got["witness_key"] != "" {
+		t.Fatalf("no vault keys: %v", got)
+	}
+	witness := vaultSigningKey(t)
+	cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: witness.Public()}
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["enabled"] != false {
+		t.Fatalf("no witness URL: %v", got)
+	}
+	cfg.Vault.WitnessURL = "https://witness.example.test"
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["enabled"] != true || got["witness_key"] != base64.StdEncoding.EncodeToString(witness.Public().Bytes()) || got["steward"] != false {
+		t.Fatalf("web vault: %v", got)
+	}
+	cfg.Vault.BrowserOrigin = "https://editor.example.test"
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["enabled"] != false {
+		t.Fatalf("staging origin: the app origin is not the vault origin, yet %v", got)
+	}
+}
+
+// TestVaultWitnessRelay: only signed vault devices reach the witness, by a strict log ID, with
+// the body and Content-Type alone, bounded both ways, no redirects and a timeout.
+func TestVaultWitnessRelay(t *testing.T) {
+	var mu sync.Mutex
+	var seen []*http.Request
+	var bodies []string
+	reply, status, redirected := `{"checkpoint":1}`, 200, false
+	witness := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen, bodies = append(seen, r), append(bodies, string(data))
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/elsewhere":
+			redirected = true
+		case strings.HasSuffix(r.URL.Path, strings.Repeat("e", 64)):
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+			return
+		case strings.HasSuffix(r.URL.Path, strings.Repeat("f", 64)):
+			time.Sleep(300 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Set-Cookie", "witness=1")
+		w.Header().Set("X-Witness", "1")
+		w.WriteHeader(status)
+		io.WriteString(w, reply)
+	}))
+	defer witness.Close()
+	srv, st, _ := vaultWebServer(t, witness.URL)
+	user := loginAs(t, srv, st, "relay", "user")
+	app := api.DeviceOriginForTest(srv)
+	browser := linkBrowser(t, srv, user, app)
+	native := linkSigned(t, srv, user, app)
+	log := strings.Repeat("ab", 32)
+	call := func(d *signer, method, l string, body []byte, headers ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		if d == nil {
+			r := httptest.NewRequest(method, "/api/vault-witness/"+l, strings.NewReader(string(body)))
+			r.AddCookie(user)
+			return serve(srv, r)
+		}
+		return serve(srv, d.request(method, "/api/vault-witness/"+l, body, headers...))
+	}
+
+	out := call(browser, "GET", log, nil, "Origin", app, "Cookie", "ky_session=x")
+	if out.Code != 200 || out.Body.String() != reply || out.Header().Get("Content-Type") != "application/json" ||
+		out.Header().Get("Set-Cookie") != "" || out.Header().Get("X-Witness") != "" {
+		t.Fatalf("relayed read: %d %q %v", out.Code, out.Body, out.Header())
+	}
+	out = call(native, "POST", log, []byte(`[{"r":1}]`), "Content-Type", "application/json", "X-Extra", "1")
+	if out.Code != 200 {
+		t.Fatalf("relayed advance: %d %s", out.Code, out.Body)
+	}
+	mu.Lock()
+	for i, r := range seen {
+		if r.URL.Path != "/v1/logs/"+log || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" ||
+			r.Header.Get("Origin") != "" || r.Header.Get("KyDrive-Signature") != "" || r.Header.Get("X-Extra") != "" {
+			t.Errorf("witness request %d: %s %v", i, r.URL.Path, r.Header)
+		}
+	}
+	if len(seen) != 2 || seen[1].Method != "POST" || seen[1].Header.Get("Content-Type") != "application/json" || bodies[1] != `[{"r":1}]` {
+		t.Fatalf("witness saw %d requests, last %v %q", len(seen), seen[len(seen)-1].Header, bodies[len(bodies)-1])
+	}
+	seen = nil
+	mu.Unlock()
+
+	status = 409
+	if out := call(native, "GET", log, nil); out.Code != 409 || out.Body.String() != reply {
+		t.Fatalf("witness refusal not relayed: %d", out.Code)
+	}
+	status = 200
+	for _, bad := range []string{strings.ToUpper(log), log[:63], log + "a", "..", strings.Repeat("g", 64), "%2e%2e%2f" + log[:55]} {
+		if out := call(native, "GET", bad, nil); out.Code/100 == 2 {
+			t.Errorf("log %q: %d", bad, out.Code)
+		}
+	}
+	for _, refused := range []*httptest.ResponseRecorder{
+		call(nil, "GET", log, nil),
+		call(browser, "GET", log, nil, "Origin", evilOrigin),
+		call(native, "GET", log, nil, "Origin", app),
+	} {
+		if refused.Code != 401 {
+			t.Errorf("an unsigned or foreign caller reached the witness: %d", refused.Code)
+		}
+	}
+	if out := call(native, "POST", log, []byte(strings.Repeat("x", 1<<20+1))); out.Code != 413 {
+		t.Errorf("an oversized advance: %d", out.Code)
+	}
+	reply = strings.Repeat("y", 1<<20+1)
+	if out := call(native, "GET", log, nil); out.Code != 502 {
+		t.Errorf("an oversized witness answer: %d", out.Code)
+	}
+	reply = `{}`
+	if out := call(native, "GET", strings.Repeat("e", 64), nil); out.Code != 502 || redirected {
+		t.Errorf("a redirect was followed: %d %v", out.Code, redirected)
+	}
+	defer api.SetWitnessTimeoutForTest(100 * time.Millisecond)()
+	if out := call(native, "GET", strings.Repeat("f", 64), nil); out.Code != 502 {
+		t.Errorf("a slow witness: %d", out.Code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, r := range seen {
+		if !validLogPath(r.URL.Path) {
+			t.Errorf("an invalid log reached the witness: %s", r.URL.Path)
+		}
+	}
+
+	// Without a witness URL there is no relay.
+	srv2, st2, _ := vaultWebServer(t, "")
+	d := linkSigned(t, srv2, loginAs(t, srv2, st2, "norelay", "user"), api.DeviceOriginForTest(srv2))
+	if out := serve(srv2, d.request("GET", "/api/vault-witness/"+log, nil)); out.Code != 404 {
+		t.Errorf("relay without a witness: %d", out.Code)
+	}
+}
+
+func validLogPath(p string) bool {
+	l, ok := strings.CutPrefix(p, "/v1/logs/")
+	return ok && len(l) == 64 && strings.Trim(l, "0123456789abcdef") == ""
+}
