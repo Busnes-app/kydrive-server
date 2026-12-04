@@ -95,8 +95,8 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace stri
 			return err
 		}
 		var used bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspace_vaults WHERE org_id=?1 AND (workspace=?2 OR vault_id=?3))
- OR EXISTS(SELECT 1 FROM drive_files WHERE workspace=?2)
+		// One vault per workspace and one workspace per vault: the table's keys refuse a second.
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_files WHERE workspace=?2)
  OR EXISTS(SELECT 1 FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?3)
  OR EXISTS(SELECT 1 FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?3)
  OR EXISTS(SELECT 1 FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?3)`, org, workspace, id).Scan(&used); err != nil {

@@ -137,7 +137,9 @@ func (v *uploadVault) newVault() string {
 func TestBindVaultWorkspaceConditions(t *testing.T) {
 	v := newWorkspaceVault(t, "editor", "editor")
 	id := v.head.Vault
-	v.bind(v.ed, id, v.ws, 403)                 // a vault editor
+	v.group("team-editors", "usr_upzed", "manager")
+	v.bind(v.ed, id, v.ws, 403) // a vault editor who manages the workspace
+	v.group("team-editors", "usr_upzed", "editor")
 	v.bind(v.mgrA, id, v.ws, 403)               // a workspace editor
 	v.bind(v.mgrA, id, uuid.NewString(), 404)   // no such workspace
 	v.bind(v.mgrA, uuid.NewString(), v.ws, 404) // no such vault
@@ -284,6 +286,20 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	rev := w.revision("usr_upzed", w.edKey, file, 2, vault.Digest(body), int64(len(body)))
 	u := w.open(w.ed, rev, 201)
 	w.call(w.ed, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
+	// An editor session the member opened before losing access.
+	doc := vaultDocFixture{srv: w.srv, owner: w.mgrA, key: w.mgrKey, identity: w.gen, cp: w.cp,
+		doc: vault.Document{Org: drive.DefaultOrg, Vault: id, File: file, Generation: w.head.State.Generation, Head: w.cp.Head, Signer: "usr_upmgr"}}
+	room := strings.Repeat("0b", 16)
+	if _, out, err := doc.bind(1, []string{room}, []vault.EditorGrant{
+		{User: "usr_upmgr", Role: vault.Manager, Wrapped: w.wrap(w.mgrAge, "capability")},
+		{User: "usr_upzed", Role: vault.Editor, Wrapped: w.wrap(w.edAge, "capability")},
+	}); err != nil || out.Code != 204 {
+		t.Fatalf("editor binding: %v %v", out, err)
+	}
+	lease, code := doc.lease(w.ed, false)
+	if code != 200 || vaultRelayFixtureCheck(w.srv, lease, room, false) != 204 {
+		t.Fatalf("editor lease %d", code)
+	}
 
 	// Workspace editor to reader: reads stay, writes go.
 	w.group("team-editors", "usr_upzed", "reader")
@@ -296,6 +312,12 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	reads(403)
 	w.open(w.ed, rev, 403)
 	w.call(w.ed, "POST", "/api/vaults/"+id+"/check", check, 403)
+	if code := vaultRelayFixtureCheck(w.srv, lease, room, false); code != 403 {
+		t.Errorf("an editor session outlived workspace access: %d", code)
+	}
+	if _, code := doc.lease(w.ed, false); code != 403 {
+		t.Errorf("an editor session opened without workspace access: %d", code)
+	}
 	ed("GET", "/files/"+file+"/editor", 403)
 	ed("GET", "/records", 200)
 	// The manager removes them, rotating the key.
