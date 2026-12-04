@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -95,11 +96,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		var request struct {
 			Origin, Method, Path string
 			Body                 []byte
+			Headers              map[string]string
 		}
 		if err := json.Unmarshal(input, &request); err != nil {
 			return nil, err
 		}
-		return b.requestHeaders(request.Origin, request.Method, request.Path, request.Body)
+		return b.requestHeaders(request.Origin, request.Method, request.Path, request.Body, request.Headers)
 	case "createKey":
 		var passphrase string
 		if err := json.Unmarshal(input, &passphrase); err != nil {
@@ -331,7 +333,29 @@ func validAccount(a account) bool {
 	return strings.HasPrefix(a.Token, "kyd_") && vault.ValidUserID(a.User) && vault.ID(a.Org)
 }
 
-func (b *browser) requestHeaders(origin, method, requestURI string, body []byte) (map[string]string, error) {
+// signedHeaders mirrors internal/api devicesig.go: the headers a handler acts on, in signing order.
+var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
+
+// headerDigest is the hex SHA-256 of "name:value\n" for each signed header sent, in order.
+func headerDigest(headers map[string]string) (string, error) {
+	lower := make(map[string]string, len(headers))
+	for name, value := range headers {
+		name = strings.ToLower(name)
+		if _, dup := lower[name]; dup || !slices.Contains(signedHeaders, name) {
+			return "", errors.New("Invalid signed request header")
+		}
+		lower[name] = value
+	}
+	sum := sha256.New()
+	for _, name := range signedHeaders {
+		if value, ok := lower[name]; ok {
+			io.WriteString(sum, name+":"+value+"\n")
+		}
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+func (b *browser) requestHeaders(origin, method, requestURI string, body []byte, headers map[string]string) (map[string]string, error) {
 	if b.device == nil || !validAccount(b.account) {
 		return nil, errors.New("Link this browser first")
 	}
@@ -343,9 +367,11 @@ func (b *browser) requestHeaders(origin, method, requestURI string, body []byte)
 	encodedNonce := base64.RawURLEncoding.EncodeToString(nonce)
 	digest := vault.Digest(body)
 	// The wire format signs the entire request URI, including any query, as sent.
-	// Vault requests do not use any headers from the device signing list.
-	headerDigest := vault.Digest(nil)
-	message := strings.Join([]string{"kydrive-request-v1", origin, method, requestURI, date, encodedNonce, headerDigest, digest}, "|")
+	signedDigest, err := headerDigest(headers)
+	if err != nil {
+		return nil, err
+	}
+	message := strings.Join([]string{"kydrive-request-v1", origin, method, requestURI, date, encodedNonce, signedDigest, digest}, "|")
 	signed := sha256.Sum256([]byte(message))
 	signature, err := ecdsa.SignASN1(rand.Reader, b.device, signed[:])
 	if err != nil {
