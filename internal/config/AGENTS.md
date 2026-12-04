@@ -46,6 +46,13 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   configured, in the `-tags kye2e` test build only (`vaultBrowserBuild` in the gate files);
   release builds refuse it with `KYDRIVE_VAULT_BROWSER_ORIGIN is not available in this release`
   (`vault_browser_test.go`). It takes one HTTPS origin separate from `KY_APP_URL`. Development admits loopback HTTP.
+- `KYDRIVE_VAULT_WITNESS_URL` (needs both vault keys) is the witness's origin for the web vault
+  relay: HTTPS, loopback HTTP only in development, no path, query or credentials
+  (`httpsOrigin`, shared with the browser origin; `TestVaultWitnessURL`). It joins the replica
+  fingerprint only when set, so existing records stay unchanged.
+- `KYDRIVE_KEY_STEWARD` is unset or `off`. Any other value refuses startup ("the Enterprise Key
+  Steward is not built"): a Steward-dependent configuration never runs without it
+  (`TestKeyStewardRefusesToStart`).
   Startup refuses the same key in both roles. Replica checks fingerprint the two public keys.
 
 ## Verification
