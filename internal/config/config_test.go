@@ -12,6 +12,7 @@ import (
 )
 
 func TestConfigLoadDefaults(t *testing.T) {
+	config.SingleTenantOnly(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
@@ -33,6 +34,7 @@ func TestConfigLoadDefaults(t *testing.T) {
 }
 
 func TestConfigLoadFromEnvOverrides(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_PORT", "9090")
 	t.Setenv("KY_DB_DRIVER", "postgres")
@@ -63,6 +65,7 @@ func TestConfigLoadFromEnvOverrides(t *testing.T) {
 }
 
 func TestEncryptionKeyPersistsAcrossLoads(t *testing.T) {
+	config.SingleTenantOnly(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_ENCRYPTION_KEY", "")
 	a, err := config.LoadFromEnv()
@@ -114,6 +117,7 @@ func TestEncryptionKeyFromEnvMustBe32Bytes(t *testing.T) {
 }
 
 func TestDepositIntervalFromEnv(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	for _, tc := range []struct {
 		in   string
@@ -142,6 +146,7 @@ func TestDepositIntervalFromEnv(t *testing.T) {
 }
 
 func TestBackupConfigFromEnv(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_BACKUP_DIR", "/tmp/x")
 	t.Setenv("KY_BACKUP_KEEP", "3")
@@ -156,6 +161,7 @@ func TestBackupConfigFromEnv(t *testing.T) {
 }
 
 func TestBackupKeepBelowOneIsRefused(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KY_BACKUP_KEEP", "0")
 	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_BACKUP_KEEP") {
@@ -165,6 +171,7 @@ func TestBackupKeepBelowOneIsRefused(t *testing.T) {
 
 // The operator line is false on a self-hosted install, so only an explicit setting turns it on.
 func TestOperatedByBusnesDefaultsOff(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	cfg, err := config.LoadFromEnv()
 	if err != nil || cfg.Server.OperatedByBusnes {
@@ -184,6 +191,7 @@ func TestOperatedByBusnesDefaultsOff(t *testing.T) {
 }
 
 func TestUnparseableValuesAreRefusedByName(t *testing.T) {
+	config.HostedBase(t)
 	for _, tc := range []struct{ key, value string }{
 		{"KY_PORT", "80a"},
 		{"KY_DB_MAX_OPEN_CONNS", "many"},
@@ -209,6 +217,7 @@ func TestUnparseableValuesAreRefusedByName(t *testing.T) {
 }
 
 func TestEnvironmentMustBeKnown(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	for _, env := range []string{"prod", "Production", "staging"} {
 		t.Setenv("KY_ENV", env)
@@ -219,6 +228,7 @@ func TestEnvironmentMustBeKnown(t *testing.T) {
 }
 
 func TestExamplePlaceholdersRefuseToStart(t *testing.T) {
+	config.HostedBase(t)
 	for _, key := range []string{"KY_SESSION_SECRET", "KY_KYSIGNON_SECRET", "KY_SCIM_TOKEN", "KY_ADMIN_PASSWORD"} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv("KY_DATA_DIR", t.TempDir())
@@ -231,6 +241,7 @@ func TestExamplePlaceholdersRefuseToStart(t *testing.T) {
 }
 
 func TestUnreadableDrillDirectoryFailsStartup(t *testing.T) {
+	config.HostedBase(t)
 	dir := t.TempDir()
 	t.Setenv("KY_DATA_DIR", dir)
 	if err := os.WriteFile(filepath.Join(dir, "drill"), []byte("not a directory"), 0o600); err != nil {
@@ -242,6 +253,7 @@ func TestUnreadableDrillDirectoryFailsStartup(t *testing.T) {
 }
 
 func TestDrillAndCollectSettings(t *testing.T) {
+	config.SingleTenantOnly(t)
 	data := t.TempDir()
 	t.Setenv("KY_DATA_DIR", data)
 	cfg, err := config.LoadFromEnv()
@@ -282,6 +294,7 @@ func TestDrillAndCollectSettings(t *testing.T) {
 
 // Operator commands on an existing deployment never mint a key or a database.
 func TestLoadExistingRefusesAMissingDeployment(t *testing.T) {
+	config.SingleTenantOnly(t)
 	data := t.TempDir()
 	t.Setenv("KY_DATA_DIR", data)
 	key := filepath.Join(data, "encryption.key")
@@ -307,6 +320,7 @@ func TestLoadExistingRefusesAMissingDeployment(t *testing.T) {
 }
 
 func TestDriveSizeLimits(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	cfg, err := config.LoadFromEnv()
 	if err != nil || cfg.Drive.MaxFileSize != 10<<30 {
@@ -325,6 +339,7 @@ func TestDriveSizeLimits(t *testing.T) {
 }
 
 func TestRateLimitExemptNetworksAreValidatedAtStartup(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	if cfg, err := config.LoadFromEnv(); err != nil || cfg.Security.RateLimitExemptNetworks != "" {
 		t.Fatalf("default: cfg=%+v err=%v", cfg, err)
@@ -347,6 +362,7 @@ func TestRateLimitExemptNetworksAreValidatedAtStartup(t *testing.T) {
 
 // Multi-tenant mode is refused until it is built; anything else but single is a typo.
 func TestTenancyMode(t *testing.T) {
+	config.SingleTenantOnly(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	for _, ok := range []string{"", "single"} {
 		t.Setenv("KYDRIVE_TENANCY", ok)
@@ -363,7 +379,9 @@ func TestTenancyMode(t *testing.T) {
 }
 
 func TestSessionSecretFile(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
+	t.Setenv("KY_SESSION_SECRET", "")
 	secret := strings.Repeat("s", 40)
 	file := filepath.Join(t.TempDir(), "session_secret")
 	if err := os.WriteFile(file, []byte(secret+"\n"), 0o600); err != nil {

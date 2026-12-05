@@ -15,6 +15,7 @@ import (
 
 // TestVaultGatewayKey: the gateway key needs the vault keys and a 32-byte Ed25519 key.
 func TestVaultGatewayKey(t *testing.T) {
+	config.HostedBase(t)
 	seeds := make([]byte, hybridsig.SeedBytes+ed25519.SeedSize)
 	rand.Read(seeds)
 	file := filepath.Join(t.TempDir(), "publisher.key")

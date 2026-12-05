@@ -132,6 +132,9 @@ func closedHTTPSOrigin(t *testing.T) string {
 
 func pinServer(t *testing.T, appURL string) *Server {
 	t.Helper()
+	if config.HostedBuild() {
+		t.Skip("single-tenant behaviour: the hosted build refuses single mode")
+	}
 	dir := t.TempDir()
 	t.Setenv("KY_DATA_DIR", dir)
 	t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", "")

@@ -59,6 +59,36 @@ type multiAPI struct {
 	ids     map[string]map[string]string // org -> kind -> ID
 }
 
+// loadMultiConfig loads the environment's configuration for a multi-tenant test server. The
+// hosted build loads only a valid hosted environment, so there it sets one and then resets what
+// that adds (production, the Krotri issuer, SCIM off, object storage): both builds test the same
+// server, and the hosted startup checks are tested in internal/config.
+func loadMultiConfig(t *testing.T) *config.Config {
+	t.Helper()
+	if !config.HostedBuild() {
+		cfg, _ := config.LoadFromEnv()
+		return cfg
+	}
+	identity := filepath.Join(t.TempDir(), "identity.key")
+	if err := os.WriteFile(identity, []byte(strings.Repeat("34", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"KYDRIVE_TENANCY": "multi", "KY_ENV": "production", "KY_KYSIGNON_ISSUER": "https://id.krotri.app",
+		"KY_ENCRYPTION_KEY": strings.Repeat("12", 32), "KYDRIVE_IDENTITY_KEY_FILE": identity, "KY_SESSION_SECRET": strings.Repeat("s", 32),
+		"KY_DB_DRIVER": "postgres", "KY_DB_DSN": "postgres://drive:pw@db/drive", "KY_CELLS": "e2e-1", "KYDRIVE_STAFF_ORG": testStaffOrg,
+		"KYDRIVE_S3_ENDPOINT": "https://objects.e2e.test", "KYDRIVE_S3_BUCKET": "drive-e2e", "KYDRIVE_S3_ACCESS_KEY": "e2e", "KYDRIVE_S3_SECRET_KEY": "e2e-secret"} {
+		t.Setenv(k, v)
+	}
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Server.Environment, cfg.Security.CookieSecure = "development", false
+	cfg.SSO.KySignOnIssuer, cfg.SCIM.Enabled = "", true
+	cfg.ObjectStorage = config.ObjectStorageConfig{}
+	return cfg
+}
+
 func setupEmptyMultiServer(t *testing.T, cells ...string) *multiAPI {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "drive-api-")
@@ -67,7 +97,7 @@ func setupEmptyMultiServer(t *testing.T, cells ...string) *multiAPI {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("KY_DATA_DIR", dir)
-	cfg, _ := config.LoadFromEnv()
+	cfg := loadMultiConfig(t)
 	db := testdb.Config(t)
 	db.DataDir = cfg.Database.DataDir
 	db.Tenancy, db.StaffOrg = drive.TenancyMulti, testStaffOrg

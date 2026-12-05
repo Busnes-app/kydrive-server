@@ -15,8 +15,9 @@ import (
 // F13: the staging vault browser origin opens only in the test build; a release build refuses
 // it even with both vault keys configured.
 func TestVaultBrowserOriginOnlyInTestBuild(t *testing.T) {
-	if vaultBrowserBuild != taggedBuild {
-		t.Fatalf("vaultBrowserBuild = %v, want %v", vaultBrowserBuild, taggedBuild)
+	HostedBase(t)
+	if want := taggedBuild && !hostedBuild; vaultBrowserBuild != want { // the hosted build keeps it shut
+		t.Fatalf("vaultBrowserBuild = %v, want %v", vaultBrowserBuild, want)
 	}
 	dir := t.TempDir()
 	seeds := bytes.Repeat([]byte{1}, hybridsig.SeedBytes+ed25519.SeedSize)

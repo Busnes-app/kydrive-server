@@ -9,6 +9,7 @@ import (
 )
 
 func TestInstallerRefusesToEnableOperatorDisabledSSO(t *testing.T) {
+	SingleTenantOnly(t)
 	dir := t.TempDir()
 	secret, token := filepath.Join(dir, "client"), filepath.Join(dir, "scim")
 	for _, f := range []string{secret, token} {
