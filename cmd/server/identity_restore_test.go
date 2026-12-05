@@ -18,6 +18,7 @@ import (
 // A restore keeps the TLS pin identity key, so devices re-linked afterwards verify the same
 // key and a statement signed by the restored server still verifies with the old public half.
 func TestRestoreKeepsTheIdentityKey(t *testing.T) {
+	singleTenantOnly(t)
 	ctx := context.Background()
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", "")
@@ -63,5 +64,14 @@ func TestRestoreKeepsTheIdentityKey(t *testing.T) {
 	}
 	if !bytes.Equal(restored.Security.IdentityKey, cfg.Security.IdentityKey) {
 		t.Fatal("the restored server has a different identity key; every device would need to re-link")
+	}
+}
+
+// singleTenantOnly skips, in the hosted build, a test of a single-tenant install: that build
+// refuses single mode before anything else.
+func singleTenantOnly(t *testing.T) {
+	t.Helper()
+	if config.HostedBuild() {
+		t.Skip("single-tenant behaviour: the hosted build refuses single mode")
 	}
 }

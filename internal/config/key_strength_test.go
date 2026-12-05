@@ -11,6 +11,7 @@ import (
 )
 
 func TestSigningSecretFloorsPreserveEncryptionKey(t *testing.T) {
+	config.SingleTenantOnly(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	cfg, err := config.LoadFromEnv()
 	if err != nil {

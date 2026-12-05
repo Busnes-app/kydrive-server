@@ -7,6 +7,7 @@ import (
 )
 
 func TestIdentityKeyIsCreatedOnceAndKept(t *testing.T) {
+	SingleTenantOnly(t)
 	dir := t.TempDir()
 	t.Setenv("KY_DATA_DIR", dir)
 	t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", "")
@@ -34,6 +35,7 @@ func TestIdentityKeyIsCreatedOnceAndKept(t *testing.T) {
 }
 
 func TestIdentityKeyFileOverride(t *testing.T) {
+	SingleTenantOnly(t)
 	dir := t.TempDir()
 	path := filepath.Join(t.TempDir(), "id.key")
 	t.Setenv("KY_DATA_DIR", dir)
@@ -55,6 +57,7 @@ func TestIdentityKeyFileOverride(t *testing.T) {
 
 // Operator commands never mint the key: one no device has learned need not exist.
 func TestLoadExistingDoesNotCreateTheIdentityKey(t *testing.T) {
+	SingleTenantOnly(t)
 	dir := t.TempDir()
 	t.Setenv("KY_DATA_DIR", dir)
 	t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", "")
@@ -95,8 +98,11 @@ func TestIdentityKeyWrongLengthIsRefused(t *testing.T) {
 }
 
 func TestTLSCertFileMustBeAbsolute(t *testing.T) {
+	HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
-	t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", "")
+	if !hostedBuild { // multi mode needs the key file HostedBase set
+		t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", "")
+	}
 	t.Setenv("KYDRIVE_TLS_CERT_FILE", "certs/fullchain.pem")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("a relative KYDRIVE_TLS_CERT_FILE was accepted")

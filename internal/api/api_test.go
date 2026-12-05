@@ -34,8 +34,18 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 )
 
+// singleTenantOnly skips, in the hosted build, a test of a single-tenant server: that build
+// refuses single mode before anything else.
+func singleTenantOnly(t *testing.T) {
+	t.Helper()
+	if config.HostedBuild() {
+		t.Skip("single-tenant behaviour: the hosted build refuses single mode")
+	}
+}
+
 func setupTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
 	t.Helper()
+	singleTenantOnly(t)
 	// Keep Unix socket paths within sun_path even with a long disk-backed TMPDIR.
 	dir, err := os.MkdirTemp("", "drive-api-")
 	if err != nil {

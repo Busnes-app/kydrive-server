@@ -10,6 +10,7 @@ import (
 )
 
 func TestKyPostPairingFromEnvironment(t *testing.T) {
+	config.HostedBase(t)
 	dir := t.TempDir()
 	secret := filepath.Join(dir, "kypost.secret")
 	if err := os.WriteFile(secret, []byte(strings.Repeat("s", 32)+"\n"), 0o600); err != nil {

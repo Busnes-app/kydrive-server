@@ -48,3 +48,6 @@ func HostedCommand(args []string) error {
 	}
 	return nil
 }
+
+// HostedBuild reports whether this is the private hosted build, for tests of other packages.
+func HostedBuild() bool { return hostedBuild }

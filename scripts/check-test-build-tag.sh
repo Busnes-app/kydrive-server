@@ -53,10 +53,10 @@ pkgs=(./internal/config/)
 go vet -tags "$tag" "${pkgs[@]}"
 go test -count=1 -tags "$tag" "${pkgs[@]}"
 
-# The hosted build runs only multi, only with its own issuers and commands. The rest of the
-# package's tests set up single mode, which this build refuses, so only its own run.
-go vet -tags kyhosted "${pkgs[@]}" ./cmd/...
-go test -count=1 -tags kyhosted -run '^TestHostedBuild' "${pkgs[@]}"
+# The hosted build runs only multi, only with its own issuers and commands. The hosted pipeline
+# tests it whole: tests of single-tenant behaviour skip there (config.HostedBuild), the rest run.
+go vet -tags kyhosted ./...
+go test -count=1 -timeout=20m -tags kyhosted ./...
 
 # Both tags together do not compile.
 if out=$(go build -tags "$tag",kyhosted ./internal/config/ 2>&1); then

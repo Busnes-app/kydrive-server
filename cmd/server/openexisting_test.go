@@ -15,6 +15,7 @@ import (
 // CLI backups seal what the server runs with: the installer-supplied SSO secret and backup
 // directory, not just the environment.
 func TestOpenExistingAppliesInstallerConfiguration(t *testing.T) {
+	singleTenantOnly(t)
 	ctx := context.Background()
 	data := t.TempDir()
 	t.Setenv("KY_DATA_DIR", data)

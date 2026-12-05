@@ -33,6 +33,7 @@ func vaultKeys(t *testing.T) {
 // TestVaultWitnessURL: the web vault's witness is an HTTPS origin (loopback HTTP only in
 // development) and needs both vault keys.
 func TestVaultWitnessURL(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
 	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires vault publisher and witness keys") {
@@ -70,6 +71,7 @@ func TestVaultWitnessURL(t *testing.T) {
 // TestKeyStewardRefusesToStart: the Enterprise Key Steward is not built, so a configuration
 // that asks for it refuses to start with a readable reason instead of running without it.
 func TestKeyStewardRefusesToStart(t *testing.T) {
+	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())
 	for _, off := range []string{"", "off"} {
 		t.Setenv("KYDRIVE_KEY_STEWARD", off)
