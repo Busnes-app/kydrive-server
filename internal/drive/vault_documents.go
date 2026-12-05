@@ -468,12 +468,13 @@ func (s *Store) VaultEditorBinding(ctx context.Context, user, id, file string) (
 }
 
 // CheckVaultRelay is called at the forwarding boundary with claims from a
-// verified short-lived relay session. It checks revocation without reading wraps.
-func (s *Store) CheckVaultRelay(ctx context.Context, org, id, file, user, device, binding, room, blob string) error {
-	return checkVaultRelay(ctx, s.db, org, id, file, user, device, binding, room, blob)
+// verified short-lived relay session. It checks revocation without reading wraps; edit
+// marks a write, which needs the member's current workspace editor rank.
+func (s *Store) CheckVaultRelay(ctx context.Context, org, id, file, user, device, binding, room, blob string, edit bool) error {
+	return checkVaultRelay(ctx, s.db, org, id, file, user, device, binding, room, blob, edit)
 }
 
-func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device, binding, room, blob string) error {
+func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device, binding, room, blob string, edit bool) error {
 	var ok bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM drive_vault_bindings b
@@ -490,8 +491,13 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
 	if !ok {
 		return vault.ErrDenied
 	}
-	// A member who lost the bound workspace is refused at once, as vaultAccess refuses them.
-	if ceiling, err := vaultCeiling(ctx, q, org, id, user); err != nil || ceiling == 0 {
+	// A member who lost the bound workspace, or was demoted below editor for a write, is
+	// refused at once, as vaultAccess refuses them, whatever grant they still hold.
+	need := roleRank[vault.Reader]
+	if edit {
+		need = roleRank[vault.Editor]
+	}
+	if ceiling, err := vaultCeiling(ctx, q, org, id, user); err != nil || ceiling < need {
 		return cmp.Or(err, vault.ErrDenied)
 	}
 	return nil

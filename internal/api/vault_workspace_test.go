@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +26,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -267,7 +270,16 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	id := w.head.Vault
 	file := uuid.NewString()
 	w.place(file)
-	w.put(w.mgrA, "usr_upmgr", w.mgrKey, file, 1, w.seal([]byte("one")))
+	first := w.seal([]byte("one"))
+	w.put(w.mgrA, "usr_upmgr", w.mgrKey, file, 1, first)
+	// The workspace listing counts the vault's ciphertext, as its quota does.
+	var listed []drive.Workspace
+	if out := w.call(w.mgrA, "GET", "/api/drive/workspaces", nil, 200); json.Unmarshal(out.Body.Bytes(), &listed) != nil {
+		t.Fatal(out.Body)
+	}
+	if i := slices.IndexFunc(listed, func(x drive.Workspace) bool { return x.ID == w.ws }); i < 0 || listed[i].Used < int64(len(first)) {
+		t.Fatalf("the bound workspace lists %+v, want at least %d bytes used", listed, len(first))
+	}
 	ed := func(method, path string, want int, headers ...string) {
 		t.Helper()
 		w.call(w.ed, method, "/api/vaults/"+id+path, nil, want, headers...)
@@ -286,24 +298,56 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	rev := w.revision("usr_upzed", w.edKey, file, 2, vault.Digest(body), int64(len(body)))
 	u := w.open(w.ed, rev, 201)
 	w.call(w.ed, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
-	// An editor session the member opened before losing access.
+	// An editor session the member opened before losing access; room writes need the gateway key.
+	w.cfg.Vault.Gateway = testGatewayPublic()
+	w.srv = api.NewServer(w.cfg, w.st)
 	doc := vaultDocFixture{srv: w.srv, owner: w.mgrA, key: w.mgrKey, identity: w.gen, cp: w.cp,
 		doc: vault.Document{Org: drive.DefaultOrg, Vault: id, File: file, Generation: w.head.State.Generation, Head: w.cp.Head, Signer: "usr_upmgr"}}
-	room := strings.Repeat("0b", 16)
+	room, blob := strings.Repeat("0b", 16), strings.Repeat("0c", 24)
 	if _, out, err := doc.bind(1, []string{room}, []vault.EditorGrant{
 		{User: "usr_upmgr", Role: vault.Manager, Wrapped: w.wrap(w.mgrAge, "capability")},
 		{User: "usr_upzed", Role: vault.Editor, Wrapped: w.wrap(w.edAge, "capability")},
-	}); err != nil || out.Code != 204 {
+	}, blob); err != nil || out.Code != 204 {
 		t.Fatalf("editor binding: %v %v", out, err)
 	}
 	lease, code := doc.lease(w.ed, false)
 	if code != 200 || vaultRelayFixtureCheck(w.srv, lease, room, false) != 204 {
 		t.Fatalf("editor lease %d", code)
 	}
+	edit, code := doc.lease(w.ed, true)
+	write := func() int {
+		r := httptest.NewRequest("POST", "/api/vault-relay/check", bytes.NewReader(vaultJSON(map[string]any{"room": room, "edit": true, "bytes": 1})))
+		r.Header.Set("Authorization", "Bearer "+edit)
+		out := serve(w.srv, r)
+		if out.Code != 204 {
+			t.Logf("relay write: %d %s", out.Code, out.Body)
+		}
+		return out.Code
+	}
+	if code != 200 || write() != 204 {
+		t.Fatalf("edit lease %d", code)
+	}
 
-	// Workspace editor to reader: reads stay, writes go.
+	// Workspace editor to reader: reads stay, writes go, even through a grant still unexpired.
 	w.group("team-editors", "usr_upzed", "reader")
 	reads(200)
+	if code := write(); code != 403 {
+		t.Errorf("an edit grant outlived the demotion to reader: %d", code)
+	}
+	// The checkpoint write behind PUT /api/vault-relay/checkpoint, with the same grant (a
+	// recorder cannot take the handler's read deadline).
+	var grant drive.VaultRelayGrant
+	payload, _, _ := strings.Cut(edit, ".")
+	if raw, err := base64.RawURLEncoding.DecodeString(payload); err != nil || json.Unmarshal(raw, &grant) != nil || !grant.Edit {
+		t.Fatalf("edit grant %q: %v", payload, err)
+	}
+	if err := w.st.Drive().WriteVaultCheckpoint(t.Context(), objects.Dir(t.TempDir()), grant, blob, 10,
+		strings.NewReader("checkpoint"), time.Now); !errors.Is(err, vault.ErrDenied) {
+		t.Errorf("an edit grant wrote a checkpoint after the demotion to reader: %v", err)
+	}
+	if code := vaultRelayFixtureCheck(w.srv, edit, room, false); code != 204 {
+		t.Errorf("a demoted reader lost reads through their grant: %d", code)
+	}
 	w.open(w.ed, rev, 403)
 	w.post(w.ed, w.op("usr_upzed", w.edKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, uuid.NewString()), 403)
 

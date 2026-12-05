@@ -14,8 +14,8 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { PinChanged, vaultSession } from './client';
-import { sealLink } from './links';
+import { PinChanged, VaultChanged, vaultSession } from './client';
+import { sealLink, sharingStatus } from './links';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 
@@ -71,7 +71,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [sharing, setSharing] = useState<Item | null>(null);
+  const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
+  const [linksAllowed, setLinksAllowed] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
   const [confirm, confirmNode] = useConfirm();
   const uploadInput = useRef<HTMLInputElement>(null);
@@ -81,6 +82,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const role = session && phase === 'ready' ? session.role() : '';
   const canEdit = role === 'editor' || role === 'manager';
   const canPurge = role === 'manager';
+
+  // Public link is offered only while the server allows this account to make links.
+  useEffect(() => {
+    if (!canEdit) return;
+    let live = true;
+    sharingStatus().then(s => { if (live) setLinksAllowed(s.allowed); }, () => { if (live) setLinksAllowed(false); });
+    return () => { live = false; };
+  }, [canEdit]);
 
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
@@ -119,7 +128,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setView('files');
+    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -137,7 +146,10 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
   }
   // act runs a tree change and shows the verified result.
-  const act = (action: (s: VaultSession) => Promise<unknown>) => session && run(() => serial(async () => { await action(session); show(session); }));
+  const act = (action: (s: VaultSession) => Promise<unknown>) => {
+    const vault = shown.current.vault;
+    return session && run(() => serial(async () => { if (shown.current.vault !== vault) throw new VaultChanged(); await action(session); show(session); }));
+  };
 
   const keyStep = (work: (s: VaultSession) => Promise<string | null | void>) => session && run(async () => {
     const shown = await work(session);
@@ -158,21 +170,29 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const enterTrash = () => { if (session) { setTrash(true); show(session, parent, true); } };
   const leaveTrash = () => { if (session) { setTrash(false); show(session, parent, false); } };
 
-  const saveFile = (item: Item) => session && run(() => serial(async () => saveAs(await session.download(item), item.name_error ? 'download' : item.name)));
+  const saveFile = (item: Item) => {
+    const vault = shown.current.vault;
+    return session && vault && run(() => serial(async () => saveAs(await session.download(vault, item), item.name_error ? 'download' : item.name)));
+  };
 
-  // Uploads run one file at a time, each sealed in this browser before any byte is sent.
+  // Uploads run one file at a time, each sealed in this browser before any byte is sent. A
+  // batch belongs to the vault shown when it started: every queued step and retry names that
+  // vault, the session refuses it once another is open, and a batch stops when its workspace
+  // is left.
   function upload(tree: Tree | Promise<Tree>) {
-    const s = session;
-    if (!s) return;
+    const s = session, dest = shown.current.vault;
+    if (!s || !dest) return;
+    const left = () => shown.current.vault !== dest;
     const target = parent;
     void run(async () => {
       const { dirs, files } = await tree;
+      if (left()) return;
       const ids = new Map<string, string>([['', target]]);
       await serial(async () => {
         for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
           const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
           let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
-          if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }); }
+          if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }, dest); }
           ids.set(dir.join('/'), found);
         }
       });
@@ -180,6 +200,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
       for (const { e, under, existing } of taken) {
+        if (left()) return;
         if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
         const replace = existing && choice === 'replace' ? existing : undefined;
         const name = existing && !replace ? freeName(e.file.name, new Set(s.list(under).map(i => i.name))) : e.file.name;
@@ -187,14 +208,15 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         const work = async () => {
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
           try {
-            await serial(() => s.upload(under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
+            if (left()) throw new VaultChanged();
+            await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) { setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u)); }
         };
         setUploads(us => [...us, { key, name, fraction: 0, done: false, error: '', run: work }]);
         await work();
       }
-      show(s);
+      if (!left()) show(s);
     });
   }
 
@@ -213,7 +235,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     ...(canEdit ? ['separator' as const,
       { label: 'Rename', icon: <PenLine size={16} />, onSelect: () => setEdit({ mode: 'rename', item, name: item.name, parent: item.parent }) },
       { label: 'Move', icon: <FolderInput size={16} />, onSelect: () => setEdit({ mode: 'move', item, name: item.name, parent: item.parent }) },
-      ...(item.kind === 'file' && !item.name_error ? [{ label: 'Public link', icon: <Link2 size={16} />, onSelect: () => setSharing(item) }] : []),
+      ...(linksAllowed && item.kind === 'file' && !item.name_error && shown.current.vault ? [{ label: 'Public link', icon: <Link2 size={16} />, onSelect: () => setSharing({ item, vault: shown.current.vault! }) }] : []),
       'separator' as const,
       { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void act(s => s.change({ Action: 'trash', Kind: item.kind, Item: item.id })) }] : []),
   ];
@@ -313,7 +335,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">
       {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}
-      <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void act(s => s.sync())}><RefreshCw size={16} aria-hidden="true" /></button>
+      <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void act(s => s.refresh())}><RefreshCw size={16} aria-hidden="true" /></button>
     </div>
     {filesPanel}
   </> : stage;
@@ -370,8 +392,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
-    {sharing && session && <PublicLinkDialog name={sharing.name} onClose={() => setSharing(null)}
-      seal={() => serial(async () => sealLink(await loadBridge(), sharing.name, await session.download(sharing)))} />}
+    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)}
+      seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
     {stepUpNode}
     {confirmNode}
   </section>;

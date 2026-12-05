@@ -31,6 +31,16 @@ export class FakeVault {
   bound = new Map<string, string>();
   bindStatus = 204;
   requests: { method: string; url: string; headers: Record<string, string>; body: Uint8Array }[] = [];
+  locked = false;
+  recoveries = 0;
+  recoveryPosts: string[] = [];
+  // loseRecoveryReply commits the next registration, then drops its reply.
+  loseRecoveryReply = false;
+  failKeyPut = false;
+  // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
+  recoveryChains = new Map<string, { sequence: number; key: string }[]>();
+  histories: { action: string; recovery: unknown }[] = [];
+  closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
@@ -41,7 +51,7 @@ export class FakeVault {
   stepUp = false;
   links = new Map<string, { link: Record<string, unknown>; parts: Uint8Array[] }>();
   private nextHandle = 1;
-  private active?: { vault: string; members: Member[] };
+  private active?: { vault: string; members: Member[]; sequence: number };
 
   bridge: Bridge = {
     call: <T,>(action: string, input: unknown = null): T => this.call(action, input as Record<string, unknown>) as T,
@@ -64,20 +74,27 @@ export class FakeVault {
 
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
-      case 'sign': return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
+      case 'lock': this.locked = true; this.active = undefined; this.handles.clear(); return null;
+      case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
       case 'device': return 'REVWSUNFLVBVQg==';
       case 'link': return (input as { user_id: string }).user_id;
       case 'createKey': return toBase64(enc.encode('sealed-under-passphrase'));
-      case 'unlock': return this.user;
+      case 'unlock': this.locked = false; return this.user;
       case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
       case 'identity': return { user: this.user, fingerprint: this.keyFP };
-      case 'recoveryCreate': return { recovery: RECOVERY, upload: { record: { user: this.user, sequence: 1 }, copy: toBase64(enc.encode('age-ciphertext')) } };
+      case 'recoveryCreate': {
+        // A sealed pending copy gives back the same key and registration; else a new one.
+        const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
+        return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
+      }
       case 'recoveryRestore': return toBase64(enc.encode('restored-sealed'));
       case 'closeVault': this.active = undefined; return null;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
-      case 'verifyHistory': { const recs = (input.Records as Rec[]); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
-      case 'openVault': { const recs = (input.Records as Rec[]); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members }; return { generation: recs.length, members: this.active.members }; }
-      case 'refreshCheckpoint': return null;
+      case 'verifyHistory': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
+      case 'openVault': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
+      // As the adapter: only a checkpoint of the head that was verified and opened.
+      case 'refreshCheckpoint': if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
+      case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
       case 'changeMembership': {
         const recs = this.records.get(this.active!.vault)!, last = recs[recs.length - 1];
         const target = (input.Target as Member).user;
@@ -165,8 +182,22 @@ export class FakeVault {
     if (path === '/api/devices/approve') return json({ redirect: `${location.origin}/?code=c0de&state=${text().state}` });
     if (path === '/api/vault-browser/token') return json({ token: 'kyd_token', user_id: this.user, org_id: 'o1' });
     if ((m = path.match(/^\/api\/vault-keys\/(.+)$/))) { const k = this.keys.get(decodeURIComponent(m[1])); return k ? json(k) : json({ error: 'Not found' }, 404); }
-    if (path === '/api/vault-keys' && method === 'PUT') { this.keys.set(this.user, text()); return json(null, 204); }
-    if (path === '/api/vault-recovery') return method === 'POST' ? json(null, 204) : json({ record: {}, copy: 'Y29weQ==' });
+    if (path === '/api/vault-keys' && method === 'PUT') {
+      if (this.failKeyPut) { this.failKeyPut = false; throw new TypeError('network'); }
+      this.keys.set(this.user, text()); return json(null, 204);
+    }
+    if (path === '/api/vault-recovery' && method === 'POST') {
+      this.recoveryPosts.push(dec.decode(body));
+      if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
+      return json(null, 204);
+    }
+    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==' });
+    if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
+      const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
+      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
+      const page = from < 0 ? [] : chain.slice(from, from + 1); // one record a page, to exercise paging
+      return json({ records: page, more: from >= 0 && from + 1 < chain.length });
+    }
     if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
       const log = decodeURIComponent(m[1]);
       if (method === 'GET') return this.checkpoints.has(log) ? json(this.checkpoints.get(log)) : json({ error: 'Not found' }, 404);
@@ -188,7 +219,8 @@ export class FakeVault {
         this.uploads.set(sid, { vault, file: m[1], manifest, parts: [] });
         return json({ id: sid, vault, file: m[1], revision: manifest.number, size: manifest.size, received: 0 }, 201);
       }
-      if ((m = rest.match(/^files\/([^/]+)\/versions\/latest$/))) { const v = this.versions.get(m[1])!; return new Response(v.bytes as Uint8Array<ArrayBuffer>, { headers: { 'KyDrive-Vault-Revision': toBase64(enc.encode(JSON.stringify(v.manifest))) } }); }
+      // The server answers with the newest version it holds, whatever number was asked for.
+      if ((m = rest.match(/^files\/([^/]+)\/versions\/(\d+|latest)$/))) { const v = this.versions.get(m[1])!; return new Response(v.bytes as Uint8Array<ArrayBuffer>, { headers: { 'KyDrive-Vault-Revision': toBase64(enc.encode(JSON.stringify(v.manifest))) } }); }
     }
     if ((m = path.match(/^\/api\/vault-uploads\/([^/]+)(\/complete)?$/))) {
       const u = this.uploads.get(m[1])!;

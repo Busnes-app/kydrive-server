@@ -14,7 +14,11 @@ Interface and behaviour changes, newest first.
   refuses plaintext with 409 "This workspace is end-to-end encrypted". Deleting a bound
   workspace is always recoverable; purging it removes its vault. `KYDRIVE_KEY_STEWARD` accepts
   only unset or `off`: any other value refuses startup, because the Enterprise Key Steward is
-  not built. Without the new settings nothing changes.
+  not built. Without the new settings nothing changes. A member demoted below workspace editor
+  loses editor room and checkpoint writes at once, even through an unexpired edit grant.
+  `/api/vault-uploads/` joins the vault browser's CORS routes (`Content-Range` allowed,
+  `Upload-Offset` exposed). A bound workspace's `used` (workspace JSON, deleted-workspace list)
+  counts its vault ciphertext, as its quota does.
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`

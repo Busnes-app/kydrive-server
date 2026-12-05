@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FakeVault, RECOVERY, SECRET_KEY } from './fake.test-support';
-import { CHUNK, PinChanged, VaultSession, fingerprint, resetVaultSession } from './client';
+import { CHUNK, PinChanged, VaultChanged, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import type { Workspace } from '../pages/drive/client';
 
@@ -13,7 +13,12 @@ const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.or
 const enc = new TextEncoder();
 const PASSPHRASE = 'correct horse battery staple';
 
-beforeEach(() => { fake = new FakeVault(); localStorage.clear(); resetVaultSession(); vi.stubGlobal('fetch', fake.fetch); });
+beforeEach(async () => {
+  fake = new FakeVault();
+  // As the adapter: the identity's fingerprint is its public key's.
+  fake.keyFP = await fingerprint({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+  localStorage.clear(); resetVaultSession(); vi.stubGlobal('fetch', fake.fetch);
+});
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 async function readyVault(): Promise<{ s: VaultSession; vault: string; recovery: string }> {
@@ -28,15 +33,15 @@ async function readyVault(): Promise<{ s: VaultSession; vault: string; recovery:
 
 describe('vault client', () => {
   it('never sends the plaintext, names, passphrase, recovery key or key material in an upload, rename and download', async () => {
-    const { s, recovery } = await readyVault();
+    const { s, vault, recovery } = await readyVault();
     expect(recovery).toBe(RECOVERY);
     const content = 'TOP SECRET CONTENT '.repeat(70000); // more than one slice
-    await s.upload('', new File([content], 'secret-plan.txt'), 'secret-plan.txt', () => {});
+    await s.upload(vault, '', new File([content], 'secret-plan.txt'), 'secret-plan.txt', () => {});
     const [file] = s.list('');
     expect(file.name).toBe('secret-plan.txt');
-    await s.change({ Action: 'move', Kind: 'file', Item: file.id, Parent: '', Name: 'renamed-plan.txt' });
+    await s.change({ Action: 'move', Kind: 'file', Item: file.id, Parent: '', Name: 'renamed-plan.txt' }, vault);
     expect(s.list('').map(i => i.name)).toEqual(['renamed-plan.txt']);
-    const plain = await s.download(s.list('')[0]);
+    const plain = await s.download(vault, s.list('')[0]);
     expect(await plain.text()).toBe(content);
 
     const secrets = ['TOP SECRET CONTENT', 'secret-plan', 'renamed-plan', PASSPHRASE, RECOVERY, SECRET_KEY];
@@ -49,12 +54,12 @@ describe('vault client', () => {
     }
     // The flow really used the routes that carry ciphertext, names and keys.
     for (const k of ['PUT /api/vault-keys', 'POST /api/vault-recovery', 'POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id',
-      'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id', 'GET /api/vaults/:id/files/:id/versions/latest']) expect(kinds).toContain(k);
+      'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id', 'GET /api/vaults/:id/files/:id/versions/1']) expect(kinds).toContain(k);
   });
 
   it('sends ciphertext in signed Content-Range chunks without cookies', async () => {
-    const { s } = await readyVault();
-    await s.upload('', new File([new Uint8Array(CHUNK + 10)], 'big.bin'), 'big.bin', () => {});
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File([new Uint8Array(CHUNK + 10)], 'big.bin'), 'big.bin', () => {});
     const puts = fake.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/'));
     expect(puts.map(r => r.headers['content-range'])).toEqual([`bytes 0-${CHUNK - 1}/${CHUNK + 10}`, `bytes ${CHUNK}-${CHUNK + 9}/${CHUNK + 10}`]);
     expect(puts.every(r => r.headers.authorization === 'Bearer kyd_token' && r.headers['kydrive-signature'])).toBe(true);
@@ -63,7 +68,7 @@ describe('vault client', () => {
   });
 
   it('resumes from the offset the server reports after a dropped chunk', async () => {
-    const { s } = await readyVault();
+    const { s, vault } = await readyVault();
     let dropped = false;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!dropped && init?.method === 'PUT' && String(input).startsWith('/api/vault-uploads/')) { dropped = true; await fake.fetch(input, init); throw new TypeError('network'); }
@@ -71,7 +76,7 @@ describe('vault client', () => {
       return fake.fetch(input, init);
     });
     vi.useFakeTimers({ toFake: ['setTimeout'] });
-    const done = s.upload('', new File([new Uint8Array(CHUNK + 5)], 'r.bin'), 'r.bin', () => {});
+    const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'r.bin'), 'r.bin', () => {});
     await vi.runAllTimersAsync();
     await done;
     vi.useRealTimers();
@@ -80,11 +85,132 @@ describe('vault client', () => {
   });
 
   it('drops everything opened when the end check fails', async () => {
-    const { s } = await readyVault();
-    await s.upload('', new File(['hello'], 'a.txt'), 'a.txt', () => {});
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['hello'], 'a.txt'), 'a.txt', () => {});
     const real = fake.bridge.call;
     fake.bridge.call = <T,>(action: string, input?: unknown) => { if (action === 'openEnd') throw new Error('The file did not match its signed manifest'); return real<T>(action, input); };
-    await expect(s.download(s.list('')[0])).rejects.toThrow('signed manifest');
+    await expect(s.download(vault, s.list('')[0])).rejects.toThrow('signed manifest');
+  });
+
+  it('asks for the version the verified tree names and refuses an older one sent instead', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const [item] = s.list('');
+    const opened: unknown[] = [];
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown) => { if (action === 'openBegin') opened.push(input); return real<T>(action, input); };
+    // The tree proves version 2; the server still answers with its signed version 1.
+    await expect(s.download(vault, { ...item, latest: 2 })).rejects.toThrow('another version');
+    expect(fake.requests.at(-1)?.url).toMatch(/\/versions\/2$/);
+    expect(opened).toEqual([]);
+    await s.download(vault, item);
+    expect(opened).toEqual([expect.objectContaining({ File: item.id, Number: 1 })]);
+  });
+
+  it('refuses work begun for one vault once another is open', async () => {
+    const { s, vault } = await readyVault();
+    const other = await s.createWorkspaceVault('w2');
+    await s.open(other);
+    await s.loadTree();
+    await expect(s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {})).rejects.toBeInstanceOf(VaultChanged);
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'x' }, vault)).rejects.toBeInstanceOf(VaultChanged);
+    expect(fake.requests.some(r => r.url.startsWith(`/api/vaults/${other}/files/`) || r.url.startsWith(`/api/vaults/${other}/items/`))).toBe(false);
+  });
+
+  it('locks the vault at sign-out: nothing signs or opens until it is unlocked again', async () => {
+    const s = await vaultSession('u1', config, () => Promise.resolve(fake.bridge));
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    await s.createKey(PASSPHRASE);
+    const vault = await s.createWorkspaceVault('w1');
+    await s.open(vault);
+    await lockVaultSession();
+    expect(s.isUnlocked()).toBe(false);
+    await expect(s.request('GET', '/api/vault-keys/u1')).rejects.toThrow('Link this browser first');
+    await expect(s.download(vault, { id: 'f', kind: 'file', parent: '', state: 'live', latest: 1, name: 'x' })).rejects.toThrow('Open the encrypted workspace first');
+    const next = await vaultSession('u1', config, () => Promise.resolve(fake.bridge));
+    expect(next).not.toBe(s);
+    expect(next.isUnlocked()).toBe(false);
+    await next.unlock(PASSPHRASE);
+    await expect(next.request('GET', '/api/vault-keys/u1')).resolves.toBeTruthy();
+  });
+
+  it('finishes an enrollment cut short at the next unlock', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    fake.failKeyPut = true;
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow();
+    expect(fake.keys.has('u1')).toBe(false);
+    const reloaded = new VaultSession('u1', config, fake.bridge);
+    expect(await reloaded.unlock(PASSPHRASE)).toBe(RECOVERY);
+    expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('resumes the same recovery registration after its reply was lost', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    fake.loseRecoveryReply = true;
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow();
+    const pending = localStorage.getItem('kydrive-vault-recovery-pending:u1');
+    expect(pending).toBeTruthy();
+    expect(JSON.stringify(localStorage)).not.toContain(RECOVERY);
+    // A reload: a new page session unlocks and finishes the same registration.
+    const reloaded = new VaultSession('u1', config, fake.bridge);
+    expect(await reloaded.unlock(PASSPHRASE)).toBe(RECOVERY);
+    expect(fake.recoveryPosts).toHaveLength(2);
+    expect(fake.recoveryPosts[1]).toBe(fake.recoveryPosts[0]);
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('verifies history with the recovery chain of a member whose key was replaced', async () => {
+    const { s, vault } = await readyVault();
+    const old = { recipient: 'age1pqold', signing: 'b2xk' }, replaced = { recipient: 'age1pqnew', signing: 'bmV3' };
+    fake.keys.set('u2', old);
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'editor' }];
+    await s.reconcile();
+    // u2 replaced their key with the recovery key: the log still pins the old one.
+    fake.keys.set('u2', replaced);
+    s.forgetPin('key', 'u2');
+    const chain = [{ sequence: 1, key: await fingerprint(old) }, { sequence: 2, key: await fingerprint(replaced) }];
+    fake.recoveryChains.set('u2', chain);
+    fake.histories = [];
+    await s.open(vault);
+    expect(fake.histories.map(h => h.action)).toEqual(['verifyHistory', 'openVault']);
+    for (const h of fake.histories) expect(h.recovery).toEqual({ u2: chain });
+    const asked = fake.requests.filter(r => r.url.startsWith('/api/vault-recovery/u2/records')).map(r => r.url.split('?')[1]);
+    expect(asked).toEqual([`key=${chain[0].key}`, 'after=1']);
+    // Nobody's key changed: no chain is fetched.
+    fake.recoveryChains.clear();
+    fake.keys.set('u2', old);
+    s.forgetPin('key', 'u2');
+    fake.requests = [];
+    await s.open(vault);
+    expect(fake.requests.some(r => r.url.startsWith('/api/vault-recovery/'))).toBe(false);
+  });
+
+  it('frees the stream handle of an interrupted download', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['hello'], 'a.txt'), 'a.txt', () => {});
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await fake.fetch(input, init);
+      if (!/\/versions\/\d+$/.test(String(input))) return r;
+      const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.error(new TypeError('network')); } });
+      return new Response(body, { headers: r.headers });
+    });
+    await expect(s.download(vault, s.list('')[0])).rejects.toThrow('network');
+    expect(fake.closed).toHaveLength(1);
+  });
+
+  it('reopens the vault when another manager changed its members', async () => {
+    const { s, vault } = await readyVault();
+    const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+    // Another manager's record, already sent to the witness.
+    recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    await s.refresh();
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'after' }, vault);
+    expect(s.list('').map(i => i.name)).toContain('after');
   });
 
   it('refuses a vault whose founder or a member key changed since first seen', async () => {
@@ -184,7 +310,7 @@ describe('EncryptedDrive', () => {
   it('lists verified names, opens folders, renames and trashes', async () => {
     const { s, vault } = await readyVault();
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Plans' });
-    await s.upload('', new File(['x'], 'notes.txt'), 'notes.txt', () => {});
+    await s.upload(vault, '', new File(['x'], 'notes.txt'), 'notes.txt', () => {});
     resetVaultSession();
     render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
@@ -196,5 +322,34 @@ describe('EncryptedDrive', () => {
     expect(screen.getByRole('heading', { name: 'Plans' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'My files' }));
     expect(await screen.findByRole('button', { name: 'notes.txt' })).toBeTruthy();
+  });
+
+  it('keeps a batch upload in its own vault when the workspace changes mid-batch', async () => {
+    const { s, vault } = await readyVault();
+    const team = await s.createWorkspaceVault('w2');
+    resetVaultSession();
+    // Hold the first file's upload open until the workspace has changed.
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    let held = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!held && init?.method === 'POST' && /\/files\/[^/]+\/uploads$/.test(String(input))) { held = true; await gate; }
+      return fake.fetch(input, init);
+    });
+    const { rerender } = render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['first private'], 'one.txt'), new File(['second private'], 'two.txt')] } });
+    await waitFor(() => expect(held).toBe(true));
+    rerender(<EncryptedDrive workspace={ws({ id: 'w2', name: 'Team', kind: 'personal', vault: team })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    release();
+    await screen.findByRole('heading', { name: 'Team' });
+    await waitFor(() => expect(screen.queryByText('Opening encrypted files…')).toBeNull());
+    await new Promise(r => setTimeout(r, 50));
+    // Nothing reached the team's vault; only the first file, already under way, reached its own.
+    expect(fake.requests.filter(r => r.url.startsWith(`/api/vaults/${team}/files/`) || r.url.startsWith(`/api/vaults/${team}/items/`))).toEqual([]);
+    expect([...fake.uploads.values()].map(u => u.vault)).toEqual([vault]);
+    expect(fake.feed.get(team) ?? []).toEqual([]);
   });
 });
