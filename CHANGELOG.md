@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Uploads finish on slow links.** The web app sends a small first chunk and sizes each
+  next one to about 15 seconds of the measured upload rate (at most 32 MiB), so a chunk ends
+  inside a 60-second proxy timeout even at about 22 KB/s. A chunk cut off by a timeout or
+  answered 408/502/503/504 is resent smaller from what the server already holds, and Retry
+  resumes the same way.
+
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`

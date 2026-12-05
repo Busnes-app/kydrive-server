@@ -3,7 +3,13 @@ import { change, file, folder, record, response } from './client';
 import type { DriveFile, Folder } from './client';
 
 // Resumable uploads: the server counts what it has stored, so every resume starts from its count.
+// A chunk must finish inside the proxy's 60 s timeout on a slow link, so the first is small and
+// each next one is sized to about TARGET_MS of the measured rate, between MIN_CHUNK and CHUNK.
 export const CHUNK = 32 << 20;
+export const MIN_CHUNK = 256 << 10;
+const TARGET_MS = 15_000;
+// Answers that mean a proxy or restart was in the way, not a refusal: retry from the server's count.
+const transient = (status: number) => status === 408 || status === 502 || status === 503 || status === 504;
 
 export type Session = { id: string; size: number; received: number };
 export function session(v: unknown): v is Session { return record(v) && typeof v.id === 'string' && typeof v.size === 'number' && typeof v.received === 'number'; }
@@ -11,7 +17,7 @@ export function session(v: unknown): v is Session { return record(v) && typeof v
 // UploadInterrupted keeps the session so Retry resumes instead of starting over.
 export class UploadInterrupted extends Error { constructor(readonly session: Session) { super('Upload interrupted; retry to resume'); } }
 
-type Options = { chunk?: number; retries?: number; wait?: (ms: number) => Promise<void> };
+type Options = { chunk?: number; retries?: number; wait?: (ms: number) => Promise<void>; clock?: () => number };
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 // Target is where an upload lands: a new file called name, or a new version of an existing file.
@@ -24,25 +30,31 @@ export async function startUpload(workspace: string, parent: string, f: File, ta
   return v;
 }
 
-export async function sendUpload(s: Session, f: File, onProgress: (done: number) => void, { chunk = CHUNK, retries = 3, wait = pause }: Options = {}): Promise<DriveFile> {
+// chunk is the largest chunk sent (CHUNK by default); clock is for tests.
+export async function sendUpload(s: Session, f: File, onProgress: (done: number) => void, { chunk = CHUNK, retries = 3, wait = pause, clock = Date.now }: Options = {}): Promise<DriveFile> {
   const url = `/api/drive/upload-sessions/${s.id}`;
-  let offset = s.received, failures = 0;
+  const least = Math.min(MIN_CHUNK, chunk);
+  let offset = s.received, failures = 0, size = least;
   onProgress(offset);
   while (offset < s.size) {
-    const end = Math.min(offset + chunk, s.size);
-    let r: Response;
+    const end = Math.min(offset + size, s.size);
+    const began = clock();
+    let r: Response | undefined;
     try {
       r = await secureFetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${s.size}`, 'Content-Type': 'application/octet-stream' }, body: f.slice(offset, end) });
-    } catch {
+    } catch { /* no answer: retried below */ }
+    if (!r || transient(r.status)) {
+      // Too slow or cut off: start small again, from wherever the server got to.
+      size = least;
       if (++failures > retries) throw new UploadInterrupted({ ...s, received: offset });
       await wait(1000 * 2 ** failures);
-      // The chunk may have landed before the connection dropped; ask.
-      try { const v = await response(await fetch(url)); if (session(v)) offset = v.received; } catch { /* retry the same chunk */ }
+      try { const v = await response(await fetch(url)); if (session(v)) offset = v.received; } catch { /* retry from offset */ }
       continue;
     }
     const resume = Number(r.headers.get('Upload-Offset'));
     if (r.status === 409 && Number.isSafeInteger(resume) && resume !== offset) { offset = resume; onProgress(offset); continue; }
     if (!r.ok) await response(r); // throws the server's message
+    size = Math.min(chunk, Math.max(least, Math.floor((end - offset) * TARGET_MS / Math.max(1, clock() - began))));
     offset = end; failures = 0;
     onProgress(offset);
   }

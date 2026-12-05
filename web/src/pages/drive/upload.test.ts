@@ -58,6 +58,45 @@ describe('resumable upload', () => {
     expect((err as UploadInterrupted).session).toEqual({ id: 's1', size: 10, received: 4 });
   });
 
+  // A link at 22 KB/s behind a proxy that cuts any request after 60 s (D7): every chunk must
+  // finish inside the timeout, and a cut one (504) resumes smaller from the server's count.
+  function slowLink(rate: (t: number) => number) {
+    let t = 0, received = 0;
+    const puts: number[] = [];
+    const calls = server(c => {
+      if (c.method === 'GET') return json({ id: 's1', size: 0, received });
+      if (c.method === 'POST') return json(done, 201);
+      const n = (c.body as Blob).size, took = n / rate(t) * 1000;
+      if (took > 60_000) { t += 60_000; return new Response('Gateway Timeout', { status: 504 }); }
+      t += took + 100;
+      received += n;
+      puts.push(took);
+      return new Response(null, { status: 204 });
+    });
+    return { calls, puts, clock: () => t, wait: async (ms: number) => { t += ms; }, received: () => received };
+  }
+
+  it('finishes a 2 MB upload over a 22 KB/s link, each chunk inside the proxy timeout', async () => {
+    const link = slowLink(() => 22_000), size = 2_000_000;
+    const f = await sendUpload({ id: 's1', size, received: 0 }, new File([new Uint8Array(size)], 'a.bin'), () => {}, { clock: link.clock, wait: link.wait });
+    expect(f).toEqual(done);
+    expect(link.received()).toBe(size);
+    expect(Math.max(...link.puts)).toBeLessThan(30_000);
+    expect(link.calls.some(c => c.method === 'GET')).toBe(false);
+  });
+
+  it('starts small again when a fast link turns slow', async () => {
+    const size = 48 << 20;
+    const link = slowLink(t => t < 1_000 ? 20_000_000 : 22_000);
+    let acked = 0;
+    const err = await sendUpload({ id: 's1', size, received: 0 }, new File([new Uint8Array(size)], 'a.bin'), n => { acked = n; }, { clock: link.clock, wait: link.wait, retries: 1 }).catch(e => e);
+    // The first big chunk after the slowdown is cut once; the next is small enough to land.
+    expect(err).not.toBeInstanceOf(Error);
+    expect(acked).toBe(size);
+    expect(link.calls.filter(c => c.method === 'GET')).toHaveLength(1);
+    expect(Math.max(...link.puts.slice(-3))).toBeLessThan(30_000);
+  });
+
   it('surfaces a refusal without retrying', async () => {
     const calls = server(() => json({ error: 'Upload or workspace quota exceeded' }, 413));
     await expect(sendUpload({ id: 's1', size: 10, received: 0 }, new File(['0123456789'], 'a.bin'), () => {})).rejects.toThrow('quota exceeded');
