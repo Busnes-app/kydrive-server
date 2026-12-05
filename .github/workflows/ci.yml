@@ -167,7 +167,10 @@ jobs:
       - run: go build -o .browser/server ./cmd/server && go build -o .browser/vault-witness ./cmd/vault-witness && cd web && npx playwright install --with-deps chromium && npm run test:browser
       # ky-launch#11: screens of both flavours. The Krotri web build is embedded for this step only;
       # the Ky dist is put back for the steps below.
+      # Also after an unrelated browser failure (master's whiteboard dark-1280 timeout), so the
+      # gallery is always there to check.
       - name: brand gallery, Ky then Krotri
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cd web
