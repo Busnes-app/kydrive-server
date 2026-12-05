@@ -1,0 +1,65 @@
+import { integrity, url } from 'virtual:vault-wasm';
+
+// Bridge is the vault WebAssembly's surface (cmd/vault-browser): JSON actions through
+// kyDriveVault and byte streams through kyDriveVaultBytes. Tests pass a fake.
+export type Bridge = {
+  call<T = unknown>(action: string, input?: unknown): T;
+  bytes(action: string, handle: number, data: Uint8Array): Uint8Array;
+};
+
+type Exports = {
+  kyDriveVault(action: string, json: string): string;
+  kyDriveVaultBytes(action: string, handle: number, data: Uint8Array): unknown;
+};
+
+const unwrap = (raw: string): unknown => {
+  const result = JSON.parse(raw) as { value?: unknown; error?: string };
+  if (result.error) throw new Error(result.error);
+  return result.value;
+};
+
+export function wrap(g: Exports): Bridge {
+  return {
+    call: <T,>(action: string, input: unknown = null) => unwrap(g.kyDriveVault(action, JSON.stringify(input))) as T,
+    // Stream bytes cross without JSON: {bytes} or {error}.
+    bytes(action, handle, data) {
+      const out = g.kyDriveVaultBytes(action, handle, data) as { bytes?: unknown; error?: string } | null;
+      if (out?.error) throw new Error(out.error);
+      if (!(out?.bytes instanceof Uint8Array)) throw new Error('Invalid vault stream response');
+      return out.bytes;
+    },
+  };
+}
+
+let loading: Promise<Bridge> | undefined;
+
+// loadBridge fetches the WebAssembly with the integrity the entry script carries, so the
+// browser refuses any other bytes, and runs it once per page.
+export function loadBridge(): Promise<Bridge> {
+  loading ??= (async () => {
+    if (!url || !integrity) throw new Error('This build has no vault WebAssembly');
+    const response = await fetch(url, { integrity, credentials: 'omit', redirect: 'error' });
+    if (!response.ok) throw new Error('Could not load the encryption module');
+    const go = new Go();
+    const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), go.importObject);
+    void go.run(instance);
+    return wrap(globalThis as unknown as Exports);
+  })().catch(e => { loading = undefined; throw e; });
+  return loading;
+}
+
+export function toBase64(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+export function fromBase64(text: string): Uint8Array<ArrayBuffer> {
+  const s = atob(text.replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+// jsonHeader is a vault header value: URL-safe unpadded base64 of the JSON.
+export const jsonHeader = (value: unknown) => toBase64(new TextEncoder().encode(JSON.stringify(value))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');

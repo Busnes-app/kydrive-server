@@ -42,3 +42,15 @@ test('unsigned manifests cannot be generated for HTML missing its integrity attr
   assert.equal(result.status, 1);
   assert.match(result.stderr, /wrong or missing script integrity/);
 });
+
+test('the vault WebAssembly is a manifest file and the CSP admits only wasm-unsafe-eval beyond the hashes', () => {
+  const manifest = JSON.parse(from(process.cwd()));
+  const wasm = Object.keys(manifest.files).filter(path => path.endsWith('.wasm'));
+  assert.equal(wasm.length, 1);
+  assert.match(wasm[0], /^\/assets\/vault-[0-9a-f]{16}\.wasm$/);
+  const scriptSrc = manifest.csp.split('; ').find(d => d.startsWith('script-src '));
+  assert.deepEqual(scriptSrc.split(' ').slice(1).filter(s => !/^'sha384-[A-Za-z0-9+/=]+'$/.test(s)), ["'wasm-unsafe-eval'"]);
+  // The main entry carries the file's integrity; the whiteboard does not load it.
+  const main = readFileSync(join('dist', Object.keys(manifest.files).find(p => /^\/assets\/index-.*\.js$/.test(p))), 'utf8');
+  assert.ok(main.includes(manifest.files[wasm[0]]) && main.includes(wasm[0]));
+});

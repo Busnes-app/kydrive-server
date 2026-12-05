@@ -61,21 +61,22 @@ docker buildx imagetools inspect ghcr.io/busnes-app/kydrive-server@$d --format '
 ## Rebuild the binary and compare
 
 The binary embeds the web interface (`web/dist`), which is built from source in the image, not
-committed. Releases after 0.4.3 are built with `-trimpath`, so the same commit, Go version, Node
-version and version string give the same binary on any machine and in any directory. CI checks
+committed. The web interface includes the browser vault WebAssembly (`cmd/vault-browser`, built
+by `npm run build:vault` with the same Go), so the Go version also fixes those bytes. Releases
+after 0.4.3 are built with `-trimpath`, so the same commit, Go version, Node version and version string give the same binary on any machine and in any directory. CI checks
 this on every push to `master` and pull request. Images up to 0.4.3 recorded their build directory (`/app`) and Go's install
 path in the binary, so a build elsewhere does not compare with them.
 
-You need the Go and Node versions the Dockerfile names: Go from its `FROM golang:` line (the
-command below fetches it through `GOTOOLCHAIN`), and Node from its `FROM node:` line on your
+You need the Go and Node versions the Dockerfile names: Go from its `golang:` image line (the
+commands below fetch it through `GOTOOLCHAIN`), and Node from its `FROM node:` line on your
 `PATH`.
 
 ```bash
 v=<release version>
 git clone --branch v$v https://github.com/Busnes-app/kydrive-server.git kydrive-v$v && cd kydrive-v$v
 sed -n 's/^FROM .*node:\([0-9.]*\)-.*/Node \1 required; you have:/p' Dockerfile && node --version
-(cd web && npm ci --no-audit --no-fund && npm run build)
-go_version=$(sed -n 's/^FROM golang:\([0-9.]*\)-.*/\1/p' Dockerfile)
+go_version=$(sed -n 's/^FROM .*golang:\([0-9.]*\)-.*/\1/p' Dockerfile)
+(cd web && npm ci --no-audit --no-fund && GOTOOLCHAIN=go$go_version npm run build:vault && npm run build)
 GOTOOLCHAIN=go$go_version CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath \
   -ldflags="-s -w -X github.com/Busnes-app/kydrive-server/internal/appversion.release=$v" \
   -o kydrive-server-from-source ./cmd/server

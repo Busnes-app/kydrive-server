@@ -108,15 +108,16 @@ func (s *Store) DeleteWorkspace(ctx context.Context, user, workspace, confirm st
 			return nil
 		}
 		now := time.Now()
-		var files, folders, uploads, suite int
-		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_files WHERE workspace=?),(SELECT COUNT(*) FROM drive_folders WHERE workspace=?),(SELECT COUNT(*) FROM drive_upload_sessions WHERE workspace=? AND (expires>? OR completing>?)),(SELECT COUNT(*) FROM drive_suite_groups WHERE workspace=?)`,
-			workspace, workspace, workspace, now.Unix(), now.Unix()-int64(completionClaim/time.Second), workspace).Scan(&files, &folders, &uploads, &suite); err != nil {
+		var files, folders, uploads, suite, vaults int
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_files WHERE workspace=?),(SELECT COUNT(*) FROM drive_folders WHERE workspace=?),(SELECT COUNT(*) FROM drive_upload_sessions WHERE workspace=? AND (expires>? OR completing>?)),(SELECT COUNT(*) FROM drive_suite_groups WHERE workspace=?),(SELECT COUNT(*) FROM drive_workspace_vaults WHERE workspace=?)`,
+			workspace, workspace, workspace, now.Unix(), now.Unix()-int64(completionClaim/time.Second), workspace, workspace).Scan(&files, &folders, &uploads, &suite, &vaults); err != nil {
 			return err
 		}
 		resource := fmt.Sprintf("%s name=%q", workspace, name)
 		// A suite group's workspace is never removed, even empty: KyIdentity may turn it on again.
-		if files+folders > 0 || suite > 0 {
-			if files+folders > 0 && confirm != name {
+		// A bound workspace holds its vault's files, so it is deleted recoverably too.
+		if files+folders+vaults > 0 || suite > 0 {
+			if files+folders+vaults > 0 && confirm != name {
 				return fmt.Errorf("%w: workspace is not empty; confirm with its name", ErrConflict)
 			}
 			recoverable = true
@@ -213,7 +214,7 @@ func (s *Store) DeletedWorkspaces(ctx context.Context, user string) ([]DeletedWo
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.deleted_at,COALESCE((SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=w.deleted_by),'a removed account'),
- COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0),
+ `+workspaceUsed+`,
  (SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id)
  FROM drive_workspaces w WHERE w.deleted_at!='' AND w.org_id=? ORDER BY w.deleted_at DESC,w.id`, org)
 	if err != nil {
@@ -275,6 +276,20 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 			if err != nil {
 				return err
 			}
+			// A bound vault is the workspace's content: it goes with it.
+			bound, err := column(ctx, tx, `SELECT vault_id FROM drive_workspace_vaults WHERE workspace=? AND org_id=?`, id, org)
+			if err != nil {
+				return err
+			}
+			var vaultBlobs []string
+			for _, v := range bound {
+				vb, err := dropVault(ctx, tx, org, v)
+				if err != nil {
+					return err
+				}
+				vaultBlobs = append(vaultBlobs, vb...)
+				counts += " vault=" + v
+			}
 			rest, err := removeWorkspace(ctx, tx, id)
 			if err != nil {
 				return err
@@ -283,7 +298,7 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 			if err != nil {
 				return err
 			}
-			b = inOrg(org, ids)
+			b = inOrg(org, append(ids, vaultBlobs...))
 			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", fmt.Sprintf("%s name=%q", id, name)+counts+rest)
 		})
 		if err != nil {
@@ -329,6 +344,7 @@ func removeWorkspace(ctx context.Context, tx *sql.Tx, workspace string) (string,
 		{"service_tokens", `UPDATE drive_service_tokens SET revoked=true WHERE workspace=? AND revoked=false`},
 		{"", `DELETE FROM drive_changes WHERE workspace=?`},
 		{"", `DELETE FROM drive_change_floor WHERE workspace=?`},
+		{"", `DELETE FROM drive_workspace_vaults WHERE workspace=?`},
 		{"", `DELETE FROM drive_workspaces WHERE id=?`},
 	})
 }

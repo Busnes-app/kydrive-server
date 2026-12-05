@@ -158,6 +158,11 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		if err = vault.VerifyRecord(before, record, signer); err != nil {
 			return err
 		}
+		if before != nil {
+			if err := boundMembership(ctx, tx, org, record); err != nil {
+				return err
+			}
+		}
 		// The log must pin the signer's current key: a replaced key signs nothing, and a
 		// replaced member signs only their own rekey until a manager re-adds them.
 		pinned, found := record.State.Member(user)
@@ -274,25 +279,9 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 // exact head. A newer committed head immediately invalidates a cached checkpoint.
 func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.Checkpoint, key *hybridsig.PublicKey, edit bool, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		org, err := vaultPrincipal(ctx, tx, user)
+		_, head, err := vaultDocumentScope(ctx, tx, user, id, edit)
 		if err != nil {
 			return err
-		}
-		head, current, err := vaultHead(ctx, tx, org, id)
-		if err != nil {
-			return err
-		}
-		member, found := current.State.Member(user)
-		if !found {
-			return vault.ErrMissing
-		}
-		if edit && member.Role == vault.Reader {
-			return vault.ErrDenied
-		}
-		if edit {
-			if err := vaultWritable(ctx, tx, org, id); err != nil {
-				return err
-			}
 		}
 		if vault.VerifyCheckpoint(key, cp, head, clock()) != nil {
 			return vault.ErrConflict

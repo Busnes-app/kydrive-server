@@ -16,6 +16,7 @@ kydrive-server
 
 # Frontend
 web/node_modules/
+web/vault.wasm
 web/test-results/
 web/playwright-report/
 .browser/

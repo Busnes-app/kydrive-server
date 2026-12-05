@@ -1,4 +1,6 @@
 import './theme';
+// Go's WebAssembly glue, bundled into this integrity-checked entry; the vault module loads lazily.
+import './vault/wasm_exec.js';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';

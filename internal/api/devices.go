@@ -55,8 +55,8 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	redirect := in.Redirect
 	if in.Platform == drive.VaultBrowserPlatform {
-		origin := s.config.Vault.BrowserOrigin
-		if origin == "" || in.Redirect != origin+"/" || s.config.Vault.Publisher == nil || s.config.Vault.Witness == nil {
+		origin := s.vaultOrigin()
+		if origin == "" || in.Redirect != origin+"/" {
 			s.driveError(w, drive.ErrInvalid)
 			return
 		}
