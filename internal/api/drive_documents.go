@@ -64,7 +64,7 @@ func (s *Server) driveNewDocument(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		s.discardBlob(r.Context(), st, version.Blob, err)
-		if errors.Is(err, drive.ErrConflict) {
+		if errors.Is(err, drive.ErrConflict) && !errors.Is(err, drive.ErrEncrypted) {
 			s.writeError(w, http.StatusConflict, "A file with that name already exists; choose another name")
 			return
 		}

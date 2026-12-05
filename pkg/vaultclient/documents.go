@@ -75,6 +75,16 @@ func (b *Session) SealRevision(in RevisionInput) (SealedRevision, error) {
 }
 
 func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
+	key, err := b.revisionKey(in, true)
+	if err != nil {
+		return nil, err
+	}
+	return decrypt(in.Body, key, vault.MaxDocumentBytes)
+}
+
+// revisionKey verifies a manifest's scope, signer, head and generation, and with whole its
+// size and digest against in.Body, and returns the generation's vault key.
+func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity, error) {
 	doc, err := b.currentDocument(in.File, false)
 	if err != nil {
 		return nil, err
@@ -82,7 +92,7 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 	revision := in.Manifest
 	if revision.File != doc.File || revision.Org != doc.Org || revision.Vault != doc.Vault || revision.Head.Log != doc.Head.Log ||
 		revision.Head.Sequence < 1 || revision.Head.Sequence > int64(len(b.active.records)) || revision.Number != in.Number ||
-		revision.Size != int64(len(in.Body)) || revision.Digest != vault.Digest(in.Body) {
+		whole && (revision.Size != int64(len(in.Body)) || revision.Digest != vault.Digest(in.Body)) {
 		return nil, errors.New("The requested vault revision did not verify")
 	}
 	record := b.active.records[revision.Head.Sequence-1]
@@ -92,11 +102,7 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 		err != nil || revision.Verify(public) != nil {
 		return nil, errors.New("The vault revision signer or head did not verify")
 	}
-	key, err := b.generationIdentity(revision.Generation)
-	if err != nil {
-		return nil, err
-	}
-	return decrypt(in.Body, key, vault.MaxDocumentBytes)
+	return b.generationIdentity(revision.Generation)
 }
 
 // generationIdentity returns the vault key of a verified generation, walking previous back

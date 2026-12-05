@@ -43,6 +43,9 @@ type VaultConfig struct {
 	Publisher     *hybridsig.PrivateKey
 	Witness       *hybridsig.PublicKey
 	BrowserOrigin string
+	// WitnessURL (KYDRIVE_VAULT_WITNESS_URL) is the witness's origin, which the web vault's
+	// relay (/api/vault-witness) forwards to. Empty leaves the web vault off.
+	WitnessURL string
 	// Gateway (KYDRIVE_VAULT_GATEWAY_KEY, std base64) is the vault gateway's Ed25519 key, the
 	// same key the relay lists in adminKeys. It signs the gateway's history reports; without
 	// it no edit reaches the relay, as the history it adds could not be charged.
@@ -523,6 +526,19 @@ func load(existing bool) (*Config, error) {
 			return nil, fmt.Errorf("KYDRIVE_VAULT_BROWSER_ORIGIN: %w", err)
 		}
 	}
+	if raw := getEnv("KYDRIVE_VAULT_WITNESS_URL", ""); raw != "" {
+		if cfg.Vault.Publisher == nil || cfg.Vault.Witness == nil {
+			return nil, errors.New("KYDRIVE_VAULT_WITNESS_URL requires vault publisher and witness keys")
+		}
+		if cfg.Vault.WitnessURL, err = httpsOrigin(raw, env == "development"); err != nil {
+			return nil, fmt.Errorf("KYDRIVE_VAULT_WITNESS_URL: %w", err)
+		}
+	}
+	// The Enterprise Key Steward is designed, not built: a configuration that relies on it
+	// refuses to start rather than run without it.
+	if steward := getEnv("KYDRIVE_KEY_STEWARD", ""); steward != "" && steward != "off" {
+		return nil, errors.New("KYDRIVE_KEY_STEWARD: the Enterprise Key Steward is not built in this release; unset it or set it to off")
+	}
 	if file := os.Getenv("KY_SCIM_TOKEN_FILE"); file != "" {
 		token, err := applysetup.Secret(file)
 		if err != nil {
@@ -682,6 +698,18 @@ func KyPostURL(raw string) (string, error) {
 }
 
 func vaultBrowserOrigin(raw, appURL string, development bool) (string, error) {
+	base, err := httpsOrigin(raw, development)
+	if err != nil {
+		return "", err
+	}
+	if app, err := url.Parse(appURL); err == nil && originOf(app) == base {
+		return "", errors.New("must be separate from KY_APP_URL")
+	}
+	return base, nil
+}
+
+// httpsOrigin is raw as a bare origin: HTTPS, or loopback HTTP in development.
+func httpsOrigin(raw string, development bool) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
 		(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.ForceQuery || u.RawQuery != "" ||
@@ -692,20 +720,18 @@ func vaultBrowserOrigin(raw, appURL string, development bool) (string, error) {
 	if u.Scheme != "https" && !(development && u.Scheme == "http" && loopback) {
 		return "", errors.New("HTTPS is required outside loopback development")
 	}
-	origin := func(uri *url.URL) string {
-		host := strings.ToLower(uri.Host)
-		if uri.Scheme == "https" {
-			host = strings.TrimSuffix(host, ":443")
-		} else if uri.Scheme == "http" {
-			host = strings.TrimSuffix(host, ":80")
-		}
-		return uri.Scheme + "://" + host
+	return originOf(u), nil
+}
+
+// originOf is the scheme and lowercase host of uri, without a default port.
+func originOf(uri *url.URL) string {
+	host := strings.ToLower(uri.Host)
+	if uri.Scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	} else if uri.Scheme == "http" {
+		host = strings.TrimSuffix(host, ":80")
 	}
-	base := origin(u)
-	if app, err := url.Parse(appURL); err == nil && origin(app) == base {
-		return "", errors.New("must be separate from KY_APP_URL")
-	}
-	return base, nil
+	return uri.Scheme + "://" + host
 }
 
 // testIssuer refuses an issuer outside the reserved .test domain (RFC 2606). The

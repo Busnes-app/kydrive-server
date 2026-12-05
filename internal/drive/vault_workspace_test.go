@@ -1,0 +1,204 @@
+package drive_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// boundFixture is a single-tenant store with a shared workspace "Team": wmgr manages it,
+// wed edits, wrd reads (each through a group); wout has no access.
+type boundFixture struct {
+	ctx context.Context
+	d   *drive.Store
+	db  *sql.DB
+	ws  string
+}
+
+func newBoundFixture(t *testing.T) *boundFixture {
+	t.Helper()
+	ctx, cfg := context.Background(), testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for _, u := range []struct{ id, role string }{{"wadmin", "admin"}, {"wmgr", "user"}, {"wed", "user"}, {"wrd", "user"}, {"wout", "user"}} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: u.id, Username: u.id, Role: u.role, Status: "active", SSOProvider: "scim"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := &boundFixture{ctx: ctx, d: st.Drive(), db: testdb.Open(t, cfg)}
+	w, err := f.d.CreateWorkspace(ctx, "wadmin", "Team", 1<<30)
+	noErr(t, "workspace", err)
+	f.ws = w.ID
+	for _, g := range []struct{ id, user, role string }{{"g-mgr", "wmgr", "manager"}, {"g-ed", "wed", "editor"}, {"g-rd", "wrd", "reader"}} {
+		noErr(t, "group", st.Groups().ReplaceGroup(ctx, &store.Group{ID: g.id, DisplayName: g.id, Members: []string{g.user}}, true))
+		noErr(t, "grant", f.d.Grant(ctx, "wadmin", f.ws, g.id, g.role))
+	}
+	return f
+}
+
+// bound plants a vault with members bound to workspace.
+func (f *boundFixture) bound(t *testing.T, workspace string, members ...[2]string) string {
+	t.Helper()
+	id := plantVault(t, f.db, drive.DefaultOrg, workspace, members...)
+	if _, err := f.db.Exec(`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES(?,?,?)`, workspace, drive.DefaultOrg, id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestBoundMembershipRules: in a bound vault a record is signed by a workspace manager, and
+// add, role and rekey never give anyone without workspace access a place or anyone a vault
+// role above their workspace role; remove and rotate stay open. An unbound vault is unlimited.
+func TestBoundMembershipRules(t *testing.T) {
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
+	unbound := plantVault(t, f.db, drive.DefaultOrg, f.ws, [2]string{"wmgr", vault.Manager})
+	rec := func(vaultID, signer, change, target, role string) vault.Record {
+		r := vault.Record{Org: drive.DefaultOrg, Vault: vaultID, Signer: signer, Change: change, Target: target}
+		r.State.Members = []vault.Member{{User: "wmgr", Role: vault.Manager}}
+		if target != "" && change != "remove" {
+			r.State.Members = append(r.State.Members, vault.Member{User: target, Role: role})
+			slices.SortFunc(r.State.Members, func(a, b vault.Member) int { return strings.Compare(a.User, b.User) })
+		}
+		return r
+	}
+	for _, c := range []struct {
+		r  vault.Record
+		ok bool
+	}{
+		{rec(id, "wmgr", "add", "wrd", vault.Reader), true},
+		{rec(id, "wmgr", "add", "wrd", vault.Editor), false},
+		{rec(id, "wmgr", "add", "wed", vault.Editor), true},
+		{rec(id, "wmgr", "add", "wed", vault.Manager), false},
+		{rec(id, "wmgr", "add", "wout", vault.Reader), false},
+		{rec(id, "wmgr", "role", "wed", vault.Manager), false},
+		{rec(id, "wmgr", "role", "wrd", vault.Reader), true},
+		{rec(id, "wmgr", "rekey", "wout", vault.Reader), false},
+		{rec(id, "wmgr", "rekey", "wrd", vault.Editor), false},
+		{rec(id, "wmgr", "rekey", "wed", vault.Editor), true},
+		{rec(id, "wmgr", "remove", "wout", ""), true},
+		{rec(id, "wmgr", "rotate", "", ""), true},
+		{rec(id, "wed", "remove", "wout", ""), false}, // signed by a workspace editor
+		{rec(id, "wout", "rotate", "", ""), false},
+		{rec(unbound, "wout", "add", "wout", vault.Manager), true},
+	} {
+		err := drive.BoundMembership(f.ctx, f.d, drive.DefaultOrg, c.r)
+		if c.ok && err != nil || !c.ok && !errors.Is(err, vault.ErrDenied) {
+			t.Errorf("%s by %s of %s as %q: %v", c.r.Change, c.r.Signer, c.r.Target, c.r.State.Members, err)
+		}
+	}
+}
+
+// TestBoundWorkspaceTakesOnlyCiphertext: the drive store refuses plaintext into a bound
+// workspace on every path that adds or moves bytes or names a folder, and still charges the
+// vault's ciphertext.
+func TestBoundWorkspaceTakesOnlyCiphertext(t *testing.T) {
+	f := newBoundFixture(t)
+	mine, err := f.d.EnsurePersonalWorkspace(f.ctx, "wmgr")
+	noErr(t, "My files", err)
+	v := drive.Version{Blob: uuid.NewString(), Digest: strings.Repeat("a", 64), Size: 3}
+	file, err := f.d.Publish(f.ctx, "wmgr", drive.File{Workspace: mine, Name: "a.txt"}, v, 0)
+	noErr(t, "publish to My files", err)
+	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
+	if got, err := f.d.WorkspaceVault(f.ctx, f.ws); err != nil || got != id {
+		t.Fatalf("bound vault %q, %v", got, err)
+	}
+	_, err = f.d.Publish(f.ctx, "wmgr", drive.File{Workspace: f.ws, Name: "b.txt"}, drive.Version{Blob: uuid.NewString(), Digest: strings.Repeat("b", 64)}, 0)
+	wantEncrypted(t, "empty file", err)
+	_, err = f.d.StartUpload(f.ctx, "wmgr", drive.UploadSession{Workspace: f.ws, Name: "c.bin", Size: 10}, 1<<20)
+	wantEncrypted(t, "upload session", err)
+	_, err = f.d.CopyFile(f.ctx, "wmgr", file.ID, drive.Location{Workspace: f.ws, Name: "a.txt"})
+	wantEncrypted(t, "copy", err)
+	_, err = f.d.MoveFile(f.ctx, "wmgr", file.ID, 1, drive.Location{Workspace: f.ws, Name: "a.txt"})
+	wantEncrypted(t, "move", err)
+	_, err = f.d.AddFolder(f.ctx, "wmgr", f.ws, "", "Secret plans")
+	wantEncrypted(t, "folder", err)
+	// A folder from before binding (binding now refuses one) keeps its name: no rename or move.
+	old := uuid.NewString()
+	if _, err := f.db.Exec(`INSERT INTO drive_folders(id,workspace,parent,name,name_hmac) VALUES(?,?,'','Old',?)`, old, f.ws, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.d.MoveFolder(f.ctx, "wmgr", old, "", "Secret plans")
+	wantEncrypted(t, "folder rename", err)
+	noErr(t, "ciphertext", drive.VaultFits(f.ctx, f.d, drive.DefaultOrg, id, 1))
+	if _, err := f.d.Publish(f.ctx, "wmgr", drive.File{Workspace: mine, Name: "d.txt"}, drive.Version{Blob: uuid.NewString(), Digest: strings.Repeat("d", 64)}, 0); err != nil {
+		t.Fatalf("an unbound workspace refused plaintext: %v", err)
+	}
+}
+
+func wantEncrypted(t *testing.T, what string, err error) {
+	t.Helper()
+	if !errors.Is(err, drive.ErrEncrypted) {
+		t.Fatalf("%s: %v, want ErrEncrypted", what, err)
+	}
+}
+
+// TestBoundWorkspaceDeletion: a bound workspace holds its vault's files, so deleting it asks for
+// its name and is recoverable; its purge takes the vault with its blobs.
+func TestBoundWorkspaceDeletion(t *testing.T) {
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
+	vaultBlob := uuid.NewString()
+	if _, err := f.db.Exec(`INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest) VALUES(?,?,?,1,?,'d',4,'{}')`, drive.DefaultOrg, id, uuid.NewString(), vaultBlob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.DeleteWorkspace(f.ctx, "wadmin", f.ws, ""); !errors.Is(err, drive.ErrConflict) {
+		t.Fatalf("an unconfirmed delete of a bound workspace: %v", err)
+	}
+	recoverable, err := f.d.DeleteWorkspace(f.ctx, "wadmin", f.ws, "Team")
+	if err != nil || !recoverable {
+		t.Fatalf("delete: %v recoverable=%v", err, recoverable)
+	}
+	blobs, err := f.d.PurgeDeletedWorkspaces(f.ctx, time.Now().Add(48*time.Hour), 1)
+	noErr(t, "purge", err)
+	if !slices.Contains(blobs, drive.OrgBlob{Org: drive.DefaultOrg, ID: vaultBlob}) {
+		t.Fatalf("blobs %v miss the vault's", blobs)
+	}
+	var n int
+	if err := f.db.QueryRow(`SELECT (SELECT COUNT(*) FROM drive_vaults WHERE id=?)+(SELECT COUNT(*) FROM drive_workspace_vaults WHERE vault_id=?)+(SELECT COUNT(*) FROM drive_workspaces WHERE id=?)`, id, id, f.ws).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows of the purged workspace and its vault are left (%v)", n, err)
+	}
+}
+
+// TestBindingGoesWithItsVault: a vault deleted (its last member erased) frees its workspace.
+func TestBindingGoesWithItsVault(t *testing.T) {
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
+	if _, err := f.db.Exec(`DELETE FROM drive_vaults WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.d.WorkspaceVault(f.ctx, f.ws); err != nil || got != "" {
+		t.Fatalf("binding outlived its vault: %q %v", got, err)
+	}
+}
+
+// TestEraseDropsTheVaultBoundToMyFiles: erasing an account takes the vault bound to its My
+// files, as it takes the files, even while another member keeps an account.
+func TestEraseDropsTheVaultBoundToMyFiles(t *testing.T) {
+	o, _, _, _, _ := eraseFixture(t)
+	mine := o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a1'`)
+	id := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager}, [2]string{"a2", vault.Reader})
+	o.exec(t, `INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES(?,'org-a',?)`, mine, id)
+	kept := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager}, [2]string{"a2", vault.Reader})
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, id) != 0 {
+		t.Fatal("the vault bound to the erased member's My files survived")
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, kept) != 1 {
+		t.Fatal("an unbound shared vault went with its founder")
+	}
+}

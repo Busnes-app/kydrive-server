@@ -1,8 +1,11 @@
 # Vault browser WebAssembly
 
 ## Purpose
-Own the staging-only WebAssembly acceptance adapter. Q13 bars this separate-origin site
-from shipping. Put client protocol changes in `pkg/vaultclient`.
+Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`). Under D13's 29 Nov
+amendment it also ships inside the main web app, which shows the persistent unverified-code
+notice. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
+actions are the contract in `docs/superpowers/specs/2026-12-04-workspace-vaults.md` (Browser
+adapter). Put client protocol changes in `pkg/vaultclient`.
 
 ## Local Contracts
 - Use the existing age hybrid identity and vault signature and checkpoint implementations.
@@ -15,7 +18,11 @@ from shipping. Put client protocol changes in `pkg/vaultclient`.
   against the current head. Refresh a checkpoint only after verifying the same head with
   the pinned witness. The runbook owns staging scope and hosting.
 - Serve the plaintext revision cap from WebAssembly. Check the encrypted size before signing.
+- Revision bytes go through `kyDriveVaultBytes` with `js.CopyBytesToGo`/`CopyBytesToJS`, never
+  base64. Handles are small integers, at most `maxStreams`; an error, `End`, `closeVault` or
+  `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
+- `recoveryRestore` restores only the linked account's copy and seals it like `createKey`.
 
 ## Verification
-CI runs shared client revision tests through `go_js_wasm_exec`.
+CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

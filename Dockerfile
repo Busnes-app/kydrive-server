@@ -1,12 +1,31 @@
 # Multi-stage build for kydrive-server
 
-# Stage 1: Build React frontend
-# Builders run on the build host and cross-compile, so an arm64 image needs no emulation.
+# Go builders run on the build host and cross-compile.
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS go-base
+ARG TARGETOS=linux
+ARG TARGETARCH
+ENV GOOS=$TARGETOS GOARCH=$TARGETARCH
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+
+# The browser vault adapter, an asset of the web bundle. WebAssembly is the same for every
+# image platform. The committed wasm_exec.js glue must be this Go's own copy.
+FROM go-base AS vault-wasm-builder
+COPY cmd/vault-browser/ ./cmd/vault-browser/
+COPY internal/ ./internal/
+COPY pkg/ ./pkg/
+COPY web/src/vault/wasm_exec.js ./wasm_exec.js
+RUN GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o vault.wasm ./cmd/vault-browser \
+    && cmp wasm_exec.js "$(go env GOROOT)/lib/wasm/wasm_exec.js"
+
+# Build the React frontend. Builders run on the build host, so an arm64 image needs no emulation.
 FROM --platform=$BUILDPLATFORM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend-builder
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci
 COPY web/ ./
+COPY --from=vault-wasm-builder /app/vault.wasm ./vault.wasm
 RUN npm run build
 
 # Export only the unsigned release manifest; the signer and its keys never run in this build.
@@ -21,15 +40,6 @@ RUN node release-assets.mjs manifest "$VERSION" "$CHANNEL" "$SEQUENCE" "$MIN_SEQ
 
 FROM scratch AS web-release-manifest
 COPY --from=manifest-builder /kyverify-release.json /kyverify-release.json
-
-# Stage 2: Build Go Standalone Binary
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS go-base
-ARG TARGETOS=linux
-ARG TARGETARCH
-ENV GOOS=$TARGETOS GOARCH=$TARGETARCH
-WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
 
 # Build the independent witness without importing the web client or server.
 FROM go-base AS vault-witness-builder

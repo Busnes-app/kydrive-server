@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "build:vault": "cd .. && GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags='-s -w' -o web/vault.wasm ./cmd/vault-browser && cmp web/src/vault/wasm_exec.js \"$(go env GOROOT)/lib/wasm/wasm_exec.js\"",
     "build": "tsc -b && vite build && vite build --mode whiteboard && node release-assets.mjs prepare",
     "preview": "vite preview",
     "test": "vitest run",

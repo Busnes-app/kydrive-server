@@ -1,2 +1,3 @@
 # Old product names that stay, each with its reason (ky-ui check-brand.mjs).
 web/src/pages/(Settings|PersonalSettings)\.tsx:from '\./KyPost'  # module path, not copy
+web/src/vault/(client|fake\.test-support)\.ts:KyDrive-(Vault-Revision|Vault-Checkpoint|Date)  # signed vault wire headers, not copy

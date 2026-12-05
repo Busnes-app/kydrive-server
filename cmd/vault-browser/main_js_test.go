@@ -1,0 +1,293 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"syscall/js"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+	"github.com/google/uuid"
+)
+
+// call goes through the kyDriveVault global, as the web app does.
+func call(t *testing.T, action string, input any, out any) string {
+	t.Helper()
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Value json.RawMessage `json:"value"`
+		Error string          `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(js.Global().Call("kyDriveVault", action, string(body)).String()), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Error == "" && out != nil {
+		if err := json.Unmarshal(result.Value, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return result.Error
+}
+
+func must(t *testing.T, action string, input any, out any) {
+	t.Helper()
+	if e := call(t, action, input, out); e != "" {
+		t.Fatalf("%s: %s", action, e)
+	}
+}
+
+// transfer goes through kyDriveVaultBytes.
+func transfer(action string, handle any, p any) ([]byte, string) {
+	if b, ok := p.([]byte); ok {
+		array := js.Global().Get("Uint8Array").New(len(b))
+		js.CopyBytesToJS(array, b)
+		p = array
+	}
+	r := js.Global().Call("kyDriveVaultBytes", action, handle, p)
+	if e := r.Get("error"); !e.IsUndefined() {
+		return nil, e.String()
+	}
+	out := make([]byte, r.Get("bytes").Length())
+	js.CopyBytesToGo(out, r.Get("bytes"))
+	return out, ""
+}
+
+func link(t *testing.T, b *browser, a account) {
+	t.Helper()
+	if _, err := b.invoke("device", nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(a)
+	if _, err := b.invoke("link", raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBrowserVaultActions(t *testing.T) {
+	b := &browser{}
+	register(b)
+	acct := account{Token: "kyd_test", User: "usr_a", Org: uuid.NewString()}
+	link(t, b, acct)
+	var sealedKey []byte
+	must(t, "createKey", "correct horse battery", &sealedKey)
+	var pin vaultclient.MemberPin
+	var key vaultclient.MemberKey
+	must(t, "identity", nil, &pin)
+	must(t, "publicKey", nil, &key)
+	var create vault.Record
+	must(t, "createVault", nil, &create)
+	witness, _ := hybridsig.Generate()
+	head := vault.Head{Log: create.Link().Hash(), Sequence: 1, Hash: create.Link().Hash()}
+	cp := vault.Checkpoint{Head: head, IssuedMS: time.Now().UnixMilli()}
+	msg, _ := json.Marshal(struct {
+		Head     vault.Head `json:"head"`
+		IssuedMS int64      `json:"issued_ms"`
+	}{cp.Head, cp.IssuedMS})
+	cp.Signature, _ = witness.Sign("kydrive-vault-checkpoint-v1", msg)
+	must(t, "openVault", vaultclient.HistoryInput{Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: []vault.Record{create},
+		Keys: map[string]vaultclient.MemberKey{"usr_a": key}, Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}, nil)
+
+	// Tree: create a file, then a version, and list it with its opened name.
+	file := uuid.NewString()
+	if e := call(t, "treeList", map[string]string{"Parent": ""}, nil); e == "" {
+		t.Fatal("listed a tree before treeReset")
+	}
+	must(t, "treeReset", map[string]string{"Vault": create.Vault}, nil)
+	var op vault.Deletion
+	must(t, "treeChange", vaultclient.TreeChange{Action: vault.Create, Kind: vault.FileItem, Item: file, Name: "notes.txt"}, &op)
+	var verified struct {
+		Head   vault.TreeHead `json:"head"`
+		Cursor int64          `json:"cursor"`
+	}
+	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 1, Op: &op}}}, &verified)
+	if verified.Cursor != 1 || verified.Head.Sequence != 1 || verified.Head.Hash != op.Hash() {
+		t.Fatalf("treeVerify returned %+v", verified)
+	}
+
+	// Seal through handles and the byte path.
+	body := bytes.Repeat([]byte("0123456789abcdef"), 9000)
+	var handle int
+	must(t, "sealBegin", map[string]any{"File": file, "Number": 1}, &handle)
+	var ciphertext []byte
+	for i := 0; i < len(body); i += 50000 {
+		out, e := transfer("sealWrite", handle, body[i:min(i+50000, len(body))])
+		if e != "" {
+			t.Fatal(e)
+		}
+		ciphertext = append(ciphertext, out...)
+	}
+	if _, e := transfer("openWrite", handle, []byte("x")); e == "" {
+		t.Fatal("wrote ciphertext to a sealing handle")
+	}
+	var sealed struct {
+		Manifest vault.Revision `json:"manifest"`
+		Tail     []byte         `json:"tail"`
+	}
+	must(t, "sealEnd", map[string]int{"Handle": handle}, &sealed)
+	ciphertext = append(ciphertext, sealed.Tail...)
+	if sealed.Manifest.Size != int64(len(ciphertext)) || sealed.Manifest.Digest != vault.Digest(ciphertext) {
+		t.Fatal("the manifest does not cover the ciphertext")
+	}
+	if e := call(t, "sealEnd", map[string]int{"Handle": handle}, nil); e == "" {
+		t.Fatal("ended a freed handle")
+	}
+	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 2, Revision: &sealed.Manifest}}}, &verified)
+
+	var items []treeEntry
+	must(t, "treeList", map[string]string{"Parent": ""}, &items)
+	if len(items) != 1 || items[0] != (treeEntry{ID: file, Kind: vault.FileItem, State: "live", Latest: 1, Name: "notes.txt"}) {
+		t.Fatalf("treeList returned %+v", items)
+	}
+
+	// A member-signed create whose sealed name does not open is listed, flagged.
+	_, ml, ed := b.identity.Secrets()
+	signing, _ := hybridsig.FromSeeds(ml, ed)
+	other := uuid.NewString()
+	must(t, "treeChange", vaultclient.TreeChange{Action: vault.Create, Kind: vault.FileItem, Item: other, Name: "other"}, &op)
+	op.Name[0] ^= 1
+	op, _ = op.Sign(signing)
+	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 3, Op: &op}}}, &verified)
+	must(t, "treeList", map[string]string{"Parent": ""}, &items)
+	if len(items) != 2 || items[0].ID != other || !items[0].NameError || items[0].Name != "" {
+		t.Fatalf("an unopened name was not flagged: %+v", items)
+	}
+
+	// Open through handles; tampering fails at the end and frees the handle.
+	open := func(ciphertext []byte) ([]byte, string) {
+		var h int
+		must(t, "openBegin", map[string]any{"File": file, "Number": 1, "Manifest": sealed.Manifest}, &h)
+		var plain []byte
+		for i := 0; i < len(ciphertext); i += 70000 {
+			out, e := transfer("openWrite", h, ciphertext[i:min(i+70000, len(ciphertext))])
+			if e != "" {
+				return nil, e
+			}
+			plain = append(plain, out...)
+		}
+		var last []byte
+		if e := call(t, "openEnd", map[string]int{"Handle": h}, &last); e != "" {
+			return nil, e
+		}
+		return append(plain, last...), ""
+	}
+	if plain, e := open(ciphertext); e != "" || !bytes.Equal(plain, body) {
+		t.Fatalf("round trip: %q", e)
+	}
+	if _, e := open(ciphertext[:len(ciphertext)-1]); e == "" {
+		t.Fatal("a truncated revision opened")
+	}
+	// Only the manifest the verified tree records for that number opens (no rollback).
+	if e := call(t, "openBegin", map[string]any{"File": file, "Number": 2, "Manifest": sealed.Manifest}, nil); e == "" {
+		t.Fatal("opened a revision number the tree does not record")
+	}
+	// A validly signed revision 1 the tree never verified (another sealing) does not open either.
+	var h2 int
+	must(t, "sealBegin", map[string]any{"File": file, "Number": 1}, &h2)
+	if _, e := transfer("sealWrite", h2, []byte("an older or forked body")); e != "" {
+		t.Fatal(e)
+	}
+	var unverified struct {
+		Manifest vault.Revision `json:"manifest"`
+	}
+	must(t, "sealEnd", map[string]int{"Handle": h2}, &unverified)
+	if e := call(t, "openBegin", map[string]any{"File": file, "Number": 1, "Manifest": unverified.Manifest}, nil); e == "" {
+		t.Fatal("opened a signed manifest that differs from the verified one")
+	}
+	if len(b.streams) != 0 {
+		t.Fatalf("%d handles left open", len(b.streams))
+	}
+	// An abandoned stream is closed and its handle freed.
+	var abandoned int
+	must(t, "openBegin", map[string]any{"File": file, "Number": 1, "Manifest": sealed.Manifest}, &abandoned)
+	must(t, "streamClose", map[string]int{"Handle": abandoned}, nil)
+	if _, e := transfer("openWrite", abandoned, ciphertext[:10]); e == "" || len(b.streams) != 0 {
+		t.Fatal("streamClose left the handle open")
+	}
+
+	// Bad calls and the handle cap.
+	if _, e := transfer("sealWrite", 1, "text"); e == "" {
+		t.Fatal("took a string")
+	}
+	for i := 1; i <= maxStreams; i++ {
+		must(t, "sealBegin", map[string]any{"File": file, "Number": 2}, &handle)
+		if handle != i {
+			t.Fatalf("handle %d, want %d", handle, i)
+		}
+	}
+	if e := call(t, "sealBegin", map[string]any{"File": file, "Number": 2}, nil); e == "" {
+		t.Fatal("opened more than the handle cap")
+	}
+	if _, e := transfer("sealWrite", 3, []byte("x")); e != "" {
+		t.Fatal(e)
+	}
+	must(t, "closeVault", nil, nil)
+	if _, e := transfer("sealWrite", 3, []byte("x")); e == "" || len(b.streams) != 0 {
+		t.Fatal("closeVault left handles open")
+	}
+
+	// Recovery: create on this browser, restore on a newly linked one.
+	var recovery, again struct {
+		Recovery string                     `json:"recovery"`
+		Upload   vaultclient.RecoveryUpload `json:"upload"`
+		Sealed   []byte                     `json:"sealed"`
+	}
+	must(t, "recoveryCreate", nil, &recovery)
+	// The sealed copy, kept while the registration is in flight, gives back the same key and
+	// registration; it is not readable without the account key.
+	if len(recovery.Sealed) == 0 || bytes.Contains(recovery.Sealed, []byte(recovery.Recovery)) {
+		t.Fatal("recoveryCreate returned no sealed copy, or a readable one")
+	}
+	must(t, "recoveryCreate", map[string]any{"Sealed": recovery.Sealed}, &again)
+	if again.Recovery != recovery.Recovery || again.Upload.Record.Hash() != recovery.Upload.Record.Hash() {
+		t.Fatal("the pending recovery did not resume as the same registration")
+	}
+	tampered := bytes.Clone(recovery.Sealed)
+	tampered[len(tampered)-1] ^= 1
+	if e := call(t, "recoveryCreate", map[string]any{"Sealed": tampered}, nil); e == "" {
+		t.Fatal("resumed a tampered pending recovery")
+	}
+	restore := func(b2 *browser, text string) error {
+		raw, _ := json.Marshal(map[string]any{"Recovery": text, "Upload": recovery.Upload, "Passphrase": "another good passphrase"})
+		_, err := b2.invoke("recoveryRestore", raw)
+		return err
+	}
+	stranger := &browser{}
+	link(t, stranger, account{Token: "kyd_x", User: "usr_b", Org: acct.Org})
+	if restore(stranger, recovery.Recovery) == nil {
+		t.Fatal("restored another account's copy")
+	}
+	other2, _ := vaultclient.GenerateRecoveryKey()
+	b2 := &browser{}
+	link(t, b2, acct)
+	if restore(b2, other2.String()) == nil {
+		t.Fatal("restored with the wrong recovery key")
+	}
+	raw, _ := json.Marshal(map[string]any{"Recovery": recovery.Recovery, "Upload": recovery.Upload, "Passphrase": "another good passphrase"})
+	restored, err := b2.invoke("recoveryRestore", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = json.Marshal(map[string]any{"Passphrase": "another good passphrase", "Sealed": restored})
+	if user, err := (&browser{}).invoke("unlock", raw); err != nil || user != "usr_a" {
+		t.Fatalf("the restored key did not unlock: %v", err)
+	}
+	if b2.identity.PublicKey().Fingerprint() != pin.Fingerprint {
+		t.Fatal("restored a different identity")
+	}
+
+	// Sign-out locks: no signing, no key, no vault until the passphrase unlocks it again.
+	must(t, "lock", nil, nil)
+	if call(t, "sign", map[string]any{"Origin": "https://drive.example", "Method": "GET", "Path": "/api/x"}, nil) == "" ||
+		call(t, "publicKey", nil, nil) == "" || call(t, "recoveryCreate", nil, nil) == "" || b.device != nil || b.identity != nil {
+		t.Fatal("the locked browser still signs or holds a key")
+	}
+	must(t, "unlock", map[string]any{"Passphrase": "correct horse battery", "Sealed": sealedKey}, nil)
+	must(t, "sign", map[string]any{"Origin": "https://drive.example", "Method": "GET", "Path": "/api/x"}, nil)
+}

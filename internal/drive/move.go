@@ -143,6 +143,10 @@ func (s *Store) MoveFolder(ctx context.Context, user, id, parent, name string) (
 		if err := authorizeItem(ctx, tx, user, f.Workspace, parent, "", 2); err != nil {
 			return err
 		}
+		// A folder name is plaintext: one from before binding may not be renamed or moved.
+		if err := plaintextOK(ctx, tx, f.Workspace); err != nil {
+			return err
+		}
 		if err := parentOK(ctx, tx, f.Workspace, parent); err != nil {
 			return err
 		}

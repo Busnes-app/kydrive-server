@@ -1,5 +1,6 @@
 /// <reference types="vitest/config" />
-import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { brandHtml, brandManifest } from './src/brandBuild';
@@ -47,6 +48,29 @@ function excalidrawSelfHosted(): Plugin {
   };
 }
 
+// The vault WebAssembly (npm run build:vault) becomes a hashed asset of the main bundle. Its
+// SHA-384 is baked into the entry script, which is itself integrity-checked, and the page
+// fetches the file with that integrity. Tests and the dev server get no file and no hash.
+function vaultWasm(main: boolean): Plugin {
+  const id = 'virtual:vault-wasm';
+  let build = false;
+  return {
+    name: 'vault-wasm',
+    configResolved(config) { build = config.command === 'build' && main; },
+    resolveId(source) { return source === id ? '\0' + id : null; },
+    load(source) {
+      if (source !== '\0' + id) return null;
+      if (!build) return 'export const url = ""; export const integrity = "";';
+      if (!existsSync('vault.wasm')) this.error('Missing web/vault.wasm: run npm run build:vault first (needs Go)');
+      const bytes = readFileSync('vault.wasm');
+      const fileName = `assets/vault-${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}.wasm`;
+      this.emitFile({ type: 'asset', fileName, source: bytes });
+      const integrity = `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
+      return `export const url = ${JSON.stringify('/' + fileName)}; export const integrity = ${JSON.stringify(integrity)};`;
+    },
+  };
+}
+
 // Product name in the HTML titles and the install manifest, from ky-ui brand-build.json.
 function brandNames(whiteboard: boolean): Plugin {
   return {
@@ -59,7 +83,7 @@ function brandNames(whiteboard: boolean): Plugin {
 }
 
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), mode === 'whiteboard' && excalidrawSelfHosted(), brandNames(mode === 'whiteboard')],
+  plugins: [react(), vaultWasm(mode !== 'whiteboard'), mode === 'whiteboard' && excalidrawSelfHosted(), brandNames(mode === 'whiteboard')],
   server: {
     port: 5173,
     proxy: {

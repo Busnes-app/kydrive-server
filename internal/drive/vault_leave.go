@@ -75,6 +75,11 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 	if err != nil {
 		return nil, err
 	}
+	// A vault bound to my My files goes with it, as its plaintext files would.
+	bound, err := column(ctx, tx, `SELECT vault_id FROM drive_workspace_vaults WHERE org_id=? AND workspace=?`, org, mine)
+	if err != nil {
+		return nil, err
+	}
 	var blobs []string
 	for i, id := range ids {
 		last, err := lastMember(ctx, tx, org, user, members[i])
@@ -82,17 +87,9 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 			return nil, err
 		}
 		switch {
-		case last:
-			b, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 UNION ALL
-SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
-WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, id)
+		case last || slices.Contains(bound, id):
+			b, err := dropVault(ctx, tx, org, id)
 			if err != nil {
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, retireRooms+` WHERE b.org_id=? AND b.vault_id=? ON CONFLICT DO NOTHING`, org, id); err != nil {
-				return nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id); err != nil {
 				return nil, err
 			}
 			blobs = append(blobs, b...)
@@ -103,6 +100,22 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, i
 		}
 	}
 	return blobs, nil
+}
+
+// dropVault deletes vault id with everything in it, retiring its rooms, and returns its blobs
+// and checkpoint objects for removal after commit.
+func dropVault(ctx context.Context, tx *sql.Tx, org, id string) ([]string, error) {
+	b, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 UNION ALL
+SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
+WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, retireRooms+` WHERE b.org_id=? AND b.vault_id=? ON CONFLICT DO NOTHING`, org, id); err != nil {
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id)
+	return b, err
 }
 
 // lastMember is true when user is in members and no other member has an account in org.
