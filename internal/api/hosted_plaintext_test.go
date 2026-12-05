@@ -311,3 +311,16 @@ func compact(s []string) []string {
 	}
 	return out
 }
+
+// TestSettingsAdvertiseE2EOnly: the public settings tell web and app clients, before sign-in,
+// that hosted refuses plaintext content; single mode never says so.
+func TestSettingsAdvertiseE2EOnly(t *testing.T) {
+	m := setupMultiServer(t)
+	if w := do(t, m.srv, http.MethodGet, "/api/settings", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"e2e_only":true`) {
+		t.Fatalf("hosted settings: %d %s", w.Code, w.Body)
+	}
+	srv, _, _ := setupTestServer(t)
+	if w := do(t, srv, http.MethodGet, "/api/settings", nil); w.Code != 200 || strings.Contains(w.Body.String(), "e2e_only") {
+		t.Fatalf("single settings: %d %s", w.Code, w.Body)
+	}
+}

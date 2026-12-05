@@ -56,6 +56,9 @@ one. With the extension, the extension's own pins replace the server-supplied on
   edit grant; reads stay.
 - A bound workspace refuses every plaintext upload path (409, "This workspace is end-to-end
   encrypted").
+- `GET /api/settings` (public tier, before sign-in) carries `"e2e_only": true` on a hosted
+  (multi-tenant) drive, which refuses every plaintext content route with 403 `e2e_only`
+  (`internal/api/hosted_plaintext.go`). Single-tenant answers never carry the field.
 
 ## Browser adapter (`cmd/vault-browser`, `kyDriveVault`)
 
@@ -108,6 +111,39 @@ The existing actions stay. New ones:
   vault and reloads the tree; the Refresh button does the same.
 - Sign-out locks the vault first. A key enrollment or recovery registration cut short is
   finished at the next unlock, with the same recovery key.
+- Hosted (`e2e_only`): a workspace with a role opens only in the vault view. With the vault
+  off the drive says encrypted files are unavailable right now; a workspace that holds
+  plaintext files says so, with no upload, download or new document. Shared with me lists and
+  organises (new folder, rename, trash) but offers no download, editor, upload or new
+  document. The share dialog has no guest links and Server settings no guest link policy. The
+  guest page (`/g/`) and the whiteboard editor say they are not available and request nothing
+  else. Single-tenant is unchanged.
+
+## Clients on hosted drives
+
+Every client reads `e2e_only` from `GET /api/settings` (public, so before sign-in) and, when
+it is true, never calls a refused route; a 403 with `"code": "e2e_only"` from an older server
+means the same. For the Android client that means:
+
+- Uploads: replace `POST /api/drive/workspaces/{id}/uploads` and the resumable
+  `POST /api/drive/workspaces/{id}/upload-sessions`, `GET`/`PUT`/`DELETE
+  /api/drive/upload-sessions/{sid}` and `POST .../complete` (camera and share-sheet uploads,
+  background resume) with sealed vault uploads: `POST /api/vaults/{id}/files/{file}/uploads`,
+  then `/api/vault-uploads/{sid}` (`PUT` ranges, `GET` status, `POST .../complete`, `DELETE`).
+- Opening, previewing, offline copies and "save to device": replace
+  `GET /api/drive/files/{id}/download` with `GET /api/vaults/{id}/files/{file}/versions/{revision}`
+  for the version the verified tree names, decrypted on the device.
+- Listing and file actions inside a vault workspace come from the vault feed and tree
+  (`/api/vaults/{id}/feed`, `/tree`, `/items/{item}`), not the plaintext file list.
+- New document or whiteboard (`POST /api/drive/workspaces/{id}/documents`): hide it; encrypted
+  documents come with the CryptPad work.
+- Guest links (`GET`/`POST /api/drive/{files|folders}/{id}/guest-links`) and any handling of
+  `/g/` links (`/api/public/links/view|download|upload`): hide them; the E2E public links of a
+  later change replace them.
+- Shared with me: plaintext shares have nothing to download on hosted; show the list without
+  open or download until shares of vault items exist.
+- Show the server's `e2e_only` message instead of a generic error when a refused route still
+  answers 403.
 
 ## Not in this change
 

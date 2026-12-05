@@ -4,6 +4,7 @@ import { bytes, record } from './drive/client';
 import { ChevronRight, Download, FolderOpen, Upload } from 'lucide-react';
 import { FolderIcon, iconFor } from './drive/FileIcon';
 import { names } from '../brand';
+import { e2eOnly } from '../api';
 
 type Item = { kind: 'file' | 'folder'; id: string; name: string; size: number };
 type Listing = { name: string; kind: string; upload_only: boolean; path: Item[]; items: Item[] };
@@ -23,6 +24,8 @@ export function GuestPage() {
   const [folder, setFolder] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  // Hosted refuses these plaintext guest links: nothing here is requested there.
+  const [hosted, setHosted] = useState<boolean | null>(null);
   const download = useRef<HTMLFormElement>(null);
   const fileField = useRef<HTMLInputElement>(null);
 
@@ -39,7 +42,8 @@ export function GuestPage() {
     } catch { setMessage('Something went wrong. Try again.'); } finally { setBusy(false); }
   }, [token]);
 
-  useEffect(() => { if (token) void load('', ''); else setMessage('This link is incomplete.'); }, [token, load]);
+  useEffect(() => { let live = true; void e2eOnly().then(h => { if (live) setHosted(h); }); return () => { live = false; }; }, []);
+  useEffect(() => { if (hosted !== false) return; if (token) void load('', ''); else setMessage('This link is incomplete.'); }, [hosted, token, load]);
 
   const get = (id: string) => { if (fileField.current && download.current) { fileField.current.value = id; download.current.submit(); } };
   const send = async (files: FileList | null) => {
@@ -59,6 +63,11 @@ export function GuestPage() {
   return <main className="guest-page">
     <div className="guest-brand"><img src="/app-icon.png" width={28} height={28} alt="" style={{ borderRadius: 8 }} />{names.drive}</div>
     <header><h1 className="page-title">{view?.name ?? 'Shared with you'}</h1>{view && !view.upload_only && <p className="page-desc">Shared with you through a guest link.</p>}</header>
+    {hosted && <section className="panel drive-empty">
+      <FolderOpen size={32} aria-hidden="true" />
+      <h3>Links like this are not available here</h3>
+      <p>This server stores only end-to-end encrypted files. Ask whoever sent the link to share the files another way.</p>
+    </section>}
     {needPassword && <form onSubmit={unlock} className="panel form">
       <p>This link needs a password. Ask whoever sent it.</p>
       <label className="field">Password<input type="password" autoFocus required value={password} onChange={e => setPassword(e.target.value)} /></label>
@@ -78,11 +87,11 @@ export function GuestPage() {
       {view.items.length === 0 && <div className="drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>This folder is empty.</h3></div>}
     </div>}
     {message && <p role="status" className="alert alert-info">{message}</p>}
-    <form ref={download} method="post" action="/api/public/links/download" hidden>
+    {!hosted && <form ref={download} method="post" action="/api/public/links/download" hidden>
       <input type="hidden" name="token" value={token} readOnly />
       <input type="hidden" name="password" value={password} readOnly />
       <input type="hidden" name="file" ref={fileField} />
-    </form>
+    </form>}
     <p className="guest-note">Shared through {names.drive}. Only open files you expect.</p>
   </main>;
 }

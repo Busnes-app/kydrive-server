@@ -38,6 +38,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.multi() {
 		out["sso_required"] = true
+		// Clients offer only vault routes: hosted refuses plaintext content (hosted_plaintext.go).
+		out["e2e_only"] = true
 	}
 
 	user, _, err := s.sessions.AuthenticateRequest(r)
