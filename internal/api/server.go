@@ -423,8 +423,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
 	s.mux.HandleFunc("PUT /api/auth/preferences", s.requireAuthenticated(s.handleSetPreferences))
 	s.mux.HandleFunc("GET /api/suite/apps", s.requireAuthenticated(s.handleSuiteApps))
-	// KyPost's signed routes (kypost.go); the ticket upload is ServeHTTP's.
-	s.mux.HandleFunc("POST /api/suite/kypost/upload-tickets", s.kypostSigned(kypostEventTicket, 60, s.kypostTicket))
+	// KyPost's signed routes (kypost.go); the ticket upload is ServeHTTP's. Tickets store
+	// server-readable files, so hosted refuses both until KyPost's encrypted drop box exists.
+	s.mux.HandleFunc("POST /api/suite/kypost/upload-tickets", s.plaintext(s.kypostSigned(kypostEventTicket, 60, s.kypostTicket)))
 	s.mux.HandleFunc("POST /api/suite/kypost/status", s.kypostSigned(kypostEventStatus, 120, s.kypostStatusRoute))
 	s.mux.HandleFunc("GET /api/settings/kypost", s.platformAdmin(s.handleKyPostStatus))
 	s.mux.HandleFunc("POST /api/auth/step-up", s.requireAuthenticated(s.handleStepUp))
@@ -650,7 +651,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Range")
 			w.Header().Set("Access-Control-Expose-Headers", "Upload-Offset")
 		}
-		s.handleTicketUpload(w, r, p)
+		s.plaintext(func(w http.ResponseWriter, r *http.Request) { s.handleTicketUpload(w, r, p) })(w, r)
 		return
 	}
 
