@@ -223,6 +223,9 @@ func loadIdentityKey(dataDir string, existing bool) (ed25519.PrivateKey, error) 
 }
 
 func load(existing bool) (*Config, error) {
+	if hostedBuild && os.Getenv("KYDRIVE_TENANCY") != "multi" {
+		return nil, errHostedMode
+	}
 	for _, key := range placeholderChecked {
 		if strings.Contains(strings.ToLower(os.Getenv(key)), "replace-with") {
 			return nil, fmt.Errorf("%s still holds the example placeholder; generate a value (openssl rand -hex 32)", key)
@@ -399,7 +402,11 @@ func load(existing bool) (*Config, error) {
 			return nil, err
 		}
 	}
-	if multiTenantBuild && (multi || issuer != "") {
+	if hostedBuild {
+		if err := hostedIssuer(issuer); err != nil {
+			return nil, err
+		}
+	} else if multiTenantBuild && (multi || issuer != "") {
 		if err := testIssuer(issuer); err != nil {
 			return nil, err
 		}

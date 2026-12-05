@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A private hosted build (`-tags kyhosted`).** It opens multi-tenant startup, runs only
+  `KYDRIVE_TENANCY=multi` and accepts only the Krotri identity provider, exactly
+  `https://id.krotri.app` or the qualification cell `https://id.staging.krotri.app`. It refuses
+  the single-tenant and local-account commands (`apply-setup`, `init-admin`,
+  `rename-local-admin`, `set-directory-role`, `bulk-init`, `migrate-postgres`). Release images
+  refuse a binary built with it. Release and end-to-end test builds are unchanged.
+
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`
