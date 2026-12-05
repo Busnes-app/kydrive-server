@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import brand from '../ky-ui/brand.json';
 import type { ReactNode } from 'react';
-import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Link2, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { Tabs } from '@base-ui/react/tabs';
 import { HttpError, change } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
@@ -13,8 +13,11 @@ import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
+import { loadBridge } from './bridge';
 import { PinChanged, VaultChanged, vaultSession } from './client';
 import type { Checked } from './client';
+import { sealLink, sharingStatus } from './links';
+import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
@@ -34,7 +37,7 @@ const binding = new Map<string, Promise<string>>();
 
 const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
 
-function saveAs(blob: Blob, name: string) {
+export function saveAs(blob: Blob, name: string) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = name;
@@ -70,6 +73,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
+  const [linksAllowed, setLinksAllowed] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
   const [confirm, confirmNode] = useConfirm();
   const uploadInput = useRef<HTMLInputElement>(null);
@@ -79,6 +84,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const role = session && phase === 'ready' ? session.role() : '';
   const canEdit = role === 'editor' || role === 'manager';
   const canPurge = role === 'manager';
+
+  // Public link is offered only while the server allows this account to make links.
+  useEffect(() => {
+    if (!canEdit) return;
+    let live = true;
+    sharingStatus().then(s => { if (live) setLinksAllowed(s.allowed); }, () => { if (live) setLinksAllowed(false); });
+    return () => { live = false; };
+  }, [canEdit]);
 
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
@@ -225,6 +238,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     ...(canEdit ? ['separator' as const,
       { label: 'Rename', icon: <PenLine size={16} />, onSelect: () => setEdit({ mode: 'rename', item, name: item.name, parent: item.parent }) },
       { label: 'Move', icon: <FolderInput size={16} />, onSelect: () => setEdit({ mode: 'move', item, name: item.name, parent: item.parent }) },
+      ...(linksAllowed && item.kind === 'file' && !item.name_error && shown.current.vault ? [{ label: 'Public link', icon: <Link2 size={16} />, onSelect: () => setSharing({ item, vault: shown.current.vault! }) }] : []),
       'separator' as const,
       { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void act(s => s.change({ Action: 'trash', Kind: item.kind, Item: item.id })) }] : []),
   ];
@@ -396,6 +410,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
+    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)}
+      seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
     {stepUpNode}
     {confirmNode}
   </section>;

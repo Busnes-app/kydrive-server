@@ -274,7 +274,9 @@ func TestWritesNameTheirOrg(t *testing.T) {
 			check = `org_id IS DISTINCT FROM (SELECT w.org_id FROM drive_files f JOIN drive_workspaces w ON w.id=f.workspace WHERE f.id=file_id)`
 		case "drive_editor_saves":
 			check = `org_id IS DISTINCT FROM (SELECT org_id FROM drive_editor_documents d WHERE d.key=drive_editor_saves.key)`
-		case "drive_peer_tickets", "drive_peer_folders", "drive_peer_picks":
+		case "drive_public_strikes":
+			check = `org_id IS DISTINCT FROM (SELECT org_id FROM users WHERE id=account)`
+		case "drive_peer_tickets", "drive_peer_folders", "drive_peer_picks", "drive_public_links", "drive_public_link_usage":
 			check = `org_id IS DISTINCT FROM (SELECT org_id FROM users WHERE id=owner)`
 		default:
 			check = `org_id IS DISTINCT FROM (SELECT org_id FROM users WHERE id=user_id)`

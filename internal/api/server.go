@@ -414,6 +414,7 @@ func (s *Server) accountKey(kind, username string, r *http.Request) string {
 func (s *Server) routes() {
 	if s.store.Drive() != nil {
 		s.driveRoutes()
+		s.publicLinkRoutes()
 	}
 	// Auth
 	s.mux.HandleFunc("/api/auth/pow-challenge", s.handlePoWChallenge)
@@ -437,15 +438,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/sso/kysignon/sync", s.handleKySignOnSyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kysignon/backchannel-logout", s.handleKySignOnBackchannelLogout)
 
-	// Feature 0 KyBackup & Restore Drills. Capsules carry site data and keys: admins only.
+	// Feature 0 KyBackup & Restore Drills. Capsules carry site data and keys: admins only, and a
+	// recent step-up for the routes that send a capsule, or the key that opens one, off the install.
 	// Method patterns: only the declared method reaches a handler. Export is a POST so the
 	// CSRF check covers a download that carries the whole instance.
 	s.mux.HandleFunc("POST /api/backup/drill", s.platformAdmin(s.handleBackupDrill))
-	s.mux.HandleFunc("POST /api/backup/export-capsule", s.platformAdmin(s.handleExportCapsule))
-	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.platformAdmin(s.handlePairRemoteRecovery)))
+	s.mux.HandleFunc("POST /api/backup/export-capsule", s.platformAdmin(s.requireStepUp(s.handleExportCapsule)))
+	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.platformAdmin(s.requireStepUp(s.handlePairRemoteRecovery))))
 	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.platformAdmin(s.handleRunBackup)))
 	s.mux.HandleFunc("DELETE /api/backup/pairing", s.platformAdmin(s.handleUnpair))
-	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.platformAdmin(s.handlePinKey)))
+	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.platformAdmin(s.requireStepUp(s.handlePinKey))))
 	s.mux.HandleFunc("PUT /api/backup/schedule", s.platformAdmin(s.handleSetSchedule))
 	s.mux.HandleFunc("PUT /api/backup/bulk-retention", s.platformAdmin(s.handleSetBulkRetention))
 	s.mux.HandleFunc("GET /api/backup/status", s.platformAdmin(s.handleBackupStatus))
@@ -494,7 +496,7 @@ func (s *Server) routes() {
 // requireAdmin rejects requests without a valid session, or with a non-admin one.
 func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		user, _, err := s.sessions.AuthenticateRequest(r)
+		user, sess, err := s.sessions.AuthenticateRequest(r)
 		if err != nil {
 			if errors.Is(err, auth.ErrExportOnly) {
 				s.writeError(w, http.StatusForbidden, "Only personal data export is available")
@@ -512,7 +514,9 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 			s.writeError(w, http.StatusForbidden, "Administrator role required")
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), driveUserKey{}, user)))
+		// The session rides along for requireStepUp.
+		ctx := context.WithValue(r.Context(), sessionKey{}, sess)
+		h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 	}
 }
 
@@ -621,7 +625,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	if guestPath(r.URL.Path) {
-		// Guest pages and their API never pass a referrer, are never indexed or cached.
+		// Guest and public link pages and their API never pass a referrer, are never indexed or cached.
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Cache-Control", "no-store")
@@ -714,7 +718,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && r.URL.Path == "/api/public/links/upload" {
 			limit = uploadLimit + 1
 		}
-		if r.Method == "PUT" && (path.Dir(r.URL.Path) == "/api/drive/upload-sessions" || path.Dir(r.URL.Path) == "/api/vault-uploads") {
+		if r.Method == "PUT" && (path.Dir(r.URL.Path) == "/api/drive/upload-sessions" || path.Dir(r.URL.Path) == "/api/vault-uploads" ||
+			path.Base(r.URL.Path) == "upload" && path.Dir(path.Dir(r.URL.Path)) == "/api/public-links") {
 			limit = chunkLimit + 1
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -738,9 +743,9 @@ func credentialRoute(path string) bool {
 	return path == "/api/auth/login" || path == "/api/sso/route"
 }
 
-// guestPath is a guest link page (/g/) or its public API.
+// guestPath is a guest or public link page (/g/, /s/) or their anonymous API.
 func guestPath(p string) bool {
-	return p == "/g" || strings.HasPrefix(p, "/g/") || strings.HasPrefix(p, "/api/public/")
+	return p == "/g" || strings.HasPrefix(p, "/g/") || p == "/s" || strings.HasPrefix(p, "/s/") || strings.HasPrefix(p, "/api/public/")
 }
 
 // csrfExempt routes never act on a session; /api/public/ and the device token exchange still

@@ -48,7 +48,7 @@ type browser struct {
 	streams  map[int]stream
 }
 
-// stream is a revision sealer or opener behind a small-integer handle.
+// stream is a revision or public link sealer or opener behind a small-integer handle.
 type stream interface {
 	Write([]byte) ([]byte, error)
 	Close()
@@ -255,6 +255,28 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, errors.New("The file revision does not match the verified tree")
 		}
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
+	case "linkSealBegin":
+		// Public links need no account or vault: the share page has neither.
+		var in struct{ Name string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		var key string
+		h, err := b.begin(func() (stream, error) {
+			s, k, err := vaultclient.BeginLinkSeal(in.Name)
+			key = k
+			return s, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"handle": h, "key": key}, nil
+	case "linkOpenBegin":
+		var in struct{ Key string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.begin(func() (stream, error) { return vaultclient.BeginLinkOpen(in.Key) })
 	case "streamClose":
 		// A caller abandoning a stream (a failed read or network error) frees its handle.
 		var in struct{ Handle int }
@@ -266,25 +288,35 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			delete(b.streams, in.Handle)
 		}
 		return nil, nil
-	case "sealEnd", "openEnd":
+	case "sealEnd", "openEnd", "linkSealEnd", "linkOpenEnd":
 		var in struct{ Handle int }
 		if err := json.Unmarshal(input, &in); err != nil {
 			return nil, err
 		}
 		s := b.streams[in.Handle]
 		delete(b.streams, in.Handle)
-		switch s := s.(type) {
-		case *vaultclient.RevisionSealer:
-			if action == "sealEnd" {
+		if streamAction(s, action) {
+			switch s := s.(type) {
+			case *vaultclient.RevisionSealer:
 				sealed, err := s.End()
 				if err != nil {
 					return nil, err
 				}
 				return map[string]any{"manifest": sealed.Manifest, "tail": sealed.Body}, nil
-			}
-		case *vaultclient.RevisionOpener:
-			if action == "openEnd" {
+			case *vaultclient.RevisionOpener:
 				return s.End()
+			case *vaultclient.LinkSealer:
+				tail, err := s.End()
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"tail": tail}, nil
+			case *vaultclient.LinkOpener:
+				name, tail, err := s.End()
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"name": name, "tail": tail}, nil
 			}
 		}
 		if s != nil {
@@ -349,9 +381,7 @@ func (b *browser) begin(open func() (stream, error)) (int, error) {
 // write feeds a stream; an error frees its handle.
 func (b *browser) write(action string, handle int, p []byte) ([]byte, error) {
 	s := b.streams[handle]
-	_, seal := s.(*vaultclient.RevisionSealer)
-	_, open := s.(*vaultclient.RevisionOpener)
-	if !(action == "sealWrite" && seal || action == "openWrite" && open) {
+	if !streamAction(s, action) {
 		return nil, errors.New("Invalid vault revision handle")
 	}
 	out, err := s.Write(p)
@@ -360,6 +390,24 @@ func (b *browser) write(action string, handle int, p []byte) ([]byte, error) {
 		delete(b.streams, handle)
 	}
 	return out, err
+}
+
+// streamAction reports whether action (a Write or End) belongs to the kind of stream s is.
+func streamAction(s stream, action string) bool {
+	var prefix string
+	switch s.(type) {
+	case *vaultclient.RevisionSealer:
+		prefix = "seal"
+	case *vaultclient.RevisionOpener:
+		prefix = "open"
+	case *vaultclient.LinkSealer:
+		prefix = "linkSeal"
+	case *vaultclient.LinkOpener:
+		prefix = "linkOpen"
+	default:
+		return false
+	}
+	return action == prefix+"Write" || action == prefix+"End"
 }
 
 func (b *browser) closeStreams() {
@@ -602,8 +650,9 @@ func register(b *browser) {
 		body, _ := json.Marshal(result)
 		return string(body)
 	}))
-	// kyDriveVaultBytes(action, handle, Uint8Array) carries revision bytes without JSON:
-	// sealWrite returns ciphertext and openWrite plaintext, as {bytes} or {error}.
+	// kyDriveVaultBytes(action, handle, Uint8Array) carries stream bytes without JSON:
+	// sealWrite and linkSealWrite return ciphertext, openWrite and linkOpenWrite plaintext,
+	// as {bytes} or {error}.
 	uint8Array := js.Global().Get("Uint8Array")
 	js.Global().Set("kyDriveVaultBytes", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		if len(args) != 3 || args[0].Type() != js.TypeString || args[1].Type() != js.TypeNumber || !args[2].InstanceOf(uint8Array) {

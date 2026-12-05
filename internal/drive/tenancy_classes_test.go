@@ -11,6 +11,7 @@ var (
 		"drive_devices", "drive_device_codes", "drive_peer_settings", "drive_peer_folders",
 		"drive_peer_tickets", "drive_peer_picks", "drive_peer_guest", "drive_view_copies",
 		"drive_vault_user_keys", "drive_vaults", "drive_vault_records",
+		"drive_public_links", "drive_public_link_usage", "drive_public_strikes",
 	}
 	// NullableOrgID tables may hold platform rows (org_id NULL).
 	NullableOrgID = map[string]bool{"audit_records": true, "drive_events": true}
@@ -30,6 +31,7 @@ var (
 		"drive_upload_sessions": "drive_workspaces", "drive_upload_segments": "drive_upload_sessions",
 		"drive_shares": "drive_workspaces", "drive_links": "drive_workspaces",
 		"drive_link_users": "drive_links", "drive_suite_groups": "drive_workspaces",
+		"drive_public_link_segments": "drive_public_links",
 	}
 	// The inbound feed can name an org before its mirror row exists.
 	StagedOrgTables = []string{"drive_suite_feed"}
