@@ -446,19 +446,16 @@ func (s *Store) OpenPublicLink(ctx context.Context, blobs objects.Store, id stri
 	if err != nil {
 		return nil, 0, err
 	}
+	if size > PublicMonthlyBytes {
+		r.Close()
+		return nil, 0, ErrNotFound
+	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		var used int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT bytes FROM drive_public_link_usage WHERE owner=? AND org_id=? AND month=?),0)`, owner, org, month(now)).Scan(&used); err != nil {
-			return err
-		}
-		if used+size > PublicMonthlyBytes {
-			return ErrNotFound
-		}
 		if err := exactlyOne(rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET downloads=downloads+1 WHERE id IN (SELECT l.id FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id=?)`, now.Unix(), id, org))); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO drive_public_link_usage(org_id,owner,month,bytes) VALUES(?,?,?,?) ON CONFLICT(owner,month) DO UPDATE SET bytes=drive_public_link_usage.bytes+excluded.bytes`, org, owner, month(now), size)
-		return err
+		// One conditional statement reserves the bytes, so the cap holds at any isolation level.
+		return exactlyOne(rowsAffected(tx.ExecContext(ctx, `INSERT INTO drive_public_link_usage(org_id,owner,month,bytes) VALUES(?,?,?,?) ON CONFLICT(owner,month) DO UPDATE SET bytes=drive_public_link_usage.bytes+excluded.bytes WHERE drive_public_link_usage.bytes+excluded.bytes<=?`, org, owner, month(now), size, PublicMonthlyBytes)))
 	})
 	if err != nil {
 		r.Close()

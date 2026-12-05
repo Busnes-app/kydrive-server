@@ -64,6 +64,11 @@ func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user stri
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_public_links SET revoked_at=?,revoked_by=?,revoke_reason='credentials' WHERE owner=? AND revoked_at=0 AND released=0`, time.Now().Unix(), user, user); err != nil {
 		return err
 	}
+	// A link a strike revoked is now revoked for good too: a later counter-notice must not
+	// revive it (RestoreStrike matches strike), and the sweep may release its blob.
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_public_links SET revoke_reason='credentials',strike='' WHERE owner=? AND revoked_at>0 AND strike<>'' AND released=0`, user); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE user_id=? AND revoked_at=0`, time.Now().Unix(), user)
 	return err
 }

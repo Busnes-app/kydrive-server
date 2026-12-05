@@ -364,7 +364,8 @@ func TestPublicLinkStrikes(t *testing.T) {
 	}
 
 	// Counter-notices: removing strike 3 still leaves strike 2's suspension; removing strike 2
-	// then restores the unexpired links it revoked.
+	// then lifts it. Strike 3 deactivated the account, revoking its credentials, so neither
+	// revives a link, even after reactivation (TestPublicLinkStrikeRestore covers revival).
 	e.exec(`UPDATE users SET status='active' WHERE id='worker'`)
 	if n, err := d.RestoreStrike(e.ctx, "admin", s3.ID, "CN-3"); err != nil || n != 0 {
 		t.Fatalf("restore 3: %d %v", n, err)
@@ -372,15 +373,11 @@ func TestPublicLinkStrikes(t *testing.T) {
 	if status, _ = d.PublicSharing(e.ctx, "worker"); status.Reason != "suspended" {
 		t.Fatalf("after counter-notice 3: %+v", status)
 	}
-	e.exec(`UPDATE drive_public_links SET expires=1 WHERE id=?`, l3.ID)
-	if n, err := d.RestoreStrike(e.ctx, "admin", s2.ID, "CN-2"); err != nil || n != 1 {
+	if n, err := d.RestoreStrike(e.ctx, "admin", s2.ID, "CN-2"); err != nil || n != 0 {
 		t.Fatalf("restore 2: %d %v", n, err)
 	}
-	if got, err := e.download(l2.ID); err != nil || got != "two" {
-		t.Fatalf("restored link: %q %v", got, err)
-	}
-	_, err = e.download(l3.ID)
-	notFound(t, "an expired link is not restored", err)
+	_, err = e.download(l2.ID)
+	notFound(t, "a link revoked with the account's credentials", err)
 	_, err = d.RestoreStrike(e.ctx, "admin", s2.ID, "CN-2")
 	notFound(t, "restore twice", err)
 	if status, _ = d.PublicSharing(e.ctx, "worker"); !status.Allowed {
@@ -397,6 +394,41 @@ func TestPublicLinkStrikes(t *testing.T) {
 	}
 	if err != nil || len(all) != 4 || removed[s3.ID] != "CN-3" || removed[s2.ID] != "CN-2" || removed[s1.ID] != "" {
 		t.Fatalf("strikes %+v %v", all, err)
+	}
+}
+
+// TestPublicLinkStrikeRestore: a counter-notice revives the unexpired links its strike revoked,
+// but never one whose owner's credentials were revoked since (password change, reset,
+// deactivation), which also lets the sweep release its blob.
+func TestPublicLinkStrikeRestore(t *testing.T) {
+	st, _, _ := fixture(t)
+	e := newPublicEnv(t, st.Drive())
+	d := e.d
+	l1, l2 := e.link("worker", "one", 7, 100), e.link("worker", "two", 7, 100)
+	s1, err := d.RecordStrike(e.ctx, "admin", "worker", l1.ID, "DMCA-1")
+	noErr(t, "strike", err)
+	e.exec(`UPDATE drive_public_links SET expires=1 WHERE id=?`, l2.ID)
+	if n, err := d.RestoreStrike(e.ctx, "admin", s1.ID, "CN-1"); err != nil || n != 1 {
+		t.Fatalf("restore: %d %v", n, err)
+	}
+	if got, err := e.download(l1.ID); err != nil || got != "one" {
+		t.Fatalf("restored link: %q %v", got, err)
+	}
+
+	l3 := e.link("worker", "three", 7, 100)
+	s2, err := d.RecordStrike(e.ctx, "admin", "worker", l3.ID, "DMCA-2")
+	noErr(t, "strike", err)
+	tx, err := drive.DB(d).BeginTx(e.ctx, nil)
+	noErr(t, "begin", err)
+	noErr(t, "revoke credentials", d.RevokeUserCredentials(e.ctx, tx, "worker"))
+	noErr(t, "commit", tx.Commit())
+	if n, err := d.RestoreStrike(e.ctx, "admin", s2.ID, "CN-2"); err != nil || n != 0 {
+		t.Fatalf("restore after a password change: %d %v", n, err)
+	}
+	_, err = e.download(l3.ID)
+	notFound(t, "a strike link after a password change", err)
+	if n, _ := drive.QueryInt(e.ctx, d, `SELECT COUNT(*) FROM drive_public_links WHERE id=? AND revoke_reason='credentials' AND strike=''`, l3.ID); n != 1 {
+		t.Fatal("the strike link still waits for a counter-notice, so its blob is kept")
 	}
 }
 

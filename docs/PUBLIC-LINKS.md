@@ -153,9 +153,11 @@ than the account's strikes of the last twelve months that no counter-notice remo
    operator reads the staff audit).
 
 Restore after a valid counter-notice removes the strike (it stops counting) and, unless another
-strike still keeps sharing off, restores the unexpired links that strike revoked. Removing a
-step-3 strike lifts `closed`, but a single-tenant account it deactivated stays inactive until an
-administrator reactivates it.
+strike still keeps sharing off, restores the unexpired links that strike revoked, except those
+whose owner's credentials were revoked since: a password change, reset or deactivation turns a
+strike-revoked link into a `credentials` one, revoked for good (its blob is then released).
+Removing a step-3 strike lifts `closed`, but a single-tenant account it deactivated stays
+inactive until an administrator reactivates it, and the links of that account stay revoked.
 
 ## Report hook (reserved)
 
