@@ -5,7 +5,7 @@ import { test, expect } from '@playwright/test';
 // brand-gallery artifact.
 const krotri = process.env.KY_BRAND === 'krotri';
 const want = krotri
-  ? { name: 'Krotri Drive', line: 'Krotri is operated by busnes.app LLC. Built on Ky Technologies.', pair: 'Heather', other: 'Busnes', theme: 'heather' }
+  ? { name: 'Krotri Drive', line: 'Krotri, built on Ky Technologies.', pair: 'Heather', other: 'Busnes', theme: 'heather' }
   : { name: 'KyDrive', line: 'Built on Ky Technologies.', pair: 'Busnes', other: 'Heather', theme: 'busnes' };
 const plain = (s) => s.replace(/ /g, ' ');
 const shot = (page, testInfo, name) => page.screenshot({ path: testInfo.outputPath(`${krotri ? 'krotri' : 'ky'}-${name}.png`), fullPage: true });

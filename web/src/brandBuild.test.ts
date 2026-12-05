@@ -7,7 +7,7 @@ import { brandLine, names, profile } from './brand';
 // with KY_BRAND=krotri, so a drift in either profile fails here.
 const FLAVOURS = {
   ky: { drive: 'KyDrive', short: 'KyDrive', mail: 'KyPost', account: 'KyIdentity', line: 'Built on Ky Technologies.', operated: 'Built on Ky Technologies.' },
-  krotri: { drive: 'Krotri Drive', short: 'Drive', mail: 'Krotri Mail', account: 'Krotri Account', line: 'Built on Ky Technologies.', operated: 'Krotri is operated by busnes.app LLC. Built on Ky Technologies.' },
+  krotri: { drive: 'Krotri Drive', short: 'Drive', mail: 'Krotri Mail', account: 'Krotri Account', line: 'Built on Ky Technologies.', operated: 'Krotri, built on Ky Technologies.' },
 };
 const want = FLAVOURS[profile];
 const plain = (s: string) => s.replace(/ /g, ' ');

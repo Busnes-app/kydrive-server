@@ -70,8 +70,8 @@ type ServerConfig struct {
 	ReadTimeout  time.Duration `json:"read_timeout"`
 	WriteTimeout time.Duration `json:"write_timeout"`
 	Environment  string        `json:"environment"`
-	// OperatedByBusnes (KY_OPERATED_BY_BUSNES, default off) shows "Operated by busnes.app LLC"
-	// on sign-in and About; a self-hosted install shows only "Built on Ky Technologies.".
+	// OperatedByBusnes (KY_OPERATED_BY_BUSNES, default off) shows ky-ui's operator line on
+	// sign-in and About; a self-hosted install shows only "Built on Ky Technologies.".
 	OperatedByBusnes bool `json:"operated_by_busnes"`
 }
 

@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The Krotri operator line is now "Krotri, built on Ky Technologies."** (ky-ui 0.19.1; Krotri is a registered
+  D/B/A). The Krotri build's sign-in and About line no longer names busnes.app LLC; the Ky
+  build keeps "Built on Ky Technologies.".
 - **Uploads finish on slow links.** The web app sends a small first chunk and sizes each
   next one to about 15 seconds of the measured upload rate (at most 32 MiB), so a chunk ends
   inside a 60-second proxy timeout even at about 22 KB/s. A chunk cut off by a timeout or
