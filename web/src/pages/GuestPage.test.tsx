@@ -12,6 +12,7 @@ describe('GuestPage', () => {
     const bodies: unknown[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).not.toContain('tok123');
+      if (String(input) === '/api/settings') return json({});
       const body = JSON.parse(String(init?.body));
       bodies.push(body);
       if (body.password !== 'correct horse') return json({ error: 'Password required' }, 401);

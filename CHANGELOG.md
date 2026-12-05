@@ -38,6 +38,13 @@ Interface and behaviour changes, newest first.
   credential, before authentication, reading the body or touching storage. Vault routes are
   unchanged; the personal export is not refused yet.
   Single-tenant installs are unchanged.
+- **The web client on a hosted drive uses only the vault.** `GET /api/settings` carries
+  `"e2e_only": true` on a multi-tenant drive (public tier, so before sign-in too). The web
+  client then never requests a route that answers `e2e_only`: workspaces open only in the
+  vault view (or say encrypted files are unavailable), Shared with me offers no download,
+  editor, upload or new document, the share dialog has no guest links, Server settings hides
+  the guest link policy, and the guest page and whiteboard editor say they are not available.
+  Single-tenant installs are unchanged.
 
 - Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
 

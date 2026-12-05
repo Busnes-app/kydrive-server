@@ -13,8 +13,9 @@ import type { Group, Person, Share } from './client';
 import { names } from '../../brand';
 
 // ShareDialog shares one file or folder with people (found by name) or, where the user can see
-// the workspace directory, groups. A folder share covers everything inside it.
-export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind: 'file' | 'folder'; id: string; name: string; groups: Group[]; maxRole: 'editor' | 'manager'; onClose: () => void }) {
+// the workspace directory, groups. A folder share covers everything inside it. Hosted has no
+// guest links: they serve plaintext, which it refuses.
+export function ShareDialog({ kind, id, name, groups, maxRole, onClose, hosted = false }: { kind: 'file' | 'folder'; id: string; name: string; groups: Group[]; maxRole: 'editor' | 'manager'; onClose: () => void; hosted?: boolean }) {
   const item = `/api/drive/${kind === 'file' ? 'files' : 'folders'}/${id}`;
   const base = `${item}/shares`;
   const [shares, setShares] = useState<Share[]>([]);
@@ -34,10 +35,11 @@ export function ShareDialog({ kind, id, name, groups, maxRole, onClose }: { kind
 
   const load = useCallback(async () => {
     setShares(await list(base, share));
+    if (hosted) return;
     const p = await response(await fetch('/api/drive/guest-links-policy'));
     if (guestPolicy(p)) { setPolicy(p); setGuestDays(d => Math.min(d, p.max_days)); }
     if (guestPolicy(p) && p.enabled) setGuests(await list(`${item}/guest-links`, guestLink));
-  }, [base, item]);
+  }, [base, item, hosted]);
   useEffect(() => { void load().catch(e => setError(e instanceof Error ? e.message : 'Shares unavailable')); }, [load]);
   useEffect(() => {
     if ([...q.trim()].length < 2) { setPeople([]); return; }
