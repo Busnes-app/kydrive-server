@@ -27,7 +27,8 @@ func workspaceVaultsSchema(d dialect) string {
 var ErrEncrypted = fmt.Errorf("%w: this workspace is end-to-end encrypted", ErrConflict)
 
 // plaintextOK refuses plaintext into a bound workspace. fits and moveFits call it, so every
-// plaintext write, upload session, copy and move into a workspace meets it.
+// plaintext write, upload session, copy and move into a workspace meets it; addFolder and
+// MoveFolder call it for folder names.
 func plaintextOK(ctx context.Context, q queryer, workspace string) error {
 	var bound bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspace_vaults wv JOIN drive_workspaces w ON w.id=wv.workspace AND w.org_id=wv.org_id WHERE wv.workspace=?)`, workspace).Scan(&bound); err != nil {
@@ -75,7 +76,7 @@ func boundMembership(ctx context.Context, q queryer, org string, record vault.Re
 }
 
 // BindVaultWorkspace binds vault id to workspace for good. The caller manages both, both are
-// in the caller's org, the workspace has no vault and no file in any state, and the vault has
+// in the caller's org, the workspace has no vault and no file or folder in any state, and the vault has
 // no version, upload or editor binding. The vault's quota moves to the workspace.
 func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
@@ -97,6 +98,7 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace stri
 		var used bool
 		// One vault per workspace and one workspace per vault: the table's keys refuse a second.
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_files WHERE workspace=?2)
+ OR EXISTS(SELECT 1 FROM drive_folders WHERE workspace=?2)
  OR EXISTS(SELECT 1 FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?3)
  OR EXISTS(SELECT 1 FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?3)
  OR EXISTS(SELECT 1 FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?3)`, org, workspace, id).Scan(&used); err != nil {

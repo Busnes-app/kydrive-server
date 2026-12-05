@@ -159,6 +159,17 @@ func TestBindVaultWorkspaceConditions(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.bind(v.mgrA, id, v.ws, 409)
+	// A folder's name is plaintext too: a workspace with only a folder is not empty.
+	foldered, err := v.st.Drive().CreateWorkspace(ctx, "usr_wvadmin", "Foldered", 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.ws = foldered.ID
+	v.group("foldered-managers", "usr_upmgr", "manager")
+	if _, err := v.st.Drive().AddFolder(ctx, "usr_upmgr", foldered.ID, "", "Plans"); err != nil {
+		t.Fatal(err)
+	}
+	v.bind(v.mgrA, id, foldered.ID, 409)
 	empty, err := v.st.Drive().CreateWorkspace(ctx, "usr_wvadmin", "Empty", 1<<30)
 	if err != nil {
 		t.Fatal(err)
@@ -439,6 +450,7 @@ func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
 		{"POST", base + "/upload-sessions", `{"name":"big.bin","size":5}`},
 		{"POST", base + "/upload-sessions", `{"name":"empty.bin","size":0}`},
 		{"POST", base + "/documents", `{"name":"Board","kind":"whiteboard"}`},
+		{"POST", base + "/folders", `{"parent":"","name":"Secret plans"}`},
 		{"POST", "/api/drive/files/" + file.ID + "/copy", string(to)},
 		{"PUT", "/api/drive/files/" + file.ID + "/location", string(loc)},
 	} {
@@ -447,8 +459,8 @@ func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
 			t.Errorf("%s %s: %d %s", c.method, c.path, out.Code, out.Body)
 		}
 	}
-	if n := w.count(`SELECT COUNT(*) FROM drive_files WHERE workspace=?`, w.ws); n != 0 {
-		t.Fatalf("%d plaintext files reached the bound workspace", n)
+	if n := w.count(`SELECT COUNT(*) FROM drive_files WHERE workspace=?`, w.ws) + w.count(`SELECT COUNT(*) FROM drive_folders WHERE workspace=?`, w.ws); n != 0 {
+		t.Fatalf("%d plaintext files or folders reached the bound workspace", n)
 	}
 	file2 := uuid.NewString()
 	w.place(file2)

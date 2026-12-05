@@ -9,8 +9,8 @@ app: My files and every shared workspace open as a vault in the browser.
 - D13 as amended on 29 Nov: the web app may decrypt without the extension, with the persistent
   notice "Code not verified: you're trusting Zentri's server for this page." The web app names
   the suite from the brand catalogue, so it now reads "Krotri's server" (renamed 2 Dec).
-- D14: start empty. A workspace becomes a vault only while it holds no plaintext files; there is
-  no migration.
+- D14: start empty. A workspace becomes a vault only while it holds no plaintext files or
+  folders; there is no migration.
 - §6 Groups A and the 4 Dec owner decision: a manager's client expands a group workspace into
   its members and wraps the vault key to each (member re-wrap). The Enterprise Key Steward stays
   off until KyIdentity and KyVerify ship it; the server refuses any Steward configuration.
@@ -41,7 +41,7 @@ one. With the extension, the extension's own pins replace the server-supplied on
   only for a signed vault device, with bounded bodies, a timeout and no redirects.
 - `PUT /api/vaults/{id}/workspace` `{"workspace": "<id>"}` (signed device) binds a fresh vault to a
   workspace: the caller manages both, they share an org, the workspace has no vault and no files
-  (any state), and the vault has no versions, uploads or checkpoints. The vault's quota moves to
+  or folders (any state), and the vault has no versions, uploads or checkpoints. The vault's quota moves to
   that workspace. One vault per workspace, for good. Audited `vault.bind_workspace`.
 - Workspace JSON (`GET /api/drive/workspaces` and the personal workspace) carries
   `"vault": "<id>"` once bound.
@@ -54,8 +54,8 @@ one. With the extension, the extension's own pins replace the server-supplied on
   readable), until a manager's client removes them and rotates the key. A member demoted below
   workspace editor loses editor room and checkpoint writes at once, even through an unexpired
   edit grant; reads stay.
-- A bound workspace refuses every plaintext upload path (409, "This workspace is end-to-end
-  encrypted").
+- A bound workspace refuses every plaintext upload path and every plaintext folder name (new
+  folder, folder rename or move; 409, "This workspace is end-to-end encrypted").
 - `GET /api/settings` (public tier, before sign-in) carries `"e2e_only": true` on a hosted
   (multi-tenant) drive, which refuses every plaintext content route with 403 `e2e_only`
   (`internal/api/hosted_plaintext.go`). Single-tenant answers never carry the field.
