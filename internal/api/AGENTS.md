@@ -117,8 +117,23 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `(org, user, device)` (1200/min) and per org (60000/min). `TestVaultBudgetsArePerDeviceAndOrg`.
 - Vault replay (`replay.go`) accepts an optional terminal membership record and per-rekey
   public authority proofs under the signed-device JSON limit. Proofs authorize replay only.
-- Vault recovery routes (`vault_recovery.go`) refuse any `Origin`, limit commits and fetches
-  per account and audit every attempt.
+- Vault recovery routes (`vault_recovery.go`) are `vaultDevice` routes: they take the vault
+  browser device from the vault origin and refuse every other `Origin`; they limit commits and
+  fetches per account and audit every attempt.
+- Workspace vaults (`vault_workspace.go`, spec `2026-12-04-workspace-vaults.md`): `vaultOrigin`
+  is the staging `KYDRIVE_VAULT_BROWSER_ORIGIN` or, with both vault keys, the app's own origin;
+  it gates the token route, the approval redirect `<origin>/` and `vaultDevice`. A same-origin
+  GET has no `Origin`, so `vaultBrowser` also takes `Sec-Fetch-Site: same-origin` when the app
+  origin is the vault origin. The ServeHTTP vault branch (no CSRF or same-site check) lists only
+  device-signed paths; `TestAppOriginIsTheVaultBrowser` pins that cookie routes keep CSRF from
+  the app's origin. `GET /api/vault/config` (session) reports `enabled` (keys, witness URL and
+  the app origin as vault origin), `witness_key`, `origin`, `steward: false`.
+  `GET`/`POST /api/vault-witness/{log}` (signed device, only with `KYDRIVE_VAULT_WITNESS_URL`)
+  relays to `<witness>/v1/logs/{log}`: 64 lowercase hex, 1 MiB each way, 10 s, no redirects,
+  only Content-Type crosses (`TestVaultWitnessRelay`). `PUT /api/vaults/{id}/workspace` and
+  `GET .../workspace-members` call the drive store (`drive/vault_workspace.go`). `driveError`
+  answers `drive.ErrEncrypted` 409 "This workspace is end-to-end encrypted"; the new-document
+  route and guest uploads do not take it for a name clash.
 
 - Vault version bodies are streamed ciphertext. Device signing covers the body digest and the
   member signs the revision manifest. The relay uses a short-lived, MACed bearer scoped to a

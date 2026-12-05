@@ -20,6 +20,8 @@ import { Tabs } from '@base-ui/react/tabs';
 import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
 import { names } from '../brand';
+import { EncryptedDrive } from '../vault/EncryptedDrive';
+import type { VaultConfig } from '../vault/client';
 
 export type { Workspace } from './drive/client';
 
@@ -66,7 +68,7 @@ export async function setTrashBatch(workspace: string, folders: Folder[], files:
   for (const f of files) await put('files', f.id, { revision: f.revision });
 }
 
-export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean }) {
+export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, userId }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; userId?: string }) {
   const fileTarget = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [newDocument, setNewDocument] = useState<{ kind: DocumentKind; name: string } | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -96,6 +98,10 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   // Checked rows, keyed `file:<id>` or `folder:<id>`; cleared whenever the listing changes place.
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [confirm, confirmNode] = useConfirm();
+  // The web vault: undefined while loading, null when this server has it off.
+  const [vaultConfig, setVaultConfig] = useState<VaultConfig | null | undefined>(undefined);
+  // Workspaces whose vault binding was refused because they hold plaintext files (start empty).
+  const [plaintext, setPlaintext] = useState<Set<string>>(new Set());
   const current = workspaces.find(w => w.id === selected);
   const path = breadcrumb(folders, parent);
   const pageTitle = view === 'settings' ? 'Workspace settings' : trash ? 'Trash' : path.at(-1)?.name ?? current?.name ?? 'Workspaces';
@@ -144,6 +150,13 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   const canDrop = (dt: DataTransfer) => canEdit && !trash && view === 'files' && dt.types.includes('Files');
   useEffect(() => { void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable')); }, [reload]);
   useEffect(() => { if (!canManage) return; let active = true; void (async () => { const v = await response(await fetch(admin ? '/api/drive/directory' : `/api/drive/workspaces/${selected}/directory`)); if (!active) return; if (!record(v) || !Array.isArray(v.groups) || !v.groups.every(group)) throw new Error('Invalid directory'); setGroups(v.groups); if (typeof v.identity_url === 'string' && v.identity_url.startsWith('https://')) setIdentityURL(v.identity_url); })().catch(e => { if (active) setMessage(e instanceof Error ? e.message : 'Directory unavailable'); }); return () => { active = false; }; }, [admin, selected, canManage]);
+  useEffect(() => {
+    let live = true;
+    void fetch('/api/vault/config').then(response).then(v => {
+      if (live) setVaultConfig(record(v) && v.enabled === true && typeof v.witness_key === 'string' && v.witness_key && typeof v.origin === 'string' ? { enabled: true, witness_key: v.witness_key, origin: v.origin } : null);
+    }).catch(() => { if (live) setVaultConfig(null); });
+    return () => { live = false; };
+  }, []);
   function startDocument(kind: DocumentKind) {
     const extension = extensions[kind];
     const base = `Untitled ${kind}`;
@@ -326,6 +339,15 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     </div>
     {(current.role ? filesPanel : <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>No access to files yet</h3><p>Assign a group permission in Workspace settings to open this workspace's files.</p></div>)}
   </>;
+  // Every workspace is a vault (D14: one that still holds plaintext files stays as it is).
+  if (current?.role && userId && (current.vault ? vaultConfig !== null : vaultConfig && current.items === 0 && !plaintext.has(current.id))) {
+    return vaultConfig ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? settingsPanel : undefined}
+      onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
+      onPlaintext={() => setPlaintext(p => new Set(p).add(current.id))} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
+  }
+  const vaultNote = vaultConfig && current?.role && !current.vault ? 'This workspace already holds files that are not end-to-end encrypted, so it stays as it is.' : '';
+  if (current?.vault && vaultConfig === null) return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
+    <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>Encrypted files are unavailable</h3><p>This workspace is end-to-end encrypted, and this server has its browser encryption turned off.</p></div></section>;
   return <section className="page drive-page">
     <header className="ky-page-head drive-head">
       <div>
@@ -348,6 +370,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       </>}
     </header>
     {message && !newDocument && !newFolderOpen && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
+    {vaultNote && view === 'files' && <div style={{ marginBottom: '1rem' }}><Alert tone="info">{vaultNote}</Alert></div>}
     {current ? <>
       {canManage ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>
         <Tabs.List className="tabs" aria-label="Workspace views">

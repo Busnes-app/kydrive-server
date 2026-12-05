@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -384,3 +385,8 @@ func ChargeVault(ctx context.Context, s *Store, org, vault, user, kind string, i
 
 // OrgTurnForTest is orgTurn. Test-only.
 var OrgTurnForTest = orgTurn
+
+// BoundMembership is boundMembership on the store's database.
+func BoundMembership(ctx context.Context, s *Store, org string, r vault.Record) error {
+	return boundMembership(ctx, s.db, org, r)
+}

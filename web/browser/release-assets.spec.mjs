@@ -33,6 +33,22 @@ test('the embedded server serves every manifest byte and enforces SRI on the ent
   }
 });
 
+test('the release CSP compiles the vault WebAssembly fetched with its integrity, and nothing else', async ({ page }) => {
+  const manifest = JSON.parse(execFileSync(process.execPath, [
+    'release-assets.mjs', 'manifest', '0.0.0', 'stable', '2', '1', 'a'.repeat(40), '2026-12-02T12:00:00Z',
+  ], { encoding: 'utf8' }));
+  const [path, integrity] = Object.entries(manifest.files).find(([p]) => p.endsWith('.wasm'));
+  await page.goto('/');
+  const result = await page.evaluate(async ({ path, integrity }) => {
+    const response = await fetch(path, { integrity });
+    const type = response.headers.get('content-type');
+    const compiled = await WebAssembly.compile(await response.arrayBuffer()).then(() => 'compiled', e => e.message);
+    const forged = await fetch(path, { integrity: 'sha384-' + 'A'.repeat(64) }).then(() => 'loaded', () => 'refused');
+    return { type, compiled, forged };
+  }, { path, integrity });
+  expect(result).toEqual({ type: 'application/wasm', compiled: 'compiled', forged: 'refused' });
+});
+
 test('the production CSP blocks a static inline script while loading the integrity-tagged entry module', async ({ page }) => {
   await page.addInitScript(() => {
     document.addEventListener('securitypolicyviolation', event => {

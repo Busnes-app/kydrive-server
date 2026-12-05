@@ -21,6 +21,7 @@ import './ky-ui/appearance.css';
 import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
+import { lockVaultSession } from './vault/client';
 import { Alert } from './components/Alert';
 import { names } from './brand';
 
@@ -133,6 +134,8 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    // Lock the browser vault first: signing and decryption end with the session.
+    await lockVaultSession();
     const resp = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
     if (!resp?.ok) {
       setNotice('Sign out failed. Try again.');
@@ -217,7 +220,7 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
-      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} />)}
+      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} userId={user.id} />)}
 
       {activeTab === 'workspaces' && <AdminWorkspaces workspaces={workspaces} onWorkspacesChange={setWorkspaces} onOpen={openWorkspace} />}
       {activeTab === 'activity' && <AdminActivity />}

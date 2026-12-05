@@ -659,14 +659,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// origin is the general CORS grant. TestCORSNeverGrantsAnotherOrigin checks the boundary.
 	origin := r.Header.Get("Origin")
 	w.Header().Set("Vary", "Origin")
+	// Only routes that authenticate by device signature (vaultDevice) are listed: with the app's
+	// own origin as the vault origin, a cookie route here would lose its CSRF check.
 	vaultBrowser := s.vaultBrowserOrigin(r) && r.URL.EscapedPath() == r.URL.Path && path.Clean(r.URL.Path) == r.URL.Path &&
-		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" ||
-			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/"))
+		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" || r.URL.Path == "/api/vault-recovery" ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/") ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-recovery/") || strings.HasPrefix(r.URL.Path, "/api/vault-witness/") ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-uploads/"))
 	if vaultBrowser {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, KyDrive-Date, KyDrive-Nonce, KyDrive-Signature, KyDrive-Content-SHA256, KyDrive-Vault-Revision, KyDrive-Vault-Checkpoint")
-		w.Header().Set("Access-Control-Expose-Headers", "KyDrive-Vault-Revision")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, KyDrive-Date, KyDrive-Nonce, KyDrive-Signature, KyDrive-Content-SHA256, KyDrive-Vault-Revision, KyDrive-Vault-Checkpoint, Content-Range")
+		w.Header().Set("Access-Control-Expose-Headers", "KyDrive-Vault-Revision, Upload-Offset")
 	} else if origin != "" && sameOrigin(origin, s.config.Server.AppURL) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Credentials", "true")

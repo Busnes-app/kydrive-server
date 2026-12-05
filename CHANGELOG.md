@@ -8,7 +8,21 @@ Interface and behaviour changes, newest first.
   KyRecovery and downloading a capsule now need the administrator to have confirmed it's them
   in the last five minutes (password, or KyIdentity sign-in again), like linking a computer.
   The Backup page asks when the server does.
-
+- **Every workspace can be a vault (server half).** With both vault keys and
+  `KYDRIVE_VAULT_WITNESS_URL` (the witness's HTTPS origin), `GET /api/vault/config` turns the
+  web vault on, the app's own origin links a `vault-browser` device and signs vault and
+  recovery requests, and `/api/vault-witness/{log}` relays checkpoints to the witness.
+  `PUT /api/vaults/{id}/workspace` binds a fresh vault to an empty workspace for good (drive
+  schema 46); workspace JSON carries `"vault"`. In a bound vault, workspace roles cap vault
+  roles, members who lose the workspace keep only the membership records, and the workspace
+  refuses plaintext files and folder names with 409 "This workspace is end-to-end
+  encrypted". Deleting a bound workspace is always recoverable; purging it removes its vault. `KYDRIVE_KEY_STEWARD` accepts
+  only unset or `off`: any other value refuses startup, because the Enterprise Key Steward is
+  not built. Without the new settings nothing changes. A member demoted below workspace editor
+  loses editor room and checkpoint writes at once, even through an unexpired edit grant.
+  `/api/vault-uploads/` joins the vault browser's CORS routes (`Content-Range` allowed,
+  `Upload-Offset` exposed). A bound workspace's `used` (workspace JSON, deleted-workspace list)
+  counts its vault ciphertext, as its quota does.
 - **Hosted refuses KyPost save-to-drive.** A multi-tenant drive answers 403 `e2e_only` to
   KyPost's upload-ticket request and to uploads through a ticket, even one issued earlier, until
   KyPost encrypts attachments into a drop box. Single-tenant installs are unchanged.

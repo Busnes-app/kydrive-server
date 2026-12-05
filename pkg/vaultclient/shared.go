@@ -190,10 +190,13 @@ func unwrapIdentity(wrap []byte, recipient *age.HybridIdentity, expected string)
 	return key, nil
 }
 
+// MembershipChange is add (Key, Role: default editor), remove, or role (Role). Remove and
+// role rotate the vault key.
 type MembershipChange struct {
 	Action string
 	Target MemberPin
 	Key    MemberKey
+	Role   string
 }
 
 func (b *Session) ChangeMembership(in MembershipChange) (vault.Record, error) {
@@ -208,7 +211,14 @@ func (b *Session) ChangeMembership(in MembershipChange) (vault.Record, error) {
 	record := before
 	record.Sequence, record.Previous, record.Signer, record.Change, record.Target = before.Sequence+1, b.active.head.Hash, b.user, in.Action, in.Target.User
 	record.State.Members = slices.Clone(before.State.Members)
-	_, present := before.State.Member(in.Target.User)
+	current, present := before.State.Member(in.Target.User)
+	role := in.Role
+	if in.Action == "add" && role == "" {
+		role = vault.Editor
+	}
+	if (in.Action == "add" || in.Action == "role") && role != vault.Reader && role != vault.Editor && role != vault.Manager {
+		return vault.Record{}, errors.New("Choose reader, editor or manager")
+	}
 	switch in.Action {
 	case "add":
 		if present || in.Target.Fingerprint != in.Key.Fingerprint() {
@@ -225,13 +235,25 @@ func (b *Session) ChangeMembership(in MembershipChange) (vault.Record, error) {
 		if err != nil {
 			return vault.Record{}, err
 		}
-		record.State.Members = append(record.State.Members, vault.Member{User: in.Target.User, Fingerprint: in.Target.Fingerprint, Role: vault.Editor, Wrap: wrap})
+		record.State.Members = append(record.State.Members, vault.Member{User: in.Target.User, Fingerprint: in.Target.Fingerprint, Role: role, Wrap: wrap})
 		slices.SortFunc(record.State.Members, func(a, b vault.Member) int { return strings.Compare(a.User, b.User) })
 	case "remove":
 		if !present {
 			return vault.Record{}, errors.New("Choose a current vault member")
 		}
 		record.State.Members = slices.DeleteFunc(record.State.Members, func(m vault.Member) bool { return m.User == in.Target.User })
+		if err := b.rotate(&record.State); err != nil {
+			return vault.Record{}, err
+		}
+	case "role":
+		if !present || current.Role == role {
+			return vault.Record{}, errors.New("Choose a current vault member and a new role")
+		}
+		for i := range record.State.Members {
+			if record.State.Members[i].User == in.Target.User {
+				record.State.Members[i].Role = role
+			}
+		}
 		if err := b.rotate(&record.State); err != nil {
 			return vault.Record{}, err
 		}

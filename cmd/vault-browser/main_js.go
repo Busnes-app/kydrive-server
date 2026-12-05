@@ -9,9 +9,11 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall/js"
@@ -41,11 +43,32 @@ type browser struct {
 	device   *ecdsa.PrivateKey
 	identity *vaultclient.Identity
 	vault    *vaultclient.Session
+	tree     *vaultclient.Tree
+	streams  map[int]stream
+}
+
+// stream is a revision sealer or opener behind a small-integer handle.
+type stream interface {
+	Write([]byte) ([]byte, error)
+	Close()
+}
+
+const maxStreams = 8
+
+type treeEntry struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Parent    string `json:"parent"`
+	State     string `json:"state"`
+	Latest    int64  `json:"latest"`
+	Name      string `json:"name"`
+	NameError bool   `json:"name_error,omitempty"`
 }
 
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
-	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint":
+	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
+		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "sealBegin", "openBegin":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -73,11 +96,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		var request struct {
 			Origin, Method, Path string
 			Body                 []byte
+			Headers              map[string]string
 		}
 		if err := json.Unmarshal(input, &request); err != nil {
 			return nil, err
 		}
-		return b.requestHeaders(request.Origin, request.Method, request.Path, request.Body)
+		return b.requestHeaders(request.Origin, request.Method, request.Path, request.Body, request.Headers)
 	case "createKey":
 		var passphrase string
 		if err := json.Unmarshal(input, &passphrase); err != nil {
@@ -156,9 +180,175 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		if b.vault != nil {
 			b.vault.Close()
 		}
+		b.closeStreams()
+		b.tree = nil
 		return nil, nil
+	case "lock":
+		// Sign-out: forget the account, the device key, the identity and everything opened.
+		if b.vault != nil {
+			b.vault.Close()
+		}
+		b.closeStreams()
+		*b = browser{}
+		return nil, nil
+	case "recoveryCreate":
+		var in struct{ Sealed []byte }
+		if len(input) != 0 && json.Unmarshal(input, &in) != nil {
+			return nil, errors.New("Invalid pending recovery")
+		}
+		return b.recoveryCreate(in.Sealed)
+	case "recoveryRestore":
+		var in struct {
+			Recovery, Passphrase string
+			Upload               vaultclient.RecoveryUpload
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.restore(in.Recovery, in.Upload, in.Passphrase)
+	case "treeReset":
+		var in struct{ Vault string }
+		if err := json.Unmarshal(input, &in); err != nil || !vaultclient.ValidID(in.Vault) {
+			return nil, errors.New("Choose a vault")
+		}
+		b.tree = vaultclient.NewTree(in.Vault)
+		return nil, nil
+	case "treeVerify", "treeList", "treeChange":
+		if b.tree == nil {
+			return nil, errors.New("Reset the vault tree first")
+		}
+		return b.treeAction(action, input)
+	case "sealBegin":
+		var in vaultclient.RevisionInput
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.begin(func() (stream, error) { return b.vault.BeginSeal(in) })
+	case "openBegin":
+		var in vaultclient.RevisionRead
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		// Only the revision the verified tree records opens: an older, validly signed one
+		// the server sends instead is a rollback.
+		if b.tree == nil {
+			return nil, errors.New("Reset the vault tree first")
+		}
+		if v, ok := b.tree.Version(in.File, in.Number); !ok || !bytes.Equal(v.Unsigned(), in.Manifest.Unsigned()) {
+			return nil, errors.New("The file revision does not match the verified tree")
+		}
+		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
+	case "streamClose":
+		// A caller abandoning a stream (a failed read or network error) frees its handle.
+		var in struct{ Handle int }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		if s := b.streams[in.Handle]; s != nil {
+			s.Close()
+			delete(b.streams, in.Handle)
+		}
+		return nil, nil
+	case "sealEnd", "openEnd":
+		var in struct{ Handle int }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		s := b.streams[in.Handle]
+		delete(b.streams, in.Handle)
+		switch s := s.(type) {
+		case *vaultclient.RevisionSealer:
+			if action == "sealEnd" {
+				sealed, err := s.End()
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"manifest": sealed.Manifest, "tail": sealed.Body}, nil
+			}
+		case *vaultclient.RevisionOpener:
+			if action == "openEnd" {
+				return s.End()
+			}
+		}
+		if s != nil {
+			s.Close()
+		}
+		return nil, errors.New("Invalid vault revision handle")
 	default:
 		return nil, errors.New("Invalid vault browser operation")
+	}
+}
+
+func (b *browser) treeAction(action string, input json.RawMessage) (any, error) {
+	switch action {
+	case "treeVerify":
+		var in struct{ Entries []vault.FeedEntry }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		if err := b.vault.VerifyFeed(b.tree, in.Entries); err != nil {
+			return nil, err
+		}
+		return map[string]any{"head": b.tree.Head(), "cursor": b.tree.Cursor()}, nil
+	case "treeList":
+		var in struct{ Parent string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		items := []treeEntry{}
+		for _, it := range b.tree.Children(in.Parent) {
+			name, err := b.vault.OpenName(it)
+			items = append(items, treeEntry{it.ID, it.Kind, it.Parent, it.State, it.Latest, name, err != nil})
+		}
+		slices.SortFunc(items, func(a, b treeEntry) int { return strings.Compare(a.Name+"\x00"+a.ID, b.Name+"\x00"+b.ID) })
+		return items, nil
+	default:
+		var in vaultclient.TreeChange
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.SignTreeChange(b.tree, in)
+	}
+}
+
+// begin opens a stream under the lowest free handle.
+func (b *browser) begin(open func() (stream, error)) (int, error) {
+	if b.streams == nil {
+		b.streams = map[int]stream{}
+	}
+	for h := 1; h <= maxStreams; h++ {
+		if b.streams[h] == nil {
+			s, err := open()
+			if err != nil {
+				return 0, err
+			}
+			b.streams[h] = s
+			return h, nil
+		}
+	}
+	return 0, errors.New("Too many vault transfers at once")
+}
+
+// write feeds a stream; an error frees its handle.
+func (b *browser) write(action string, handle int, p []byte) ([]byte, error) {
+	s := b.streams[handle]
+	_, seal := s.(*vaultclient.RevisionSealer)
+	_, open := s.(*vaultclient.RevisionOpener)
+	if !(action == "sealWrite" && seal || action == "openWrite" && open) {
+		return nil, errors.New("Invalid vault revision handle")
+	}
+	out, err := s.Write(p)
+	if err != nil {
+		s.Close()
+		delete(b.streams, handle)
+	}
+	return out, err
+}
+
+func (b *browser) closeStreams() {
+	for h, s := range b.streams {
+		s.Close()
+		delete(b.streams, h)
 	}
 }
 
@@ -166,7 +356,29 @@ func validAccount(a account) bool {
 	return strings.HasPrefix(a.Token, "kyd_") && vault.ValidUserID(a.User) && vault.ID(a.Org)
 }
 
-func (b *browser) requestHeaders(origin, method, requestURI string, body []byte) (map[string]string, error) {
+// signedHeaders mirrors internal/api devicesig.go: the headers a handler acts on, in signing order.
+var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
+
+// headerDigest is the hex SHA-256 of "name:value\n" for each signed header sent, in order.
+func headerDigest(headers map[string]string) (string, error) {
+	lower := make(map[string]string, len(headers))
+	for name, value := range headers {
+		name = strings.ToLower(name)
+		if _, dup := lower[name]; dup || !slices.Contains(signedHeaders, name) {
+			return "", errors.New("Invalid signed request header")
+		}
+		lower[name] = value
+	}
+	sum := sha256.New()
+	for _, name := range signedHeaders {
+		if value, ok := lower[name]; ok {
+			io.WriteString(sum, name+":"+value+"\n")
+		}
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+func (b *browser) requestHeaders(origin, method, requestURI string, body []byte, headers map[string]string) (map[string]string, error) {
 	if b.device == nil || !validAccount(b.account) {
 		return nil, errors.New("Link this browser first")
 	}
@@ -178,9 +390,11 @@ func (b *browser) requestHeaders(origin, method, requestURI string, body []byte)
 	encodedNonce := base64.RawURLEncoding.EncodeToString(nonce)
 	digest := vault.Digest(body)
 	// The wire format signs the entire request URI, including any query, as sent.
-	// Vault requests do not use any headers from the device signing list.
-	headerDigest := vault.Digest(nil)
-	message := strings.Join([]string{"kydrive-request-v1", origin, method, requestURI, date, encodedNonce, headerDigest, digest}, "|")
+	signedDigest, err := headerDigest(headers)
+	if err != nil {
+		return nil, err
+	}
+	message := strings.Join([]string{"kydrive-request-v1", origin, method, requestURI, date, encodedNonce, signedDigest, digest}, "|")
 	signed := sha256.Sum256([]byte(message))
 	signature, err := ecdsa.SignASN1(rand.Reader, b.device, signed[:])
 	if err != nil {
@@ -195,6 +409,45 @@ func (b *browser) requestHeaders(origin, method, requestURI string, body []byte)
 	}, nil
 }
 
+// recoveryCreate makes a recovery key and its registration, sealed to the account's own key
+// so a caller can keep it until the server acknowledges it. Given that sealed copy instead, it
+// returns the same key and registration again: a lost reply must not orphan a committed key.
+func (b *browser) recoveryCreate(pending []byte) (any, error) {
+	type created struct {
+		Recovery string                     `json:"recovery"`
+		Upload   vaultclient.RecoveryUpload `json:"upload"`
+		Sealed   []byte                     `json:"sealed"`
+	}
+	var out created
+	if len(pending) != 0 {
+		opened, err := b.identity.Open(pending, 64<<10)
+		if err != nil || json.Unmarshal(opened, &out) != nil || out.Upload.Record.User != b.account.User || out.Upload.Record.Org != b.account.Org {
+			return nil, errors.New("Invalid pending recovery")
+		}
+		if _, err := vaultclient.ParseRecoveryKey(out.Recovery); err != nil {
+			return nil, errors.New("Invalid pending recovery")
+		}
+		out.Sealed = pending
+		return out, nil
+	}
+	key, err := vaultclient.GenerateRecoveryKey()
+	if err != nil {
+		return nil, err
+	}
+	if out.Upload, err = vaultclient.RegisterRecovery(b.account.Org, b.account.User, b.identity, key); err != nil {
+		return nil, err
+	}
+	out.Recovery = key.String()
+	plain, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	if out.Sealed, err = b.identity.Seal(plain); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (b *browser) createKey(passphrase string) ([]byte, error) {
 	if b.device == nil || !validAccount(b.account) || b.identity != nil || len(passphrase) < 12 {
 		return nil, errors.New("Link your browser and choose a passphrase of at least 12 characters")
@@ -203,6 +456,31 @@ func (b *browser) createKey(passphrase string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return b.seal(identity, passphrase)
+}
+
+// restore opens the recovery copy on a newly linked browser and seals the identity like
+// createKey.
+func (b *browser) restore(text string, upload vaultclient.RecoveryUpload, passphrase string) ([]byte, error) {
+	if b.device == nil || !validAccount(b.account) || b.identity != nil || len(passphrase) < 12 {
+		return nil, errors.New("Link your browser and choose a passphrase of at least 12 characters")
+	}
+	if upload.Record.User != b.account.User || upload.Record.Org != b.account.Org {
+		return nil, errors.New("This recovery copy belongs to another account")
+	}
+	key, err := vaultclient.ParseRecoveryKey(text)
+	if err != nil {
+		return nil, err
+	}
+	identity, err := vaultclient.OpenRecovery(upload, key)
+	if err != nil {
+		return nil, err
+	}
+	return b.seal(identity, passphrase)
+}
+
+// seal stores the identity, with the device key, under the passphrase and unlocks it.
+func (b *browser) seal(identity *vaultclient.Identity, passphrase string) ([]byte, error) {
 	session, err := vaultclient.NewSession(b.account.User, b.account.Org, identity)
 	if err != nil {
 		return nil, err
@@ -256,6 +534,7 @@ func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
 	if err != nil || !ok || device.Curve != elliptic.P256() {
 		return "", errors.New("Invalid browser device key")
 	}
+	b.closeStreams()
 	*b = browser{account: secret.Account, device: device, identity: key, vault: session}
 	return b.account.User, nil
 }
@@ -288,7 +567,12 @@ func decrypt(data []byte, identity age.Identity, limit int64) ([]byte, error) {
 }
 
 func main() {
-	b := &browser{}
+	register(&browser{})
+	select {}
+}
+
+// register installs the two JavaScript entry points.
+func register(b *browser) {
 	js.Global().Set("kyDriveVault", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		value, err := b.invoke(args[0].String(), json.RawMessage(args[1].String()))
 		result := struct {
@@ -301,5 +585,21 @@ func main() {
 		body, _ := json.Marshal(result)
 		return string(body)
 	}))
-	select {}
+	// kyDriveVaultBytes(action, handle, Uint8Array) carries revision bytes without JSON:
+	// sealWrite returns ciphertext and openWrite plaintext, as {bytes} or {error}.
+	uint8Array := js.Global().Get("Uint8Array")
+	js.Global().Set("kyDriveVaultBytes", js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) != 3 || args[0].Type() != js.TypeString || args[1].Type() != js.TypeNumber || !args[2].InstanceOf(uint8Array) {
+			return map[string]any{"error": "Invalid vault transfer call"}
+		}
+		in := make([]byte, args[2].Length())
+		js.CopyBytesToGo(in, args[2])
+		out, err := b.write(args[0].String(), args[1].Int(), in)
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		array := uint8Array.New(len(out))
+		js.CopyBytesToJS(array, out)
+		return map[string]any{"bytes": array}
+	}))
 }

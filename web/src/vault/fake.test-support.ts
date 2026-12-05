@@ -1,0 +1,186 @@
+// A stand-in for the vault WebAssembly and the server's vault routes, for the vault tests.
+// "Sealing" XORs bytes and reverses names, so a plaintext leak shows up in a request.
+import { fromBase64, toBase64 } from './bridge';
+import type { Bridge } from './bridge';
+
+export const SECRET_KEY = 'SECRET-KEY-MATERIAL';
+export const RECOVERY = 'KYDRIVE-RECOVERY-1-ABCDEFGHIJKLMNOP';
+const enc = new TextEncoder(), dec = new TextDecoder();
+const xor = (b: Uint8Array) => b.map(x => x ^ 0x5a);
+const seal = (name: string) => toBase64(xor(enc.encode(name)).reverse());
+const open = (sealed: string) => dec.decode(xor(fromBase64(sealed).reverse()));
+const json = (v: unknown, status = 200, headers: Record<string, string> = {}) => new Response(v === null ? null : JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+
+type Member = { user: string; fingerprint: string; role: string };
+type Rec = { vault: string; sequence: number; signer: string; change?: string; state: { members: Member[] } };
+type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
+type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
+
+export class FakeVault {
+  user = 'u1';
+  keyFP = 'f'.repeat(64);
+  keys = new Map<string, { recipient: string; signing: string }>();
+  records = new Map<string, Rec[]>();
+  checkpoints = new Map<string, { head: { log: string; sequence: number; hash: string }; issued_ms: number; signature: string }>();
+  feed = new Map<string, { seq: number; op: Op }[]>();
+  versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array }>();
+  uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[] }>();
+  members: { user_id: string; name: string; role: string }[] = [];
+  bound = new Map<string, string>();
+  bindStatus = 204;
+  requests: { method: string; url: string; headers: Record<string, string>; body: Uint8Array }[] = [];
+  locked = false;
+  recoveries = 0;
+  recoveryPosts: string[] = [];
+  // loseRecoveryReply commits the next registration, then drops its reply.
+  loseRecoveryReply = false;
+  failKeyPut = false;
+  // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
+  recoveryChains = new Map<string, { sequence: number; key: string }[]>();
+  histories: { action: string; recovery: unknown }[] = [];
+  closed: number[] = [];
+  private tree = new Map<string, Node>();
+  private cursor = 0;
+  private handles = new Map<number, { file: string; number: number; size: number; held?: number }>();
+  private nextHandle = 1;
+  private active?: { vault: string; members: Member[]; sequence: number };
+
+  bridge: Bridge = {
+    call: <T,>(action: string, input: unknown = null): T => this.call(action, input as Record<string, unknown>) as T,
+    bytes: (action, handle, data) => {
+      const h = this.handles.get(handle);
+      if (!h) throw new Error('bad handle');
+      if (action === 'sealWrite') {
+        // Holds the last byte back until the next write or the end, as the real adapter may.
+        h.size += data.length;
+        const all = new Uint8Array((h.held === undefined ? 0 : 1) + data.length);
+        if (h.held !== undefined) all[0] = h.held;
+        all.set(data, h.held === undefined ? 0 : 1);
+        h.held = all.length ? all[all.length - 1] : h.held;
+        return xor(all.slice(0, Math.max(0, all.length - 1)));
+      }
+      return xor(data);
+    },
+  };
+
+  private call(action: string, input: Record<string, unknown>): unknown {
+    switch (action) {
+      case 'lock': this.locked = true; this.active = undefined; this.handles.clear(); return null;
+      case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
+      case 'device': return 'REVWSUNFLVBVQg==';
+      case 'link': return (input as { user_id: string }).user_id;
+      case 'createKey': return toBase64(enc.encode('sealed-under-passphrase'));
+      case 'unlock': this.locked = false; return this.user;
+      case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
+      case 'identity': return { user: this.user, fingerprint: this.keyFP };
+      case 'recoveryCreate': {
+        // A sealed pending copy gives back the same key and registration; else a new one.
+        const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
+        return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
+      }
+      case 'recoveryRestore': return toBase64(enc.encode('restored-sealed'));
+      case 'closeVault': this.active = undefined; return null;
+      case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
+      case 'verifyHistory': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
+      case 'openVault': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
+      // As the adapter: only a checkpoint of the head that was verified and opened.
+      case 'refreshCheckpoint': if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
+      case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
+      case 'changeMembership': {
+        const recs = this.records.get(this.active!.vault)!, last = recs[recs.length - 1];
+        const target = (input.Target as Member).user;
+        let members = last.state.members.filter(m => m.user !== target);
+        if (input.Action === 'add') members = [...members, { user: target, fingerprint: (input.Target as Member).fingerprint, role: String(input.Role) }];
+        if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
+        return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
+      }
+      case 'treeReset': this.tree.clear(); this.cursor = 0; return null;
+      case 'treeVerify': {
+        for (const e of input.Entries as { seq: number; op: Op }[]) {
+          const { op } = e, node = this.tree.get(op.file);
+          if (op.action === 'create') this.tree.set(op.file, { id: op.file, kind: op.kind, parent: op.parent ?? '', state: 'live', latest: 1, sealed: op.name! });
+          else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
+          else if (op.action === 'trash' && node) node.state = 'trashed';
+          else if (op.action === 'restore' && node) node.state = 'live';
+          else if (op.action === 'purge') this.tree.delete(op.file);
+          this.cursor = e.seq;
+        }
+        return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
+      }
+      case 'treeList': return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, name: open(n.sealed) }));
+      case 'treeChange': return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag' };
+      case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
+      case 'sealEnd': {
+        const h = this.handles.get(Number(input.Handle))!;
+        this.handles.delete(Number(input.Handle));
+        return { manifest: { vault: this.active!.vault, file: h.file, number: h.number, size: h.size, digest: 'c'.repeat(64) }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
+      }
+      case 'openBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
+      case 'openEnd': this.handles.delete(Number(input.Handle)); return '';
+      default: throw new Error('unexpected action ' + action);
+    }
+  }
+
+  // fetch is the server: it records every request as sent.
+  fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+    const url = String(input), method = init.method ?? 'GET', headers = Object.fromEntries(new Headers(init.headers).entries());
+    const raw = init.body;
+    const body = ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : typeof raw === 'string' ? enc.encode(raw) : raw instanceof URLSearchParams ? enc.encode(raw.toString()) : new Uint8Array();
+    this.requests.push({ method, url, headers, body });
+    const text = () => JSON.parse(dec.decode(body));
+    const header = (name: string) => JSON.parse(dec.decode(fromBase64(headers[name.toLowerCase()])));
+    const path = url.split('?')[0], after = Number(new URL(url, 'http://x').searchParams.get('after') ?? 0);
+    let m: RegExpMatchArray | null;
+    if (path === '/api/vault/config') return json({ enabled: true, witness_key: 'd2l0bmVzcw==', origin: 'http://localhost:3000', steward: false });
+    if (path === '/api/devices/approve') return json({ redirect: `${location.origin}/?code=c0de&state=${text().state}` });
+    if (path === '/api/vault-browser/token') return json({ token: 'kyd_token', user_id: this.user, org_id: 'o1' });
+    if ((m = path.match(/^\/api\/vault-keys\/(.+)$/))) { const k = this.keys.get(decodeURIComponent(m[1])); return k ? json(k) : json({ error: 'Not found' }, 404); }
+    if (path === '/api/vault-keys' && method === 'PUT') {
+      if (this.failKeyPut) { this.failKeyPut = false; throw new TypeError('network'); }
+      this.keys.set(this.user, text()); return json(null, 204);
+    }
+    if (path === '/api/vault-recovery' && method === 'POST') {
+      this.recoveryPosts.push(dec.decode(body));
+      if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
+      return json(null, 204);
+    }
+    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==' });
+    if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
+      const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
+      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
+      const page = from < 0 ? [] : chain.slice(from, from + 1); // one record a page, to exercise paging
+      return json({ records: page, more: from >= 0 && from + 1 < chain.length });
+    }
+    if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
+      const log = decodeURIComponent(m[1]);
+      if (method === 'GET') return this.checkpoints.has(log) ? json(this.checkpoints.get(log)) : json({ error: 'Not found' }, 404);
+      const receipts = text() as { link: { sequence: number } }[];
+      this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+      return json(this.checkpoints.get(log));
+    }
+    if ((m = path.match(/^\/api\/vaults\/([^/]+)\/(.+)$/))) {
+      const [, vault, rest] = m;
+      const recs = this.records.get(vault) ?? [];
+      if (rest === 'records' && method === 'POST') { const r = text() as Rec; this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
+      if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length } });
+      if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
+      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
+      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false }); }
+      if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }
+      if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {
+        const manifest = header('KyDrive-Vault-Revision'), sid = crypto.randomUUID();
+        this.uploads.set(sid, { vault, file: m[1], manifest, parts: [] });
+        return json({ id: sid, vault, file: m[1], revision: manifest.number, size: manifest.size, received: 0 }, 201);
+      }
+      // The server answers with the newest version it holds, whatever number was asked for.
+      if ((m = rest.match(/^files\/([^/]+)\/versions\/(\d+|latest)$/))) { const v = this.versions.get(m[1])!; return new Response(v.bytes as Uint8Array<ArrayBuffer>, { headers: { 'KyDrive-Vault-Revision': toBase64(enc.encode(JSON.stringify(v.manifest))) } }); }
+    }
+    if ((m = path.match(/^\/api\/vault-uploads\/([^/]+)(\/complete)?$/))) {
+      const u = this.uploads.get(m[1])!;
+      if (m[2]) { const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
+      u.parts.push(body);
+      return json(null, 204, { 'Upload-Offset': String(u.parts.reduce((n, p) => n + p.length, 0)) });
+    }
+    return json({ error: 'unexpected ' + method + ' ' + url }, 500);
+  };
+}

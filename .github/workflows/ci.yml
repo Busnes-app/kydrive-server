@@ -34,7 +34,7 @@ jobs:
           node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
       # web/dist is built, not committed; the Go packages embed it.
-      - run: cd web && npm ci && npm run build
+      - run: cd web && npm ci && npm run build:vault && npm run build
       - run: go test -race -count=1 -timeout=20m ./... && go vet ./...
 
   fips:
@@ -52,7 +52,7 @@ jobs:
         with:
           node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
-      - run: cd web && npm ci && npm run build
+      - run: cd web && npm ci && npm run build:vault && npm run build
       - name: test supported strong-key profile
         env:
           GODEBUG: fips140=on
@@ -81,7 +81,7 @@ jobs:
         with:
           node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
-      - run: cd web && npm ci && npm run build
+      - run: cd web && npm ci && npm run build:vault && npm run build
       # The hosted install's object storage: an S3-compatible server that checks signatures. A
       # service container cannot take a command, so it starts here.
       - name: start S3-compatible server
@@ -119,12 +119,13 @@ jobs:
           node-version: 26.13.1
       - run: scripts/check-no-binaries.sh
       - run: node --test deploy/vault-gateway/*.test.mjs
-      - name: verify vault revision size limits in WebAssembly
-        run: GOOS=js GOARCH=wasm go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./pkg/vaultclient
+      - name: verify the vault client and browser adapter in WebAssembly
+        run: GOOS=js GOARCH=wasm go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./pkg/vaultclient ./cmd/vault-browser
       - run: scripts/check-test-build-tag.sh
       - run: node web/src/ky-ui/check-brand.mjs web
       # web/dist is built here, not committed, so the Go steps embed the bundle from this commit.
-      - run: cd web && npm ci && npm test && npm run build && node --test release-assets.test.mjs && npm audit --audit-level=high
+      # build:vault also requires web/src/vault/wasm_exec.js to equal this Go's copy.
+      - run: cd web && npm ci && npm test && npm run build:vault && npm run build && node --test release-assets.test.mjs && npm audit --audit-level=high
       - name: profile preserves Compose configuration
         run: python3 docs/check-strong-crypto-compose.py
       - name: verify hybrid PQ TLS and refuse classical overrides
@@ -140,7 +141,7 @@ jobs:
           for d in "$RUNNER_TEMP/a" "$RUNNER_TEMP/elsewhere/b"; do
             mkdir -p "$d/src"
             git archive HEAD | tar -x -C "$d/src"
-            (cd "$d/src/web" && npm ci --no-audit --no-fund && npm run build)
+            (cd "$d/src/web" && npm ci --no-audit --no-fund && npm run build:vault && npm run build)
             (cd "$d/src" && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="$ld" -o "$d/kydrive-server" ./cmd/server)
           done
           sha256sum "$RUNNER_TEMP/a/kydrive-server" "$RUNNER_TEMP/elsewhere/b/kydrive-server"
@@ -163,7 +164,7 @@ jobs:
           test -z "$unformatted_go"
           go mod verify
       - run: go mod tidy && git diff --exit-code go.mod go.sum
-      - run: go build -o .browser/server ./cmd/server && cd web && npx playwright install --with-deps chromium && npm run test:browser
+      - run: go build -o .browser/server ./cmd/server && go build -o .browser/vault-witness ./cmd/vault-witness && cd web && npx playwright install --with-deps chromium && npm run test:browser
       - run: python -m unittest discover -s deploy -p '*_test.py'
       - run: go build -o kydrive-server ./cmd/server && scripts/smoke-test.sh
       - run: docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$GITHUB_SHA" -t kydrive-server:ci .
