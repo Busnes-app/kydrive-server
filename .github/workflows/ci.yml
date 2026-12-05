@@ -165,6 +165,30 @@ jobs:
           go mod verify
       - run: go mod tidy && git diff --exit-code go.mod go.sum
       - run: go build -o .browser/server ./cmd/server && go build -o .browser/vault-witness ./cmd/vault-witness && cd web && npx playwright install --with-deps chromium && npm run test:browser
+      # ky-launch#11: screens of both flavours. The Krotri web build is embedded for this step only;
+      # the Ky dist is put back for the steps below.
+      # Also after an unrelated browser failure (master's whiteboard dark-1280 timeout), so the
+      # gallery is always there to check.
+      - name: brand gallery, Ky then Krotri
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cd web
+          npx playwright test brand.spec.mjs --output "$RUNNER_TEMP/brand-gallery/ky"
+          cp -a dist "$RUNNER_TEMP/ky-dist"
+          KY_BRAND=krotri npm run build
+          (cd .. && go build -o .browser/server ./cmd/server)
+          KY_BRAND=krotri npx playwright test brand.spec.mjs --output "$RUNNER_TEMP/brand-gallery/krotri"
+          (cd .. && KY_BRAND=krotri node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/whiteboard.html web/dist/manifest.json)
+          rm -rf dist && cp -a "$RUNNER_TEMP/ky-dist" dist
+          (cd .. && go build -o .browser/server ./cmd/server)
+          (cd .. && node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/whiteboard.html web/dist/manifest.json)
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: brand-gallery
+          path: ${{ runner.temp }}/brand-gallery/
+          if-no-files-found: ignore
       - run: python -m unittest discover -s deploy -p '*_test.py'
       - run: go build -o kydrive-server ./cmd/server && scripts/smoke-test.sh
       - run: docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$GITHUB_SHA" -t kydrive-server:ci .

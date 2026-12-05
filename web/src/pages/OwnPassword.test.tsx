@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { names } from '../brand';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { OwnPassword } from './OwnPassword';
 
@@ -32,7 +33,7 @@ describe('OwnPassword', () => {
 
   it('points a KyIdentity account to KyIdentity', () => {
     render(<OwnPassword local={false} />);
-    expect(screen.getByText('Your password is managed in Krotri Account.')).toBeTruthy();
+    expect(screen.getByText(`Your password is managed in ${names.account}.`)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Change password' })).toBeNull();
   });
 });

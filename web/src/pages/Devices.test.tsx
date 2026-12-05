@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { names } from '../brand';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Devices, DevicePolicySettings } from './Devices';
 
@@ -31,7 +32,7 @@ describe('Devices', () => {
     expect(await screen.findByText(/Work laptop/)).toBeTruthy();
     expect(screen.getByText(li(/Work laptop.*macOS · linked .*2026 · never used/))).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
-    const wipe = await screen.findByLabelText(/^Also remove Krotri Drive files from this computer/) as HTMLInputElement;
+    const wipe = await screen.findByLabelText(new RegExp(`^Also remove ${names.drive} files from this computer`)) as HTMLInputElement;
     expect(wipe.checked).toBe(true);
     expect(screen.getByText(/offline for 30 days/)).toBeTruthy();
     fireEvent.click(wipe);
@@ -45,7 +46,7 @@ describe('Devices', () => {
     const calls = server({ wipe_default: true, wipe_locked: true });
     render(<Devices />);
     fireEvent.click(await screen.findByRole('button', { name: 'Revoke' }));
-    const wipe = await screen.findByLabelText(/^Also remove Krotri Drive files from this computer/) as HTMLInputElement;
+    const wipe = await screen.findByLabelText(new RegExp(`^Also remove ${names.drive} files from this computer`)) as HTMLInputElement;
     expect(wipe.disabled).toBe(true);
     expect(wipe.checked).toBe(true);
     fireEvent.click(wipe);
@@ -58,7 +59,7 @@ describe('Devices', () => {
     const calls = server({ wipe_default: false, wipe_locked: false });
     render(<Devices />);
     fireEvent.click(await screen.findByRole('button', { name: 'Revoke' }));
-    expect(((await screen.findByLabelText(/^Also remove Krotri Drive files from this computer/)) as HTMLInputElement).checked).toBe(false);
+    expect(((await screen.findByLabelText(new RegExp(`^Also remove ${names.drive} files from this computer`))) as HTMLInputElement).checked).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(calls.some(c => c.startsWith('DELETE'))).toBe(false);
   });
@@ -102,7 +103,7 @@ describe('Link a phone', () => {
     await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/Pixel 9 \(Android\) is linked/), { timeout: 4000 });
     fireEvent.click(within(screen.getByText(/is linked/).closest('[role="dialog"]') as HTMLElement).getByRole('button', { name: 'Revoke' }));
     expect(await screen.findByRole('button', { name: 'Revoke phone' })).toBeTruthy();
-    expect(screen.getByLabelText(/^Also remove Krotri Drive files from this phone/)).toBeTruthy();
+    expect(screen.getByLabelText(new RegExp(`^Also remove ${names.drive} files from this phone`))).toBeTruthy();
   });
 
   it('shows no code when the server refuses one', async () => {

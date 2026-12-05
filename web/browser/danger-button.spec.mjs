@@ -1,12 +1,13 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
-import { THEME_CATALOG } from '../src/ky-ui/themes.js';
+import { catalogForBrand } from '../src/ky-ui/themes.js';
 
 // The filled danger button's label must read on its fill for every suite palette, as the
 // screen shows it: pixels from a screenshot, so hover brightness and focus are included. The
 // control is the real "Delete permanently" confirmation for a synthetic trashed folder; the
 // dialog is always cancelled.
-const SUITE = THEME_CATALOG.filter(t => !t.id.startsWith('busnes-')).map(t => t.id);
+// The palettes this build offers (a Ky build has no Heather; Busnes is the base, checked elsewhere).
+const SUITE = catalogForBrand(process.env.KY_BRAND === 'krotri' ? 'krotri' : 'ky').filter(t => !t.id.startsWith('busnes-')).map(t => t.id);
 const sessionFile = 'test-results/file-management-session.json'; // shared: sign-ins are rate limited
 
 async function signIn(page) {

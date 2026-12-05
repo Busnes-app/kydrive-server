@@ -1,3 +1,6 @@
 # Old product names that stay, each with its reason (ky-ui check-brand.mjs).
 web/src/pages/(Settings|PersonalSettings)\.tsx:from '\./KyPost'  # module path, not copy
 web/src/vault/(client|fake\.test-support)\.ts:KyDrive-(Vault-Revision|Vault-Checkpoint|Date)  # signed vault wire headers, not copy
+web/vite\.config\.ts:KY_BRAND === 'krotri' \? 'krotri' : 'ky'|profile === 'krotri' \? '-krotri'  # build profile selector, not copy
+web/src/brand\.ts:'ky' \| 'krotri' = __KY_BRAND__|profile === 'krotri' \? brand\.strings  # build profile selector, not copy
+web/src/vite-env\.d\.ts:__KY_BRAND__: 'ky' \| 'krotri'  # build profile type, not copy

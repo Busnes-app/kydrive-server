@@ -26,6 +26,8 @@ COPY web/package*.json ./
 RUN npm ci
 COPY web/ ./
 COPY --from=vault-wasm-builder /app/vault.wasm ./vault.wasm
+# ky-ui brand profile: ky (default, every public image) or krotri (the private hosted image).
+ARG KY_BRAND=ky
 RUN npm run build
 
 # Export only the unsigned release manifest; the signer and its keys never run in this build.
