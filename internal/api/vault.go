@@ -71,7 +71,7 @@ var defaultVaultBudget = VaultBudget{IP: 6000, Device: 1200, Org: 60000}
 const vaultBrowserTokenPath = "/api/vault-browser/token"
 
 // vaultOrigin is the one browser origin vault devices may sign from, with both vault keys:
-// the kye2e staging origin when configured, else the app's own (workspace vaults).
+// the test-build staging origin when configured, else the app's own (workspace vaults).
 func (s *Server) vaultOrigin() string {
 	if s.config.Vault.Publisher == nil || s.config.Vault.Witness == nil {
 		return ""
