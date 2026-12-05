@@ -524,6 +524,9 @@ func (s *Store) AddFolder(ctx context.Context, user, workspace, parent, name str
 
 // addFolder creates f once the caller has authorized it.
 func (s *Store) addFolder(ctx context.Context, tx *sql.Tx, user string, f Folder) error {
+	if err := plaintextOK(ctx, tx, f.Workspace); err != nil {
+		return err
+	}
 	if err := parentOK(ctx, tx, f.Workspace, f.Parent); err != nil {
 		return err
 	}

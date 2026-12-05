@@ -103,7 +103,8 @@ func TestBoundMembershipRules(t *testing.T) {
 }
 
 // TestBoundWorkspaceTakesOnlyCiphertext: the drive store refuses plaintext into a bound
-// workspace on every path that adds or moves bytes, and still charges the vault's ciphertext.
+// workspace on every path that adds or moves bytes or names a folder, and still charges the
+// vault's ciphertext.
 func TestBoundWorkspaceTakesOnlyCiphertext(t *testing.T) {
 	f := newBoundFixture(t)
 	mine, err := f.d.EnsurePersonalWorkspace(f.ctx, "wmgr")
@@ -123,6 +124,15 @@ func TestBoundWorkspaceTakesOnlyCiphertext(t *testing.T) {
 	wantEncrypted(t, "copy", err)
 	_, err = f.d.MoveFile(f.ctx, "wmgr", file.ID, 1, drive.Location{Workspace: f.ws, Name: "a.txt"})
 	wantEncrypted(t, "move", err)
+	_, err = f.d.AddFolder(f.ctx, "wmgr", f.ws, "", "Secret plans")
+	wantEncrypted(t, "folder", err)
+	// A folder from before binding (binding now refuses one) keeps its name: no rename or move.
+	old := uuid.NewString()
+	if _, err := f.db.Exec(`INSERT INTO drive_folders(id,workspace,parent,name,name_hmac) VALUES(?,?,'','Old',?)`, old, f.ws, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.d.MoveFolder(f.ctx, "wmgr", old, "", "Secret plans")
+	wantEncrypted(t, "folder rename", err)
 	noErr(t, "ciphertext", drive.VaultFits(f.ctx, f.d, drive.DefaultOrg, id, 1))
 	if _, err := f.d.Publish(f.ctx, "wmgr", drive.File{Workspace: mine, Name: "d.txt"}, drive.Version{Blob: uuid.NewString(), Digest: strings.Repeat("d", 64)}, 0); err != nil {
 		t.Fatalf("an unbound workspace refused plaintext: %v", err)
