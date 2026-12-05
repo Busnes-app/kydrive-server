@@ -183,16 +183,20 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		b.closeStreams()
 		b.tree = nil
 		return nil, nil
+	case "lock":
+		// Sign-out: forget the account, the device key, the identity and everything opened.
+		if b.vault != nil {
+			b.vault.Close()
+		}
+		b.closeStreams()
+		*b = browser{}
+		return nil, nil
 	case "recoveryCreate":
-		key, err := vaultclient.GenerateRecoveryKey()
-		if err != nil {
-			return nil, err
+		var in struct{ Sealed []byte }
+		if len(input) != 0 && json.Unmarshal(input, &in) != nil {
+			return nil, errors.New("Invalid pending recovery")
 		}
-		upload, err := vaultclient.RegisterRecovery(b.account.Org, b.account.User, b.identity, key)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"recovery": key.String(), "upload": upload}, nil
+		return b.recoveryCreate(in.Sealed)
 	case "recoveryRestore":
 		var in struct {
 			Recovery, Passphrase string
@@ -224,6 +228,14 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		var in vaultclient.RevisionRead
 		if err := json.Unmarshal(input, &in); err != nil {
 			return nil, err
+		}
+		// Only the revision the verified tree records opens: an older, validly signed one
+		// the server sends instead is a rollback.
+		if b.tree == nil {
+			return nil, errors.New("Reset the vault tree first")
+		}
+		if v, ok := b.tree.Version(in.File, in.Number); !ok || !bytes.Equal(v.Unsigned(), in.Manifest.Unsigned()) {
+			return nil, errors.New("The file revision does not match the verified tree")
 		}
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
 	case "sealEnd", "openEnd":
@@ -384,6 +396,45 @@ func (b *browser) requestHeaders(origin, method, requestURI string, body []byte,
 		"KyDrive-Content-SHA256": digest,
 		"KyDrive-Signature":      base64.StdEncoding.EncodeToString(signature),
 	}, nil
+}
+
+// recoveryCreate makes a recovery key and its registration, sealed to the account's own key
+// so a caller can keep it until the server acknowledges it. Given that sealed copy instead, it
+// returns the same key and registration again: a lost reply must not orphan a committed key.
+func (b *browser) recoveryCreate(pending []byte) (any, error) {
+	type created struct {
+		Recovery string                     `json:"recovery"`
+		Upload   vaultclient.RecoveryUpload `json:"upload"`
+		Sealed   []byte                     `json:"sealed"`
+	}
+	var out created
+	if len(pending) != 0 {
+		opened, err := b.identity.Open(pending, 64<<10)
+		if err != nil || json.Unmarshal(opened, &out) != nil || out.Upload.Record.User != b.account.User || out.Upload.Record.Org != b.account.Org {
+			return nil, errors.New("Invalid pending recovery")
+		}
+		if _, err := vaultclient.ParseRecoveryKey(out.Recovery); err != nil {
+			return nil, errors.New("Invalid pending recovery")
+		}
+		out.Sealed = pending
+		return out, nil
+	}
+	key, err := vaultclient.GenerateRecoveryKey()
+	if err != nil {
+		return nil, err
+	}
+	if out.Upload, err = vaultclient.RegisterRecovery(b.account.Org, b.account.User, b.identity, key); err != nil {
+		return nil, err
+	}
+	out.Recovery = key.String()
+	plain, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	if out.Sealed, err = b.identity.Seal(plain); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (b *browser) createKey(passphrase string) ([]byte, error) {

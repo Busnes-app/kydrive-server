@@ -189,7 +189,7 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.Drive().CheckVaultRelay(r.Context(), session.Org, session.Vault, session.File,
-		session.User, session.Device, session.Binding, in.Room, in.Blob); err != nil {
+		session.User, session.Device, session.Binding, in.Room, in.Blob, in.Edit); err != nil {
 		s.vaultError(w, err)
 		return
 	}

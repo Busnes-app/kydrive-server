@@ -13,7 +13,7 @@ import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
-import { PinChanged, vaultSession } from './client';
+import { PinChanged, VaultChanged, vaultSession } from './client';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
@@ -115,7 +115,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setView('files');
+    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -133,7 +133,10 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
   }
   // act runs a tree change and shows the verified result.
-  const act = (action: (s: VaultSession) => Promise<unknown>) => session && run(() => serial(async () => { await action(session); show(session); }));
+  const act = (action: (s: VaultSession) => Promise<unknown>) => {
+    const vault = shown.current.vault;
+    return session && run(() => serial(async () => { if (shown.current.vault !== vault) throw new VaultChanged(); await action(session); show(session); }));
+  };
 
   const keyStep = (work: (s: VaultSession) => Promise<string | null | void>) => session && run(async () => {
     const shown = await work(session);
@@ -154,21 +157,29 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const enterTrash = () => { if (session) { setTrash(true); show(session, parent, true); } };
   const leaveTrash = () => { if (session) { setTrash(false); show(session, parent, false); } };
 
-  const saveFile = (item: Item) => session && run(() => serial(async () => saveAs(await session.download(item), item.name_error ? 'download' : item.name)));
+  const saveFile = (item: Item) => {
+    const vault = shown.current.vault;
+    return session && vault && run(() => serial(async () => saveAs(await session.download(vault, item), item.name_error ? 'download' : item.name)));
+  };
 
-  // Uploads run one file at a time, each sealed in this browser before any byte is sent.
+  // Uploads run one file at a time, each sealed in this browser before any byte is sent. A
+  // batch belongs to the vault shown when it started: every queued step and retry names that
+  // vault, the session refuses it once another is open, and a batch stops when its workspace
+  // is left.
   function upload(tree: Tree | Promise<Tree>) {
-    const s = session;
-    if (!s) return;
+    const s = session, dest = shown.current.vault;
+    if (!s || !dest) return;
+    const left = () => shown.current.vault !== dest;
     const target = parent;
     void run(async () => {
       const { dirs, files } = await tree;
+      if (left()) return;
       const ids = new Map<string, string>([['', target]]);
       await serial(async () => {
         for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
           const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
           let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
-          if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }); }
+          if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }, dest); }
           ids.set(dir.join('/'), found);
         }
       });
@@ -176,6 +187,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
       for (const { e, under, existing } of taken) {
+        if (left()) return;
         if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
         const replace = existing && choice === 'replace' ? existing : undefined;
         const name = existing && !replace ? freeName(e.file.name, new Set(s.list(under).map(i => i.name))) : e.file.name;
@@ -183,14 +195,15 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         const work = async () => {
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
           try {
-            await serial(() => s.upload(under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
+            if (left()) throw new VaultChanged();
+            await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) { setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u)); }
         };
         setUploads(us => [...us, { key, name, fraction: 0, done: false, error: '', run: work }]);
         await work();
       }
-      show(s);
+      if (!left()) show(s);
     });
   }
 

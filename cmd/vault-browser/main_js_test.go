@@ -183,6 +183,23 @@ func TestBrowserVaultActions(t *testing.T) {
 	if _, e := open(ciphertext[:len(ciphertext)-1]); e == "" {
 		t.Fatal("a truncated revision opened")
 	}
+	// Only the manifest the verified tree records for that number opens (no rollback).
+	if e := call(t, "openBegin", map[string]any{"File": file, "Number": 2, "Manifest": sealed.Manifest}, nil); e == "" {
+		t.Fatal("opened a revision number the tree does not record")
+	}
+	// A validly signed revision 1 the tree never verified (another sealing) does not open either.
+	var h2 int
+	must(t, "sealBegin", map[string]any{"File": file, "Number": 1}, &h2)
+	if _, e := transfer("sealWrite", h2, []byte("an older or forked body")); e != "" {
+		t.Fatal(e)
+	}
+	var unverified struct {
+		Manifest vault.Revision `json:"manifest"`
+	}
+	must(t, "sealEnd", map[string]int{"Handle": h2}, &unverified)
+	if e := call(t, "openBegin", map[string]any{"File": file, "Number": 1, "Manifest": unverified.Manifest}, nil); e == "" {
+		t.Fatal("opened a signed manifest that differs from the verified one")
+	}
 	if len(b.streams) != 0 {
 		t.Fatalf("%d handles left open", len(b.streams))
 	}
@@ -209,11 +226,26 @@ func TestBrowserVaultActions(t *testing.T) {
 	}
 
 	// Recovery: create on this browser, restore on a newly linked one.
-	var recovery struct {
+	var recovery, again struct {
 		Recovery string                     `json:"recovery"`
 		Upload   vaultclient.RecoveryUpload `json:"upload"`
+		Sealed   []byte                     `json:"sealed"`
 	}
 	must(t, "recoveryCreate", nil, &recovery)
+	// The sealed copy, kept while the registration is in flight, gives back the same key and
+	// registration; it is not readable without the account key.
+	if len(recovery.Sealed) == 0 || bytes.Contains(recovery.Sealed, []byte(recovery.Recovery)) {
+		t.Fatal("recoveryCreate returned no sealed copy, or a readable one")
+	}
+	must(t, "recoveryCreate", map[string]any{"Sealed": recovery.Sealed}, &again)
+	if again.Recovery != recovery.Recovery || again.Upload.Record.Hash() != recovery.Upload.Record.Hash() {
+		t.Fatal("the pending recovery did not resume as the same registration")
+	}
+	tampered := bytes.Clone(recovery.Sealed)
+	tampered[len(tampered)-1] ^= 1
+	if e := call(t, "recoveryCreate", map[string]any{"Sealed": tampered}, nil); e == "" {
+		t.Fatal("resumed a tampered pending recovery")
+	}
 	restore := func(b2 *browser, text string) error {
 		raw, _ := json.Marshal(map[string]any{"Recovery": text, "Upload": recovery.Upload, "Passphrase": "another good passphrase"})
 		_, err := b2.invoke("recoveryRestore", raw)
@@ -242,4 +274,13 @@ func TestBrowserVaultActions(t *testing.T) {
 	if b2.identity.PublicKey().Fingerprint() != pin.Fingerprint {
 		t.Fatal("restored a different identity")
 	}
+
+	// Sign-out locks: no signing, no key, no vault until the passphrase unlocks it again.
+	must(t, "lock", nil, nil)
+	if call(t, "sign", map[string]any{"Origin": "https://drive.example", "Method": "GET", "Path": "/api/x"}, nil) == "" ||
+		call(t, "publicKey", nil, nil) == "" || call(t, "recoveryCreate", nil, nil) == "" || b.device != nil || b.identity != nil {
+		t.Fatal("the locked browser still signs or holds a key")
+	}
+	must(t, "unlock", map[string]any{"Passphrase": "correct horse battery", "Sealed": sealedKey}, nil)
+	must(t, "sign", map[string]any{"Origin": "https://drive.example", "Method": "GET", "Path": "/api/x"}, nil)
 }

@@ -51,7 +51,9 @@ one. With the extension, the extension's own pins replace the server-supplied on
 - For a bound vault the server refuses a membership record that adds anyone not entitled to the
   workspace, or gives a member a vault role above their workspace role. A member who has lost
   workspace access is refused every ciphertext, tree and editor route at once (records stay
-  readable), until a manager's client removes them and rotates the key.
+  readable), until a manager's client removes them and rotates the key. A member demoted below
+  workspace editor loses editor room and checkpoint writes at once, even through an unexpired
+  edit grant; reads stay.
 - A bound workspace refuses every plaintext upload path (409, "This workspace is end-to-end
   encrypted").
 
@@ -59,8 +61,13 @@ one. With the extension, the extension's own pins replace the server-supplied on
 
 The existing actions stay. New ones:
 
-- `recoveryCreate` → `{recovery, upload}`: a new recovery key (shown once, never sent) and the
-  `POST /api/vault-recovery` body registering it with the encrypted copy.
+- `recoveryCreate` → `{recovery, upload, sealed}`: a new recovery key (shown once, never sent),
+  the `POST /api/vault-recovery` body registering it with the encrypted copy, and both sealed to
+  the account's own key. `recoveryCreate {Sealed}` returns the same key and registration again,
+  so the web app keeps `sealed` until the server acknowledges it and resumes after a lost reply
+  (the server accepts the same registration twice).
+- `lock`: sign-out. The adapter forgets the account, device key, identity, open vault and
+  streams; nothing signs or decrypts until `unlock`.
 - `recoveryRestore` `{Recovery, Upload, Passphrase}` → the sealed browser key: opens the copy
   with the recovery key on a newly linked browser.
 - `changeMembership` takes `Role` for `add` and the `role` action.
@@ -70,7 +77,9 @@ The existing actions stay. New ones:
   handle, bytes)` → ciphertext; `sealEnd {Handle}` → `{manifest, tail}` (signed over the whole
   ciphertext's size and SHA-256). `openBegin {File, Number, Manifest}` → handle;
   `kyDriveVaultBytes("openWrite", handle, bytes)` → plaintext; `openEnd {Handle}` → the last
-  plaintext, only after the whole ciphertext matched the signed manifest. A caller discards
+  plaintext, only after the whole ciphertext matched the signed manifest. `openBegin` opens only
+  the manifest the verified tree records for that file and number, so an older, validly signed
+  revision the server sends instead is refused. A caller discards
   everything it got from a handle whose `openEnd` failed.
 
 ## Web app
@@ -86,7 +95,13 @@ The existing actions stay. New ones:
 - A manager's client reconciles a group workspace on open: it adds entitled members who have
   enrolled keys, changes roles, and removes (rotating the key) members who lost access.
 - Files and folders list from the verified feed; uploads seal in the browser and use the vault's
-  resumable sessions; downloads decrypt in the browser and are saved only after verification.
+  resumable sessions; downloads ask for the version the verified tree names, decrypt in the
+  browser and are saved only after verification.
+- An upload batch, its retries and every tree change belong to the vault shown when they began:
+  the session refuses them once another vault is open, and a batch stops when its workspace is
+  left.
+- Sign-out locks the vault first. A key enrollment or recovery registration cut short is
+  finished at the next unlock, with the same recovery key.
 
 ## Not in this change
 

@@ -38,6 +38,9 @@ export const isItem = (v: unknown): v is Item => record(v) && typeof v.id === 's
 const isCheckpoint = (v: unknown): v is Checkpoint => record(v) && record(v.head) && typeof v.head.log === 'string' && typeof v.head.sequence === 'number';
 const invalid = () => new Error('Invalid vault response');
 
+// VaultChanged is work begun for one workspace's vault after another one was opened.
+export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
+
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
 
@@ -95,14 +98,28 @@ export class VaultSession {
     localStorage.setItem(keyName(this.user), sealed);
     localStorage.setItem(pendingName(this.user), '1');
     this.unlocked = true;
-    const key = this.b.call<Key>('publicKey');
-    await this.api('PUT', '/api/vault-keys', key);
-    await this.checkEnrolled(key);
+    await this.enroll();
     return this.registerRecovery();
   }
 
+  // enroll publishes the key's public half unless the server already holds it, so an
+  // enrollment cut short is finished by the next unlock.
+  private async enroll() {
+    const key = this.b.call<Key>('publicKey');
+    const current = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
+    if (current.status === 404) await this.api('PUT', '/api/vault-keys', key);
+    else await response(current);
+    await this.checkEnrolled(key);
+  }
+
+  // registerRecovery keeps the new recovery key and its exact registration, sealed to the
+  // account's key, until the server acknowledges it: a reply lost after the commit resumes with
+  // the same key on the next unlock (the server takes the same registration again).
   private async registerRecovery(): Promise<string> {
-    const made = this.b.call<{ recovery: string; upload: unknown }>('recoveryCreate');
+    const pending = localStorage.getItem(pendingName(this.user));
+    const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: pending && pending !== '1' ? pending : null });
+    if (typeof made.sealed !== 'string' || !made.sealed) throw invalid();
+    localStorage.setItem(pendingName(this.user), made.sealed);
     await this.api('POST', '/api/vault-recovery', made.upload);
     localStorage.removeItem(pendingName(this.user));
     return made.recovery;
@@ -120,7 +137,9 @@ export class VaultSession {
     if (!sealed) throw new Error('This browser has no encryption key.');
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser key belongs to another account.');
     this.unlocked = true;
-    return localStorage.getItem(pendingName(this.user)) ? this.registerRecovery() : null;
+    if (!localStorage.getItem(pendingName(this.user))) return null;
+    await this.enroll();
+    return this.registerRecovery();
   }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
@@ -219,7 +238,16 @@ export class VaultSession {
     return state;
   }
 
-  private need() { if (!this.active) throw new Error('Open the encrypted workspace first.'); return this.active; }
+  // need returns the open vault; given one, it refuses any other, so work begun for one
+  // workspace never lands in the vault opened after it.
+  private need(vault?: string) {
+    if (!this.active) throw new Error('Open the encrypted workspace first.');
+    if (vault !== undefined && this.active.vault !== vault) throw new VaultChanged();
+    return this.active;
+  }
+
+  // lock forgets the account, its keys and the open vault on this page (sign-out).
+  lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; this.cursor = 0; }
 
   // fresh asks the witness for its newest checkpoint and has the WebAssembly verify it.
   private async fresh(): Promise<Checkpoint> {
@@ -290,11 +318,13 @@ export class VaultSession {
   }
 
   // change signs a tree statement on the verified head and posts it; a stale head is re-read.
-  async change(input: TreeChange): Promise<void> {
-    const { vault } = this.need();
+  async change(input: TreeChange, expect?: string): Promise<void> {
+    const { vault } = this.need(expect);
     for (let attempt = 0; ; attempt++) {
+      // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
+      const checkpoint = await this.fresh();
       const op = this.b.call('treeChange', input);
-      const r = await this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint: await this.fresh() });
+      const r = await this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint });
       if (r.status === 409 && attempt < 2) { await this.sync(); continue; }
       await response(r);
       break;
@@ -304,9 +334,10 @@ export class VaultSession {
 
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
   // resumable session and places it (a new file) or adds it as the next version (replace).
-  async upload(parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
-    const { vault } = this.need();
+  async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
+    const { vault } = this.need(target);
     const id = replace?.id ?? crypto.randomUUID();
+    await this.fresh(); // the manifest names the head of the newest verified checkpoint
     const handle = this.b.call<number>('sealBegin', { File: id, Number: replace ? replace.latest + 1 : 1 });
     const parts: Blob[] = [];
     for (let at = 0; at < file.size; at += SLICE) {
@@ -319,7 +350,7 @@ export class VaultSession {
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
     await this.send(vault, id, end.manifest, sealed, done => progress(0.5 + done / sealed.size / 2));
     if (replace) await this.sync();
-    else await this.change({ Action: 'create', Kind: 'file', Item: id, Parent: parent, Name: name });
+    else await this.change({ Action: 'create', Kind: 'file', Item: id, Parent: parent, Name: name }, vault);
   }
 
   private async send(vault: string, id: string, manifest: Manifest, sealed: Blob, progress: (done: number) => void) {
@@ -349,17 +380,19 @@ export class VaultSession {
     await this.api('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
   }
 
-  // download streams the latest version through the WebAssembly and returns the plaintext only
-  // once the whole ciphertext matched its signed manifest; anything opened before is dropped.
-  async download(item: Item): Promise<Blob> {
-    const { vault } = this.need();
-    const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/latest`);
+  // download streams the version the verified tree names through the WebAssembly, which opens
+  // it only if its manifest is the one the tree verified, and returns the plaintext only once
+  // the whole ciphertext matched that manifest; anything opened before is dropped.
+  async download(target: string, item: Item): Promise<Blob> {
+    const { vault } = this.need(target);
+    if (!Number.isSafeInteger(item.latest) || item.latest < 1) throw new Error('This file has no version yet.');
+    const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/${item.latest}`);
     if (!r.ok) await response(r);
     const header = r.headers.get('KyDrive-Vault-Revision');
     if (!header) throw invalid();
     const manifest: unknown = JSON.parse(new TextDecoder().decode(fromBase64(header)));
-    if (!record(manifest) || typeof manifest.number !== 'number') throw invalid();
-    const handle = this.b.call<number>('openBegin', { File: item.id, Number: manifest.number, Manifest: manifest });
+    if (!record(manifest) || manifest.number !== item.latest) throw new Error('The server sent another version of this file than the verified one.');
+    const handle = this.b.call<number>('openBegin', { File: item.id, Number: item.latest, Manifest: manifest });
     const parts: Blob[] = [];
     const reader = r.body?.getReader();
     if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([this.b.bytes('openWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
@@ -380,3 +413,11 @@ export function vaultSession(user: string, config: VaultConfig, load: () => Prom
 }
 
 export function resetVaultSession() { shared = undefined; }
+
+// lockVaultSession locks this page's session at sign-out: the WebAssembly forgets the account,
+// device key and identity, so nothing signs or decrypts until the passphrase unlocks it again.
+export async function lockVaultSession(): Promise<void> {
+  const current = shared;
+  shared = undefined;
+  if (current) await current.session.then(s => s.lock(), () => {});
+}

@@ -36,6 +36,7 @@ func TestCORSNeverGrantsAnotherOrigin(t *testing.T) {
 		{"OPTIONS", "/api/vaults/x/records"}, {"POST", "/api/vaults/x/records"}, {"GET", "/api/vault-keys/x"},
 		{"POST", "/api/vault-recovery"}, {"GET", "/api/vault-witness/" + strings.Repeat("a", 64)},
 		{"POST", "/api/vault-browser/token"}, {"GET", "/api/vault/config"},
+		{"OPTIONS", "/api/vault-uploads/x"}, {"PUT", "/api/vault-uploads/x"},
 	}...)
 	for _, server := range []struct {
 		srv    *api.Server
