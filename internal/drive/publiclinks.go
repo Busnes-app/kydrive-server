@@ -554,14 +554,23 @@ func (s *Store) TakeDown(ctx context.Context, staff, account, link, notice strin
 		if err != nil {
 			return err
 		}
+		// A link a strike already revoked takes the takedown too, so a counter-notice for that
+		// strike (RestoreStrike matches strike) cannot bring it back.
+		target, arg := "owner=?", account
 		if link == "" {
 			n, err = revokeAll(ctx, tx, staff, account, org, "takedown", "")
 		} else {
+			target, arg = "id=?", link
 			n, err = rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET revoked_at=?,revoked_by=?,revoke_reason='takedown' WHERE id=? AND org_id=? AND revoked_at=0 AND released=0`, time.Now().Unix(), staff, link, org))
 		}
 		if err != nil {
 			return err
 		}
+		struck, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET revoked_by=?,revoke_reason='takedown',strike='' WHERE `+target+` AND org_id=? AND revoked_at>0 AND strike<>'' AND released=0`, staff, arg, org))
+		if err != nil {
+			return err
+		}
+		n += struck
 		return event(WithOrg(ctx, org), tx, staff, "public_link.takedown", fmt.Sprintf("account=%s link=%s notice=%s revoked=%d", account, link, notice, n))
 	})
 	return n, err

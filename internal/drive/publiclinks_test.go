@@ -432,6 +432,42 @@ func TestPublicLinkStrikeRestore(t *testing.T) {
 	}
 }
 
+// TestPublicLinkTakedownOutlivesStrike: a takedown of a link a strike already revoked, alone or
+// with its account's, sticks when a counter-notice removes that strike.
+func TestPublicLinkTakedownOutlivesStrike(t *testing.T) {
+	st, _, _ := fixture(t)
+	e := newPublicEnv(t, st.Drive())
+	d := e.d
+	one, two := e.link("worker", "one", 7, 100), e.link("worker", "two", 7, 100)
+	s1, err := d.RecordStrike(e.ctx, "admin", "worker", one.ID, "DMCA-1")
+	noErr(t, "strike", err)
+	if n, err := d.TakeDown(e.ctx, "admin", "", one.ID, "N2"); err != nil || n != 1 {
+		t.Fatalf("takedown of a struck link: %d %v", n, err)
+	}
+	// Each strike is removed before the next, so it stays step 1 and sharing stays on: only the
+	// takedown keeps its link down.
+	if n, err := d.RestoreStrike(e.ctx, "admin", s1.ID, "CN-1"); err != nil || n != 0 {
+		t.Fatalf("restore 1: %d %v", n, err)
+	}
+	s2, err := d.RecordStrike(e.ctx, "admin", "worker", two.ID, "DMCA-2")
+	if err != nil || s2.Step != 1 {
+		t.Fatalf("strike 2: %+v %v", s2, err)
+	}
+	if n, err := d.TakeDown(e.ctx, "admin", "worker", "", "N3"); err != nil || n != 1 {
+		t.Fatalf("account takedown over a struck link: %d %v", n, err)
+	}
+	if n, err := d.RestoreStrike(e.ctx, "admin", s2.ID, "CN-2"); err != nil || n != 0 {
+		t.Fatalf("restore 2: %d %v", n, err)
+	}
+	for _, l := range []drive.PublicLink{one, two} {
+		_, err = e.download(l.ID)
+		notFound(t, "a taken-down link after the counter-notice", err)
+		if n, _ := drive.QueryInt(e.ctx, d, `SELECT COUNT(*) FROM drive_public_links WHERE id=? AND revoke_reason='takedown' AND strike='' AND revoked_by='admin'`, l.ID); n != 1 {
+			t.Fatalf("link %s is not marked taken down", l.ID)
+		}
+	}
+}
+
 // Takedowns and strikes are staff-only and bound to the org staff act in.
 func TestPublicLinkStaffOnly(t *testing.T) {
 	st, _, _ := fixture(t)
