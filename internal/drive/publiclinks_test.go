@@ -13,6 +13,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // publicEnv uploads public links for one store.
@@ -151,6 +152,35 @@ func TestPublicLinkLimits(t *testing.T) {
 	noErr(t, "commit", tx.Commit())
 	_, err = e.download(creds.ID)
 	notFound(t, "after a password change", err)
+}
+
+// A download that waited on another's row lock sees that download counted. The pool is
+// serializable; the count's own WHERE keeps this true at READ COMMITTED as well.
+func TestPublicLinkDownloadLimitUnderConcurrency(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only: SQLite has one writer")
+	}
+	st, _, _ := fixture(t)
+	e := newPublicEnv(t, st.Drive())
+	l := e.link("worker", "once", 1, 1)
+	db := drive.DB(e.d)
+	tx, err := db.BeginTx(e.ctx, nil)
+	noErr(t, "begin", err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(e.ctx, `UPDATE drive_public_links SET downloads=downloads+1 WHERE id=?`, l.ID)
+	noErr(t, "count the first download", err)
+	second := make(chan error, 1)
+	go func() { _, err := e.download(l.ID); second <- err }()
+	for waiting := 0; waiting == 0; {
+		noErr(t, "locks", db.QueryRowContext(e.ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'UPDATE drive_public_links SET downloads=downloads+1 WHERE % IN (SELECT %'`).Scan(&waiting))
+		select {
+		case err := <-second:
+			t.Fatalf("the second download did not wait: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	noErr(t, "commit", tx.Commit())
+	notFound(t, "a second download of a one-download link", <-second)
 }
 
 // The server holds no name, file, vault or digest for a link: only its ciphertext and limits.

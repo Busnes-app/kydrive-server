@@ -451,7 +451,9 @@ func (s *Store) OpenPublicLink(ctx context.Context, blobs objects.Store, id stri
 		return nil, 0, ErrNotFound
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := exactlyOne(rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET downloads=downloads+1 WHERE id IN (SELECT l.id FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id=?)`, now.Unix(), id, org))); err != nil {
+		// The row's limits sit in the outer WHERE too, so they hold at any isolation level:
+		// PostgreSQL rechecks a waiting UPDATE's own WHERE against the new row, not its subquery.
+		if err := exactlyOne(rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET downloads=downloads+1 WHERE downloads<max_downloads AND revoked_at=0 AND released=0 AND id IN (SELECT l.id FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id=?)`, now.Unix(), id, org))); err != nil {
 			return err
 		}
 		// One conditional statement reserves the bytes, so the cap holds at any isolation level.
