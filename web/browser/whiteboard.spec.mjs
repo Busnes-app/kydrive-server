@@ -45,7 +45,7 @@ test('whiteboard opens, edits and saves Excalidraw scenes without loss', async (
   const csrf = (await page.context().cookies()).find(c => c.name === 'ky_csrf').value;
   const headers = { 'X-CSRF-Token': csrf };
   const ws = await (await page.request.post('/api/drive/personal-workspace', { headers })).json();
-  const upload = (rev, id, body) => page.request.post(`/api/drive/workspaces/${ws.id}/uploads?${new URLSearchParams({ name: `scene-${testInfo.project.name}.excalidraw`, parent: '', revision: String(rev), ...(id && { file: id }) })}`, { headers: { ...headers, 'Content-Type': 'application/octet-stream' }, data: body });
+  const upload = (rev, id, body) => page.request.post(`/api/drive/workspaces/${ws.id}/uploads?${new URLSearchParams({ name: `scene-${testInfo.project.name}-${testInfo.repeatEachIndex}-${testInfo.retry}.excalidraw`, parent: '', revision: String(rev), ...(id && { file: id }) })}`, { headers: { ...headers, 'Content-Type': 'application/octet-stream' }, data: body });
   const created = await upload(0, '', JSON.stringify(fixture));
   expect(created.ok(), await created.text()).toBe(true);
   const { id } = await created.json();
