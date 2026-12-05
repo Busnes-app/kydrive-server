@@ -32,7 +32,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"app_url":          s.config.Server.AppURL,
 		"theme":            theme,
 		"captcha_provider": s.config.Captcha.Provider,
-		// The sign-in brand line names busnes.app LLC only where it runs the install.
+		// The sign-in brand line is the operator line only where busnes.app LLC runs the install.
 		"operated_by_busnes": s.config.Server.OperatedByBusnes,
 		"sso_enabled":        s.config.SSO.Configured(),
 	}

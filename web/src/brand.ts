@@ -12,7 +12,6 @@ export const names = {
   account: brand.products.kyidentity.name,
 };
 
-/** The sign-in and About line; only an install busnes.app LLC operates names the operator. */
 /** The sign-in and About line. The Krotri build is only ever run by busnes.app LLC, so it always
- * names the operator; a Ky build names it when the install says so (its line is the same). */
+ * shows the operator line; a Ky build shows it when the install says so (its line is the same). */
 export const brandLine = (operated: boolean) => operated || profile === 'krotri' ? brand.strings.operatorLine : brand.strings.technologyLine;
