@@ -24,6 +24,8 @@ test('brand: sign-in names, brand line and default theme', async ({ page }, test
 
 test('brand: Appearance offers the build brand pair only, following the OS', async ({ page }, testInfo) => {
   await page.goto('/');
+  // Every playwright run starts fresh servers, and globalSetup (setup.mjs) has already replaced
+  // the bootstrap password with this one, so this works alone, first, or after other specs.
   expect((await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
   await page.goto('/#/settings/appearance');
   await page.reload();
