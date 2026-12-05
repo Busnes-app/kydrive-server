@@ -8,6 +8,12 @@ Interface and behaviour changes, newest first.
   KyRecovery and downloading a capsule now need the administrator to have confirmed it's them
   in the last five minutes (password, or KyIdentity sign-in again), like linking a computer.
   The Backup page asks when the server does.
+- **A private hosted build (`-tags kyhosted`).** It opens multi-tenant startup, runs only
+  `KYDRIVE_TENANCY=multi` and accepts only the Krotri identity provider, exactly
+  `https://id.krotri.app` or the qualification cell `https://id.staging.krotri.app`. It refuses
+  the single-tenant and local-account commands (`apply-setup`, `init-admin`,
+  `rename-local-admin`, `set-directory-role`, `bulk-init`, `migrate-postgres`). Release images
+  refuse a binary built with it. Release and end-to-end test builds are unchanged.
 - **Every workspace can be a vault (server half).** With both vault keys and
   `KYDRIVE_VAULT_WITNESS_URL` (the witness's HTTPS origin), `GET /api/vault/config` turns the
   web vault on, the app's own origin links a `vault-browser` device and signs vault and

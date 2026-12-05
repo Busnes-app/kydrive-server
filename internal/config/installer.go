@@ -53,7 +53,11 @@ func ApplyInstallerConfiguration(cfg *Config, b applysetup.Common) error {
 				return errors.New("installer refuses to replace configured SSO values")
 			}
 		}
-		if multiTenantBuild {
+		if hostedBuild {
+			if err := hostedIssuer(s.IssuerURL); err != nil {
+				return err
+			}
+		} else if multiTenantBuild {
 			if err := testIssuer(s.IssuerURL); err != nil {
 				return err
 			}

@@ -71,6 +71,9 @@ The existing actions stay. New ones:
 - `recoveryRestore` `{Recovery, Upload, Passphrase}` → the sealed browser key: opens the copy
   with the recovery key on a newly linked browser.
 - `changeMembership` takes `Role` for `add` and the `role` action.
+- `safetyNumber {A, B}` → sixty digits: ky-primitives' shared v1 safety number
+  (`kt.SafetyNumber("kydrive", …)`, ky-transparency D5) over two hex vault key fingerprints, in
+  either order. Display only: it never accepts a key or changes a pin.
 - `treeReset {Vault}`, `treeVerify {Entries}` → `{head, cursor}`, `treeList {Parent}` → items with
   opened names, `treeChange` (a `TreeChange`) → the signed statement.
 - Streaming revisions: `sealBegin {File, Number}` → handle; `kyDriveVaultBytes("sealWrite",
