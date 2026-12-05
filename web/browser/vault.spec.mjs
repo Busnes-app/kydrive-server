@@ -41,7 +41,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
   await page.getByLabel('Passphrase again').fill(PASSPHRASE);
   await page.getByRole('button', { name: 'Create encryption key' }).click();
-  const shown = page.getByLabel('Recovery key');
+  const shown = page.getByLabel('Recovery key', { exact: true });
   await expect(shown).toBeVisible({ timeout: 20000 });
   const recovery = (await shown.textContent()).trim();
   expect(recovery.length).toBeGreaterThan(20);
