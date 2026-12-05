@@ -2,14 +2,14 @@
 
 End-to-end encrypted share links (whole-drive E2E decision 6, "Guest links A"). The owner's
 browser encrypts a copy of one file, its name inside, to a fresh key and uploads only the
-ciphertext. The link is `/s/<id>#<key>`: the key sits in the URL fragment, which browsers never
-send, so the server never sees it or the plaintext.
+ciphertext. The link is `/s/#<id>.<key>`: the ID and the key sit in the URL fragment, which
+browsers never send, so the server never sees the key or the plaintext.
 
 The server stores, per link: its ID, org, owner account, the ciphertext blob (sealed at rest
 like every blob, under the org key in multi-tenant mode), size, creation, expiry, revocation
 (time, by, reason, and the strike that caused it), the download limit and count. It stores no
 file name, file or vault ID, or digest. Code: `internal/drive/publiclinks.go` (drive schema 47),
-`internal/api/public_links.go`.
+`internal/api/public_links.go`; the browser half is under [Browser](#browser).
 
 ## Limits (server-enforced)
 
@@ -51,7 +51,7 @@ these paths). Dedicated installer administrators are refused.
 |---|---|---|
 | `GET /api/public-links/status` | | `{allowed, reason?, until?, warnings: [Strike]}`. `reason`: `payment_required`, `warm_up` (`until`), `suspended` (`until`), `closed` |
 | `POST /api/public-links/warnings/{strike}/acknowledge` | | 204; 404 if not the caller's |
-| `POST /api/public-links` | `{size, expires_in_days?, max_downloads?}` | 201 `{link: PublicLink, path: "/s/<id>", upload: "/api/public-links/<id>/upload", chunk_limit}`. Needs a fresh step-up (403 `step_up_required`, as guest links). Sharing off: 403 `{error, code: "public_links_off", reason, until}`. Quota: 413 (`reason` in multi-tenant mode). Unknown fields: 400 |
+| `POST /api/public-links` | `{size, expires_in_days?, max_downloads?}` | 201 `{link: PublicLink, path: "/s/#<id>", upload: "/api/public-links/<id>/upload", chunk_limit}`. Needs a fresh step-up (403 `step_up_required`, as guest links). Sharing off: 403 `{error, code: "public_links_off", reason, until}`. Quota: 413 (`reason` in multi-tenant mode). Unknown fields: 400 |
 | `GET /api/public-links/{id}/upload` | | `PublicLink` while uploading, else 404 |
 | `PUT /api/public-links/{id}/upload` | raw chunk, `Content-Range: bytes start-end/total` (`total` = size, at most 64 MiB a chunk) | 204 with `Upload-Offset`; 409 with `Upload-Offset` to resume from |
 | `POST /api/public-links/{id}/complete` | | 201 `PublicLink` (`status: "active"`) |
@@ -79,6 +79,44 @@ is inactive, answers the same 404 `{"error":"Not found"}`. Every response under
 `/api/public/` and the share page path `/s/` carries `X-Robots-Tag: noindex, nofollow`,
 `Cache-Control: no-store` and `Referrer-Policy: no-referrer` (`guestPath`). The page itself
 (`/s/` HTML and its `<meta name="robots">`) is the browser half's.
+
+## Browser
+
+The link is `https://<drive>/s/#<id>.<key>`. `<key>` is the text of a fresh age hybrid
+identity (ML-KEM-768 + X25519, `AGE-SECRET-KEY-PQ-1…`), one per link. The ciphertext is age,
+to that identity's recipient, of an envelope: a 4-byte big-endian header length (1 to 4096),
+the JSON header `{"name": "<file name>"}` (unknown fields ignored), then the file's bytes.
+Code: `pkg/vaultclient/link.go` (`BeginLinkSeal`, `BeginLinkOpen`), exposed by the vault
+WebAssembly (`cmd/vault-browser`) as `linkSealBegin`/`linkSealWrite`/`linkSealEnd` and
+`linkOpenBegin`/`linkOpenWrite`/`linkOpenEnd`; these need no account or vault. Both stream in
+bounded memory, and an opener returns the name and the last bytes only after age has
+authenticated the whole ciphertext, final chunk included: a wrong key, a truncated, tampered or
+extended ciphertext, or a bad header fails at the latest at End.
+
+**Making a link** (`web/src/vault/PublicLinkDialog.tsx`, `links.ts`). An editor or manager of
+an encrypted workspace sees Public link on a file only while `GET /api/public-links/status`
+says `allowed`. The dialog takes the expiry (1 to 30 days, default 7) and the download limit
+(1 to 100, default 100); then the browser decrypts the file (`VaultSession.download`), seals it
+to a new link key, creates the link (step-up when asked), uploads the ciphertext in
+`Content-Range` chunks of at most `min(8 MiB, chunk_limit)` (resuming from `Upload-Offset`),
+completes it and shows the URL once with Copy. A failed upload revokes the half-made link.
+The name, the key and the plaintext are in no request.
+
+**Managing links** (Settings → Files, `web/src/vault/PublicLinks.tsx`): the account's links
+(made, expiry, downloads, size, status) with Revoke, the reason sharing is off (`reason`,
+`until`) and each unacknowledged strike warning with Acknowledge. The server keeps no names,
+so the list has none.
+
+**The share page** (`web/src/pages/SharePage.tsx`, the same `index.html`, served for `/s` and
+`/s/` with the release CSP and SRI, `<meta name="robots" content="noindex,nofollow">`).
+`main.tsx` reads the fragment and removes it from the address bar and history
+(`history.replaceState`) before any request. The page sends only `<id>`, without credentials
+or referrer: `GET /api/public/{id}` for size and expiry, then on Download
+`GET /api/public/{id}/content`, decrypted by the WebAssembly and saved under the decrypted name
+only after the whole download verified. Any 404 shows the same "This link is not available";
+429 says to wait. It shows the unverified-code notice of the encrypted drive. `ReportSlot` is
+the empty placeholder for the Report button below.
+
 
 ## Staff routes (copyright takedown)
 

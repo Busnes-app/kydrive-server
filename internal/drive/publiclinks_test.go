@@ -246,6 +246,16 @@ func TestPublicLinkQuotaAndSweep(t *testing.T) {
 	if blobs, err = e.d.SweepPublicLinks(e.ctx, e.staging); err != nil || len(blobs) != 1 {
 		t.Fatalf("owner-revoked sweep %v %v", blobs, err)
 	}
+	// A link is ciphertext, so a My files bound to a vault (which refuses plaintext) still
+	// carries its quota.
+	e.exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES(?,'vault-mine','log-mine',1,'h',?)`, drive.DefaultOrg, mine)
+	e.exec(`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES(?,?,'vault-mine')`, mine, drive.DefaultOrg)
+	if _, err := e.d.CreatePublicLink(e.ctx, "worker", 1, 7, 100, 1<<20); err != nil {
+		t.Fatalf("a link from an encrypted My files: %v", err)
+	}
+	if _, err := e.d.CreatePublicLink(e.ctx, "worker", 1000, 7, 100, 1<<20); !errors.Is(err, drive.ErrQuota) {
+		t.Fatalf("past an encrypted My files quota: %v", err)
+	}
 }
 
 // Multi-tenant: no public links until seven days after the org's first payment, and none at

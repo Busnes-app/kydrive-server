@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeVault, LINK_KEY } from './fake.test-support';
 import { VaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
-import { linkURL, parseFragment, sealLink, takeShareFragment } from './links';
+import { linkURL, openLink, parseFragment, sealLink, takeShareFragment } from './links';
 import type { Workspace } from '../pages/drive/client';
 
 let fake: FakeVault;
@@ -91,22 +91,29 @@ describe('PublicLinkDialog', () => {
 });
 
 describe('public links from the encrypted drive', () => {
-  it('decrypts the file, seals it to a fresh key and never sends the key, the plaintext or the name', async () => {
+  // openDrive puts one file in a fresh vault and unlocks the drive showing it.
+  async function openDrive(content: string) {
     const s = new VaultSession('u1', config, fake.bridge);
     await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
     await s.createKey(PASSPHRASE);
     const vault = await s.createWorkspaceVault('w1');
     await s.open(vault);
     await s.loadTree();
-    const content = 'PUBLIC SECRET CONTENT '.repeat(60000);
-    await s.upload('', new File([content], 'quarterly-report.txt'), 'quarterly-report.txt', () => {});
+    await s.upload(vault, '', new File([content], 'quarterly-report.txt'), 'quarterly-report.txt', () => {});
     resetVaultSession();
     fake.requests = [];
     const ws: Workspace = { id: 'w1', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 0, keep_versions: 0, editors_share: false, items: 1, vault };
     render(<EncryptedDrive workspace={ws} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Actions for quarterly-report.txt' }));
+    await screen.findByRole('button', { name: 'Actions for quarterly-report.txt' });
+    await waitFor(() => expect(fake.requests.some(r => r.url === '/api/public-links/status')).toBe(true));
+  }
+
+  it('decrypts the file, seals it to a fresh key and never sends the key, the plaintext or the name', async () => {
+    const content = 'PUBLIC SECRET CONTENT '.repeat(60000);
+    await openDrive(content);
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for quarterly-report.txt' }));
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Public link' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Create link' }));
     const url = (await screen.findByLabelText('Public link', {}, { timeout: 5000 }) as HTMLInputElement).value;
@@ -119,7 +126,24 @@ describe('public links from the encrypted drive', () => {
     expect(screen.getByText(NOTICE)).toBeTruthy();
   });
 
-  it('seals in slices and frees the handle', async () => {
+  it('offers no Public link while sharing is off', async () => {
+    fake.sharing = { allowed: false, reason: 'warm_up', until: 1800000000, warnings: [] };
+    await openDrive('x');
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for quarterly-report.txt' }));
+    expect(await screen.findByRole('menuitem', { name: 'Rename' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Public link' })).toBeNull();
+  });
+
+  it('frees the handle when sealing or opening fails', async () => {
+    const bytes = fake.bridge.bytes;
+    fake.bridge.bytes = () => { throw new Error('boom'); };
+    await expect(sealLink(fake.bridge, 'z.bin', new Blob(['abc']))).rejects.toThrow('boom');
+    await expect(openLink(fake.bridge, LINK_KEY, new Response('abc').body)).rejects.toThrow('boom');
+    fake.bridge.bytes = bytes;
+    expect(fake.closed.length).toBe(2);
+  });
+
+  it('seals in slices', async () => {
     const plain = new Blob([new Uint8Array((1 << 20) * 2 + 5)]);
     const { sealed: out, key } = await sealLink(fake.bridge, 'z.bin', plain);
     expect(out.size).toBe(plain.size);
@@ -208,11 +232,11 @@ describe('SharePage', () => {
   it('says one thing for an unknown, expired or revoked link', async () => {
     const { id, key } = await makeLink();
     render(<SharePage fragment={`ZZZZZZZZZZZZZZZZZZZZZZ.${key}`} />);
-    expect(await screen.findByText('This link has expired or was removed.')).toBeTruthy();
+    expect(await screen.findByText('This link is not available.')).toBeTruthy();
     cleanup();
     fake.links.get(id)!.link.status = 'revoked';
     render(<SharePage fragment={`${id}.${key}`} />);
-    expect(await screen.findByText('This link has expired or was removed.')).toBeTruthy();
+    expect(await screen.findByText('This link is not available.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Download' })).toBeNull();
   });
 

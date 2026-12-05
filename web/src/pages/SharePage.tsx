@@ -7,7 +7,7 @@ import { loadBridge } from '../vault/bridge';
 import { NOTICE, saveAs } from '../vault/EncryptedDrive';
 import { openLink, parseFragment } from '../vault/links';
 
-const GONE = 'This link has expired or was removed.';
+const GONE = 'This link is not available.';
 
 /**
  * ReportSlot is reserved for the Report button (docs/PUBLIC-LINKS.md, Report hook). It renders

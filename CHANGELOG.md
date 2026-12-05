@@ -28,14 +28,23 @@ Interface and behaviour changes, newest first.
   unchanged; KyPost's save-to-drive and the personal export are not refused yet.
   Single-tenant installs are unchanged.
 - **Public links, server half (whole-drive E2E 6, guest links A).** A signed-in owner uploads
-  ciphertext their browser encrypted to a key that stays in the `/s/<id>#<key>` fragment;
+  ciphertext their browser encrypted to a key that stays in the `/s/#<id>.<key>` fragment;
   anyone with the link downloads it from `/api/public/{id}/content` without an account. The
   server stores no name, file ID or digest. Limits: 7 days by default and at most 30, at most
   100 downloads, 20 GB of anonymous downloads per account per UTC month, My files quota or the
   org pool, and on a hosted install nothing until 7 days after the org's first payment (none
   until KyIdentity publishes it). Staff routes take links down and record copyright strikes
   (three in twelve months closes the account) with counter-notice restore. Drive schema 47 on
-  SQLite and PostgreSQL. Contract: `docs/PUBLIC-LINKS.md`. The browser page comes separately.
+  SQLite and PostgreSQL. Contract: `docs/PUBLIC-LINKS.md`. `POST /api/public-links` answers
+  `path: "/s/#<id>"`.
+- **Public links, browser half.** In an encrypted workspace, editors and managers get Public
+  link on a file while the account may share: the browser decrypts the file, encrypts it to a
+  fresh post-quantum hybrid link key, uploads it and shows `https://<drive>/s/#<id>.<key>` once.
+  Settings → Files lists your links with Revoke, why sharing is off and copyright warnings to
+  acknowledge. The `/s/` share page clears the fragment before any request, sends only the ID,
+  decrypts the download in the browser and saves it only after the whole file verified; any
+  unavailable link shows one message. All pages now carry `<meta name="robots"
+  content="noindex,nofollow">`.
 
 - Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
 

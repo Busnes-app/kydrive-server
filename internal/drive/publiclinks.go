@@ -226,7 +226,8 @@ func (s *Store) CreatePublicLink(ctx context.Context, user string, size int64, d
 		if open >= uploadsPerUser {
 			return ErrUploadSessions
 		}
-		if err := fits(ctx, tx, mine, size); err != nil {
+		// Ciphertext only, so an encrypted My files (which refuses plaintext) carries it too.
+		if err := quotaFits(ctx, tx, mine, size, true); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_public_links(id,org_id,owner,size,upload_expires,created,expires,max_downloads) VALUES(?,?,?,?,?,?,?,?)`,

@@ -229,11 +229,12 @@ func TestSingleTenantKeepsPlaintext(t *testing.T) {
 }
 
 // guardedRoute is a route registration line; plaintextMarker names what stores or serves file
-// bytes. Vault routes carry ciphertext; KyPost's save-to-drive is not covered yet.
+// bytes. Vault and public link routes carry ciphertext; KyPost's save-to-drive is not covered
+// yet.
 var (
 	guardedRoute    = regexp.MustCompile(`HandleFunc\("([A-Z]+) ([^"]*)"(\+kind\+"([^"]*)")?`)
 	plaintextMarker = regexp.MustCompile(`upload|download|/documents"|guest-links"|/api/public/`)
-	plaintextExempt = regexp.MustCompile(`/api/vault|/api/suite/kypost/`)
+	plaintextExempt = regexp.MustCompile(`/api/vault|/api/suite/kypost/|/api/public-links/|/api/public/\{id\}`)
 )
 
 // Every route registration that names an upload, download, document, guest link or public

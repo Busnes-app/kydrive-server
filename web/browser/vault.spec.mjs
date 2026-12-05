@@ -90,7 +90,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   share.on('request', r => shared.push({ method: r.method(), url: r.url(), headers: r.headers(), body: r.postDataBuffer() ?? Buffer.alloc(0) }));
   const doc = await share.goto(url);
   expect(doc.headers()['x-robots-tag']).toBe('noindex, nofollow');
-  await expect(share.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex, nofollow');
+  await expect(share.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex,nofollow');
   await expect(share.getByText(NOTICE)).toBeVisible();
   expect(await share.evaluate(() => location.href)).toBe('http://127.0.0.1:5394/s/');
   const [got] = await Promise.all([share.waitForEvent('download'), share.getByRole('button', { name: 'Download' }).click()]);
@@ -107,7 +107,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   await expect(links.getByText('Revoked by you')).toBeVisible();
   await share.goto('about:blank'); // the same document with a new fragment would not reload
   await share.goto(url);
-  await expect(share.getByText('This link has expired or was removed.')).toBeVisible();
+  await expect(share.getByText('This link is not available.')).toBeVisible();
   await expect(share.getByRole('button', { name: 'Download' })).toHaveCount(0);
 
   // The share page sent only the id: Playwright's request URL never includes the fragment, and

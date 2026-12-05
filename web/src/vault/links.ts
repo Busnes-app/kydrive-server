@@ -59,7 +59,7 @@ export async function sealLink(b: Bridge, name: string, plain: Blob): Promise<{ 
   try {
     for (let at = 0; at < plain.size; at += SLICE)
       parts.push(new Blob([b.bytes('linkSealWrite', handle, new Uint8Array(await plain.slice(at, at + SLICE).arrayBuffer())) as Uint8Array<ArrayBuffer>]));
-  } catch (e) { try { b.call('linkSealEnd', { Handle: handle }); } catch { /* freed */ } throw e; }
+  } catch (e) { b.call('streamClose', { Handle: handle }); throw e; }
   const end = b.call<{ tail: string }>('linkSealEnd', { Handle: handle });
   parts.push(new Blob([fromBase64(end.tail ?? '')]));
   return { sealed: new Blob(parts), key };
@@ -112,7 +112,7 @@ export async function openLink(b: Bridge, key: string, body: ReadableStream<Uint
   try {
     const reader = body?.getReader();
     if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([b.bytes('linkOpenWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
-  } catch (e) { try { b.call('linkOpenEnd', { Handle: handle }); } catch { /* freed */ } throw e; }
+  } catch (e) { b.call('streamClose', { Handle: handle }); throw e; }
   const end = b.call<{ name: string; tail: string }>('linkOpenEnd', { Handle: handle });
   if (!record(end) || typeof end.name !== 'string' || !end.name) throw new Error('Invalid file');
   parts.push(new Blob([fromBase64(end.tail ?? '')]));
