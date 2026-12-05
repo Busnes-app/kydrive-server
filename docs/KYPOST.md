@@ -168,6 +168,11 @@ sends it, and KyDrive acts only for an account in that org (table above). The pa
 per pair, not per org, so the check limits a stolen secret to accounts whose subject and org it
 can name together. A single-tenant KyDrive ignores `org_id`.
 
+Tickets store files KyDrive can read, so a multi-tenant KyDrive answers both ticket routes,
+`POST /api/suite/kypost/upload-tickets` and the upload, 403 `e2e_only` before any other check,
+until KyPost encrypts attachments into a drop box (whole-drive E2E 6, KyPost A). Status still
+answers.
+
 ## What KyPost can do with the pair secret
 
 The routes act through a peer context (`internal/drive/access.go`). It holds no rank:

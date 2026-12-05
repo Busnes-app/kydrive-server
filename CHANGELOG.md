@@ -10,13 +10,17 @@ Interface and behaviour changes, newest first.
   answered 408/502/503/504 is resent smaller from what the server already holds, and Retry
   resumes the same way.
 
+- **Hosted refuses KyPost save-to-drive.** A multi-tenant drive answers 403 `e2e_only` to
+  KyPost's upload-ticket request and to uploads through a ticket, even one issued earlier, until
+  KyPost encrypts attachments into a drop box. Single-tenant installs are unchanged.
+
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`
   to workspace uploads, every upload-session route, blank whiteboards, file downloads and guest
   links (listing, creating and the public view, download and upload routes), for every
   credential, before authentication, reading the body or touching storage. Vault routes are
-  unchanged; KyPost's save-to-drive and the personal export are not refused yet.
+  unchanged; the personal export is not refused yet.
   Single-tenant installs are unchanged.
 
 - Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
