@@ -46,7 +46,7 @@ func liveLogin(ctx context.Context, tx *sql.Tx) error {
 
 // RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
 // outlive a password: pending computer links are deleted,
-// linked computers revoked (no wipe), and service tokens and guest links revoked. Nil (no
+// linked computers revoked (no wipe), and service tokens, guest links and public links revoked. Nil (no
 // drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
@@ -60,6 +60,9 @@ func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user stri
 		if _, err := tx.ExecContext(ctx, q, user); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_public_links SET revoked_at=?,revoked_by=?,revoke_reason='credentials' WHERE owner=? AND revoked_at=0 AND released=0`, time.Now().Unix(), user, user); err != nil {
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE user_id=? AND revoked_at=0`, time.Now().Unix(), user)
 	return err

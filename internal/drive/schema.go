@@ -150,6 +150,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	fileReservationSchema,
 	// Workspace vaults (vault_workspace.go): one vault per workspace.
 	workspaceVaultsSchema(sqlite),
+	// Public links (publiclinks.go, docs/PUBLIC-LINKS.md).
+	publicLinksSchema(sqlite),
 }
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),

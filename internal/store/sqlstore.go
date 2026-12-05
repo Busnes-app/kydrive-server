@@ -90,6 +90,8 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 			"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
 			"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions",
 			"drive_vault_upload_segments", "drive_vault_uploads",
+			// Public links are bearer grants too; their blobs become orphans the sweep removes.
+			"drive_public_link_segments", "drive_public_links",
 		} {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
 				return err
