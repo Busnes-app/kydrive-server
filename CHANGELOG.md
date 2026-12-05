@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Backup key, pairing and export need a step-up.** Pinning the recovery key, pairing
+  KyRecovery and downloading a capsule now need the administrator to have confirmed it's them
+  in the last five minutes (password, or KyIdentity sign-in again), like linking a computer.
+  The Backup page asks when the server does.
 - **A private hosted build (`-tags kyhosted`).** It opens multi-tenant startup, runs only
   `KYDRIVE_TENANCY=multi` and accepts only the Krotri identity provider, exactly
   `https://id.krotri.app` or the qualification cell `https://id.staging.krotri.app`. It refuses

@@ -877,3 +877,41 @@ func TestDrillAndExportOutlastWriteTimeout(t *testing.T) {
 		}
 	}
 }
+
+// Pinning a recovery key, pairing KyRecovery and exporting a capsule send the install's data
+// or the key that opens it off the install, so they need a step-up like any credential that
+// outlives the session (U5-2): a stale admin session pins nothing and exports nothing.
+func TestBackupKeyAndCapsuleNeedStepUp(t *testing.T) {
+	srv, st, _ := setupSQLiteServer(t)
+	session := loginAs(t, srv, st, "alice", "admin")
+	start := time.Now()
+	api.SetClockForTest(srv, func() time.Time { return start.Add(stepUpAge()) })
+	key, _ := recoverykey.Generate()
+	routes := []struct {
+		path string
+		body any
+	}{
+		{"/api/backup/pin-key", pinBody(key.Public(), 2, 3)},
+		{"/api/backup/export-capsule", nil},
+		{"/api/backup/pair-remote", map[string]string{"recovery_url": "https://recovery.example", "pairing_code": "code"}},
+	}
+	for _, r := range routes {
+		if w := adminDo(t, srv, session, "POST", r.path, r.body); stepUpCode(w) != "password" {
+			t.Errorf("stale session %s: %d %s", r.path, w.Code, w.Body.String())
+		}
+	}
+	if statusOf(t, srv, session)["key_pinned"] != false {
+		t.Fatal("a stale session pinned a key")
+	}
+	if w := adminDo(t, srv, session, "POST", "/api/auth/step-up", map[string]string{"password": "SuperSecretPass123!"}); w.Code != http.StatusOK {
+		t.Fatalf("step-up: %d %s", w.Code, w.Body.String())
+	}
+	for _, r := range routes[:2] {
+		if w := adminDo(t, srv, session, "POST", r.path, r.body); w.Code != http.StatusOK {
+			t.Errorf("stepped up %s: %d %s", r.path, w.Code, w.Body.String())
+		}
+	}
+	if w := adminDo(t, srv, session, "POST", routes[2].path, routes[2].body); stepUpCode(w) != "" {
+		t.Errorf("stepped up pair-remote still refused: %d %s", w.Code, w.Body.String())
+	}
+}
