@@ -436,15 +436,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/sso/kysignon/sync", s.handleKySignOnSyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kysignon/backchannel-logout", s.handleKySignOnBackchannelLogout)
 
-	// Feature 0 KyBackup & Restore Drills. Capsules carry site data and keys: admins only.
+	// Feature 0 KyBackup & Restore Drills. Capsules carry site data and keys: admins only, and a
+	// recent step-up for the routes that send a capsule, or the key that opens one, off the install.
 	// Method patterns: only the declared method reaches a handler. Export is a POST so the
 	// CSRF check covers a download that carries the whole instance.
 	s.mux.HandleFunc("POST /api/backup/drill", s.platformAdmin(s.handleBackupDrill))
-	s.mux.HandleFunc("POST /api/backup/export-capsule", s.platformAdmin(s.handleExportCapsule))
-	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.platformAdmin(s.handlePairRemoteRecovery)))
+	s.mux.HandleFunc("POST /api/backup/export-capsule", s.platformAdmin(s.requireStepUp(s.handleExportCapsule)))
+	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.platformAdmin(s.requireStepUp(s.handlePairRemoteRecovery))))
 	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.platformAdmin(s.handleRunBackup)))
 	s.mux.HandleFunc("DELETE /api/backup/pairing", s.platformAdmin(s.handleUnpair))
-	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.platformAdmin(s.handlePinKey)))
+	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.platformAdmin(s.requireStepUp(s.handlePinKey))))
 	s.mux.HandleFunc("PUT /api/backup/schedule", s.platformAdmin(s.handleSetSchedule))
 	s.mux.HandleFunc("PUT /api/backup/bulk-retention", s.platformAdmin(s.handleSetBulkRetention))
 	s.mux.HandleFunc("GET /api/backup/status", s.platformAdmin(s.handleBackupStatus))
@@ -493,7 +494,7 @@ func (s *Server) routes() {
 // requireAdmin rejects requests without a valid session, or with a non-admin one.
 func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		user, _, err := s.sessions.AuthenticateRequest(r)
+		user, sess, err := s.sessions.AuthenticateRequest(r)
 		if err != nil {
 			if errors.Is(err, auth.ErrExportOnly) {
 				s.writeError(w, http.StatusForbidden, "Only personal data export is available")
@@ -511,7 +512,9 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 			s.writeError(w, http.StatusForbidden, "Administrator role required")
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), driveUserKey{}, user)))
+		// The session rides along for requireStepUp.
+		ctx := context.WithValue(r.Context(), sessionKey{}, sess)
+		h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 	}
 }
 

@@ -8,7 +8,7 @@ import { names } from '../brand';
 type Ask = { method: 'password' | 'sso'; resolve: (ok: boolean) => void; beforeLeave?: () => void };
 
 // useStepUp runs a request that mints a credential outliving the session (service token,
-// linked computer, guest link). When the server answers step_up_required it asks the user
+// linked computer, guest link, backup key or capsule). When the server answers step_up_required it asks the user
 // to confirm it's them and retries once: by password in place, or through KyIdentity, which
 // leaves the page and returns to it. beforeLeave saves what the return needs to finish the action.
 export function useStepUp(): [<T>(action: () => Promise<T>, beforeLeave?: () => void) => Promise<T>, ReactNode] {

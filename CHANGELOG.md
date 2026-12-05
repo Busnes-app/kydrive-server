@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Backup key, pairing and export need a step-up.** Pinning the recovery key, pairing
+  KyRecovery and downloading a capsule now need the administrator to have confirmed it's them
+  in the last five minutes (password, or KyIdentity sign-in again), like linking a computer.
+  The Backup page asks when the server does.
+
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`
