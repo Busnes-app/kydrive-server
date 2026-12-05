@@ -95,3 +95,7 @@ func KyPostReplayForTest(s *Server) syncauth.Replay { return s.kypost.replay }
 
 // SetVaultBudgetForTest replaces the vault routes' request budgets. Test-only.
 func SetVaultBudgetForTest(s *Server, b VaultBudget) { s.vaultBudget = b }
+
+// SetHostedPlaintextForTest lets a multi-tenant test reach the plaintext routes hosted
+// refuses (hosted_plaintext.go), to exercise the storage paths they share with vaults.
+func SetHostedPlaintextForTest(s *Server, on bool) { s.plaintextForTest.Store(on) }

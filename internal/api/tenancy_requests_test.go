@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/google/uuid"
 )
@@ -36,6 +37,7 @@ func requireStatus(t *testing.T, w *httptest.ResponseRecorder, status int) {
 // authorized source or destination fixed when the other operand belongs to B.
 func TestCrossOrgDriveRequests(t *testing.T) {
 	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	a, b := m.ids["org-a"], m.ids["org-b"]
 	aw := "/api/drive/workspaces/" + a["workspace"]
 	af := "/api/drive/files/" + a["file"]
@@ -130,6 +132,7 @@ func compareMissing(t *testing.T, foreignID string, want int, call func(string) 
 
 func TestCrossOrgResumableUpload(t *testing.T) {
 	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	path := "/api/drive/workspaces/" + m.ids["org-b"]["workspace"] + "/upload-sessions"
 	start := send(t, m.srv, "POST", path, `{"name":"report.txt","size":6}`, m.session["b1"], "")
 	requireStatus(t, start, 201)

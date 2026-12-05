@@ -135,6 +135,12 @@ below them is kept as the record of what was weighed.
 
 No install, the pilot included, is migrated. There is no migration tool.
 
+**Built (4 Dec), hosted only.** A multi-tenant drive refuses every plaintext workspace upload,
+upload session, blank whiteboard, file download and guest link (listing, creation and the
+public routes) with 403 `e2e_only`, so it holds only vault ciphertext. Guest links come back
+when they carry the key in the fragment (6). KyPost's save-to-drive and the personal export
+still take or serve plaintext. Single-tenant installs are unchanged.
+
 ## Analysis kept for the record
 
 - Code references are to `origin/master` at `e589317` (#209, opt-in witnessed vaults and the
