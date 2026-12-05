@@ -82,6 +82,8 @@ export class FakeVault {
       case 'unlock': this.locked = false; return this.user;
       case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
       case 'identity': return { user: this.user, fingerprint: this.keyFP };
+      // The real number is ky-primitives' (cmd/vault-browser tests run its vectors); here, both inputs in order.
+      case 'safetyNumber': return `sn:${[String(input.A), String(input.B)].sort().join(':')}`;
       case 'recoveryCreate': {
         // A sealed pending copy gives back the same key and registration; else a new one.
         const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;

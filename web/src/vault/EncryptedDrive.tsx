@@ -15,6 +15,7 @@ import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
 import { PinChanged, VaultChanged, vaultSession } from './client';
+import type { Checked } from './client';
 import { sealLink, sharingStatus } from './links';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
@@ -60,6 +61,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [recovery, setRecovery] = useState('');
   const [copied, setCopied] = useState(false);
   const [waiting, setWaiting] = useState<Entitled[]>([]);
+  const [people, setPeople] = useState<Checked[]>([]);
   const [parent, setParent] = useState('');
   const [path, setPath] = useState<{ id: string; name: string }[]>([]);
   const [trash, setTrash] = useState(false);
@@ -100,6 +102,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     const all = s.all();
     setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
     setItems(inTrash ? all.filter(i => i.state === 'trashed') : s.list(place).filter(i => i.state === 'live'));
+    setPeople(s.members());
   }, [parent, trash]);
 
   // open creates and binds the vault (a manager, for an empty workspace) or verifies and opens it.
@@ -128,7 +131,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -331,7 +334,22 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         {!trash && canEdit && <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button></div>}</div>}
   </div>;
 
+  // verify marks a member verified once the user says they compared the number shown.
+  const verify = async (p: Checked) => {
+    if (await confirm({ title: `Mark ${p.user} as verified?`, body: <><p>Only if {p.user} read you exactly this safety number, in person or on a call you trust:</p><p><code>{p.safety}</code></p></>, confirm: 'Mark as verified' }))
+      void act(async s => s.markVerified(p));
+  };
+
   const filesView = ready ? <>
+    {people.length > 0 && <details className="panel" style={{ marginBottom: '1rem' }}>
+      <summary>People in this workspace ({people.filter(p => p.verified).length} of {people.length} verified)</summary>
+      <p>Compare a person's safety number with them in person or on a call you trust; they see the same number for you. It changes if either key changes.</p>
+      <ul>{people.map(p => <li key={p.user} className="vault-person">
+        <strong>{p.user}</strong> {p.verified ? 'Verified' : 'Not verified'}
+        <div>Safety number: {p.safety ? <code data-testid="safety-number">{p.safety}</code> : 'unavailable for this key'}</div>
+        {!p.verified && p.safety && <button className="btn-secondary" disabled={busy} onClick={() => void verify(p)}>Mark {p.user} as verified</button>}
+      </li>)}</ul>
+    </details>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">
       {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}

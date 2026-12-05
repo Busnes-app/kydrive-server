@@ -240,6 +240,31 @@ describe('vault client', () => {
     expect(last.state.members.map(m => m.user)).toEqual(['u1']);
   });
 
+  it('shows each other member\'s safety number, verified only for the exact key the user compared', async () => {
+    const { s, vault } = await readyVault();
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
+    await s.reconcile();
+    const fp = await fingerprint({ recipient: 'age1pqu2', signing: 'dTI=' });
+    const [bea] = s.members();
+    expect(s.members()).toHaveLength(1);
+    expect(bea).toEqual({ user: 'u2', fingerprint: fp, role: 'reader', safety: `sn:${[fake.keyFP, fp].sort().join(':')}`, verified: false });
+    expect(() => s.markVerified({ ...bea, fingerprint: 'e'.repeat(64) })).toThrow(/key changed/);
+    expect(s.members()[0].verified).toBe(false);
+    s.markVerified(bea);
+    expect(s.members()[0].verified).toBe(true);
+    // Kept for this account in this browser, across page sessions.
+    resetVaultSession();
+    const again = new VaultSession('u1', config, fake.bridge);
+    await again.open(vault);
+    expect(again.members()[0].verified).toBe(true);
+    // A key other than the one compared is not verified.
+    localStorage.setItem('kydrive-vault-verified:u1', JSON.stringify({ u2: 'f'.repeat(64) }));
+    expect(again.members()[0].verified).toBe(false);
+    localStorage.setItem('kydrive-vault-verified:u1', 'not json');
+    expect(again.members()[0].verified).toBe(false);
+  });
+
   it('restores a key on a second browser only when it matches the enrolled key', async () => {
     fake.keys.set('u1', { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
     const s = new VaultSession('u1', config, fake.bridge);
@@ -322,6 +347,24 @@ describe('EncryptedDrive', () => {
     expect(screen.getByRole('heading', { name: 'Plans' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'My files' }));
     expect(await screen.findByRole('button', { name: 'notes.txt' })).toBeTruthy();
+  });
+
+  it('lists the workspace\'s people with their safety numbers and marks one verified after confirmation', async () => {
+    const { s, vault } = await readyVault();
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
+    await s.reconcile();
+    const want = `sn:${[fake.keyFP, await fingerprint({ recipient: 'age1pqu2', signing: 'dTI=' })].sort().join(':')}`;
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault, kind: 'shared', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect((await screen.findByTestId('safety-number')).textContent).toBe(want);
+    expect(screen.getByText('People in this workspace (0 of 1 verified)')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Mark u2 as verified' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark as verified' }));
+    expect(await screen.findByText('People in this workspace (1 of 1 verified)')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Mark u2 as verified' })).toBeNull();
   });
 
   it('keeps a batch upload in its own vault when the workspace changes mid-batch', async () => {

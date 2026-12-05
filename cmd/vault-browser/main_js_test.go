@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"syscall/js"
 	"testing"
@@ -373,5 +374,51 @@ func TestBrowserLinkActions(t *testing.T) {
 	}
 	if e := call(t, "linkSealBegin", map[string]string{"Name": "n"}, nil); e == "" {
 		t.Fatal("more than maxStreams handles")
+	}
+}
+
+// TestSafetyNumberSharedVectors runs ky-primitives' frozen vectors (a checked copy) through the
+// kyDriveVault global.
+func TestSafetyNumberSharedVectors(t *testing.T) {
+	register(&browser{})
+	raw, err := os.ReadFile("testdata/safety-number.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Numbers, Invalid []struct{ Note, App, A, B, Digits string }
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	for _, c := range v.Numbers {
+		if c.App != "kydrive" {
+			continue
+		}
+		for _, ab := range [][2]string{{c.A, c.B}, {c.B, c.A}} {
+			var got string
+			must(t, "safetyNumber", map[string]string{"A": ab[0], "B": ab[1]}, &got)
+			if got != c.Digits {
+				t.Errorf("%s: got %s, want %s", c.Note, got, c.Digits)
+			}
+			ran++
+		}
+	}
+	// The action always uses the kydrive label, so only the fingerprint cases apply.
+	for _, c := range v.Invalid {
+		if len(c.A) == 64 && len(c.B) == 64 && c.A != c.B {
+			continue
+		}
+		if e := call(t, "safetyNumber", map[string]string{"A": c.A, "B": c.B}, nil); e == "" {
+			t.Errorf("%s: accepted", c.Note)
+		}
+		ran++
+	}
+	if e := call(t, "safetyNumber", map[string]string{"A": strings.Repeat("zz", 32), "B": v.Numbers[0].B}, nil); e == "" {
+		t.Error("non-hex fingerprint accepted")
+	}
+	if ran < 8 {
+		t.Fatalf("only %d vectors ran", ran)
 	}
 }

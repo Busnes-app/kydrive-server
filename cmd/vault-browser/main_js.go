@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"github.com/Busnes-app/ky-primitives/kt"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
@@ -129,6 +130,22 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, errors.New("Unlock your vault key first")
 		}
 		return vaultclient.MemberPin{User: b.account.User, Fingerprint: b.identity.PublicKey().Fingerprint()}, nil
+	case "safetyNumber":
+		// ky-primitives' shared v1 safety number over two vault key fingerprints (hex), either order.
+		var in struct{ A, B string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		a, errA := hex.DecodeString(in.A)
+		bb, errB := hex.DecodeString(in.B)
+		if errA != nil || errB != nil {
+			return nil, kt.ErrSafetyInput
+		}
+		s, err := kt.SafetyNumber("kydrive", a, bb)
+		if err != nil {
+			return nil, err
+		}
+		return s.Digits(), nil
 	case "verifyHistory", "openVault":
 		var in vaultclient.HistoryInput
 		if err := json.Unmarshal(input, &in); err != nil {

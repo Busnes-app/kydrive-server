@@ -1,4 +1,4 @@
-//go:build kye2e
+//go:build kye2e && !kyhosted
 
 package config
 
@@ -22,34 +22,9 @@ func TestGateMatchesBuildTag(t *testing.T) {
 }
 
 func TestE2EBuildOpensMultiTenantAndRequiresTestIssuer(t *testing.T) {
-	setupMulti := func(t *testing.T, issuer string) {
-		t.Helper()
-		root := t.TempDir()
-		data := filepath.Join(root, "data")
-		identity := filepath.Join(root, "keys", "identity.key")
-		writeKey(t, identity, strings.Repeat("34", 32))
-
-		t.Setenv("KY_ENV", "production")
-		t.Setenv("KY_DATA_DIR", data)
-		t.Setenv("KY_DB_DRIVER", "postgres")
-		t.Setenv("KY_DB_DSN", "postgres://drive:pw@db/drive")
-		t.Setenv("KY_SESSION_SECRET", strings.Repeat("s", 32))
-		t.Setenv("KY_SCIM_ENABLED", "false")
-		t.Setenv("KYDRIVE_TENANCY", "multi")
-		t.Setenv("KY_CELLS", "e2e-1,e2e-2")
-		t.Setenv("KYDRIVE_S3_ENDPOINT", "https://objects.e2e.test")
-		t.Setenv("KYDRIVE_S3_BUCKET", "drive-e2e")
-		t.Setenv("KYDRIVE_S3_ACCESS_KEY", "e2e")
-		t.Setenv("KYDRIVE_S3_SECRET_KEY", "e2e-secret")
-		t.Setenv("KYDRIVE_STAFF_ORG", "00000000-0000-0000-0000-000000000099")
-		t.Setenv("KY_ENCRYPTION_KEY", strings.Repeat("12", 32))
-		t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", identity)
-		t.Setenv("KY_KYSIGNON_ISSUER", issuer)
-	}
-
 	for _, good := range []string{"https://id.e2e.test", "https://ID.E2E.TEST:8443"} {
 		t.Run("accepts_"+good, func(t *testing.T) {
-			setupMulti(t, good)
+			setMultiEnv(t, good)
 			cfg, err := LoadFromEnv()
 			if err != nil {
 				t.Fatalf("LoadFromEnv: %v", err)
@@ -75,7 +50,7 @@ func TestE2EBuildOpensMultiTenantAndRequiresTestIssuer(t *testing.T) {
 		"https://.test",
 	} {
 		t.Run("refuses_"+bad, func(t *testing.T) {
-			setupMulti(t, bad)
+			setMultiEnv(t, bad)
 			if cfg, err := LoadFromEnv(); err == nil || cfg != nil || !strings.Contains(err.Error(), ".test") {
 				t.Fatalf("want .test refusal for %q, got cfg=%v err=%v", bad, cfg != nil, err)
 			}
@@ -84,7 +59,7 @@ func TestE2EBuildOpensMultiTenantAndRequiresTestIssuer(t *testing.T) {
 
 	// L20: multi mode has no inbound SCIM, so it starts without KY_SCIM_ENABLED or a token.
 	t.Run("multi_needs_no_scim_token", func(t *testing.T) {
-		setupMulti(t, "https://id.e2e.test")
+		setMultiEnv(t, "https://id.e2e.test")
 		os.Unsetenv("KY_SCIM_ENABLED")
 		cfg, err := LoadFromEnv()
 		if err != nil {
