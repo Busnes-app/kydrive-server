@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { Excalidraw, MainMenu, loadFromBlob, serializeAsJSON } from '@excalidraw/excalidraw';
 import type { ExcalidrawInitialDataState } from '@excalidraw/excalidraw/types';
-import { secureFetch } from '../api';
+import { e2eOnly, secureFetch } from '../api';
 import './whiteboard.css';
 import { names } from '../brand';
 
@@ -122,7 +122,9 @@ function App() {
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get('file');
     if (!id) { setState('No whiteboard specified'); return; }
-    open(id).then(setState, (e: unknown) => setState(e instanceof Error ? e.message : 'Could not open whiteboard'));
+    // Hosted refuses the plaintext download and upload a whiteboard reads and saves through.
+    (async () => await e2eOnly() ? 'Whiteboards are not available on this server.' : open(id))()
+      .then(setState, (e: unknown) => setState(e instanceof Error ? e.message : 'Could not open whiteboard'));
   }, []);
   if (state === null) return <p className="wb-message">Opening…</p>;
   if (typeof state === 'string') return <p className="wb-message" role="alert">{state}</p>;
