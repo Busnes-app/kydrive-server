@@ -25,4 +25,6 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.
+`safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
+`safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).
