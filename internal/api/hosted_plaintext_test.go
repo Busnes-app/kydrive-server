@@ -229,7 +229,7 @@ func TestSingleTenantKeepsPlaintext(t *testing.T) {
 }
 
 // guardedRoute is a route registration line; plaintextMarker names what stores or serves file
-// bytes. Vault routes carry ciphertext; KyPost's save-to-drive is not covered yet.
+// bytes. Vault routes carry ciphertext; KyPost's ticket routes have TestHostedRefusesKyPostTickets.
 var (
 	guardedRoute    = regexp.MustCompile(`HandleFunc\("([A-Z]+) ([^"]*)"(\+kind\+"([^"]*)")?`)
 	plaintextMarker = regexp.MustCompile(`upload|download|/documents"|guest-links"|/api/public/`)
@@ -322,5 +322,53 @@ func TestSettingsAdvertiseE2EOnly(t *testing.T) {
 	srv, _, _ := setupTestServer(t)
 	if w := do(t, srv, http.MethodGet, "/api/settings", nil); w.Code != 200 || strings.Contains(w.Body.String(), "e2e_only") {
 		t.Fatalf("single settings: %d %s", w.Code, w.Body)
+	}
+}
+
+// KyPost tickets store server-readable files too (U5-1), so hosted refuses issuing one and
+// uploading through one, even a ticket issued earlier, until KyPost's encrypted drop box exists.
+func TestHostedRefusesKyPostTickets(t *testing.T) {
+	m := setupMultiServer(t)
+	m.cfg.SSO.KySignOnIssuer = kypostIssuer
+	m.cfg.Server.AppURL = "https://drive.example"
+	m.srv = api.NewServer(m.cfg, m.st)
+	api.SetKyPostForTest(m.srv, kypostOrigin, kypostSecret, "kyidentity")
+	if _, err := m.db.Exec(`UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`); err != nil {
+		t.Fatal(err)
+	}
+	w := &kypostWorld{t: t, srv: m.srv, st: m.st, cfg: m.cfg}
+	ticket := func() *httptest.ResponseRecorder {
+		return w.signed("/api/suite/kypost/upload-tickets", "kypost.drive.ticket", "", map[string]any{"sub": "sub-a1", "issuer": kypostIssuer, "org_id": "org-a", "name": "payslip.pdf", "size": 6}, kypostSecret)
+	}
+	// A ticket from before the guard: only the guard stands between it and storage.
+	api.SetHostedPlaintextForTest(m.srv, true)
+	rec := ticket()
+	var out struct {
+		URL string `json:"upload_url"`
+	}
+	if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+		t.Fatalf("ticket without the guard: %d %s", rec.Code, rec.Body.String())
+	}
+	path := strings.TrimPrefix(out.URL, "https://drive.example")
+	api.SetHostedPlaintextForTest(m.srv, false)
+
+	files := func() (n int) {
+		if err := m.db.QueryRow(`SELECT COUNT(*) FROM drive_files`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := files()
+	code(t, ticket(), http.StatusForbidden, "e2e_only")
+	for _, origin := range []string{"", kypostOrigin} {
+		code(t, w.put(path, origin, "", "salary"), http.StatusForbidden, "e2e_only")
+	}
+	if files() != before {
+		t.Error("hosted stored a ticket upload")
+	}
+	// The refusals were the guard's: the same ticket stores once it is lifted.
+	api.SetHostedPlaintextForTest(m.srv, true)
+	if rec := w.put(path, "", "", "salary"); rec.Code != http.StatusCreated {
+		t.Fatalf("upload without the guard: %d %s", rec.Code, rec.Body.String())
 	}
 }

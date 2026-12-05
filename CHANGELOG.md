@@ -19,13 +19,17 @@ Interface and behaviour changes, newest first.
   `/api/vault-uploads/` joins the vault browser's CORS routes (`Content-Range` allowed,
   `Upload-Offset` exposed). A bound workspace's `used` (workspace JSON, deleted-workspace list)
   counts its vault ciphertext, as its quota does.
+- **Hosted refuses KyPost save-to-drive.** A multi-tenant drive answers 403 `e2e_only` to
+  KyPost's upload-ticket request and to uploads through a ticket, even one issued earlier, until
+  KyPost encrypts attachments into a drop box. Single-tenant installs are unchanged.
+
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`
   to workspace uploads, every upload-session route, blank whiteboards, file downloads and guest
   links (listing, creating and the public view, download and upload routes), for every
   credential, before authentication, reading the body or touching storage. Vault routes are
-  unchanged; KyPost's save-to-drive and the personal export are not refused yet.
+  unchanged; the personal export is not refused yet.
   Single-tenant installs are unchanged.
 - **The web client on a hosted drive uses only the vault.** `GET /api/settings` carries
   `"e2e_only": true` on a multi-tenant drive (public tier, so before sign-in too). The web
