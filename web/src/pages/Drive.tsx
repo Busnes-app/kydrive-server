@@ -68,7 +68,9 @@ export async function setTrashBatch(workspace: string, folders: Folder[], files:
   for (const f of files) await put('files', f.id, { revision: f.revision });
 }
 
-export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, userId }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; userId?: string }) {
+// hosted: the server stores only end-to-end encrypted files (settings e2e_only) and refuses the
+// plaintext upload, download, document and guest-link routes, so only the vault view is offered.
+export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, userId, hosted = false }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; userId?: string; hosted?: boolean }) {
   const fileTarget = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [newDocument, setNewDocument] = useState<{ kind: DocumentKind; name: string } | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -340,8 +342,15 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     {(current.role ? filesPanel : <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>No access to files yet</h3><p>Assign a group permission in Workspace settings to open this workspace's files.</p></div>)}
   </>;
   // Every workspace is a vault (D14: one that still holds plaintext files stays as it is).
-  if (current?.role && userId && (current.vault ? vaultConfig !== null : vaultConfig && current.items === 0 && !plaintext.has(current.id))) {
-    return vaultConfig ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? settingsPanel : undefined}
+  const encrypted = current?.vault ? vaultConfig !== null : vaultConfig && current?.items === 0 && !plaintext.has(current.id);
+  // Hosted never shows the plaintext view of a workspace with files: only a state saying why.
+  if (hosted && current?.role && vaultConfig !== undefined && !(userId && encrypted)) {
+    const [title, body] = vaultConfig ? ['Encrypted files only', 'This workspace holds files that are not end-to-end encrypted, and this server stores only encrypted files.'] : ['Encrypted files are unavailable on this server right now', 'Try again later.'];
+    return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
+      <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>{title}</h3><p>{body}</p></div></section>;
+  }
+  if (current?.role && (hosted || userId && encrypted)) {
+    return vaultConfig && userId ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? settingsPanel : undefined}
       onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
       onPlaintext={() => setPlaintext(p => new Set(p).add(current.id))} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
   }
@@ -415,7 +424,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       {clash.names.length > 1 && <ul className="drive-conflict-list" aria-label="Files that already exist">{clash.names.map((n, i) => <li key={i}>{n}</li>)}</ul>}
     </Dialog>}
     {dialog && current && <MoveDialog {...dialog} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
-    {sharing && <ShareDialog {...sharing} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
+    {sharing && <ShareDialog {...sharing} hosted={hosted} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
     {history && <Versions file={history.file} versions={history.versions} busy={busy} canRestore={canEdit && !history.file.trashed} canDelete={canPurge}
       onClose={() => setHistory(null)}
       onRestore={v => void run(async () => { await change(`/api/drive/files/${history.file.id}/restore`, 'POST', { revision: v.revision, expected: history.file.revision }); setHistory(null); })}
