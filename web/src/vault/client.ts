@@ -221,9 +221,18 @@ export class VaultSession {
     const owner = pins.vaults[vault] ?? founder;
     if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new PinChanged('This workspace\'s encrypted history no longer starts from the key this browser saw first. Someone may have replaced it. Do not add files here; tell your administrator.', 'vault', vault);
     const users = [...new Set(records.flatMap(r => r.state.members.map(m => m.user)))];
-    const keys: Record<string, Key> = {};
-    for (const user of users) { const k = await this.api('GET', `/api/vault-keys/${encodeURIComponent(user)}`); if (!isKey(k)) throw invalid(); keys[user] = k; }
-    const input = { Invite: { vault, owner }, Records: records, Keys: keys, WitnessKey: this.config.witness_key };
+    const keys: Record<string, Key> = {}, recovery: Record<string, unknown[]> = {};
+    for (const user of users) {
+      const k = await this.api('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
+      if (!isKey(k)) throw invalid();
+      keys[user] = k;
+      // A member whose key was replaced is pinned in older records by an earlier key: their
+      // public recovery chain, from the first key the log pins, proves the replacement.
+      const pinned = records.flatMap(r => r.state.members.filter(m => m.user === user).map(m => m.fingerprint));
+      const current = await fingerprint(k);
+      if (pinned.some(fp => fp !== current)) recovery[user] = await this.recoveryChain(user, pinned[0]);
+    }
+    const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
     const verified = this.b.call<Head>('verifyHistory', input);
     if (verified.log !== head.log || verified.hash !== head.hash || verified.sequence !== head.sequence) throw new Error('The vault head does not match its verified history.');
     await this.forward(head.log, receipts);
@@ -240,6 +249,22 @@ export class VaultSession {
 
   // need returns the open vault; given one, it refuses any other, so work begun for one
   // workspace never lands in the vault opened after it.
+  // recoveryChain reads a member's public recovery chain from the record holding key, all pages.
+  private async recoveryChain(user: string, key: string): Promise<unknown[]> {
+    const out: unknown[] = [];
+    let query = `key=${encodeURIComponent(key)}`;
+    for (let page = 0; page < 64; page++) {
+      const v = await this.api('GET', `/api/vault-recovery/${encodeURIComponent(user)}/records?${query}`);
+      if (!record(v) || !Array.isArray(v.records)) throw invalid();
+      out.push(...v.records);
+      if (v.more !== true || !v.records.length) return out;
+      const last: unknown = v.records[v.records.length - 1];
+      if (!record(last) || typeof last.sequence !== 'number') throw invalid();
+      query = `after=${last.sequence}`;
+    }
+    throw invalid();
+  }
+
   private need(vault?: string) {
     if (!this.active) throw new Error('Open the encrypted workspace first.');
     if (vault !== undefined && this.active.vault !== vault) throw new VaultChanged();
@@ -249,14 +274,24 @@ export class VaultSession {
   // lock forgets the account, its keys and the open vault on this page (sign-out).
   lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; this.cursor = 0; }
 
-  // fresh asks the witness for its newest checkpoint and has the WebAssembly verify it.
+  // fresh asks the witness for its newest checkpoint and has the WebAssembly verify it. A
+  // checkpoint of a newer membership head (another manager changed the members) reopens the
+  // vault, verifying the new records, and reloads the tree.
   private async fresh(): Promise<Checkpoint> {
     const active = this.need();
     const cp = await this.checkpoint(active.checkpoint.head.log);
+    if (cp.head.sequence !== active.checkpoint.head.sequence || cp.head.hash !== active.checkpoint.head.hash) {
+      await this.open(active.vault);
+      await this.loadTree();
+      return this.need(active.vault).checkpoint;
+    }
     this.b.call('refreshCheckpoint', cp);
     active.checkpoint = cp;
     return cp;
   }
+
+  // refresh picks up membership and tree changes made elsewhere.
+  async refresh() { await this.fresh(); await this.sync(); }
 
   // reconcile, run by a manager, makes the vault's members match the workspace's: it adds
   // entitled people with enrolled keys, changes roles and removes (rotating the key) the rest.
@@ -340,10 +375,12 @@ export class VaultSession {
     await this.fresh(); // the manifest names the head of the newest verified checkpoint
     const handle = this.b.call<number>('sealBegin', { File: id, Number: replace ? replace.latest + 1 : 1 });
     const parts: Blob[] = [];
-    for (let at = 0; at < file.size; at += SLICE) {
-      parts.push(new Blob([this.b.bytes('sealWrite', handle, new Uint8Array(await file.slice(at, at + SLICE).arrayBuffer())) as Uint8Array<ArrayBuffer>]));
-      progress(Math.min(at + SLICE, file.size) / file.size / 2);
-    }
+    try {
+      for (let at = 0; at < file.size; at += SLICE) {
+        parts.push(new Blob([this.b.bytes('sealWrite', handle, new Uint8Array(await file.slice(at, at + SLICE).arrayBuffer())) as Uint8Array<ArrayBuffer>]));
+        progress(Math.min(at + SLICE, file.size) / file.size / 2);
+      }
+    } catch (e) { this.b.call('streamClose', { Handle: handle }); throw e; }
     const end = this.b.call<{ manifest: Manifest; tail: string }>('sealEnd', { Handle: handle });
     parts.push(new Blob([fromBase64(end.tail ?? '')]));
     const sealed = new Blob(parts);
@@ -395,7 +432,9 @@ export class VaultSession {
     const handle = this.b.call<number>('openBegin', { File: item.id, Number: item.latest, Manifest: manifest });
     const parts: Blob[] = [];
     const reader = r.body?.getReader();
-    if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([this.b.bytes('openWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
+    try {
+      if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([this.b.bytes('openWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
+    } catch (e) { this.b.call('streamClose', { Handle: handle }); throw e; }
     const last = this.b.call<string | null>('openEnd', { Handle: handle });
     parts.push(new Blob([fromBase64(last ?? '')]));
     return new Blob(parts);

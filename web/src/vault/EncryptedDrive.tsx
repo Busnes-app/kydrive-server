@@ -321,7 +321,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">
       {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}
-      <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void act(s => s.sync())}><RefreshCw size={16} aria-hidden="true" /></button>
+      <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void act(s => s.refresh())}><RefreshCw size={16} aria-hidden="true" /></button>
     </div>
     {filesPanel}
   </> : stage;

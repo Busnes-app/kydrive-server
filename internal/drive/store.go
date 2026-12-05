@@ -295,7 +295,7 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 			return nil, err
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0),COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
+	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
 	if err != nil {
 		return nil, err
 	}
@@ -825,6 +825,9 @@ func (s *Store) publishTX(ctx context.Context, tx *sql.Tx, user string, f File, 
 // usedBytes is a workspace's quota usage: the plaintext size of every version row, the same
 // rows a purge deletes, plus the ciphertext of the vaults charged to it. Indexed by drive_files_workspace. ?1 is the workspace, so callers bind it once.
 const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?1),0)+` + vaultBytes
+
+// workspaceUsed is usedBytes as an expression of the workspace row w, for listings.
+var workspaceUsed = "(" + strings.ReplaceAll(strings.TrimPrefix(usedBytes, "SELECT "), "?1", "w.id") + ")"
 
 // vaultBytes is the ciphertext charged to workspace ?1: vault versions, live editor
 // checkpoints, the reserved size of every open vault upload session and the CryptPad history

@@ -79,7 +79,8 @@ The existing actions stay. New ones:
   `kyDriveVaultBytes("openWrite", handle, bytes)` → plaintext; `openEnd {Handle}` → the last
   plaintext, only after the whole ciphertext matched the signed manifest. `openBegin` opens only
   the manifest the verified tree records for that file and number, so an older, validly signed
-  revision the server sends instead is refused. A caller discards
+  revision the server sends instead is refused. `streamClose {Handle}` frees a stream a caller abandons (a failed
+  read or network error). A caller discards
   everything it got from a handle whose `openEnd` failed.
 
 ## Web app
@@ -100,6 +101,11 @@ The existing actions stay. New ones:
 - An upload batch, its retries and every tree change belong to the vault shown when they began:
   the session refuses them once another vault is open, and a batch stops when its workspace is
   left.
+- Opening a vault passes the public recovery chain (`GET /api/vault-recovery/{user}/records`,
+  every page from the first key the log pins) of each member whose current key differs from a
+  key the log pins, so a member's key replacement does not stop the others opening it.
+- A checkpoint of a newer membership head (another manager changed the members) reopens the
+  vault and reloads the tree; the Refresh button does the same.
 - Sign-out locks the vault first. A key enrollment or recovery registration cut short is
   finished at the next unlock, with the same recovery key.
 

@@ -270,7 +270,16 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	id := w.head.Vault
 	file := uuid.NewString()
 	w.place(file)
-	w.put(w.mgrA, "usr_upmgr", w.mgrKey, file, 1, w.seal([]byte("one")))
+	first := w.seal([]byte("one"))
+	w.put(w.mgrA, "usr_upmgr", w.mgrKey, file, 1, first)
+	// The workspace listing counts the vault's ciphertext, as its quota does.
+	var listed []drive.Workspace
+	if out := w.call(w.mgrA, "GET", "/api/drive/workspaces", nil, 200); json.Unmarshal(out.Body.Bytes(), &listed) != nil {
+		t.Fatal(out.Body)
+	}
+	if i := slices.IndexFunc(listed, func(x drive.Workspace) bool { return x.ID == w.ws }); i < 0 || listed[i].Used < int64(len(first)) {
+		t.Fatalf("the bound workspace lists %+v, want at least %d bytes used", listed, len(first))
+	}
 	ed := func(method, path string, want int, headers ...string) {
 		t.Helper()
 		w.call(w.ed, method, "/api/vaults/"+id+path, nil, want, headers...)

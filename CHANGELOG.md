@@ -17,7 +17,8 @@ Interface and behaviour changes, newest first.
   not built. Without the new settings nothing changes. A member demoted below workspace editor
   loses editor room and checkpoint writes at once, even through an unexpired edit grant.
   `/api/vault-uploads/` joins the vault browser's CORS routes (`Content-Range` allowed,
-  `Upload-Offset` exposed).
+  `Upload-Offset` exposed). A bound workspace's `used` (workspace JSON, deleted-workspace list)
+  counts its vault ciphertext, as its quota does.
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
   `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`

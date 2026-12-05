@@ -13,7 +13,12 @@ const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.or
 const enc = new TextEncoder();
 const PASSPHRASE = 'correct horse battery staple';
 
-beforeEach(() => { fake = new FakeVault(); localStorage.clear(); resetVaultSession(); vi.stubGlobal('fetch', fake.fetch); });
+beforeEach(async () => {
+  fake = new FakeVault();
+  // As the adapter: the identity's fingerprint is its public key's.
+  fake.keyFP = await fingerprint({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+  localStorage.clear(); resetVaultSession(); vi.stubGlobal('fetch', fake.fetch);
+});
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 async function readyVault(): Promise<{ s: VaultSession; vault: string; recovery: string }> {
@@ -155,6 +160,57 @@ describe('vault client', () => {
     expect(fake.recoveryPosts).toHaveLength(2);
     expect(fake.recoveryPosts[1]).toBe(fake.recoveryPosts[0]);
     expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('verifies history with the recovery chain of a member whose key was replaced', async () => {
+    const { s, vault } = await readyVault();
+    const old = { recipient: 'age1pqold', signing: 'b2xk' }, replaced = { recipient: 'age1pqnew', signing: 'bmV3' };
+    fake.keys.set('u2', old);
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'editor' }];
+    await s.reconcile();
+    // u2 replaced their key with the recovery key: the log still pins the old one.
+    fake.keys.set('u2', replaced);
+    s.forgetPin('key', 'u2');
+    const chain = [{ sequence: 1, key: await fingerprint(old) }, { sequence: 2, key: await fingerprint(replaced) }];
+    fake.recoveryChains.set('u2', chain);
+    fake.histories = [];
+    await s.open(vault);
+    expect(fake.histories.map(h => h.action)).toEqual(['verifyHistory', 'openVault']);
+    for (const h of fake.histories) expect(h.recovery).toEqual({ u2: chain });
+    const asked = fake.requests.filter(r => r.url.startsWith('/api/vault-recovery/u2/records')).map(r => r.url.split('?')[1]);
+    expect(asked).toEqual([`key=${chain[0].key}`, 'after=1']);
+    // Nobody's key changed: no chain is fetched.
+    fake.recoveryChains.clear();
+    fake.keys.set('u2', old);
+    s.forgetPin('key', 'u2');
+    fake.requests = [];
+    await s.open(vault);
+    expect(fake.requests.some(r => r.url.startsWith('/api/vault-recovery/'))).toBe(false);
+  });
+
+  it('frees the stream handle of an interrupted download', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['hello'], 'a.txt'), 'a.txt', () => {});
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await fake.fetch(input, init);
+      if (!/\/versions\/\d+$/.test(String(input))) return r;
+      const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.error(new TypeError('network')); } });
+      return new Response(body, { headers: r.headers });
+    });
+    await expect(s.download(vault, s.list('')[0])).rejects.toThrow('network');
+    expect(fake.closed).toHaveLength(1);
+  });
+
+  it('reopens the vault when another manager changed its members', async () => {
+    const { s, vault } = await readyVault();
+    const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+    // Another manager's record, already sent to the witness.
+    recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    await s.refresh();
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'after' }, vault);
+    expect(s.list('').map(i => i.name)).toContain('after');
   });
 
   it('refuses a vault whose founder or a member key changed since first seen', async () => {

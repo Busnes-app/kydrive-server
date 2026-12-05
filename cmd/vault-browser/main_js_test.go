@@ -203,6 +203,13 @@ func TestBrowserVaultActions(t *testing.T) {
 	if len(b.streams) != 0 {
 		t.Fatalf("%d handles left open", len(b.streams))
 	}
+	// An abandoned stream is closed and its handle freed.
+	var abandoned int
+	must(t, "openBegin", map[string]any{"File": file, "Number": 1, "Manifest": sealed.Manifest}, &abandoned)
+	must(t, "streamClose", map[string]int{"Handle": abandoned}, nil)
+	if _, e := transfer("openWrite", abandoned, ciphertext[:10]); e == "" || len(b.streams) != 0 {
+		t.Fatal("streamClose left the handle open")
+	}
 
 	// Bad calls and the handle cap.
 	if _, e := transfer("sealWrite", 1, "text"); e == "" {

@@ -214,7 +214,7 @@ func (s *Store) DeletedWorkspaces(ctx context.Context, user string) ([]DeletedWo
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.deleted_at,COALESCE((SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=w.deleted_by),'a removed account'),
- COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=w.id),0),
+ `+workspaceUsed+`,
  (SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id)
  FROM drive_workspaces w WHERE w.deleted_at!='' AND w.org_id=? ORDER BY w.deleted_at DESC,w.id`, org)
 	if err != nil {

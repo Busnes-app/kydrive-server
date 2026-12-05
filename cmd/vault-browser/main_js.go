@@ -238,6 +238,17 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, errors.New("The file revision does not match the verified tree")
 		}
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
+	case "streamClose":
+		// A caller abandoning a stream (a failed read or network error) frees its handle.
+		var in struct{ Handle int }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		if s := b.streams[in.Handle]; s != nil {
+			s.Close()
+			delete(b.streams, in.Handle)
+		}
+		return nil, nil
 	case "sealEnd", "openEnd":
 		var in struct{ Handle int }
 		if err := json.Unmarshal(input, &in); err != nil {

@@ -35,11 +35,15 @@ export class FakeVault {
   // loseRecoveryReply commits the next registration, then drops its reply.
   loseRecoveryReply = false;
   failKeyPut = false;
+  // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
+  recoveryChains = new Map<string, { sequence: number; key: string }[]>();
+  histories: { action: string; recovery: unknown }[] = [];
+  closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
   private handles = new Map<number, { file: string; number: number; size: number; held?: number }>();
   private nextHandle = 1;
-  private active?: { vault: string; members: Member[] };
+  private active?: { vault: string; members: Member[]; sequence: number };
 
   bridge: Bridge = {
     call: <T,>(action: string, input: unknown = null): T => this.call(action, input as Record<string, unknown>) as T,
@@ -77,9 +81,11 @@ export class FakeVault {
       case 'recoveryRestore': return toBase64(enc.encode('restored-sealed'));
       case 'closeVault': this.active = undefined; return null;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
-      case 'verifyHistory': { const recs = (input.Records as Rec[]); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
-      case 'openVault': { const recs = (input.Records as Rec[]); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members }; return { generation: recs.length, members: this.active.members }; }
-      case 'refreshCheckpoint': return null;
+      case 'verifyHistory': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
+      case 'openVault': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
+      // As the adapter: only a checkpoint of the head that was verified and opened.
+      case 'refreshCheckpoint': if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
+      case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
       case 'changeMembership': {
         const recs = this.records.get(this.active!.vault)!, last = recs[recs.length - 1];
         const target = (input.Target as Member).user;
@@ -139,6 +145,12 @@ export class FakeVault {
       return json(null, 204);
     }
     if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==' });
+    if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
+      const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
+      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
+      const page = from < 0 ? [] : chain.slice(from, from + 1); // one record a page, to exercise paging
+      return json({ records: page, more: from >= 0 && from + 1 < chain.length });
+    }
     if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
       const log = decodeURIComponent(m[1]);
       if (method === 'GET') return this.checkpoints.has(log) ? json(this.checkpoints.get(log)) : json({ error: 'Not found' }, 404);
