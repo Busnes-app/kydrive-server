@@ -165,6 +165,11 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_usage(org_id,items,bytes) VALUES('` + drive.DefaultOrg + `',3,300)`,
 		`INSERT INTO drive_vault_rates(org_id,vault_id,kind,since,n) VALUES('` + drive.DefaultOrg + `','vault-fixture','transition',1,2)`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('erased','org',1)`,
+		`INSERT INTO drive_public_links(id,org_id,owner,size,received,upload_expires,blob,created,expires,max_downloads,downloads)
+			VALUES('public-link','` + drive.DefaultOrg + `','owner',4,4,1,'public-blob',1,2,100,1)`,
+		`INSERT INTO drive_public_link_segments(session,start,path,size) VALUES('public-link',0,'segment',4)`,
+		`INSERT INTO drive_public_link_usage(org_id,owner,month,bytes) VALUES('` + drive.DefaultOrg + `','owner','2026-12',4)`,
+		`INSERT INTO drive_public_strikes(id,org_id,account,notice,step,created,created_by) VALUES('strike','` + drive.DefaultOrg + `','owner','DMCA-1',1,1,'admin')`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(q, err)
