@@ -1,9 +1,11 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 )
 
 func (s *Server) vaultRoutes() {
+	s.mux.HandleFunc("GET /api/vault/config", s.requireAuthenticated(s.vaultWebConfig))
 	if s.config.Vault.Publisher == nil || s.config.Vault.Witness == nil {
 		return
 	}
@@ -38,14 +41,20 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.bindVaultEditor))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.readVaultEditor))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/editor/session", s.vaultDevice(s.vaultEditorSession))
-	s.mux.HandleFunc("POST /api/vault-recovery", s.vaultNative(s.commitVaultRecovery))
-	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultNative(s.vaultRecoveryCopy))
-	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultNative(s.vaultRecoveryHistory))
+	s.mux.HandleFunc("PUT /api/vaults/{id}/workspace", s.vaultDevice(s.bindVaultWorkspace))
+	s.mux.HandleFunc("GET /api/vaults/{id}/workspace-members", s.vaultDevice(s.vaultWorkspaceMembers))
+	s.mux.HandleFunc("POST /api/vault-recovery", s.vaultDevice(s.commitVaultRecovery))
+	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultDevice(s.vaultRecoveryCopy))
+	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultDevice(s.vaultRecoveryHistory))
+	if s.config.Vault.WitnessURL != "" {
+		s.mux.HandleFunc("GET /api/vault-witness/{log}", s.vaultDevice(s.vaultWitness))
+		s.mux.HandleFunc("POST /api/vault-witness/{log}", s.vaultDevice(s.vaultWitness))
+	}
 	s.mux.HandleFunc("POST /api/vault-relay/check", s.vaultRelayCheck)
 	s.mux.HandleFunc("POST /api/vault-relay/gateway", s.vaultGatewaySync)
 	s.mux.HandleFunc("PUT /api/vault-relay/checkpoint", s.vaultRelayCheckpoint)
 	s.mux.HandleFunc("GET /api/vault-relay/checkpoint", s.vaultRelayCheckpoint)
-	if s.config.Vault.BrowserOrigin != "" {
+	if s.vaultOrigin() != "" {
 		s.mux.HandleFunc("POST /api/vault-browser/token", s.handleVaultBrowserToken)
 	}
 }
@@ -61,10 +70,34 @@ var defaultVaultBudget = VaultBudget{IP: 6000, Device: 1200, Org: 60000}
 
 const vaultBrowserTokenPath = "/api/vault-browser/token"
 
+// vaultOrigin is the one browser origin vault devices may sign from, with both vault keys:
+// the kye2e staging origin when configured, else the app's own (workspace vaults).
+func (s *Server) vaultOrigin() string {
+	if s.config.Vault.Publisher == nil || s.config.Vault.Witness == nil {
+		return ""
+	}
+	return cmp.Or(s.config.Vault.BrowserOrigin, s.appOrigin())
+}
+
+// appOrigin is KY_APP_URL's origin, or "" without a host.
+func (s *Server) appOrigin() string {
+	if u, err := url.Parse(s.config.Server.AppURL); err != nil || u.Host == "" {
+		return ""
+	}
+	return canonicalOrigin(s.config.Server.AppURL)
+}
+
 func (s *Server) vaultBrowserOrigin(r *http.Request) bool {
 	origins := r.Header.Values("Origin")
-	return s.config.Vault.Publisher != nil && s.config.Vault.Witness != nil &&
-		s.config.Vault.BrowserOrigin != "" && len(origins) == 1 && origins[0] == s.config.Vault.BrowserOrigin
+	origin := s.vaultOrigin()
+	return origin != "" && len(origins) == 1 && origins[0] == origin
+}
+
+// vaultBrowser reports a request from the vault browser. A browser sends no Origin on a
+// same-origin GET, so for the app's own origin Sec-Fetch-Site: same-origin stands in for it.
+func (s *Server) vaultBrowser(r *http.Request) bool {
+	return s.vaultBrowserOrigin(r) || s.config.Vault.BrowserOrigin == "" && s.vaultOrigin() != "" &&
+		len(r.Header.Values("Origin")) == 0 && r.Header.Get("Sec-Fetch-Site") == "same-origin"
 }
 
 func (s *Server) handleVaultBrowserToken(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +111,7 @@ func (s *Server) handleVaultBrowserToken(w http.ResponseWriter, r *http.Request)
 func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		browser := s.vaultBrowserOrigin(r)
+		browser := s.vaultBrowser(r)
 		if !strings.HasPrefix(token, drive.DevicePrefix) || len(r.Header.Values("Origin")) != 0 && !browser {
 			s.writeError(w, http.StatusUnauthorized, "Signed device credential required")
 			return

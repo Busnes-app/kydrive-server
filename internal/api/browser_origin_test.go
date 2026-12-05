@@ -5,8 +5,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/config"
 )
 
 // Browser-origin hardening, after Joplin's Web Clipper flaw (GHSA-9728-v7ww-mxjv): a pairing
@@ -17,32 +21,29 @@ const evilOrigin = "https://evil.example"
 // No response ever grants "*" or a foreign origin; routes reflect only the app's own origin.
 // Excalidraw routes included.
 func TestCORSNeverGrantsAnotherOrigin(t *testing.T) {
-	srv, _, cfg := setupTestServer(t)
+	srv, st, cfg := setupTestServer(t)
 	routes := []struct{ method, path string }{
 		{"GET", "/excalidraw/fonts/Xiaolai/x.woff2"}, {"GET", "/whiteboard.html"},
 		{"GET", "/api/drive/workspaces"}, {"OPTIONS", "/api/devices"}, {"POST", "/api/devices/approve"},
 		{"GET", "/"}, {"GET", "/healthz"},
 	}
-	for _, rt := range routes {
-		for _, origin := range []string{"", evilOrigin, "null", cfg.Server.AppURL} {
-			req := httptest.NewRequest(rt.method, rt.path, strings.NewReader("{}"))
-			if origin != "" {
-				req.Header.Set("Origin", origin)
-			}
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-			acao := rec.Header().Get("Access-Control-Allow-Origin")
-			switch {
-			case acao == "*" || (acao != "" && acao != cfg.Server.AppURL):
-				t.Errorf("%s %s Origin %q: Access-Control-Allow-Origin %q", rt.method, rt.path, origin, acao)
-			case origin == cfg.Server.AppURL && acao != origin:
-				t.Errorf("%s %s: the app's own origin not reflected (%q)", rt.method, rt.path, acao)
-			case rec.Header().Get("Access-Control-Allow-Credentials") != "" && acao == "":
-				t.Errorf("%s %s Origin %q: credentials allowed without an origin grant", rt.method, rt.path, origin)
-			}
-			if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
-				t.Errorf("%s %s: no Vary: Origin, so a cache could mix origins", rt.method, rt.path)
-			}
+	// With both vault keys the app's own origin is also the vault browser origin: vault routes
+	// reflect it without credentials, and still never another origin.
+	vaultCfg := *cfg
+	vaultCfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), WitnessURL: "https://witness.example.test"}
+	vaultSrv := api.NewServer(&vaultCfg, st)
+	vaultRoutes := append(slices.Clone(routes), []struct{ method, path string }{
+		{"OPTIONS", "/api/vaults/x/records"}, {"POST", "/api/vaults/x/records"}, {"GET", "/api/vault-keys/x"},
+		{"POST", "/api/vault-recovery"}, {"GET", "/api/vault-witness/" + strings.Repeat("a", 64)},
+		{"POST", "/api/vault-browser/token"}, {"GET", "/api/vault/config"},
+	}...)
+	for _, server := range []struct {
+		srv    *api.Server
+		routes []struct{ method, path string }
+	}{{srv, routes}, {vaultSrv, vaultRoutes}} {
+		srv := server.srv
+		for _, rt := range server.routes {
+			checkOrigins(t, srv, cfg.Server.AppURL, rt.method, rt.path)
 		}
 	}
 	// Only ServeHTTP may set CORS headers: a new source must be reviewed against this test.
@@ -73,4 +74,29 @@ func skipDir(d fs.DirEntry, err error) error {
 		return err
 	}
 	return fs.SkipDir
+}
+
+// checkOrigins sends method path with no Origin, a foreign one, "null" and the app's own.
+func checkOrigins(t *testing.T, srv *api.Server, app, method, path string) {
+	t.Helper()
+	for _, origin := range []string{"", evilOrigin, "null", app} {
+		req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		acao := rec.Header().Get("Access-Control-Allow-Origin")
+		switch {
+		case acao == "*" || (acao != "" && acao != app):
+			t.Errorf("%s %s Origin %q: Access-Control-Allow-Origin %q", method, path, origin, acao)
+		case origin == app && acao != origin:
+			t.Errorf("%s %s: the app's own origin not reflected (%q)", method, path, acao)
+		case rec.Header().Get("Access-Control-Allow-Credentials") != "" && acao == "":
+			t.Errorf("%s %s Origin %q: credentials allowed without an origin grant", method, path, origin)
+		}
+		if !strings.Contains(rec.Header().Get("Vary"), "Origin") {
+			t.Errorf("%s %s: no Vary: Origin, so a cache could mix origins", method, path)
+		}
+	}
 }

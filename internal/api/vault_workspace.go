@@ -1,0 +1,123 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// Workspace vaults in the web app (spec 2026-12-04-workspace-vaults.md, "Server interface").
+
+// vaultWebConfig tells the signed-in web app whether its workspaces open as vaults. The web
+// vault needs both vault keys, the witness relay and the app's own origin as the vault origin.
+func (s *Server) vaultWebConfig(w http.ResponseWriter, r *http.Request) {
+	v, origin := s.config.Vault, s.appOrigin()
+	key := ""
+	if v.Witness != nil {
+		key = base64.StdEncoding.EncodeToString(v.Witness.Bytes())
+	}
+	enabled := v.WitnessURL != "" && origin != "" && s.vaultOrigin() == origin
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false})
+}
+
+func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user string) {
+	var in struct {
+		Workspace string `json:"workspace"`
+	}
+	if vault.Decode(r.Body, &in) != nil || !vault.ID(in.Workspace) || !vault.ID(r.PathValue("id")) {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	if err := s.store.Drive().BindVaultWorkspace(r.Context(), user, r.PathValue("id"), in.Workspace); err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) vaultWorkspaceMembers(w http.ResponseWriter, r *http.Request, user string) {
+	workspace, members, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members})
+}
+
+const witnessLimit = 1 << 20
+
+var errWitnessRedirect = errors.New("witness redirected")
+
+// witnessClient follows no redirect: the relay reaches only the configured witness.
+var witnessClient = &http.Client{
+	Timeout:       10 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return errWitnessRedirect },
+}
+
+// validLog admits a witness log ID: a lowercase hex SHA-256 (the vault's genesis link).
+func validLog(log string) bool {
+	if len(log) != 64 {
+		return false
+	}
+	for _, c := range log {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// vaultWitness relays a signed vault device's checkpoint read or advance to the witness. The
+// release CSP keeps the browser on 'self'; the client verifies every checkpoint against the
+// witness key, so the relay can withhold one but not forge it. Only the body and its
+// Content-Type cross, each way, at most 1 MiB, within 10 s.
+func (s *Server) vaultWitness(w http.ResponseWriter, r *http.Request, _ string) {
+	log := r.PathValue("log")
+	if !validLog(log) {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	var body io.Reader
+	if r.Method == http.MethodPost {
+		data, err := io.ReadAll(io.LimitReader(r.Body, witnessLimit+1))
+		if err != nil || len(data) > witnessLimit {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "Witness request too large")
+			return
+		}
+		body = bytes.NewReader(data)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), witnessClient.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, r.Method, s.config.Vault.WitnessURL+"/v1/logs/"+log, body)
+	if err != nil {
+		s.writeError(w, http.StatusBadGateway, "Witness unavailable")
+		return
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" && body != nil {
+		req.Header.Set("Content-Type", ct)
+	}
+	resp, err := witnessClient.Do(req)
+	if err != nil {
+		s.writeError(w, http.StatusBadGateway, "Witness unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, witnessLimit+1))
+	if err != nil || len(data) > witnessLimit || resp.StatusCode < 200 || resp.StatusCode > 599 {
+		s.writeError(w, http.StatusBadGateway, "Witness unavailable")
+		return
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(data)
+}

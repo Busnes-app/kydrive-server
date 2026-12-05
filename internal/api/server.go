@@ -652,9 +652,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// origin is the general CORS grant. TestCORSNeverGrantsAnotherOrigin checks the boundary.
 	origin := r.Header.Get("Origin")
 	w.Header().Set("Vary", "Origin")
+	// Only routes that authenticate by device signature (vaultDevice) are listed: with the app's
+	// own origin as the vault origin, a cookie route here would lose its CSRF check.
 	vaultBrowser := s.vaultBrowserOrigin(r) && r.URL.EscapedPath() == r.URL.Path && path.Clean(r.URL.Path) == r.URL.Path &&
-		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" ||
-			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/"))
+		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" || r.URL.Path == "/api/vault-recovery" ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/") ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-recovery/") || strings.HasPrefix(r.URL.Path, "/api/vault-witness/"))
 	if vaultBrowser {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT")
