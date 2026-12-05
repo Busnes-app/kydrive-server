@@ -199,6 +199,8 @@ export const App: React.FC = () => {
   if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
 
   const admin = user.role === 'admin';
+  // Hosted refuses plaintext content routes; the views then offer only vault actions.
+  const hosted = settings?.e2e_only === true;
   const tabs = ['drive', ...(admin ? ADMIN_TABS : []), ...SETTINGS_TABS];
   // An unknown address lands on the drive, or Settings' first section.
   const fallback = chosenTab?.startsWith('settings/') ? SETTINGS_TABS[0] : 'drive';
@@ -220,7 +222,7 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
-      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} /> : <Drive admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} userId={user.id} />)}
+      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} hosted={hosted} /> : <Drive hosted={hosted} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} userId={user.id} />)}
 
       {activeTab === 'workspaces' && <AdminWorkspaces workspaces={workspaces} onWorkspacesChange={setWorkspaces} onOpen={openWorkspace} />}
       {activeTab === 'activity' && <AdminActivity />}

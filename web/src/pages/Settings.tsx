@@ -88,6 +88,9 @@ type Section = typeof sections[number][0];
 export const Settings: React.FC<SettingsProps> = ({ settings, onOpenAppearance }) => {
   const driver = typeof settings?.db_driver === 'string' ? settings.db_driver : 'sqlite';
   const [tab, setTab] = useState<Section>('trash');
+  // Hosted refuses guest links (they serve plaintext), so their policy is not offered there.
+  const hosted = settings?.e2e_only === true;
+  const shown = hosted ? sections.filter(([id]) => id !== 'guest') : sections;
   return (
     <section className="page">
       <header className="ky-page-head">
@@ -98,10 +101,10 @@ export const Settings: React.FC<SettingsProps> = ({ settings, onOpenAppearance }
       </header>
       <Tabs.Root value={tab} onValueChange={v => setTab(v as Section)}>
         <Tabs.List className="tabs" aria-label="Settings sections">
-          {sections.map(([id, label]) => <Tabs.Tab key={id} value={id} className="tab">{label}</Tabs.Tab>)}
+          {shown.map(([id, label]) => <Tabs.Tab key={id} value={id} className="tab">{label}</Tabs.Tab>)}
         </Tabs.List>
         <Tabs.Panel value="trash" className="settings-panel"><TrashRetention /></Tabs.Panel>
-        <Tabs.Panel value="guest" className="settings-panel"><GuestLinkSettings /></Tabs.Panel>
+        {!hosted && <Tabs.Panel value="guest" className="settings-panel"><GuestLinkSettings /></Tabs.Panel>}
         <Tabs.Panel value="computers" className="settings-panel"><DevicePolicySettings /></Tabs.Panel>
         <Tabs.Panel value="networks" className="settings-panel"><OfficeNetworks /></Tabs.Panel>
         <Tabs.Panel value="system" className="settings-panel"><section className="panel" aria-labelledby="system-heading">
