@@ -24,7 +24,7 @@ test('whiteboard opens, edits and saves Excalidraw scenes without loss', async (
           const svg = await blob.text();
           document.documentElement.dataset.svgFont = String(svg.includes('data:font/woff2;base64,'));
         },
-        async close() {},
+        async close() { document.documentElement.dataset.svgSaved = 'true'; },
       }),
     });
   });
@@ -63,7 +63,12 @@ test('whiteboard opens, edits and saves Excalidraw scenes without loss', async (
   await page.getByText('Export image...', { exact: true }).click();
   await page.getByRole('button', { name: 'Export to SVG' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-svg-font', 'true');
-  await page.keyboard.press('Escape');
+  // Close the dialog once the export has finished, from inside it: a slow export can leave focus
+  // outside the dialog, where Escape does nothing and the dialog hides the toolbar.
+  await expect(page.locator('html')).toHaveAttribute('data-svg-saved', 'true');
+  const exported = page.getByRole('dialog');
+  await exported.locator('.Modal__content').press('Escape'); // its focusable part; Escape bubbles to the dialog
+  await expect(exported).toBeHidden();
 
   const box = await canvas.boundingBox();
   await page.getByTitle(/^Rectangle/).click();
