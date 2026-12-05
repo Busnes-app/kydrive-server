@@ -22,6 +22,11 @@ witness signing key, accounts and storage should be independent of the KyDrive d
 - Set `KYDRIVE_VAULT_GATEWAY_KEY` to the vault gateway's relay admin public key ("Private
   staging gateway" below). Without it KyDrive refuses every edit relay check, since the
   history an edit adds could not be charged.
+- Set `KYDRIVE_VAULT_WITNESS_URL` to the witness's HTTPS origin (loopback HTTP in
+  development) to turn on the web vault ("Workspace vaults" below). Without it the web vault
+  is off.
+- Leave `KYDRIVE_KEY_STEWARD` unset or `off`. Any other value refuses startup: the Enterprise
+  Key Steward is not built.
 - Run the witness once with `-initialize -state-dir /private/state -key-file
   /private/witness.key -publisher-key <publisher-public-key>`. Keep the database on durable
   storage.
@@ -132,6 +137,28 @@ the exact head signed by the witness within the last five minutes. KyDrive refus
 head as soon as it commits a membership change. A trusted client also verifies the member
 signature chain, the recipient and the independently witnessed head before using a wrap.
 A fresh checkpoint cannot substitute for the member-signature checks.
+
+## Workspace vaults
+
+[The contract](superpowers/specs/2026-12-04-workspace-vaults.md) lets the web app open My files
+and every shared workspace as a vault. With both vault keys set and no staging origin, the app's
+own origin is the vault browser origin: the browser links with the PKCE approval
+(`platform: "vault-browser"`, `redirect: "<origin>/"`), exchanges the code at
+`POST /api/vault-browser/token` and signs every vault and recovery request from that origin.
+
+- `GET /api/vault/config` (session): `enabled`, `witness_key`, `origin`, `steward: false`.
+- `GET`/`POST /api/vault-witness/{log}` (signed device): forwards to `<witness>/v1/logs/{log}`,
+  1 MiB each way, 10 s, no redirects, no cookies or credentials. The client verifies every
+  checkpoint against the witness key.
+- `PUT /api/vaults/{id}/workspace` `{"workspace": "<id>"}`: binds a vault with no versions,
+  uploads or editor bindings to a workspace with no files that the caller manages, in the same
+  org, for good. The vault's quota moves to the workspace. Audited `vault.bind_workspace`.
+- `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
+  with workspace roles.
+- In a bound vault a membership record never adds someone without workspace access or gives a
+  vault role above the workspace role, and only a workspace manager signs one. A member who
+  loses access keeps only the records. The workspace refuses plaintext with 409.
+- Deleting a bound workspace is always recoverable; purging it deletes the vault.
 
 ## Stage the browser sign-in
 

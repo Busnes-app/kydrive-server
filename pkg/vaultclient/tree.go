@@ -76,6 +76,16 @@ func (t *Tree) place(it *vault.TreeItem, on bool) {
 }
 
 // Head is the verified tree head; Cursor is the feed position to ask for next.
+// Version returns the verified manifest of a file's revision, its signature dropped.
+func (t *Tree) Version(file string, number int64) (vault.Revision, bool) {
+	for _, r := range t.versions[file] {
+		if r.Number == number {
+			return r, true
+		}
+	}
+	return vault.Revision{}, false
+}
+
 func (t *Tree) Head() vault.TreeHead { return t.head }
 func (t *Tree) Cursor() int64        { return t.cursor }
 

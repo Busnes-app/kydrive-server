@@ -1,14 +1,15 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 
 const legacySSO = process.argv.includes('--legacy-sso');
 const sso = legacySSO || process.argv.includes('--sso');
-const port = legacySSO ? '5393' : sso ? '5392' : '5391';
+const vault = process.argv.includes('--vault');
+const port = vault ? '5394' : legacySSO ? '5393' : sso ? '5392' : '5391';
 let issuer;
 if (sso) {
   const provider = createServer((req, res) => {
@@ -38,6 +39,22 @@ if (sso) {
 const dir = await mkdtemp(join(tmpdir(), 'ky-browser-'));
 // KyPost is paired from the environment (a disposable secret), so its settings render.
 await writeFile(join(dir, 'kypost.secret'), 'browser-test-kypost-pair-secret-0123456789', { mode: 0o600 });
+// --vault: the web vault with its own keys and a real witness (go build -o .browser/vault-witness
+// ./cmd/vault-witness) over loopback TLS, which the server trusts through SSL_CERT_FILE.
+let witness, vaultEnv = {};
+if (vault) {
+  const bin = fileURLToPath(new URL('../../.browser/vault-witness', import.meta.url));
+  const w = join(dir, 'witness'), state = join(w, 'state');
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  const key = name => execFileSync(bin, ['-generate-key', '-key-file', join(w, name)], { encoding: 'utf8' }).trim();
+  const publisher = key('publisher.key'), witnessKey = key('witness.key');
+  const flags = ['-state-dir', state, '-key-file', join(w, 'witness.key'), '-publisher-key', publisher];
+  execFileSync(bin, ['-initialize', ...flags]);
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', join(w, 'tls.key'), '-out', join(w, 'tls.crt')], { stdio: 'ignore' });
+  witness = spawn(bin, ['-listen', '127.0.0.1:5395', '-tls-cert', join(w, 'tls.crt'), '-tls-key', join(w, 'tls.key'), ...flags], { stdio: 'inherit' });
+  vaultEnv = { KYDRIVE_VAULT_PUBLISHER_KEY_FILE: join(w, 'publisher.key'), KYDRIVE_VAULT_WITNESS_KEY: witnessKey, KYDRIVE_VAULT_WITNESS_URL: 'https://127.0.0.1:5395', SSL_CERT_FILE: join(w, 'tls.crt') };
+}
 const server = spawn(fileURLToPath(new URL('../../.browser/server', import.meta.url)), [], {
   cwd: dir,
   env: {
@@ -48,9 +65,10 @@ const server = spawn(fileURLToPath(new URL('../../.browser/server', import.meta.
     KY_DATA_DIR: join(dir, 'data'), KY_BACKUP_DIR: join(dir, 'backups'),
     KY_ADMIN_PASSWORD: 'BrowserInitial123!', KY_CAPTCHA_PROVIDER: 'none',
     KYDRIVE_KYPOST_URL: 'https://post.example', KYDRIVE_KYPOST_SECRET_FILE: join(dir, 'kypost.secret'),
+    ...vaultEnv,
   },
   stdio: 'inherit',
 });
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => server.kill('SIGTERM'));
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { server.kill('SIGTERM'); witness?.kill('SIGTERM'); });
 server.on('error', async error => { console.error(error.message); await rm(dir, { recursive: true, force: true }); process.exit(1); });
-server.on('exit', async code => { await rm(dir, { recursive: true, force: true }); process.exit(code ?? 1); });
+server.on('exit', async code => { witness?.kill('SIGTERM'); await rm(dir, { recursive: true, force: true }); process.exit(code ?? 1); });

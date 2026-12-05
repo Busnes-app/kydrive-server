@@ -3,7 +3,7 @@
 ## Purpose
 
 Share membership verification, revision encryption and editor bindings across native clients
-and the staging WebAssembly adapter.
+and the WebAssembly adapter.
 
 ## Local Contracts
 
@@ -26,6 +26,14 @@ and the staging WebAssembly adapter.
   versions are contiguous. `CheckSnapshot` trusts a snapshot only against that tree.
   `SignTreeChange` seals names (AES-256-GCM under HKDF of the generation key) and tags them
   with the name-index key bound to the parent.
+- `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
+  `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
+  `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is
+  unchanged at `End`, and the opener's `End` refuses unless the whole ciphertext's size and
+  SHA-256 equal the manifest. The opener runs age in a goroutine fed over channels, so it never
+  waits on a JavaScript event.
+- `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
+  rotates the key as `vault.VerifyRecord` requires.
 - Keep crypto portable between native Go and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 

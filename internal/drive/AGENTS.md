@@ -147,6 +147,25 @@ Own drive schema and domain operations over the application's database and blob 
   can prove membership with the exact terminal record named by the fresh checkpoint.
   The checkpoint must postdate the reset and bind the installed log, sequence and hash
   (`TestVaultReplayAfterRestore`, `TestVaultReplayLateMember`, `TestVaultReplayErasedRekey`).
+- Schema 46 (`vault_workspace.go`, workspace vaults): `drive_workspace_vaults(workspace PK,
+  org_id, vault_id)` binds one vault to one workspace, `UNIQUE(org_id,vault_id)`, immutable,
+  deleted with its vault (FK cascade) and by `removeWorkspace`. `BindVaultWorkspace` needs a
+  vault manager who manages the live workspace of the same org, no file in the workspace (any
+  state) and no version, upload or editor binding in the vault; it moves `drive_vaults.workspace`
+  and writes `vault.bind_workspace` in one transaction. `vaultCeiling` is the caller's workspace
+  rank (`rankSQL`) for a bound vault, else manager. `vaultAccess` (behind `vaultDocumentScope`,
+  `CheckVaultAccess` and manager purges) is the one place vault access is resolved: role capped
+  by the ceiling, so a member without workspace access is refused ciphertext, tree, upload,
+  deletion and editor routes while `VaultRecords` stays readable; `checkVaultRelay` refuses
+  them too. `boundMembership` (in `CommitVaultRecord`, not replay) requires a workspace manager
+  signer and refuses add/role/rekey above the target's workspace role or without access.
+  `plaintextOK` in `fits` and `moveFits` refuses plaintext into a bound workspace
+  (`ErrEncrypted`, wraps `ErrConflict`); `vaultFits` calls `quotaFits` directly. A bound
+  workspace counts as holding items for `DeleteWorkspace`; `PurgeDeletedWorkspaces` and
+  `leaveVaults` (a vault bound to the erased member's My files) drop the vault with `dropVault`.
+  `VaultWorkspaceMembers` lists entitled active accounts with `rankSQL`; workspace JSON has
+  `vault`. Known gap: an erasure handover (`handOn`) can still move plaintext into a bound
+  My files of its successor. Tests: `vault_workspace_test.go` here and in `internal/api`.
 - `vault_trash.go`: trash, restore and purge of vault files and older versions take a
   member-signed `vault.Deletion`. Its nonce is single-use (`drive_vault_nonces`). The statement
   is stored with the state it produced (`drive_vault_file_states`,

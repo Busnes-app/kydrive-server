@@ -56,6 +56,36 @@ func (i *Identity) Secrets() (recipient string, ml, ed []byte) {
 	ml, ed = i.signing.Seeds()
 	return i.member.String(), ml, ed
 }
+
+// Seal encrypts data to the account's own key, for state a client keeps until it is sent.
+func (i *Identity) Seal(data []byte) ([]byte, error) {
+	var out bytes.Buffer
+	w, err := age.Encrypt(&out, i.member.Recipient())
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// Open decrypts what Seal made, up to limit bytes.
+func (i *Identity) Open(sealed []byte, limit int64) ([]byte, error) {
+	r, err := age.Decrypt(bytes.NewReader(sealed), i.member)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, errors.New("Invalid sealed data")
+	}
+	return data, nil
+}
+
 func (i *Identity) PublicKey() MemberKey {
 	return MemberKey{i.member.Recipient().String(), i.signing.Public().Bytes()}
 }

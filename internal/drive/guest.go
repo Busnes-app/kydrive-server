@@ -307,7 +307,7 @@ func (s *Store) GuestUpload(ctx context.Context, token, secret, name string, v V
 			if err == nil {
 				break
 			}
-			if !errors.Is(err, ErrConflict) || n > 100 {
+			if !errors.Is(err, ErrConflict) || errors.Is(err, ErrEncrypted) || n > 100 {
 				return err
 			}
 			f.Name = numbered(name, n)

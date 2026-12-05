@@ -55,7 +55,8 @@ for (const path of ['/', '/g', '/g/', '/link']) documents[path] = documents['/in
 
 const csp = [
   "default-src 'none'",
-  `script-src ${[...new Set([...scripts].map((path) => `'${content[path]}'`))].sort().join(' ')}`,
+  // The vault WebAssembly is fetched with its integrity by an integrity-checked entry script.
+  `script-src ${[...new Set([...scripts].map((path) => `'${content[path]}'`))].sort().join(' ')} 'wasm-unsafe-eval'`,
   "script-src-attr 'none'",
   "style-src 'self'",
   "img-src 'self' data: blob:",

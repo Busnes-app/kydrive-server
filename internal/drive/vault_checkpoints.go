@@ -28,7 +28,7 @@ func (g VaultRelayGrant) checkCheckpoint(ctx context.Context, q queryer, blob st
 	if clock().UnixMilli() >= g.Expires || edit && !g.Edit {
 		return vault.ErrDenied
 	}
-	return checkVaultRelay(ctx, q, g.Org, g.Vault, g.File, g.User, g.Device, g.Binding, "", blob)
+	return checkVaultRelay(ctx, q, g.Org, g.Vault, g.File, g.User, g.Device, g.Binding, "", blob, edit)
 }
 
 // WriteVaultCheckpoint charges a durable reservation before reading the body. The blob

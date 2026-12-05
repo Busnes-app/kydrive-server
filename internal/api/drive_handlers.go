@@ -113,6 +113,8 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrInvalid):
 		status = 400
 		message = "Invalid drive input"
+	case errors.Is(err, drive.ErrEncrypted):
+		status, message = 409, "This workspace is end-to-end encrypted"
 	case errors.Is(err, drive.ErrConflict):
 		status = 409
 		message = err.Error()
@@ -176,7 +178,15 @@ func (s *Server) drivePersonalWorkspace(w http.ResponseWriter, r *http.Request) 
 		s.driveError(w, err)
 		return
 	}
-	s.writeJSON(w, 200, map[string]string{"id": id})
+	out := map[string]string{"id": id}
+	if out["vault"], err = s.store.Drive().WorkspaceVault(r.Context(), id); err != nil {
+		s.driveError(w, err)
+		return
+	}
+	if out["vault"] == "" {
+		delete(out, "vault")
+	}
+	s.writeJSON(w, 200, out)
 }
 func (s *Server) driveWorkspaces(w http.ResponseWriter, r *http.Request) {
 	u := s.driveUser(r)
