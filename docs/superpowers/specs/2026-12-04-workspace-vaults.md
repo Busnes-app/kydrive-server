@@ -7,7 +7,8 @@ app: My files and every shared workspace open as a vault in the browser.
 ## Owner decisions applied
 
 - D13 as amended on 29 Nov: the web app may decrypt without the extension, with the persistent
-  notice "Code not verified: you're trusting Zentri's server for this page."
+  notice "Code not verified: you're trusting Zentri's server for this page." The web app names
+  the suite from the brand catalogue, so it now reads "Krotri's server" (renamed 2 Dec).
 - D14: start empty. A workspace becomes a vault only while it holds no plaintext files; there is
   no migration.
 - §6 Groups A and the 4 Dec owner decision: a manager's client expands a group workspace into

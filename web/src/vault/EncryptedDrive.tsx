@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import brand from '../ky-ui/brand.json';
 import type { ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { Tabs } from '@base-ui/react/tabs';
@@ -16,7 +17,8 @@ import { PinChanged, vaultSession } from './client';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
-export const NOTICE = "Code not verified: you're trusting Zentri's server for this page.";
+// D13 (amended 29 Nov) fixes this wording; the suite name follows the brand catalogue.
+export const NOTICE = `Code not verified: you're trusting ${brand.suite}'s server for this page.`;
 
 type Phase = 'loading' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; run: () => Promise<void> };
