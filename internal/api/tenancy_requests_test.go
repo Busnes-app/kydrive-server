@@ -217,6 +217,13 @@ func TestCrossOrgAdminRequests(t *testing.T) {
 			} else if strings.HasSuffix(path, "/restore") {
 				resource = b["deleted"]
 			}
+			// Public-link staff hooks validate the notice first; give them one so the org check runs.
+			if strings.HasPrefix(path, "/api/staff/public-") && method == "POST" {
+				body = `{"account":"b1","notice":"N1"}`
+				if strings.HasSuffix(path, "/restore") {
+					body = `{"notice":"N1"}`
+				}
+			}
 			call := func(user, org, id string) *httptest.ResponseRecorder {
 				return m.callBody(user, org, method, pathParam.ReplaceAllString(path, id), body)
 			}

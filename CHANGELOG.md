@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Backup key, pairing and export need a step-up.** Pinning the recovery key, pairing
+  KyRecovery and downloading a capsule now need the administrator to have confirmed it's them
+  in the last five minutes (password, or KyIdentity sign-in again), like linking a computer.
+  The Backup page asks when the server does.
 - **Self-hosted builds are KyDrive again; a Krotri Drive build is one build argument away (ky-launch#11).** ky-ui 0.19.0 is vendored. Every public build and image shows KyDrive, KyPost and KyIdentity with the Busnes themes and "Built on Ky Technologies.". Building with `KY_BRAND=krotri` (Docker: `--build-arg KY_BRAND=krotri`) gives the hosted Krotri Drive with Heather and "Krotri is operated by busnes.app LLC. Built on Ky Technologies.". Saved Ocean and Ky theme choices move to Keystone and Damson; a theme of the other brand falls back to the build's default. Krotri web icons are not included yet.
 - **A private hosted build (`-tags kyhosted`).** It opens multi-tenant startup, runs only
   `KYDRIVE_TENANCY=multi` and accepts only the Krotri identity provider, exactly
@@ -38,6 +42,24 @@ Interface and behaviour changes, newest first.
   credential, before authentication, reading the body or touching storage. Vault routes are
   unchanged; the personal export is not refused yet.
   Single-tenant installs are unchanged.
+- **Public links, server half (whole-drive E2E 6, guest links A).** A signed-in owner uploads
+  ciphertext their browser encrypted to a key that stays in the `/s/#<id>.<key>` fragment;
+  anyone with the link downloads it from `/api/public/{id}/content` without an account. The
+  server stores no name, file ID or digest. Limits: 7 days by default and at most 30, at most
+  100 downloads, 20 GB of anonymous downloads per account per UTC month, My files quota or the
+  org pool, and on a hosted install nothing until 7 days after the org's first payment (none
+  until KyIdentity publishes it). Staff routes take links down and record copyright strikes
+  (three in twelve months closes the account) with counter-notice restore. Drive schema 47 on
+  SQLite and PostgreSQL. Contract: `docs/PUBLIC-LINKS.md`. `POST /api/public-links` answers
+  `path: "/s/#<id>"`.
+- **Public links, browser half.** In an encrypted workspace, editors and managers get Public
+  link on a file while the account may share: the browser decrypts the file, encrypts it to a
+  fresh post-quantum hybrid link key, uploads it and shows `https://<drive>/s/#<id>.<key>` once.
+  Settings → Files lists your links with Revoke, why sharing is off and copyright warnings to
+  acknowledge. The `/s/` share page clears the fragment before any request, sends only the ID,
+  decrypts the download in the browser and saves it only after the whole file verified; any
+  unavailable link shows one message. All pages now carry `<meta name="robots"
+  content="noindex,nofollow">`.
 - **The web client on a hosted drive uses only the vault.** `GET /api/settings` carries
   `"e2e_only": true` on a multi-tenant drive (public tier, so before sign-in too). The web
   client then never requests a route that answers `e2e_only`: workspaces open only in the

@@ -104,9 +104,10 @@ const reportWant = 1 << 30
 // maxReportBytes bounds used_bytes and want_bytes (the contract's 2^53).
 const maxReportBytes = 1 << 53
 
-// orgBytes counts retained versions, vault data and history, and space reserved for uploads.
+// orgBytes counts retained versions, vault data and history, space reserved for uploads and
+// unreleased public links.
 // The idle reconciliation scan uses the same sum.
-const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)+(SELECT COALESCE(SUM(r.history_bytes+r.history_pending),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1)+(SELECT COALESCE(SUM(u.size),0) FROM drive_upload_sessions u JOIN drive_workspaces w ON w.id=u.workspace WHERE w.org_id=?1 AND u.reserved=true)`
+const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)+(SELECT COALESCE(SUM(r.history_bytes+r.history_pending),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1)+(SELECT COALESCE(SUM(u.size),0) FROM drive_upload_sessions u JOIN drive_workspaces w ON w.id=u.workspace WHERE w.org_id=?1 AND u.reserved=true)+(SELECT COALESCE(SUM(size),0) FROM drive_public_links WHERE org_id=?1 AND released=0)`
 
 var orgUsageForReport = strings.ReplaceAll(orgBytes, "?1", "o.id")
 

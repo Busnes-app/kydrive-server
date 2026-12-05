@@ -398,6 +398,9 @@ var adminClass = map[string]string{
 	"POST /api/drive/workspaces":              "singleTenantAdmin", "PUT /api/drive/workspaces/{id}/quota": "singleTenantAdmin",
 	"PUT /api/drive/workspaces/{id}/name": "singleTenantAdmin", "DELETE /api/drive/workspaces/{id}": "singleTenantAdmin",
 	"PUT /api/drive/workspaces/{id}/retention": "singleTenantAdmin",
+	"GET /api/staff/public-links":              "orgAdmin", "GET /api/staff/public-strikes": "orgAdmin",
+	"POST /api/staff/public-links/takedown": "orgAdmin", "POST /api/staff/public-strikes": "orgAdmin",
+	"POST /api/staff/public-strikes/{id}/restore": "orgAdmin",
 }
 
 var adminRoute = regexp.MustCompile(`HandleFunc\("([^"]+)",[^\n]*?s\.(platformAdmin|orgAdmin|singleTenantAdmin|requireAdmin)\(`)

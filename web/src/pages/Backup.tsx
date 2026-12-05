@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import { secureFetch } from '../api';
 import { useConfirm } from '../components/Dialog';
+import { useStepUp } from '../components/StepUp';
+import { HttpError } from './drive/client';
 
 export interface DepositReceipt {
   capsule_id: string;
@@ -129,14 +131,11 @@ function bytes(n: number): string {
   return `${n} B`;
 }
 
-/** Reads the server's JSON error, or a status-only message when the body is not JSON. */
+/** Reads the server's JSON error (with its code, so useStepUp sees step_up_required), or a status-only message. */
 async function apiError(res: Response, fallback: string): Promise<Error> {
   const body: unknown = await res.json().catch(() => ({}));
-  const message =
-    typeof body === 'object' && body !== null && 'error' in body
-      ? String((body as { error: unknown }).error)
-      : `${fallback} (HTTP ${res.status})`;
-  return new Error(message);
+  const field = (k: string) => (typeof body === 'object' && body !== null && k in body ? String((body as Record<string, unknown>)[k]) : '');
+  return new HttpError(field('error') || `${fallback} (HTTP ${res.status})`, res.status, field('code'), field('method'));
 }
 
 async function call<T>(path: string, init: RequestInit, fallback: string): Promise<T> {
@@ -162,6 +161,8 @@ const Badge: React.FC<{ tone?: Tone; children: React.ReactNode }> = ({ tone, chi
 export const Backup: React.FC = () => {
   const [status, setStatus] = useState<BackupStatus | null>(null);
   const [confirm, confirmNode] = useConfirm();
+  // Exporting a capsule, pairing KyRecovery and pinning the key need a recent step-up.
+  const [stepUp, stepUpNode] = useStepUp();
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
   const [statusError, setStatusError] = useState<string>('');
 
@@ -240,8 +241,11 @@ export const Backup: React.FC = () => {
     setRunError('');
     setRunMessage('');
     try {
-      const res = await secureFetch('/api/backup/export-capsule', { method: 'POST', credentials: 'same-origin' });
-      if (!res.ok) throw await apiError(res, 'Download failed');
+      const res = await stepUp(async () => {
+        const r = await secureFetch('/api/backup/export-capsule', { method: 'POST', credentials: 'same-origin' });
+        if (!r.ok) throw await apiError(r, 'Download failed');
+        return r;
+      });
       const match = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '');
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement('a');
@@ -314,7 +318,7 @@ export const Backup: React.FC = () => {
     setPairMessage('');
     setPairError('');
     try {
-      await call(
+      await stepUp(() => call(
         '/api/backup/pair-remote',
         {
           method: 'POST',
@@ -322,7 +326,7 @@ export const Backup: React.FC = () => {
           body: JSON.stringify({ recovery_url: remoteUrl.trim(), pairing_code: pairCode.trim() }),
         },
         'Pairing failed',
-      );
+      ));
       setPairMessage(`Paired with ${remoteUrl.trim()}.`);
       setPairCode('');
       await fetchStatus();
@@ -354,7 +358,7 @@ export const Backup: React.FC = () => {
     setPinning(true);
     setPinError('');
     try {
-      await call(
+      await stepUp(() => call(
         '/api/backup/pin-key',
         {
           method: 'POST',
@@ -362,7 +366,7 @@ export const Backup: React.FC = () => {
           body: JSON.stringify({ public_key: pinKey.trim(), threshold: Number(pinK), total_shares: Number(pinN) }),
         },
         'Could not pin the key',
-      );
+      ));
       setPinKey('');
       await fetchStatus();
     } catch (err) {
@@ -383,6 +387,7 @@ export const Backup: React.FC = () => {
   return (
     <div className="dr-page">
       {confirmNode}
+      {stepUpNode}
       <header className="ky-page-head">
         <div>
           <h1 className="ky-page-title">Backup &amp; recovery</h1>

@@ -173,4 +173,24 @@ describe('Backup', () => {
     expect(sent).toEqual([{ keep_daily: 7, keep_weekly: 0, keep_monthly: 12 }]);
     expect(await screen.findByText(/3 snapshots removed/)).toBeTruthy();
   });
+
+  it('asks the admin to confirm it is them before pinning the recovery key', async () => {
+    let confirmed = false;
+    const pins: unknown[] = [];
+    const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'Content-Type': 'application/json' } });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/backup/status')) return json({ key_pinned: false, paired: false, interval_sec: 0, database_driver: 'sqlite', members: [] });
+      if (url === '/api/auth/step-up') { confirmed = JSON.parse(String(init?.body)).password === 'right one'; return json({ confirmed: true }); }
+      if (url.endsWith('/api/backup/pin-key')) { pins.push(JSON.parse(String(init?.body))); return confirmed ? json({ pinned: true }) : json({ error: "Confirm it's you to continue", code: 'step_up_required', method: 'password' }, 403); }
+      throw new Error(`unexpected fetch ${url}`);
+    }));
+    render(<Backup />);
+    fireEvent.change(await screen.findByPlaceholderText('base64 from the ceremony page'), { target: { value: 'cHVibGlj' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Pin key' }));
+    fireEvent.change(await screen.findByLabelText('Password', { selector: '#step-up-password' }), { target: { value: 'right one' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    await vi.waitFor(() => expect(pins).toHaveLength(2));
+    expect(screen.queryByText("Confirm it's you to continue")).toBeNull();
+  });
 });

@@ -826,8 +826,10 @@ func (s *Store) publishTX(ctx context.Context, tx *sql.Tx, user string, f File, 
 }
 
 // usedBytes is a workspace's quota usage: the plaintext size of every version row, the same
-// rows a purge deletes, plus the ciphertext of the vaults charged to it. Indexed by drive_files_workspace. ?1 is the workspace, so callers bind it once.
-const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?1),0)+` + vaultBytes
+// rows a purge deletes, plus the ciphertext of the vaults charged to it and, for a My files,
+// its owner's unreleased public links. Indexed by drive_files_workspace. ?1 is the workspace, so callers bind it once.
+const usedBytes = `SELECT COALESCE((SELECT SUM(v.size) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?1),0)+` + vaultBytes + `+
+(SELECT COALESCE(SUM(pl.size),0) FROM drive_public_links pl JOIN drive_personal_workspaces pw ON pw.owner=pl.owner JOIN drive_workspaces pww ON pww.id=pw.workspace AND pww.org_id=pl.org_id WHERE pw.workspace=?1 AND pl.released=0)`
 
 // workspaceUsed is usedBytes as an expression of the workspace row w, for listings.
 var workspaceUsed = "(" + strings.ReplaceAll(strings.TrimPrefix(usedBytes, "SELECT "), "?1", "w.id") + ")"

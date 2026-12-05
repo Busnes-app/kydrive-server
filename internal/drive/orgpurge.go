@@ -61,6 +61,10 @@ var orgRows = []step{
 	{"", `DELETE FROM drive_suite_feed WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_queue WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_index WHERE org_id=?`},
+	{"", `DELETE FROM drive_public_link_segments WHERE session IN (SELECT id FROM drive_public_links WHERE org_id=?)`},
+	{"public_links", `DELETE FROM drive_public_links WHERE org_id=?`},
+	{"", `DELETE FROM drive_public_link_usage WHERE org_id=?`},
+	{"", `DELETE FROM drive_public_strikes WHERE org_id=?`},
 	{"", `DELETE FROM drive_view_copies WHERE org_id=?`},
 	{"", `DELETE FROM drive_editor_saves WHERE org_id=?`},
 	{"", `DELETE FROM drive_editor_documents WHERE org_id=?`},
@@ -149,7 +153,8 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 		var err error
 		if vaultBlobs, err = column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 UNION ALL
 SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
-WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL`, org); err != nil {
+WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL UNION ALL
+SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`, org); err != nil {
 			return err
 		}
 		counts := ""
@@ -249,6 +254,11 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if err != nil {
 		return nil, err
 	}
+	linkBlobs, err := column(ctx, tx, `SELECT blob FROM drive_public_links WHERE owner=? AND org_id=? AND blob<>'' AND released=0`, user, org)
+	if err != nil {
+		return nil, err
+	}
+	vaultBlobs = append(vaultBlobs, linkBlobs...)
 	moved, purged := 0, ""
 	if mine != "" {
 		if moved, err = s.handOn(ctx, tx, user, mine, org, owner); err != nil {
@@ -261,6 +271,10 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	counts := ""
 	for _, st := range []step{
 		{"", `DELETE FROM drive_view_copies WHERE user_id=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_public_link_segments WHERE session IN (SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2)`},
+		{"public_links", `DELETE FROM drive_public_links WHERE owner=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_public_link_usage WHERE owner=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_public_strikes WHERE account=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_vault_user_keys WHERE user_id=?1 AND org_id=?2`}, // their recovery rows cascade
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
