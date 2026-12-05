@@ -414,6 +414,7 @@ func (s *Server) accountKey(kind, username string, r *http.Request) string {
 func (s *Server) routes() {
 	if s.store.Drive() != nil {
 		s.driveRoutes()
+		s.publicLinkRoutes()
 	}
 	// Auth
 	s.mux.HandleFunc("/api/auth/pow-challenge", s.handlePoWChallenge)
@@ -624,7 +625,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	if guestPath(r.URL.Path) {
-		// Guest pages and their API never pass a referrer, are never indexed or cached.
+		// Guest and public link pages and their API never pass a referrer, are never indexed or cached.
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Cache-Control", "no-store")
@@ -717,7 +718,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && r.URL.Path == "/api/public/links/upload" {
 			limit = uploadLimit + 1
 		}
-		if r.Method == "PUT" && (path.Dir(r.URL.Path) == "/api/drive/upload-sessions" || path.Dir(r.URL.Path) == "/api/vault-uploads") {
+		if r.Method == "PUT" && (path.Dir(r.URL.Path) == "/api/drive/upload-sessions" || path.Dir(r.URL.Path) == "/api/vault-uploads" ||
+			path.Base(r.URL.Path) == "upload" && path.Dir(path.Dir(r.URL.Path)) == "/api/public-links") {
 			limit = chunkLimit + 1
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -741,9 +743,9 @@ func credentialRoute(path string) bool {
 	return path == "/api/auth/login" || path == "/api/sso/route"
 }
 
-// guestPath is a guest link page (/g/) or its public API.
+// guestPath is a guest or public link page (/g/, /s/) or their anonymous API.
 func guestPath(p string) bool {
-	return p == "/g" || strings.HasPrefix(p, "/g/") || strings.HasPrefix(p, "/api/public/")
+	return p == "/g" || strings.HasPrefix(p, "/g/") || p == "/s" || strings.HasPrefix(p, "/s/") || strings.HasPrefix(p, "/api/public/")
 }
 
 // csrfExempt routes never act on a session; /api/public/ and the device token exchange still

@@ -51,7 +51,7 @@ for (const path of paths.filter((path) => path.endsWith('.html'))) {
 }
 assert(documents['/index.html'] && documents['/whiteboard.html'], 'Missing entry document');
 assert.deepEqual(entryScripts, scripts, 'All scripts must be entry modules (no extra chunks or workers)');
-for (const path of ['/', '/g', '/g/', '/link']) documents[path] = documents['/index.html'];
+for (const path of ['/', '/g', '/g/', '/s', '/s/', '/link']) documents[path] = documents['/index.html'];
 
 const csp = [
   "default-src 'none'",

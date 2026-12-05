@@ -6,7 +6,12 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { watchForUpdate } from './ky-ui/update.js';
 import { GuestPage } from './pages/GuestPage';
+import { SharePage } from './pages/SharePage';
+import { takeShareFragment } from './vault/links';
 import { names } from './brand';
+
+// A public link's fragment (/s/#<id>.<key>) leaves the address bar before anything else runs.
+const share = /^\/s\/?$/.test(location.pathname) ? takeShareFragment() : null;
 
 // Upgrades unregister only this app's legacy worker; a verified page cannot install one.
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
@@ -24,6 +29,6 @@ watchForUpdate({ name: names.drive });
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    {/^\/g(\/|$)/.test(location.pathname) ? <GuestPage /> : <App />}
+    {share !== null ? <SharePage fragment={share} /> : /^\/g(\/|$)/.test(location.pathname) ? <GuestPage /> : <App />}
   </React.StrictMode>
 );

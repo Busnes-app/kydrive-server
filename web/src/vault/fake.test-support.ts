@@ -5,6 +5,8 @@ import type { Bridge } from './bridge';
 
 export const SECRET_KEY = 'SECRET-KEY-MATERIAL';
 export const RECOVERY = 'KYDRIVE-RECOVERY-1-ABCDEFGHIJKLMNOP';
+export const LINK_KEY = 'AGE-SECRET-KEY-PQ-1FAKELINKKEYMATERIAL0123456789';
+export const LINK_ID = 'AbCdEfGhIjKlMnOpQrStUv';
 const enc = new TextEncoder(), dec = new TextDecoder();
 const xor = (b: Uint8Array) => b.map(x => x ^ 0x5a);
 const seal = (name: string) => toBase64(xor(enc.encode(name)).reverse());
@@ -41,7 +43,13 @@ export class FakeVault {
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
-  private handles = new Map<number, { file: string; number: number; size: number; held?: number }>();
+  private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
+  // Public links: the fake keeps each link's name by key (the real one seals it inside).
+  linkNames = new Map<string, string>();
+  linkFailEnd = false;
+  sharing: Record<string, unknown> = { allowed: true, warnings: [] };
+  stepUp = false;
+  links = new Map<string, { link: Record<string, unknown>; parts: Uint8Array[] }>();
   private nextHandle = 1;
   private active?: { vault: string; members: Member[]; sequence: number };
 
@@ -50,6 +58,7 @@ export class FakeVault {
     bytes: (action, handle, data) => {
       const h = this.handles.get(handle);
       if (!h) throw new Error('bad handle');
+      if (action === 'linkSealWrite' || action === 'linkOpenWrite') return xor(data);
       if (action === 'sealWrite') {
         // Holds the last byte back until the next write or the end, as the real adapter may.
         h.size += data.length;
@@ -119,6 +128,16 @@ export class FakeVault {
       }
       case 'openBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'openEnd': this.handles.delete(Number(input.Handle)); return '';
+      case 'linkSealBegin': { const h = this.nextHandle++, key = LINK_KEY + h; this.linkNames.set(key, String(input.Name)); this.handles.set(h, { file: '', number: 0, size: 0, key }); return { handle: h, key }; }
+      case 'linkSealEnd': this.handles.delete(Number(input.Handle)); return { tail: '' };
+      case 'linkOpenBegin': { const h = this.nextHandle++; this.handles.set(h, { file: '', number: 0, size: 0, key: String(input.Key) }); return h; }
+      case 'linkOpenEnd': {
+        const h = this.handles.get(Number(input.Handle))!;
+        this.handles.delete(Number(input.Handle));
+        const name = this.linkNames.get(h.key!);
+        if (this.linkFailEnd || !name) throw new Error('This link\'s file did not decrypt');
+        return { name, tail: '' };
+      }
       default: throw new Error('unexpected action ' + action);
     }
   }
@@ -133,6 +152,34 @@ export class FakeVault {
     const header = (name: string) => JSON.parse(dec.decode(fromBase64(headers[name.toLowerCase()])));
     const path = url.split('?')[0], after = Number(new URL(url, 'http://x').searchParams.get('after') ?? 0);
     let m: RegExpMatchArray | null;
+    if (path === '/api/public-links/status') return json(this.sharing);
+    if (path === '/api/public-links' && method === 'POST') {
+      if (this.stepUp) { this.stepUp = false; return json({ error: 'Confirm it is you', code: 'step_up_required', method: 'password' }, 403); }
+      if (!this.sharing.allowed) return json({ error: 'Public links are off for this account', code: 'public_links_off', reason: this.sharing.reason }, 403);
+      const { size, expires_in_days, max_downloads } = text() as Record<string, number>, id = LINK_ID.slice(0, 20) + String(this.links.size).padStart(2, '0');
+      const link = { id, status: 'uploading', size, received: 0, created_at: 1800000000, expires_at: 1800000000 + (expires_in_days ?? 7) * 86400, max_downloads: max_downloads ?? 100, downloads: 0 };
+      this.links.set(id, { link, parts: [] });
+      return json({ link, path: '/s/#' + id, upload: `/api/public-links/${id}/upload`, chunk_limit: 64 << 20 }, 201);
+    }
+    if (path === '/api/public-links') return json([...this.links.values()].map(l => l.link).reverse());
+    if (path === '/api/auth/step-up') return json(null, 204);
+    if ((m = path.match(/^\/api\/public-links\/warnings\/([^/]+)\/acknowledge$/))) { const id = m[1]; this.sharing = { ...this.sharing, warnings: (this.sharing.warnings as { id: string }[]).map(w => w.id === id ? { ...w, acknowledged: true } : w) }; return json(null, 204); }
+    if ((m = path.match(/^\/api\/public-links\/([^/]+)(\/upload|\/complete)?$/))) {
+      const l = this.links.get(m[1]);
+      if (!l) return json({ error: 'Not found' }, 404);
+      if (method === 'DELETE') { Object.assign(l.link, { status: 'revoked', revoke_reason: 'owner' }); return json(null, 204); }
+      if (m[2] === '/complete') { l.link.status = 'active'; return json(l.link, 201); }
+      l.parts.push(body);
+      l.link.received = l.parts.reduce((n, p) => n + p.length, 0);
+      return json(null, 204, { 'Upload-Offset': String(l.link.received) });
+    }
+    if ((m = path.match(/^\/api\/public\/([^/]+)(\/content)?$/))) {
+      const l = this.links.get(m[1]);
+      if (!l || l.link.status !== 'active') return json({ error: 'Not found' }, 404);
+      if (!m[2]) return json({ size: l.link.size, expires_at: l.link.expires_at });
+      const bytes = new Uint8Array(l.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of l.parts) { bytes.set(p, at); at += p.length; }
+      return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': 'application/octet-stream' } });
+    }
     if (path === '/api/vault/config') return json({ enabled: true, witness_key: 'd2l0bmVzcw==', origin: 'http://localhost:3000', steward: false });
     if (path === '/api/devices/approve') return json({ redirect: `${location.origin}/?code=c0de&state=${text().state}` });
     if (path === '/api/vault-browser/token') return json({ token: 'kyd_token', user_id: this.user, org_id: 'o1' });
