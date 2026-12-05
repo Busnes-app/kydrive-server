@@ -148,6 +148,31 @@ func writeKey(t *testing.T, path, value string) {
 	}
 }
 
+// setMultiEnv sets a complete multi-tenant production environment under issuer: only the
+// build's gate decides whether it starts.
+func setMultiEnv(t *testing.T, issuer string) {
+	t.Helper()
+	root := t.TempDir()
+	identity := filepath.Join(root, "keys", "identity.key")
+	writeKey(t, identity, strings.Repeat("34", 32))
+	t.Setenv("KY_ENV", "production")
+	t.Setenv("KY_DATA_DIR", filepath.Join(root, "data"))
+	t.Setenv("KY_DB_DRIVER", "postgres")
+	t.Setenv("KY_DB_DSN", "postgres://drive:pw@db/drive")
+	t.Setenv("KY_SESSION_SECRET", strings.Repeat("s", 32))
+	t.Setenv("KY_SCIM_ENABLED", "false")
+	t.Setenv("KYDRIVE_TENANCY", "multi")
+	t.Setenv("KY_CELLS", "e2e-1,e2e-2")
+	t.Setenv("KYDRIVE_S3_ENDPOINT", "https://objects.e2e.test")
+	t.Setenv("KYDRIVE_S3_BUCKET", "drive-e2e")
+	t.Setenv("KYDRIVE_S3_ACCESS_KEY", "e2e")
+	t.Setenv("KYDRIVE_S3_SECRET_KEY", "e2e-secret")
+	t.Setenv("KYDRIVE_STAFF_ORG", "00000000-0000-0000-0000-000000000099")
+	t.Setenv("KY_ENCRYPTION_KEY", strings.Repeat("12", 32))
+	t.Setenv("KYDRIVE_IDENTITY_KEY_FILE", identity)
+	t.Setenv("KY_KYSIGNON_ISSUER", issuer)
+}
+
 func mustRemove(t *testing.T, path string) {
 	t.Helper()
 	if err := os.Remove(path); err != nil {

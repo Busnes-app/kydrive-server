@@ -144,10 +144,12 @@ a deposit already sealing or uploading when its session dies finishes. Multi-mod
 and acceptance gates all remain.
 
 
-## Hosted object storage and cells (end-to-end test builds only)
+## Hosted object storage and cells (end-to-end test and hosted builds only)
 
 Release builds still refuse `KYDRIVE_TENANCY=multi`. An explicit `kye2e` build accepts only
 an HTTPS KyIdentity issuer under `.test`; it is for isolated suite fixtures, not deployment.
+The private `kyhosted` build runs only `KYDRIVE_TENANCY=multi` and accepts only
+`https://id.krotri.app` or `https://id.staging.krotri.app`; no public image carries it.
 Single-tenant installs keep their existing filesystem storage.
 
 **Upgrade hosted fixtures to drive schema 45 offline.** Drain and stop every Drive replica

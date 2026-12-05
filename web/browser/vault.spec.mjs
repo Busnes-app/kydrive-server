@@ -64,6 +64,14 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   await page.getByRole('button', { name: 'Unlock' }).click();
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
 
+  // The shipped vault WebAssembly gives ky-primitives' frozen kydrive safety numbers, either order.
+  const vectors = JSON.parse(await readFile(new URL('../../cmd/vault-browser/testdata/safety-number.json', import.meta.url), 'utf8'));
+  for (const c of vectors.numbers.filter(v => v.app === 'kydrive')) {
+    for (const [A, B] of [[c.a, c.b], [c.b, c.a]]) {
+      expect(JSON.parse(await page.evaluate(input => globalThis.kyDriveVault('safetyNumber', input), JSON.stringify({ A, B }))).value, c.note).toBe(c.digits);
+    }
+  }
+
   const secrets = [marker, name, PASSPHRASE, recovery];
   const forms = secrets.flatMap(s => [s, encodeURIComponent(s), Buffer.from(s).toString('base64').slice(0, 16)]);
   expect(sent.some(r => r.url.includes('/api/vault-uploads/'))).toBe(true);

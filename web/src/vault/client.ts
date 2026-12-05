@@ -16,6 +16,8 @@ export type TreeChange = { Action: 'create' | 'move' | 'trash' | 'restore' | 'pu
 type Key = { recipient: string; signing: string };
 type Pin = { user: string; fingerprint: string };
 type Member = { user: string; fingerprint: string; role: string };
+// Checked is a member with the shared safety number for their key and whether this user verified it.
+export type Checked = Member & { safety: string; verified: boolean };
 type Head = { log: string; sequence: number; hash: string };
 type Checkpoint = { head: Head; issued_ms: number; signature: string };
 type VaultRecord = { vault: string; sequence: number; signer: string; state: { members: Member[] } };
@@ -29,6 +31,7 @@ const SLICE = 1 << 20;
 const keyName = (user: string) => `kydrive-vault-key:${user}`;
 const pinName = (user: string) => `kydrive-vault-pins:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
+const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 const b64url = (bytes: Uint8Array) => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const isMember = (v: unknown): v is Member => record(v) && typeof v.user === 'string' && typeof v.fingerprint === 'string' && typeof v.role === 'string';
@@ -164,6 +167,31 @@ export class VaultSession {
     p.keys[user] = fp;
     this.savePins(p);
   }
+  // verifiedKeys are the keys (user → fingerprint) this browser's user compared out of band.
+  private verifiedKeys(): Record<string, string> {
+    try {
+      const v: unknown = JSON.parse(localStorage.getItem(verifiedName(this.user)) ?? '{}');
+      return record(v) && Object.values(v).every(fp => typeof fp === 'string') ? v as Record<string, string> : {};
+    } catch { return {}; }
+  }
+
+  // members are the open vault's other members, each with ky-primitives' shared v1 safety number
+  // (computed in the WebAssembly from both vault key fingerprints) and whether this user verified
+  // exactly that key: a member whose key changed reads as not verified.
+  members(): Checked[] {
+    const own = this.b.call<Pin>('identity').fingerprint, verified = this.verifiedKeys();
+    return this.need().state.members.filter(m => m.user !== this.user).map(m => ({ ...m, safety: this.safety(own, m.fingerprint), verified: verified[m.user] === m.fingerprint }));
+  }
+
+  // safety is '' for a key the shared encoding refuses (never shown as a number to compare).
+  private safety(own: string, theirs: string): string { try { return this.b.call<string>('safetyNumber', { A: own, B: theirs }); } catch { return ''; } }
+
+  // markVerified records that the user compared the safety number for this member's current key.
+  markVerified(m: Member) {
+    if (!this.need().state.members.some(x => x.user === m.user && x.fingerprint === m.fingerprint)) throw new Error('This person\'s key changed. Compare the safety number shown now.');
+    localStorage.setItem(verifiedName(this.user), JSON.stringify({ ...this.verifiedKeys(), [m.user]: m.fingerprint }));
+  }
+
   // forgetPin drops a changed pin after the user confirmed the change out of band.
   forgetPin(kind: 'vault' | 'key', id: string) { const p = this.pins(); if (kind === 'vault') delete p.vaults[id]; else delete p.keys[id]; this.savePins(p); }
 
