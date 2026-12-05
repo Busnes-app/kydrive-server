@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { profile } from '../brand';
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -12,24 +13,33 @@ async function page(saved: string | null) {
   render(<Appearance />);
 }
 const root = document.documentElement;
+// The build's brand pair (ky-launch#11): Busnes in Ky builds, Heather in Krotri builds, which
+// is also the default, following the OS. `npm test` runs this file for both profiles.
+const krotri = profile === 'krotri';
+const BRAND = krotri ? 'Heather' : 'Busnes';
+const OTHER = krotri ? 'busnes-light' : 'heather-light';
+const brandLight = krotri ? 'heather-light' : 'busnes-light';
 const radio = (pair: string, mode: RegExp) =>
   within(screen.getByRole('group', { name: pair })).getByRole('radio', { name: mode }) as HTMLInputElement;
 
 describe('Appearance', () => {
   beforeEach(() => { delete root.dataset.theme; root.removeAttribute('style'); });
 
-  it('offers six pairs with Match system, Light and Dark, Busnes Match system checked by default', async () => {
+  it('offers the build brand pair and five suite pairs, the brand pair following the OS by default', async () => {
     await page(null);
     expect(screen.getByRole('group', { name: 'Theme' })).toBeTruthy();
-    for (const pair of ['Busnes', 'Matter', 'Ocean', 'Forest', 'Ky', 'Nord']) {
+    for (const pair of [BRAND, 'Matter', 'Keystone', 'Forest', 'Damson', 'Nord']) {
       expect(within(screen.getByRole('group', { name: pair })).getAllByRole('radio').map(r => r.closest('label')?.textContent)).toEqual(['Match system', 'Light', 'Dark']);
     }
+    expect(screen.queryByRole('group', { name: krotri ? 'Busnes' : 'Heather' })).toBeNull();
     expect(screen.getAllByRole('radio')).toHaveLength(18);
-    expect(screen.getAllByRole('radio').filter(r => (r as HTMLInputElement).checked)).toEqual([radio('Busnes', /^Match system/)]);
+    expect(screen.getAllByRole('radio').filter(r => (r as HTMLInputElement).checked)).toEqual([radio(BRAND, /^Match system/)]);
+    expect(root.dataset.theme).toBe(brandLight);
+    expect(localStorage.getItem('ky_theme')).toBeNull();
     expect(document.querySelector('.ky-appearance [style]')).toBeNull();
     // Only the selected segment carries the check mark.
     expect(document.querySelectorAll('.appearance-mode svg')).toHaveLength(1);
-    expect(radio('Busnes', /^Match system/).closest('label')?.querySelector('svg')).toBeTruthy();
+    expect(radio(BRAND, /^Match system/).closest('label')?.querySelector('svg')).toBeTruthy();
   });
 
   it('keeps an earlier saved half ID as a fixed mode and applies its palette', async () => {
@@ -40,38 +50,46 @@ describe('Appearance', () => {
     expect(localStorage.getItem('ky_theme')).toBe('nord');
   });
 
-  it('saves a fixed half, then a pair following the OS, then clears colours for Busnes', async () => {
+  it('saves a fixed half, then a pair following the OS, then the brand light half', async () => {
     await page(null);
-    fireEvent.click(radio('Ocean', /^Dark/));
-    expect(localStorage.getItem('ky_theme')).toBe('ocean');
-    expect(root.dataset.theme).toBe('ocean');
-    expect(root.style.getPropertyValue('--bg')).toBe('#0f1b24');
-    fireEvent.click(radio('Ocean', /^Match system/));
-    expect(localStorage.getItem('ky_theme')).toBe('ocean-pair');
-    expect(root.dataset.theme).toBe('white-cliffs');
-    expect(radio('Ocean', /^Match system/).checked).toBe(true);
-    fireEvent.click(radio('Busnes', /^Light/));
-    expect(localStorage.getItem('ky_theme')).toBe('busnes-light');
-    expect(root.dataset.theme).toBe('busnes-light');
-    expect(root.style.getPropertyValue('--bg')).toBe('');
+    fireEvent.click(radio('Keystone', /^Dark/));
+    expect(localStorage.getItem('ky_theme')).toBe('keystone-dark');
+    expect(root.dataset.theme).toBe('keystone-dark');
+    expect(root.style.getPropertyValue('--bg')).toBe('#13141f');
+    fireEvent.click(radio('Keystone', /^Match system/));
+    expect(localStorage.getItem('ky_theme')).toBe('keystone-pair');
+    expect(root.dataset.theme).toBe('keystone-light');
+    expect(radio('Keystone', /^Match system/).checked).toBe(true);
+    fireEvent.click(radio(BRAND, /^Light/));
+    expect(localStorage.getItem('ky_theme')).toBe(brandLight);
+    expect(root.dataset.theme).toBe(brandLight);
+    // Busnes is the base palette: no inline colours. Heather is a named theme.
+    expect(root.style.getPropertyValue('--bg') === '').toBe(!krotri);
     expect(root.style.colorScheme).toBe('light');
   });
 
-  it('resolves aliases to their half: patina is Patina Ky, Paper Clean is Nord Light', async () => {
+  it('moves a retired saved choice to its replacement once: patina is Damson Dark', async () => {
     await page('patina');
-    expect(radio('Ky', /^Dark/).checked).toBe(true);
-    expect(root.style.getPropertyValue('--ink-strong')).toBe('#e2e8f0');
+    expect(radio('Damson', /^Dark/).checked).toBe(true);
+    expect(localStorage.getItem('ky_theme')).toBe('damson-dark');
+    expect(root.style.getPropertyValue('--ink-strong')).toBe('#f2f0f7');
+    cleanup();
+    await page('ocean-pair');
+    expect(radio('Keystone', /^Match system/).checked).toBe(true);
+    expect(localStorage.getItem('ky_theme')).toBe('keystone-pair');
     cleanup();
     await page('Paper Clean');
     expect(radio('Nord', /^Light/).checked).toBe(true);
     expect(root.style.getPropertyValue('--bg')).toBe('#eceff4');
   });
 
-  it('resets a removed saved ID to Busnes following the OS', async () => {
-    await page('sky');
-    expect(radio('Busnes', /^Match system/).checked).toBe(true);
-    expect(root.dataset.theme).toBe('busnes-light');
-    expect(root.style.getPropertyValue('--bg')).toBe('');
+  it('resets a removed saved ID, or the other brand\'s theme, to the brand pair following the OS', async () => {
+    for (const saved of ['sky', OTHER]) {
+      await page(saved);
+      expect(radio(BRAND, /^Match system/).checked).toBe(true);
+      expect(root.dataset.theme).toBe(brandLight);
+      cleanup();
+    }
   });
 
   it('re-resolves a saved pair when the OS scheme changes', async () => {

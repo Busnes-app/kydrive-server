@@ -67,8 +67,8 @@ test('production CSP, themes, keyboard and responsive shell', async ({ page, con
   await page.emulateMedia({ colorScheme: 'light' });
   await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(248, 246, 240)');
   await page.emulateMedia({ colorScheme: testInfo.project.use.colorScheme });
-  await pick(page, 'Ocean', 'Dark').check();
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(15, 27, 36)');
+  await pick(page, 'Keystone', 'Dark').check();
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(19, 20, 31)');
   // One radio group across the pairs: the arrow key moves on to the next pair.
   await page.keyboard.press('ArrowRight');
   await expect(pick(page, 'Forest', 'Match system')).toBeChecked();
@@ -98,7 +98,7 @@ test('production CSP, themes, keyboard and responsive shell', async ({ page, con
   // New suite palettes must keep status text readable against both app surfaces.
   await appearance(page);
   const statusContrast = [];
-  for (const id of ['light-matter', 'white-cliffs', 'forest-light', 'polished-ky', 'paper']) {
+  for (const id of ['light-matter', 'keystone-light', 'forest-light', 'damson-light', 'paper']) {
     await page.locator(`input[name="kydrive-theme"][value="${id}"]`).check();
     statusContrast.push(...await page.evaluate((theme) => {
       const root = document.documentElement;

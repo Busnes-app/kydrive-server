@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { names } from '../brand';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { LinkDevice, takeLinkRequestFromURL, hasLinkRequest } from './LinkDevice';
 
@@ -81,7 +82,7 @@ describe('LinkDevice', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/healthz' ? json({ clientIp: '203.0.113.7' }) : json({ error: "Confirm it's you to continue", code: 'step_up_required', method: 'sso' }, 403)));
     render(<LinkDevice onClose={() => {}} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue to Krotri Account' }));
+    fireEvent.click(await screen.findByRole('button', { name: `Continue to ${names.account}` }));
     expect(String(assign.mock.calls[0][0])).toMatch(/^\/api\/sso\/kysignon\/login\?step_up=1&return=%2F/);
     expect(hasLinkRequest()).toBe(true);
   });

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { brandLine, names } from './brand';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 const admin = { id: 'admin-test', username: 'admin', display_name: 'Administrator', role: 'admin' };
@@ -193,13 +194,13 @@ it('names the app from the brand config, never from the app_name setting', async
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === '/api/auth/me') return Response.json({ authenticated: true, user: admin });
-    if (url === '/api/settings') return Response.json({ app_name: 'KyDrive', operated_by_busnes: true });
+    if (url === '/api/settings') return Response.json({ app_name: 'capsule-identity', operated_by_busnes: true });
     return Response.json(url.startsWith('/api/drive/workspaces') ? [] : {});
   }));
   render(<App />);
   await screen.findAllByRole('button', { name: 'Sign out' });
-  expect(screen.queryByText('KyDrive')).toBeNull();
-  expect(screen.getAllByText('Krotri Drive').length).toBeGreaterThan(0);
+  expect(screen.queryByText('capsule-identity')).toBeNull();
+  expect(screen.getAllByText(names.drive).length).toBeGreaterThan(0);
   fireEvent.click(screen.getAllByRole('button', { name: `© ${new Date().getFullYear()} · MIT License` })[0]);
-  expect(within(screen.getByRole('dialog')).getByText('Krotri is operated by busnes.app LLC. Built on Ky Technologies.')).toBeTruthy();
+  expect(within(screen.getByRole('dialog')).getByText(brandLine(true))).toBeTruthy();
 });

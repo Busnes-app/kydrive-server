@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { brandLine, names } from '../brand';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Menu } from './Menu';
 import { AppHeader, StorageBar } from './AppHeader';
@@ -235,13 +236,13 @@ describe('Login', () => {
 
   it('ends with the brand line, naming busnes.app LLC only where it operates the install', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
-    const { container, rerender } = render(<Login appName="Krotri Drive" onSuccess={() => {}} />);
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Krotri Drive');
+    const { container, rerender } = render(<Login appName={names.drive} onSuccess={() => {}} />);
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(names.drive);
     const legal = () => container.querySelector('.ky-auth-body > :last-child');
     expect(legal()?.className).toBe('ky-auth-legal');
-    expect(legal()?.textContent).toBe('Built on Ky Technologies.');
-    rerender(<Login appName="Krotri Drive" operated onSuccess={() => {}} />);
-    expect(legal()?.textContent).toBe('Krotri is operated by busnes.app LLC. Built on Ky Technologies.');
+    expect(legal()?.textContent).toBe(brandLine(false));
+    rerender(<Login appName={names.drive} operated onSuccess={() => {}} />);
+    expect(legal()?.textContent).toBe(brandLine(true));
     vi.unstubAllGlobals();
   });
 });

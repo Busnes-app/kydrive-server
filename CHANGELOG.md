@@ -4,6 +4,8 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Self-hosted builds are KyDrive again; a Krotri Drive build is one build argument away (ky-launch#11).** ky-ui 0.19.0 is vendored. Every public build and image shows KyDrive, KyPost and KyIdentity with the Busnes themes and "Built on Ky Technologies.". Building with `KY_BRAND=krotri` (Docker: `--build-arg KY_BRAND=krotri`) gives the hosted Krotri Drive with Heather and "Krotri is operated by busnes.app LLC. Built on Ky Technologies.". Saved Ocean and Ky theme choices move to Keystone and Damson; a theme of the other brand falls back to the build's default. Krotri web icons are not included yet.
+
 - **Every workspace can be a vault (server half).** With both vault keys and
   `KYDRIVE_VAULT_WITNESS_URL` (the witness's HTTPS origin), `GET /api/vault/config` turns the
   web vault on, the app's own origin links a `vault-browser` device and signs vault and

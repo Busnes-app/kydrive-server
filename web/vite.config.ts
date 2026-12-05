@@ -5,6 +5,13 @@ import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { brandHtml, brandManifest } from './src/brandBuild';
 
+// Only KY_BRAND=krotri (the private hosted build) selects Krotri; anything else is Ky (ky-ui
+// README "Brand"). The alias swaps every import of ky-ui's brand.json and brand-build.json for
+// the Krotri pair, so a build ships one profile only. The Docker build takes it as a build arg.
+const profile = process.env.KY_BRAND === 'krotri' ? 'krotri' : 'ky';
+const suffix = profile === 'krotri' ? '-krotri' : '';
+const drive = JSON.parse(readFileSync(new URL(`./src/ky-ui/brand-build${suffix}.json`, import.meta.url), 'utf8')).products.kydrive;
+
 // Canvas fonts fetched by Excalidraw must come from the same built and hashed tree as the page.
 function excalidrawSelfHosted(): Plugin {
   const patches = [
@@ -75,15 +82,17 @@ function vaultWasm(main: boolean): Plugin {
 function brandNames(whiteboard: boolean): Plugin {
   return {
     name: 'brand-names',
-    transformIndexHtml: { order: 'pre', handler: brandHtml },
+    transformIndexHtml: { order: 'pre', handler: html => brandHtml(html, drive) },
     writeBundle() {
-      if (!whiteboard) writeFileSync('dist/manifest.json', brandManifest(readFileSync('dist/manifest.json', 'utf8')));
+      if (!whiteboard) writeFileSync('dist/manifest.json', brandManifest(readFileSync('dist/manifest.json', 'utf8'), drive));
     },
   };
 }
 
 export default defineConfig(({ mode }) => ({
   plugins: [react(), vaultWasm(mode !== 'whiteboard'), mode === 'whiteboard' && excalidrawSelfHosted(), brandNames(mode === 'whiteboard')],
+  define: { __KY_BRAND__: JSON.stringify(profile) },
+  resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
   server: {
     port: 5173,
     proxy: {

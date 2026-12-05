@@ -7,7 +7,7 @@ import { test, expect } from '@playwright/test';
 test.use({ baseURL: 'http://127.0.0.1:5394' });
 
 const PASSPHRASE = 'browser vault passphrase 42';
-const NOTICE = "Code not verified: you're trusting Krotri's server for this page.";
+const NOTICE = "Code not verified: you're trusting Ky's server for this page.";
 
 async function signIn(page) {
   const api = page.request;
