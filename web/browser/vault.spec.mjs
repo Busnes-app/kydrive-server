@@ -20,8 +20,9 @@ async function signIn(page) {
   expect((await api.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
 }
 
-test('set up a key, see the recovery key once, create My files vault, upload and download, leaking nothing', async ({ page }, info) => {
+test('set up a key, see the recovery key once, create My files vault, upload and download, share a public link, leaking nothing', async ({ page, browser }, info) => {
   test.skip(info.project.name !== 'light-1280', 'one account, one vault');
+  test.setTimeout(120000);
   const sent = [];
   page.on('request', r => sent.push({ method: r.method(), url: r.url(), headers: r.headers(), body: r.postDataBuffer() ?? Buffer.alloc(0) }));
   await signIn(page);
@@ -63,6 +64,64 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
   await page.getByRole('button', { name: 'Unlock' }).click();
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+
+  // Public link: made in this browser, opened in a new context with no session.
+  await page.getByRole('button', { name: `Actions for ${name}` }).click();
+  await page.getByRole('menuitem', { name: 'Public link' }).click();
+  const dialog = page.getByRole('dialog', { name: `Public link to ${name}` });
+  await expect(dialog.getByLabel('Expires after (days)')).toHaveValue('7');
+  await expect(dialog.getByLabel('Download limit')).toHaveValue('100');
+  await dialog.getByRole('button', { name: 'Create link' }).click();
+  const linkField = dialog.getByLabel('Public link', { exact: true });
+  await expect(linkField.or(confirm)).toBeVisible({ timeout: 20000 });
+  if (await confirm.isVisible()) {
+    await confirm.getByLabel('Password').fill('BrowserUpdated456!');
+    await confirm.getByRole('button', { name: 'Confirm' }).click();
+  }
+  await expect(linkField).toBeVisible({ timeout: 20000 });
+  const url = await linkField.inputValue();
+  const [, id, key] = url.match(/^http:\/\/127\.0\.0\.1:5394\/s\/#([A-Za-z0-9_-]{22})\.(AGE-SECRET-KEY-PQ-1[0-9A-Z]+)$/) ?? [];
+  expect(key, url).toBeTruthy();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+
+  const guest = await browser.newContext({ acceptDownloads: true });
+  const share = await guest.newPage();
+  const shared = [];
+  share.on('request', r => shared.push({ method: r.method(), url: r.url(), headers: r.headers(), body: r.postDataBuffer() ?? Buffer.alloc(0) }));
+  const doc = await share.goto(url);
+  expect(doc.headers()['x-robots-tag']).toBe('noindex, nofollow');
+  await expect(share.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex, nofollow');
+  await expect(share.getByText(NOTICE)).toBeVisible();
+  expect(await share.evaluate(() => location.href)).toBe('http://127.0.0.1:5394/s/');
+  const [got] = await Promise.all([share.waitForEvent('download'), share.getByRole('button', { name: 'Download' }).click()]);
+  expect(got.suggestedFilename()).toBe(name);
+  expect(Buffer.compare(await readFile(await got.path()), content)).toBe(0);
+  expect(await guest.cookies()).toEqual([]);
+
+  // Revoke under Settings → Files; the share page then refuses.
+  await page.goto('/#/settings/files');
+  const links = page.getByRole('table', { name: 'Public links' });
+  await expect(links.getByText('1 of 100')).toBeVisible({ timeout: 20000 });
+  await links.getByRole('button', { name: 'Revoke' }).click();
+  await page.getByRole('button', { name: 'Revoke link' }).click();
+  await expect(links.getByText('Revoked by you')).toBeVisible();
+  await share.goto('about:blank'); // the same document with a new fragment would not reload
+  await share.goto(url);
+  await expect(share.getByText('This link has expired or was removed.')).toBeVisible();
+  await expect(share.getByRole('button', { name: 'Download' })).toHaveCount(0);
+
+  // The share page sent only the id: Playwright's request URL never includes the fragment, and
+  // nothing in any URL, header or body of either browser carries the key, the name or the bytes.
+  const opened = shared.filter(r => r.url.startsWith('http://127.0.0.1:5394/s/'));
+  expect(opened.length).toBe(2);
+  expect(opened.every(r => r.url === 'http://127.0.0.1:5394/s/')).toBe(true);
+  expect(shared.filter(r => r.url.includes('/api/')).map(r => `${r.method} ${new URL(r.url).pathname}`)).toEqual([
+    `GET /api/public/${id}`, `GET /api/public/${id}/content`, `GET /api/public/${id}`]);
+  for (const r of [...shared, ...sent]) {
+    const seen = [r.url, ...Object.values(r.headers), r.body.toString('latin1')].join('\n');
+    for (const f of [key, key.toLowerCase(), key.slice(-24), encodeURIComponent(key), marker, name, encodeURIComponent(name)]) expect(seen.includes(f), `${r.method} ${r.url} carries a secret`).toBe(false);
+  }
+  await guest.close();
 
   const secrets = [marker, name, PASSPHRASE, recovery];
   const forms = secrets.flatMap(s => [s, encodeURIComponent(s), Buffer.from(s).toString('base64').slice(0, 16)]);

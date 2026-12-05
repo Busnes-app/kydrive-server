@@ -11,7 +11,7 @@ import (
 )
 
 // Public links (docs/PUBLIC-LINKS.md): the owner's browser uploads ciphertext whose key stays
-// in the URL fragment /s/<id>#<key>; anyone with the URL downloads it without an account.
+// in the URL fragment /s/#<id>.<key>; anyone with the URL downloads it without an account.
 
 // publicLimit is each client's anonymous requests per minute on /api/public/{id}.
 const publicLimit = 60
@@ -108,7 +108,7 @@ func (s *Server) publicCreate(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
-	s.writeJSON(w, 201, map[string]any{"link": l, "path": "/s/" + l.ID, "upload": "/api/public-links/" + l.ID + "/upload", "chunk_limit": chunkLimit})
+	s.writeJSON(w, 201, map[string]any{"link": l, "path": "/s/#" + l.ID, "upload": "/api/public-links/" + l.ID + "/upload", "chunk_limit": chunkLimit})
 }
 
 func (s *Server) publicUploadStatus(w http.ResponseWriter, r *http.Request) {

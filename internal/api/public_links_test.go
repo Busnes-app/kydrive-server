@@ -31,7 +31,7 @@ func publicUpload(t *testing.T, srv *api.Server, owner *http.Cookie, body, extra
 		Path   string
 		Upload string
 	}
-	if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &out) != nil || out.Path != "/s/"+out.Link.ID {
+	if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &out) != nil || out.Path != "/s/#"+out.Link.ID {
 		t.Fatalf("create %d %s", created.Code, created.Body.String())
 	}
 	req := httptest.NewRequest("PUT", out.Upload, strings.NewReader(body))

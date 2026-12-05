@@ -108,16 +108,8 @@ type RevisionOpener struct {
 	manifest vault.Revision
 	hash     hash.Hash
 	size     int64
-	in       chan []byte // ciphertext for the decrypting goroutine; nil is the end
-	out      chan opened // its plaintext, each time it needs input or stops
-	running  bool
+	dec      *decryptor
 	err      error
-}
-
-type opened struct {
-	plain []byte
-	err   error
-	done  bool
 }
 
 // BeginOpen verifies in.Manifest exactly as ReadRevision does, except the body it does not
@@ -130,74 +122,7 @@ func (b *Session) BeginOpen(in RevisionRead) (*RevisionOpener, error) {
 	if err != nil {
 		return nil, err
 	}
-	o := &RevisionOpener{manifest: in.Manifest, hash: sha256.New(), in: make(chan []byte), out: make(chan opened, 1), running: true}
-	go o.decrypt(key)
-	if _, err := o.step(); err != nil {
-		return nil, err
-	}
-	return o, nil
-}
-
-// decrypt runs age on the pieces fed through o.in. It hands back plaintext whenever it needs
-// more ciphertext, so each Write returns everything its piece made decryptable.
-func (o *RevisionOpener) decrypt(key age.Identity) {
-	f := &feed{o: o}
-	r, err := age.Decrypt(f, key)
-	if err == nil {
-		buf := make([]byte, 64<<10)
-		for err == nil {
-			var n int
-			n, err = r.Read(buf)
-			f.plain = append(f.plain, buf[:n]...)
-		}
-		if err == io.EOF {
-			err = nil
-		}
-	}
-	o.out <- opened{f.plain, err, true}
-}
-
-type feed struct {
-	o     *RevisionOpener
-	cur   []byte
-	plain []byte
-	eof   bool
-}
-
-var errAbandoned = errors.New("The vault revision was abandoned")
-
-func (f *feed) Read(p []byte) (int, error) {
-	for len(f.cur) == 0 {
-		if f.eof {
-			return 0, io.EOF
-		}
-		f.o.out <- opened{plain: f.plain}
-		f.plain = nil
-		piece, ok := <-f.o.in
-		if !ok {
-			return 0, errAbandoned
-		}
-		f.cur, f.eof = piece, piece == nil
-	}
-	n := copy(p, f.cur)
-	f.cur = f.cur[n:]
-	return n, nil
-}
-
-// step waits for the goroutine to need input or stop.
-func (o *RevisionOpener) step() ([]byte, error) {
-	r := <-o.out
-	if r.done {
-		o.running = false
-		if r.err != nil {
-			o.err = errors.New("The vault revision did not decrypt")
-		}
-	}
-	if o.err != nil {
-		o.Close()
-		return nil, o.err
-	}
-	return r.plain, nil
+	return &RevisionOpener{manifest: in.Manifest, hash: sha256.New(), dec: startDecrypt(key)}, nil
 }
 
 // Write decrypts the next piece of ciphertext and returns the plaintext it completed.
@@ -207,7 +132,7 @@ func (o *RevisionOpener) Write(p []byte) ([]byte, error) {
 	}
 	o.hash.Write(p)
 	o.size += int64(len(p))
-	if o.size > o.manifest.Size || !o.running {
+	if o.size > o.manifest.Size || !o.dec.running {
 		o.err = errors.New("The vault revision is longer than its manifest")
 		o.Close()
 		return nil, o.err
@@ -215,8 +140,16 @@ func (o *RevisionOpener) Write(p []byte) ([]byte, error) {
 	if len(p) == 0 {
 		return nil, nil
 	}
-	o.in <- p
-	return o.step()
+	return o.next(p)
+}
+
+func (o *RevisionOpener) next(p []byte) ([]byte, error) {
+	plain, err := o.dec.next(p)
+	if err != nil {
+		o.err = errors.New("The vault revision did not decrypt")
+		o.Close()
+	}
+	return plain, o.err
 }
 
 // End finishes decryption and returns the last plaintext, only if the whole ciphertext had the
@@ -225,13 +158,9 @@ func (o *RevisionOpener) End() ([]byte, error) {
 	if o.err != nil {
 		return nil, o.err
 	}
-	var last []byte
-	if o.running {
-		o.in <- nil
-		var err error
-		if last, err = o.step(); err != nil {
-			return nil, err
-		}
+	last, err := o.next(nil)
+	if err != nil {
+		return nil, err
 	}
 	if o.size != o.manifest.Size || hex.EncodeToString(o.hash.Sum(nil)) != o.manifest.Digest {
 		o.err = errors.New("The vault revision does not match its signed manifest")
@@ -246,9 +175,103 @@ func (o *RevisionOpener) Close() {
 	if o.err == nil {
 		o.err = errAbandoned
 	}
-	if o.running {
-		o.running = false
-		close(o.in)
-		<-o.out
+	o.dec.stop()
+}
+
+// decryptor runs age.Decrypt in a goroutine fed ciphertext over channels, so a caller (the
+// WebAssembly adapter) gets each piece's plaintext back synchronously and never waits on a
+// JavaScript event. Its plaintext is authenticated chunk by chunk; only a nil error from
+// next(nil) means age verified the whole stream, final chunk included.
+type decryptor struct {
+	in      chan []byte // ciphertext; nil is the end
+	out     chan opened // plaintext, each time age needs input or stops
+	running bool
+}
+
+type opened struct {
+	plain []byte
+	err   error
+	done  bool
+}
+
+var errAbandoned = errors.New("The vault revision was abandoned")
+
+func startDecrypt(key age.Identity) *decryptor {
+	d := &decryptor{in: make(chan []byte), out: make(chan opened, 1), running: true}
+	go d.decrypt(key)
+	<-d.out // age is waiting for the header
+	return d
+}
+
+// decrypt runs age on the pieces fed through d.in. It hands back plaintext whenever it needs
+// more ciphertext, so each piece returns everything it made decryptable.
+func (d *decryptor) decrypt(key age.Identity) {
+	f := &feed{d: d}
+	r, err := age.Decrypt(f, key)
+	if err == nil {
+		buf := make([]byte, 64<<10)
+		for err == nil {
+			var n int
+			n, err = r.Read(buf)
+			f.plain = append(f.plain, buf[:n]...)
+		}
+		if err == io.EOF {
+			err = nil
+		}
+	}
+	d.out <- opened{f.plain, err, true}
+}
+
+type feed struct {
+	d     *decryptor
+	cur   []byte
+	plain []byte
+	eof   bool
+}
+
+func (f *feed) Read(p []byte) (int, error) {
+	for len(f.cur) == 0 {
+		if f.eof {
+			return 0, io.EOF
+		}
+		f.d.out <- opened{plain: f.plain}
+		f.plain = nil
+		piece, ok := <-f.d.in
+		if !ok {
+			return 0, errAbandoned
+		}
+		f.cur, f.eof = piece, piece == nil
+	}
+	n := copy(p, f.cur)
+	f.cur = f.cur[n:]
+	return n, nil
+}
+
+// next feeds one piece (nil ends the stream) and returns the plaintext it completed. Ending
+// fails unless age authenticated every chunk; ciphertext after age stopped is an error.
+func (d *decryptor) next(p []byte) ([]byte, error) {
+	if !d.running {
+		if p == nil {
+			return nil, nil // age already reached a clean end
+		}
+		return nil, errors.New("ciphertext after the end of the stream")
+	}
+	d.in <- p
+	r := <-d.out
+	if r.done {
+		d.running = false
+	}
+	if r.err == nil && p == nil && !r.done {
+		r.err = errors.New("the stream did not end")
+	}
+	return r.plain, r.err
+}
+
+// stop abandons decryption and ends the goroutine.
+func (d *decryptor) stop() {
+	if d.running {
+		d.running = false
+		close(d.in)
+		<-d.out
 	}
 }

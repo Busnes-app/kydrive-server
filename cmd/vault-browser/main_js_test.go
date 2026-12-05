@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"syscall/js"
 	"testing"
 	"time"
@@ -241,5 +242,88 @@ func TestBrowserVaultActions(t *testing.T) {
 	}
 	if b2.identity.PublicKey().Fingerprint() != pin.Fingerprint {
 		t.Fatal("restored a different identity")
+	}
+}
+
+// Public links work on a page with no account and no vault: the share page has neither.
+func TestBrowserLinkActions(t *testing.T) {
+	b := &browser{}
+	register(b)
+	body := bytes.Repeat([]byte("public link body "), 20000)
+	var begun struct {
+		Handle int
+		Key    string
+	}
+	must(t, "linkSealBegin", map[string]string{"Name": "report.pdf"}, &begun)
+	if begun.Handle < 1 || !strings.HasPrefix(begun.Key, "AGE-SECRET-KEY-PQ-1") {
+		t.Fatalf("linkSealBegin gave %+v", begun)
+	}
+	// A link handle takes no revision bytes, and the other way round.
+	if _, e := transfer("sealWrite", begun.Handle, []byte("x")); e == "" {
+		t.Fatal("sealWrite took a link handle")
+	}
+	must(t, "linkSealBegin", map[string]string{"Name": "report.pdf"}, &begun)
+	var ciphertext []byte
+	for i := 0; i < len(body); i += 50000 {
+		out, e := transfer("linkSealWrite", begun.Handle, body[i:min(i+50000, len(body))])
+		if e != "" {
+			t.Fatal(e)
+		}
+		ciphertext = append(ciphertext, out...)
+	}
+	var sealed struct{ Tail []byte }
+	must(t, "linkSealEnd", map[string]int{"Handle": begun.Handle}, &sealed)
+	ciphertext = append(ciphertext, sealed.Tail...)
+	if bytes.Contains(ciphertext, []byte(begun.Key)) || bytes.Contains(ciphertext, []byte("report.pdf")) || bytes.Contains(ciphertext, body[:64]) {
+		t.Fatal("the ciphertext carries the key, the name or the plaintext")
+	}
+
+	open := func(key string, ct []byte) (string, []byte, string) {
+		var h int
+		if e := call(t, "linkOpenBegin", map[string]string{"Key": key}, &h); e != "" {
+			return "", nil, e
+		}
+		var plain []byte
+		for i := 0; i < len(ct); i += 70000 {
+			out, e := transfer("linkOpenWrite", h, ct[i:min(i+70000, len(ct))])
+			if e != "" {
+				return "", nil, e
+			}
+			plain = append(plain, out...)
+		}
+		var end struct {
+			Name string
+			Tail []byte
+		}
+		if e := call(t, "linkOpenEnd", map[string]int{"Handle": h}, &end); e != "" {
+			return "", nil, e
+		}
+		return end.Name, append(plain, end.Tail...), ""
+	}
+	name, plain, e := open(begun.Key, ciphertext)
+	if e != "" || name != "report.pdf" || !bytes.Equal(plain, body) {
+		t.Fatalf("opened %q, %d bytes: %s", name, len(plain), e)
+	}
+	var otherKey struct{ Key string }
+	must(t, "linkSealBegin", map[string]string{"Name": "x"}, &otherKey)
+	if _, _, e := open(otherKey.Key, ciphertext); e == "" {
+		t.Fatal("a wrong key opened the link")
+	}
+	if _, _, e := open(begun.Key, ciphertext[:len(ciphertext)-100]); e == "" {
+		t.Fatal("a truncated link opened")
+	}
+	if e := call(t, "linkSealBegin", map[string]string{"Name": "a/b"}, nil); e == "" {
+		t.Fatal("an invalid name was sealed")
+	}
+	if e := call(t, "linkOpenBegin", map[string]string{"Key": "nope"}, nil); e == "" {
+		t.Fatal("an invalid key was accepted")
+	}
+	// Failed or ended streams freed their handles; the abandoned ones still count to the cap.
+	b.closeStreams()
+	for i := 1; i <= maxStreams; i++ {
+		must(t, "linkOpenBegin", map[string]string{"Key": begun.Key}, nil)
+	}
+	if e := call(t, "linkSealBegin", map[string]string{"Name": "n"}, nil); e == "" {
+		t.Fatal("more than maxStreams handles")
 	}
 }
