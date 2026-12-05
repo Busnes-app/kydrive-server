@@ -246,15 +246,27 @@ func TestUpgradeBlobsKeepsUnreadableBlobQueued(t *testing.T) {
 }
 
 // The rate caps throughput: at 1 byte per second the run stops in its first pause when cancelled.
+// It is cancelled once the first rewrite left the queue, so a slow (race) build cannot cancel it
+// earlier.
 func TestUpgradeBlobsThrottles(t *testing.T) {
 	d, w, root := managerFixture(t)
 	_, blobs := kyb1Files(t, d, w, root)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	start := time.Now()
+	cancelled := make(chan time.Time, 1)
+	go func() {
+		defer cancel()
+		for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			var left int
+			if drive.DB(d).QueryRow(`SELECT COUNT(*) FROM drive_blob_kyb1`).Scan(&left) == nil && left < len(blobs) {
+				break
+			}
+		}
+		cancelled <- time.Now()
+	}()
 	n, err := d.UpgradeBlobs(ctx, root, testKey, 1)
-	if !errors.Is(err, context.DeadlineExceeded) || n != 1 || time.Since(start) > 5*time.Second {
-		t.Fatalf("throttled run: %d %v after %v", n, err, time.Since(start))
+	if stopped := time.Since(<-cancelled); !errors.Is(err, context.Canceled) || n != 1 || stopped > 5*time.Second {
+		t.Fatalf("throttled run: %d %v, %v after the cancel", n, err, stopped)
 	}
 	if left := count(t, d, `SELECT COUNT(*) FROM drive_blob_kyb1`); left != len(blobs)-1 {
 		t.Fatalf("%d queued after one blob", left)

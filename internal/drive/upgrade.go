@@ -40,14 +40,15 @@ func (s *Store) UpgradeBlobs(ctx context.Context, root string, key []byte, rate 
 			after = id
 			start := time.Now()
 			size, rewrote, err := s.upgradeBlob(ctx, root, key, id)
+			if err == nil && rewrote { // counted even when cancelled just after it committed
+				done++
+			}
 			if ctx.Err() != nil {
 				return done, ctx.Err()
 			}
 			if err != nil {
 				failed++
 				log.Printf("blob format: %s: %v", id, err)
-			} else if rewrote {
-				done++
 			}
 			if time.Since(last) > 5*time.Minute {
 				last = time.Now()
