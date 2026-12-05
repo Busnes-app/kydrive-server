@@ -30,7 +30,7 @@ Interface and behaviour changes, newest first.
   100 downloads, 20 GB of anonymous downloads per account per UTC month, My files quota or the
   org pool, and on a hosted install nothing until 7 days after the org's first payment (none
   until KyIdentity publishes it). Staff routes take links down and record copyright strikes
-  (three in twelve months closes the account) with counter-notice restore. Drive schema 46 on
+  (three in twelve months closes the account) with counter-notice restore. Drive schema 47 on
   SQLite and PostgreSQL. Contract: `docs/PUBLIC-LINKS.md`. The browser page comes separately.
 
 - Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
