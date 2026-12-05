@@ -15,6 +15,14 @@ Interface and behaviour changes, newest first.
   workspace is always recoverable; purging it removes its vault. `KYDRIVE_KEY_STEWARD` accepts
   only unset or `off`: any other value refuses startup, because the Enterprise Key Steward is
   not built. Without the new settings nothing changes.
+- **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
+  vault ciphertext (whole-drive E2E), so it answers 403
+  `{"error":"This service stores only end-to-end encrypted files. Use the KyDrive app.","code":"e2e_only"}`
+  to workspace uploads, every upload-session route, blank whiteboards, file downloads and guest
+  links (listing, creating and the public view, download and upload routes), for every
+  credential, before authentication, reading the body or touching storage. Vault routes are
+  unchanged; KyPost's save-to-drive and the personal export are not refused yet.
+  Single-tenant installs are unchanged.
 
 - Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
 

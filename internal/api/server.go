@@ -80,6 +80,9 @@ type Server struct {
 	pinProbeRoots    *x509.CertPool
 	pinProbeMu       sync.Mutex
 	pinProbeFailedAt time.Time
+	// plaintextForTest lets in-package tests reach hosted plaintext routes (hosted_plaintext.go).
+	// Only export_test.go sets it (TestPlaintextRoutesAreGuarded).
+	plaintextForTest atomic.Bool
 }
 
 // detachedCounter is a WaitGroup that tolerates a registration arriving while the wait is

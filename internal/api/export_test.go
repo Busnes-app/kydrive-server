@@ -102,3 +102,7 @@ func SetWitnessTimeoutForTest(d time.Duration) func() {
 	witnessClient.Timeout = d
 	return func() { witnessClient.Timeout = old }
 }
+
+// SetHostedPlaintextForTest lets a multi-tenant test reach the plaintext routes hosted
+// refuses (hosted_plaintext.go), to exercise the storage paths they share with vaults.
+func SetHostedPlaintextForTest(s *Server, on bool) { s.plaintextForTest.Store(on) }

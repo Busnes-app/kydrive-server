@@ -299,6 +299,7 @@ func TestStorageReportsSurviveABadOrg(t *testing.T) {
 // 413. A genuinely full org still fails immediately with 413 without waiting.
 func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
 	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	ctx := context.Background()
 	ws := m.ids["org-a"]["workspace"]
 	upload := func(name, payload string) *httptest.ResponseRecorder {
@@ -407,6 +408,7 @@ func TestUploadDuringSlowStorageGrant(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			m, f := multiSSOWith(t, setupEmptyMultiServer(t))
+			api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 			f.org = "00000000-0000-4000-8000-00000000000a"
 			recordOrgs(t, m.st.Drive(), m.db, f.org)
 			login := ssoLogin(t, m.srv, f, "member", "login")
@@ -497,6 +499,7 @@ func TestUploadDuringSlowStorageGrant(t *testing.T) {
 
 func TestHostedResumableUploadReservesQuota(t *testing.T) {
 	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	ws := m.ids["org-a"]["workspace"]
 	const payload = "data"
 	const sessions = "/api/drive/upload-sessions/"

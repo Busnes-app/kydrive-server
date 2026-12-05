@@ -1,0 +1,313 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+)
+
+// plaintextIDs names the items the plaintext routes act on.
+type plaintextIDs struct{ ws, folder, file, revision, sid, cancel, guest, drop string }
+
+type plaintextRoute struct {
+	method, path, body string
+	headers            []string
+}
+
+// plaintextRoutes is every route hosted refuses (hosted_plaintext.go), with a body that would
+// succeed in single mode. TestPlaintextRoutesAreGuarded keeps it in step with the source.
+func plaintextRoutes(id plaintextIDs) []plaintextRoute {
+	ws := "/api/drive/workspaces/" + id.ws
+	return []plaintextRoute{
+		{"POST", ws + "/uploads?name=new.txt&revision=0", "contents", nil},
+		{"POST", ws + "/uploads?name=shared.txt&parent=" + id.folder + "&revision=0", "contents", nil},
+		{"POST", ws + "/uploads?name=plan.txt&file=" + id.file + "&revision=" + id.revision, "contents", nil},
+		{"POST", ws + "/upload-sessions", `{"name":"later.txt","size":4}`, nil},
+		{"GET", "/api/drive/upload-sessions/" + id.sid, "", nil},
+		{"PUT", "/api/drive/upload-sessions/" + id.sid, "abcd", []string{"Content-Range", "bytes 0-3/4"}},
+		{"POST", "/api/drive/upload-sessions/" + id.sid + "/complete", "", nil},
+		{"DELETE", "/api/drive/upload-sessions/" + id.cancel, "", nil},
+		{"POST", ws + "/documents", `{"name":"board","kind":"whiteboard"}`, nil},
+		{"GET", "/api/drive/files/" + id.file + "/download", "", nil},
+		{"POST", "/api/drive/files/" + id.file + "/guest-links", `{"days":1}`, nil},
+		{"GET", "/api/drive/files/" + id.file + "/guest-links", "", nil},
+		{"POST", "/api/drive/folders/" + id.folder + "/guest-links", `{"days":1}`, nil},
+		{"GET", "/api/drive/folders/" + id.folder + "/guest-links", "", nil},
+		{"POST", "/api/public/links/view", `{"token":"` + id.guest + `"}`, nil},
+		{"POST", "/api/public/links/download", url.Values{"token": {id.guest}, "file": {id.file}}.Encode(), []string{"Content-Type", "application/x-www-form-urlencoded"}},
+		{"POST", "/api/public/links/upload?name=dropped.txt", "dropped", []string{"X-Link-Token", id.drop}},
+	}
+}
+
+// readSpy records whether a handler read the request body.
+type readSpy struct {
+	io.Reader
+	read bool
+}
+
+func (r *readSpy) Read(p []byte) (int, error) { r.read = true; return r.Reader.Read(p) }
+
+// callPlaintext sends rt with one credential and reports whether the body was read.
+func callPlaintext(srv *api.Server, rt plaintextRoute, cookie *http.Cookie, bearer string) (*httptest.ResponseRecorder, bool) {
+	req := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
+	for i := 0; i+1 < len(rt.headers); i += 2 {
+		req.Header.Set(rt.headers[i], rt.headers[i+1])
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+		api.SignCSRFForTest(srv, req)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		signIfDevice(req, []byte(rt.body))
+	}
+	spy := &readSpy{Reader: strings.NewReader(rt.body)}
+	req.Body = io.NopCloser(spy)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	return w, spy.read
+}
+
+// storedState renders every content row and stored object, so a test can tell nothing changed.
+func storedState(t *testing.T, query func(string) *strings.Builder, dataDir string) string {
+	t.Helper()
+	var b strings.Builder
+	for _, q := range []string{
+		`SELECT id||workspace||parent||name||revision||trashed FROM drive_files ORDER BY id`,
+		`SELECT file_id||revision||blob||digest FROM drive_versions ORDER BY file_id,revision`,
+		`SELECT id||received||completing FROM drive_upload_sessions ORDER BY id`,
+		`SELECT session||start||path||size FROM drive_upload_segments ORDER BY session,start`,
+		`SELECT id||revoked FROM drive_links ORDER BY id`,
+	} {
+		b.WriteString(query(q).String())
+	}
+	for _, sub := range []string{"blobs", "staging"} {
+		_ = filepath.WalkDir(filepath.Join(dataDir, sub), func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				info, _ := d.Info()
+				b.WriteString(p + " " + info.ModTime().String() + "\n")
+			}
+			return nil
+		})
+	}
+	return b.String()
+}
+
+// Hosted stores only end-to-end encrypted vault ciphertext (whole-drive E2E): every plaintext
+// upload, upload session, blank whiteboard, download and guest route answers 403 e2e_only to
+// every credential, before authentication, the body or storage, and stores nothing.
+func TestHostedRefusesPlaintext(t *testing.T) {
+	m := setupMultiServer(t)
+	ctx, d, ids := context.Background(), m.st.Drive(), m.ids["org-a"]
+	if _, err := m.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('drive_guest_links','on',CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	_, guest, err := d.CreateGuestLink(ctx, "a1", "file", ids["file"], time.Now().Add(time.Hour).Unix(), "", false, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, drop, err := d.CreateGuestLink(ctx, "a1", "folder", ids["folder"], time.Now().Add(time.Hour).Unix(), "", true, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := strings.Repeat("5", 64)
+	if _, err := d.CreateServiceToken(ctx, "a1", ids["workspace"], "robot", "editor", service); err != nil {
+		t.Fatal(err)
+	}
+	device := linkDevice(t, m.srv, m.session["a1"])
+	// Real upload sessions, so a request that reached its handler would change one.
+	session := func(name string) string {
+		u, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: name, Size: 4}, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.ID
+	}
+	routes := plaintextRoutes(plaintextIDs{ws: ids["workspace"], folder: ids["folder"], file: ids["file"], revision: "1", sid: session("a.txt"), cancel: session("b.txt"), guest: guest, drop: drop})
+	query := func(q string) *strings.Builder {
+		var b strings.Builder
+		rows, err := m.db.Query(q)
+		if err != nil {
+			t.Fatal(q, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			b.WriteString(s + "\n")
+		}
+		return &b
+	}
+	before := storedState(t, query, m.cfg.Database.DataDir)
+	credentials := []struct {
+		name   string
+		cookie *http.Cookie
+		bearer string
+	}{{"anonymous", nil, ""}, {"session", m.session["a1"], ""}, {"staff session", m.session["staff"], ""}, {"device", nil, device}, {"service token", nil, service}}
+	want := `{"code":"e2e_only","error":"This service stores only end-to-end encrypted files. Use the KyDrive app."}`
+	for _, rt := range routes {
+		for _, c := range credentials {
+			got, read := callPlaintext(m.srv, rt, c.cookie, c.bearer)
+			if got.Code != http.StatusForbidden || strings.TrimSpace(got.Body.String()) != want {
+				t.Errorf("%s %s as %s: %d %s, want 403 e2e_only", rt.method, rt.path, c.name, got.Code, got.Body.String())
+			}
+			if read {
+				t.Errorf("%s %s as %s: the body was read before the refusal", rt.method, rt.path, c.name)
+			}
+		}
+	}
+	if after := storedState(t, query, m.cfg.Database.DataDir); after != before {
+		t.Errorf("hosted stored something:\n%s\nbecame\n%s", before, after)
+	}
+	// The same calls reach their handlers once the guard is lifted, so the refusals above were
+	// the guard's and not some later check's.
+	api.SetHostedPlaintextForTest(m.srv, true)
+	if got, _ := callPlaintext(m.srv, routes[9], m.session["a1"], ""); got.Code != http.StatusOK || got.Body.String() != "secret plan of org-a" {
+		t.Fatalf("download without the guard: %d %s", got.Code, got.Body.String())
+	}
+}
+
+// Single-tenant and self-hosted drives keep every plaintext route: the same calls succeed.
+func TestSingleTenantKeepsPlaintext(t *testing.T) {
+	srv, st, _ := setupTestServer(t)
+	ctx, d := context.Background(), st.Drive()
+	admin := loginAs(t, srv, st, "plainadmin", "admin")
+	owner := loginAs(t, srv, st, "plainowner", "user")
+	if got := send(t, srv, "PUT", "/api/drive/guest-links-policy", `{"enabled":true,"max_days":30}`, admin, ""); got.Code != 200 {
+		t.Fatalf("guest policy: %d %s", got.Code, got.Body.String())
+	}
+	var ws struct{ ID string }
+	if got := send(t, srv, "POST", "/api/drive/personal-workspace", "", owner, ""); got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &ws) != nil {
+		t.Fatalf("personal workspace: %d %s", got.Code, got.Body.String())
+	}
+	folder, err := d.AddFolder(ctx, "usr_plainowner", ws.ID, "", "Plans")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct{ ID string }
+	if got := send(t, srv, "POST", "/api/drive/workspaces/"+ws.ID+"/uploads?name=plan.txt&revision=0", "plain plan", owner, ""); got.Code != 201 || json.Unmarshal(got.Body.Bytes(), &file) != nil {
+		t.Fatalf("seed upload: %d %s", got.Code, got.Body.String())
+	}
+	_, guest, err := d.CreateGuestLink(ctx, "usr_plainowner", "file", file.ID, time.Now().Add(time.Hour).Unix(), "", false, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, drop, err := d.CreateGuestLink(ctx, "usr_plainowner", "folder", folder.ID, time.Now().Add(time.Hour).Unix(), "", true, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := func(name string) string {
+		u, err := d.StartUpload(ctx, "usr_plainowner", drive.UploadSession{Workspace: ws.ID, Name: name, Size: 4}, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.ID
+	}
+	for _, rt := range plaintextRoutes(plaintextIDs{ws: ws.ID, folder: folder.ID, file: file.ID, revision: "1", sid: session("a.txt"), cancel: session("b.txt"), guest: guest, drop: drop}) {
+		got, _ := callPlaintext(srv, rt, owner, "")
+		if got.Code >= 300 || strings.Contains(got.Body.String(), "e2e_only") {
+			t.Errorf("%s %s: %d %s", rt.method, rt.path, got.Code, got.Body.String())
+		}
+	}
+}
+
+// guardedRoute is a route registration line; plaintextMarker names what stores or serves file
+// bytes. Vault routes carry ciphertext; KyPost's save-to-drive is not covered yet.
+var (
+	guardedRoute    = regexp.MustCompile(`HandleFunc\("([A-Z]+) ([^"]*)"(\+kind\+"([^"]*)")?`)
+	plaintextMarker = regexp.MustCompile(`upload|download|/documents"|guest-links"|/api/public/`)
+	plaintextExempt = regexp.MustCompile(`/api/vault|/api/suite/kypost/`)
+)
+
+// Every route registration that names an upload, download, document, guest link or public
+// route is wrapped in s.plaintext, and the wrapped routes are exactly plaintextRoutes. Only
+// export_test.go may lift the guard.
+func TestPlaintextRoutesAreGuarded(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var guarded []string
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(f, "_test.go") {
+			if f != "export_test.go" && f != "hosted_plaintext_test.go" && bytes.Contains(src, []byte("plaintextForTest")) {
+				t.Errorf("%s touches plaintextForTest", f)
+			}
+			continue
+		}
+		if f != "hosted_plaintext.go" && f != "server.go" && bytes.Contains(src, []byte("plaintextForTest")) {
+			t.Errorf("%s touches plaintextForTest", f)
+		}
+		for _, line := range strings.Split(string(src), "\n") {
+			m := guardedRoute.FindStringSubmatch(line)
+			if m == nil || !plaintextMarker.MatchString(line) || plaintextExempt.MatchString(line) {
+				continue
+			}
+			if !strings.Contains(line, ", s.plaintext(") {
+				t.Errorf("%s: plaintext route without s.plaintext: %s", f, strings.TrimSpace(line))
+				continue
+			}
+			for _, kind := range []string{"files", "folders"} {
+				route := m[1] + " " + m[2]
+				if m[3] != "" {
+					route += kind + m[4]
+				} else if kind == "folders" {
+					break
+				}
+				guarded = append(guarded, route)
+			}
+		}
+	}
+	var listed []string
+	param := regexp.MustCompile(`/(workspaces|files|folders|upload-sessions)/[^/?]+`)
+	for _, rt := range plaintextRoutes(plaintextIDs{ws: "x", folder: "x", file: "x", sid: "x", cancel: "x"}) {
+		p, _, _ := strings.Cut(rt.path, "?")
+		p = param.ReplaceAllStringFunc(p, func(s string) string {
+			if strings.HasPrefix(s, "/upload-sessions/") {
+				return "/upload-sessions/{sid}"
+			}
+			return s[:strings.LastIndex(s, "/")] + "/{id}"
+		})
+		listed = append(listed, rt.method+" "+p)
+	}
+	sort.Strings(guarded)
+	listed = compact(listed)
+	if strings.Join(guarded, "\n") != strings.Join(listed, "\n") {
+		t.Errorf("guarded routes:\n%s\nplaintextRoutes covers:\n%s", strings.Join(guarded, "\n"), strings.Join(listed, "\n"))
+	}
+	if len(guarded) < 15 {
+		t.Fatalf("found only %d guarded routes; the scan is broken", len(guarded))
+	}
+}
+
+func compact(s []string) []string {
+	sort.Strings(s)
+	out := s[:0]
+	for i, v := range s {
+		if i == 0 || v != s[i-1] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
