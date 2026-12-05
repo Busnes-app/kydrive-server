@@ -10,6 +10,9 @@ Interface and behaviour changes, newest first.
   the single-tenant and local-account commands (`apply-setup`, `init-admin`,
   `rename-local-admin`, `set-directory-role`, `bulk-init`, `migrate-postgres`). Release images
   refuse a binary built with it. Release and end-to-end test builds are unchanged.
+- **Hosted refuses KyPost save-to-drive.** A multi-tenant drive answers 403 `e2e_only` to
+  KyPost's upload-ticket request and to uploads through a ticket, even one issued earlier, until
+  KyPost encrypts attachments into a drop box. Single-tenant installs are unchanged.
 
 - **Hosted refuses plaintext files.** A multi-tenant drive stores only end-to-end encrypted
   vault ciphertext (whole-drive E2E), so it answers 403
@@ -17,7 +20,7 @@ Interface and behaviour changes, newest first.
   to workspace uploads, every upload-session route, blank whiteboards, file downloads and guest
   links (listing, creating and the public view, download and upload routes), for every
   credential, before authentication, reading the body or touching storage. Vault routes are
-  unchanged; KyPost's save-to-drive and the personal export are not refused yet.
+  unchanged; the personal export is not refused yet.
   Single-tenant installs are unchanged.
 
 - Add bounded Go fuzz checks for cell names and trusted-proxy configuration, including canonical round-trips and retained failure inputs in CI. Runtime behavior is unchanged.
