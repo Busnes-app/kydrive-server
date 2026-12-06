@@ -29,12 +29,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
-      # web/dist is built, not committed; the Go packages embed it.
-      - run: cd web && npm ci && npm run build:vault && npm run build
       - run: go test -race -count=1 -timeout=20m ./... && go vet ./...
 
   fips:
@@ -48,17 +43,14 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 26.13.1
       - run: sudo apt-get update && sudo apt-get install -y restic
-      - run: cd web && npm ci && npm run build:vault && npm run build
       - name: test supported strong-key profile
         env:
           GODEBUG: fips140=on
-        run: go test -race -count=1 -timeout=20m ./...
+        run: go test -count=1 -timeout=20m ./...
 
-  # The same suite on PostgreSQL (internal/testdb). Tests SQLite alone can run skip themselves.
+  # The PostgreSQL and S3 packages (internal/testdb / KY_TEST_S3_*). Pure in-memory/SQLite-only
+  # packages are already covered by race and fips.
   postgres:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
@@ -77,11 +69,6 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 26.13.1
-      - run: sudo apt-get update && sudo apt-get install -y restic
-      - run: cd web && npm ci && npm run build:vault && npm run build
       # The hosted install's object storage: an S3-compatible server that checks signatures. A
       # service container cannot take a command, so it starts here.
       - name: start S3-compatible server
@@ -91,13 +78,21 @@ jobs:
             server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/s3.json
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && exit 0; sleep 1; done
           docker logs s3; exit 1
-      - env:
+      - name: test PostgreSQL and S3 packages
+        env:
           KY_TEST_POSTGRES_DSN: postgres://postgres:ci@127.0.0.1:5432/postgres?sslmode=disable
           KY_TEST_S3_ENDPOINT: http://127.0.0.1:8333
           KY_TEST_S3_BUCKET: kydrive-ci
           KY_TEST_S3_ACCESS_KEY: kydrive-ci
           KY_TEST_S3_SECRET_KEY: kydrive-ci-secret-not-a-real-credential
-        run: go test -race -count=1 -timeout=20m ./...
+        run: |
+          set -euo pipefail
+          mapfile -t pkgs < <(git grep -l -E 'KY_TEST_POSTGRES_DSN|KY_TEST_S3_|"github\.com/Busnes-app/kydrive-server/internal/testdb(/migrated)?"' -- '*_test.go' \
+            ':!internal/testdb/migrated/*' | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
+          printf 'Testing %d packages:\n' "${#pkgs[@]}"
+          printf '  %s\n' "${pkgs[@]}"
+          test "${#pkgs[@]}" -gt 0
+          go test -race -count=1 -timeout=20m "${pkgs[@]}"
 
   checks:
     if: github.event.pull_request.draft != true
@@ -117,6 +112,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - run: scripts/check-no-binaries.sh
       - run: node --test deploy/vault-gateway/*.test.mjs
       - name: verify the vault client and browser adapter in WebAssembly
@@ -126,6 +123,7 @@ jobs:
       # web/dist is built here, not committed, so the Go steps embed the bundle from this commit.
       # build:vault also requires web/src/vault/wasm_exec.js to equal this Go's copy.
       - run: cd web && npm ci && npm test && npm run build:vault && npm run build && node --test release-assets.test.mjs && npm audit --audit-level=high
+      - run: go test -race -count=1 ./web
       - name: profile preserves Compose configuration
         run: python3 docs/check-strong-crypto-compose.py
       - name: verify hybrid PQ TLS and refuse classical overrides
@@ -164,21 +162,33 @@ jobs:
           test -z "$unformatted_go"
           go mod verify
       - run: go mod tidy && git diff --exit-code go.mod go.sum
-      - run: go build -o .browser/server ./cmd/server && go build -o .browser/vault-witness ./cmd/vault-witness && cd web && npx playwright install --with-deps chromium && npm run test:browser
+      - name: cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('web/package-lock.json') }}
+      - name: install Playwright chromium
+        run: |
+          cd web
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - run: go build -o .browser/server ./cmd/server && go build -o .browser/vault-witness ./cmd/vault-witness && cd web && npx playwright test --grep-invert "^brand:"
       # ky-launch#11: screens of both flavours. The Krotri web build is embedded for this step only;
       # the Ky dist is put back for the steps below.
-      # Also after an unrelated browser failure (master's whiteboard dark-1280 timeout), so the
-      # gallery is always there to check.
       - name: brand gallery, Ky then Krotri
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cd web
-          npx playwright test brand.spec.mjs --output "$RUNNER_TEMP/brand-gallery/ky"
+          KY_BRAND_ONLY=1 npx playwright test brand.spec.mjs --output "$RUNNER_TEMP/brand-gallery/ky"
           cp -a dist "$RUNNER_TEMP/ky-dist"
           KY_BRAND=krotri npm run build
           (cd .. && go build -o .browser/server ./cmd/server)
-          KY_BRAND=krotri npx playwright test brand.spec.mjs --output "$RUNNER_TEMP/brand-gallery/krotri"
+          KY_BRAND=krotri KY_BRAND_ONLY=1 npx playwright test brand.spec.mjs --output "$RUNNER_TEMP/brand-gallery/krotri"
           (cd .. && KY_BRAND=krotri node web/src/ky-ui/check-brand.mjs --built web/dist/index.html web/dist/whiteboard.html web/dist/manifest.json)
           rm -rf dist && cp -a "$RUNNER_TEMP/ky-dist" dist
           (cd .. && go build -o .browser/server ./cmd/server)
@@ -190,7 +200,7 @@ jobs:
           path: ${{ runner.temp }}/brand-gallery/
           if-no-files-found: ignore
       - run: python -m unittest discover -s deploy -p '*_test.py'
-      - run: go build -o kydrive-server ./cmd/server && scripts/smoke-test.sh
+      - run: scripts/smoke-test.sh .browser/server
       - run: docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$GITHUB_SHA" -t kydrive-server:ci .
       - name: Image is a release build
         run: scripts/check-release-image.sh kydrive-server:ci

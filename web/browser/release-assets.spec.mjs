@@ -5,6 +5,10 @@ import { expect, test } from '@playwright/test';
 
 const sri = bytes => `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
 
+test.beforeEach(({}, info) => {
+  test.skip(info.project.name !== 'light-1280', 'manifest, SRI and CSP do not vary by theme or viewport');
+});
+
 test('the embedded server serves every manifest byte and enforces SRI on the entries', async ({ page, request }) => {
   const manifest = JSON.parse(execFileSync(process.execPath, [
     'release-assets.mjs', 'manifest', '0.0.0', 'stable', '2', '1', 'a'.repeat(40), '2026-12-02T12:00:00Z',
