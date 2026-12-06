@@ -14,6 +14,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   the database's counter. `OpenWitness` refuses a database
   behind the marker, without a marker or without the counter; only `RestoreWitness` accepts
   one, and `InitializeWitness` refuses an existing marker.
+- `RestoreWitness` never lowers the marker (`max(counter, marker) + 1` to both) and stamps
+  `restored_ms` when heads may have been lost. `Checkpoint.RestoredMS` is signed and omitted
+  when 0, so an unrestored witness signs the bytes it always did.
 - Accept only age `mlkem768x25519` hybrid recipients (`ValidRecipient`). Post-quantum marketing
   claims rest on it (`docs/superpowers/specs/2026-11-28-kydrive-pq-status.md`).
 - Browser WebAssembly builds the wire verification code. The SQLite witness is native-only.
