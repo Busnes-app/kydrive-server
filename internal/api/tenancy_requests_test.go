@@ -36,7 +36,6 @@ func requireStatus(t *testing.T, w *httptest.ResponseRecorder, status int) {
 // Exercise valid, typed IDs in bodies, queries and compound paths. Keep A's
 // authorized source or destination fixed when the other operand belongs to B.
 func TestCrossOrgDriveRequests(t *testing.T) {
-	t.Parallel()
 	m := setupMultiServer(t)
 	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	a, b := m.ids["org-a"], m.ids["org-b"]

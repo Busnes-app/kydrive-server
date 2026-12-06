@@ -32,7 +32,6 @@ func twoReplicas(t *testing.T) (*multiAPI, *api.Server) {
 
 // Per-IP and per-account sign-in windows count every replica's attempts.
 func TestReplicasShareSignInWindows(t *testing.T) {
-	t.Parallel()
 	m, b := twoReplicas(t)
 	replicas := []*api.Server{m.srv, b}
 	for i := 1; i <= 20; i++ {
@@ -65,7 +64,6 @@ func TestReplicasShareSignInWindows(t *testing.T) {
 
 // A CAPTCHA solution spent on one replica is spent on all of them.
 func TestReplicasSpendACaptchaOnce(t *testing.T) {
-	t.Parallel()
 	m, b := twoReplicas(t)
 	m.cfg.Captcha.Provider, m.cfg.Captcha.DifficultyPoW = "pow", 2000
 	token := solvePoW(t, m.srv)
@@ -114,7 +112,6 @@ func TestReplicasShareKyPostReplays(t *testing.T) {
 
 // When the shared state cannot answer, a limit refuses: it never falls back to a fresh window.
 func TestSharedStateFailureRefuses(t *testing.T) {
-	t.Parallel()
 	m, _ := twoReplicas(t)
 	if _, err := m.db.Exec(`DROP TABLE shared_windows`); err != nil {
 		t.Fatal(err)

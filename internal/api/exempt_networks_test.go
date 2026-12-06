@@ -111,7 +111,6 @@ func setupExemptServer(t *testing.T, exempt, trustedProxies string) (*api.Server
 
 // An allowlisted office goes past the per-client sign-in window; everyone else keeps it.
 func TestExemptNetworkSkipsThePerIPLoginLimit(t *testing.T) {
-	t.Parallel()
 	srv, _, _ := setupExemptServer(t, officeRange, "")
 
 	for i := 1; i <= 60; i++ {
@@ -132,7 +131,6 @@ func TestExemptNetworkSkipsThePerIPLoginLimit(t *testing.T) {
 // The exemption covers the per-IP window only: ten wrong guesses at one account from the
 // office still close that account's window there, and the right password is then refused.
 func TestExemptNetworkKeepsThePerAccountLoginWindow(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupExemptServer(t, officeRange, "")
 	createLocalUser(t, st, "carol", "SuperSecretPass123!")
 	try := func(pass string) int {
@@ -150,7 +148,6 @@ func TestExemptNetworkKeepsThePerAccountLoginWindow(t *testing.T) {
 
 // With no trusted proxy, X-Forwarded-For is the caller's own claim and buys no exemption.
 func TestForgedForwardedForCannotClaimAnExemptNetwork(t *testing.T) {
-	t.Parallel()
 	srv, _, _ := setupExemptServer(t, officeRange, "")
 
 	for i := 1; i <= 20; i++ {
@@ -164,7 +161,6 @@ func TestForgedForwardedForCannotClaimAnExemptNetwork(t *testing.T) {
 // Behind a trusted proxy the forwarded client is the one matched, and a client that
 // prepends an office address to the chain is matched on the entry the proxy appended.
 func TestExemptNetworkMatchesTheClientATrustedProxyReports(t *testing.T) {
-	t.Parallel()
 	srv, _, _ := setupExemptServer(t, officeRange, "192.0.2.0/24")
 
 	for i := 1; i <= 30; i++ {
@@ -183,7 +179,6 @@ func TestExemptNetworkMatchesTheClientATrustedProxyReports(t *testing.T) {
 // Password change from the office skips the per-IP window (10 a minute) but keeps the
 // per-account one (5 a minute); from elsewhere the per-IP window still closes.
 func TestExemptNetworkKeepsThePasswordChangeAccountLimit(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupExemptServer(t, officeRange, "")
 	change := func(session *http.Cookie, peer string) int {
 		return exemptCall(t, srv, "POST", "/api/auth/change-password", `{"current_password":"nope","new_password":"AnotherPass456!"}`, peer, "", session).Code
@@ -217,7 +212,6 @@ func TestExemptNetworkKeepsThePasswordChangeAccountLimit(t *testing.T) {
 
 // Step-up from the office skips the per-IP sign-in window but keeps the account window.
 func TestExemptNetworkKeepsTheStepUpAccountWindow(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupExemptServer(t, officeRange, "")
 	session := loginAs(t, srv, st, "gina", "user")
 	for i := 1; i <= 25; i++ { // more than the per-IP window, all from the office
@@ -372,7 +366,6 @@ func TestOfficeBudgetFitsTheLimiter(t *testing.T) {
 // All listed networks share one sign-in budget; once it is spent, each office address meets
 // its own ordinary per-IP window again.
 func TestOfficeBudgetFallsBackToThePerIPLimit(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupExemptServer(t, officeRange, "")
 	holdClock(srv)
 	admin := loginAs(t, srv, st, "alice", "admin")
@@ -419,7 +412,6 @@ func (c countingStore) Users() store.UserStore { return countingUsers{c.Store.Us
 // The same for sign-in: concurrent office guesses at one account reach the lookup and the
 // password hash at most ten times.
 func TestConcurrentOfficeSignInsCannotOutrunTheAccountWindow(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupExemptServer(t, officeRange, "")
 	var lookups atomic.Int64
 	api.SetStoreForTest(srv, countingStore{st, &lookups})

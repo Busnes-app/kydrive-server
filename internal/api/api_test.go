@@ -53,27 +53,20 @@ var (
 
 // testPasswordHash returns a real Argon2id hash for pass, computed once per unique test
 // password string so tests keep production password parameters without re-hashing identical
-// fixtures hundreds of times.
+// fixtures hundreds of times. Holding the mutex across password.Hash prevents a cold-cache
+// herd of parallel tests from saturating ky-primitives/password's process-wide Argon2id budget.
 func testPasswordHash(t testing.TB, pass string) string {
 	t.Helper()
 	testPasswordHashMu.Lock()
+	defer testPasswordHashMu.Unlock()
 	if h, ok := testPasswordHashes[pass]; ok {
-		testPasswordHashMu.Unlock()
 		return h
 	}
-	testPasswordHashMu.Unlock()
-
 	h, err := password.Hash(pass)
 	if err != nil {
 		t.Fatalf("hash password: %v", err)
 	}
-	testPasswordHashMu.Lock()
-	if existing, ok := testPasswordHashes[pass]; ok {
-		testPasswordHashMu.Unlock()
-		return existing
-	}
 	testPasswordHashes[pass] = h
-	testPasswordHashMu.Unlock()
 	return h
 }
 
@@ -184,7 +177,6 @@ func setupTestServerWith(t *testing.T, modify func(*config.Config)) (*api.Server
 }
 
 func TestAuthAndSessionEndpoints(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 
 	// Create test user
@@ -270,7 +262,6 @@ func TestAuthAndSessionEndpoints(t *testing.T) {
 }
 
 func TestLoginRejectsUnparseableStoredHash(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	_ = st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_bad", Username: "bad", PasswordHash: "not-a-phc-string",
@@ -287,7 +278,6 @@ func TestLoginRejectsUnparseableStoredHash(t *testing.T) {
 }
 
 func TestInactiveAccountInvalidatesSession(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	hash := testPasswordHash(t, "SuperSecretPass123!")
 	user := &store.User{ID: "usr_inactive", Username: "inactive", PasswordHash: hash, Role: "admin", Status: "active", SSOProvider: "local"}
@@ -539,7 +529,6 @@ func TestFullLimiterEvicts(t *testing.T) {
 // Eviction must not favour long windows: any caller that can mint keys at all would starve
 // whichever window is shortest.
 func TestFullLimiterStillThrottlesLogin(t *testing.T) {
-	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	for i := 0; i < api.AttemptsCapForTest; i++ {
 		api.AllowAttemptForTest(srv, "filler:"+strconv.Itoa(i), 3, 5*time.Minute)
@@ -665,7 +654,6 @@ func TestLimiterFallsBackWhenTheChainIsAllTrusted(t *testing.T) {
 // caller write whatever origin they liked into the audit trail, and made the limiter's key and
 // the session's IP disagree about who the caller was.
 func TestSessionIPIgnoresForgedForwardedFor(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 
 	hash := testPasswordHash(t, "SuperSecretPass123!")

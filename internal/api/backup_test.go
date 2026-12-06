@@ -896,7 +896,6 @@ func TestDrillAndExportOutlastWriteTimeout(t *testing.T) {
 // or the key that opens it off the install, so they need a step-up like any credential that
 // outlives the session (U5-2): a stale admin session pins nothing and exports nothing.
 func TestBackupKeyAndCapsuleNeedStepUp(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupSQLiteServer(t)
 	session := loginAs(t, srv, st, "alice", "admin")
 	start := time.Now()
