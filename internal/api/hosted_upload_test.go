@@ -31,6 +31,7 @@ import (
 )
 
 func TestHostedUploadSaveIsolation(t *testing.T) {
+	t.Parallel()
 	endpoint := os.Getenv("KY_TEST_S3_ENDPOINT")
 	if endpoint == "" || !testdb.Postgres() {
 		t.Skip("requires PostgreSQL and S3")

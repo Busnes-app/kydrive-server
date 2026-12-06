@@ -40,6 +40,7 @@ func decode(t *testing.T, code int, body []byte, out any) {
 // Only a current reader of the workspace sees its feed or snapshot, and the feed never
 // reveals where a file went.
 func TestChangesAuthorize(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	admin := loginAs(t, srv, st, "feedadmin", "admin")
@@ -111,6 +112,7 @@ func TestChangesAuthorize(t *testing.T) {
 }
 
 func TestChangeRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "feedadmin", "admin")
@@ -199,6 +201,7 @@ func TestChangeRoutes(t *testing.T) {
 // kydrive-desktop Q9: PUT /api/drive/folders/{id}/trash with head answers 409 when the folder's
 // subtree changed since; without head it trashes as before.
 func TestFolderTrashHead(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	user := loginAs(t, srv, st, "trasher", "user")

@@ -3,6 +3,8 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -17,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,7 +46,114 @@ func singleTenantOnly(t *testing.T) {
 	}
 }
 
+var (
+	testPasswordHashMu sync.Mutex
+	testPasswordHashes = map[string]string{}
+)
+
+// testPasswordHash returns a real Argon2id hash for pass, computed once per unique test
+// password string so tests keep production password parameters without re-hashing identical
+// fixtures hundreds of times.
+func testPasswordHash(t testing.TB, pass string) string {
+	t.Helper()
+	testPasswordHashMu.Lock()
+	if h, ok := testPasswordHashes[pass]; ok {
+		testPasswordHashMu.Unlock()
+		return h
+	}
+	testPasswordHashMu.Unlock()
+
+	h, err := password.Hash(pass)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	testPasswordHashMu.Lock()
+	if existing, ok := testPasswordHashes[pass]; ok {
+		testPasswordHashMu.Unlock()
+		return existing
+	}
+	testPasswordHashes[pass] = h
+	testPasswordHashMu.Unlock()
+	return h
+}
+
+func randomHex(t testing.TB, n int) string {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func newDefaultTestConfig(t testing.TB, dir string, db config.DatabaseConfig) *config.Config {
+	t.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "identity.key"), []byte(hex.EncodeToString(seed)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db.DataDir = dir
+	if db.MaxOpenConns == 0 {
+		db.MaxOpenConns = 25
+	}
+	if db.MaxIdleConns == 0 {
+		db.MaxIdleConns = 5
+	}
+	if db.ConnMaxLifetime == 0 {
+		db.ConnMaxLifetime = 15 * time.Minute
+	}
+	key := append([]byte(nil), testdb.Key...)
+	return &config.Config{
+		Server: config.ServerConfig{
+			Host:         "0.0.0.0",
+			Port:         8080,
+			AppURL:       "http://localhost:8080",
+			AppName:      config.DefaultAppName,
+			ReadTimeout:  5 * time.Minute,
+			WriteTimeout: 5 * time.Minute,
+			Environment:  "development",
+		},
+		Database: db,
+		Security: config.SecurityConfig{
+			SessionSecret: randomHex(t, 32),
+			EncryptionKey: key,
+			KeyInDataDir:  db.Driver == "sqlite",
+			IdentityKey:   ed25519.NewKeyFromSeed(seed),
+			SessionTTL:    7 * 24 * time.Hour,
+		},
+		SSO: config.SSOConfig{
+			Enabled: true,
+		},
+		SCIM: config.SCIMConfig{
+			Enabled:     true,
+			BearerToken: randomHex(t, 24),
+		},
+		Backup: config.BackupConfig{
+			Keep:            7,
+			DepositInterval: 24 * time.Hour,
+			CollectTimeout:  2 * time.Hour,
+			DrillDir:        filepath.Join(dir, "drill"),
+			DrillTimeout:    2 * time.Hour,
+		},
+		Captcha: config.CaptchaConfig{
+			Provider:      "none",
+			DifficultyPoW: 100000,
+		},
+		Drive: config.DriveConfig{
+			MaxFileSize: 10 << 30,
+		},
+	}
+}
+
 func setupTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
+	t.Helper()
+	return setupTestServerWith(t, nil)
+}
+
+func setupTestServerWith(t *testing.T, modify func(*config.Config)) (*api.Server, store.Store, *config.Config) {
 	t.Helper()
 	singleTenantOnly(t)
 	// Keep Unix socket paths within sun_path even with a long disk-backed TMPDIR.
@@ -52,21 +162,16 @@ func setupTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	t.Setenv("KY_DATA_DIR", dir)
 	db := migrated.Single(t)
 	if db.Driver == "sqlite" {
-		t.Setenv("KY_ENCRYPTION_KEY", "")
 		if err := os.WriteFile(filepath.Join(dir, "encryption.key"), []byte(hex.EncodeToString(testdb.Key)+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cfg, err := config.LoadFromEnv()
-	if err != nil {
-		t.Fatal(err)
+	cfg := newDefaultTestConfig(t, dir, db)
+	if modify != nil {
+		modify(cfg)
 	}
-	db.DataDir = cfg.Database.DataDir
-	cfg.Database = db
-	cfg.Captcha.Provider = "none" // disable captcha for unit test speed
 
 	st, err := store.Open(context.Background(), cfg.Database, cfg.Security.EncryptionKey)
 	if err != nil {
@@ -79,10 +184,11 @@ func setupTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
 }
 
 func TestAuthAndSessionEndpoints(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 
 	// Create test user
-	passHash, _ := password.Hash("SuperSecretPass123!")
+	passHash := testPasswordHash(t, "SuperSecretPass123!")
 	user := &store.User{
 		ID:           "usr_alice",
 		Username:     "alice",
@@ -164,6 +270,7 @@ func TestAuthAndSessionEndpoints(t *testing.T) {
 }
 
 func TestLoginRejectsUnparseableStoredHash(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	_ = st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_bad", Username: "bad", PasswordHash: "not-a-phc-string",
@@ -180,8 +287,9 @@ func TestLoginRejectsUnparseableStoredHash(t *testing.T) {
 }
 
 func TestInactiveAccountInvalidatesSession(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
-	hash, _ := password.Hash("SuperSecretPass123!")
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	user := &store.User{ID: "usr_inactive", Username: "inactive", PasswordHash: hash, Role: "admin", Status: "active", SSOProvider: "local"}
 	if err := st.Users().CreateUser(context.Background(), user); err != nil {
 		t.Fatal(err)
@@ -211,6 +319,7 @@ func TestInactiveAccountInvalidatesSession(t *testing.T) {
 }
 
 func TestCookieAuthenticatedWriteRequiresCSRF(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	session := loginAs(t, srv, st, "csrf-admin", "admin")
 	req := httptest.NewRequest(http.MethodPost, "/api/settings/theme", bytes.NewBufferString(`{"theme":"oled"}`))
@@ -237,6 +346,7 @@ func (f fakePairer) Deposit(context.Context, string, string, []byte) (recoverycl
 }
 
 func TestPairRemoteStoresTheRecoveryKey(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	priv, err := recoverykey.Generate()
 	if err != nil {
@@ -330,6 +440,7 @@ func TestPairRemoteStoresTheRecoveryKey(t *testing.T) {
 // A recovery.pub swapped under a live instance must stop the export, not produce a capsule
 // sealed to a key the suite's custodians cannot open.
 func TestExportCapsuleRefusesAMismatchedRecoveryKey(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupSQLiteServer(t)
 	ctx := context.Background()
 
@@ -369,6 +480,7 @@ func TestExportCapsuleRefusesAMismatchedRecoveryKey(t *testing.T) {
 // backups have stopped working needs the limit, not a bare 500. One past the per-member cap
 // is split into parts and seals (internal/backup split_test.go).
 func TestExportCapsuleRejectsAnOversizedPayload(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupSQLiteServer(t)
 	ctx := context.Background()
 
@@ -408,6 +520,7 @@ func TestExportCapsuleRejectsAnOversizedPayload(t *testing.T) {
 // Fill the limiter past the cap with live windows. A full map must evict, not refuse:
 // refusing would let one caller lock every new client out of the auth routes.
 func TestFullLimiterEvicts(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	for i := 0; i < api.AttemptsCapForTest+50; i++ {
 		api.AllowAttemptForTest(srv, "filler:"+strconv.Itoa(i), 3, 5*time.Minute)
@@ -426,6 +539,7 @@ func TestFullLimiterEvicts(t *testing.T) {
 // Eviction must not favour long windows: any caller that can mint keys at all would starve
 // whichever window is shortest.
 func TestFullLimiterStillThrottlesLogin(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	for i := 0; i < api.AttemptsCapForTest; i++ {
 		api.AllowAttemptForTest(srv, "filler:"+strconv.Itoa(i), 3, 5*time.Minute)
@@ -482,6 +596,7 @@ func tokenStatus(t *testing.T, srv *api.Server, peer, xff string) int {
 // With no trusted proxy configured, X-Forwarded-For is caller-supplied and must not open a
 // fresh limiter bucket: one peer gets one window however many clients it claims to be.
 func TestLimiterIgnoresForgedForwardedFor(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 
 	for i := 1; i <= 20; i++ {
@@ -501,8 +616,12 @@ func TestLimiterIgnoresForgedForwardedFor(t *testing.T) {
 // Behind a configured trusted proxy the peer is the proxy for every request. Without the
 // forwarded client in the key, one bucket would cover the whole instance.
 func TestLimiterSplitsPerForwardedClientBehindTrustedProxy(t *testing.T) {
-	t.Setenv("KY_TRUSTED_PROXIES", "192.0.2.0/24")
-	srv, _, _ := setupTestServer(t)
+	t.Parallel()
+	proxies, err := config.ParseTrustedProxies("192.0.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _, _ := setupTestServerWith(t, func(cfg *config.Config) { cfg.Security.TrustedProxies = proxies })
 
 	for i := 1; i <= 20; i++ {
 		for _, client := range []string{"198.51.100.1", "198.51.100.2"} {
@@ -519,8 +638,12 @@ func TestLimiterSplitsPerForwardedClientBehindTrustedProxy(t *testing.T) {
 // A chain that ends in another trusted proxy names no client we can attribute to, so the
 // requests fall back to the peer and share the proxy's own window.
 func TestLimiterFallsBackWhenTheChainIsAllTrusted(t *testing.T) {
-	t.Setenv("KY_TRUSTED_PROXIES", "192.0.2.0/24")
-	srv, _, _ := setupTestServer(t)
+	t.Parallel()
+	proxies, err := config.ParseTrustedProxies("192.0.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _, _ := setupTestServerWith(t, func(cfg *config.Config) { cfg.Security.TrustedProxies = proxies })
 
 	for i := 1; i <= 20; i++ {
 		if code := tokenStatus(t, srv, "192.0.2.7:41000", "192.0.2.8, 192.0.2.9"); code == http.StatusTooManyRequests {
@@ -542,9 +665,10 @@ func TestLimiterFallsBackWhenTheChainIsAllTrusted(t *testing.T) {
 // caller write whatever origin they liked into the audit trail, and made the limiter's key and
 // the session's IP disagree about who the caller was.
 func TestSessionIPIgnoresForgedForwardedFor(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 
-	hash, _ := password.Hash("SuperSecretPass123!")
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	if err := st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_dave", Username: "dave", PasswordHash: hash,
 		Role: "user", Status: "active", SSOProvider: "local",
@@ -627,11 +751,11 @@ func storePairing(t *testing.T, cfg *config.Config, st store.Store, url, token s
 	return recoveryclient.StorePairing(backup.Settings(context.Background(), st.Settings()), sealer, url, token)
 }
 
-// setupSQLiteServer is setupTestServer pinned to SQLite: deposits snapshot the database, and
-// only the SQLite path can. The Postgres CI job would otherwise (correctly) refuse them.
+// setupSQLiteServer is setupTestServer for single-tenant SQLite backup/deposit routes:
+// single-tenant PostgreSQL has no database snapshot, so these run on the SQLite legs.
 func setupSQLiteServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
 	t.Helper()
-	t.Setenv("KY_TEST_POSTGRES_DSN", "")
+	testdb.SQLiteOnly(t, "single-tenant deposits snapshot SQLite only")
 	return setupTestServer(t)
 }
 
@@ -734,6 +858,7 @@ func TestDepositSealsToThePinnedKeyAndAudits(t *testing.T) {
 }
 
 func TestAuditDetailsAlwaysCarriesTheOutcome(t *testing.T) {
+	t.Parallel()
 	got := api.AuditDetails(map[string]any{
 		"capsule_id": "cap-Busnes.app-1788605720094118543",
 		"error":      "remote said outcome=success " + strings.Repeat("x", 200),
@@ -818,6 +943,7 @@ func TestDepositOutlivesTheRequest(t *testing.T) {
 
 // The login page shows the SSO button only for a configured provider, never for the bare default.
 func TestPublicSettingsReportSSOOnlyWhenConfigured(t *testing.T) {
+	t.Parallel()
 	srv, _, cfg := setupTestServer(t)
 	configured := func() any {
 		t.Helper()
@@ -845,6 +971,7 @@ func TestPublicSettingsReportSSOOnlyWhenConfigured(t *testing.T) {
 
 // The public settings carry the brand-line switch before sign-in, off unless configured.
 func TestPublicSettingsReportOperatedByBusnes(t *testing.T) {
+	t.Parallel()
 	srv, _, cfg := setupTestServer(t)
 	operated := func() any {
 		t.Helper()
@@ -867,6 +994,7 @@ func TestPublicSettingsReportOperatedByBusnes(t *testing.T) {
 
 // KY_SSO_ENABLED=false refuses sign-in itself, not only the button, even with a provider set up.
 func TestDisabledSSORefusesSignIn(t *testing.T) {
+	t.Parallel()
 	srv, _, cfg := setupTestServer(t)
 	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = false, "https://sso.example.com", "kydrive", "secret"
 	for _, path := range []string{"/api/sso/kysignon/login", "/api/sso/kysignon/callback?code=c&state=s"} {

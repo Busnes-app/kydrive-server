@@ -11,6 +11,7 @@ import (
 
 // Disabling a directory account ends its credentials, so enabling it again revives none.
 func TestDirectoryDisableEndsCredentials(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "scim", Subject: "s-cred", Username: "bob@example.com", Active: true})
@@ -38,6 +39,7 @@ func TestDirectoryDisableEndsCredentials(t *testing.T) {
 // An MFA reset ends sessions and credentials but leaves the account active; a local account
 // is refused.
 func TestRevokeDirectoryCredentials(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "kysignon", Subject: "s-mfa", Username: "carol@example.com", Active: true})
@@ -78,6 +80,7 @@ func TestRevokeDirectoryCredentials(t *testing.T) {
 // An SSO callback already holding a pre-reset ID token cannot sign in after the MFA reset; a
 // login issued after it can.
 func TestRevokeDirectoryCredentialsFencesPendingLogins(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "kysignon", Subject: "s-fence", Username: "dave@example.com", Active: true})

@@ -13,6 +13,7 @@ import (
 
 // Uploads racing for room for one: one lands, the rest are ErrQuota, on either backend.
 func TestConcurrentPublishesKeepTheQuota(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t) // quota 100
 	ctx := context.Background()
 	const n = 8

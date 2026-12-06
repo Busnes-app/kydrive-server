@@ -50,6 +50,7 @@ func (o *orgs) orgLeft(t *testing.T, org string) map[string]int {
 // A deleted org's purge removes every row it held and returns its blobs; the tombstone and a
 // platform event stay, the other org is untouched, and a rerun changes nothing.
 func TestOrgPurgeLeavesNothing(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	o.exec(t, `INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES('sess-b','b1',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
 	blobB := o.str(t, `SELECT blob FROM drive_versions WHERE file_id=?`, o.fileB.ID)
@@ -77,6 +78,7 @@ func TestOrgPurgeLeavesNothing(t *testing.T) {
 
 // Rows the removed Euro-Office left (D10) never hold a purge back: one pass removes them.
 func TestOrgPurgeRemovesLeftoverEditorRows(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	o.exec(t, `INSERT INTO drive_editor_sessions(id,file_id,revision,user_id,token_hash,expires,revoked,drop_done) VALUES('ed-b',?,1,'b1','h',0,true,false)`, o.fileB.ID)
 	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
@@ -90,6 +92,7 @@ func TestOrgPurgeRemovesLeftoverEditorRows(t *testing.T) {
 // A writer racing the purge (another replica, on PostgreSQL) leaves nothing behind: writes
 // before the deletion are purged, writes after it are refused.
 func TestOrgPurgeRacesAWriter(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	d2 := o.d
 	if testdb.Postgres() {
@@ -157,6 +160,7 @@ func eraseFixture(t *testing.T) (o *orgs, shared drive.Folder, inside, private, 
 // strongest-role active member; the rest goes, and so does the account. Not while the org is
 // not active.
 func TestEraseHandsSharedItemsOn(t *testing.T) {
+	t.Parallel()
 	o, shared, inside, private, toGone := eraseFixture(t)
 	privateBlob := o.str(t, `SELECT blob FROM drive_versions WHERE file_id=?`, private.ID)
 	deep, err := o.d.AddFolder(o.ctx, "a1", shared.Workspace, shared.ID, "Deep")
@@ -221,6 +225,7 @@ func TestEraseHandsSharedItemsOn(t *testing.T) {
 
 // With no other active member to keep it, a shared item is deleted with the rest.
 func TestEraseWithNoSuccessorDeletesAll(t *testing.T) {
+	t.Parallel()
 	o, shared, inside, _, _ := eraseFixture(t)
 	o.exec(t, `UPDATE users SET status='inactive' WHERE id IN ('a0','a2')`)
 	_, err := o.d.EraseMembers(o.ctx)
@@ -249,6 +254,7 @@ func (o *orgs) str(t *testing.T, q string, args ...any) string {
 // A shared folder with more items than PostgreSQL binds parameters (65,535) is handed on whole:
 // no statement grows with the tree.
 func TestEraseHandsOnAHugeFolder(t *testing.T) {
+	t.Parallel()
 	o, shared, _, _, _ := eraseFixture(t)
 	const n = 70000
 	mine := o.str(t, `SELECT workspace FROM drive_folders WHERE id=?`, shared.ID)
@@ -269,6 +275,7 @@ INSERT INTO drive_files(id,workspace,parent,name,revision,name_hmac) SELECT 'bul
 // One member whose erasure fails does not hold up the next: the error is returned, the next
 // erasure is done, and a later pass finishes the first.
 func TestFailingErasureDoesNotBlockTheNext(t *testing.T) {
+	t.Parallel()
 	o, _, _, _, _ := eraseFixture(t)
 	o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-b1' WHERE id='b1'`)
 	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-b1','org-b',2)`)
@@ -295,6 +302,7 @@ func TestFailingErasureDoesNotBlockTheNext(t *testing.T) {
 
 // One org whose purge fails does not hold up the next.
 func TestFailingOrgPurgeDoesNotBlockTheNext(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	if testdb.Postgres() {
 		o.exec(t, `CREATE FUNCTION keep_a() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN IF NEW.id='org-a' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END$t$`)

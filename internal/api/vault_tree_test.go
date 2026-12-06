@@ -92,6 +92,7 @@ func (v *uploadVault) demote() {
 // TestVaultTreeRules: folders nest, live names are unique per folder, a folder never moves
 // into its own subtree, and a folder's trash covers its subtree until restored or purged.
 func TestVaultTreeRules(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	a, b, f, g := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	v.create(vault.FolderItem, a, "", "a", 204)
@@ -176,6 +177,7 @@ func TestVaultTreeRules(t *testing.T) {
 // does not extend the tree head (a replay or a fork), a cross-vault statement, a non-member
 // and a demoted member.
 func TestVaultTreeRefusals(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	f := uuid.NewString()
 	created := v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, f)
@@ -234,6 +236,7 @@ func TestVaultTreeRefusals(t *testing.T) {
 // no vault route can return its SHA-256 (whole-drive E2E decisions, section 4). Every route a
 // member reads is checked for the plaintext digest in hex and base64.
 func TestVaultRoutesCarryNoPlaintextDigest(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	plain := []byte("a file whose equality must not leak")
 	sum := sha256.Sum256(plain)
@@ -283,6 +286,7 @@ func TestVaultRoutesCarryNoPlaintextDigest(t *testing.T) {
 // TestVaultS1RowsArePlaceable: a file S1 trashed or restored before schema 38 has an unplaced
 // row. A member's create places it, live, like any unplaced file; a file S1 purged stays purged.
 func TestVaultS1RowsArePlaceable(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	trashed, restored, purged := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, trashed, 1, v.seal([]byte("s1 trashed")))
@@ -306,6 +310,7 @@ func TestVaultS1RowsArePlaceable(t *testing.T) {
 // TestVaultMoveDepthLimit: no create or move makes a path of more than 256 folders, counting a
 // placed folder itself and the folder levels under it; a file still fits at the deepest folder.
 func TestVaultMoveDepthLimit(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	db := testdb.Open(t, v.cfg.Database)
 	parent := ""
@@ -330,6 +335,7 @@ VALUES(?,?,?,'live',0,'{}','folder',?,?,'{}')`, drive.DefaultOrg, v.head.Vault, 
 // age purges without a statement, so members' trees cannot tell a purged folder from a trashed
 // one, and the server must count both to agree with them.
 func TestVaultMoveDepthCountsPurged(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	db := testdb.Open(t, v.cfg.Database)
 	insert := func(id, parent, state string) {

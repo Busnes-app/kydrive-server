@@ -21,6 +21,7 @@ import (
 )
 
 func TestOAuthAuthorizationURLUsesDiscoveryAndPKCE(t *testing.T) {
+	t.Parallel()
 	var issuer string
 	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/.well-known/openid-configuration" {
@@ -87,6 +88,7 @@ func send(t *testing.T, c *sso.KySignOnClient, eventType string, user map[string
 }
 
 func TestKySignOnWebhookSync(t *testing.T) {
+	t.Parallel()
 	client, st := webhookClient(t)
 	bob := scimUser("ext-usr-456", "bob", true, 1)
 	bob["displayName"] = "Bob Engineer"
@@ -115,6 +117,7 @@ func TestKySignOnWebhookSync(t *testing.T) {
 }
 
 func TestKySignOnWebhookNeverSetsTheApplicationRole(t *testing.T) {
+	t.Parallel()
 	client, st := webhookClient(t)
 	ctx := context.Background()
 	mallory := scimUser("sub-1", "mallory", true, 1)
@@ -145,6 +148,7 @@ func TestKySignOnWebhookNeverSetsTheApplicationRole(t *testing.T) {
 }
 
 func TestKySignOnWebhookRejectsForgedStaleAndMalformedRequests(t *testing.T) {
+	t.Parallel()
 	client, st := webhookClient(t)
 	body, _ := json.Marshal(scimUser("sub-x", "eve", true, 1))
 	for name, err := range map[string]error{
@@ -186,6 +190,7 @@ func TestKySignOnWebhookRejectsForgedStaleAndMalformedRequests(t *testing.T) {
 }
 
 func TestKySignOnWebhookAppliesOnlyNewerRevisions(t *testing.T) {
+	t.Parallel()
 	client, st := webhookClient(t)
 	ctx := context.Background()
 	if err := send(t, client, "user.created", scimUser("sub-2", "carol", true, 3)); err != nil {
@@ -229,6 +234,7 @@ func TestKySignOnWebhookAppliesOnlyNewerRevisions(t *testing.T) {
 }
 
 func TestKySignOnWebhookUpdatesTheSCIMAccount(t *testing.T) {
+	t.Parallel()
 	client, st := webhookClient(t)
 	ctx := context.Background()
 	scimRow, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "scim", Subject: "sub-3", Username: "dave", Active: true})
@@ -249,6 +255,7 @@ func TestKySignOnWebhookUpdatesTheSCIMAccount(t *testing.T) {
 }
 
 func TestKySignOnWebhookMFAResetSignsOut(t *testing.T) {
+	t.Parallel()
 	client, st := webhookClient(t)
 	ctx := context.Background()
 	if err := send(t, client, "user.created", scimUser("sub-4", "erin", true, 2)); err != nil {

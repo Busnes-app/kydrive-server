@@ -13,6 +13,7 @@ import (
 )
 
 func TestSealRevisionSizeBoundary(t *testing.T) {
+	t.Parallel()
 	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)

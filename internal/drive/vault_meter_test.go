@@ -12,6 +12,7 @@ import (
 // Org A spending its whole vault metadata allowance neither refuses nor slows org B, and a
 // refused write is not charged (DB-H2).
 func TestVaultMeterIsPerOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	o.d.SetVaultMeter(drive.VaultMeter{Items: 20, Bytes: 1 << 20, UserItems: 20, UserBytes: 1 << 20, Transitions: 1000, Bindings: 1000})
 	vaults := map[string]string{}
@@ -59,6 +60,7 @@ func TestVaultMeterIsPerOrg(t *testing.T) {
 
 // Each vault has an hourly rate per kind, apart from the org's allowance.
 func TestVaultMeterRatesPerVault(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	o.d.SetVaultMeter(drive.VaultMeter{Items: 1000, Bytes: 1 << 20, UserItems: 1000, UserBytes: 1 << 20, Transitions: 3, Bindings: 1})
 	one, two := uuid.NewString(), uuid.NewString()
@@ -96,6 +98,7 @@ func TestVaultMeterRatesPerVault(t *testing.T) {
 // One member cannot spend the org's allowance, even across vaults they create themselves, and
 // a spent allowance never stops key maintenance or revocation.
 func TestVaultMeterCapsAMember(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	o.d.SetVaultMeter(drive.VaultMeter{Items: 10, Bytes: 1 << 20, UserItems: 6, UserBytes: 1 << 20, Transitions: 1000, Bindings: 1000})
 	vaultOf := func() string {
@@ -136,6 +139,7 @@ func TestVaultMeterCapsAMember(t *testing.T) {
 // re-keying never spends the allowance other members' ordinary writes use. Revocations always
 // commit and spend neither.
 func TestVaultKeyMaintenanceHasItsOwnAllowance(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	o.d.SetVaultMeter(drive.VaultMeter{Items: 10, Bytes: 1 << 20, UserItems: 6, UserBytes: 1 << 20, Transitions: 1000, Bindings: 1000})
 	id := uuid.NewString()
@@ -164,6 +168,7 @@ func TestVaultKeyMaintenanceHasItsOwnAllowance(t *testing.T) {
 }
 
 func TestVaultMeterUsageSurvivesVaultButNotOrgDeletion(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	org, id := uuid.NewString(), uuid.NewString()
 	if _, err := o.db.Exec(`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, org); err != nil {

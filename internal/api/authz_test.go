@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -20,12 +19,9 @@ func loginAs(t *testing.T, srv *api.Server, st store.Store, username, role strin
 	t.Helper()
 
 	const testPassword = "SuperSecretPass123!"
-	hash, err := password.Hash(testPassword)
-	if err != nil {
-		t.Fatalf("hash password: %v", err)
-	}
+	hash := testPasswordHash(t, testPassword)
 
-	err = st.Users().CreateUser(context.Background(), &store.User{
+	err := st.Users().CreateUser(context.Background(), &store.User{
 		ID:           "usr_" + username,
 		Username:     username,
 		PasswordHash: hash,
@@ -70,6 +66,7 @@ func do(t *testing.T, srv *api.Server, method, path string, cookie *http.Cookie)
 // Settings drive the login screen, so part of the payload is public. Secrets
 // (SCIM bearer token, recovery token) live in extra_settings and must not be.
 func TestSettingsExposureByRole(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	if err := st.Settings().SetSetting(context.Background(), "scim_token", "super-secret-bearer"); err != nil {
 		t.Fatalf("seed setting: %v", err)
@@ -174,6 +171,7 @@ func TestPrivilegedEndpointsRequireAdmin(t *testing.T) {
 // Sessions are cookie-only: a session token replayed as a Bearer header authenticates nothing,
 // so it can never skip the CSRF check that guards cookie sessions.
 func TestSessionTokenIsNotABearerCredential(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	cookie := loginAs(t, srv, st, "alice", "admin")
 	bearer := func(method, path, body string) *httptest.ResponseRecorder {
@@ -200,6 +198,7 @@ func TestSessionTokenIsNotABearerCredential(t *testing.T) {
 }
 
 func TestDevicePairingRoutesAreGone(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	cookie := loginAs(t, srv, st, "alice", "admin")
 	for _, path := range []string{"/api/devices/pair/init", "/api/devices/pair/verify", "/api/devices/pair/poll?secret=x"} {

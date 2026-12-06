@@ -94,6 +94,7 @@ func sameRemovals(t *testing.T, what string, r *removals, want ...string) {
 
 // F12: each removal happens in its own org's namespace, never fanned out across every org.
 func TestRemovalsStayInTheirOrg(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, tree, dirs, r := twoOrgs(t)
 	x, y := uuid.NewString(), uuid.NewString()

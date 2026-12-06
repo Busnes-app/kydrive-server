@@ -49,6 +49,7 @@ var (
 )
 
 func TestPeerMethodTableCoversTheStore(t *testing.T) {
+	t.Parallel()
 	seen := map[string]int{}
 	for _, list := range [][]string{peerAllowed, peerRefused, peerUnreachable} {
 		for _, m := range list {
@@ -122,6 +123,7 @@ func (e *peerEnv) save(t *testing.T, user, name, body string) drive.File {
 // file in Mail attachments where the method takes one: holding the folder grants no read,
 // listing, move, trash, purge or share of what is in it.
 func TestPeerCannotReachAnythingElse(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	d, ctx := e.d, e.ctx
 	week := time.Now().Add(7 * 24 * time.Hour).Unix()
@@ -330,6 +332,7 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 // The allowed methods are narrower than they look: only a new file in the user's own Mail
 // attachments folder, and nothing else: no link and no read.
 func TestPeerAllowedMethodsStayInTheFolder(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	d, p := e.d, e.peer
 	v := func() drive.Version { return blob(t, e.blobs, "new") }

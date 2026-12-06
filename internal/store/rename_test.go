@@ -9,6 +9,7 @@ import (
 )
 
 func TestRenameLocalAdminKeepsDirectoryIdentitySeparate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	local := &store.User{ID: "local", Username: "admin", Role: "admin", Status: "active", SSOProvider: "local", PasswordHash: "unchanged"}

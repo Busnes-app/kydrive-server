@@ -24,6 +24,7 @@ func guestNames(items []drive.GuestItem) string {
 }
 
 func TestGuestLinkCreation(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	tr := layout(t, d, w, blobs)
@@ -66,6 +67,7 @@ func TestGuestLinkCreation(t *testing.T) {
 
 // A folder link shows that folder and below, never siblings or parents; a password guards it.
 func TestGuestLinkScope(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -122,6 +124,7 @@ func TestGuestLinkScope(t *testing.T) {
 
 // Revocation, expiry, and the creator losing the right to share all end a guest link.
 func TestGuestLinkEnds(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -162,6 +165,7 @@ func TestGuestLinkEnds(t *testing.T) {
 
 // An upload-only link takes files into its folder and shows nothing that is there.
 func TestGuestUploadOnly(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -210,6 +214,7 @@ func TestGuestUploadOnly(t *testing.T) {
 // A folder moved out from under the link between GuestView's scope check and its ancestor query
 // leaves a chain that never reaches the link's folder; the walk must end, not spin.
 func TestGuestPathEndsOffTheLink(t *testing.T) {
+	t.Parallel()
 	path, err := drive.GuestPath([]drive.Folder{{ID: "b", Parent: "a", Name: "B"}, {ID: "a", Name: "A"}}, "b", "a")
 	if err != nil || guestNames(path) != "[folder:A folder:B]" {
 		t.Fatalf("path %v %v", path, err)

@@ -21,6 +21,7 @@ func challengeOf(v string) string {
 }
 
 func TestDeviceLink(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	challenge := challengeOf(verifier)
@@ -191,6 +192,7 @@ func link(t *testing.T, d *drive.Store, user string) string {
 }
 
 func TestDeviceToken(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	token := link(t, d, "worker")
@@ -329,6 +331,7 @@ func TestDeviceToken(t *testing.T) {
 }
 
 func TestUnlinkDevice(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	mine, other := link(t, d, "worker"), link(t, d, "worker")
@@ -353,6 +356,7 @@ func TestUnlinkDevice(t *testing.T) {
 }
 
 func TestPhoneLink(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	phone := func() string {

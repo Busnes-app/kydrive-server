@@ -28,6 +28,7 @@ func (p *checkpointReadProbe) Read(data []byte) (int, error) {
 }
 
 func TestVaultCheckpointQuota(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	doc := drive.VaultRelayGrant{
 		Org: "org-a", Vault: uuid.NewString(), File: uuid.NewString(), User: "a1",

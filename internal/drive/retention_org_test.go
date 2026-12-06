@@ -12,6 +12,7 @@ import (
 // not active and enabled (tenancy D11): its trash, old versions, deleted workspaces and
 // trashed vault files survive every worker until the org is active again.
 func TestRetentionPausesForInactiveOrg(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{`status='suspended'`, `status='deletion_scheduled'`, `enabled=0`} {
 		t.Run(change, func(t *testing.T) {
 			o := multiTenant(t)

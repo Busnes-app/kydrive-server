@@ -15,6 +15,7 @@ import (
 // A suspended org ends its members' browser sessions and refuses their password sign-in, as
 // for an inactive account; on resume they sign in again.
 func TestSuspendedOrgEndsSessionsAndSignIn(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	cookie := loginAs(t, srv, st, "member", "user")
 	db := testdb.Open(t, cfg.Database)

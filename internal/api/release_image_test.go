@@ -17,6 +17,7 @@ func readRepoFile(t *testing.T, name string) string {
 
 // The NAS package defaults to :stable, which the release workflow moves to each newest release.
 func TestComposeDefaultsToStable(t *testing.T) {
+	t.Parallel()
 	want := "ghcr.io/busnes-app/kydrive-server:stable"
 	for file, line := range map[string]string{
 		"docker-compose.yml": "image: ${KY_IMAGE:-" + want + "}",
@@ -34,6 +35,7 @@ func TestComposeDefaultsToStable(t *testing.T) {
 // A published X.Y.Z tag is never overwritten: the release checks for it before pushing, and
 // master CI writes only commit tags.
 func TestReleaseTagsAreNeverOverwritten(t *testing.T) {
+	t.Parallel()
 	release := readRepoFile(t, ".github/workflows/release-image.yml")
 	guard := strings.Index(release, "name: Refuse to republish an existing version tag")
 	push := strings.Index(release, "uses: docker/build-push-action@")
@@ -63,6 +65,7 @@ func TestReleaseTagsAreNeverOverwritten(t *testing.T) {
 
 // The About dialog bundles a copy of the licence, since the web build sees only web/.
 func TestWebLicenceMatchesRepo(t *testing.T) {
+	t.Parallel()
 	if readRepoFile(t, "web/src/mit.txt") != readRepoFile(t, "LICENSE.txt") {
 		t.Error("web/src/mit.txt differs from LICENSE.txt; copy it again")
 	}

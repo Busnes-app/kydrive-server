@@ -16,6 +16,7 @@ var rerunners = map[string]bool{"transaction": true, "Retry": true}
 // variable from outside it that it writes (bar err) is set in its leading statements, so a
 // rolled-back run leaves nothing behind (a blob listed for removal, a flag, a count).
 func TestRerunClosuresResetWhatTheyWrite(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	for _, dir := range []string{".", "../store"} {
 		files, err := filepath.Glob(filepath.Join(dir, "*.go"))

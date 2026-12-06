@@ -17,6 +17,7 @@ func at(day, hour, minute int) int64 {
 }
 
 func TestThinPlanKeepsLastHourAndOnePerDay(t *testing.T) {
+	t.Parallel()
 	now := time.UnixMilli(at(29, 12, 0))
 	versions := []vault.Revision{
 		{Number: 1, Auto: true, TimeMS: at(27, 8, 0)},
@@ -39,6 +40,7 @@ func TestThinPlanKeepsLastHourAndOnePerDay(t *testing.T) {
 }
 
 func TestThinPlanNeverManualOrCurrent(t *testing.T) {
+	t.Parallel()
 	now := time.UnixMilli(at(29, 12, 0))
 	var manual []vault.Revision
 	for n := range int64(5) {
@@ -70,6 +72,7 @@ type oldRevision struct {
 }
 
 func TestOldManifestReadsAsManual(t *testing.T) {
+	t.Parallel()
 	key, err := hybridsig.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +103,7 @@ func TestOldManifestReadsAsManual(t *testing.T) {
 }
 
 func TestAlteredAutoFlagRefused(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	file := uuid.NewString()
 	auto, err := v.mgr.SealRevision(RevisionInput{File: file, Number: 1, Body: []byte("one"), Auto: true})
@@ -131,6 +135,7 @@ func TestAlteredAutoFlagRefused(t *testing.T) {
 }
 
 func TestThinPurgesByManager(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	file := uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "notes.docx"})
@@ -177,6 +182,7 @@ func TestThinPurgesByManager(t *testing.T) {
 }
 
 func TestExportNeeded(t *testing.T) {
+	t.Parallel()
 	digest, needed := ExportNeeded("", []byte("v1"))
 	if !needed {
 		t.Fatal("a first export was skipped")

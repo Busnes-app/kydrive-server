@@ -32,6 +32,7 @@ func deleteEmpty(d *drive.Store, ctx context.Context, user, workspace string) er
 }
 
 func TestRenameWorkspace(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	studio, err := d.CreateWorkspace(ctx, "admin", "Studio", 100)
@@ -85,6 +86,7 @@ func TestRenameWorkspace(t *testing.T) {
 }
 
 func TestDeleteWorkspace(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -189,6 +191,7 @@ func TestDeleteWorkspace(t *testing.T) {
 // A publish racing the delete either lands first (the delete is refused) or is refused itself;
 // never a deleted workspace with files.
 func TestDeleteWorkspaceRacesUploads(t *testing.T) {
+	t.Parallel()
 	st, _, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	for round := range 10 {

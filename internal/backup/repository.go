@@ -31,10 +31,23 @@ var credentialKeys = map[string]bool{
 	"RESTIC_REST_USERNAME": true, "RESTIC_REST_PASSWORD": true,
 }
 
+// testBulkRepoOverride is wired only by export_test.go so parallel backup tests can isolate
+// their repository per data directory without mutating process-wide environment variables.
+var testBulkRepoOverride func(dataDir string) (string, bool)
+
+func bulkRepositoryRaw(dataDir string) string {
+	if testBulkRepoOverride != nil {
+		if raw, ok := testBulkRepoOverride(dataDir); ok {
+			return raw
+		}
+	}
+	return os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY")
+}
+
 // bulkRepository is the configured repository: KYDRIVE_BULK_BACKUP_REPOSITORY, with credentials
 // from KYDRIVE_BULK_BACKUP_CREDENTIALS_FILE, read on each use so they can rotate.
 func bulkRepository(dataDir string) (Repository, error) {
-	raw := os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY")
+	raw := bulkRepositoryRaw(dataDir)
 	if raw == "" {
 		return Repository{}, errors.New("KYDRIVE_BULK_BACKUP_REPOSITORY is required for document backups")
 	}

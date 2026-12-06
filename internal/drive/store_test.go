@@ -53,6 +53,7 @@ func blob(t *testing.T, root, body string) drive.Version {
 	return v
 }
 func TestConcurrentPublicationPermissionsAndOffboarding(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -112,6 +113,7 @@ func TestConcurrentPublicationPermissionsAndOffboarding(t *testing.T) {
 	}
 }
 func TestQuotaTrashAndAtomicGroups(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -154,6 +156,7 @@ type brokenReader struct{}
 
 func (brokenReader) Read([]byte) (int, error) { return 0, errors.New("simulated interrupted upload") }
 func TestInterruptedAndOversizedBlobsNeverPublish(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	for _, reader := range []struct {
 		body  interface{ Read([]byte) (int, error) }
@@ -175,6 +178,7 @@ func TestInterruptedAndOversizedBlobsNeverPublish(t *testing.T) {
 }
 
 func TestPersonalWorkspaceIsolationAndOffboarding(t *testing.T) {
+	t.Parallel()
 	st, shared, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -231,6 +235,7 @@ func TestPersonalWorkspaceIsolationAndOffboarding(t *testing.T) {
 }
 
 func TestSharedWorkspaceNamesAreUnique(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	for _, name := range []string{"Organization", "organization", "My files", "my FILES"} {

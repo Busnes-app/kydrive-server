@@ -8,6 +8,7 @@ import (
 // WebDAV, app passwords, MCP, agent tokens, the agent skill and server folder zips are retired
 // (whole-drive E2E decisions 3A, 5A, 14A): each of their routes answers 404 to a signed-in user.
 func TestRemovedIntegrationsAnswer404(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "remover", "user")
 	for _, rt := range []struct{ method, path string }{

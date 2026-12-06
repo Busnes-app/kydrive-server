@@ -43,6 +43,7 @@ func readBlob(st objects.Store, k drive.Keys, v drive.Version) error {
 }
 
 func TestOrgKeysAreRecordedWithTheirOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	if _, err := o.d.ApplyOrgs(o.ctx, []suitedir.Org{
 		{ID: "org-c", Status: suitedir.OrgActive, Revision: 1, Enabled: true},
@@ -96,6 +97,7 @@ func TestOrgKeysAreRecordedWithTheirOrg(t *testing.T) {
 }
 
 func TestOrgSealedFilesOpenOnlyForTheirOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	st := objects.Dir(o.root)
 	a, b := o.keys(t, o.d, o.teamA.ID), o.keys(t, o.d, o.teamB.ID)
@@ -129,6 +131,7 @@ func TestOrgSealedFilesOpenOnlyForTheirOrg(t *testing.T) {
 }
 
 func TestEachModeRefusesTheOtherStanza(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	st := objects.Dir(o.root)
 	org, single := o.keys(t, o.d, o.teamA.ID), drive.Deployment(testdb.Key)
@@ -159,6 +162,7 @@ func TestEachModeRefusesTheOtherStanza(t *testing.T) {
 }
 
 func TestOrgNamesAreKeyedPerOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	fa, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: o.teamA.ID, Name: "same.txt"}, o.blob(t, o.teamA.ID, "a"), 0)
 	if err != nil {
@@ -182,6 +186,7 @@ func TestOrgNamesAreKeyedPerOrg(t *testing.T) {
 }
 
 func TestWrappedKeyCopiedToAnotherOrgFails(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	if _, err := o.db.Exec(`UPDATE drive_org_keys SET wrapped=(SELECT wrapped FROM drive_org_keys WHERE org_id='org-a') WHERE org_id='org-b'`); err != nil {
 		t.Fatal(err)
@@ -201,6 +206,7 @@ func TestWrappedKeyCopiedToAnotherOrgFails(t *testing.T) {
 // Deleting an org's key leaves its blobs and names unreadable on every replica once
 // its cache lets the key go: at once on the replica that purges, within orgKeyLife elsewhere.
 func TestDestroyedOrgKeyLeavesNothingReadable(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	r := o.replica(t)
 	for _, d := range []*drive.Store{o.d, r} { // both replicas hold the key

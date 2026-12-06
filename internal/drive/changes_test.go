@@ -378,6 +378,7 @@ var noChange = map[string]string{
 }
 
 func TestEveryMutatorWritesAChange(t *testing.T) {
+	t.Parallel()
 	covered := map[string]bool{}
 	for _, c := range mutators {
 		covered[strings.Split(c.name, "/")[0]] = true
@@ -411,6 +412,7 @@ func TestEveryMutatorWritesAChange(t *testing.T) {
 
 // The change row commits with its mutation or not at all.
 func TestRolledBackMutationLeavesNoChange(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	if err := drive.ExecSQL(e.ctx, e.d, drive.RefuseSQL(e.d, "fail_events", "INSERT", "drive_events", "boom")); err != nil {
 		t.Fatal(err)
@@ -425,6 +427,7 @@ func TestRolledBackMutationLeavesNoChange(t *testing.T) {
 }
 
 func TestChangeSeqIncreasesAcrossConcurrentMutations(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	const n = 20
 	var wg sync.WaitGroup
@@ -459,6 +462,7 @@ func TestChangeSeqIncreasesAcrossConcurrentMutations(t *testing.T) {
 
 // A cursor read while mutations commit never passes a row that commits after the read.
 func TestChangeCursorMissesNoConcurrentCommit(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	_, cursor, _, err := e.d.Changes(e.ctx, "worker", e.w, 0, 1000)
 	if err != nil {
@@ -520,6 +524,7 @@ func TestChangeCursorMissesNoConcurrentCommit(t *testing.T) {
 // On PostgreSQL a change row takes its seq only once the workspace's earlier change rows have
 // committed, so a cursor read in between cannot pass one. Another workspace's row goes ahead.
 func TestChangeRowsCommitInSeqOrder(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("SQLite has one writer")
 	}
@@ -570,6 +575,7 @@ func TestChangeRowsCommitInSeqOrder(t *testing.T) {
 
 // Store transactions on PostgreSQL are serializable, the guarantee SQLite's one writer gives.
 func TestTransactionsAreSerializable(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("SQLite has one writer")
 	}
@@ -581,6 +587,7 @@ func TestTransactionsAreSerializable(t *testing.T) {
 
 // Pruning drops old rows but keeps each workspace's newest, so an idle workspace's cursor lives.
 func TestPruneChangesKeepsNewestPerWorkspace(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	a := e.file(t, "a.txt")
 	b := e.file(t, "b.txt")
@@ -610,6 +617,7 @@ func changes(t *testing.T, e *changeEnv, workspace string, after int64) ([]drive
 
 // Each changed item comes back once, as it is now.
 func TestChangesReturnCurrentState(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	f := e.file(t, "a.txt")
 	f, err := e.d.Publish(e.ctx, "worker", f, blob(t, e.blobs, "two"), 1)
@@ -651,6 +659,7 @@ func TestChangesReturnCurrentState(t *testing.T) {
 }
 
 func TestChangesPage(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	for i := range 3 {
 		e.file(t, fmt.Sprintf("%d.txt", i))
@@ -670,6 +679,7 @@ func TestChangesPage(t *testing.T) {
 // A cursor that missed pruned rows is gone; a head cursor, an idle workspace's and a new
 // workspace's are not.
 func TestChangesGone(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	e.file(t, "a.txt")
 	e.file(t, "b.txt")
@@ -705,6 +715,7 @@ func TestChangesGone(t *testing.T) {
 // A client that pages a snapshot while others write, then follows changes from the first
 // page's head, ends with exactly the workspace's live items.
 func TestSnapshotThenChangesMissesNothing(t *testing.T) {
+	t.Parallel()
 	e := newChangeEnv(t)
 	for _, w := range []string{e.w, e.other} {
 		if err := e.d.Quota(e.ctx, "admin", w, 1<<20); err != nil {

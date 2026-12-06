@@ -9,6 +9,7 @@ import (
 )
 
 func TestOpenInNewTabPreference(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	ctx := context.Background()
 	u := &store.User{ID: "usr_pref", Username: "pref", Role: "user", Status: "active", SSOProvider: "local"}

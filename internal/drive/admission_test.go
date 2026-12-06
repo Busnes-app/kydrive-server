@@ -59,6 +59,7 @@ func waiting(t *testing.T, c chan admitted) {
 // A freed slot goes to the waiting org holding fewer leases, ahead of an older waiter of the
 // org that already holds one: a noisy org's queue cannot starve a quiet one (DB-H3).
 func TestCompletionAdmissionIsFairAcrossOrgs(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d := st.Drive()
 	d.SetAdmission(drive.Admission{Cell: 2, Org: 2, Queue: 16, Wait: time.Minute})
@@ -75,6 +76,7 @@ func TestCompletionAdmissionIsFairAcrossOrgs(t *testing.T) {
 
 // One org holds at most Org leases even while the cell has room.
 func TestCompletionAdmissionCapsAnOrg(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d := st.Drive()
 	d.SetAdmission(drive.Admission{Cell: 4, Org: 1, Queue: 16, Wait: time.Minute})
@@ -90,6 +92,7 @@ func TestCompletionAdmissionCapsAnOrg(t *testing.T) {
 // A request that waited in vain gets ErrBusy and keeps its place: its retry is admitted before
 // a later waiter. Past the per-org queue, a request is refused at once.
 func TestCompletionAdmissionBusyKeepsItsPlace(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d := st.Drive()
 	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Second})
@@ -113,6 +116,7 @@ func TestCompletionAdmissionBusyKeepsItsPlace(t *testing.T) {
 
 // An attempt blocked in the database (here, on the cell's lock) still ends at Wait with ErrBusy.
 func TestCompletionAdmissionWaitBoundsTheDatabase(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("PostgreSQL only: the per-cell advisory lock")
 	}
@@ -165,6 +169,7 @@ func TestCompletionPastItsBudgetIsResumable(t *testing.T) {
 // KYDRIVE_LOAD_MIB=<size> runs it at that size with the default limits, or an org cap of
 // KYDRIVE_LOAD_ORG, and logs the timings.
 func TestNoisyOrgCompletionsLeaveAnotherOrgServed(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	d, ctx, staging, blobs := o.d, o.ctx, objects.DirTree(t.TempDir()), objects.Dir(o.root)
 	size, uploads, limits := int64(256<<10), 6, drive.Admission{Cell: 2, Org: 1, Queue: 16, Wait: time.Minute}

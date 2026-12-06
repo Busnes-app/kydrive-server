@@ -23,6 +23,7 @@ func probe(t *testing.T, srv http.Handler, method, path string) (int, string) {
 // /livez never touches the database; /readyz answers from a ping cached for one second and
 // turns 503 for good once the server drains. Both answer HEAD and say only their status.
 func TestLivezAndReadyz(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	now := time.Now()
 	api.SetClockForTest(srv, func() time.Time { return now })
@@ -54,6 +55,7 @@ func TestLivezAndReadyz(t *testing.T) {
 }
 
 func TestDrainTurnsReadyzUnready(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	srv.Drain()
 	if code, body := probe(t, srv, "GET", "/readyz"); code != 503 || body != `{"status":"unready"}` {

@@ -190,6 +190,7 @@ func source(t *testing.T) (string, string) {
 // A migration copies every row, keeps change seqs and IDs, and leaves a store that works:
 // the same key opens it, the copied file reads back, and new rows get fresh IDs.
 func TestMigrateToPostgresKeepsEveryRow(t *testing.T) {
+	t.Parallel()
 	needPostgres(t)
 	ctx := context.Background()
 	path, file := source(t)
@@ -292,6 +293,7 @@ func maps(a, b map[string]int64) bool {
 // A migration is refused before it copies anything while a server runs on the source, with
 // another deployment's key, or into a database holding tables KyDrive does not know.
 func TestMigrateToPostgresRefuses(t *testing.T) {
+	t.Parallel()
 	needPostgres(t)
 	ctx := context.Background()
 	path, _ := source(t)
@@ -330,6 +332,7 @@ func TestMigrateToPostgresRefuses(t *testing.T) {
 
 // A source table this release does not list is refused, not left behind.
 func TestMigrateToPostgresRefusesAnUnknownSourceTable(t *testing.T) {
+	t.Parallel()
 	needPostgres(t)
 	path, _ := source(t)
 	if _, err := testdb.Open(t, config.DatabaseConfig{Driver: "sqlite", DSN: path}).Exec(`CREATE TABLE extra(id TEXT)`); err != nil {
@@ -347,6 +350,7 @@ func TestMigrateToPostgresRefusesAnUnknownSourceTable(t *testing.T) {
 // A source row PostgreSQL would read differently, or one whose foreign key points nowhere, is
 // refused and nothing is kept.
 func TestMigrateToPostgresRefusesBadSourceRows(t *testing.T) {
+	t.Parallel()
 	needPostgres(t)
 	for name, q := range map[string]string{
 		"a boolean that is neither 0 nor 1": `UPDATE users SET totp_enabled=2 WHERE id='owner'`,
@@ -375,6 +379,7 @@ func TestMigrateToPostgresRefusesBadSourceRows(t *testing.T) {
 // migrationTables names every table either backend has, bar schema bookkeeping, each after
 // the tables its foreign keys point to.
 func TestMigrationTablesAreCompleteAndInOrder(t *testing.T) {
+	t.Parallel()
 	needPostgres(t)
 	ctx := context.Background()
 	lite := config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "x.db")}
@@ -413,6 +418,7 @@ func TestMigrationTablesAreCompleteAndInOrder(t *testing.T) {
 
 // A second server, or migrate-postgres, cannot take a SQLite database a server holds.
 func TestLockSQLiteExcludesASecondHolder(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "ky_server.db")
 	first, err := store.LockSQLite(path)
 	if err != nil {

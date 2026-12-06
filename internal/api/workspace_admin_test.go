@@ -10,6 +10,7 @@ import (
 )
 
 func TestWorkspaceRenameAndDeleteRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	boss := loginAs(t, srv, st, "boss", "admin")
@@ -88,6 +89,7 @@ func TestWorkspaceRenameAndDeleteRoutes(t *testing.T) {
 // A workspace holding files is deleted recoverably once the admin types its name, then listed
 // under deleted workspaces and restorable.
 func TestRecoverableWorkspaceDeleteRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	boss := loginAs(t, srv, st, "boss", "admin")

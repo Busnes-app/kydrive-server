@@ -21,6 +21,7 @@ const evilOrigin = "https://evil.example"
 // No response ever grants "*" or a foreign origin; routes reflect only the app's own origin.
 // Excalidraw routes included.
 func TestCORSNeverGrantsAnotherOrigin(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	routes := []struct{ method, path string }{
 		{"GET", "/excalidraw/fonts/Xiaolai/x.woff2"}, {"GET", "/whiteboard.html"},

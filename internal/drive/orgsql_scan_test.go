@@ -153,6 +153,7 @@ func part(e ast.Expr) string {
 // reason it may not. Crude by design: a listed declaration may hold a scoped and an unscoped
 // text, so an entry is a reviewed claim about the whole declaration.
 func TestOrgSQLNamesOrgID(t *testing.T) {
+	t.Parallel()
 	units := orgSQLUnits(t, ".", "../store", "../api")
 	for _, name := range slices.Sorted(maps.Keys(units)) {
 		if _, ok := orgSQLAllowlist[name]; ok {

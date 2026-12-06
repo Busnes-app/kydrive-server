@@ -234,6 +234,7 @@ func TestSingleTenantIgnoresOrgClaims(t *testing.T) {
 }
 
 func TestMultiTenantRefusesTheInstaller(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	if _, err := m.srv.ApplyInstaller(context.Background(), []byte(`{}`), true); err == nil || !bytes.Contains([]byte(err.Error()), []byte("single-tenant")) {
 		t.Fatalf("installer on a multi-tenant install: %v", err)
@@ -243,6 +244,7 @@ func TestMultiTenantRefusesTheInstaller(t *testing.T) {
 // A multi-tenant KyPost names the account's org in every signed body; KyDrive acts only for an
 // account in that org.
 func TestMultiTenantKyPostChecksTheOrg(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	m.cfg.SSO.KySignOnIssuer = kypostIssuer
 	m.srv = api.NewServer(m.cfg, m.st)
@@ -270,6 +272,7 @@ func TestMultiTenantKyPostChecksTheOrg(t *testing.T) {
 
 // A single-tenant KyDrive ignores org_id in a KyPost body.
 func TestSingleTenantKyPostIgnoresTheOrg(t *testing.T) {
+	t.Parallel()
 	w := newKyPostWorld(t, "kyidentity")
 	rec := w.signed("/api/suite/kypost/status", "kypost.drive.status", "", map[string]any{"sub": "sub-alice", "issuer": kypostIssuer, "org_id": "org-x"}, kypostSecret)
 	if rec.Code != http.StatusOK {
@@ -298,6 +301,7 @@ func TestStorageReportsSurviveABadOrg(t *testing.T) {
 // ApplyReports to clear report_inflight and succeeds with 201 instead of returning a spurious
 // 413. A genuinely full org still fails immediately with 413 without waiting.
 func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	ctx := context.Background()
@@ -498,6 +502,7 @@ func TestUploadDuringSlowStorageGrant(t *testing.T) {
 }
 
 func TestHostedResumableUploadReservesQuota(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	ws := m.ids["org-a"]["workspace"]

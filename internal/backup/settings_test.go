@@ -14,12 +14,24 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/backup"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("KY_PORT") == "" {
+		_ = os.Setenv("KY_PORT", "8080")
+	}
+	if os.Getenv("KY_DB_DRIVER") == "" {
+		_ = os.Setenv("KY_DB_DRIVER", "sqlite")
+	}
+	os.Exit(m.Run())
+}
 
 // sqliteInstance is a fresh SQLite store in a temp data dir, the way every backup adapter
 // test needs one.
 func sqliteInstance(t *testing.T) (*config.Config, store.Store) {
 	t.Helper()
+	testdb.SQLiteOnly(t, "SQLite backup adapter test")
 	dir := t.TempDir()
 	cfg := &config.Config{}
 	cfg.Server.AppName = "busnes_app"

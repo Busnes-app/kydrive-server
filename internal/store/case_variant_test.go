@@ -14,6 +14,7 @@ import (
 // A database upgraded with case-only clashes has no unique index yet: the store keeps new
 // variants out, renames nothing, and signs the exact spelling in.
 func TestCaseVariantsRefusedWhileClashesRemain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := Open(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "drive.db")}, bytes.Repeat([]byte{7}, 32))
 	if err != nil {

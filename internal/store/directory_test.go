@@ -10,6 +10,7 @@ import (
 )
 
 func TestApplyDirectoryUserOwnsNoRoleAndRevokesOnDisable(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "scim", Subject: "s-1", Username: "erin@example.com", Active: true})
@@ -37,6 +38,7 @@ func TestApplyDirectoryUserOwnsNoRoleAndRevokesOnDisable(t *testing.T) {
 }
 
 func TestApplyDirectoryUserRefusesBadInputAndLocalAccounts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "local", Username: "Admin", Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {
@@ -65,6 +67,7 @@ func TestApplyDirectoryUserRefusesBadInputAndLocalAccounts(t *testing.T) {
 }
 
 func TestCleanExpiredRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "u", Username: "u", Role: "user", Status: "active"}); err != nil {
@@ -101,6 +104,7 @@ func TestCleanExpiredRows(t *testing.T) {
 }
 
 func TestDirectoryRevisionTieFavoursTheRestrictiveEvent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	const at = 7
@@ -129,6 +133,7 @@ func TestDirectoryRevisionTieFavoursTheRestrictiveEvent(t *testing.T) {
 }
 
 func TestDirectoryDeactivatesLegacyUsername(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "legacy", Username: "jürgen", Role: "user", Status: "active", SSOProvider: "scim", SSOSubject: "j"}); err != nil {
@@ -150,6 +155,7 @@ func TestDirectoryDeactivatesLegacyUsername(t *testing.T) {
 
 // A login that read the account before its stored totp_enabled changed must not get a session after it.
 func TestSessionRefusedWhenMFAChangedSinceLogin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "m", Username: "m", PasswordHash: "h", Role: "user", Status: "active", TOTPSecretEnc: "sealed", RecoveryCodesHash: "[]"}); err != nil {

@@ -112,6 +112,7 @@ func storedState(t *testing.T, query func(string) *strings.Builder, dataDir stri
 // upload, upload session, blank whiteboard, download and guest route answers 403 e2e_only to
 // every credential, before authentication, the body or storage, and stores nothing.
 func TestHostedRefusesPlaintext(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	ctx, d, ids := context.Background(), m.st.Drive(), m.ids["org-a"]
 	if _, err := m.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('drive_guest_links','on',CURRENT_TIMESTAMP)`); err != nil {
@@ -186,6 +187,7 @@ func TestHostedRefusesPlaintext(t *testing.T) {
 
 // Single-tenant and self-hosted drives keep every plaintext route: the same calls succeed.
 func TestSingleTenantKeepsPlaintext(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx, d := context.Background(), st.Drive()
 	admin := loginAs(t, srv, st, "plainadmin", "admin")
@@ -241,6 +243,7 @@ var (
 // route is wrapped in s.plaintext, and the wrapped routes are exactly plaintextRoutes. Only
 // export_test.go may lift the guard.
 func TestPlaintextRoutesAreGuarded(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -316,6 +319,7 @@ func compact(s []string) []string {
 // TestSettingsAdvertiseE2EOnly: the public settings tell web and app clients, before sign-in,
 // that hosted refuses plaintext content; single mode never says so.
 func TestSettingsAdvertiseE2EOnly(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	if w := do(t, m.srv, http.MethodGet, "/api/settings", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"e2e_only":true`) {
 		t.Fatalf("hosted settings: %d %s", w.Code, w.Body)
@@ -329,6 +333,7 @@ func TestSettingsAdvertiseE2EOnly(t *testing.T) {
 // KyPost tickets store server-readable files too (U5-1), so hosted refuses issuing one and
 // uploading through one, even a ticket issued earlier, until KyPost's encrypted drop box exists.
 func TestHostedRefusesKyPostTickets(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	m.cfg.SSO.KySignOnIssuer = kypostIssuer
 	m.cfg.Server.AppURL = "https://drive.example"

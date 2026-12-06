@@ -14,6 +14,7 @@ import (
 // already-trashed files with the upgrade time (so retention does not purge them at once),
 // free trashed folder names, and be idempotent.
 func TestSchemaUpgradesLegacyDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	testdb.SQLiteOnly(t, "upgrades an older SQLite schema")

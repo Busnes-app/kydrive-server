@@ -12,6 +12,7 @@ import (
 )
 
 func TestOpenInNewTabPreferenceAPI(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	cookie := loginAs(t, srv, st, "prefuser", "user")
 	put := func(body string, csrf bool, c *http.Cookie) int {
@@ -65,6 +66,7 @@ func TestOpenInNewTabPreferenceAPI(t *testing.T) {
 
 // The About dialog's version badge reads /api/auth/me; signed-out callers never see the version.
 func TestMeReportsVersionOnlyWhenSignedIn(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	read := func(c *http.Cookie) map[string]any {
 		var out map[string]any

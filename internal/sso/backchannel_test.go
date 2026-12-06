@@ -22,6 +22,7 @@ import (
 const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
 
 func TestVerifyLogoutToken(t *testing.T) {
+	t.Parallel()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +165,7 @@ func signJWT(t *testing.T, key *rsa.PrivateKey, header map[string]string, claims
 
 // Logout tokens share the ID-token verifier, so a weak signing key cannot end sessions.
 func TestVerifyLogoutTokenRSAKeyFloor(t *testing.T) {
+	t.Parallel()
 	for _, bits := range []int{2047, 2048} {
 		key, err := rsa.GenerateKey(rand.Reader, bits)
 		if err != nil {

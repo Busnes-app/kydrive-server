@@ -126,6 +126,7 @@ var postgresOnly = map[string][]string{"drive_changes": {"trigger drive_changes_
 // A PostgreSQL drive has every table, column (of the same type: 64-bit where SQLite's INTEGER
 // is), index and trigger a SQLite one has, and nothing else but postgresOnly.
 func TestBackendsHaveTheSameColumns(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("compares a PostgreSQL drive with SQLite's")
 	}
@@ -158,6 +159,7 @@ func TestBackendsHaveTheSameColumns(t *testing.T) {
 
 // A schema entry appended for SQLite needs its PostgreSQL form in schema_postgres.go.
 func TestPostgresSchemaIsCurrent(t *testing.T) {
+	t.Parallel()
 	if drive.PostgresVersion != drive.SchemaVersion {
 		t.Fatalf("PostgreSQL schema is at %d, SQLite at %d: add the new entries to schema_postgres.go", drive.PostgresVersion, drive.SchemaVersion)
 	}
@@ -166,6 +168,7 @@ func TestPostgresSchemaIsCurrent(t *testing.T) {
 // Processes starting together on an empty PostgreSQL database all open it: one creates the
 // schema while the others wait, then find it done.
 func TestConcurrentFirstStartsOpen(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("SQLite opens one file with one writer")
 	}
@@ -191,6 +194,7 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 // Reopening an existing PostgreSQL database recorded at version 30 must apply the remaining migrations
 // so drive_cells, search tables, and drive_orgs.home_region persist across subsequent opens.
 func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("PostgreSQL upgrade path")
 	}

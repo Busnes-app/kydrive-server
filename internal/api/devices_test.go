@@ -72,6 +72,7 @@ func rawDB(t *testing.T, cfg *config.Config, q string, args ...any) {
 }
 
 func TestDeviceLink(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	user := loginAs(t, srv, st, "linker", "user")
 	expect := func(got *httptest.ResponseRecorder, code int, what string) {
@@ -130,6 +131,7 @@ func TestDeviceLink(t *testing.T) {
 }
 
 func TestDeviceToken(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	admin := loginAs(t, srv, st, "devadmin", "admin")
@@ -238,6 +240,7 @@ func TestDeviceToken(t *testing.T) {
 // A device token syncs files; it never creates a share or link, so revoking it leaves nothing
 // that still works.
 func TestDeviceTokenCreatesNoAccess(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	admin := loginAs(t, srv, st, "accadmin", "admin")
@@ -280,6 +283,7 @@ func TestDeviceTokenCreatesNoAccess(t *testing.T) {
 }
 
 func TestDeviceSelfUnlink(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "unlinker", "user")
 	expect := func(got *httptest.ResponseRecorder, code int, what string) {
@@ -323,6 +327,7 @@ func TestDeviceSelfUnlink(t *testing.T) {
 // TestDeviceAccount pins kydrive-desktop Q6/Q7: the token exchange names the account's immutable
 // ID, and GET /api/drive/device tells a device token, and only a device token, whose it is.
 func TestDeviceAccount(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "acct", "user")
 	type account struct {
@@ -358,6 +363,7 @@ func TestDeviceAccount(t *testing.T) {
 }
 
 func TestPhoneQRLink(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	user := loginAs(t, srv, st, "phoner", "user")
 	expect := func(got *httptest.ResponseRecorder, code int, what string) {
@@ -424,6 +430,7 @@ func TestPhoneQRLink(t *testing.T) {
 // Both authenticated endpoints expose the exact same directory identity. The local ID
 // remains for older clients; an org is reported only when the store owns that binding.
 func TestDeviceDirectoryClaims(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	m.cfg.SSO.KySignOnIssuer = "https://identity.e2e.test/tenant/"
 	for _, row := range []struct{ id, sub, org string }{{"a1", "Exact:Alice", "org-a"}, {"b1", "Exact:Bob", "org-b"}} {

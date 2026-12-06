@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
@@ -23,10 +22,13 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 	"github.com/google/uuid"
 )
 
 const testStaffOrg = "5ea1f000-0000-4000-8000-000000000001"
+
+var multiTestDB = migrated.New(drive.Tenancy{Mode: drive.TenancyMulti, StaffOrg: testStaffOrg})
 
 // recordOrgs records active orgs as the poll does (with their data keys), granted as an
 // answered report leaves them.
@@ -59,36 +61,6 @@ type multiAPI struct {
 	ids     map[string]map[string]string // org -> kind -> ID
 }
 
-// loadMultiConfig loads the environment's configuration for a multi-tenant test server. The
-// hosted build loads only a valid hosted environment, so there it sets one and then resets what
-// that adds (production, the Krotri issuer, SCIM off, object storage): both builds test the same
-// server, and the hosted startup checks are tested in internal/config.
-func loadMultiConfig(t *testing.T) *config.Config {
-	t.Helper()
-	if !config.HostedBuild() {
-		cfg, _ := config.LoadFromEnv()
-		return cfg
-	}
-	identity := filepath.Join(t.TempDir(), "identity.key")
-	if err := os.WriteFile(identity, []byte(strings.Repeat("34", 32)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for k, v := range map[string]string{"KYDRIVE_TENANCY": "multi", "KY_ENV": "production", "KY_KYSIGNON_ISSUER": "https://id.krotri.app",
-		"KY_ENCRYPTION_KEY": strings.Repeat("12", 32), "KYDRIVE_IDENTITY_KEY_FILE": identity, "KY_SESSION_SECRET": strings.Repeat("s", 32),
-		"KY_DB_DRIVER": "postgres", "KY_DB_DSN": "postgres://drive:pw@db/drive", "KY_CELLS": "e2e-1", "KYDRIVE_STAFF_ORG": testStaffOrg,
-		"KYDRIVE_S3_ENDPOINT": "https://objects.e2e.test", "KYDRIVE_S3_BUCKET": "drive-e2e", "KYDRIVE_S3_ACCESS_KEY": "e2e", "KYDRIVE_S3_SECRET_KEY": "e2e-secret"} {
-		t.Setenv(k, v)
-	}
-	cfg, err := config.LoadFromEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Server.Environment, cfg.Security.CookieSecure = "development", false
-	cfg.SSO.KySignOnIssuer, cfg.SCIM.Enabled = "", true
-	cfg.ObjectStorage = config.ObjectStorageConfig{}
-	return cfg
-}
-
 func setupEmptyMultiServer(t *testing.T, cells ...string) *multiAPI {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "drive-api-")
@@ -96,14 +68,15 @@ func setupEmptyMultiServer(t *testing.T, cells ...string) *multiAPI {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	t.Setenv("KY_DATA_DIR", dir)
-	cfg := loadMultiConfig(t)
-	db := testdb.Config(t)
-	db.DataDir = cfg.Database.DataDir
-	db.Tenancy, db.StaffOrg = drive.TenancyMulti, testStaffOrg
-	db.Cells = cells
-	cfg.Database = db
-	cfg.Captcha.Provider = "none"
+	var db config.DatabaseConfig
+	if len(cells) == 0 {
+		db = multiTestDB(t)
+	} else {
+		db = testdb.Config(t)
+		db.Tenancy, db.StaffOrg, db.Cells = drive.TenancyMulti, testStaffOrg, cells
+	}
+	cfg := newDefaultTestConfig(t, dir, db)
+	cfg.Security.KeyInDataDir = false
 	ctx := context.Background()
 	st, err := store.Open(ctx, cfg.Database, cfg.Security.EncryptionKey)
 	if err != nil {
@@ -126,10 +99,7 @@ func setupMultiServer(t *testing.T) *multiAPI {
 			t.Fatal(q, err)
 		}
 	}
-	hash, err := password.Hash("SuperSecretPass123!")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	recordOrgs(t, st.Drive(), raw, "org-a", "org-b")
 	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until','99999999999',CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`) // as a successful poll leaves it
 	users := [][4]string{{"staff", "admin", "active", testStaffOrg}}
@@ -299,6 +269,7 @@ var pathParam = regexp.MustCompile(`\{[a-z]+\.{0,3}\}`)
 // for each of org B's real IDs exactly as for an ID that never existed (an idempotent no-op
 // may succeed for both), and changes nothing of B's.
 func TestCrossOrgMatrix(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
 	before := m.orgBState(t)
@@ -342,6 +313,7 @@ func TestCrossOrgMatrix(t *testing.T) {
 // The org admin routes need X-Ky-Org naming an org staff may select, show only that org, and
 // audit each read there; the refused routes are 404; a member is no administrator.
 func TestAdminSurfaceIsBoundToOneOrg(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	for _, org := range []string{"", "no-such-org", testStaffOrg + "x"} {
 		if w := m.call("staff", org, http.MethodGet, "/api/drive/deleted-workspaces"); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "org_required") {
@@ -393,6 +365,7 @@ func TestAdminSurfaceIsBoundToOneOrg(t *testing.T) {
 
 // A customer account given role='admin' with the trigger dropped is still no administrator.
 func TestPlantedCustomerAdminIsRefused(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	for _, name := range []string{"users_admin_is_staff_insert", "users_admin_is_staff_update"} {
 		q := `DROP TRIGGER ` + name
@@ -436,6 +409,7 @@ var adminClass = map[string]string{
 var adminRoute = regexp.MustCompile(`HandleFunc\("([^"]+)",[^\n]*?s\.(platformAdmin|orgAdmin|singleTenantAdmin|requireAdmin)\(`)
 
 func TestAdminRoutesHaveTheirClass(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -472,6 +446,7 @@ func TestAdminRoutesHaveTheirClass(t *testing.T) {
 // caller is an org A member's session or an org A reader service token. Org B's tokens are left
 // as they were.
 func TestForeignServiceTokensAnswerAsMissing(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	ctx, d := context.Background(), m.st.Drive()
 	tokenB := func(secret string) string {

@@ -16,6 +16,7 @@ func installerBundle() applysetup.Common {
 }
 
 func TestInstallerAccountsResumeAndCheckAreReadOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	b := installerBundle()
@@ -57,6 +58,7 @@ func TestInstallerAccountsResumeAndCheckAreReadOnly(t *testing.T) {
 }
 
 func TestInstallerCollisionRollsBackAllAccountsAndOwnership(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	b := installerBundle()

@@ -79,6 +79,7 @@ func restoreStore(t *testing.T) (*SQLStore, drive.File) {
 }
 
 func TestResetAfterRestore(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, file := restoreStore(t)
 	if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=5,grant_expires=99999999999,report_inflight=1`); err != nil {
@@ -131,6 +132,7 @@ func TestResetAfterRestore(t *testing.T) {
 }
 
 func TestResetAfterRestoreRollsBackOnFailure(t *testing.T) {
+	t.Parallel()
 	s, _ := restoreStore(t)
 	if _, err := s.db.Exec(`CREATE TRIGGER refuse_restore_reset BEFORE DELETE ON drive_devices BEGIN SELECT RAISE(ABORT,'fixture reset failure'); END`); err != nil {
 		t.Fatal(err)
@@ -151,6 +153,7 @@ func TestResetAfterRestoreRollsBackOnFailure(t *testing.T) {
 }
 
 func TestRestoreClearsStagedSuiteFeedAndCursor(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cfg := config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "drive.db"), Tenancy: "multi", StaffOrg: "00000000-0000-4000-8000-000000000001"}
 	st, err := Open(ctx, cfg, bytes.Repeat([]byte{7}, 32))

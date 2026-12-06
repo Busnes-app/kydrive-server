@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
@@ -34,8 +33,9 @@ func postLogin(srv *api.Server, ip string, body map[string]string) *httptest.Res
 }
 
 func TestLoginFailuresAreIndistinguishable(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
-	hash, _ := password.Hash("SuperSecretPass123!")
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	for _, u := range []*store.User{
 		{ID: "usr_on", Username: "on", PasswordHash: hash, Role: "user", Status: "active", SSOProvider: "local"},
 		{ID: "usr_off", Username: "off", PasswordHash: hash, Role: "user", Status: "inactive", SSOProvider: "local"},
@@ -64,8 +64,9 @@ func TestLoginFailuresAreIndistinguishable(t *testing.T) {
 // The account window is per client (IPv6 by /64) and answers like a wrong password, so guessing
 // from elsewhere never keeps the owner out (DECISIONS: login lockout).
 func TestLoginLockoutIsPerClient(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
-	hash, _ := password.Hash("SuperSecretPass123!")
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	if err := st.Users().CreateUser(context.Background(), &store.User{ID: "usr_t", Username: "target", PasswordHash: hash, Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +95,7 @@ func TestLoginLockoutIsPerClient(t *testing.T) {
 // Rate-limit windows run on the server's clock, so a test can hold or pass one at will instead
 // of racing the wall clock on a loaded host.
 func TestLimiterWindowsFollowTheServerClock(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	start := time.Now()
 	api.SetClockForTest(srv, func() time.Time { return start })
@@ -132,6 +134,7 @@ func solvePoW(t *testing.T, srv *api.Server) string {
 }
 
 func TestPoWSolutionIsSingleUse(t *testing.T) {
+	t.Parallel()
 	srv, _, cfg := setupTestServer(t)
 	cfg.Captcha.Provider = "pow"
 	cfg.Captcha.DifficultyPoW = 2000
@@ -146,6 +149,7 @@ func TestPoWSolutionIsSingleUse(t *testing.T) {
 }
 
 func TestCredentialRoutesRefuseFormPosts(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	for _, path := range []string{"/api/auth/login"} {
 		for _, ct := range []string{"text/plain", "application/x-www-form-urlencoded", ""} {
@@ -170,6 +174,7 @@ func TestCredentialRoutesRefuseFormPosts(t *testing.T) {
 }
 
 func TestCrossSiteWritesAreRefused(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	session := loginAs(t, srv, st, "xsite", "admin")
 	for _, tc := range []struct{ header, value string }{
@@ -215,8 +220,9 @@ func TestCrossSiteWritesAreRefused(t *testing.T) {
 }
 
 func TestCSRFTokenIsBoundToTheSession(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
-	hash, _ := password.Hash("SuperSecretPass123!")
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	if err := st.Users().CreateUser(context.Background(), &store.User{ID: "usr_c", Username: "csrf", PasswordHash: hash, Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +273,7 @@ func TestCSRFTokenIsBoundToTheSession(t *testing.T) {
 }
 
 func TestSSOErrorsDoNotLeakDetail(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := setupTestServer(t)
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, httptest.NewRequest("GET", "/api/sso/kysignon/login", nil))
@@ -276,6 +283,7 @@ func TestSSOErrorsDoNotLeakDetail(t *testing.T) {
 }
 
 func TestDirectoryWebhookStatusCodes(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	const secret = "hook-secret-16-bytes"
 	cfg.SSO.KySignOnHMACSecret = secret

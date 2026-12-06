@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
@@ -133,7 +132,7 @@ func LastBulkCheck(s recoveryclient.Settings) (BulkCheck, bool, error) {
 // (false) without a bulk repository, within a week of the last attempt, or while another bulk
 // operation holds the lock (ErrBulkBusy; tried again after the next deposit).
 func CheckBulkIfDue(ctx context.Context, cfg *config.Config, s recoveryclient.Settings, now time.Time) (BulkCheck, bool, error) {
-	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") == "" {
+	if bulkRepositoryRaw(cfg.Database.DataDir) == "" {
 		return BulkCheck{}, false, nil
 	}
 	last, ok, err := LastBulkCheck(s)

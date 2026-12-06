@@ -9,6 +9,7 @@ import (
 // fed them) are retired (whole-drive E2E decision 6, OQ4 a): each of their routes answers 404,
 // signed in or not. Guest links keep DELETE /api/drive/links/{id}.
 func TestRemovedLinksAnswer404(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "linksadmin", "admin")
 	for _, rt := range []struct{ method, path string }{

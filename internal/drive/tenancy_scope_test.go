@@ -146,6 +146,7 @@ func same(t *testing.T, what string, cross, missing error) {
 // A member of org A reaches nothing of org B's by naming B's IDs, and every refusal is the one
 // a random ID gets.
 func TestCrossOrgStore(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	missing := uuid.NewString()
@@ -220,6 +221,7 @@ func TestCrossOrgStore(t *testing.T) {
 
 // Two orgs may each have a shared workspace of the same name; one org may not have two.
 func TestWorkspaceNamesArePerOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	if err := drive.NameFree(o.ctx, o.d, "org-b", "Team (2)"); err != nil {
 		t.Fatalf("a free name refused: %v", err)
@@ -235,6 +237,7 @@ func TestWorkspaceNamesArePerOrg(t *testing.T) {
 // Every write path a member uses stamps its rows with the member's org, so none of them
 // relies on the single-tenant default.
 func TestWritesNameTheirOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	must := func(what string, err error) {
@@ -294,6 +297,7 @@ func TestWritesNameTheirOrg(t *testing.T) {
 // A member of an org that is suspended, scheduled for deletion or disabled holds nothing and
 // no credential works; the member's own org comes back whole on resume.
 func TestInactiveOrgStopsItsMembers(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	for _, change := range []string{`status='suspended'`, `status='deletion_scheduled'`, `enabled=0`} {
@@ -324,6 +328,7 @@ func TestInactiveOrgStopsItsMembers(t *testing.T) {
 // With the same-org triggers gone and cross-org rows planted directly, the store still gives
 // a member nothing in another org: rank, item loads and moves check the org themselves.
 func TestScopingHoldsWithoutTriggers(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	oneOrg := triggers(t, o.db, "", "%one_org%")
@@ -369,6 +374,7 @@ func TestScopingHoldsWithoutTriggers(t *testing.T) {
 // On a multi-tenant store only the staff org holds role='admin': the database refuses it
 // elsewhere, and the store refuses an administrator planted outside it.
 func TestOnlyStaffAdminister(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	if _, err := o.db.Exec(`UPDATE users SET role='admin' WHERE id='a1'`); !refused(err) {
@@ -396,6 +402,7 @@ func TestOnlyStaffAdminister(t *testing.T) {
 
 // Staff act in the org they select, and another org's objects answer as unknown ones there.
 func TestStaffActInTheSelectedOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	inA, inB := drive.WithOrg(ctx, "org-a"), drive.WithOrg(ctx, "org-b")
@@ -431,6 +438,7 @@ func TestStaffActInTheSelectedOrg(t *testing.T) {
 
 // What customers have no administrator for is refused on a multi-tenant store (D10).
 func TestSharedWorkspaceAdministrationIsSingleTenant(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := drive.WithOrg(o.ctx, "org-a"), o.d
 	_, createErr := d.CreateWorkspace(ctx, "staff", "New", 1<<20)
@@ -451,6 +459,7 @@ func TestSharedWorkspaceAdministrationIsSingleTenant(t *testing.T) {
 // A multi-tenant store records its staff org and seeds its row; it refuses a staff org that
 // is not a canonical UUID or is the default org, and a database recorded with another.
 func TestStaffOrgIsRecorded(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	var status string
 	var seeded int
@@ -470,6 +479,7 @@ func TestStaffOrgIsRecorded(t *testing.T) {
 // A single-tenant install's audit still lists what actors without an account record (the
 // system, a guest link): they land in its one org.
 func TestSingleTenantAuditKeepsSystemEvents(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	ctx, d := context.Background(), st.Drive()
 	for _, actor := range []string{"system", "guest-link:x", "removed-account"} {
@@ -495,6 +505,7 @@ func TestSingleTenantAuditKeepsSystemEvents(t *testing.T) {
 // On a multi-tenant store, a guest download and a retention purge are audited in the org of
 // the workspace they touched, not as platform rows.
 func TestWorkerAndGuestEventsLandInTheirOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	if _, err := d.GuestFile(ctx, o.guestB, "", o.fileB.ID); err != nil {
@@ -515,6 +526,7 @@ func TestWorkerAndGuestEventsLandInTheirOrg(t *testing.T) {
 // Revoking another org's service token fails exactly as revoking one that never existed, and
 // leaves it working.
 func TestForeignServiceTokenIsMissing(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	id, err := d.CreateServiceToken(ctx, "b1", o.teamB.ID, "robot", "reader", "svc-b")

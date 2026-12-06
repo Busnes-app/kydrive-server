@@ -88,6 +88,7 @@ func poolOrgs(t *testing.T) *orgs {
 // A write that adds bytes needs an unexpired grant with room, checked in its transaction. An
 // unanswered report's snapshot is the limit until its answer.
 func TestPoolGrantAdmitsGrowth(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0 WHERE seeded=0`); err != nil {
 		t.Fatal(err)
@@ -132,6 +133,7 @@ func TestPoolGrantAdmitsGrowth(t *testing.T) {
 // A grant expires GrantTTL after its report was frozen, however late the answer: one sent 15
 // minutes ago grants nothing. KyIdentity's ttl is never longer.
 func TestPoolGrantExpiresFromSend(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	r, _ := o.freeze(t, true, "org-a")
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_sent=report_sent-? WHERE id='org-a'`, drive.GrantTTL); err != nil {
@@ -156,6 +158,7 @@ func TestPoolGrantExpiresFromSend(t *testing.T) {
 // Over the pool (grant 0, the downgrade rule), writes that add bytes are refused and nothing
 // else is: a move inside the org, trash and purge keep working.
 func TestPoolOverPoolStillMovesAndFrees(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "a1")
 	noErr(t, "My files", err)
@@ -172,6 +175,7 @@ func TestPoolOverPoolStillMovesAndFrees(t *testing.T) {
 
 // The staff org holds no pool, and is never reported.
 func TestPoolSkipsTheStaffOrg(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "staff")
 	noErr(t, "staff My files", err)
@@ -185,6 +189,7 @@ func TestPoolSkipsTheStaffOrg(t *testing.T) {
 // A stale answer keeps the grant until it expires and fences the org's reports until the
 // operator advances its sequence; unknown_org drops the grant.
 func TestPoolStaleAndUnknownAnswers(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	a, _ := o.freeze(t, true, "org-a")
 	b, _ := o.freeze(t, false, "org-b")
@@ -222,6 +227,7 @@ func TestPoolStaleAndUnknownAnswers(t *testing.T) {
 // A write that uses half the grant makes the org due at the next fast pass; a reply to a
 // changed poll row does too.
 func TestPoolHalfGrantIsDue(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	r, _ := o.freeze(t, true, "org-a")
 	o.freeze(t, true, "org-b")
@@ -245,6 +251,7 @@ func TestPoolHalfGrantIsDue(t *testing.T) {
 // Two replicas (independent pools on one PostgreSQL database) race uploads with room for one: exactly one
 // lands. With room for all, every one lands (serialization aborts are retried).
 func TestPoolRacingReplicasKeepTheGrant(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	d2 := o.d // SQLite has one writer and multi mode requires PostgreSQL
 	if testdb.Postgres() {
@@ -292,6 +299,7 @@ func TestPoolRacingReplicasKeepTheGrant(t *testing.T) {
 // Every path that adds file bytes ends in fits: publishTX adds versions, startUpload
 // reserves sessions, and nothing adds removed viewing copies (D10).
 func TestOnlyFitsAddsBytes(t *testing.T) {
+	t.Parallel()
 	files, err := os.ReadDir(".")
 	noErr(t, "read dir", err)
 	re := regexp.MustCompile(`INSERT INTO drive_(versions|upload_sessions|view_copies)\b`)
@@ -315,6 +323,7 @@ func TestOnlyFitsAddsBytes(t *testing.T) {
 // One org that cannot be reported (an exhausted sequence) does not stop the others: its
 // error comes back beside their reports.
 func TestPoolOneBadOrgDoesNotStarveTheRest(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	if _, err := o.db.Exec(`INSERT INTO drive_orgs(id,status,report_seq) VALUES('org-0','active',9223372036854775807)`); err != nil {
 		t.Fatal(err)
@@ -332,6 +341,7 @@ func TestPoolOneBadOrgDoesNotStarveTheRest(t *testing.T) {
 // move still passes. An answer outside its report's bounds drops the grant rather than
 // leaving the report unanswered.
 func TestPoolDowngradeThroughAnAnswer(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "a1")
 	noErr(t, "My files", err)
@@ -370,6 +380,7 @@ func (o *orgs) count(t *testing.T, q string, args ...any) int {
 // An unanswered report is retryable when the freeze blocks the write or the grant is
 // missing or expired. A write above a confirmed ceiling is still a quota refusal.
 func TestPoolRefreshingError(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	// First grant: 1000 bytes of headroom above current usage (0).
 	r, ok := o.freeze(t, true, "org-a")
@@ -420,6 +431,7 @@ func TestPoolRefreshingError(t *testing.T) {
 }
 
 func TestCompleteUploadWaitsForGrantWithoutRewritingBlob(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	staging := objects.DirTree(filepath.Join(t.TempDir(), "staging"))
 	u, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "resume.bin", Size: 4}, 4)
@@ -467,6 +479,7 @@ func TestCompleteUploadWaitsForGrantWithoutRewritingBlob(t *testing.T) {
 }
 
 func TestRetryPool(t *testing.T) {
+	t.Parallel()
 	// Retries ErrPoolRefreshing until it clears.
 	attempts := 0
 	err := drive.RetryPool(context.Background(), func() error {
@@ -504,6 +517,7 @@ func TestRetryPool(t *testing.T) {
 // An open vault upload reserves its size in the org pool until it commits or ends, as it does
 // in a single-tenant workspace quota, so open sessions cannot together pass the grant.
 func TestPoolCountsOpenVaultUploads(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	r, _ := o.freeze(t, true, "org-a")
 	o.apply(t, okAnswer(r, 20))
@@ -523,6 +537,7 @@ func TestPoolCountsOpenVaultUploads(t *testing.T) {
 }
 
 func TestPoolReconcilesUploadReservations(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	staging := objects.DirTree(filepath.Join(t.TempDir(), "staging"))
 	r, ok := o.freeze(t, true, "org-a")

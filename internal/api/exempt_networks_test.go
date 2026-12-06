@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -87,7 +87,7 @@ func networksStatus(t *testing.T, w *httptest.ResponseRecorder) (networks, envir
 
 func createLocalUser(t *testing.T, st store.Store, username, pass string) {
 	t.Helper()
-	hash, _ := password.Hash(pass)
+	hash := testPasswordHash(t, pass)
 	if err := st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_" + username, Username: username, PasswordHash: hash, Role: "user", Status: "active", SSOProvider: "local",
 	}); err != nil {
@@ -95,10 +95,24 @@ func createLocalUser(t *testing.T, st store.Store, username, pass string) {
 	}
 }
 
+func setupExemptServer(t *testing.T, exempt, trustedProxies string) (*api.Server, store.Store, *config.Config) {
+	t.Helper()
+	return setupTestServerWith(t, func(cfg *config.Config) {
+		cfg.Security.RateLimitExemptNetworks = exempt
+		if trustedProxies != "" {
+			proxies, err := config.ParseTrustedProxies(trustedProxies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Security.TrustedProxies = proxies
+		}
+	})
+}
+
 // An allowlisted office goes past the per-client sign-in window; everyone else keeps it.
 func TestExemptNetworkSkipsThePerIPLoginLimit(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, _, _ := setupTestServer(t)
+	t.Parallel()
+	srv, _, _ := setupExemptServer(t, officeRange, "")
 
 	for i := 1; i <= 60; i++ {
 		if code := signIn(t, srv, officePeer, "", i); code != http.StatusUnauthorized {
@@ -118,8 +132,8 @@ func TestExemptNetworkSkipsThePerIPLoginLimit(t *testing.T) {
 // The exemption covers the per-IP window only: ten wrong guesses at one account from the
 // office still close that account's window there, and the right password is then refused.
 func TestExemptNetworkKeepsThePerAccountLoginWindow(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
+	t.Parallel()
+	srv, st, _ := setupExemptServer(t, officeRange, "")
 	createLocalUser(t, st, "carol", "SuperSecretPass123!")
 	try := func(pass string) int {
 		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"carol","password":"`+pass+`"}`, officePeer, "", nil).Code
@@ -136,8 +150,8 @@ func TestExemptNetworkKeepsThePerAccountLoginWindow(t *testing.T) {
 
 // With no trusted proxy, X-Forwarded-For is the caller's own claim and buys no exemption.
 func TestForgedForwardedForCannotClaimAnExemptNetwork(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, _, _ := setupTestServer(t)
+	t.Parallel()
+	srv, _, _ := setupExemptServer(t, officeRange, "")
 
 	for i := 1; i <= 20; i++ {
 		signIn(t, srv, outsidePeer, "203.0.113.5", i)
@@ -150,9 +164,8 @@ func TestForgedForwardedForCannotClaimAnExemptNetwork(t *testing.T) {
 // Behind a trusted proxy the forwarded client is the one matched, and a client that
 // prepends an office address to the chain is matched on the entry the proxy appended.
 func TestExemptNetworkMatchesTheClientATrustedProxyReports(t *testing.T) {
-	t.Setenv("KY_TRUSTED_PROXIES", "192.0.2.0/24")
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, _, _ := setupTestServer(t)
+	t.Parallel()
+	srv, _, _ := setupExemptServer(t, officeRange, "192.0.2.0/24")
 
 	for i := 1; i <= 30; i++ {
 		if code := signIn(t, srv, "192.0.2.7:41000", "203.0.113.5", i); code == http.StatusTooManyRequests {
@@ -170,8 +183,8 @@ func TestExemptNetworkMatchesTheClientATrustedProxyReports(t *testing.T) {
 // Password change from the office skips the per-IP window (10 a minute) but keeps the
 // per-account one (5 a minute); from elsewhere the per-IP window still closes.
 func TestExemptNetworkKeepsThePasswordChangeAccountLimit(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
+	t.Parallel()
+	srv, st, _ := setupExemptServer(t, officeRange, "")
 	change := func(session *http.Cookie, peer string) int {
 		return exemptCall(t, srv, "POST", "/api/auth/change-password", `{"current_password":"nope","new_password":"AnotherPass456!"}`, peer, "", session).Code
 	}
@@ -204,8 +217,8 @@ func TestExemptNetworkKeepsThePasswordChangeAccountLimit(t *testing.T) {
 
 // Step-up from the office skips the per-IP sign-in window but keeps the account window.
 func TestExemptNetworkKeepsTheStepUpAccountWindow(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
+	t.Parallel()
+	srv, st, _ := setupExemptServer(t, officeRange, "")
 	session := loginAs(t, srv, st, "gina", "user")
 	for i := 1; i <= 25; i++ { // more than the per-IP window, all from the office
 		signIn(t, srv, officePeer, "", i)
@@ -229,8 +242,8 @@ func TestExemptNetworkKeepsTheStepUpAccountWindow(t *testing.T) {
 // An admin's list takes effect at once, is stored canonically, audited, counted, and still
 // there after a restart; the environment's list stays alongside it.
 func TestAdminSetsExemptNetworks(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", "198.18.7.0/24")
-	srv, st, cfg := setupTestServer(t)
+	t.Parallel()
+	srv, st, cfg := setupExemptServer(t, "198.18.7.0/24", "")
 	admin := loginAs(t, srv, st, "alice", "admin")
 	get := func(s *api.Server) *httptest.ResponseRecorder {
 		return exemptCall(t, s, "GET", "/api/settings/rate-limit-networks", "", "192.0.2.1:1234", "", admin)
@@ -289,6 +302,7 @@ func TestAdminSetsExemptNetworks(t *testing.T) {
 
 // Members cannot read or change the list; anonymous callers neither.
 func TestExemptNetworksAreAdminOnly(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	member := loginAs(t, srv, st, "bob", "user")
 	if w := exemptCall(t, srv, "GET", "/api/settings/rate-limit-networks", "", "192.0.2.1:1234", "", member); w.Code != http.StatusForbidden {
@@ -307,6 +321,7 @@ func TestExemptNetworksAreAdminOnly(t *testing.T) {
 
 // A list that would switch the limit off widely is refused and nothing changes.
 func TestExemptNetworksRefuseBroadOrInvalidRanges(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "alice", "admin")
 	if w := putNetworks(t, srv, admin, officeRange); w.Code != http.StatusOK {
@@ -330,8 +345,8 @@ func TestExemptNetworksRefuseBroadOrInvalidRanges(t *testing.T) {
 // A stored list that no longer parses is dropped at startup for the environment's list:
 // fewer exemptions, never more.
 func TestUnreadableStoredExemptNetworksAreDropped(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", "198.18.7.0/24")
-	_, st, cfg := setupTestServer(t)
+	t.Parallel()
+	_, st, cfg := setupExemptServer(t, "198.18.7.0/24", "")
 	if err := st.Settings().SetSetting(context.Background(), "rate_limit_exempt_networks", "203.0.113.0/24,10.0.0.0/8"); err != nil {
 		t.Fatal(err)
 	}
@@ -348,6 +363,7 @@ func TestUnreadableStoredExemptNetworksAreDropped(t *testing.T) {
 // officeBudget keys a minute; over a 15-minute account window that must stay
 // well under the limiter's capacity, or office traffic could evict live account windows.
 func TestOfficeBudgetFitsTheLimiter(t *testing.T) {
+	t.Parallel()
 	if minted := api.OfficeBudgetForTest * 15; minted > api.AttemptsCapForTest*2/3 {
 		t.Fatalf("office traffic can mint %d keys in 15 minutes, against a cap of %d", minted, api.AttemptsCapForTest)
 	}
@@ -356,8 +372,8 @@ func TestOfficeBudgetFitsTheLimiter(t *testing.T) {
 // All listed networks share one sign-in budget; once it is spent, each office address meets
 // its own ordinary per-IP window again.
 func TestOfficeBudgetFallsBackToThePerIPLimit(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
+	t.Parallel()
+	srv, st, _ := setupExemptServer(t, officeRange, "")
 	holdClock(srv)
 	admin := loginAs(t, srv, st, "alice", "admin")
 
@@ -403,8 +419,8 @@ func (c countingStore) Users() store.UserStore { return countingUsers{c.Store.Us
 // The same for sign-in: concurrent office guesses at one account reach the lookup and the
 // password hash at most ten times.
 func TestConcurrentOfficeSignInsCannotOutrunTheAccountWindow(t *testing.T) {
-	t.Setenv("KY_RATE_LIMIT_EXEMPT_NETWORKS", officeRange)
-	srv, st, _ := setupTestServer(t)
+	t.Parallel()
+	srv, st, _ := setupExemptServer(t, officeRange, "")
 	var lookups atomic.Int64
 	api.SetStoreForTest(srv, countingStore{st, &lookups})
 	var wg sync.WaitGroup

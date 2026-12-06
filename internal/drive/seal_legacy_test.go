@@ -64,6 +64,7 @@ func count(t *testing.T, d *drive.Store, q string, args ...any) int {
 }
 
 func TestSealLegacyBlobsSwapsEveryReference(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	old := legacy(t, root, "legacy bytes")
@@ -113,6 +114,7 @@ func TestSealLegacyBlobsSwapsEveryReference(t *testing.T) {
 
 // A crash after the swap commits leaves the old blob and its retire row; the rerun removes it.
 func TestSealLegacyBlobsFinishesAfterCrash(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	old := legacy(t, root, "legacy bytes")
@@ -140,6 +142,7 @@ func TestSealLegacyBlobsFinishesAfterCrash(t *testing.T) {
 // A purge or copy landing between the sealed copy and the swap never leaves a version
 // without bytes, and the purge never releases a blob the swap still needs.
 func TestSealLegacyBlobsRacesPurgeAndCopy(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	old := legacy(t, root, "purged")
@@ -190,6 +193,7 @@ func TestSealLegacyBlobsRacesPurgeAndCopy(t *testing.T) {
 
 // Run sealing alongside copies, purges and retention; afterwards every version has its bytes.
 func TestSealLegacyBlobsConcurrentWithPurge(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	if err := d.Quota(ctx, "admin", w.ID, 1<<20); err != nil {

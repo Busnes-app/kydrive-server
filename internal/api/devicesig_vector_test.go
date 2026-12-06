@@ -21,6 +21,7 @@ import (
 // was made once and checked with `openssl dgst -sha256 -verify`; ECDSA is randomized, so tests
 // verify it and never compare a fresh one.
 func TestDeviceSigningGoldenVector(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/device-signing-v1.json")
 	if err != nil {
 		t.Fatal(err)

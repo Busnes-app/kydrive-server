@@ -8,6 +8,7 @@ import (
 
 // The browser adapter signs requests itself; its copy of the signed header list must match.
 func TestVaultBrowserSignsTheServerHeaders(t *testing.T) {
+	t.Parallel()
 	src, err := os.ReadFile("../../cmd/vault-browser/main_js.go")
 	if err != nil {
 		t.Fatal(err)

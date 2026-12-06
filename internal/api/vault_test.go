@@ -23,6 +23,7 @@ import (
 )
 
 func TestVaultWitnessAndRevocation(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	hybrid := func() *hybridsig.PrivateKey {
 		t.Helper()
@@ -376,6 +377,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 // here comes from httptest's) in two orgs do not spend each other's, and the per-address
 // ceiling still stops a flood before authentication (DB-M1).
 func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	m.cfg.Vault = config.VaultConfig{Publisher: mustHybrid(t), Witness: mustHybrid(t).Public()}
 	srv := api.NewServer(m.cfg, m.st)

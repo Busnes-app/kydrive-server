@@ -15,6 +15,7 @@ import (
 // records the server lacks, with their signers' keys and its own witness checkpoint, and
 // refuses a server log that is not a prefix of its own.
 func TestSessionReplay(t *testing.T) {
+	t.Parallel()
 	org := uuid.NewString()
 	witness, err := hybridsig.Generate()
 	if err != nil {

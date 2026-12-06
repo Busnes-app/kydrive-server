@@ -15,6 +15,7 @@ import (
 // statement in its revision's place, membership heads never go back, and a file S1 purged
 // whole is left out.
 func TestVaultFeedBackfill(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	v, x, y, z := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	manifest := func(head int) string { return fmt.Sprintf(`{"head":{"sequence":%d}}`, head) }

@@ -26,6 +26,7 @@ func newTestStore(t *testing.T) store.Store {
 }
 
 func TestUserStoreLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -108,6 +109,7 @@ func TestUserStoreLifecycle(t *testing.T) {
 }
 
 func TestSessionStoreLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -151,6 +153,7 @@ func TestSessionStoreLifecycle(t *testing.T) {
 }
 
 func TestGroupStoreAndMembers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -190,6 +193,7 @@ func TestGroupStoreAndMembers(t *testing.T) {
 }
 
 func TestAuditAndSettings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 
@@ -221,6 +225,7 @@ func TestAuditAndSettings(t *testing.T) {
 }
 
 func TestDeleteSettingIsIdempotent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 

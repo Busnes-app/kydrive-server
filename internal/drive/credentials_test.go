@@ -16,6 +16,7 @@ import (
 )
 
 func TestSweepOrphansKeepsReferencedAndFreshFiles(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -54,6 +55,7 @@ func TestSweepOrphansKeepsReferencedAndFreshFiles(t *testing.T) {
 }
 
 func TestQuotaUsageUsesWorkspaceIndex(t *testing.T) {
+	t.Parallel()
 	testdb.SQLiteOnly(t, "EXPLAIN QUERY PLAN")
 	st, w, _ := fixture(t)
 	plan, err := drive.QueryPlan(context.Background(), st.Drive(), drive.UsedQuery, w.ID)
@@ -66,6 +68,7 @@ func TestQuotaUsageUsesWorkspaceIndex(t *testing.T) {
 }
 
 func TestGlobalTrashRetention(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	mine, err := d.EnsurePersonalWorkspace(ctx, "worker")
@@ -123,6 +126,7 @@ func TestGlobalTrashRetention(t *testing.T) {
 // Credentials are issued only while the browser sign-in that asked for them is live: a request
 // authenticated before a logout or password reset cannot mint one after it.
 func TestCredentialsNeedALiveLogin(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d := st.Drive()
 	managers(t, d, w)
@@ -161,6 +165,7 @@ func TestCredentialsNeedALiveLogin(t *testing.T) {
 // A password reset or replacement ends the credentials that outlive a password: service
 // tokens and linked computers stop at once, as sessions do.
 func TestPasswordChangeRevokesCredentials(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, change := range map[string]func(store.Store) error{
 		"forced replacement": func(st store.Store) error {
@@ -215,6 +220,7 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 // directory deactivation revokes the account's guest links, and reactivation does not bring them
 // back.
 func TestAccountSecurityRevokesGuestLinks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	local := func(st store.Store) error {
 		return drive.ExecSQL(ctx, st.Drive(), `UPDATE users SET sso_provider='local',password_hash='old',must_change_password=true WHERE id='worker'`)
@@ -269,6 +275,7 @@ func TestAccountSecurityRevokesGuestLinks(t *testing.T) {
 // The request's old login was authenticated before reset, but issuance resumes only after
 // reset committed. The request must not leave a new credential behind the revocation.
 func TestGuestLinkIssuanceAfterPasswordReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, w, _ := fixture(t)
 	d := st.Drive()

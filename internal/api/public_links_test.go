@@ -52,6 +52,7 @@ func publicUpload(t *testing.T, srv *api.Server, owner *http.Cookie, body, extra
 // Owner limits over HTTP, the anonymous routes' headers, and one 404 for an unknown,
 // expired, revoked or spent link.
 func TestPublicLinkRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	owner := loginAs(t, srv, st, "sharer", "user")
 	for body, want := range map[string]int{
@@ -128,6 +129,7 @@ func TestPublicLinkRoutes(t *testing.T) {
 
 // A public link is a session-outliving credential: creating one needs a fresh step-up.
 func TestPublicLinkNeedsStepUp(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	owner := loginAs(t, srv, st, "stale", "user")
 	api.SetClockForTest(srv, func() time.Time { return time.Now().Add(10 * time.Minute) })
@@ -140,6 +142,7 @@ func TestPublicLinkNeedsStepUp(t *testing.T) {
 // The staff hooks are administrator routes; a member is refused, and a strike reaches the
 // owner's status and closes sharing.
 func TestPublicLinkStaffRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "staffer", "admin")
 	owner := loginAs(t, srv, st, "uploader", "user")
@@ -187,6 +190,7 @@ func TestPublicLinkStaffRoutes(t *testing.T) {
 
 // Multi-tenant: staff must name the org; a member and staff acting in another org are refused.
 func TestPublicLinkStaffRoutesAreOrgBound(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	body := `{"account":"b1","notice":"N1"}`
 	if got := m.callBody("staff", "", "POST", "/api/staff/public-strikes", body); got.Code != 400 {

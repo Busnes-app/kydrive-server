@@ -9,10 +9,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
@@ -69,26 +69,44 @@ func SQLiteOnly(t testing.TB, why string) {
 	}
 }
 
+var (
+	adminPoolsMu sync.Mutex
+	adminPools   = map[string]*sql.DB{}
+)
+
+func postgresAdminPool(dsn string) (*sql.DB, error) {
+	adminPoolsMu.Lock()
+	defer adminPoolsMu.Unlock()
+	if db, ok := adminPools[dsn]; ok {
+		return db, nil
+	}
+	// The "pgx" driver is registered by the store package, which every caller imports.
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
+	adminPools[dsn] = db
+	return db, nil
+}
+
 func postgresConfig(t *testing.T, dsn string) config.DatabaseConfig {
 	t.Helper()
 
-	// The "pgx" driver is registered by the store package, which every caller imports.
-	admin, err := sql.Open("pgx", dsn)
+	admin, err := postgresAdminPool(dsn)
 	if err != nil {
 		t.Fatalf("testdb: open postgres: %v", err)
 	}
 
 	schema := "t_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	if _, err := admin.ExecContext(context.Background(), "CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("testdb: create schema %s: %v", schema, errors.Join(err, admin.Close()))
+		t.Fatalf("testdb: create schema %s: %v", schema, err)
 	}
 
 	t.Cleanup(func() {
 		if _, err := admin.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
 			t.Logf("testdb: drop schema %s: %v", schema, err)
-		}
-		if err := admin.Close(); err != nil {
-			t.Logf("testdb: close: %v", err)
 		}
 	})
 

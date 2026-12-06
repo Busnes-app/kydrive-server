@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -31,9 +30,10 @@ func signedIn(t *testing.T, srv *api.Server, cookie *http.Cookie) bool {
 // Local two-factor sign-in is removed (two-factor is KyIdentity's). An account that had it on
 // keeps its stored secret and codes, unused, and signs in with its password alone.
 func TestLocalMFAIsGone(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
-	hash, _ := password.Hash("SuperSecretPass123!")
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	if err := st.Users().CreateUser(ctx, &store.User{
 		ID: "usr_mfa", Username: "mfa", PasswordHash: hash, Role: "user", Status: "active", SSOProvider: "local",
 		TOTPEnabled: true, TOTPSecretEnc: "sealed", RecoveryCodesHash: `["a","b"]`,

@@ -15,6 +15,7 @@ import (
 )
 
 func TestReplicaConfigSingleUnchanged(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	for _, accept := range []bool{false, true} {
 		if _, err := st.UpdateReplicaConfig(t.Context(), nil, accept); err == nil {
@@ -27,6 +28,7 @@ func TestReplicaConfigSingleUnchanged(t *testing.T) {
 }
 
 func TestReplicaConfigAtomic(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("multi-mode coordination uses PostgreSQL")
 	}
@@ -142,6 +144,7 @@ func TestReplicaConfigAtomic(t *testing.T) {
 }
 
 func TestReplicaConfigPrivateSetting(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	if err := st.Settings().SetSetting(t.Context(), config.ReplicaConfigSetting, "private-marker"); err != nil {
 		t.Fatal(err)

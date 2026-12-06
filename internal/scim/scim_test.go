@@ -35,6 +35,7 @@ func setupSCIMServer(t *testing.T) (*scim.Server, *http.ServeMux, string) {
 }
 
 func TestSCIMUserLifecycle(t *testing.T) {
+	t.Parallel()
 	srv, mux, token := setupSCIMServer(t)
 	handler := srv.AuthMiddleware(mux)
 
@@ -125,6 +126,7 @@ func TestSCIMUserLifecycle(t *testing.T) {
 }
 
 func TestSCIMAuthEnforcement(t *testing.T) {
+	t.Parallel()
 	srv, mux, _ := setupSCIMServer(t)
 	handler := srv.AuthMiddleware(mux)
 
@@ -139,6 +141,7 @@ func TestSCIMAuthEnforcement(t *testing.T) {
 }
 
 func TestSCIMReadsHideNonSCIMAccounts(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open(context.Background(), testdb.Config(t), testdb.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +184,7 @@ func TestSCIMReadsHideNonSCIMAccounts(t *testing.T) {
 // An IdP may name attributes by their full core-schema URN (RFC 7644 §3.10); a deactivation sent
 // that way must deactivate, not answer 200 and change nothing (pass 4 O-R2).
 func TestSCIMPatchAcceptsSchemaURNPaths(t *testing.T) {
+	t.Parallel()
 	srv, mux, token := setupSCIMServer(t)
 	handler := srv.AuthMiddleware(mux)
 	do := func(method, path string, payload any) *httptest.ResponseRecorder {

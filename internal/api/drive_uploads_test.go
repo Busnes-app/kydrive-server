@@ -28,6 +28,7 @@ func putChunk(t *testing.T, srv *api.Server, cookie *http.Cookie, id, contentRan
 }
 
 func TestResumableUploadRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "upadmin", "admin")
@@ -139,6 +140,7 @@ func TestResumableUploadRoutes(t *testing.T) {
 // Completing a resumable upload re-seals the whole file in one request; its 201 must still
 // arrive after the server's write timeout, or the client retries a file already published.
 func TestCompletionOutlastsServerTimeouts(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "slowupadmin", "admin")
@@ -186,6 +188,7 @@ func TestCompletionOutlastsServerTimeouts(t *testing.T) {
 // A completion runs on after its connection drops, so shutdown must wait for it before the store
 // closes (WaitDetached); the tracked wrapper on its route is what makes it visible (pass 4 O-R1).
 func TestDetachedTrackingCoversACompletionInFlight(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "inflight", "user")
 	var mine struct{ ID string }

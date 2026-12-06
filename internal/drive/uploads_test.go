@@ -54,6 +54,7 @@ func readFile(t *testing.T, blobs string, f drive.File) string {
 }
 
 func TestUploadSessionRoundTrip(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 30})
@@ -83,6 +84,7 @@ func TestUploadSessionRoundTrip(t *testing.T) {
 // A proxy that times out closes the connection and cancels the request; completion must still
 // publish, or every Retry re-seals the whole file and is cancelled again (pass 4 O-R1).
 func TestCompletionOutlivesACancelledRequest(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, staging := st.Drive(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "late.bin", Size: 10})
@@ -101,6 +103,7 @@ func TestCompletionOutlivesACancelledRequest(t *testing.T) {
 }
 
 func TestEmptyUpload(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, staging := st.Drive(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "empty.txt"})
@@ -110,6 +113,7 @@ func TestEmptyUpload(t *testing.T) {
 }
 
 func TestUploadResumeAfterDroppedChunk(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 10})
@@ -138,6 +142,7 @@ func TestUploadResumeAfterDroppedChunk(t *testing.T) {
 }
 
 func TestUploadRejectsBadRanges(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 10})
@@ -156,6 +161,7 @@ func TestUploadRejectsBadRanges(t *testing.T) {
 }
 
 func TestUploadSegmentRace(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 10})
@@ -187,6 +193,7 @@ func TestUploadSegmentRace(t *testing.T) {
 }
 
 func TestUploadSessionLimits(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	if _, err := d.StartUpload(ctx, "worker", drive.UploadSession{Workspace: w.ID, Name: "a", Size: 50}, 40); !errors.Is(err, drive.ErrQuota) {
@@ -210,6 +217,7 @@ func TestUploadSessionLimits(t *testing.T) {
 }
 
 func TestUploadCompleteRechecksAccess(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 5})
@@ -230,6 +238,7 @@ func TestUploadCompleteRechecksAccess(t *testing.T) {
 }
 
 func TestUploadNewVersion(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	f, err := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "notes.txt"}, blob(t, blobs, "v1"), 0)
@@ -263,6 +272,7 @@ func TestUploadNewVersion(t *testing.T) {
 }
 
 func TestUploadOwnedByCreator(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 5})
@@ -292,6 +302,7 @@ func TestUploadOwnedByCreator(t *testing.T) {
 // A cancel never takes the staged bytes from a completion that holds its claim, nor from one
 // that crashed less than a claim ago: a retry may still complete them.
 func TestCancelWaitsForACompletionClaim(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 5})
@@ -320,6 +331,7 @@ func TestCancelWaitsForACompletionClaim(t *testing.T) {
 }
 
 func TestExpiredUploadSessionsRemoved(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	old := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "old.bin", Size: 10})
@@ -362,6 +374,7 @@ func TestExpiredUploadSessionsRemoved(t *testing.T) {
 }
 
 func TestStagingIsSealed(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, staging := st.Drive(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "secret.txt", Size: 22})
@@ -385,6 +398,7 @@ func TestStagingIsSealed(t *testing.T) {
 // A completion re-seals the whole file, so only one may run per session: a second one must be
 // refused before it writes anything, or concurrent completions multiply disk use past the limits.
 func TestUploadCompletionIsClaimed(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 5})
@@ -411,6 +425,7 @@ func TestUploadCompletionIsClaimed(t *testing.T) {
 }
 
 func TestConcurrentCompletionsPublishOnce(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 5})
@@ -448,6 +463,7 @@ func TestConcurrentCompletionsPublishOnce(t *testing.T) {
 
 // A failed completion releases its claim so the owner can retry.
 func TestFailedCompletionReleasesClaim(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 5})
@@ -469,6 +485,7 @@ func TestFailedCompletionReleasesClaim(t *testing.T) {
 // A completion that claims an expired session after ExpireUploads selected it keeps its bytes:
 // the delete rechecks the claim. A running completion renews its claim, so it never lapses.
 func TestCompletionClaimHoldsAgainstExpiry(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "late.bin", Size: 10})
@@ -516,6 +533,7 @@ func TestCompletionClaimHoldsAgainstExpiry(t *testing.T) {
 // A completion whose file was published reports success even when removing its staging fails;
 // otherwise the client would retry and publish it again.
 func TestCompletionSucceedsWhenCleanupFails(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "kept.bin", Size: 5})

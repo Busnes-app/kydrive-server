@@ -56,6 +56,7 @@ func managers(t *testing.T, d *drive.Store, w drive.Workspace) {
 
 // A folder share reaches exactly its subtree, at exactly its role.
 func TestFolderShareScope(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -121,6 +122,7 @@ func TestFolderShareScope(t *testing.T) {
 }
 
 func TestShareRolesAndWhoCanShare(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	tr := layout(t, d, w, blobs)
@@ -196,6 +198,7 @@ func TestShareRolesAndWhoCanShare(t *testing.T) {
 }
 
 func TestPersonalShareStopsWhenOwnerDeactivated(t *testing.T) {
+	t.Parallel()
 	st, _, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	mine, err := d.EnsurePersonalWorkspace(ctx, "worker")
@@ -224,6 +227,7 @@ func TestPersonalShareStopsWhenOwnerDeactivated(t *testing.T) {
 }
 
 func TestSharedWithMe(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -263,6 +267,7 @@ func TestSharedWithMe(t *testing.T) {
 }
 
 func TestPeopleSearch(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	for _, u := range []*store.User{
@@ -293,6 +298,7 @@ func TestPeopleSearch(t *testing.T) {
 
 // Shares end when their item leaves the workspace, so they cannot revive if it returns.
 func TestSharesEndWhenItemsLeave(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -321,6 +327,7 @@ func TestSharesEndWhenItemsLeave(t *testing.T) {
 // A share holder's move, loaded while the file sat in their shared folder, fails once a member
 // has moved the file out of it: the move is authorized against where the file is now.
 func TestMoveAuthorizesTheCurrentParent(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -346,6 +353,7 @@ func TestMoveAuthorizesTheCurrentParent(t *testing.T) {
 // An editor share holder cannot trash, restore or move the shared item itself: those are
 // authorized through its parent, as a rename is. Inside the shared folder nothing changes.
 func TestShareHolderCannotRemoveTheSharedItem(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -425,6 +433,7 @@ func TestShareHolderCannotRemoveTheSharedItem(t *testing.T) {
 // folder and a file each shared as manager; the holder cannot purge either, nor a version of the
 // file, while inside the shared folder the manager share still purges.
 func TestShareHolderCannotPurgeTheSharedItem(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -489,6 +498,7 @@ func TestShareHolderCannotPurgeTheSharedItem(t *testing.T) {
 // A workspace reader given an editor share on a folder finds it in Shared with me, where the
 // web app offers editing; a share no higher than their membership stays out.
 func TestSharedWithMeRaisesAMembersRole(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)

@@ -235,6 +235,7 @@ func blobFiles(t *testing.T, dir string) int {
 // TestVaultUploadRefusesMismatchedCiphertext: assembled bytes whose digest differs from the
 // signed manifest are refused, and nothing is stored: no version, no blob, no session.
 func TestVaultUploadRefusesMismatchedCiphertext(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	good, bad := v.seal([]byte("signed contents")), v.seal([]byte("swapped content"))
 	if len(good) != len(bad) {
@@ -261,6 +262,7 @@ func TestVaultUploadRefusesMismatchedCiphertext(t *testing.T) {
 
 // TestVaultUploadBoundToDevice: a session answers only the account, device and org that opened it.
 func TestVaultUploadBoundToDevice(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	body := v.seal([]byte("device bound"))
 	r := v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body)))
@@ -306,6 +308,7 @@ func TestVaultUploadBoundToDevice(t *testing.T) {
 // TestVaultUploadRevokedBeforeCommit: a member removed after opening a session cannot commit
 // it, with the old checkpoint or a fresh one.
 func TestVaultUploadRevokedBeforeCommit(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	body := v.seal([]byte("editor upload"))
 	r := v.revision("usr_upzed", v.edKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body)))
@@ -325,6 +328,7 @@ func TestVaultUploadRevokedBeforeCommit(t *testing.T) {
 // TestVaultUploadQuota: open sessions reserve their size; a quota exhausted mid-upload
 // refuses the commit and releases the reservation.
 func TestVaultUploadQuota(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	body := v.seal(bytes.Repeat([]byte("q"), 4096))
 	size := int64(len(body))
@@ -372,6 +376,7 @@ func TestVaultUploadQuota(t *testing.T) {
 // TestVaultUploadLargeResumed streams a ciphertext over 64 MiB in chunks, survives an
 // interrupted chunk and a stale offset, commits it, and is idempotent on retry.
 func TestVaultUploadLargeResumed(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("large upload")
 	}
@@ -506,6 +511,7 @@ func (v *uploadVault) place(file string) {
 // refused; members can read and verify the statement behind each deletion; purge and the trash
 // age release quota and blobs.
 func TestVaultDeletionStatements(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	body := v.seal([]byte("version one"))
@@ -581,6 +587,7 @@ func TestVaultDeletionStatements(t *testing.T) {
 // TestVaultUploadCompletionOfTrashedFile: a session whose file was trashed after it opened is
 // refused before any byte is re-sealed, so neither the completion nor its retry adds a blob.
 func TestVaultUploadCompletionOfTrashedFile(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("version one")))
@@ -603,6 +610,7 @@ func TestVaultUploadCompletionOfTrashedFile(t *testing.T) {
 // TestVaultRetentionOfLegacyVault: a vault from before schema 37 has no workspace yet; trashing
 // one of its files assigns it, so the trash age still purges the file.
 func TestVaultRetentionOfLegacyVault(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("legacy")))
@@ -624,6 +632,7 @@ func TestVaultRetentionOfLegacyVault(t *testing.T) {
 // TestVaultPurgeRetiresRooms: CryptPad keeps a room's history after its file is purged, so the
 // room IDs a purged binding reserved can never be bound again, by this vault or another file.
 func TestVaultPurgeRetiresRooms(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file, room := uuid.NewString(), strings.Repeat("a", 32)
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("bound")))
@@ -650,6 +659,7 @@ func TestVaultPurgeRetiresRooms(t *testing.T) {
 // TestVaultPurgeNeedsManager: editors trash and restore, but only a manager destroys a vault
 // file or an older version, even straight after the editor's own trash.
 func TestVaultPurgeNeedsManager(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))
@@ -667,6 +677,7 @@ func TestVaultPurgeNeedsManager(t *testing.T) {
 // A vault completion runs on after its connection drops, so shutdown must wait for it before
 // the store closes (WaitDetached), as for ordinary completions.
 func TestVaultCompletionIsTracked(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	body := v.seal(bytes.Repeat([]byte("t"), 48<<20))
 	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), 201)
@@ -690,6 +701,7 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 // A completion that finds no free slot answers 503 with Retry-After and keeps its session, so
 // the client's retry completes it (DB-H3).
 func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	body := v.seal([]byte("busy"))
 	size := int64(len(body))
@@ -720,6 +732,7 @@ func (s timeoutSegment) Open(ctx context.Context, _ string) (objects.Object, err
 }
 
 func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	body, file := v.seal([]byte("resume after storage timeout")), uuid.NewString()
 	size := int64(len(body))
@@ -744,6 +757,7 @@ func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
 // manager's removal still commits once editors' statements have spent both, and the removed
 // member is then refused (DB-H2).
 func TestVaultTransitionsAreMetered(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t) // two membership records: create and add
 	file := uuid.NewString()
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("one")))

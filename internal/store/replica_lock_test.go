@@ -50,6 +50,7 @@ func lockResult(t *testing.T, result <-chan replicaLockResult) replicaLockResult
 }
 
 func TestReplicaLockSingleModeUnchanged(t *testing.T) {
+	t.Parallel()
 	st := newTestStore(t)
 	called := false
 	won, err := st.WithReplicaLock(t.Context(), "scheduled-worker", func(context.Context) error { called = true; return nil })
@@ -59,6 +60,7 @@ func TestReplicaLockSingleModeUnchanged(t *testing.T) {
 }
 
 func TestReplicaLockExcludesOtherPoolsAndWaitsForWork(t *testing.T) {
+	t.Parallel()
 	a, b, _ := replicaLockStores(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -111,6 +113,7 @@ func TestReplicaLockExcludesOtherPoolsAndWaitsForWork(t *testing.T) {
 }
 
 func TestReplicaLockReleasesOnErrorAndPanic(t *testing.T) {
+	t.Parallel()
 	a, b, _ := replicaLockStores(t)
 	wanted := errors.New("work failed")
 	calls := 0
@@ -134,6 +137,7 @@ func TestReplicaLockReleasesOnErrorAndPanic(t *testing.T) {
 }
 
 func TestReplicaLockCancelsAfterBackendLoss(t *testing.T) {
+	t.Parallel()
 	a, b, db := replicaLockStores(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -171,6 +175,7 @@ func TestReplicaLockCancelsAfterBackendLoss(t *testing.T) {
 
 // Both locks held still leave a connection for queries, however small the configured pool.
 func TestReplicaLocksLeaveAQueryConnection(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("session locks require PostgreSQL")
 	}
