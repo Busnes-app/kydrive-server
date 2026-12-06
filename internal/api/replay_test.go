@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,6 +25,15 @@ import (
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
 )
+
+// witnessMarker is a marker path in a new owner-only directory, as the witness requires.
+func witnessMarker(t *testing.T) string {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "witness.marker")
+}
 
 // A capsule restore takes a vault's log back to before a `remove`. Until a member replays the
 // lost record the vault takes no write; the server takes the replay only for a restored
@@ -46,7 +56,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		return id
 	}
 	publisher, witnessKey := gen(), gen()
-	witness, err := vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public())
+	witness, err := vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +329,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
-	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()))
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public()))
 	t.Cleanup(func() { witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	srv := api.NewServer(cfg, st)
@@ -385,7 +395,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 		must(witness.Advance(t.Context(), latest.Log, receipts))
 	}
 	cp := rewindVaultForReplay(t, testdb.Open(t, cfg.Database), create.Vault, snapshot, witness)
-	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{
+	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
 		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: pin(manager, mgrKey.PublicKey())},
 		Records: records, Keys: map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), member: lateKey.PublicKey()},
 		Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()),
@@ -455,7 +465,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
-	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()))
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public()))
 	t.Cleanup(func() { witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	srv := api.NewServer(cfg, st)
@@ -502,7 +512,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	}
 	db := testdb.Open(t, cfg.Database)
 	cp := rewindVaultForReplay(t, db, create.Vault, snapshot, witness)
-	if _, err := session.OpenHistory(vaultclient.HistoryInput{
+	if _, err := session.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
 		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: owner},
 		Records: []vault.Record{create, add, rekey}, Keys: keys, Recovery: chains,
 		Checkpoint: cp, WitnessKey: f.wkey,

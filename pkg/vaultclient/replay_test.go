@@ -45,7 +45,7 @@ func TestSessionReplay(t *testing.T) {
 	records := []vault.Record{create}
 	open := func() vault.Head {
 		t.Helper()
-		in := HistoryInput{Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
+		in := HistoryInput{FirstOpen: true, Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
 			Records: records, Keys: keys, WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
 		head, err := mgr.VerifyHistory(in)
 		if err != nil {

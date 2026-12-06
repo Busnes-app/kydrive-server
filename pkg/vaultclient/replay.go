@@ -3,6 +3,7 @@ package vaultclient
 import (
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
@@ -21,19 +22,47 @@ func (b *Session) Replay(server vault.Head) ([]Replay, error) {
 	if b.active == nil {
 		return nil, errors.New("Open the vault first")
 	}
-	held := b.active.records
-	if server.Log != b.active.head.Log || server.Sequence < 1 || server.Sequence > int64(len(held)) ||
-		held[server.Sequence-1].Link().Hash() != server.Hash {
-		return nil, errors.New("The server's vault log is not a prefix of this device's")
-	}
 	if b.active.checkpoint.Head != b.active.head {
 		return nil, errors.New("The vault witness checkpoint does not name this device's head")
+	}
+	return b.replay(b.active, server, len(b.active.records))
+}
+
+// ConfirmReplay is Replay for a vault whose witness was restored after losing heads
+// (Checkpoint.RestoredMS, spec "Coordinated restore"): the witness may hold an older head than
+// this device, so OpenHistory cannot open the device's own records. in holds those records
+// and the witness's fresh checkpoint, whose head they must contain. The last batch asks the
+// server to install this device's head (Replay.Confirm); the server does so for a manager.
+func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, error) {
+	verified, err := b.verifyHistory(in)
+	if err != nil {
+		return nil, err
+	}
+	witness, err := vault.ParsePublicKey(in.WitnessKey)
+	cp := in.Checkpoint
+	if err != nil || cp.RestoredMS == 0 || vault.VerifyCheckpoint(witness, cp, cp.Head, time.Now()) != nil || !verified.holds(cp.Head) {
+		return nil, errors.New("The vault witness checkpoint did not verify")
+	}
+	out, err := b.replay(&openVault{verifiedHistory: verified, checkpoint: cp}, server, int(cp.Head.Sequence))
+	if err != nil {
+		return nil, err
+	}
+	out[len(out)-1].Confirm = true
+	return out, nil
+}
+
+// replay batches v's records past server. terminal is the sequence of the record the
+// checkpoint names, sent for a caller absent from a batch.
+func (b *Session) replay(v *openVault, server vault.Head, terminal int) ([]Replay, error) {
+	held := v.records
+	if !v.holds(server) {
+		return nil, errors.New("The server's vault log is not a prefix of this device's")
 	}
 	var out []Replay
 	for after := int(server.Sequence); after < len(held) || out == nil; {
 		n := min(len(held)-after, vault.MaxReplay)
 		for {
-			in := b.replayBatch(after, n)
+			in := b.replayBatch(v, after, n, terminal)
 			body, err := json.Marshal(in)
 			if err != nil {
 				return nil, err
@@ -52,9 +81,9 @@ func (b *Session) Replay(server vault.Head) ([]Replay, error) {
 	return out, nil
 }
 
-func (b *Session) replayBatch(after, n int) Replay {
-	held := b.active.records
-	in := Replay{Records: append([]vault.Record{}, held[after:after+n]...), Keys: []vault.Key{}, Checkpoint: b.active.checkpoint}
+func (b *Session) replayBatch(v *openVault, after, n, terminal int) Replay {
+	held := v.records
+	in := Replay{Records: append([]vault.Record{}, held[after:after+n]...), Keys: []vault.Key{}, Checkpoint: v.checkpoint}
 	_, member := held[after-1].State.Member(b.user)
 	seen := map[string]bool{}
 	for _, record := range in.Records {
@@ -65,11 +94,11 @@ func (b *Session) replayBatch(after, n int) Replay {
 		if !found {
 			pin, _ = held[record.Sequence-2].State.Member(record.Signer)
 		}
-		if key, ok := b.active.keys[pin.Fingerprint]; ok && !seen[pin.Fingerprint] {
+		if key, ok := v.keys[pin.Fingerprint]; ok && !seen[pin.Fingerprint] {
 			seen[pin.Fingerprint] = true
 			in.Keys = append(in.Keys, vault.Key(key))
 		}
-		if proof := b.active.recovery[record.Sequence]; len(proof) > 0 {
+		if proof := v.recovery[record.Sequence]; len(proof) > 0 {
 			if in.Recovery == nil {
 				in.Recovery = make(map[int64][]RecoveryRecord)
 			}
@@ -77,8 +106,8 @@ func (b *Session) replayBatch(after, n int) Replay {
 		}
 	}
 	if !member {
-		terminal := held[len(held)-1]
-		in.Membership = &terminal
+		last := held[terminal-1]
+		in.Membership = &last
 	}
 	return in
 }

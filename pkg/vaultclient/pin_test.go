@@ -14,6 +14,15 @@ import (
 	"github.com/google/uuid"
 )
 
+// markerPath is a marker path in a new owner-only directory, as the witness requires.
+func markerPath(t *testing.T) string {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "marker")
+}
+
 // A witness restored from a backup signs its old head with a fresh time. A device pinned at
 // the newer head refuses that history and a fork at its pin; a device with no pin cannot tell
 // (the residual the rollback spec names). Once the receipts are forwarded the witness signs
@@ -24,7 +33,7 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 	org := uuid.NewString()
 	witnessKey, publisher := must(hybridsig.Generate()), must(hybridsig.Generate())
 	dir := t.TempDir()
-	db, marker := filepath.Join(dir, "witness.db"), filepath.Join(t.TempDir(), "marker")
+	db, marker := filepath.Join(dir, "witness.db"), markerPath(t)
 	witness := must(vault.InitializeWitness(ctx, db, marker, witnessKey, publisher.Public()))
 
 	mgrID, memberID := mustIdentity(t), mustIdentity(t)
@@ -41,12 +50,13 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 		}
 		return must(witness.Advance(ctx, log, receipts))
 	}
+	input := func(records []vault.Record, pin *vault.Head) HistoryInput {
+		return HistoryInput{Invite: invite, Records: records, Keys: keys, Pin: pin, FirstOpen: pin == nil,
+			WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()), Checkpoint: must(witness.Current(ctx, log))}
+	}
 	open := func(records []vault.Record, pin *vault.Head) error {
 		t.Helper()
-		in := HistoryInput{Invite: invite, Records: records, Keys: keys, Pin: pin,
-			WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes())}
-		in.Checkpoint = must(witness.Current(ctx, log))
-		_, err := mgr.OpenHistory(in)
+		_, err := mgr.OpenHistory(input(records, pin))
 		return err
 	}
 
@@ -85,7 +95,7 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 	if err := os.WriteFile(db, backup, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := vault.RestoreWitness(ctx, db, marker, witnessKey, publisher.Public()); err != nil {
+	if _, err := vault.RestoreWitness(ctx, db, marker, witnessKey, publisher.Public()); err != nil {
 		t.Fatal(err)
 	}
 	witness = must(vault.OpenWitness(ctx, db, marker, witnessKey, publisher.Public()))
@@ -96,7 +106,18 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 	if err := open(old, &pin); err == nil || !strings.Contains(err.Error(), "rolled back") {
 		t.Fatalf("pinned device opened the rolled-back head: %v", err)
 	}
-	if err := open(old, nil); err != nil {
+	// The Session remembers the head it opened, so even a caller that drops the pin is refused.
+	if err := open(old, nil); err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("the Session reopened an older head than it opened before: %v", err)
+	}
+	// Leaving the pin out must be explicit.
+	unpinned := input(old, nil)
+	unpinned.FirstOpen = false
+	if _, err := must(NewSession("mgr", org, mgrID)).OpenHistory(unpinned); err == nil || !strings.Contains(err.Error(), "FirstOpen") {
+		t.Fatalf("opened without a pin or FirstOpen: %v", err)
+	}
+	// A new device has nothing to compare: the residual the rollback spec names.
+	if _, err := must(NewSession("mgr", org, mgrID)).OpenHistory(input(old, nil)); err != nil {
 		t.Fatalf("a device without a pin cannot detect the rollback, as the spec states: %v", err)
 	}
 	// A fork at the pinned sequence: a valid record, but not the one the device saw.
@@ -105,8 +126,9 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 	if err := open(forked, &pin); err == nil || !strings.Contains(err.Error(), "rolled back or forked") {
 		t.Fatalf("pinned device opened a fork: %v", err)
 	}
+
 	verify := func(pin vault.Head) error {
-		_, err := mgr.VerifyHistory(HistoryInput{Invite: invite, Records: records, Keys: keys, Pin: &pin})
+		_, err := must(NewSession("mgr", org, mgrID)).VerifyHistory(HistoryInput{Invite: invite, Records: records, Keys: keys, Pin: &pin})
 		return err
 	}
 	if err := verify(pin); err != nil {
@@ -114,6 +136,7 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 	}
 	for _, bad := range []vault.Head{
 		{Log: log, Sequence: 3, Hash: create.Link().Hash()},
+		{Log: log, Sequence: 2, Hash: remove.Link().Hash()}, // a fork below the head: the log moved on from another record 2
 		{Log: strings.Repeat("0", 64), Sequence: 1, Hash: create.Link().Hash()},
 		{Log: log, Sequence: 4, Hash: pin.Hash},
 		{Log: log, Sequence: 0, Hash: pin.Hash},
@@ -131,7 +154,7 @@ func TestPinAcceptsHonestWitnessRestore(t *testing.T) {
 	ctx := t.Context()
 	org := uuid.NewString()
 	witnessKey, publisher := must(hybridsig.Generate()), must(hybridsig.Generate())
-	db, marker := filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "marker")
+	db, marker := filepath.Join(t.TempDir(), "witness.db"), markerPath(t)
 	witness := must(vault.InitializeWitness(ctx, db, marker, witnessKey, publisher.Public()))
 	mgrID, memberID := mustIdentity(t), mustIdentity(t)
 	mgr := must(NewSession("mgr", org, mgrID))
@@ -140,7 +163,7 @@ func TestPinAcceptsHonestWitnessRestore(t *testing.T) {
 	keys := map[string]MemberKey{"mgr": mgrID.PublicKey(), "member": memberID.PublicKey()}
 	in := func(records []vault.Record, pin *vault.Head) HistoryInput {
 		return HistoryInput{Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
-			Records: records, Keys: keys, Pin: pin, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes())}
+			Records: records, Keys: keys, Pin: pin, FirstOpen: pin == nil, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes())}
 	}
 	receipts := func(records []vault.Record) []vault.Receipt {
 		out := make([]vault.Receipt, len(records))
@@ -166,7 +189,7 @@ func TestPinAcceptsHonestWitnessRestore(t *testing.T) {
 	if err := os.WriteFile(db, backup, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := vault.RestoreWitness(ctx, db, marker, witnessKey, publisher.Public()); err != nil {
+	if _, err := vault.RestoreWitness(ctx, db, marker, witnessKey, publisher.Public()); err != nil {
 		t.Fatal(err)
 	}
 	witness = must(vault.OpenWitness(ctx, db, marker, witnessKey, publisher.Public()))

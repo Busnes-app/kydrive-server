@@ -215,17 +215,59 @@ describe('vault client', () => {
 
   it('keeps the newest verified head and refuses a log rolled back behind it', async () => {
     const { s, vault } = await readyVault();
-    const pins = () => JSON.parse(localStorage.getItem('kydrive-vault-pins:u1') ?? '{}');
+    const head = () => JSON.parse(localStorage.getItem(`kydrive-vault-head:u1:${vault}`) ?? 'null');
     const recs = fake.records.get(vault)!, first = recs.length, last = recs[recs.length - 1];
-    expect(pins().heads[vault]).toEqual({ log: 'log-' + vault, sequence: first, hash: 'h' + first });
+    expect(head()).toEqual({ log: 'log-' + vault, sequence: first, hash: 'h' + first });
+    expect(fake.histories.find(h => h.action === 'openVault')?.pin).toBeNull(); // the first open
     recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
     await s.open(vault);
     expect(fake.histories.filter(h => h.action === 'verifyHistory').at(-1)?.pin).toEqual({ log: 'log-' + vault, sequence: first, hash: 'h' + first });
-    expect(pins().heads[vault].sequence).toBe(first + 1);
+    expect(head().sequence).toBe(first + 1);
     recs.pop(); // the server and witness are restored to the older head
     await expect(s.open(vault)).rejects.toThrow('rolled back');
-    expect(pins().heads[vault].sequence).toBe(first + 1);
+    expect(head().sequence).toBe(first + 1);
+  });
+
+  it('never lowers the head another tab stored while this one was opening', async () => {
+    const { s, vault } = await readyVault();
+    const key = `kydrive-vault-head:u1:${vault}`, first = fake.records.get(vault)!.length;
+    // Another tab opens a newer head while this one waits for the witness.
+    const newer = { log: 'log-' + vault, sequence: first + 1, hash: 'h' + (first + 1) };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/api/vault-witness/') && (init?.method ?? 'GET') === 'GET') localStorage.setItem(key, JSON.stringify(newer));
+      return fake.fetch(input, init);
+    });
+    await expect(s.open(vault)).rejects.toThrow('rolled back');
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(newer);
+    expect(fake.histories.at(-1)).toMatchObject({ action: 'openVault', pin: newer });
+  });
+
+  it('fails closed on damaged saved pins instead of trusting the first key again', async () => {
+    const { s, vault } = await readyVault();
+    localStorage.setItem(`kydrive-vault-head:u1:${vault}`, '{"sequence":');
+    await expect(s.open(vault)).rejects.toThrow('damaged');
+    localStorage.removeItem(`kydrive-vault-head:u1:${vault}`);
+    localStorage.setItem('kydrive-vault-pins:u1', 'not json');
+    await expect(s.open(vault)).rejects.toThrow('damaged');
+  });
+
+  it('reopens the vault and seals again when the server refuses a change or an upload start', async () => {
+    const { s, vault } = await readyVault();
+    const opens = () => fake.histories.filter(h => h.action === 'openVault').length;
+    let before = opens();
+    fake.conflicts = 1;
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'after a restore' }, vault);
+    expect(opens()).toBe(before + 1);
+    expect(s.list('').map(i => i.name)).toContain('after a restore');
+    before = opens();
+    const starts = () => fake.requests.filter(r => r.method === 'POST' && /\/uploads$/.test(r.url)).length;
+    const started = starts();
+    fake.conflicts = 1;
+    await s.upload(vault, '', new File(['hello'], 'b.txt'), 'b.txt', () => {});
+    expect(opens()).toBe(before + 1);
+    expect(starts()).toBe(started + 2);
+    expect(s.list('').map(i => i.name)).toContain('b.txt');
   });
 
   it('refuses a vault whose founder or a member key changed since first seen', async () => {
@@ -362,6 +404,21 @@ describe('EncryptedDrive', () => {
     expect(screen.getByRole('heading', { name: 'Plans' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'My files' }));
     expect(await screen.findByRole('button', { name: 'notes.txt' })).toBeTruthy();
+  });
+
+  it('shows a rolled-back vault\'s error without the opening status', async () => {
+    const { s, vault } = await readyVault();
+    const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+    recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    await s.open(vault);
+    recs.pop();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/rolled back/)).toBeTruthy();
+    expect(screen.queryByText('Opening encrypted files…')).toBeNull();
   });
 
   it('lists the workspace\'s people with their safety numbers and marks one verified after confirmation', async () => {

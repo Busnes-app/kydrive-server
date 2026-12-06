@@ -74,7 +74,7 @@ func (f *recoveryFixture) open(sess *vaultclient.Session, device *signer, id str
 	f.witness.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/logs/"+history.Receipts[0].Log, bytes.NewReader(body)))
 	f.decode(w, &f.cp)
 	var err error
-	f.state, err = sess.OpenHistory(vaultclient.HistoryInput{
+	f.state, err = sess.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
 		Invite: vaultclient.Invitation{Vault: id, Owner: owner}, Records: history.Records, Keys: keys,
 		Checkpoint: f.cp, WitnessKey: f.wkey, Recovery: chains,
 	})
@@ -113,7 +113,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	srv, st, cfg := setupTestServer(t)
 	publisher := must(hybridsig.Generate())
 	witnessKey := must(hybridsig.Generate())
-	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()))
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public()))
 	t.Cleanup(func() { witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	srv = api.NewServer(cfg, st)
@@ -320,7 +320,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 		Records []vault.Record `json:"records"`
 	}
 	f.decode(f.do(bob, "GET", "/api/vaults/"+id+"/records", nil, 200), &history)
-	input := vaultclient.HistoryInput{Invite: vaultclient.Invitation{Vault: id, Owner: owner}, Records: history.Records, Keys: keys, Recovery: chains()}
+	input := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: owner}, Records: history.Records, Keys: keys, Recovery: chains()}
 	if _, err := bobSession.VerifyHistory(input); err != nil {
 		t.Fatalf("genuine history: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	fakeOwner := must(vaultclient.GenerateIdentity())
 	fakeGenesis := must(must(vaultclient.NewSession(aliceID, org, fakeOwner)).CreateVault())
 	fakeChain := must(vaultclient.RegisterRecovery(org, aliceID, fakeOwner, must(vaultclient.GenerateRecoveryKey())))
-	if _, err := bobSession.VerifyHistory(vaultclient.HistoryInput{
+	if _, err := bobSession.VerifyHistory(vaultclient.HistoryInput{FirstOpen: true,
 		Invite: vaultclient.Invitation{Vault: fakeGenesis.Vault, Owner: owner}, Records: []vault.Record{fakeGenesis},
 		Keys: map[string]vaultclient.MemberKey{aliceID: aliceKey.PublicKey()}, Recovery: map[string][]vaultclient.RecoveryRecord{aliceID: {fakeChain.Record}},
 	}); err == nil {

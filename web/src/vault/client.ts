@@ -24,13 +24,16 @@ type VaultRecord = { vault: string; sequence: number; signer: string; state: { m
 type Receipt = { log: string; link: { sequence: number } };
 type State = { generation: number; members: Member[] };
 type Manifest = { number: number; size: number };
-// heads: the newest head this browser verified per vault; a shorter or forked log is refused.
-type Pins = { vaults: Record<string, Pin>; keys: Record<string, string>; heads?: Record<string, Head> };
+type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
 
 export const CHUNK = 8 << 20; // each chunk is signed whole, so keep it well under the 64 MiB limit
 const SLICE = 1 << 20;
 const keyName = (user: string) => `kydrive-vault-key:${user}`;
 const pinName = (user: string) => `kydrive-vault-pins:${user}`;
+// headName holds the newest head this browser verified for one vault; a shorter or forked log is
+// refused. One key per vault, so tabs opening different vaults never overwrite each other's.
+const headName = (user: string, vault: string) => `kydrive-vault-head:${user}:${vault}`;
+const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
 const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -41,6 +44,9 @@ export const isItem = (v: unknown): v is Item => record(v) && typeof v.id === 's
   typeof v.state === 'string' && typeof v.latest === 'number' && typeof v.name === 'string' && (v.name_error === undefined || typeof v.name_error === 'boolean');
 const isCheckpoint = (v: unknown): v is Checkpoint => record(v) && record(v.head) && typeof v.head.log === 'string' && typeof v.head.sequence === 'number';
 const invalid = () => new Error('Invalid vault response');
+
+// Stale is an upload sealed against a head or generation the server no longer holds.
+class Stale extends Error { constructor() { super('The encrypted workspace changed while this was prepared. Try again.'); } }
 
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
@@ -157,9 +163,23 @@ export class VaultSession {
     this.unlocked = true;
   }
 
+  // pins fails closed: damaged pins are never read as none.
   private pins(): Pins {
-    try { const v: unknown = JSON.parse(localStorage.getItem(pinName(this.user)) ?? ''); if (record(v) && record(v.vaults) && record(v.keys)) return v as Pins; } catch { /* none yet */ }
-    return { vaults: {}, keys: {} };
+    const raw = localStorage.getItem(pinName(this.user));
+    if (raw === null) return { vaults: {}, keys: {} };
+    let v: unknown;
+    try { v = JSON.parse(raw); } catch { throw damaged(); }
+    if (record(v) && record(v.vaults) && record(v.keys)) return v as Pins;
+    throw damaged();
+  }
+  // headPin is the newest head this browser verified for the vault, null before its first open.
+  private headPin(vault: string): Head | null {
+    const raw = localStorage.getItem(headName(this.user, vault));
+    if (raw === null) return null;
+    let v: unknown;
+    try { v = JSON.parse(raw); } catch { throw damaged(); }
+    if (record(v) && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string') return v as Head;
+    throw damaged();
   }
   private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
   private pinKey(user: string, fp: string) {
@@ -263,18 +283,22 @@ export class VaultSession {
     }
     // Pin: the WebAssembly refuses a history without the head this browser saw last, whatever
     // a restored or dishonest witness signs (docs/superpowers/specs/2026-12-06-vault-witness-rollback.md).
-    const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key, Pin: pins.heads?.[vault] ?? null };
-    const verified = this.b.call<Head>('verifyHistory', input);
+    const pinned = () => { const pin = this.headPin(vault); return { Pin: pin, FirstOpen: pin === null }; };
+    const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
+    const verified = this.b.call<Head>('verifyHistory', { ...input, ...pinned() });
     if (verified.log !== head.log || verified.hash !== head.hash || verified.sequence !== head.sequence) throw new Error('The vault head does not match its verified history.');
     await this.forward(head.log, receipts);
     const checkpoint = await this.checkpoint(head.log);
-    const state = this.b.call<State>('openVault', { ...input, Checkpoint: checkpoint });
+    // From here to the save nothing awaits: the pin is read again (another tab may have opened a
+    // newer head meanwhile), the WebAssembly refuses a history without it, and the head saved
+    // is never below the one stored.
+    const state = this.b.call<State>('openVault', { ...input, ...pinned(), Checkpoint: checkpoint });
     if (!record(state) || !Array.isArray(state.members) || !state.members.every(isMember)) throw invalid();
     try { for (const m of state.members) this.pinKey(m.user, m.fingerprint); } catch (e) { this.close(); throw e; }
     const saved = this.pins();
     saved.vaults[vault] = owner;
-    saved.heads = { ...saved.heads, [vault]: verified };
     this.savePins(saved);
+    if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
     this.active = { vault, checkpoint, state };
     return state;
   }
@@ -355,6 +379,10 @@ export class VaultSession {
     return waiting;
   }
 
+  // reopen reads the vault and its tree again: after a 409 the server's head may be one the
+  // witness has not seen (a restored witness), which open forwards, or a newer generation.
+  private async reopen(vault: string) { await this.open(vault); await this.loadTree(); }
+
   // loadTree verifies the whole tree feed from the start.
   async loadTree() { const { vault } = this.need(); this.b.call('treeReset', { Vault: vault }); this.cursor = 0; await this.sync(); }
 
@@ -392,7 +420,7 @@ export class VaultSession {
       const checkpoint = await this.fresh();
       const op = this.b.call('treeChange', input);
       const r = await this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint });
-      if (r.status === 409 && attempt < 2) { await this.sync(); continue; }
+      if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
       await response(r);
       break;
     }
@@ -401,7 +429,17 @@ export class VaultSession {
 
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
   // resumable session and places it (a new file) or adds it as the next version (replace).
+  // A 409 when the upload starts reopens the vault and seals again, under the current generation.
   async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.uploadOnce(target, parent, file, name, progress, replace); } catch (e) {
+        if (attempt || !(e instanceof Stale)) throw e;
+        await this.reopen(target);
+      }
+    }
+  }
+
+  private async uploadOnce(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
     const { vault } = this.need(target);
     const id = replace?.id ?? crypto.randomUUID();
     await this.fresh(); // the manifest names the head of the newest verified checkpoint
@@ -423,7 +461,9 @@ export class VaultSession {
   }
 
   private async send(vault: string, id: string, manifest: Manifest, sealed: Blob, progress: (done: number) => void) {
-    const start = await this.api('POST', `/api/vaults/${vault}/files/${id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+    const begun = await this.request('POST', `/api/vaults/${vault}/files/${id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+    if (begun.status === 409) throw new Stale();
+    const start = await response(begun);
     if (!record(start)) throw invalid();
     if (start.committed === true) return;
     if (typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();

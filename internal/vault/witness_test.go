@@ -24,7 +24,7 @@ func TestWitnessMonotonicHead(t *testing.T) {
 		return out
 	}
 	signing, publisher, stranger := key(), key(), key()
-	db, marker := filepath.Join(t.TempDir(), "state.db"), filepath.Join(t.TempDir(), "marker")
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
 	if _, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); err == nil {
 		t.Fatal("opened an absent database")
 	}
@@ -119,7 +119,7 @@ func TestWitnessRefusesRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := t.TempDir()
-	db, backup, marker := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db"), filepath.Join(t.TempDir(), "marker")
+	db, backup, marker := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db"), markerPath(t)
 	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
@@ -177,9 +177,9 @@ func TestWitnessRefusesRollback(t *testing.T) {
 	}
 
 	// The operator accepts the restore; the database's own counter becomes the marker.
-	counter, replaced, err := RestoreWitness(ctx, db, marker, signing, publisher.Public())
-	if err != nil || counter != 1 || replaced != 2 {
-		t.Fatalf("restore = %d, %d, %v", counter, replaced, err)
+	r, err := RestoreWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil || r != (Restored{Counter: 1, Replaced: 2, Marker: 3, Lossy: true}) {
+		t.Fatalf("restore = %+v, %v", r, err)
 	}
 	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
 	if err != nil {
@@ -194,7 +194,7 @@ func TestWitnessRefusesRollback(t *testing.T) {
 	if err != nil || cp.Head.Sequence != 2 || cp.Head.Hash != links[1].Hash() {
 		t.Fatalf("forwarded head = %+v, %v", cp.Head, err)
 	}
-	if n, err := readMarker(marker); err != nil || n != 2 {
+	if n, err := readMarker(marker); err != nil || n != 4 {
 		t.Fatalf("marker after catch-up = %d, %v", n, err)
 	}
 }
@@ -205,7 +205,7 @@ func TestWitnessMarkerCatchUpAndUpgrade(t *testing.T) {
 	ctx := t.Context()
 	signing, _ := hybridsig.Generate()
 	publisher, _ := hybridsig.Generate()
-	db, marker := filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "marker")
+	db, marker := filepath.Join(t.TempDir(), "witness.db"), markerPath(t)
 	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
@@ -236,8 +236,8 @@ func TestWitnessMarkerCatchUpAndUpgrade(t *testing.T) {
 		}
 		t.Fatalf("opened a database without a counter: %v", err)
 	}
-	if counter, replaced, err := RestoreWitness(ctx, db, marker, signing, publisher.Public()); err != nil || counter != 0 || replaced != 1 {
-		t.Fatalf("upgrade restore = %d, %d, %v", counter, replaced, err)
+	if r, err := RestoreWitness(ctx, db, marker, signing, publisher.Public()); err != nil || r != (Restored{Counter: 0, Replaced: 1, Marker: 2, Lossy: true}) {
+		t.Fatalf("upgrade restore = %+v, %v", r, err)
 	}
 	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
 	if err != nil {
@@ -256,8 +256,9 @@ func TestWitnessMarkerWriteFailure(t *testing.T) {
 	ctx := t.Context()
 	signing, _ := hybridsig.Generate()
 	publisher, _ := hybridsig.Generate()
-	state, markers := t.TempDir(), t.TempDir()
-	db, backup, marker := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db"), filepath.Join(markers, "marker")
+	state, marker := t.TempDir(), markerPath(t)
+	markers := filepath.Dir(marker)
+	db, backup := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db")
 	link := Link{Sequence: 1, Record: Digest([]byte("create"))}
 	log := link.Hash()
 	receipt, _ := SignReceipt(publisher, log, link)
@@ -304,6 +305,15 @@ func TestWitnessMarkerWriteFailure(t *testing.T) {
 			t.Fatalf("%s: opened a backup older than a head it answered: %v", retry, err)
 		}
 	}
+}
+
+// markerPath is a marker path in a new owner-only directory, as the witness requires.
+func markerPath(t *testing.T) string {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "marker")
 }
 
 // copyDatabase takes a consistent copy, as the witness host's SQLite backups do.

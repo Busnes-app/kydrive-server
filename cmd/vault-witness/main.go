@@ -69,6 +69,9 @@ func run(args []string) error {
 	if rel, err := filepath.Rel(stateDir, markerDir); err != nil || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return errors.New("-marker-file must be outside -state-dir")
 	}
+	if vault.SameFilesystem(stateDir, markerDir) {
+		log.Print("warning: -marker-file is on the same filesystem as -state-dir. A snapshot or restore of that volume or disk takes both back together and defeats the marker; keep the marker on a separate persistent volume that the state's snapshots and backups exclude (docs/VAULT-INTEGRATION.md)")
+	}
 	if !*initialize && !*restore && (*cert == "" || *tlsKey == "") {
 		return errors.New("serving requires -tls-cert and -tls-key")
 	}
@@ -98,17 +101,20 @@ func run(args []string) error {
 		return witness.Close()
 	}
 	if *restore {
-		counter, replaced, err := vault.RestoreWitness(ctx, dbPath, *marker, key, pub)
+		r, err := vault.RestoreWitness(ctx, dbPath, *marker, key, pub)
 		if err != nil {
 			return err
 		}
 		switch {
-		case replaced < 0:
-			log.Printf("witness restore: no previous marker; marker set to %d. Devices forward the receipts of any head this copy lacks.", counter)
-		case replaced > counter:
-			log.Printf("witness restore: %d head changes lost; marker set to %d. Devices forward the lost receipts from KyDrive.", replaced-counter, counter)
+		case r.Replaced > r.Counter:
+			log.Printf("witness restore: %d head changes lost; marker set to %d.", r.Replaced-r.Counter, r.Marker)
+		case r.Lossy:
+			log.Printf("witness restore: no previous marker, so the loss is unknown; marker set to %d.", r.Marker)
 		default:
-			log.Printf("witness restore: nothing lost; marker set to %d", counter)
+			log.Printf("witness restore: nothing lost; marker set to %d", r.Marker)
+		}
+		if r.Lossy {
+			log.Print("Checkpoints now carry the restore time: devices forward the receipts KyDrive still holds, and a vault KyDrive restored too reopens only when a manager confirms its head (docs/VAULT-INTEGRATION.md).")
 		}
 		return nil
 	}

@@ -93,8 +93,21 @@ func TestBrowserVaultActions(t *testing.T) {
 		IssuedMS int64      `json:"issued_ms"`
 	}{cp.Head, cp.IssuedMS})
 	cp.Signature, _ = witness.Sign("kydrive-vault-checkpoint-v1", msg)
-	must(t, "openVault", vaultclient.HistoryInput{Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: []vault.Record{create},
+	must(t, "openVault", vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: []vault.Record{create},
 		Keys: map[string]vaultclient.MemberKey{"usr_a": key}, Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}, nil)
+	// The web vaults' JSON reaches the pin checks: no pin needs FirstOpen, and a pin the history
+	// does not reach is a rollback, refused also by the Session's own floor.
+	history := map[string]any{"Invite": vaultclient.Invitation{Vault: create.Vault, Owner: pin}, "Records": []vault.Record{create},
+		"Keys": map[string]vaultclient.MemberKey{"usr_a": key}, "Checkpoint": cp, "WitnessKey": base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
+	if e := call(t, "verifyHistory", history, nil); !strings.Contains(e, "FirstOpen") {
+		t.Fatalf("verified without a pin or FirstOpen: %q", e)
+	}
+	history["Pin"] = vault.Head{Log: head.Log, Sequence: 2, Hash: head.Hash}
+	if e := call(t, "openVault", history, nil); !strings.Contains(e, "rolled back") {
+		t.Fatalf("opened behind its pin: %q", e)
+	}
+	history["Pin"] = head
+	must(t, "openVault", history, nil)
 
 	// Tree: create a file, then a version, and list it with its opened name.
 	file := uuid.NewString()

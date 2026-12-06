@@ -96,6 +96,7 @@ type Session struct {
 	member    *age.HybridIdentity
 	signing   *hybridsig.PrivateKey
 	active    *openVault
+	floor     map[string]vault.Head // per vault, the newest head this Session opened
 }
 
 func NewSession(user, org string, identity *Identity) (*Session, error) {

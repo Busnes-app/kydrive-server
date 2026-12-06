@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,8 +52,15 @@ func TestWitnessCommandRestore(t *testing.T) {
 	if err := run(inside); err == nil || !strings.Contains(err.Error(), "outside -state-dir") {
 		t.Fatalf("marker inside the state directory: %v", err)
 	}
+	// One filesystem for both: a volume snapshot takes them back together, so it warns.
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
 	if err := run(flags("-initialize")); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(logged.String(), "same filesystem") {
+		t.Fatalf("no warning for a marker on the state's filesystem: %q", logged.String())
 	}
 
 	db := filepath.Join(state, "witness.db")
