@@ -246,6 +246,66 @@ func TestWitnessMarkerCatchUpAndUpgrade(t *testing.T) {
 	w.Close()
 }
 
+// A marker write that fails after its commit answers 503. A retry of the same receipts, or a
+// read of the head, must bring the marker up first, so a backup from before that head is still
+// refused (security review of #280).
+func TestWitnessMarkerWriteFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only marker directory")
+	}
+	ctx := t.Context()
+	signing, _ := hybridsig.Generate()
+	publisher, _ := hybridsig.Generate()
+	state, markers := t.TempDir(), t.TempDir()
+	db, backup, marker := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db"), filepath.Join(markers, "marker")
+	link := Link{Sequence: 1, Record: Digest([]byte("create"))}
+	log := link.Hash()
+	receipt, _ := SignReceipt(publisher, log, link)
+	for _, retry := range []string{"advance", "current"} {
+		for _, f := range []string{db, backup, marker} {
+			_ = os.Remove(f)
+		}
+		w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		copyDatabase(t, w.db, backup)
+		if err := os.Chmod(markers, 0500); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Advance(ctx, log, []Receipt{receipt}); err == nil {
+			t.Fatalf("%s: answered a head its marker does not hold", retry)
+		}
+		if _, err := w.Current(ctx, log); err == nil {
+			t.Fatalf("%s: served a head its marker does not hold", retry)
+		}
+		if err := os.Chmod(markers, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if retry == "advance" {
+			_, err = w.Advance(ctx, log, []Receipt{receipt})
+		} else {
+			_, err = w.Current(ctx, log)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", retry, err)
+		}
+		if n, err := readMarker(marker); err != nil || n != 1 {
+			t.Fatalf("%s: marker = %d, %v; want 1", retry, n, err)
+		}
+		w.Close()
+		if err := os.Rename(backup, db); err != nil {
+			t.Fatal(err)
+		}
+		if old, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); !errors.Is(err, ErrRolledBack) {
+			if old != nil {
+				old.Close()
+			}
+			t.Fatalf("%s: opened a backup older than a head it answered: %v", retry, err)
+		}
+	}
+}
+
 // copyDatabase takes a consistent copy, as the witness host's SQLite backups do.
 func copyDatabase(t *testing.T, db *sql.DB, to string) {
 	t.Helper()

@@ -93,8 +93,9 @@ into an explicit, logged step with a procedure.
 - The database gets `witness_counter(id=1, value)`, created by `-initialize`. Each `Advance`
   that changes a head adds one to it in the same transaction. After the commit, and before the
   checkpoint is returned, the witness writes the new value to the marker file (temporary file,
-  fsync, rename, directory fsync). If that write fails the request answers 503; the database is
-  ahead of the marker, which is safe.
+  fsync, rename, directory fsync). If that write fails the request answers 503, and every later
+  answer naming any head (a retried `Advance` or a `Current` read) first raises the marker to
+  the database's counter, or fails too. No head is ever answered before the marker holds it.
 - `-marker-file <path>` is required to initialize, serve and restore. It must not be inside
   `-state-dir`, so a backup or copy of the state directory never carries a marker that agrees
   with an old database. Backups must exclude it.

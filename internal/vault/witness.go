@@ -38,7 +38,8 @@ type Witness struct {
 	key       *hybridsig.PrivateKey
 	publisher *hybridsig.PublicKey
 	marker    string
-	mu        sync.Mutex // orders marker writes
+	mu        sync.Mutex // guards marked and orders marker writes
+	marked    int64      // the value last written to the marker
 	now       func() time.Time
 }
 
@@ -90,8 +91,10 @@ func OpenWitness(ctx context.Context, path, marker string, key *hybridsig.Privat
 		err = errors.New("witness rollback marker is missing; if this database is the newest copy, run -restore")
 	case err == nil && counter < stored:
 		err = fmt.Errorf("%w: %d head changes are missing; see the restore procedure", ErrRolledBack, stored-counter)
-	case err == nil && counter > stored:
-		err = writeMarker(marker, counter) // a crash after a commit and before its marker write
+	}
+	if err == nil {
+		w.marked = stored
+		err = w.markTo(counter) // a crash after a commit and before its marker write
 	}
 	if err != nil {
 		w.Close()
@@ -141,6 +144,18 @@ func checkDatabaseFile(path string) error {
 
 const witnessCounterSchema = `CREATE TABLE IF NOT EXISTS witness_counter (
 id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL CHECK(value>=0));`
+
+// markTo raises the marker to counter before any head it covers is answered. Hold w.mu.
+func (w *Witness) markTo(counter int64) error {
+	if counter <= w.marked {
+		return nil
+	}
+	if err := writeMarker(w.marker, counter); err != nil {
+		return err
+	}
+	w.marked = counter
+	return nil
+}
 
 func (w *Witness) counter(ctx context.Context) (int64, error) {
 	var n int64
@@ -259,11 +274,19 @@ func (w *Witness) Current(ctx context.Context, log string) (Checkpoint, error) {
 	// old head after a concurrent publisher has advanced it.
 	at := w.now()
 	head := Head{Log: log}
-	err := w.db.QueryRowContext(ctx, `SELECT sequence, hash FROM witness_heads WHERE log=?`, log).Scan(&head.Sequence, &head.Hash)
+	var counter int64
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	err := w.db.QueryRowContext(ctx, `SELECT h.sequence, h.hash, c.value FROM witness_heads h, witness_counter c
+WHERE h.log=? AND c.id=1`, log).Scan(&head.Sequence, &head.Hash, &counter)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Checkpoint{}, ErrMissing
 	}
 	if err != nil {
+		return Checkpoint{}, err
+	}
+	// A head whose marker write failed is answered only once the marker holds it.
+	if err := w.markTo(counter); err != nil {
 		return Checkpoint{}, err
 	}
 	return w.sign(head, at)
@@ -323,6 +346,8 @@ ON CONFLICT(log) DO UPDATE SET sequence=excluded.sequence, hash=excluded.hash`, 
 		if err = tx.QueryRowContext(ctx, `UPDATE witness_counter SET value=value+1 WHERE id=1 RETURNING value`).Scan(&counter); err != nil {
 			return Checkpoint{}, err
 		}
+	} else if err = tx.QueryRowContext(ctx, `SELECT value FROM witness_counter WHERE id=1`).Scan(&counter); err != nil {
+		return Checkpoint{}, err
 	}
 	cp, err := w.sign(head, w.now())
 	if err != nil {
@@ -331,12 +356,10 @@ ON CONFLICT(log) DO UPDATE SET sequence=excluded.sequence, hash=excluded.hash`, 
 	if err = tx.Commit(); err != nil {
 		return Checkpoint{}, err
 	}
-	// The head is answered only once the marker holds it: a restore can then never start on a
-	// database older than a head a device was given.
-	if changed {
-		if err := writeMarker(w.marker, counter); err != nil {
-			return Checkpoint{}, err
-		}
+	// The head is answered only once the marker holds it, on a retry too: a restore can then
+	// never start on a database older than a head a device was given.
+	if err := w.markTo(counter); err != nil {
+		return Checkpoint{}, err
 	}
 	return cp, nil
 }
