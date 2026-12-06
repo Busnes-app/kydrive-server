@@ -146,4 +146,43 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	if got := replay(mgr, vault.Replay{Keys: []vault.Key{}, Checkpoint: later}, 200); got.Restored || got.Head != removed {
 		t.Fatalf("KyDrive-only restore after the witness restore: %+v", got)
 	}
+
+	// The witness host is lost and rebuilt from a current copy: the loss is unknown, so it
+	// stamps again. KyDrive was intact and records the stamp on the next verified checkpoint.
+	lostHost := func() vault.Checkpoint {
+		t.Helper()
+		if err := witness.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+		if r := must(vault.RestoreWitness(ctx, witnessDB, marker, witnessKey, publisher.Public())); !r.Lossy {
+			t.Fatalf("lost host restore = %+v", r)
+		}
+		witness = must(vault.OpenWitness(ctx, witnessDB, marker, witnessKey, publisher.Public()))
+		return must(witness.Current(ctx, removed.Log))
+	}
+	stamped := lostHost()
+	if stamped.RestoredMS <= cp.RestoredMS {
+		t.Fatalf("second stamp %d, first %d", stamped.RestoredMS, cp.RestoredMS)
+	}
+	f.do(mgr, "POST", path+"/check", map[string]any{"checkpoint": stamped, "edit": true}, 204)
+	later = rewindVaultForReplay(t, db, records[0].Vault, removed, witness)
+	if got := replay(mgr, vault.Replay{Keys: []vault.Key{}, Checkpoint: later}, 200); got.Restored {
+		t.Fatalf("a stamp KyDrive recorded before its capsule blocked the replay: %+v", got)
+	}
+
+	// A confirmed head must contain the witness's: KyDrive's capsule ends before the head the
+	// (again restored) witness holds, so confirming the capsule's head would never unfreeze.
+	lostHost()
+	cp = rewindVaultForReplay(t, db, records[0].Vault, before, witness)
+	if cp.Head != removed {
+		t.Fatalf("witness head %+v", cp.Head)
+	}
+	replay(mgr, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, Confirm: true}, 409)
+	batches[0].Checkpoint = cp
+	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != removed {
+		t.Fatalf("confirmed replay to the witness's head = %+v", got)
+	}
 }
