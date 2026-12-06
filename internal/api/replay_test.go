@@ -29,6 +29,7 @@ import (
 // lost record the vault takes no write; the server takes the replay only for a restored
 // vault, in order, member-signed, ending at the witness's head; and the removal stays applied.
 func TestVaultReplayAfterRestore(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	gen := func() *hybridsig.PrivateKey {
 		key, err := hybridsig.Generate()
@@ -293,6 +294,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 
 // The restore reset marks every vault restored.
 func TestRestoreResetMarksVaults(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	db := testdb.Open(t, cfg.Database)
 	for _, q := range []string{
@@ -314,6 +316,7 @@ func TestRestoreResetMarksVaults(t *testing.T) {
 
 // A member added beyond the record cap can stage earlier batches without gaining live access.
 func TestVaultReplayLateMember(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
 	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))
@@ -449,6 +452,7 @@ func rewindVaultForReplay(t *testing.T, db *sql.DB, id string, head vault.Head, 
 
 // A surviving device can replay a witnessed rekey from public records after the target is gone.
 func TestVaultReplayErasedRekey(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
 	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))

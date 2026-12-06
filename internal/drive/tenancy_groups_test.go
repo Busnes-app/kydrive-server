@@ -11,6 +11,7 @@ import (
 
 // Each org's suite groups make workspaces, groups and memberships in that org only.
 func TestSuiteGroupsStayInTheirOrg(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	if _, err := o.db.Exec(`UPDATE users SET sso_subject='sub-'||id`); err != nil {
 		t.Fatal(err)
@@ -68,6 +69,7 @@ func TestSuiteGroupsStayInTheirOrg(t *testing.T) {
 }
 
 func TestActiveOrgsListsOnlyServedOrgs(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	if _, err := o.db.Exec(`INSERT INTO drive_orgs(id,status,enabled) VALUES('org-c','suspended',1),('org-d','active',0)`); err != nil {
 		t.Fatal(err)

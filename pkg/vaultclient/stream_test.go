@@ -138,6 +138,7 @@ func TestStreamRevisionRoundTrip(t *testing.T) {
 }
 
 func TestStreamMatchesWholeRevisions(t *testing.T) {
+	t.Parallel()
 	v, _ := roleVault(t)
 	file := uuid.NewString()
 	body := bytes.Repeat([]byte("vault "), 30000)
@@ -162,6 +163,7 @@ func TestStreamMatchesWholeRevisions(t *testing.T) {
 }
 
 func TestStreamOpenRefuses(t *testing.T) {
+	t.Parallel()
 	v, rd := roleVault(t)
 	file := uuid.NewString()
 	var ciphertext bytes.Buffer
@@ -246,6 +248,7 @@ func TestStreamOpenRefuses(t *testing.T) {
 }
 
 func TestStreamSealRefuses(t *testing.T) {
+	t.Parallel()
 	v, rd := roleVault(t)
 	file := uuid.NewString()
 	stale := time.Now().Add(-vault.MaxCheckpointAge).UnixMilli()
@@ -294,6 +297,7 @@ func TestStreamSealRefuses(t *testing.T) {
 }
 
 func TestMembershipRoles(t *testing.T) {
+	t.Parallel()
 	v, rd := roleVault(t)
 	if m, _ := v.records[len(v.records)-1].State.Member("usr_rd"); m.Role != vault.Reader {
 		t.Fatalf("added as %q", m.Role)

@@ -85,6 +85,7 @@ func listNames(t *testing.T, d *drive.Store, workspace string) (files, folders [
 }
 
 func TestNameMigrationEncryptsPopulatedDatabase(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := legacyDB(t)
 	var st store.Store
@@ -208,6 +209,7 @@ func TestNameMigrationEncryptsPopulatedDatabase(t *testing.T) {
 // A reader in another process blocks the truncating checkpoint; the scrub marker must survive
 // so the next start scrubs again.
 func TestNameScrubRetriesWhenCheckpointIsBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := legacyDB(t)
 	st, err := store.Open(ctx, cfg, testdb.Key)
@@ -258,6 +260,7 @@ func TestNameScrubRetriesWhenCheckpointIsBlocked(t *testing.T) {
 }
 
 func TestNameMigrationRefusesWithoutKey(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := legacyDB(t)
 	if st, err := store.Open(ctx, cfg, nil); err == nil {
@@ -277,6 +280,7 @@ func TestNameMigrationRefusesWithoutKey(t *testing.T) {
 
 // Every write path that sets a name stores ciphertext only, and readers see plaintext.
 func TestNewNamesAreSealed(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()

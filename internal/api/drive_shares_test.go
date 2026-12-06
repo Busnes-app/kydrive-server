@@ -10,6 +10,7 @@ import (
 )
 
 func TestShareRoutes(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "shareadmin", "admin")

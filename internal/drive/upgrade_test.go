@@ -75,6 +75,7 @@ func magic(t *testing.T, root, id string) string {
 }
 
 func TestUpgradeBlobsRewritesInPlace(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	files, blobs := kyb1Files(t, d, w, root)
@@ -112,6 +113,7 @@ func TestUpgradeBlobsRewritesInPlace(t *testing.T) {
 
 // A run can die at any point; every blob stays readable and the next run finishes.
 func TestUpgradeBlobsResumesAfterCrash(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"mid-stage", "staged", "renamed", "committed"} {
 		t.Run(step, func(t *testing.T) {
 			d, w, root := managerFixture(t)
@@ -178,6 +180,7 @@ func TestUpgradeBlobsResumesAfterCrash(t *testing.T) {
 
 // A purge between staging and commit is not undone; a copy between them keeps its bytes.
 func TestUpgradeBlobsRacesPurgeAndCopy(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	files, blobs := kyb1Files(t, d, w, root)
@@ -229,6 +232,7 @@ func TestUpgradeBlobsRacesPurgeAndCopy(t *testing.T) {
 
 // A blob whose bytes do not decrypt stays queued and KYB1; the rest are upgraded.
 func TestUpgradeBlobsKeepsUnreadableBlobQueued(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	_, blobs := kyb1Files(t, d, w, root)
@@ -249,6 +253,7 @@ func TestUpgradeBlobsKeepsUnreadableBlobQueued(t *testing.T) {
 // It is cancelled once the first rewrite left the queue, so a slow (race) build cannot cancel it
 // earlier.
 func TestUpgradeBlobsThrottles(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	_, blobs := kyb1Files(t, d, w, root)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -276,6 +281,7 @@ func TestUpgradeBlobsThrottles(t *testing.T) {
 // The check before a rewrite replaces its blob decrypts the staged file under the blob's
 // binding and compares the version digest.
 func TestUpgradeChecksStagedCopy(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	p := plaintext(chunk + 1)
 	v, err := drive.WriteBlob(objects.Dir(root), drive.Deployment(testKey), bytes.NewReader(p), int64(len(p)))

@@ -52,6 +52,7 @@ var (
 )
 
 func TestDeviceMethodTableCoversTheStore(t *testing.T) {
+	t.Parallel()
 	seen := map[string]int{}
 	for _, list := range [][]string{deviceAllowed, deviceRefused, deviceUnreachable} {
 		for _, m := range list {
@@ -73,6 +74,7 @@ func TestDeviceMethodTableCoversTheStore(t *testing.T) {
 
 // Each refused method fails for a device with arguments that succeed without one.
 func TestDeviceCannotCreateAccess(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	device := drive.WithDevice(ctx)

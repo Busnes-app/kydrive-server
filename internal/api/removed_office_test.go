@@ -14,6 +14,7 @@ import (
 // Euro-Office, its editor sessions and KyPost viewing copies are retired (whole-drive E2E
 // decision 10): each of their routes answers 404, signed in or not.
 func TestRemovedOfficeAnswers404(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "officeadmin", "admin")
 	for _, rt := range []struct{ method, path string }{
@@ -35,6 +36,7 @@ func TestRemovedOfficeAnswers404(t *testing.T) {
 
 // Viewing copies left on an upgraded install are swept once they are an hour old.
 func TestLeftoverViewingCopiesAreSwept(t *testing.T) {
+	t.Parallel()
 	srv, _, cfg := setupTestServer(t)
 	dir := filepath.Join(cfg.Database.DataDir, "view")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

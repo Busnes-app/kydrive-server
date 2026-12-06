@@ -32,6 +32,7 @@ func twoReplicas(t *testing.T) (*multiAPI, *api.Server) {
 
 // Per-IP and per-account sign-in windows count every replica's attempts.
 func TestReplicasShareSignInWindows(t *testing.T) {
+	t.Parallel()
 	m, b := twoReplicas(t)
 	replicas := []*api.Server{m.srv, b}
 	for i := 1; i <= 20; i++ {
@@ -64,6 +65,7 @@ func TestReplicasShareSignInWindows(t *testing.T) {
 
 // A CAPTCHA solution spent on one replica is spent on all of them.
 func TestReplicasSpendACaptchaOnce(t *testing.T) {
+	t.Parallel()
 	m, b := twoReplicas(t)
 	m.cfg.Captcha.Provider, m.cfg.Captcha.DifficultyPoW = "pow", 2000
 	token := solvePoW(t, m.srv)
@@ -78,6 +80,7 @@ func TestReplicasSpendACaptchaOnce(t *testing.T) {
 
 // A signed device request captured on its way to one replica cannot be replayed to another.
 func TestReplicasRefuseAReplayedDeviceSignature(t *testing.T) {
+	t.Parallel()
 	m, b := twoReplicas(t)
 	d := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
 	r := d.request("GET", "/api/drive/workspaces", nil)
@@ -93,6 +96,7 @@ func TestReplicasRefuseAReplayedDeviceSignature(t *testing.T) {
 // A KyPost event ID accepted by one replica is a replay on the other, until it is forgotten
 // (the 429 and 5xx answers do that), after which the sender's retry is accepted.
 func TestReplicasShareKyPostReplays(t *testing.T) {
+	t.Parallel()
 	m, b := twoReplicas(t)
 	ga, gb := api.KyPostReplayForTest(m.srv), api.KyPostReplayForTest(b)
 	at := time.Now()
@@ -110,6 +114,7 @@ func TestReplicasShareKyPostReplays(t *testing.T) {
 
 // When the shared state cannot answer, a limit refuses: it never falls back to a fresh window.
 func TestSharedStateFailureRefuses(t *testing.T) {
+	t.Parallel()
 	m, _ := twoReplicas(t)
 	if _, err := m.db.Exec(`DROP TABLE shared_windows`); err != nil {
 		t.Fatal(err)

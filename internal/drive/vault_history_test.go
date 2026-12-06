@@ -58,6 +58,7 @@ JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?`, g.Org).Scan(&used
 // ciphertext. An admitted write is reserved until a measurement's growth covers it or it
 // expires; a lower report never lowers the size; dropping the binding (a purge) releases both.
 func TestVaultHistoryPoolQuota(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	room := strings.Repeat("c3", 16)
 	g, used := historyFixture(t, o, []string{room}, nil)
@@ -116,6 +117,7 @@ func TestVaultHistoryPoolQuota(t *testing.T) {
 // rooms sharing the pool, and checkpoint uploads compete for the last 1000 bytes. Every
 // admission sees the others, so together they never exceed it.
 func TestVaultHistoryRace(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name               string
 		rooms, checkpoints int

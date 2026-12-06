@@ -64,8 +64,9 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		bounded, cancel := context.WithDeadline(attempt, giveUp)
 		var err error
 		lease, err = s.tryAdmit(bounded, org, session, budget)
+		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded) && waitCtx.Err() == nil
 		cancel()
-		if err != nil && time.Now().After(giveUp) {
+		if err != nil && (timedOut || time.Now().After(giveUp)) {
 			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
 		}
 		if err != nil {

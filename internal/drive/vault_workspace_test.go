@@ -63,6 +63,7 @@ func (f *boundFixture) bound(t *testing.T, workspace string, members ...[2]strin
 // add, role and rekey never give anyone without workspace access a place or anyone a vault
 // role above their workspace role; remove and rotate stay open. An unbound vault is unlimited.
 func TestBoundMembershipRules(t *testing.T) {
+	t.Parallel()
 	f := newBoundFixture(t)
 	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
 	unbound := plantVault(t, f.db, drive.DefaultOrg, f.ws, [2]string{"wmgr", vault.Manager})
@@ -106,6 +107,7 @@ func TestBoundMembershipRules(t *testing.T) {
 // workspace on every path that adds or moves bytes or names a folder, and still charges the
 // vault's ciphertext.
 func TestBoundWorkspaceTakesOnlyCiphertext(t *testing.T) {
+	t.Parallel()
 	f := newBoundFixture(t)
 	mine, err := f.d.EnsurePersonalWorkspace(f.ctx, "wmgr")
 	noErr(t, "My files", err)
@@ -149,6 +151,7 @@ func wantEncrypted(t *testing.T, what string, err error) {
 // TestBoundWorkspaceDeletion: a bound workspace holds its vault's files, so deleting it asks for
 // its name and is recoverable; its purge takes the vault with its blobs.
 func TestBoundWorkspaceDeletion(t *testing.T) {
+	t.Parallel()
 	f := newBoundFixture(t)
 	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
 	vaultBlob := uuid.NewString()
@@ -175,6 +178,7 @@ func TestBoundWorkspaceDeletion(t *testing.T) {
 
 // TestBindingGoesWithItsVault: a vault deleted (its last member erased) frees its workspace.
 func TestBindingGoesWithItsVault(t *testing.T) {
+	t.Parallel()
 	f := newBoundFixture(t)
 	id := f.bound(t, f.ws, [2]string{"wmgr", vault.Manager})
 	if _, err := f.db.Exec(`DELETE FROM drive_vaults WHERE id=?`, id); err != nil {
@@ -188,6 +192,7 @@ func TestBindingGoesWithItsVault(t *testing.T) {
 // TestEraseDropsTheVaultBoundToMyFiles: erasing an account takes the vault bound to its My
 // files, as it takes the files, even while another member keeps an account.
 func TestEraseDropsTheVaultBoundToMyFiles(t *testing.T) {
+	t.Parallel()
 	o, _, _, _, _ := eraseFixture(t)
 	mine := o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a1'`)
 	id := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager}, [2]string{"a2", vault.Reader})

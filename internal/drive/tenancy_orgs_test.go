@@ -13,6 +13,7 @@ import (
 )
 
 func TestApplyOrgsMirrorsTheDirectory(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	org := func(id, status string, rev int64, quotas string) suitedir.Org {
 		return suitedir.Org{ID: id, Status: status, Revision: rev, Enabled: true, Quotas: json.RawMessage(quotas)}
@@ -56,6 +57,7 @@ func TestApplyOrgsMirrorsTheDirectory(t *testing.T) {
 }
 
 func TestSingleTenantHasNoOrgDirectory(t *testing.T) {
+	t.Parallel()
 	st, db := tenancyDB(t)
 	if _, err := st.Drive().ApplyOrgs(t.Context(), []suitedir.Org{{ID: "org-x", Status: "active", Revision: 1, Quotas: json.RawMessage(`{}`)}}, 1); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("single-tenant ApplyOrgs: %v", err)
@@ -70,6 +72,7 @@ func TestSingleTenantHasNoOrgDirectory(t *testing.T) {
 
 // A multi-tenant KyIdentity subject is one account, so each entry point compares one org.
 func TestMultiTenantSubjectIsOneAccount(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	insert := func(id, provider string) error {
 		_, err := o.db.Exec(`INSERT INTO users(id,username,email,role,status,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES(?,?,'','user','active',?,'same',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'org-a')`, id, id, provider)
@@ -89,6 +92,7 @@ func TestMultiTenantSubjectIsOneAccount(t *testing.T) {
 // Once the last successful poll is older than OrgsMaxAge, every org KyIdentity reports is served
 // nothing; the staff org still is, and the next successful poll restores the rest.
 func TestStaleOrgMirrorServesNothing(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	ctx, d := o.ctx, o.d
 	if ok, err := d.ActivePrincipal(ctx, "a1"); err != nil || !ok {
@@ -122,6 +126,7 @@ func TestStaleOrgMirrorServesNothing(t *testing.T) {
 
 // A deleted org stays deleted: a later revision saying otherwise changes nothing.
 func TestDeletedOrgStaysDeleted(t *testing.T) {
+	t.Parallel()
 	o := multiTenant(t)
 	org := func(status string, rev int64) suitedir.Org {
 		return suitedir.Org{ID: "org-x", Status: status, Revision: rev, Enabled: true, Quotas: json.RawMessage(`{}`)}
@@ -139,6 +144,7 @@ func TestDeletedOrgStaysDeleted(t *testing.T) {
 
 // Independent database handles model replicas; no process-local poll lock protects this row.
 func TestOrgCursorNeverMovesBack(t *testing.T) {
+	t.Parallel()
 	cfg := testdb.Config(t)
 	first := testdb.Open(t, cfg)
 	if err := migrations.Run(t.Context(), first, cfg.Driver); err != nil {

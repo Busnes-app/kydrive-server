@@ -69,6 +69,11 @@ const server = spawn(fileURLToPath(new URL('../../.browser/server', import.meta.
   },
   stdio: 'inherit',
 });
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { server.kill('SIGTERM'); witness?.kill('SIGTERM'); });
+let stopping = false;
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
+  stopping = true;
+  server.kill('SIGKILL');
+  witness?.kill('SIGKILL');
+});
 server.on('error', async error => { console.error(error.message); await rm(dir, { recursive: true, force: true }); process.exit(1); });
-server.on('exit', async code => { witness?.kill('SIGTERM'); await rm(dir, { recursive: true, force: true }); process.exit(code ?? 1); });
+server.on('exit', async code => { witness?.kill('SIGKILL'); await rm(dir, { recursive: true, force: true }); process.exit(stopping ? 0 : (code ?? 1)); });

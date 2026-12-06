@@ -11,6 +11,7 @@ import (
 
 // The group picker lists every group, not just the first page.
 func TestDirectoryListsEveryGroup(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	boss := loginAs(t, srv, st, "boss", "admin")

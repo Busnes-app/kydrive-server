@@ -138,6 +138,7 @@ func (v *uploadVault) newVault() string {
 // caller manages, with no file in any state and no vault; the vault must be fresh and the
 // caller its manager. Binding moves the quota and is audited; the workspace JSON names it.
 func TestBindVaultWorkspaceConditions(t *testing.T) {
+	t.Parallel()
 	v := newWorkspaceVault(t, "editor", "editor")
 	id := v.head.Vault
 	v.group("team-editors", "usr_upzed", "manager")
@@ -222,6 +223,7 @@ func TestBindVaultWorkspaceConditions(t *testing.T) {
 
 // TestBindVaultWorkspaceInAnotherOrgIsRefused: a workspace of another org is unknown.
 func TestBindVaultWorkspaceInAnotherOrgIsRefused(t *testing.T) {
+	t.Parallel()
 	v := newWorkspaceVault(t, "manager", "editor")
 	db := testdbOpen(v.uploadVault)
 	org := uuid.NewString()
@@ -239,6 +241,7 @@ func TestBindVaultWorkspaceInAnotherOrgIsRefused(t *testing.T) {
 // TestBoundVaultMembershipCeiling: in a bound vault nobody joins without workspace access,
 // no record gives a vault role above the workspace role, and only a workspace manager signs.
 func TestBoundVaultMembershipCeiling(t *testing.T) {
+	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "reader")
 	outAge := mustAge(t)
 	ok := drive.VaultKey{Recipient: outAge.Recipient().String(), Signing: mustHybrid(t).Public().Bytes()}
@@ -274,6 +277,7 @@ func TestBoundVaultMembershipCeiling(t *testing.T) {
 // ciphertext, tree and editor route at once while the records stay readable; a member whose
 // workspace role drops below editor reads but no longer writes.
 func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
+	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "editor")
 	w.remove()
 	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
@@ -396,6 +400,7 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 // TestVaultWorkspaceMembers: the entitled accounts of the bound workspace, groups expanded,
 // with workspace roles; an unbound vault has none (404), a non-member gets nothing.
 func TestVaultWorkspaceMembers(t *testing.T) {
+	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "editor")
 	id := w.head.Vault
 	w.call(w.mgrA, "GET", "/api/vaults/"+id+"/workspace-members", nil, 404)
@@ -429,6 +434,7 @@ func TestVaultWorkspaceMembers(t *testing.T) {
 // TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
 // "This workspace is end-to-end encrypted"; the vault's ciphertext still goes in.
 func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
+	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "editor")
 	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
 	mgr := loginAsExisting(t, w.srv, "upmgr")
@@ -528,6 +534,7 @@ func linkBrowser(t *testing.T, srv *api.Server, user *http.Cookie, origin string
 // origin links a vault-browser device, which signs vault and recovery requests from that
 // origin only; a native device is refused from it, and cookie routes keep their CSRF check.
 func TestAppOriginIsTheVaultBrowser(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := vaultWebServer(t, "")
 	app := api.DeviceOriginForTest(srv)
 	user := loginAs(t, srv, st, "webvault", "user")
@@ -584,6 +591,7 @@ func TestAppOriginIsTheVaultBrowser(t *testing.T) {
 // TestVaultWebConfig: the signed-in app learns whether the web vault is on, the witness key and
 // its origin; the Steward is always off.
 func TestVaultWebConfig(t *testing.T) {
+	t.Parallel()
 	get := func(srv *api.Server, user *http.Cookie) map[string]any {
 		t.Helper()
 		out := send(t, srv, "GET", "/api/vault/config", "", user, "")

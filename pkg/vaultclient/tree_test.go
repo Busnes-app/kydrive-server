@@ -122,6 +122,7 @@ func renumber(entries []vault.FeedEntry) []vault.FeedEntry {
 }
 
 func TestTreeFeedVerifies(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	folder, file, sub := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "Reports"})
@@ -182,6 +183,7 @@ func TestTreeFeedVerifies(t *testing.T) {
 }
 
 func TestTreeFeedRefusesTampering(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	folder, file := uuid.NewString(), uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "A"})
@@ -227,6 +229,7 @@ func TestTreeFeedRefusesTampering(t *testing.T) {
 // TestTreeFeedRefusesDemotedAndRemovedSigners: a statement counts only from a member who
 // could edit at the head it cites, and heads never go back along the feed.
 func TestTreeFeedRefusesDemotedAndRemovedSigners(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	edTree := NewTree(v.records[0].Vault)
 	asEditor := v.change(v.ed, edTree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "mine"})
@@ -278,6 +281,7 @@ func TestTreeFeedRefusesDemotedAndRemovedSigners(t *testing.T) {
 // TestTreeSnapshotAfterFolderRetention: the trash age purges a trashed folder and everything
 // under it, so a snapshot may lack both; it may still not lack a live item elsewhere.
 func TestTreeSnapshotAfterFolderRetention(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	folder, inner, outer := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "A"})
@@ -296,6 +300,7 @@ func TestTreeSnapshotAfterFolderRetention(t *testing.T) {
 // TestTreeFeedBackfilledPurge: schema 38 backfills a version S1 purged as its member-signed
 // purge statement in its revision's place. It verifies only there.
 func TestTreeFeedBackfilledPurge(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	file := uuid.NewString()
 	doc, err := v.mgr.currentDocument(file, true)
@@ -343,6 +348,7 @@ func TestTreeFeedBackfilledPurge(t *testing.T) {
 // TestTreeDepthLimit: no move puts any item past the 256-folder path limit, and a snapshot is
 // refused when the verified tree's path walk fails, so nothing deep can be omitted unseen.
 func TestTreeDepthLimit(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	parent := ""
 	for i := range maxDepth {
@@ -378,6 +384,7 @@ func TestTreeDepthLimit(t *testing.T) {
 
 // TestTreeFeedRefusesMalformedHeads: a membership head below 1 is refused, not a panic.
 func TestTreeFeedRefusesMalformedHeads(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	op := v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "a"})
 	r := v.version(uuid.NewString(), 1)
@@ -395,6 +402,7 @@ func TestTreeFeedRefusesMalformedHeads(t *testing.T) {
 // TestTreeNameIndex: a trashed name is free, a restore needs its name free again, and a
 // purged folder frees the names inside it.
 func TestTreeNameIndex(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	f, g, dir, inner := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	refused := func(in TreeChange) {
@@ -427,6 +435,7 @@ func TestTreeNameIndex(t *testing.T) {
 // TestTreeDepthCountsTrashed: the client counts a trashed (perhaps retention-purged) subfolder,
 // and an explicitly purged one, toward the path limit, as the server does.
 func TestTreeDepthCountsTrashed(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	parent := ""
 	for i := range maxDepth - 1 {
@@ -459,6 +468,7 @@ func TestTreeDepthCountsTrashed(t *testing.T) {
 // TestTreeFeedPurgeNeedsManager: editors trash and restore, but a member's tree accepts a purge
 // only from a manager, as the server does.
 func TestTreeFeedPurgeNeedsManager(t *testing.T) {
+	t.Parallel()
 	v := newTreeVault(t)
 	edTree := NewTree(v.records[0].Vault)
 	file := uuid.NewString()

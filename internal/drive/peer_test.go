@@ -41,6 +41,7 @@ func (e *peerEnv) put(tk drive.Ticket, start int64, body string) (int64, *drive.
 }
 
 func TestTicketIssueRefusals(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	d, p := e.d, e.peer
 	cases := map[string]struct {
@@ -73,6 +74,7 @@ func TestTicketIssueRefusals(t *testing.T) {
 }
 
 func TestTicketLookupRefusals(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	fresh := e.ticket(t, "worker", "a.txt", 3)
 	tk := fresh()
@@ -118,6 +120,7 @@ func TestTicketLookupRefusals(t *testing.T) {
 
 // Chunks arrive in order; a wrong offset, too many bytes or a late first chunk are refused.
 func TestTicketChunks(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	fresh := e.ticket(t, "worker", "big.bin", 6)
 	tk := fresh()
@@ -146,6 +149,7 @@ func TestTicketChunks(t *testing.T) {
 
 // A size mismatch while streaming leaves nothing behind.
 func TestTicketExactSize(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	fresh := e.ticket(t, "worker", "a.txt", 3)
 	if _, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), fresh(), 0, 3, strings.NewReader("ab")); err == nil {
@@ -157,6 +161,7 @@ func TestTicketExactSize(t *testing.T) {
 }
 
 func TestTicketNamesAndFolder(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	second := e.save(t, "worker", "mail.pdf", "again")
 	if second.Name != "mail (2).pdf" || second.Parent != e.attachments {
@@ -205,6 +210,7 @@ func TestTicketNamesAndFolder(t *testing.T) {
 
 // Quota is checked again when the file publishes.
 func TestTicketQuotaAtCompletion(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	tk := e.ticket(t, "worker", "a.txt", 3)()
 	if err := drive.ExecSQL(e.ctx, e.d, `UPDATE drive_workspaces SET quota=? WHERE id=?`, 10, e.home); err != nil {
@@ -222,6 +228,7 @@ func TestTicketQuotaAtCompletion(t *testing.T) {
 }
 
 func TestPeerSetting(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	if _, set, err := e.d.PeerSetting(e.ctx, "worker"); err != nil || set {
 		t.Fatalf("unset: %v %v", set, err)
@@ -236,6 +243,7 @@ func TestPeerSetting(t *testing.T) {
 
 // An empty file is one request with no bytes.
 func TestTicketEmptyFile(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	_, f, err := e.put(e.ticket(t, "worker", "empty.txt", 0)(), 0, "")
 	if err != nil || f == nil || f.Size != 0 || f.Parent != e.attachments {
@@ -264,6 +272,7 @@ func (f *flipReader) Read(p []byte) (int, error) {
 // The switch is read in the publishing transaction: turned off while the bytes arrive, the
 // file is not published and the staged bytes and ticket are gone.
 func TestTicketSwitchOffMidUpload(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	tk := e.ticket(t, "worker", "late.txt", 3)()
 	before := e.count(t, `SELECT COUNT(*) FROM drive_files`)
@@ -288,6 +297,7 @@ func TestTicketSwitchOffMidUpload(t *testing.T) {
 
 // A pairing that ends while the bytes arrive publishes nothing.
 func TestTicketUnpairedMidUpload(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	tk := e.ticket(t, "worker", "late.txt", 3)()
 	live := true
@@ -311,6 +321,7 @@ func TestTicketUnpairedMidUpload(t *testing.T) {
 // A ticket works only under the pairing that issued it: after a rotation, neither an unused
 // nor a partly uploaded one publishes, and both are removed with their bytes.
 func TestTicketBoundToItsPairing(t *testing.T) {
+	t.Parallel()
 	e := newPeerEnv(t)
 	unused := e.ticket(t, "worker", "unused.txt", 1)()
 	partial := e.ticket(t, "worker", "partial.txt", 2)

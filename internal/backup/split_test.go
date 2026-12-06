@@ -32,8 +32,7 @@ func dbParts(payload recoveryclient.Payload) ([]string, []byte) {
 // A database past capsule.MaxFileBytes is sealed as ordered parts the real library accepts,
 // and the drill reassembles them into the identical database before checking it.
 func TestCollectSplitsADatabaseLargerThanOneMember(t *testing.T) {
-	t.Setenv("KY_PORT", "8080")
-	t.Setenv("KY_DB_DRIVER", "sqlite")
+	t.Parallel()
 	cfg, st := sqliteInstance(t)
 	ctx := context.Background()
 	if err := st.Settings().SetSetting(ctx, "filler", strings.Repeat("x", int(capsule.MaxFileBytes))); err != nil {

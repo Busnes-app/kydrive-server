@@ -1,24 +1,63 @@
 package api_test
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 )
 
 const ssoStart = "/api/sso/kysignon/login"
 
+// setupEnvTestServer loads config from the test's environment variables (used by tests that
+// exercise environment-variable parsing alongside HTTP routing).
+func setupEnvTestServer(t *testing.T) (*api.Server, store.Store, *config.Config) {
+	t.Helper()
+	singleTenantOnly(t)
+	dir, err := os.MkdirTemp("", "drive-api-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("KY_DATA_DIR", dir)
+	db := migrated.Single(t)
+	if db.Driver == "sqlite" {
+		t.Setenv("KY_ENCRYPTION_KEY", "")
+		if err := os.WriteFile(filepath.Join(dir, "encryption.key"), []byte(hex.EncodeToString(testdb.Key)+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.DataDir = cfg.Database.DataDir
+	cfg.Database = db
+	cfg.Captcha.Provider = "none"
+	st, err := store.Open(t.Context(), cfg.Database, cfg.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return api.NewServer(cfg, st), st, cfg
+}
+
 func TestSSOEmailRoute(t *testing.T) {
 	t.Setenv("KYDRIVE_SSO_EMAIL_DOMAINS", " Example.COM, suite.test ")
-	srv, st, cfg := setupTestServer(t)
+	srv, st, cfg := setupEnvTestServer(t)
 	if err := st.Users().CreateUser(t.Context(), &store.User{
 		ID: "known", Username: "known", Email: "known@example.com", Role: "user", Status: "active", SSOProvider: "local",
 	}); err != nil {
@@ -92,7 +131,7 @@ func TestSelfHostedSSODirectoryDomains(t *testing.T) {
 			}))
 			t.Cleanup(idp.Close)
 			t.Setenv("KYDRIVE_SSO_EMAIL_DOMAINS", tc.override)
-			_, st, cfg := setupTestServer(t)
+			_, st, cfg := setupEnvTestServer(t)
 			cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = true, idp.URL, "drive", "test-secret"
 			srv := api.NewServer(cfg, st)
 			plain := do(t, srv, http.MethodGet, "/api/settings", nil)

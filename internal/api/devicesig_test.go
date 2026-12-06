@@ -135,6 +135,7 @@ func linkSigned(t *testing.T, srv *api.Server, cookie *http.Cookie, origin strin
 }
 
 func TestSignedDeviceRequests(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "sigadmin", "admin")
@@ -222,6 +223,7 @@ func TestSignedDeviceRequests(t *testing.T) {
 }
 
 func TestDeviceKeyMustBeP256(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "keyuser", "user")
 	out := send(t, srv, "POST", "/api/devices/phone-code", `{}`, user, "")
@@ -243,6 +245,7 @@ func TestDeviceKeyMustBeP256(t *testing.T) {
 }
 
 func TestKeylessDevicesMustLinkAgain(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	user := loginAs(t, srv, st, "oldphone", "user")
 	out := send(t, srv, "POST", "/api/devices/phone-code", `{}`, user, "")
@@ -279,6 +282,7 @@ func TestKeylessDevicesMustLinkAgain(t *testing.T) {
 }
 
 func TestSignedDeviceRequestsHybrid(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "hybadmin", "admin")

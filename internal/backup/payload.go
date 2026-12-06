@@ -101,7 +101,7 @@ func Collect(ctx context.Context, cfg *config.Config, appVersion string, purpose
 	for _, name := range []string{"KYDRIVE_IDENTITY_URL"} {
 		integrations[name] = os.Getenv(name)
 	}
-	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" {
+	if bulkRepositoryRaw(cfg.Database.DataDir) != "" {
 		repo, err := bulkRepository(cfg.Database.DataDir)
 		if err != nil {
 			return recoveryclient.Payload{}, err
@@ -398,7 +398,7 @@ func Members(cfg *config.Config) []string {
 	if cfg.Security.IdentityKey != nil {
 		m = append(m, identityKeyPath)
 	}
-	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" {
+	if bulkRepositoryRaw(cfg.Database.DataDir) != "" {
 		m = append(m, BulkManifestPath)
 	}
 	if _, err := os.Stat(recoveryclient.RecoveryKeyPath(cfg.Database.DataDir)); err == nil {

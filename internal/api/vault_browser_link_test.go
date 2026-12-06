@@ -35,6 +35,7 @@ func vaultSigningKey(t *testing.T) *hybridsig.PrivateKey {
 }
 
 func TestVaultBrowserScope(t *testing.T) {
+	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	const origin = "https://editor.example.test"
 	cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}
@@ -138,6 +139,7 @@ func TestVaultBrowserScope(t *testing.T) {
 }
 
 func TestVaultBrowserPersonalVault(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("KYDRIVE_VAULT_BROWSER_FIXTURE") != "1" {
 		t.Skip("set KYDRIVE_VAULT_BROWSER_FIXTURE=1 with the built web UI and Chrome")
 	}

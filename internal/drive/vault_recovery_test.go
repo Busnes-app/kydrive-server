@@ -23,6 +23,7 @@ func recoveryMust[T any](v T, err error) T {
 // DB-M2: the chain no longer ends at record 256. It ends only at MaxRecoveryChainBytes, and a
 // member reads it in pages from its pin's era.
 func TestRecoveryChainPastTheOldLimit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	st, err := store.Open(ctx, cfg, testdb.Key)

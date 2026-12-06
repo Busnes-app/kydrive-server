@@ -34,6 +34,7 @@ func (v *uploadVault) upload(d *signer, r vault.Revision, body []byte) {
 // rule (#228, DB-H1) holds for it. The signer sets the flag, so an editor allowed to purge its
 // "automatic" revisions could mark any save automatic and destroy history.
 func TestVaultThinningNeedsManager(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.place(file)
@@ -55,6 +56,7 @@ func TestVaultThinningNeedsManager(t *testing.T) {
 // It refuses a flag altered after signing, and a time away from the present, so an editor
 // cannot date an export into another day.
 func TestVaultRevisionAutoFlagIsSigned(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	file := uuid.NewString()
 	v.place(file)

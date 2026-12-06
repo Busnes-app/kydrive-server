@@ -12,6 +12,7 @@ import (
 )
 
 func TestCellsRequireFreshListingAndKeepHomeFixed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	cfg.Tenancy = "multi"

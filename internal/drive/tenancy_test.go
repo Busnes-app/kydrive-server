@@ -52,6 +52,7 @@ func strs(t *testing.T, db *sql.DB, q string, args ...any) []string {
 func refused(err error) bool { return err != nil && strings.Contains(err.Error(), "tenancy:") }
 
 func TestEveryTableIsClassified(t *testing.T) {
+	t.Parallel()
 	_, db := tenancyDB(t)
 	class := map[string]string{}
 	add := func(name, c string) {
@@ -101,6 +102,7 @@ func TestEveryTableIsClassified(t *testing.T) {
 }
 
 func TestOrgOwnedTablesHaveOrgID(t *testing.T) {
+	t.Parallel()
 	_, db := tenancyDB(t)
 	for _, table := range drive.OrgOwnedTables {
 		notNull, def, err := orgIDColumn(db, table)
@@ -129,6 +131,7 @@ func TestOrgOwnedTablesHaveOrgID(t *testing.T) {
 // A multi-tenant database has no default org row, so a row that forgets org_id is refused
 // instead of landing in the default org.
 func TestMultiTenantRefusesDefaultOrg(t *testing.T) {
+	t.Parallel()
 	_, db := tenancyDB(t)
 	if _, err := db.Exec(`DELETE FROM drive_orgs`); err != nil {
 		t.Fatal(err)
@@ -141,6 +144,7 @@ func TestMultiTenantRefusesDefaultOrg(t *testing.T) {
 }
 
 func TestTenancyModeIsRecorded(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	st, err := store.Open(ctx, cfg, testdb.Key)
@@ -167,6 +171,7 @@ func TestTenancyModeIsRecorded(t *testing.T) {
 // Each same-org trigger refuses a row joining org B to the default org's rows and accepts the
 // same row inside one org.
 func TestTenancyTriggersKeepRowsInOneOrg(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, db := tenancyDB(t)
 	d := st.Drive()
@@ -320,6 +325,7 @@ func snapshot(t *testing.T, db *sql.DB, cols map[string][]string) map[string]str
 // An upgrade from the previous release keeps every row as it was, puts each in the default
 // org, and leaves the store working: a new upload, share and group member land in that org.
 func TestTenancyUpgradeKeepsEveryRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	testdb.SQLiteOnly(t, "upgrades an older SQLite schema")
@@ -394,6 +400,7 @@ func TestTenancyUpgradeKeepsEveryRow(t *testing.T) {
 // change and event in statements of that schema, which has no org_id yet; both rows end up in
 // the default org.
 func TestUpgradeRenamesAClashBeforeTenancy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	testdb.SQLiteOnly(t, "upgrades an older SQLite schema")

@@ -11,6 +11,7 @@ import (
 )
 
 func TestMtimeRoundTrip(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	v := blob(t, root, "dated")
@@ -41,6 +42,7 @@ func TestMtimeRoundTrip(t *testing.T) {
 }
 
 func TestMtimeRejectsOutOfRange(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	for _, m := range []string{"yesterday", "1969-12-31T23:59:59Z", time.Now().Add(25 * time.Hour).Format(time.RFC3339), "1700000000"} {
@@ -61,6 +63,7 @@ func TestMtimeRejectsOutOfRange(t *testing.T) {
 }
 
 func TestUploadSessionKeepsMtime(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx, staging := st.Drive(), context.Background(), t.TempDir()
 	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "big.bin", Size: 4, Mtime: "2021-06-07T08:09:10Z"})

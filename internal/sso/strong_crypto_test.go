@@ -32,6 +32,7 @@ import (
 )
 
 func TestWebhookKeyFloorBeforeMutation(t *testing.T) {
+	t.Parallel()
 	_, st := webhookClient(t)
 	secret := strings.Repeat("s", crypto.MinHMACKeyBytes-1)
 	client := sso.NewKySignOnClient(config.SSOConfig{KySignOnHMACSecret: secret}, st)
@@ -56,6 +57,7 @@ func discovery(issuer string) map[string]any {
 // The real verifier must refuse sub-2048 RSA keys, including JWK member casing
 // that go-jose ignores; transport rejection alone cannot prove that alignment.
 func TestOIDCRSAKeyFloorMatchesVerifier(t *testing.T) {
+	t.Parallel()
 	for _, bits := range []int{1024, 2047, 2048} {
 		key, err := rsa.GenerateKey(rand.Reader, bits)
 		if err != nil {
@@ -132,6 +134,7 @@ func signedIDToken(t *testing.T, key *rsa.PrivateKey, issuer string) string {
 }
 
 func TestOIDCStrongModeRequiresDirectHTTPS(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"issuer", "authorization_endpoint", "token_endpoint", "jwks_uri", "redirect"} {
 		t.Run(field, func(t *testing.T) {
 			var issuer string
@@ -176,6 +179,7 @@ func TestOIDCStrongModeRequiresDirectHTTPS(t *testing.T) {
 // RSA root, so a refusal proves client enforcement over the whole verified chain,
 // including an explicitly trusted anchor.
 func TestOIDCTLSChecksTrustedRootKeyFloor(t *testing.T) {
+	t.Parallel()
 	for _, bits := range []int{1024, 2047, 2048} {
 		t.Run(fmt.Sprint(bits), func(t *testing.T) {
 			rootKey, err := rsa.GenerateKey(rand.Reader, bits)

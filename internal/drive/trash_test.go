@@ -31,6 +31,7 @@ func names(t *testing.T, d *drive.Store, user, workspace string, trashed bool) m
 }
 
 func TestFolderTrashCascadesAndRestoresItsBatch(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -87,6 +88,7 @@ func TestFolderTrashCascadesAndRestoresItsBatch(t *testing.T) {
 }
 
 func TestFolderTrashRestoreEdgeCases(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -138,6 +140,7 @@ func mustFolder(t *testing.T, d *drive.Store, workspace, name string, trashed bo
 }
 
 func TestFolderTrashHidesStateFromStrangers(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -167,6 +170,7 @@ func TestFolderTrashHidesStateFromStrangers(t *testing.T) {
 // A move between a caller's lookup and its trash transaction must not let the caller trash the
 // file in a workspace it cannot reach.
 func TestTrashIsBoundToTheAuthorizedWorkspace(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -207,6 +211,7 @@ func TestTrashIsBoundToTheAuthorizedWorkspace(t *testing.T) {
 // kydrive-desktop Q9: SetFolderTrashSince trashes only when nothing in the folder's live
 // subtree changed after the caller's head; changes elsewhere in the workspace do not count.
 func TestFolderTrashSinceHead(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	head := func() int64 {

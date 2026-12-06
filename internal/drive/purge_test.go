@@ -21,6 +21,7 @@ func managerFixture(t *testing.T) (*drive.Store, drive.Workspace, string) {
 }
 
 func TestPurgeKeepsBlobsStillReferenced(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, err := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "shared"), 0)
@@ -69,6 +70,7 @@ func TestPurgeKeepsBlobsStillReferenced(t *testing.T) {
 }
 
 func TestRestoreAfterPurgeFails(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "one"), 0)
@@ -88,6 +90,7 @@ func TestRestoreAfterPurgeFails(t *testing.T) {
 }
 
 func TestPurgeFolderRemovesTrashedSubtree(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	top, _ := d.AddFolder(ctx, "worker", w.ID, "", "Top")
@@ -115,6 +118,7 @@ func TestPurgeFolderRemovesTrashedSubtree(t *testing.T) {
 }
 
 func TestPurgeFileRefusesLiveFile(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "a"), 0)

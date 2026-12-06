@@ -72,6 +72,7 @@ func randomBytes(n int) []byte {
 }
 
 func TestLinkRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, size := range []int{0, 1, 65536 - 21, 65536, 65537, 3 << 16, 5 << 20} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			plain := randomBytes(size)
@@ -145,6 +146,7 @@ func TestLinkStreamsInBoundedMemory(t *testing.T) {
 }
 
 func TestLinkOpenRefuses(t *testing.T) {
+	t.Parallel()
 	plain := randomBytes(200000)
 	ct, key := sealLink(t, "a.txt", plain)
 	other, _ := age.GenerateHybridIdentity()
@@ -196,6 +198,7 @@ func envelope(t *testing.T, plain []byte) ([]byte, string) {
 }
 
 func TestLinkHeaderBounds(t *testing.T) {
+	t.Parallel()
 	head := func(n int, json string) []byte { return append(binary.BigEndian.AppendUint32(nil, uint32(n)), json...) }
 	exact := func(json string) []byte { return head(len(json), json) }
 	good := `{"name":"a.txt","later":1}`
@@ -228,6 +231,7 @@ func TestLinkHeaderBounds(t *testing.T) {
 }
 
 func TestLinkSealValidatesName(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"", ".", "..", "a/b", "a\x00", strings.Repeat("n", 256), "\xff"} {
 		if _, _, err := BeginLinkSeal(bad); err == nil {
 			t.Fatalf("name %q accepted", bad)

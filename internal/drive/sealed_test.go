@@ -56,6 +56,7 @@ var formats = map[string]func(*testing.T, []byte) (string, drive.Version){"KYB2"
 // net/http reports a body cut short of its Content-Length as io.ErrUnexpectedEOF. That is a
 // failed upload, not the end of the data, at every chunk boundary.
 func TestWriteBlobRefusesTruncatedBody(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{0, 5, chunk - 1, chunk, chunk + 5} {
 		r := io.MultiReader(bytes.NewReader(plaintext(n)), iotest.ErrReader(io.ErrUnexpectedEOF))
 		root := t.TempDir()
@@ -69,6 +70,7 @@ func TestWriteBlobRefusesTruncatedBody(t *testing.T) {
 }
 
 func TestSealedBlobRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 2*chunk + 1, 3 * chunk, 1 << 20, 16<<20 + 7} {
 		p := plaintext(n)
 		path, v := sealBytes(t, p)
@@ -109,6 +111,7 @@ func TestSealedBlobRoundTrip(t *testing.T) {
 
 // A KYB1 blob written by the last release that wrote KYB1 still reads, under any name.
 func TestKYB1FixtureStillReads(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/kyb1-65541.blob")
 	if err != nil {
 		t.Fatal(err)
@@ -130,6 +133,7 @@ func TestKYB1FixtureStillReads(t *testing.T) {
 }
 
 func TestSealedBlobSeeksEveryOffset(t *testing.T) {
+	t.Parallel()
 	for name, write := range formats {
 		n := 2*chunk + 5
 		p := plaintext(n)
@@ -195,6 +199,7 @@ type tamper struct {
 }
 
 func TestSealedBlobRejectsTampering(t *testing.T) {
+	t.Parallel()
 	p := plaintext(3 * chunk)
 	wrongKey := bytes.Repeat([]byte{8}, 32)
 	for name, write := range formats {
@@ -256,6 +261,7 @@ func TestSealedBlobRejectsTampering(t *testing.T) {
 // A KYB2 blob is bound to its blob ID: moved or copied over another blob's name, it does not
 // open, even when both hold the same number of bytes. Cache entries never open as blobs.
 func TestSealedBlobBoundToID(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	a, err := drive.WriteBlob(objects.Dir(root), drive.Deployment(testKey), bytes.NewReader(plaintext(chunk+9)), chunk+9)
 	if err != nil {
@@ -276,6 +282,7 @@ func TestSealedBlobBoundToID(t *testing.T) {
 
 // http.ServeContent, which serves downloads, answers every Range from either format.
 func TestSealedBlobServesRanges(t *testing.T) {
+	t.Parallel()
 	n := 3*chunk + 100
 	p := plaintext(n)
 	var ranges [][2]int

@@ -203,6 +203,7 @@ func tableNames(t *testing.T, db *sql.DB) []string {
 // A multi-tenant database from before per-org keys holds names and blobs sealed under the
 // deployment key: opening it is refused before anything is written.
 func TestMultiTenantDatabaseBeforeOrgKeysIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg, st, db, _ := multiPostgres(t)
 	st.Close()
@@ -221,6 +222,7 @@ func TestMultiTenantDatabaseBeforeOrgKeysIsRefused(t *testing.T) {
 
 // So is a capsule of one: migrate-postgres refuses it before touching the target.
 func TestCapsuleBeforeOrgKeysIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srcCfg, _, _, _ := multiPostgres(t)
 	path := filepath.Join(t.TempDir(), "ky_server.db")

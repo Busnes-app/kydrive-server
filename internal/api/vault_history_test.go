@@ -57,6 +57,7 @@ func relayCheck(srv *api.Server, token, room string, edit bool, frame int64) int
 // purge releases the bytes and lists the room for deletion on the relay until the gateway
 // confirms it.
 func TestVaultHistoryQuota(t *testing.T) {
+	t.Parallel()
 	v := newUploadVault(t)
 	public, key, err := ed25519.GenerateKey(nil)
 	if err != nil {

@@ -18,6 +18,7 @@ import (
 )
 
 func TestInstallerSocketActivationAndAdministratorSeparation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, st, cfg := setupTestServer(t)
 	cfg.Server.AppURL = "https://drive.example.test"

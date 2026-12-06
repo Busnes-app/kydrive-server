@@ -13,6 +13,7 @@ import (
 )
 
 func TestSCIMPreservesExplicitApplicationAdminAndOffboards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, testdb.Config(t), testdb.Key)
 	if err != nil {

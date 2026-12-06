@@ -8,6 +8,7 @@ import (
 // Server search, previews, thumbnails and leaver handover are retired (whole-drive E2E
 // decisions 1A, 2A, 14A): each of their routes answers 404 to a signed-in administrator.
 func TestRemovedProcessingAnswers404(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "processadmin", "admin")
 	for _, rt := range []struct{ method, path string }{

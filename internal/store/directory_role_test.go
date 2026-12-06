@@ -8,6 +8,7 @@ import (
 )
 
 func TestDirectoryRoleGrantIsExactAuditedAndRevokesSessions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	for _, u := range []*store.User{

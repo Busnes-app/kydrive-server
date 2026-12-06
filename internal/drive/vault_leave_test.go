@@ -46,6 +46,7 @@ func plantVault(t *testing.T, db *sql.DB, org, workspace string, members ...[2]s
 // to one of them, and takes the founder's vault keys, recovery copies and uploads, and the
 // vaults only they were in.
 func TestEraseKeepsFoundedVaults(t *testing.T) {
+	t.Parallel()
 	o, _, _, _, _ := eraseFixture(t)
 	mine := o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a1'`)
 	shared := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager}, [2]string{"a2", vault.Editor})
@@ -97,6 +98,7 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 // F9: a hosted vault is charged to its org's pool by org_id, even when the My files it was
 // charged to is gone and nobody active can take the charge.
 func TestHostedVaultFitsTheOrgPool(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	id := plantVault(t, o.db, "org-a", uuid.NewString(), [2]string{"a-gone", vault.Manager})
 	noErr(t, "within the grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
@@ -115,6 +117,7 @@ func TestHostedVaultFitsTheOrgPool(t *testing.T) {
 // F9, single-tenant: a vault whose charged My files is gone moves to its strongest remaining
 // active member's, then works again.
 func TestVaultRehomesWhenItsWorkspaceIsGone(t *testing.T) {
+	t.Parallel()
 	ctx, cfg := context.Background(), testdb.Config(t)
 	st, err := store.Open(ctx, cfg, testdb.Key)
 	if err != nil {

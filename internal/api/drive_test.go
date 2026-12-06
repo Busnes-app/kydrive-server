@@ -12,6 +12,7 @@ import (
 )
 
 func TestDriveServiceAPIScopeAndStreamingUpload(t *testing.T) {
+	t.Parallel()
 	s, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "drive-service", Username: "drive-service", Role: "admin", Status: "active"}); err != nil {
@@ -76,6 +77,7 @@ func TestDriveServiceAPIScopeAndStreamingUpload(t *testing.T) {
 }
 
 func TestNewDocumentsUseWorkspacePermissions(t *testing.T) {
+	t.Parallel()
 	s, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "documents", Username: "documents", Role: "admin", Status: "active"}); err != nil {

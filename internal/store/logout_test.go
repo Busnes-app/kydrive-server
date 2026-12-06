@@ -14,6 +14,7 @@ import (
 // A sid logout scoped to an org ends that org's sessions of the sid and leaves, and counts,
 // any other org's: a sid is one login of one account, so those would be a KyIdentity bug.
 func TestEndSSOSessionStaysInItsOrg(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	st, err := store.Open(ctx, cfg, testdb.Key)
@@ -57,6 +58,7 @@ func TestEndSSOSessionStaysInItsOrg(t *testing.T) {
 // A logout token is spent in the transaction that revokes: a revocation that fails leaves
 // it unspent, so the retry ends the browser session, and only then is it spent.
 func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testdb.Config(t)
 	st, err := store.Open(ctx, cfg, testdb.Key)

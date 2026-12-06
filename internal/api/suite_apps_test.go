@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -55,10 +54,7 @@ func (f *fakeSuiteDirectory) count(sub string) int {
 // account looks once its session exists.
 func loginWithProvider(t *testing.T, srv *api.Server, st store.Store, username, provider, subject string) *http.Cookie {
 	t.Helper()
-	hash, err := password.Hash("SuperSecretPass123!")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testPasswordHash(t, "SuperSecretPass123!")
 	if err := st.Users().CreateUser(context.Background(), &store.User{
 		ID: "usr_" + username, Username: username, PasswordHash: hash, Role: "user", Status: "active",
 		SSOProvider: provider, SSOSubject: subject,
@@ -80,6 +76,7 @@ func loginWithProvider(t *testing.T, srv *api.Server, st store.Store, username, 
 }
 
 func TestSuiteApps(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	dir := &fakeSuiteDirectory{calls: map[string]int{}}
 	idp := httptest.NewServer(dir)

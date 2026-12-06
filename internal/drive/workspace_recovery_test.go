@@ -17,6 +17,7 @@ import (
 // access at once and revokes bearer credentials for good; restore brings back grants, shares
 // and every file, version and trashed item.
 func TestRecoverableDeleteWorkspace(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -155,6 +156,7 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 // After the trash age a deleted workspace is purged: rows go, blobs only when nothing else names
 // them, and the name is free again. 0 days keeps it.
 func TestPurgeDeletedWorkspaces(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)
@@ -231,6 +233,7 @@ func TestPurgeDeletedWorkspaces(t *testing.T) {
 
 // A purge whose commit fails returns none of its blobs: the rolled-back rows still name them.
 func TestFailedWorkspacePurgeKeepsBlobs(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)

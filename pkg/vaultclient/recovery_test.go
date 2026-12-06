@@ -9,6 +9,7 @@ import (
 )
 
 func TestRecoveryKeyText(t *testing.T) {
+	t.Parallel()
 	key, err := GenerateRecoveryKey()
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +31,7 @@ func TestRecoveryKeyText(t *testing.T) {
 }
 
 func TestRecoveryChainRefusals(t *testing.T) {
+	t.Parallel()
 	org, user := uuid.NewString(), "usr_chain"
 	first, _ := GenerateIdentity()
 	second, _ := GenerateIdentity()
@@ -71,6 +73,7 @@ func TestRecoveryChainRefusals(t *testing.T) {
 // Anyone can seal an identity to the public recovery recipient, the server included. Only a
 // record the recovery key itself signed may hand that identity back.
 func TestOpenRecoveryRefusesAServerSealedCopy(t *testing.T) {
+	t.Parallel()
 	victim, _ := GenerateRecoveryKey()
 	attacker, _ := GenerateRecoveryKey()
 	planted, _ := GenerateIdentity()
@@ -88,6 +91,7 @@ func TestOpenRecoveryRefusesAServerSealedCopy(t *testing.T) {
 // DB-M2: a member reads an account's chain from its pin's era. Every link after the pin is
 // still checked, so a server that shortens the read can drop or forge nothing after it.
 func TestEraScopedRecoveryChain(t *testing.T) {
+	t.Parallel()
 	org, user := uuid.NewString(), "usr_era"
 	ids := []*Identity{must(GenerateIdentity()), must(GenerateIdentity()), must(GenerateIdentity())}
 	r1, r2, attacker := must(GenerateRecoveryKey()), must(GenerateRecoveryKey()), must(GenerateRecoveryKey())

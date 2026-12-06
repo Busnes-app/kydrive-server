@@ -11,6 +11,7 @@ import (
 // Organisation links are removed (whole-drive E2E 6). An opened, live link row left from
 // before grants nothing: no read, no listing in Shared with me, and no handover successor.
 func TestLeftoverOrganisationLinksGrantNothing(t *testing.T) {
+	t.Parallel()
 	st, w, blobs := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	managers(t, d, w)

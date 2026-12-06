@@ -118,6 +118,7 @@ func (m *driveMeter) serveStats(dataDir string) http.HandlerFunc {
 // CryptPad fixture and hands it to the cost harness. See
 // docs/superpowers/specs/2026-11-29-cryptpad-cost-measurements.md.
 func TestVaultCryptPadMeasure(t *testing.T) {
+	t.Parallel()
 	out, fixture := os.Getenv("KYDRIVE_CRYPTPAD_MEASURE"), os.Getenv("KYDRIVE_CRYPTPAD_INTEGRATION_FIXTURE")
 	if out == "" || fixture == "" {
 		t.Skip("set KYDRIVE_CRYPTPAD_MEASURE=/absolute/result.json and KYDRIVE_CRYPTPAD_INTEGRATION_FIXTURE")

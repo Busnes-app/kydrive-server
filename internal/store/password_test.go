@@ -10,6 +10,7 @@ import (
 )
 
 func TestPasswordReplacementIsAtomicAndSingleUse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u := &store.User{ID: "reset", Username: "reset", PasswordHash: "old", Role: "admin", Status: "active", SSOProvider: "local", MustChangePassword: true}
@@ -65,6 +66,7 @@ func TestPasswordReplacementIsAtomicAndSingleUse(t *testing.T) {
 }
 
 func TestAdminPasswordResetRevokesGrants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st := newTestStore(t)
 	u := &store.User{ID: "reset", Username: "reset", PasswordHash: "old", Role: "admin", Status: "active", SSOProvider: "local", MustChangePassword: false}

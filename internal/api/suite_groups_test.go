@@ -15,6 +15,7 @@ import (
 // A KyIdentity that cannot be read, or refuses the credentials, changes nothing: no archive,
 // no member removed.
 func TestSuiteGroupsWorkerChangesNothingOnFailure(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "alice", Username: "alice", Email: "alice@local.test", Role: "user", Status: "active", SSOProvider: "kysignon", SSOSubject: "sub-alice"}); err != nil {

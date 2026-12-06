@@ -30,6 +30,7 @@ func stepUpCode(w *httptest.ResponseRecorder) string {
 // service tokens, linked computers and guest links are minted only within five minutes of
 // re-proving the user.
 func TestStepUpGuardsSessionOutlivingCredentials(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	user := loginAs(t, srv, st, "stepper", "admin")

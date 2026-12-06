@@ -10,6 +10,7 @@ import (
 )
 
 func TestSharedOnlyInMultiTenantPostgres(t *testing.T) {
+	t.Parallel()
 	if st := newTestStore(t); st.Shared() != nil {
 		t.Fatalf("%s single mode has shared state", st.Driver())
 	}
@@ -18,6 +19,7 @@ func TestSharedOnlyInMultiTenantPostgres(t *testing.T) {
 // Two replicas racing on one key: the window admits exactly its limit and a key is spent
 // exactly once, however the attempts interleave.
 func TestSharedStateIsAtomicAcrossReplicas(t *testing.T) {
+	t.Parallel()
 	a, b, _ := replicaLockStores(t)
 	ctx := t.Context()
 	var admitted, fresh atomic.Int32
@@ -46,6 +48,7 @@ func TestSharedStateIsAtomicAcrossReplicas(t *testing.T) {
 // Windows and spent keys end at their expiry in database time; refunds, resets and the sweep
 // act on the rows the other replica wrote.
 func TestSharedStateExpiresAndSweeps(t *testing.T) {
+	t.Parallel()
 	a, b, db := replicaLockStores(t)
 	ctx := t.Context()
 	sa, sb := a.Shared(), b.Shared()

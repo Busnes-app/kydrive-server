@@ -109,6 +109,7 @@ func pin(user string, key vaultclient.MemberKey) vaultclient.MemberPin {
 }
 
 func TestVaultRecoveryKeyReplacement(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	publisher := must(hybridsig.Generate())
 	witnessKey := must(hybridsig.Generate())
@@ -412,6 +413,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 
 // A recovery copy that is not age ciphertext to a hybrid recipient is refused even when signed.
 func TestVaultRecoveryRefusesPlaintextCopy(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	cfg.Vault = config.VaultConfig{Publisher: must(hybridsig.Generate()), Witness: must(hybridsig.Generate()).Public()}
 	srv = api.NewServer(cfg, st)
@@ -433,6 +435,7 @@ func TestVaultRecoveryRefusesPlaintextCopy(t *testing.T) {
 }
 
 func TestVaultRecoveryLimitsAndOrigin(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	cfg.Vault = config.VaultConfig{Publisher: must(hybridsig.Generate()), Witness: must(hybridsig.Generate()).Public()}
 	srv = api.NewServer(cfg, st)

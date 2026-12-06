@@ -79,6 +79,7 @@ func members(t *testing.T, d *drive.Store, kyid string) int {
 }
 
 func TestSuiteGroupLifecycle(t *testing.T) {
+	t.Parallel()
 	_, d, root := suiteFixture(t)
 	ctx := context.Background()
 
@@ -176,6 +177,7 @@ func TestSuiteGroupLifecycle(t *testing.T) {
 
 // A recreated namesake has a new ID: a new workspace, numbered, never the archived one.
 func TestSuiteGroupNamesakeGetsANewWorkspace(t *testing.T) {
+	t.Parallel()
 	_, d, _ := suiteFixture(t)
 	ctx := context.Background()
 	reconcile(t, d, active("old", "Sales", "sub-alice"))
@@ -210,6 +212,7 @@ func TestSuiteGroupNamesakeGetsANewWorkspace(t *testing.T) {
 // Damage between passes (a lost grant, a changed role, an extra member) heals without
 // duplicates; an absent group and an unknown state change nothing.
 func TestSuiteGroupHeals(t *testing.T) {
+	t.Parallel()
 	_, d, _ := suiteFixture(t)
 	ctx := context.Background()
 	reconcile(t, d, active("g1", "Ops", "sub-alice"))

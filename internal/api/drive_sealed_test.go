@@ -20,6 +20,7 @@ import (
 
 // Uploads land sealed on disk; downloads and every Range across chunk boundaries return plaintext.
 func TestSealedUploadDownloadRanges(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "sealadmin", "admin")
@@ -102,6 +103,7 @@ func TestSealedUploadDownloadRanges(t *testing.T) {
 
 // A download that keeps moving outlasts KY_WRITE_TIMEOUT; only a stalled one is cut off.
 func TestSlowDownloadOutlastsWriteTimeout(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "slowadmin", "admin")

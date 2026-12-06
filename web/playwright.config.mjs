@@ -13,7 +13,10 @@ export default defineConfig({
     name: `${colorScheme}-${width}`,
     use: { browserName: 'chromium', colorScheme, viewport: { width, height: 900 } },
   }))),
-  webServer: [[5391, ''], [5392, '--sso'], [5393, '--legacy-sso'], [5394, '--vault']].map(([port, mode]) => ({
+  webServer: (process.env.KY_BRAND_ONLY === '1'
+    ? [[5391, '']]
+    : [[5391, ''], [5392, '--sso'], [5393, '--legacy-sso'], [5394, '--vault']]
+  ).map(([port, mode]) => ({
     command: `node browser/server.mjs ${mode}`,
     url: `http://127.0.0.1:${port}`,
     reuseExistingServer: false,

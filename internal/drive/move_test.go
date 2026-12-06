@@ -12,6 +12,7 @@ import (
 )
 
 func TestMoveFileRenamesAndRelocates(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -51,6 +52,7 @@ func TestMoveFileRenamesAndRelocates(t *testing.T) {
 }
 
 func TestMoveAcrossWorkspacesRevokesLostAccess(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -96,6 +98,7 @@ func TestMoveAcrossWorkspacesRevokesLostAccess(t *testing.T) {
 }
 
 func TestMoveFileCancelledContextIsNotConflict(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	d := st.Drive()
 	f, err := d.Publish(context.Background(), "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "a"), 0)
@@ -110,6 +113,7 @@ func TestMoveFileCancelledContextIsNotConflict(t *testing.T) {
 }
 
 func TestCrossWorkspaceMoveNeedsSourceManager(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -138,6 +142,7 @@ func TestCrossWorkspaceMoveNeedsSourceManager(t *testing.T) {
 }
 
 func TestMoveFolderRejectsCycles(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -171,6 +176,7 @@ func TestMoveFolderRejectsCycles(t *testing.T) {
 }
 
 func TestCopyFileSharesBlobAndCountsQuota(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -202,6 +208,7 @@ func TestCopyFileSharesBlobAndCountsQuota(t *testing.T) {
 
 // A live file and a live folder never share a name in one parent, whichever way the name arrives.
 func TestFileAndFolderNeverShareAName(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	ctx := context.Background()
 	d := st.Drive()
@@ -245,6 +252,7 @@ func TestFileAndFolderNeverShareAName(t *testing.T) {
 // that keeps its extension and fits 255 bytes, so a handover or restore that moves both never
 // trips the triggers. A live file beside a trashed folder of its name is left alone.
 func TestClashSchemaRenamesExistingClashes(t *testing.T) {
+	t.Parallel()
 	testdb.SQLiteOnly(t, "reruns a schema step")
 	st, w, root := fixture(t)
 	ctx := context.Background()

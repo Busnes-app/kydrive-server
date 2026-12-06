@@ -10,6 +10,7 @@ import (
 )
 
 func TestRetentionIsAdminSetAndBounded(t *testing.T) {
+	t.Parallel()
 	d, w, _ := managerFixture(t)
 	ctx := context.Background()
 	if err := d.SetRetention(ctx, "worker", w.ID, 30, 5); !errors.Is(err, drive.ErrDenied) {
@@ -30,6 +31,7 @@ func TestRetentionIsAdminSetAndBounded(t *testing.T) {
 }
 
 func TestRetentionEmptiesOldTrash(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "a"), 0)
@@ -52,6 +54,7 @@ func TestRetentionEmptiesOldTrash(t *testing.T) {
 }
 
 func TestRetentionRemovesExpiredFolderTreesWithEvents(t *testing.T) {
+	t.Parallel()
 	d, w, _ := managerFixture(t)
 	ctx := context.Background()
 	top, _ := d.AddFolder(ctx, "worker", w.ID, "", "Top")
@@ -95,6 +98,7 @@ func trashedWithPolicy(t *testing.T) (*drive.Store, drive.Workspace, drive.File,
 }
 
 func TestRetentionRechecksPolicyBeforePurgingFile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	d, w, f, at := trashedWithPolicy(t)
 	if err := d.SetRetention(ctx, "admin", w.ID, 0, 0); err != nil {
@@ -118,6 +122,7 @@ func TestRetentionRechecksPolicyBeforePurgingFile(t *testing.T) {
 }
 
 func TestRetentionRechecksKeepVersionsBeforePurgingVersion(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "v1"), 0)
@@ -138,6 +143,7 @@ func TestRetentionRechecksKeepVersionsBeforePurgingVersion(t *testing.T) {
 }
 
 func TestRetentionIsNotStarvedByStuckItems(t *testing.T) {
+	t.Parallel()
 	d, w, _ := managerFixture(t)
 	ctx := context.Background()
 	if err := d.SetRetention(ctx, "admin", w.ID, 1, 0); err != nil {
@@ -165,6 +171,7 @@ INSERT INTO drive_files(id,workspace,parent,name,revision,trashed,trashed_at) SE
 }
 
 func TestRetentionRefusesPersonalWorkspace(t *testing.T) {
+	t.Parallel()
 	d, _, root := managerFixture(t)
 	ctx := context.Background()
 	mine, err := d.EnsurePersonalWorkspace(ctx, "worker")
@@ -189,6 +196,7 @@ func TestRetentionRefusesPersonalWorkspace(t *testing.T) {
 // A deleted workspace keeps its trash and versions until it is restored or purged, as its
 // delete dialog promises; retention resumes once it is restored.
 func TestRetentionSparesDeletedWorkspaces(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "v1"), 0)
@@ -218,6 +226,7 @@ func TestRetentionSparesDeletedWorkspaces(t *testing.T) {
 // keep_versions keeps the newest N versions that exist: a manual purge leaves gaps in the
 // revision numbers, and retention must not count those gaps as kept versions.
 func TestRetentionKeepsExistingVersionsAcrossGaps(t *testing.T) {
+	t.Parallel()
 	d, w, root := managerFixture(t)
 	ctx := context.Background()
 	f, _ := d.Publish(ctx, "worker", drive.File{Workspace: w.ID, Name: "a.txt"}, blob(t, root, "v1"), 0)

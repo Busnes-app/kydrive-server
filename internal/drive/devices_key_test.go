@@ -39,6 +39,7 @@ func deviceKey(t *testing.T, curve elliptic.Curve) (*ecdsa.PrivateKey, []byte) {
 }
 
 func TestDeviceEnrolsItsKeyOnlyWhenLinking(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	priv, der := deviceKey(t, elliptic.P256())
@@ -79,6 +80,7 @@ func TestDeviceEnrolsItsKeyOnlyWhenLinking(t *testing.T) {
 }
 
 func TestDeviceEnrolsHybridKey(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	priv, err := hybridsig.Generate()
@@ -126,6 +128,7 @@ func TestDeviceEnrolsHybridKey(t *testing.T) {
 }
 
 func TestKeylessDeviceIsToldItWasRevokedThenRefused(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	token := link(t, d, "worker")
@@ -154,6 +157,7 @@ func TestKeylessDeviceIsToldItWasRevokedThenRefused(t *testing.T) {
 }
 
 func TestDeviceVerifyRunsBeforeRevocationOrUseIsRevealed(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	token := link(t, d, "worker")

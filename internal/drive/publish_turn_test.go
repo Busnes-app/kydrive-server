@@ -12,6 +12,7 @@ import (
 // One org publishes one at a time in a process; a waiter can give up, and a release lets the
 // next one in.
 func TestOrgTurnQueuesOneOrg(t *testing.T) {
+	t.Parallel()
 	release, err := drive.OrgTurnForTest(t.Context(), "org-a")
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 )
 
 func TestUploadMtime(t *testing.T) {
+	t.Parallel()
 	srv, st, cfg := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "mtadmin", "admin")

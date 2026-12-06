@@ -22,6 +22,7 @@ func rank(ctx context.Context, d *drive.Store, user, workspace string) int {
 // Pins every rule of the access definition so it can be refactored (and later extended) without
 // drifting: authorize and the role Workspaces reports.
 func TestAccessDefinitionPinsCurrentRules(t *testing.T) {
+	t.Parallel()
 	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	for _, u := range []*store.User{

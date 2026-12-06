@@ -46,7 +46,7 @@ func newBulkFixture(t *testing.T) *bulkFixture {
 	}
 	ctx := context.Background()
 	f := &bulkFixture{dir: t.TempDir(), repo: filepath.Join(t.TempDir(), "independent-repo"), key: make([]byte, 32)}
-	t.Setenv("KYDRIVE_BULK_BACKUP_REPOSITORY", f.repo)
+	backup.SetTestRepository(t, f.dir, f.repo)
 	f.key[0] = 12
 	testdb.SQLiteOnly(t, "a backup is SQLite-only until R3")
 	dbCfg := testdb.Config(t)
@@ -220,6 +220,7 @@ func restoreInto(t *testing.T, f *bulkFixture, payload recoveryclient.Payload) (
 }
 
 func TestBulkBackupRestoreAndMissingBytes(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	_, v := f.publish(t, "important.txt", "important bytes")
 	opened, target, err := restoreInto(t, f, f.collect(t, backup.PurposeDeposit))
@@ -247,6 +248,7 @@ func TestBulkBackupRestoreAndMissingBytes(t *testing.T) {
 // opens it unchanged, the next backup moves it to the derived password, and a capsule sealed
 // before the move still restores after it.
 func TestBulkRawKeyRepositoryIsMoved(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	_, v := f.publish(t, "old.txt", "old bytes")
 	old := f.collect(t, backup.PurposeDeposit)
@@ -294,6 +296,7 @@ func TestBulkRawKeyRepositoryIsMoved(t *testing.T) {
 // restore as ciphertext that decrypts, and a sealed blob failing authentication is never
 // backed up.
 func TestBulkManifestVersionsAndSealedBlobs(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	body := "legacy bytes"
@@ -369,6 +372,7 @@ func TestBulkManifestVersionsAndSealedBlobs(t *testing.T) {
 // A KYB1 blob (testdata/kyb1.blob, written by the last KYB1 release under the fixture key)
 // backs up and restores beside KYB2 blobs until the format migration rewrites it.
 func TestBulkKeepsKYB1Blobs(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	raw, err := os.ReadFile("testdata/kyb1.blob")
@@ -401,6 +405,7 @@ func TestBulkKeepsKYB1Blobs(t *testing.T) {
 // policy forgets nothing; a one-day policy leaves only the newest deposit, the purged bytes
 // and the legacy bytes leave the repository, and the newest capsule still restores.
 func TestPruneBulkForgetsPurgedBytes(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	_, kept := f.publish(t, "kept.txt", "bytes every capsule keeps")
@@ -456,6 +461,7 @@ func TestPruneBulkForgetsPurgedBytes(t *testing.T) {
 // names is kept. Drill snapshots go after a day even under a longer policy. The scheduled
 // entry point runs at most once a day and records each run.
 func TestPruneBulkKeepsNewestLegacyAndAgesDrills(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	f.publish(t, "kept.txt", "bytes every capsule keeps")
@@ -499,6 +505,7 @@ func TestPruneBulkKeepsNewestLegacyAndAgesDrills(t *testing.T) {
 
 // A failed prune is recorded with restic's reason, so it is retried tomorrow, not every deposit.
 func TestPruneBulkIfDueRecordsFailure(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	settings := backup.Settings(ctx, f.st.Settings())
@@ -546,6 +553,7 @@ func startLockHolder(t *testing.T, dir, name string) func() {
 // Another process holding bulk.lock skips the prune without recording a run, and a backup
 // waits for the lock instead of failing.
 func TestBulkLockContention(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	f.publish(t, "kept.txt", "bytes every capsule keeps")
@@ -586,8 +594,6 @@ func TestBulkLockContention(t *testing.T) {
 		t.Fatalf("prune after release: %v", err)
 	}
 	// The drill holds bulk.lock around its own bulk restore without deadlocking on it.
-	t.Setenv("KY_PORT", "8080")
-	t.Setenv("KY_DB_DRIVER", "sqlite")
 	result, err := backup.RunDrill(ctx, f.cfg, f.collect(t, backup.PurposeDrill))
 	if err != nil || !result.Passed || !slices.ContainsFunc(result.Checks, func(c recoveryclient.Check) bool { return c.Name == "Drive bulk restore" && c.Passed }) {
 		t.Fatalf("drill with bulk restore: %+v %v", result, err)
@@ -597,6 +603,7 @@ func TestBulkLockContention(t *testing.T) {
 // Blobs are immutable: a second collection only size-checks a blob it verified before, and the
 // weekly full pass reads it again.
 func TestBulkUnchangedBlobsAreNotReverified(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	_, v := f.publish(t, "doc.txt", "verified once")
 	f.collect(t, backup.PurposeDeposit)
@@ -682,20 +689,23 @@ func TestRestoreRefusesWithoutFreeSpace(t *testing.T) {
 func TestRestoreFromTheCapsuleAlone(t *testing.T) {
 	f := newBulkFixture(t)
 	ctx := context.Background()
+	configured := f.repo
 	if live := os.Getenv("KYDRIVE_LIVE_BULK_REPOSITORY"); live != "" {
+		backup.ClearTestRepository(f.dir)
 		t.Setenv("KYDRIVE_BULK_BACKUP_REPOSITORY", live)
 		t.Setenv("KYDRIVE_BULK_BACKUP_CREDENTIALS_FILE", os.Getenv("KYDRIVE_LIVE_BULK_CREDENTIALS_FILE"))
+		configured = live
 		if err := backup.InitBulkRepository(ctx, f.dir, f.key); err != nil {
 			t.Fatal(err)
 		}
 	}
-	configured := os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY")
 	_, v := f.publish(t, "far.txt", "kept far away")
 	opened := openCapsule(t, f.collect(t, backup.PurposeDeposit))
 	if err := backup.CheckBulk(ctx, f.dir, f.key); err != nil {
 		t.Fatalf("integrity check: %v", err)
 	}
 
+	backup.ClearTestRepository(f.dir)
 	t.Setenv("KYDRIVE_BULK_BACKUP_REPOSITORY", "")
 	t.Setenv("KYDRIVE_BULK_BACKUP_CREDENTIALS_FILE", "")
 	repo, ok, err := backup.CapsuleRepository(opened)
@@ -712,6 +722,7 @@ func TestRestoreFromTheCapsuleAlone(t *testing.T) {
 }
 
 func TestBulkRestoresVaultCiphertext(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := t.Context()
 	identity, err := age.GenerateHybridIdentity()
@@ -788,6 +799,7 @@ VALUES('saved','fixture-binding',?,?,?),('pending','fixture-binding',?,17,NULL)`
 // The weekly check passes on a sound repository, runs at most weekly, and records a repository
 // whose packs were damaged.
 func TestCheckBulkIfDue(t *testing.T) {
+	t.Parallel()
 	f := newBulkFixture(t)
 	ctx := context.Background()
 	settings := backup.Settings(ctx, f.st.Settings())
@@ -841,6 +853,7 @@ func repoDigest(t *testing.T, dir string) string {
 }
 
 func TestBulkInitRerun(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	f := newBulkFixture(t)
 	before := repoDigest(t, f.repo)
@@ -855,7 +868,7 @@ func TestBulkInitRerun(t *testing.T) {
 	if out, err := f.resticAs([]byte("another deployment"), "", "init"); err != nil {
 		t.Fatalf("init foreign: %v %s", err, out)
 	}
-	t.Setenv("KYDRIVE_BULK_BACKUP_REPOSITORY", f.repo)
+	backup.SetTestRepository(t, f.dir, f.repo)
 	before = repoDigest(t, f.repo)
 	if err := backup.InitBulkRepository(ctx, f.dir, f.key); !errors.Is(err, backup.ErrForeignBulkRepository) {
 		t.Fatalf("got %v, want ErrForeignBulkRepository", err)

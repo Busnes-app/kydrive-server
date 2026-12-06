@@ -11,6 +11,7 @@ import (
 )
 
 func TestKyIdentityExternalLookupReplacementAndReplay(t *testing.T) {
+	t.Parallel()
 	srv, mux, token := setupSCIMServer(t)
 	handler := srv.AuthMiddleware(mux)
 	call := func(method, path, body string) *httptest.ResponseRecorder {

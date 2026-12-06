@@ -13,6 +13,7 @@ import (
 )
 
 func TestHostedPasswordLoginIsStaffRecoveryOnly(t *testing.T) {
+	t.Parallel()
 	m := setupMultiServer(t)
 	const ip = "192.0.2.15"
 	login := func(srv *api.Server, username string) string {
@@ -76,6 +77,7 @@ func TestHostedPasswordLoginIsStaffRecoveryOnly(t *testing.T) {
 }
 
 func TestSingleTenantPasswordLoginKeepsOrdinaryAudit(t *testing.T) {
+	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	loginAs(t, srv, st, "local-member", "user")
 	records, _, err := st.Audit().ListAuditRecords(t.Context(), 0, 10)

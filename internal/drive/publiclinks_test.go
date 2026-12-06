@@ -78,6 +78,7 @@ func notFound(t *testing.T, what string, err error) {
 // serves exactly its download limit, then answers as missing, as an expired, revoked or
 // unknown one does.
 func TestPublicLinkLimits(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	for _, c := range []struct {
@@ -157,6 +158,7 @@ func TestPublicLinkLimits(t *testing.T) {
 // A download that waited on another's row lock sees that download counted. The pool is
 // serializable; the count's own WHERE keeps this true at READ COMMITTED as well.
 func TestPublicLinkDownloadLimitUnderConcurrency(t *testing.T) {
+	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("PostgreSQL only: SQLite has one writer")
 	}
@@ -185,6 +187,7 @@ func TestPublicLinkDownloadLimitUnderConcurrency(t *testing.T) {
 
 // The server holds no name, file, vault or digest for a link: only its ciphertext and limits.
 func TestPublicLinkStoresNoName(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	e.link("worker", "sealed bytes", 7, 100)
@@ -215,6 +218,7 @@ func TestPublicLinkStoresNoName(t *testing.T) {
 // Anonymous bytes are capped at PublicMonthlyBytes per account per UTC month, each download
 // reserving its whole size; the previous month does not count.
 func TestPublicLinkMonthlyBandwidth(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	l := e.link("worker", "abc", 7, 100)
@@ -236,6 +240,7 @@ func TestPublicLinkMonthlyBandwidth(t *testing.T) {
 // A link's size counts against its owner's My files quota from creation until the sweep
 // releases its blob; the sweep keeps strike-revoked blobs until expiry for a counter-notice.
 func TestPublicLinkQuotaAndSweep(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	mine, err := e.d.EnsurePersonalWorkspace(e.ctx, "worker")
@@ -291,6 +296,7 @@ func TestPublicLinkQuotaAndSweep(t *testing.T) {
 // Multi-tenant: no public links until seven days after the org's first payment, and none at
 // all while KyIdentity has published no payment. Single-tenant has no warm-up.
 func TestPublicLinkWarmUp(t *testing.T) {
+	t.Parallel()
 	o := poolOrgs(t)
 	create := func() error {
 		_, err := o.d.CreatePublicLink(o.ctx, "a1", 3, 7, 100, 1<<20)
@@ -334,6 +340,7 @@ func TestPublicLinkWarmUp(t *testing.T) {
 // sharing for 30 days; 3 closes the account. A counter-notice removes its strike, which then
 // no longer counts, and restores the links it revoked once nothing else keeps sharing off.
 func TestPublicLinkStrikes(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	d := e.d
@@ -431,6 +438,7 @@ func TestPublicLinkStrikes(t *testing.T) {
 // but never one whose owner's credentials were revoked since (password change, reset,
 // deactivation), which also lets the sweep release its blob.
 func TestPublicLinkStrikeRestore(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	d := e.d
@@ -465,6 +473,7 @@ func TestPublicLinkStrikeRestore(t *testing.T) {
 // TestPublicLinkTakedownOutlivesStrike: a takedown of a link a strike already revoked, alone or
 // with its account's, sticks when a counter-notice removes that strike.
 func TestPublicLinkTakedownOutlivesStrike(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	d := e.d
@@ -500,6 +509,7 @@ func TestPublicLinkTakedownOutlivesStrike(t *testing.T) {
 
 // Takedowns and strikes are staff-only and bound to the org staff act in.
 func TestPublicLinkStaffOnly(t *testing.T) {
+	t.Parallel()
 	st, _, _ := fixture(t)
 	e := newPublicEnv(t, st.Drive())
 	l := e.link("worker", "one", 7, 100)
@@ -556,6 +566,7 @@ func TestPublicLinkStaffOnly(t *testing.T) {
 // A member's erasure and an org's purge delete their links, usage and strikes and return the
 // blobs.
 func TestPublicLinksLeaveWithTheirOrgAndMember(t *testing.T) {
+	t.Parallel()
 	o, _, _, _, _ := eraseFixture(t)
 	for _, org := range []string{"org-a", "org-b"} {
 		noErr(t, "payment", o.d.RecordFirstPayment(o.ctx, org, time.Now().Add(-8*24*time.Hour).Unix()))

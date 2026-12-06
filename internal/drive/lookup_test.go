@@ -10,6 +10,7 @@ import (
 )
 
 func TestLookupAndChildren(t *testing.T) {
+	t.Parallel()
 	st, w, root := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	docs, err := d.AddFolder(ctx, "worker", w.ID, "", "Docs")
