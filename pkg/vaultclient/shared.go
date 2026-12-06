@@ -39,6 +39,10 @@ type HistoryInput struct {
 	// Older records may pin a chain's earlier keys, and a rekey verifies only when its target's
 	// chain replaces the pinned key with the new one.
 	Recovery map[string][]RecoveryRecord
+	// Pin is the newest head this device verified for the vault before (Session.Head), kept
+	// on the device. A history that does not contain it is a rollback or a fork, whatever
+	// fresh checkpoint a witness signs for it, so it is refused. Nil on a device's first open.
+	Pin *vault.Head
 }
 
 // key returns the user's key, current or from their recovery chain, with this fingerprint.
@@ -145,7 +149,12 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		before = record
 	}
 	current := in.Records[len(in.Records)-1]
-	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, pinned, proofs}, nil
+	head := vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}
+	if p := in.Pin; p != nil && (p.Log != head.Log || p.Sequence < 1 || p.Sequence > head.Sequence ||
+		in.Records[p.Sequence-1].Link().Hash() != p.Hash) {
+		return verifiedHistory{}, errors.New("The vault log is older than one this device has seen: it was rolled back or forked")
+	}
+	return verifiedHistory{head, in.Records, pinned, proofs}, nil
 }
 
 func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {

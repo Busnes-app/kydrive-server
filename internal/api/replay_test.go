@@ -46,7 +46,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		return id
 	}
 	publisher, witnessKey := gen(), gen()
-	witness, err := vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public())
+	witness, err := vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
-	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()))
 	t.Cleanup(func() { witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	srv := api.NewServer(cfg, st)
@@ -455,7 +455,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	t.Parallel()
 	_, st, cfg := setupTestServer(t)
 	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
-	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()))
 	t.Cleanup(func() { witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	srv := api.NewServer(cfg, st)

@@ -123,6 +123,15 @@ func (b *Session) RefreshCheckpoint(checkpoint Checkpoint) error {
 	return nil
 }
 
+// Head is the open vault's verified head. Store it on the device after each open and pass it
+// back as HistoryInput.Pin.
+func (b *Session) Head() (Head, bool) {
+	if b.active == nil {
+		return Head{}, false
+	}
+	return b.active.head, true
+}
+
 func (b *Session) Close() { b.active = nil }
 
 func (b *Session) CreateVault() (vault.Record, error) {

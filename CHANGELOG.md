@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The vault witness refuses a rolled-back database, and devices refuse a rolled-back
+  vault.** `vault-witness` now requires `-marker-file` (outside `-state-dir` and its backups)
+  and refuses to start on a database older than the marker, or without one, until the
+  operator runs `-restore`. Upgrade an existing witness by running its flags with `-restore`
+  once. `pkg/vaultclient` takes `HistoryInput.Pin` (from `Session.Head`) and refuses a history
+  shorter than, or forked from, it; the web vault keeps one pin per vault. The restore
+  procedure is in `docs/VAULT-INTEGRATION.md` ("Witness rollback and restore").
 - **The Krotri operator line is now "Krotri, built on Ky Technologies."** (ky-ui 0.19.1; Krotri is a registered
   D/B/A). The Krotri build's sign-in and About line no longer names busnes.app LLC; the Ky
   build keeps "Built on Ky Technologies.".

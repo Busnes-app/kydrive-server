@@ -113,7 +113,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	srv, st, cfg := setupTestServer(t)
 	publisher := must(hybridsig.Generate())
 	witnessKey := must(hybridsig.Generate())
-	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()))
+	witness := must(vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()))
 	t.Cleanup(func() { witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	srv = api.NewServer(cfg, st)

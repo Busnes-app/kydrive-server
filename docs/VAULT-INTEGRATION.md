@@ -27,18 +27,58 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   is off.
 - Leave `KYDRIVE_KEY_STEWARD` unset or `off`. Any other value refuses startup: the Enterprise
   Key Steward is not built.
-- Run the witness once with `-initialize -state-dir /private/state -key-file
-  /private/witness.key -publisher-key <publisher-public-key>`. Keep the database on durable
-  storage.
+- Run the witness once with `-initialize -state-dir /private/state -marker-file
+  /private/marker/witness.marker -key-file /private/witness.key -publisher-key
+  <publisher-public-key>`. Keep the database on durable storage. The marker file must be
+  outside `-state-dir` (the witness refuses otherwise), in an owner-only directory the
+  witness can write, and outside every backup.
 - Serve with the same flags, replacing `-initialize` with `-listen <address> -tls-cert <chain>
   -tls-key <key>`. The listener requires TLS 1.3. The default bind is loopback. The witness
   accepts only the stored publisher and witness identities after initialization.
+- A witness initialized before the marker existed refuses to start until it is upgraded once:
+  stop it, run the same flags with `-restore` instead of `-listen …`, then serve.
 
-Retain the publisher key separately from the KyDrive database backup. Preserve the latest
-witness database and signing key independently. Starting with an older witness database and
-the same signing key can let a device with no newer checkpoint accept an old head. Witness
-state rollback detection and coordinated restore are release gates. Keep both machines and
+Retain the publisher key separately from the KyDrive database backup. Keep both machines and
 the trusted clients on synchronized clocks.
+
+### Witness rollback and restore
+
+Every head change bumps a counter in the witness database and then in the marker file, before
+the checkpoint is answered. The witness refuses to start on a database behind its marker, or
+with no marker, so a backup can never be served silently. Devices keep the newest head they
+verified per vault (`HistoryInput.Pin`, `Session.Head` in `pkg/vaultclient`; the web vault
+keeps it per vault in the browser) and refuse a shorter or forked log, whatever checkpoint a
+witness signs. The witness only ever holds heads KyDrive committed and signed receipts for,
+so an intact KyDrive still holds every head a restored witness lost, and any device that
+opens the vault forwards them. The threats, the alternatives and the residual (a device that
+never saw the newer head cannot detect KyDrive and the witness rolling back together) are in
+[the rollback design](superpowers/specs/2026-12-06-vault-witness-rollback.md).
+
+Keep apart: the witness signing key (offline escrow), the database backups, and the marker
+(on the witness host, outside the state directory and the backups). Run each step as the
+witness account.
+
+1. **Database lost or damaged, host and marker intact.** Stop the witness and leave the
+   marker alone. Put the newest backup at `<state-dir>/witness.db`, owner-only. Start it: it
+   refuses and says how many head changes the backup lacks. Do not restore KyDrive. Run the
+   serving flags with `-restore` instead of `-listen …`: it prints the loss, sets the marker
+   and exits. Serve. Vaults that changed in the lost window refuse writes (409) until a
+   member's device opens them and forwards the receipts; a device that saw a lost head refuses
+   the older one.
+2. **Witness host lost.** Rebuild it with the same key, the newest backup and a new, empty
+   marker directory. It refuses to start (no marker); run `-restore`, then serve, as in 1. The
+   refusal no longer measures the loss, so this step relies on the operator knowing the
+   database is a backup. If the witness key may have left the host, rotate instead: generate a
+   new key, `-initialize` a new database, set `KYDRIVE_VAULT_WITNESS_KEY` and ship the key to
+   native apps through their signed configuration; devices forward every receipt again.
+3. **KyDrive restored too.** Do 1 or 2 first and leave the witness running, then restore
+   KyDrive ([RESTORE.md](RESTORE.md)) and replay ("After a capsule restore", below). Records
+   both copies lost exist only on devices: a device that saw them refuses the restored log,
+   and a native device that holds them replays them.
+
+Never copy an older database over a running witness, delete or edit the marker to make it
+start, run `-initialize` to replace a database (it refuses while the marker exists), or back
+up the marker with the database.
 
 ## Device protocol
 
@@ -481,8 +521,10 @@ publishing its encrypted room state, restart that document in a fresh binding wi
 new witnessed head. Staging uses disposable data and profiles.
 
 Production qualification still needs the client recovery flow (the server side is
-`TestVaultRecoveryKeyReplacement`) and coordinated recovery of KyDrive,
-CryptPad history and witness state. Peak-load memory up to 20 open documents or 20 editors was
+`TestVaultRecoveryKeyReplacement`) and coordinated recovery of KyDrive and CryptPad history.
+Witness restore follows "Witness rollback and restore" above
+(`TestWitnessRefusesRollback`, `TestWitnessCommandRestore`, `TestPinRefusesRolledBackWitness`,
+`TestPinAcceptsHonestWitnessRestore`). Peak-load memory up to 20 open documents or 20 editors was
 measured on one host; see the [cost measurements](superpowers/specs/2026-11-29-cryptpad-cost-measurements.md),
 which also show the relay-check limit closing sockets above about 5 continuous typists per
 gateway document. The adapter serves pinned assets in the local fixture. A remote

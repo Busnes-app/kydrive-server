@@ -1,0 +1,88 @@
+package main
+
+import (
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// The command refuses a marker the state directory's backups would carry, refuses to serve a
+// database restored behind its marker, and serves again only after -restore.
+func TestWitnessCommandRestore(t *testing.T) {
+	dir := t.TempDir()
+	state, markers := filepath.Join(dir, "state"), filepath.Join(dir, "marker")
+	for _, d := range []string{state, markers} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keyFile, publisherFile := filepath.Join(dir, "witness.key"), filepath.Join(dir, "publisher.key")
+	for _, f := range []string{keyFile, publisherFile} {
+		if err := run([]string{"-generate-key", "-key-file", f}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := vault.ReadSigningKey(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := vault.ReadSigningKey(publisherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(markers, "witness.marker")
+	flags := func(extra ...string) []string {
+		return append([]string{"-state-dir", state, "-key-file", keyFile, "-marker-file", marker,
+			"-publisher-key", base64.StdEncoding.EncodeToString(publisher.Public().Bytes())}, extra...)
+	}
+	serve := flags("-listen", "127.0.0.1:0", "-tls-cert", filepath.Join(dir, "absent.crt"), "-tls-key", filepath.Join(dir, "absent.key"))
+
+	inside := flags("-initialize")
+	for i, a := range inside {
+		if a == marker {
+			inside[i] = filepath.Join(state, "witness.marker")
+		}
+	}
+	if err := run(inside); err == nil || !strings.Contains(err.Error(), "outside -state-dir") {
+		t.Fatalf("marker inside the state directory: %v", err)
+	}
+	if err := run(flags("-initialize")); err != nil {
+		t.Fatal(err)
+	}
+
+	db := filepath.Join(state, "witness.db")
+	w, err := vault.OpenWitness(t.Context(), db, marker, key, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := vault.Link{Sequence: 1, Record: vault.Digest([]byte("create"))}
+	receipt, err := vault.SignReceipt(publisher, link.Hash(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := os.ReadFile(db) // a copy taken before any head
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Advance(t.Context(), link.Hash(), []vault.Receipt{receipt}); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if err := os.WriteFile(db, backup, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(serve); err == nil || !strings.Contains(err.Error(), "older than its rollback marker") {
+		t.Fatalf("served a rolled-back database: %v", err)
+	}
+	if err := run(flags("-restore")); err != nil {
+		t.Fatal(err)
+	}
+	// Past the marker check, serving fails only on the absent TLS files.
+	if err := run(serve); err == nil || strings.Contains(err.Error(), "marker") {
+		t.Fatalf("after -restore: %v", err)
+	}
+}

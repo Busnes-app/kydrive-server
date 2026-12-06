@@ -148,7 +148,7 @@ func TestVaultBrowserPersonalVault(t *testing.T) {
 	front := httptest.NewServer(http.FileServer(http.Dir(assets)))
 	defer front.Close()
 	publisher, witnessKey := vaultSigningKey(t), vaultSigningKey(t)
-	witness, err := vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public())
+	witness, err := vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}

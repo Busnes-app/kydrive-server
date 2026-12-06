@@ -10,6 +10,9 @@ and the WebAssembly adapter.
 - Verify the independently supplied genesis fingerprint, member keys and current witnessed
   head before opening an account's wrap. Bind revisions and editor access to that verified
   history and scope.
+- `HistoryInput.Pin` is the newest head the device verified for the vault (`Session.Head`,
+  stored by the caller after each open); a history that is shorter or forked at its sequence
+  is refused (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`).
 - Callers own transport, enrollment, session serialization and durable key storage. Native
   clients keep secrets in the OS keystore. The standalone staging adapter keeps its fixture
   key storage local.

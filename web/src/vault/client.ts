@@ -24,7 +24,8 @@ type VaultRecord = { vault: string; sequence: number; signer: string; state: { m
 type Receipt = { log: string; link: { sequence: number } };
 type State = { generation: number; members: Member[] };
 type Manifest = { number: number; size: number };
-type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
+// heads: the newest head this browser verified per vault; a shorter or forked log is refused.
+type Pins = { vaults: Record<string, Pin>; keys: Record<string, string>; heads?: Record<string, Head> };
 
 export const CHUNK = 8 << 20; // each chunk is signed whole, so keep it well under the 64 MiB limit
 const SLICE = 1 << 20;
@@ -260,7 +261,9 @@ export class VaultSession {
       const current = await fingerprint(k);
       if (pinned.some(fp => fp !== current)) recovery[user] = await this.recoveryChain(user, pinned[0]);
     }
-    const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
+    // Pin: the WebAssembly refuses a history without the head this browser saw last, whatever
+    // a restored or dishonest witness signs (docs/superpowers/specs/2026-12-06-vault-witness-rollback.md).
+    const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key, Pin: pins.heads?.[vault] ?? null };
     const verified = this.b.call<Head>('verifyHistory', input);
     if (verified.log !== head.log || verified.hash !== head.hash || verified.sequence !== head.sequence) throw new Error('The vault head does not match its verified history.');
     await this.forward(head.log, receipts);
@@ -270,6 +273,7 @@ export class VaultSession {
     try { for (const m of state.members) this.pinKey(m.user, m.fingerprint); } catch (e) { this.close(); throw e; }
     const saved = this.pins();
     saved.vaults[vault] = owner;
+    saved.heads = { ...saved.heads, [vault]: verified };
     this.savePins(saved);
     this.active = { vault, checkpoint, state };
     return state;

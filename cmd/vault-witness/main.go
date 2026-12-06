@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,7 +35,9 @@ func run(args []string) error {
 	publisher := flags.String("publisher-key", "", "base64 KyDrive receipt verification key")
 	cert := flags.String("tls-cert", "", "TLS certificate chain file")
 	tlsKey := flags.String("tls-key", "", "TLS private key file")
+	marker := flags.String("marker-file", "", "rollback marker file, outside -state-dir and its backups")
 	initialize := flags.Bool("initialize", false, "initialize a new witness database and exit")
+	restore := flags.Bool("restore", false, "accept the database after a restore or upgrade, set the marker and exit")
 	generate := flags.Bool("generate-key", false, "create a new signing seed file and print its public key")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -48,10 +51,25 @@ func run(args []string) error {
 		}
 		return generateKey(*keyPath)
 	}
-	if *state == "" || *publisher == "" {
-		return errors.New("-state-dir and -publisher-key are required")
+	if *state == "" || *publisher == "" || *marker == "" {
+		return errors.New("-state-dir, -publisher-key and -marker-file are required")
 	}
-	if !*initialize && (*cert == "" || *tlsKey == "") {
+	if *initialize && *restore {
+		return errors.New("initialize and restore are separate operations")
+	}
+	// A marker copied or backed up with the database would agree with an old copy.
+	stateDir, err := filepath.EvalSymlinks(*state)
+	if err != nil {
+		return err
+	}
+	markerDir, err := filepath.EvalSymlinks(filepath.Dir(*marker))
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(stateDir, markerDir); err != nil || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("-marker-file must be outside -state-dir")
+	}
+	if !*initialize && !*restore && (*cert == "" || *tlsKey == "") {
 		return errors.New("serving requires -tls-cert and -tls-key")
 	}
 	info, err := os.Lstat(*state)
@@ -73,13 +91,28 @@ func run(args []string) error {
 	defer stop()
 	dbPath := filepath.Join(*state, "witness.db")
 	if *initialize {
-		witness, err := vault.InitializeWitness(ctx, dbPath, key, pub)
+		witness, err := vault.InitializeWitness(ctx, dbPath, *marker, key, pub)
 		if err != nil {
 			return err
 		}
 		return witness.Close()
 	}
-	witness, err := vault.OpenWitness(ctx, dbPath, key, pub)
+	if *restore {
+		counter, replaced, err := vault.RestoreWitness(ctx, dbPath, *marker, key, pub)
+		if err != nil {
+			return err
+		}
+		switch {
+		case replaced < 0:
+			log.Printf("witness restore: no previous marker; marker set to %d. Devices forward the receipts of any head this copy lacks.", counter)
+		case replaced > counter:
+			log.Printf("witness restore: %d head changes lost; marker set to %d. Devices forward the lost receipts from KyDrive.", replaced-counter, counter)
+		default:
+			log.Printf("witness restore: nothing lost; marker set to %d", counter)
+		}
+		return nil
+	}
+	witness, err := vault.OpenWitness(ctx, dbPath, *marker, key, pub)
 	if err != nil {
 		return err
 	}

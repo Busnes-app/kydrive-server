@@ -48,7 +48,8 @@ if (vault) {
   await mkdir(state, { recursive: true, mode: 0o700 });
   const key = name => execFileSync(bin, ['-generate-key', '-key-file', join(w, name)], { encoding: 'utf8' }).trim();
   const publisher = key('publisher.key'), witnessKey = key('witness.key');
-  const flags = ['-state-dir', state, '-key-file', join(w, 'witness.key'), '-publisher-key', publisher];
+  // The rollback marker sits outside the state directory, as the witness requires.
+  const flags = ['-state-dir', state, '-marker-file', join(w, 'witness.marker'), '-key-file', join(w, 'witness.key'), '-publisher-key', publisher];
   execFileSync(bin, ['-initialize', ...flags]);
   execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
     '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', join(w, 'tls.key'), '-out', join(w, 'tls.crt')], { stdio: 'ignore' });

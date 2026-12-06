@@ -47,7 +47,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	}
 	publisher, witnessKey := hybrid(), hybrid()
 	witnessPath := filepath.Join(t.TempDir(), "witness.db")
-	witness, err := vault.InitializeWitness(t.Context(), witnessPath, witnessKey, publisher.Public())
+	witness, err := vault.InitializeWitness(t.Context(), witnessPath, witnessPath+".marker", witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	if err := witness.Close(); err != nil {
 		t.Fatal(err)
 	}
-	witness, err = vault.OpenWitness(t.Context(), witnessPath, witnessKey, publisher.Public())
+	witness, err = vault.OpenWitness(t.Context(), witnessPath, witnessPath+".marker", witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}

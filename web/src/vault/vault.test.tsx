@@ -213,6 +213,21 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name)).toContain('after');
   });
 
+  it('keeps the newest verified head and refuses a log rolled back behind it', async () => {
+    const { s, vault } = await readyVault();
+    const pins = () => JSON.parse(localStorage.getItem('kydrive-vault-pins:u1') ?? '{}');
+    const recs = fake.records.get(vault)!, first = recs.length, last = recs[recs.length - 1];
+    expect(pins().heads[vault]).toEqual({ log: 'log-' + vault, sequence: first, hash: 'h' + first });
+    recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    await s.open(vault);
+    expect(fake.histories.filter(h => h.action === 'verifyHistory').at(-1)?.pin).toEqual({ log: 'log-' + vault, sequence: first, hash: 'h' + first });
+    expect(pins().heads[vault].sequence).toBe(first + 1);
+    recs.pop(); // the server and witness are restored to the older head
+    await expect(s.open(vault)).rejects.toThrow('rolled back');
+    expect(pins().heads[vault].sequence).toBe(first + 1);
+  });
+
   it('refuses a vault whose founder or a member key changed since first seen', async () => {
     const { s, vault } = await readyVault();
     fake.records.get(vault)![0].signer = 'u2';

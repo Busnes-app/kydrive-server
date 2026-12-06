@@ -39,7 +39,7 @@ export class FakeVault {
   failKeyPut = false;
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
-  histories: { action: string; recovery: unknown }[] = [];
+  histories: { action: string; recovery: unknown; pin?: unknown }[] = [];
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
@@ -92,7 +92,8 @@ export class FakeVault {
       case 'recoveryRestore': return toBase64(enc.encode('restored-sealed'));
       case 'closeVault': this.active = undefined; return null;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
-      case 'verifyHistory': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
+      // As the adapter: a pinned head the history no longer reaches is a rollback.
+      case 'verifyHistory': { const recs = (input.Records as Rec[]), pin = input.Pin as { sequence: number } | null; this.histories.push({ action, recovery: input.Recovery, pin }); if (pin && pin.sequence > recs.length) throw new Error('The vault log is older than one this device has seen: it was rolled back or forked'); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
       // As the adapter: only a checkpoint of the head that was verified and opened.
       case 'refreshCheckpoint': if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;

@@ -1,8 +1,11 @@
 package vault
 
 import (
+	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,11 +24,11 @@ func TestWitnessMonotonicHead(t *testing.T) {
 		return out
 	}
 	signing, publisher, stranger := key(), key(), key()
-	db := filepath.Join(t.TempDir(), "state.db")
-	if _, err := OpenWitness(ctx, db, signing, publisher.Public()); err == nil {
+	db, marker := filepath.Join(t.TempDir(), "state.db"), filepath.Join(t.TempDir(), "marker")
+	if _, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); err == nil {
 		t.Fatal("opened an absent database")
 	}
-	w, err := InitializeWitness(ctx, db, signing, publisher.Public())
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +99,160 @@ func TestWitnessMonotonicHead(t *testing.T) {
 	if err := VerifyCheckpoint(signing.Public(), genesis, head.Head, at); err == nil {
 		t.Fatal("old checkpoint verified for new head")
 	}
-	if other, err := OpenWitness(ctx, db, stranger, publisher.Public()); err == nil {
+	if other, err := OpenWitness(ctx, db, marker, stranger, publisher.Public()); err == nil {
 		other.Close()
 		t.Fatal("database reopened with different signing key")
+	}
+}
+
+// A witness database restored from an earlier copy forgets heads it signed. It must never
+// serve until the operator accepts it with RestoreWitness, and forwarded receipts then bring it
+// back to the true head (vault witness rollback spec).
+func TestWitnessRefusesRollback(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	db, backup, marker := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db"), filepath.Join(t.TempDir(), "marker")
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := InitializeWitness(ctx, filepath.Join(state, "fresh.db"), marker, signing, publisher.Public()); err == nil {
+		again.Close()
+		t.Fatal("initialized a fresh database over an existing marker")
+	}
+	links := []Link{{Sequence: 1, Record: Digest([]byte("create"))}}
+	log := links[0].Hash()
+	links = append(links, Link{Sequence: 2, Previous: log, Record: Digest([]byte("remove"))})
+	receipts := make([]Receipt, len(links))
+	for i, l := range links {
+		if receipts[i], err = SignReceipt(publisher, log, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Advance(ctx, log, receipts[:1]); err != nil {
+		t.Fatal(err)
+	}
+	copyDatabase(t, w.db, backup) // the 15-minute backup, before the removal
+	if _, err := w.Advance(ctx, log, receipts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Advance(ctx, log, receipts); err != nil { // an exact retry changes nothing
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := readMarker(marker); err != nil || n != 2 {
+		t.Fatalf("marker = %d, %v; want 2", n, err)
+	}
+
+	// The backup is put back: the witness refuses to start, and says so.
+	if err := os.Rename(backup, db); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); !errors.Is(err, ErrRolledBack) || !strings.Contains(err.Error(), "1 head changes") {
+		if old != nil {
+			old.Close()
+		}
+		t.Fatalf("opened a rolled-back database: %v", err)
+	}
+	// Without a marker it refuses too, and a database from before the counter needs -restore.
+	if err := os.Rename(marker, marker+".kept"); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); err == nil {
+		old.Close()
+		t.Fatal("opened without a marker")
+	}
+	if err := os.Rename(marker+".kept", marker); err != nil {
+		t.Fatal(err)
+	}
+
+	// The operator accepts the restore; the database's own counter becomes the marker.
+	counter, replaced, err := RestoreWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil || counter != 1 || replaced != 2 {
+		t.Fatalf("restore = %d, %d, %v", counter, replaced, err)
+	}
+	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if cp, err := w.Current(ctx, log); err != nil || cp.Head.Sequence != 1 {
+		t.Fatalf("restored head = %+v, %v", cp.Head, err)
+	}
+	// KyDrive still holds the receipts; forwarding them restores the true head.
+	cp, err := w.Advance(ctx, log, receipts)
+	if err != nil || cp.Head.Sequence != 2 || cp.Head.Hash != links[1].Hash() {
+		t.Fatalf("forwarded head = %+v, %v", cp.Head, err)
+	}
+	if n, err := readMarker(marker); err != nil || n != 2 {
+		t.Fatalf("marker after catch-up = %d, %v", n, err)
+	}
+}
+
+// A crash between a commit and its marker write leaves the database ahead: that opens, and
+// raises the marker. A database made before the counter opens only through RestoreWitness.
+func TestWitnessMarkerCatchUpAndUpgrade(t *testing.T) {
+	ctx := t.Context()
+	signing, _ := hybridsig.Generate()
+	publisher, _ := hybridsig.Generate()
+	db, marker := filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "marker")
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := Link{Sequence: 1, Record: Digest([]byte("create"))}
+	receipt, _ := SignReceipt(publisher, link.Hash(), link)
+	if _, err := w.Advance(ctx, link.Hash(), []Receipt{receipt}); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if err := writeMarker(marker, 0); err != nil { // the lost marker write
+		t.Fatal(err)
+	}
+	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := readMarker(marker); err != nil || n != 1 {
+		t.Fatalf("marker = %d, %v; want 1", n, err)
+	}
+	if _, err := w.db.ExecContext(ctx, `DROP TABLE witness_counter`); err != nil { // a pre-marker database
+		t.Fatal(err)
+	}
+	w.Close()
+	if old, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); err == nil || !strings.Contains(err.Error(), "no rollback counter") {
+		if old != nil {
+			old.Close()
+		}
+		t.Fatalf("opened a database without a counter: %v", err)
+	}
+	if counter, replaced, err := RestoreWitness(ctx, db, marker, signing, publisher.Public()); err != nil || counter != 0 || replaced != 1 {
+		t.Fatalf("upgrade restore = %d, %d, %v", counter, replaced, err)
+	}
+	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+}
+
+// copyDatabase takes a consistent copy, as the witness host's SQLite backups do.
+func copyDatabase(t *testing.T, db *sql.DB, to string) {
+	t.Helper()
+	if _, err := db.ExecContext(t.Context(), `VACUUM INTO ?`, to); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(to, 0600); err != nil {
+		t.Fatal(err)
 	}
 }

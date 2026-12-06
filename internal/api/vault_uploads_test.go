@@ -55,7 +55,7 @@ func newUploadVault(t *testing.T) *uploadVault {
 	v := &uploadVault{t: t, st: st, cfg: cfg}
 	var err error
 	publisher, witnessKey := mustHybrid(t), mustHybrid(t)
-	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessKey, publisher.Public()); err != nil {
+	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), filepath.Join(t.TempDir(), "witness.marker"), witnessKey, publisher.Public()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { v.witness.Close() })
