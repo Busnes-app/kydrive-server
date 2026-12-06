@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
-	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -21,34 +20,23 @@ func loginAs(t *testing.T, srv *api.Server, st store.Store, username, role strin
 	const testPassword = "SuperSecretPass123!"
 	hash := testPasswordHash(t, testPassword)
 
-	err := st.Users().CreateUser(context.Background(), &store.User{
+	user := &store.User{
 		ID:           "usr_" + username,
 		Username:     username,
 		PasswordHash: hash,
 		Role:         role,
 		Status:       "active",
 		SSOProvider:  "local",
-	})
-	if err != nil {
+	}
+	if err := st.Users().CreateUser(context.Background(), user); err != nil {
 		t.Fatalf("create user: %v", err)
 	}
 
-	body, _ := json.Marshal(map[string]string{"username": username, "password": testPassword})
-	req := httptest.NewRequest("POST", "/api/auth/login", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("login as %s: got %d: %s", username, w.Code, w.Body.String())
+	cookie, err := api.IssueSessionForTest(srv, context.Background(), user)
+	if err != nil {
+		t.Fatalf("issue session for %s: %v", username, err)
 	}
-
-	for _, c := range w.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			return c
-		}
-	}
-	t.Fatalf("no session cookie for %s", username)
-	return nil
+	return cookie
 }
 
 func do(t *testing.T, srv *api.Server, method, path string, cookie *http.Cookie) *httptest.ResponseRecorder {

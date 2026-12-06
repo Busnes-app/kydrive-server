@@ -30,7 +30,6 @@ func signedIn(t *testing.T, srv *api.Server, cookie *http.Cookie) bool {
 // Local two-factor sign-in is removed (two-factor is KyIdentity's). An account that had it on
 // keeps its stored secret and codes, unused, and signs in with its password alone.
 func TestLocalMFAIsGone(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	hash := testPasswordHash(t, "SuperSecretPass123!")

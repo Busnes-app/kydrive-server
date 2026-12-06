@@ -2,13 +2,31 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
+
+// IssueSessionForTest issues an active, stepped-up session cookie directly through the server's
+// session manager without running /api/auth/login (and its Argon2id verification). Test-only.
+func IssueSessionForTest(s *Server, ctx context.Context, user *store.User) (*http.Cookie, error) {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	if _, _, err := s.sessions.IssueSession(ctx, w, r, user); err != nil {
+		return nil, err
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.SessionCookieName {
+			return c, nil
+		}
+	}
+	return nil, errors.New("no session cookie issued")
+}
 
 // SignCSRFForTest sets the CSRF header that the request's own session cookie earns. Test-only.
 func SignCSRFForTest(s *Server, r *http.Request) {

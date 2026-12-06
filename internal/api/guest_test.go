@@ -31,7 +31,8 @@ func guestUploadReq(srv *api.Server, token, name, body string) *httptest.Respons
 }
 
 func TestGuestLinkRoutes(t *testing.T) {
-	t.Parallel()
+	// Sequential: guest link creation and verification share ky-primitives/password's
+	// process-wide Argon2id concurrency budget (4 slots, 2s wait).
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	admin := loginAs(t, srv, st, "guestadmin", "admin")
@@ -153,7 +154,7 @@ func TestGuestLinkRoutes(t *testing.T) {
 
 // Guesses sent at once must not all slip past a limit that is still under five.
 func TestGuestPasswordLimitHoldsInParallel(t *testing.T) {
-	t.Parallel()
+	// Sequential: concurrent guesses fill ky-primitives/password's process-wide Argon2id budget.
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	admin := loginAs(t, srv, st, "guestadmin", "admin")

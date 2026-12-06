@@ -1,7 +1,6 @@
 package api_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
-	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -55,24 +53,18 @@ func (f *fakeSuiteDirectory) count(sub string) int {
 func loginWithProvider(t *testing.T, srv *api.Server, st store.Store, username, provider, subject string) *http.Cookie {
 	t.Helper()
 	hash := testPasswordHash(t, "SuperSecretPass123!")
-	if err := st.Users().CreateUser(context.Background(), &store.User{
+	user := &store.User{
 		ID: "usr_" + username, Username: username, PasswordHash: hash, Role: "user", Status: "active",
 		SSOProvider: provider, SSOSubject: subject,
-	}); err != nil {
+	}
+	if err := st.Users().CreateUser(context.Background(), user); err != nil {
 		t.Fatal(err)
 	}
-	body, _ := json.Marshal(map[string]string{"username": username, "password": "SuperSecretPass123!"})
-	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, req)
-	for _, c := range w.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			return c
-		}
+	cookie, err := api.IssueSessionForTest(srv, context.Background(), user)
+	if err != nil {
+		t.Fatalf("issue session %s: %v", username, err)
 	}
-	t.Fatalf("login %s: %d %s", username, w.Code, w.Body.String())
-	return nil
+	return cookie
 }
 
 func TestSuiteApps(t *testing.T) {

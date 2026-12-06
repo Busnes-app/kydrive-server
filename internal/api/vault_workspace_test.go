@@ -23,7 +23,6 @@ import (
 
 	"filippo.io/age"
 	"github.com/Busnes-app/kydrive-server/internal/api"
-	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
@@ -427,7 +426,7 @@ func TestVaultWorkspaceMembers(t *testing.T) {
 	if got.Workspace != w.ws || !slices.Equal(got.Members, want) {
 		t.Fatalf("members %+v, want %+v in %s", got, want, w.ws)
 	}
-	third := linkSigned(t, w.srv, loginAsExisting(t, w.srv, "upthird"), api.DeviceOriginForTest(w.srv))
+	third := linkSigned(t, w.srv, loginAsExisting(t, w.srv, w.st, "upthird"), api.DeviceOriginForTest(w.srv))
 	w.call(third, "GET", "/api/vaults/"+id+"/workspace-members", nil, 404) // not a vault member
 }
 
@@ -437,7 +436,7 @@ func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
 	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "editor")
 	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
-	mgr := loginAsExisting(t, w.srv, "upmgr")
+	mgr := loginAsExisting(t, w.srv, w.st, "upmgr")
 	personal := send(t, w.srv, "POST", "/api/drive/personal-workspace", `{}`, mgr, "")
 	var mine struct{ ID, Vault string }
 	if personal.Code != 200 || json.Unmarshal(personal.Body.Bytes(), &mine) != nil || mine.Vault != "" {
@@ -476,20 +475,18 @@ func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
 // testdbOpen is the fixture's database.
 func testdbOpen(v *uploadVault) *sql.DB { return testdb.Open(v.t, v.cfg.Database) }
 
-// loginAsExisting signs an existing account in with loginAs's password.
-func loginAsExisting(t *testing.T, srv *api.Server, username string) *http.Cookie {
+// loginAsExisting issues a session cookie for an existing account without running Argon2id login.
+func loginAsExisting(t *testing.T, srv *api.Server, st store.Store, username string) *http.Cookie {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"username": username, "password": "SuperSecretPass123!"})
-	req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	w := serve(srv, req)
-	for _, c := range w.Result().Cookies() {
-		if c.Name == auth.SessionCookieName {
-			return c
-		}
+	user, err := st.Users().GetUserByUsername(t.Context(), username)
+	if err != nil {
+		t.Fatalf("lookup %s: %v", username, err)
 	}
-	t.Fatalf("login %s: %d %s", username, w.Code, w.Body)
-	return nil
+	cookie, err := api.IssueSessionForTest(srv, t.Context(), user)
+	if err != nil {
+		t.Fatalf("issue session %s: %v", username, err)
+	}
+	return cookie
 }
 
 // vaultWebServer has both vault keys and a witness relay, with the app's own origin as the

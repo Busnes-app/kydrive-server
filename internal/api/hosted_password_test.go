@@ -13,7 +13,6 @@ import (
 )
 
 func TestHostedPasswordLoginIsStaffRecoveryOnly(t *testing.T) {
-	t.Parallel()
 	m := setupMultiServer(t)
 	const ip = "192.0.2.15"
 	login := func(srv *api.Server, username string) string {
@@ -77,9 +76,21 @@ func TestHostedPasswordLoginIsStaffRecoveryOnly(t *testing.T) {
 }
 
 func TestSingleTenantPasswordLoginKeepsOrdinaryAudit(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
-	loginAs(t, srv, st, "local-member", "user")
+	if err := st.Users().CreateUser(t.Context(), &store.User{
+		ID:           "usr_local-member",
+		Username:     "local-member",
+		PasswordHash: testPasswordHash(t, "SuperSecretPass123!"),
+		Role:         "user",
+		Status:       "active",
+		SSOProvider:  "local",
+	}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	w := postLogin(srv, "192.0.2.16", map[string]string{"username": "local-member", "password": "SuperSecretPass123!"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("single-tenant password login: %d %s", w.Code, w.Body.String())
+	}
 	records, _, err := st.Audit().ListAuditRecords(t.Context(), 0, 10)
 	if err != nil {
 		t.Fatal(err)
