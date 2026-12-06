@@ -72,7 +72,7 @@ RUN mkdir -p /out/app/data /out/app/backups /out/app/bulk
 
 # Stage 3: Minimal Production Container. Distroless static: CA certificates, tzdata, no shell.
 # restic, the one program the server runs, is the official static build.
-FROM restic/restic:0.18.1@sha256:39d9072fb5651c80d75c7a811612eb60b4c06b32ffe87c2e9f3c7222e1797e76 AS restic
+FROM restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a AS restic
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG SOURCE_REVISION=unknown
