@@ -139,8 +139,9 @@ func TestResumableUploadRoutes(t *testing.T) {
 
 // Completing a resumable upload re-seals the whole file in one request; its 201 must still
 // arrive after the server's write timeout, or the client retries a file already published.
+// Sequential: the 20ms timeouts are a wall-clock bound, and parallel load can delay the
+// handler past them before it extends the deadline.
 func TestCompletionOutlastsServerTimeouts(t *testing.T) {
-	t.Parallel()
 	srv, st, _ := setupTestServer(t)
 	ctx := context.Background()
 	loginAs(t, srv, st, "slowupadmin", "admin")
