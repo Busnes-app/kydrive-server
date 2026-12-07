@@ -151,10 +151,11 @@ Own drive schema and domain operations over the application's database and blob 
   Schema 48: `witness_restored` is the newest witness restore stamp (`Checkpoint.RestoredMS`) a
   verified checkpoint carried while the vault was not restored (`noteWitnessRestore`, from
   `CheckVaultAccess` and `vaultDocumentSigner`). A replay checkpoint with a newer stamp means
-  the witness may have lost heads with KyDrive: only a manager may stage past its head, and
+  the witness may have lost heads with KyDrive: only a manager (at the batch end, or at
+  `Membership` when staging at or below the witness's head) may stage records at all, and
   only a manager's `ConfirmHead` installs that exact head (discarding staged records above it
   on an empty batch), which must contain the witness's head
-  (`TestVaultReplayAfterCoordinatedRestore`).
+  (`TestVaultReplayAfterCoordinatedRestore`, `TestVaultLostWitnessNonManagerCannotStageOrDelete`).
 - Schema 46 (`vault_workspace.go`, workspace vaults): `drive_workspace_vaults(workspace PK,
   org_id, vault_id)` binds one vault to one workspace, `UNIQUE(org_id,vault_id)`, immutable,
   deleted with its vault (FK cascade) and by `removeWorkspace`. `BindVaultWorkspace` needs a

@@ -1,37 +1,39 @@
 # Vault witness rollback safety
 
 Status: built in #280 (6 Dec 2026; owner approved fixing this in the design, not by a manual
-restore note). Revised after the independent security review of #280 (round 2): the coordinated
-restore now fails closed, the marker never goes down, and the review's other findings are fixed
-or listed below. Lines marked `d753268` are `origin/master` before #280; the rest are #280's
-head.
+restore note). Revised after the independent security reviews of #280 (rounds 2–3): the
+coordinated restore fails closed, the marker never goes down, and the reviews' other findings
+are fixed or listed below. Historical citations marked `d753268` or `6da7af4` refer to earlier
+commits; current code is cited by symbol name.
 
 ## The gap
 
-`docs/VAULT-INTEGRATION.md:37-40` at `d753268`: "Starting with an older witness database and the
-same signing key can let a device with no newer checkpoint accept an old head. Witness state
-rollback detection and coordinated restore are release gates." The assurance case said the same
-(`docs/ASSURANCE-CASE.md:242-244` at `d753268`).
+`docs/VAULT-INTEGRATION.md` ("Start a fixture", at `d753268`): "Starting with an older witness
+database and the same signing key can let a device with no newer checkpoint accept an old head.
+Witness state rollback detection and coordinated restore are release gates." The assurance case
+said the same (`docs/ASSURANCE-CASE.md` at `d753268`).
 
 What the code did:
 
 - The witness keeps one row per log, `(log, sequence, hash)`, in SQLite. It only moves a head
-  forward (`Advance`, `internal/vault/witness.go:362`) and signs the head it holds with the
-  current time (`Current`, `:335`). Nothing recorded how far the database had got, so a copy
-  restored from a backup opened and served.
+  forward (`Witness.Advance` in `internal/vault/witness.go`) and signs the head it holds with
+  the current time (`Witness.Current`). Nothing recorded how far the database had got, so a
+  copy restored from a backup opened and served.
 - A checkpoint is `{head, issued_ms}` signed by the witness key, accepted while under five
-  minutes old (`VerifyCheckpoint`, `internal/vault/checkpoint.go:121`). A restored witness signs
+  minutes old (`VerifyCheckpoint` in `internal/vault/checkpoint.go`). A restored witness signs
   its old heads with fresh times, so those checkpoints verify.
 - A client verified the history the server handed it and accepted any fresh checkpoint naming
-  its head (`OpenHistory`, `pkg/vaultclient/shared.go`). It kept nothing between sessions,
-  though the vault design asked for a stored head
-  (`docs/superpowers/specs/2026-11-22-e2e-vault-design.md:196`, `:202-203`).
+  its head (`Session.OpenHistory` in `pkg/vaultclient/shared.go`). It kept nothing between
+  sessions, though the vault design asked for a stored head
+  (`docs/superpowers/specs/2026-11-22-e2e-vault-design.md`, "What a client refuses" and "What
+  a client does with it").
 - KyDrive checks every write against its own committed head and wants a fresh checkpoint of
-  exactly that head (`internal/drive/vault.go:286`, `internal/drive/vault_documents.go:68`).
-  After a capsule restore, a replay installed records only up to the witness's head, and an
-  empty replay cleared the restore mark when the staged tip was the witness's head
-  (`internal/drive/replay.go:148-168` at `d753268`). That rule trusts the witness to hold the
-  newest head.
+  exactly that head (`Store.CheckVaultAccess` in `internal/drive/vault.go`,
+  `vaultDocumentSigner` in `internal/drive/vault_documents.go`). After a capsule restore, a
+  replay installed records only up to the witness's head, and an empty replay cleared the
+  restore mark when the staged tip was the witness's head (`Store.ReplayVault` in
+  `internal/drive/replay.go` at `d753268`). That rule trusts the witness to hold the newest
+  head.
 
 So a witness rolled back to an older head, plus a KyDrive serving the matching old log, let any
 device open the old head: a removed member back in, the old vault key generation, older content
@@ -42,7 +44,7 @@ current.
 | # | Who | In scope? | After this change |
 |---|---|---|---|
 | T1 | Honest operator restores the witness database from a backup (15-minute SQLite backups on the test cell) | Yes | Refused at startup until acknowledged with `-restore`. KyDrive is intact, so devices forward the lost receipts and the witness catches up. No device accepts an old head. Tested: `TestWitnessRefusesRollback`, `TestPinAcceptsHonestWitnessRestore`. |
-| T2 | Malicious witness operator, KyDrive honest | Yes | Denial of service only: an honest KyDrive serves the full log and refuses any checkpoint not naming its head (`internal/drive/vault.go:286`); the witness has no records and cannot sign a fork that verifies. The marker does not bind this operator, who controls the file. |
+| T2 | Malicious witness operator, KyDrive honest | Yes | Denial of service only: an honest KyDrive serves the full log and refuses any checkpoint not naming its head (`Store.CheckVaultAccess` in `internal/drive/vault.go`); the witness has no records and cannot sign a fork that verifies. The marker does not bind this operator, who controls the file. |
 | T3 | Malicious KyDrive, witness honest and intact | Yes | KyDrive can withhold records; the witness names the newer head and the open fails. A device with a pin refuses the old log before it asks the witness. |
 | T4 | Malicious KyDrive and malicious (or rolled-back) witness together | Partly | A device that opened a newer head refuses the old one (pin, and a `Session`'s own floor). **Every member device that did not open the vault after the newest change it would need to know about** (a revocation, a key rotation) accepts the rolled-back head: not only new browsers or reinstalled apps, but any existing device that was offline or did not open that vault in between. Such a device then shows the old members and encrypts new files to the old generation, which the removed member can read. Only gossip between devices (not built) closes this. |
 | T5 | Honest coordinated restore: KyDrive capsule restore and witness restore in one incident | Yes | The witness refuses to start on the older database; `-restore` stamps its checkpoints as lossy (`restored_ms`). KyDrive no longer reopens a restored vault at a stamped witness head: replays stage, and only a manager's explicit confirmation installs a head, which may be past the witness's. Tested: `TestVaultReplayAfterCoordinatedRestore`. |
@@ -66,27 +68,30 @@ they have seen. The native apps (kydrive-desktop) are protected only once they a
 
 **Why a stamp now (the epoch, reconsidered).** Round 1 rejected an epoch because devices already
 compare sequence and hash. The review showed what that missed: KyDrive's replay rule, not the
-devices, trusted the witness's head (`internal/drive/replay.go` at `6da7af4`, lines 151-168 and
-191-203). After a coordinated restore both servers forgot the same record, the witness's fresh
+devices, trusted the witness's head (`Store.ReplayVault` in `internal/drive/replay.go` at
+`6da7af4`). After a coordinated restore both servers forgot the same record, the witness's fresh
 checkpoint named the old head, and any member at that head, including the removed one, cleared
 the mark with an empty replay. Nothing on either server can tell which records were lost; only
 the witness knows that it lost some. The stamp carries exactly that, signed:
 
 - `-restore` sets `restored_ms` (the restore's time, never lower than an earlier one in either
   the database or the marker) when heads may have been lost: the database is behind the marker,
-  or it has a counter and there is no marker (`RestoreWitness`, `internal/vault/witness.go`).
-  The one-time upgrade (no counter, no marker) and a restore of a current copy stamp nothing.
-  `-initialize -restored` (`InitializeRestoredWitness`) sets a non-zero `restored_ms` on a
-  fresh replacement witness so key rotation alongside a capsule restore fails closed too.
-- Every later checkpoint carries it (`Checkpoint.RestoredMS`, `internal/vault/checkpoint.go:53`;
-  signed in `message`, `:111-115`). The marker also records the highest `restored_ms`, so
+  the database restore stamp is behind the marker, or it has a counter and there is no marker
+  (`RestoreWitness`, `internal/vault/witness.go`). The one-time upgrade (no counter, no marker)
+  and a restore of a current copy stamp nothing. `-initialize -restored`
+  (`InitializeRestoredWitness`) sets a non-zero `restored_ms` on a fresh replacement witness so
+  key rotation alongside a capsule restore fails closed too.
+- Every later checkpoint carries it (`Checkpoint.RestoredMS` in `internal/vault/checkpoint.go`;
+  signed in `Checkpoint.message`). The marker also records the highest `restored_ms`, so
   restoring a pre-first-restore backup on a lagging clock can never move `restored_ms` back to
   a value devices or KyDrive saw before.
 - KyDrive keeps, per vault, the newest stamp a verified checkpoint carried while the vault was
-  not restored (`drive_vaults.witness_restored`, schema 48, `internal/drive/replay.go:22`;
-  `noteWitnessRestore`, `:246`, called from `vault.go:289` and `vault_documents.go:71`). A
+  not restored (`drive_vaults.witness_restored`, schema 48, `vaultWitnessRestoredSchema` in
+  `internal/drive/replay.go`; `noteWitnessRestore`, called from `Store.CheckVaultAccess` in
+  `internal/drive/vault.go` and `vaultDocumentSigner` in `internal/drive/vault_documents.go`). A
   capsule restore brings back the capsule's value, so a witness restored after the capsule shows
-  as newer: `lost := cp.RestoredMS > witnessRestored` (`replay.go:163`).
+  as newer: `lost := cp.RestoredMS > witnessRestored` in `Store.ReplayVault`
+  (`internal/drive/replay.go`).
 
 Compatibility: a witness never restored signs the same bytes as before. After a lossy restore,
 clients built on an older `pkg/vaultclient` cannot verify the stamped checkpoints and fail
@@ -103,21 +108,23 @@ keeps KyDrive's replay from trusting a witness that lost heads.
 - `HistoryInput.Pin *vault.Head`: the newest head this device verified. The verified history
   must contain it (same log; the record at `Pin.Sequence` hashes to `Pin.Hash`), else
   `VerifyHistory`, `OpenHistory` and `ConfirmReplay` refuse "The vault log is older than one this
-  device has seen" (`pkg/vaultclient/shared.go:166-169`).
-- Omitting the pin is explicit: a nil `Pin` needs `FirstOpen: true` (`:163-164`), so a client
-  that forgets to store and pass it fails instead of silently skipping the check.
-- A `Session` keeps its own floor per vault, the head it last opened (`:203`), and refuses a
-  lower one even when the caller passes no pin.
+  device has seen" (`Session.verifyHistory` in `pkg/vaultclient/shared.go`).
+- Omitting the pin is explicit: a nil `Pin` needs `FirstOpen: true` (`Session.verifyHistory`),
+  so a client that forgets to store and pass it fails instead of silently skipping the check.
+- A `Session` keeps its own floor per vault (`Session.floor`, recorded in
+  `Session.OpenHistory`), the head it last opened, and refuses a lower one even when the caller
+  passes no pin.
 - `Session.Head()` returns the open vault's head for the caller to store.
 - The WebAssembly decodes `HistoryInput` from JSON, so `Pin` and `FirstOpen` pass through
   (tested through the real bridge in `cmd/vault-browser/main_js_test.go`).
-- The web vault (`web/src/vault/client.ts:175-184`, `:286-301`) and the separate-origin browser
-  vault (`deploy/vault-browser/vault.mjs:131-146`, `:173`, `:191-194`) keep one key per vault
-  (`kydrive-vault-head:<user>:<vault>`), so tabs opening different vaults never overwrite each
-  other. Each reads the pin again right before `openVault`, with no await between that read,
-  the WebAssembly's check and the save, and never saves a lower head: a tab that read an older
-  pin while another tab opened a newer head is refused, not downgraded. Damaged stored pins
-  fail closed instead of reading as a first open.
+- The web vault (`headPin` and `VaultSession.open` in `web/src/vault/client.ts`, key
+  `kydrive-vault-head:<user>:<vault>`) and the separate-origin browser vault (`headKey`,
+  `headPin` and `openVault` in `deploy/vault-browser/vault.mjs`, key
+  `kydrive-vault-browser:<drive>:head:<user>:<vault>`) keep one key per vault, so tabs opening
+  different vaults never overwrite each other. Each reads the pin again right before
+  `openVault`, with no await between that read, the WebAssembly's check and the save, and never
+  saves a lower head: a tab that read an older pin while another tab opened a newer head is
+  refused, not downgraded. Damaged stored pins fail closed instead of reading as a first open.
 
 ### Witness marker (`internal/vault`, `cmd/vault-witness`)
 
@@ -127,19 +134,20 @@ keeps KyDrive's replay from trusting a witness that lost heads.
   fails the request answers 503, and every later answer naming a head first raises the marker
   to the database's counter, or fails too.
 - `-marker-file` is required and must be outside `-state-dir`. Its directory must be owner-only
-  and not a symbolic link, the marker a regular file (`lockMarker`, `witness.go:197`;
-  `readMarker`, `:217`). The witness holds an exclusive lock on the directory while it runs, so
-  a second process (serving, `-restore` or `-initialize`) is refused.
+  and not a symbolic link, the marker a regular file (`lockMarker` and `readMarker` in
+  `internal/vault/witness.go`). The witness holds an exclusive lock on the directory while it
+  runs, so a second process (serving, `-restore` or `-initialize`) is refused.
 - **Failure domain.** A marker on the same volume or disk as the state is taken back by a VM,
   disk or volume snapshot restore together with the database, and then cannot detect it: only
   device pins and the T5 rules remain. The marker must live on a separate persistent volume or
   disk that state snapshots and backups exclude (in a container: a second volume, never the
   container's layer). The witness logs a warning at startup when the two share a filesystem
-  (`cmd/vault-witness/main.go:72`).
+  (`vault.SameFilesystem` check in `run`, `cmd/vault-witness/main.go`).
 - At startup the witness refuses a database behind the marker ("N head changes older than its
-  marker"), a missing or malformed marker, and a database with no counter; `-initialize` refuses
-  an existing marker. A database ahead of the marker (a crash between commit and marker write)
-  raises it.
+  marker"), a database whose restore stamp is behind the marker, a missing or malformed marker,
+  and a database with no counter; `-initialize` refuses an existing marker. A database ahead of
+  the marker (a crash between commit and marker write, or upgrading a legacy single-field
+  marker) raises it.
 - `-restore` validates the marker first and updates `witness_counter` in one transaction: counter
   and marker both become `max(counter, marker) + 1`, and the marker stores the highest
   `restored_ms` too, so neither the counter nor the restore stamp ever goes down and a backup
@@ -150,23 +158,26 @@ keeps KyDrive's replay from trusting a witness that lost heads.
 ### KyDrive
 
 - Schema 48 adds `drive_vaults.witness_restored`.
-- `ReplayVault` (`internal/drive/replay.go`): with an unstamped checkpoint (or one the vault's
-  state already recorded) the rule is unchanged: batches end at most at the witness's head and
-  the one ending at it installs. With a newer stamp (`lost`), only a manager may stage records
-  past the witness's head (403 otherwise); the mark clears only on `Replay.ConfirmHead` naming
-  the exact head to install from a manager in that head's state (403 otherwise), and the
-  installed log must contain the witness's head, so the witness can advance to it from KyDrive's
-  receipts. With records, the staged end must equal `ConfirmHead`; with an empty batch,
-  `ConfirmHead` must lie between `current.Sequence` and `tip`, match the record's hash, and
-  staged records above `ConfirmHead` are discarded.
+- `Store.ReplayVault` (`internal/drive/replay.go`): with an unstamped checkpoint (or one the
+  vault's state already recorded) the rule is unchanged: batches end at most at the witness's
+  head and the one ending at it installs. With a newer stamp (`lost`), only a manager (at the
+  batch end, or at `Membership` when staging at or below the witness's head) may stage records
+  at all (403 otherwise); the mark clears only on `Replay.ConfirmHead` naming the exact head
+  (log, sequence and hash) to install from a manager in that head's state (403 otherwise), and
+  the installed log must contain the witness's head, so the witness can advance to it from
+  KyDrive's receipts. With records, the staged end must equal `ConfirmHead`; with an empty
+  batch, `ConfirmHead` must match the vault's log and lie between `current.Sequence` and `tip`,
+  match the record's hash, and staged records above `ConfirmHead` are discarded.
 - Native devices build that replay with `Session.ConfirmReplay(history, serverHead)`
-  (`pkg/vaultclient/replay.go:36`): it verifies the device's own records against its pin, checks
-  the stamped checkpoint names one of their heads, requires the caller to be a manager at the
-  end of every batch past the witness's head (refusing early when a manager added or promoted
-  only in a later batch cannot stage an earlier one), and sets `ConfirmHead` on the last batch.
-  After the install, `GET /api/vaults/{id}/records` serves the receipts again and any device
-  forwards them, which ends the round-1 deadlock (the witness only advances on publisher
-  receipts, which KyDrive had lost with the records).
+  (`pkg/vaultclient/replay.go`): it verifies the device's own records against its pin, checks
+  the stamped checkpoint names one of their heads, includes `ConfirmHead` before checking
+  `vault.MaxReplayBytes` (splitting a single final record that exceeds the limit with
+  `ConfirmHead` into a staging batch followed by an empty confirming batch), and requires the
+  caller to be a manager for every batch (refusing early when a manager added or promoted only
+  in a later batch cannot stage an earlier one). After the install,
+  `GET /api/vaults/{id}/records` serves the receipts again and any device forwards them, which
+  ends the round-1 deadlock (the witness only advances on publisher receipts, which KyDrive had
+  lost with the records).
 
 ### Why an honest witness-only restore loses nothing
 
@@ -174,8 +185,9 @@ The witness accepts a head only from receipts KyDrive's publisher key signed aft
 committed the record. With KyDrive intact, every head the witness lost is still in KyDrive with
 its receipts, and any device that opens the vault forwards them. Until then KyDrive refuses
 writes to the affected vaults (the checkpoint names an older head than its own), and the web
-vault reopens the vault on a 409 (`client.ts:382-384`, `:423`; an upload reopens and seals again
-under the current generation, `:432`), which forwards the receipts.
+vault reopens the vault on a 409 (`VaultSession.reopen` and `VaultSession.change` in
+`web/src/vault/client.ts`; an upload reopens and seals again under the current generation in
+`VaultSession.upload`), which forwards the receipts.
 
 ## Restore procedure
 
@@ -283,11 +295,18 @@ release gate.
   (`TestWitnessRestoreStampNeverMovesBackOnLaggingClock`); `RestoreWitness` validates the marker
   before touching the database in one transaction
   (`TestWitnessRestoreValidatesMarkerBeforeTouchingDatabase`); a malformed or linked marker, a
-  readable or linked directory and a second process are refused (`TestWitnessMarkerFileAndLock`).
+  readable or linked directory and a second process are refused (`TestWitnessMarkerFileAndLock`);
+  `OpenWitness` refuses a restore stamp behind the marker
+  (`TestOpenWitnessRefusesRestoreStampBehindMarker`); `RestoreWitness` marks lossy when
+  `dbRestoredMS < stored.restoredMS` (`TestRestoreWitnessMarksLossyWhenRestoreStampBehindMarker`);
+  malformed two-field/empty markers are refused and a legacy single-field marker upgrades to carry
+  `restored_ms` (`TestWitnessMarkerParseErrorsAndLegacyUpgrade`).
 - `cmd/vault-witness`: a marker inside the state directory is refused; the shared-filesystem
   warning; the command-line restore flow end to end (`TestWitnessCommandRestore`); `-initialize
   -restored` stamps checkpoints and `-restored` alone is refused
-  (`TestWitnessCommandInitializeRestored`).
+  (`TestWitnessCommandInitializeRestored`); `-restore` prints distinct, accurate log messages for
+  missing marker vs. restore-stamp-behind-marker vs. lossless restores
+  (`TestWitnessCommandRestoreLogMessages`).
 - `pkg/vaultclient`: a pinned device refuses an older history a restored witness signs fresh,
   a fork at the pin and a fork below the head; the `Session` floor refuses an older head without
   a pin; no pin without `FirstOpen` is refused; a new device with `FirstOpen` opens (the T4
@@ -295,13 +314,19 @@ release gate.
   true head (`TestPinRefusesRolledBackWitness`, `TestPinAcceptsHonestWitnessRestore`);
   `ConfirmReplay` fails early for late-added, late-promoted and non-manager callers across
   multiple batches and sets `ConfirmHead` on the final batch
-  (`TestConfirmReplayRefusesLateAddedManagerMultiBatch`).
+  (`TestConfirmReplayRefusesLateAddedManagerMultiBatch`); `ConfirmReplay` accounts for
+  `ConfirmHead` before checking `vault.MaxReplayBytes` and splits an oversized single final
+  record into a staging batch plus an empty confirming batch
+  (`TestConfirmReplayRespectsMaxReplayBytes`).
 - `internal/api`: T5 end to end: the removed member's empty replay and confirmation are refused,
   a manager's `ConfirmReplay` installs the removal past the witness's head, the witness catches
   up from KyDrive's receipts, and a later KyDrive-only restore unfreezes as before
-  (`TestVaultReplayAfterCoordinatedRestore`); `ConfirmHead` binds the installed head, discards
-  staged records above it on an empty batch, and blocks non-managers from staging past the
-  restored witness head (`TestVaultConfirmHeadBindsTargetAndManagerStages`); key rotation with
+  (`TestVaultReplayAfterCoordinatedRestore`); `ConfirmHead` binds the installed head (including
+  `ConfirmHead.Log` on empty and non-empty paths), discards staged records above it on an empty
+  batch, and blocks non-managers from staging past the restored witness head
+  (`TestVaultConfirmHeadBindsTargetAndManagerStages`); when `lost` is true, non-managers cannot
+  stage at or below `cp.Head` or delete a manager's staged records
+  (`TestVaultLostWitnessNonManagerCannotStageOrDelete`); key rotation with
   `InitializeRestoredWitness` alongside a capsule restore fails closed
   (`TestVaultReplayAfterKeyRotationAndCapsuleRestore`).
 - WebAssembly: `Pin` and `FirstOpen` reach the checks through the JSON bridge.

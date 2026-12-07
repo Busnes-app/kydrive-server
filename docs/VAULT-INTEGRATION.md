@@ -110,8 +110,8 @@ witness account.
    KyDrive ([RESTORE.md](RESTORE.md)). If step 2 rotated the witness key, `-initialize -restored`
    is required so the replacement witness stamps its checkpoints. A restore in 1 or 2 that lost
    heads (or `-initialize -restored`) stamped its checkpoints, and a vault whose capsule state
-   predates that stamp is not reopened by the witness's head: only a manager may stage records
-   past the witness's head, and a manager's device confirms the exact head it holds
+   predates that stamp is not reopened by the witness's head: only a manager may stage records,
+   and a manager's device confirms the exact head it holds
    (`confirm_head`, `Session.ConfirmReplay`, "After a capsule restore" below). Records both
    copies lost exist only on devices: a device that saw them refuses the restored log, and a
    manager's native device that holds them replays and confirms them, past the witness's head;
@@ -166,19 +166,20 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
 - A checkpoint stamped with a witness restore newer than any the vault's own state recorded
   (`restored_ms`; KyDrive keeps the newest stamp each vault saw while not restored) means the
   witness may have lost heads together with KyDrive: its head cannot say which is newest. Then
-  only a manager may stage records past the witness's head (403 otherwise), and the mark clears
+  only a manager may stage records at all (403 otherwise), and the mark clears
   only when a manager sends `confirm_head` naming the exact head to install (which must contain
   the witness's head). With records, the batch's end must equal `confirm_head`; with an empty
   batch, `confirm_head` must name a record between the restored head and the staged tip where
   the caller is a manager, and staged records above `confirm_head` are discarded.
   `Session.ConfirmReplay(history, serverHead)` builds the batches from the device's own
-  records and the stamped checkpoint and sets `confirm_head` on the last one. Because the
-  witness never signed records past its checkpoint, a multi-batch `ConfirmReplay` requires the
-  caller to be a manager by the end of every batch past the witness's head (and present at the
-  checkpoint's record for any earlier batch where they are absent); a manager added or promoted
-  only in a later batch past the checkpoint is refused early by `ConfirmReplay`, and an earlier
+  records and the stamped checkpoint, sizing the final batch with `confirm_head` included (and
+  splitting an oversized single final record into a staging batch plus an empty confirming
+  batch). Because the witness never signed records past its checkpoint, a multi-batch
+  `ConfirmReplay` requires the caller to be a manager for every batch (at the checkpoint's
+  record when absent from an earlier batch, or at the batch end); a manager added or promoted
+  only in a later batch is refused early by `ConfirmReplay`, and an earlier
   manager must confirm the vault. A member who is not a manager gets 403 for `confirm_head` or
-  staging past the witness's head. A manager removed in the lost window can still confirm the
+  staging records. A manager removed in the lost window can still confirm the
   restored head; members' devices that saw the removal refuse that log (pins).
 - If no device holds the later records, the vault stays read-only: there is no re-baseline.
   Keep the public recovery segments alongside retained vault history so that rekeys can
