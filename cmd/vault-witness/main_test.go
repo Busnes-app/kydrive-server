@@ -95,3 +95,64 @@ func TestWitnessCommandRestore(t *testing.T) {
 		t.Fatalf("after -restore: %v", err)
 	}
 }
+
+// -initialize -restored marks a fresh replacement witness as restored (lossy), while -restored
+// without -initialize is refused (review r2 #2).
+func TestWitnessCommandInitializeRestored(t *testing.T) {
+	dir := t.TempDir()
+	state, markers := filepath.Join(dir, "state"), filepath.Join(dir, "marker")
+	for _, d := range []string{state, markers} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keyFile, publisherFile := filepath.Join(dir, "witness.key"), filepath.Join(dir, "publisher.key")
+	for _, f := range []string{keyFile, publisherFile} {
+		if err := run([]string{"-generate-key", "-key-file", f}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := vault.ReadSigningKey(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := vault.ReadSigningKey(publisherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(markers, "witness.marker")
+	flags := func(extra ...string) []string {
+		return append([]string{"-state-dir", state, "-key-file", keyFile, "-marker-file", marker,
+			"-publisher-key", base64.StdEncoding.EncodeToString(publisher.Public().Bytes())}, extra...)
+	}
+
+	if err := run(flags("-restored")); err == nil || !strings.Contains(err.Error(), "-restored") {
+		t.Fatalf("-restored without -initialize: %v", err)
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	if err := run(flags("-initialize", "-restored")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logged.String(), "marked as restored") {
+		t.Fatalf("no restored initialize notice: %q", logged.String())
+	}
+	w, err := vault.OpenWitness(t.Context(), filepath.Join(state, "witness.db"), marker, key, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	link := vault.Link{Sequence: 1, Record: vault.Digest([]byte("create"))}
+	receipt, err := vault.SignReceipt(publisher, link.Hash(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := w.Advance(t.Context(), link.Hash(), []vault.Receipt{receipt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.RestoredMS <= 0 {
+		t.Fatalf("checkpoint from -initialize -restored has restored_ms = %d", cp.RestoredMS)
+	}
+}

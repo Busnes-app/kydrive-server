@@ -187,10 +187,9 @@ async function start() {
     }
     const checkpoint = await (await checked(await request(log))).json();
     // Read the pin again: another tab may have opened a newer head while this one waited.
-    // Nothing awaits between the check and the save, so the saved head never goes down.
-    const pinned = headPin(invite.vault);
-    const state = wasm('openVault', { ...input, ...pinned, Checkpoint: checkpoint });
-    if ((pinned.Pin?.sequence ?? 0) <= head.sequence) localStorage.setItem(headKey(invite.vault), JSON.stringify(head));
+    // Re-read before saving too, so a concurrent tab's newer pin is never lowered.
+    const state = wasm('openVault', { ...input, ...headPin(invite.vault), Checkpoint: checkpoint });
+    if ((headPin(invite.vault).Pin?.sequence ?? 0) <= head.sequence) localStorage.setItem(headKey(invite.vault), JSON.stringify(head));
     try {
       await checked(await api('POST', '/api/vaults/' + invite.vault + '/check', { checkpoint, edit: false }));
     } catch (error) {

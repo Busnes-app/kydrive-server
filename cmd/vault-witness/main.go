@@ -37,6 +37,7 @@ func run(args []string) error {
 	tlsKey := flags.String("tls-key", "", "TLS private key file")
 	marker := flags.String("marker-file", "", "rollback marker file, outside -state-dir and its backups")
 	initialize := flags.Bool("initialize", false, "initialize a new witness database and exit")
+	restored := flags.Bool("restored", false, "with -initialize, mark the new witness as replacing one that may have lost heads")
 	restore := flags.Bool("restore", false, "accept the database after a restore or upgrade, set the marker and exit")
 	generate := flags.Bool("generate-key", false, "create a new signing seed file and print its public key")
 	if err := flags.Parse(args); err != nil {
@@ -56,6 +57,9 @@ func run(args []string) error {
 	}
 	if *initialize && *restore {
 		return errors.New("initialize and restore are separate operations")
+	}
+	if *restored && !*initialize {
+		return errors.New("-restored is only valid with -initialize")
 	}
 	// A marker copied or backed up with the database would agree with an old copy.
 	stateDir, err := filepath.EvalSymlinks(*state)
@@ -94,9 +98,17 @@ func run(args []string) error {
 	defer stop()
 	dbPath := filepath.Join(*state, "witness.db")
 	if *initialize {
-		witness, err := vault.InitializeWitness(ctx, dbPath, *marker, key, pub)
+		var witness *vault.Witness
+		if *restored {
+			witness, err = vault.InitializeRestoredWitness(ctx, dbPath, *marker, key, pub)
+		} else {
+			witness, err = vault.InitializeWitness(ctx, dbPath, *marker, key, pub)
+		}
 		if err != nil {
 			return err
+		}
+		if *restored {
+			log.Print("witness initialize: marked as restored (lossy). Checkpoints now carry the restore time: a vault KyDrive restored too reopens only when a manager confirms its head (docs/VAULT-INTEGRATION.md).")
 		}
 		return witness.Close()
 	}

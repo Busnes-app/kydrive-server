@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 )
@@ -280,4 +281,132 @@ func TestWitnessMarkerFileAndLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Close()
+}
+
+// A replacement witness initialized during key rotation alongside a KyDrive capsule restore
+// stamps its checkpoints from the start and records the stamp in the marker (review r2 #2).
+func TestInitializeRestoredWitnessStampsCheckpoints(t *testing.T) {
+	signing, _ := hybridsig.Generate()
+	publisher, _ := hybridsig.Generate()
+	ctx := t.Context()
+	db, marker := filepath.Join(t.TempDir(), "witness.db"), markerPath(t)
+	w, err := InitializeRestoredWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := Link{Sequence: 1, Record: Digest([]byte("genesis"))}
+	log := link.Hash()
+	receipt, err := SignReceipt(publisher, log, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := w.Advance(ctx, log, []Receipt{receipt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.RestoredMS <= 0 {
+		t.Fatalf("restored replacement witness did not stamp checkpoint: %+v", cp)
+	}
+	if err := VerifyCheckpoint(signing.Public(), cp, cp.Head, w.now()); err != nil {
+		t.Fatalf("stamped checkpoint did not verify: %v", err)
+	}
+	m, err := readMarker(marker)
+	if err != nil || m.counter != 1 || m.restoredMS != cp.RestoredMS {
+		t.Fatalf("marker = %+v, %v; want counter 1 and restoredMS %d", m, err, cp.RestoredMS)
+	}
+	w.Close()
+	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if cur, err := w.Current(ctx, log); err != nil || cur.RestoredMS != cp.RestoredMS {
+		t.Fatalf("reopened Current = %+v, %v; want restoredMS %d", cur, err, cp.RestoredMS)
+	}
+}
+
+// A second lossy restore from a pre-first-restore backup on a host whose clock is behind never
+// moves restored_ms backwards, because the marker records the highest stamp too (review r2 #4).
+func TestWitnessRestoreStampNeverMovesBackOnLaggingClock(t *testing.T) {
+	f := newWitnessFixture(t)
+	w, err := f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.advance(w) // counter 1
+	early := f.backup(w, "early.db")
+	f.advance(w) // counter 2
+	w.Close()
+
+	firstAt := time.UnixMilli(2_000_000_000_000)
+	f.put(early)
+	r1, err := restoreWitness(f.ctx, f.db, f.marker, f.signing, f.publisher.Public(), func() time.Time { return firstAt })
+	if err != nil || !r1.Lossy {
+		t.Fatalf("first restore = %+v, %v", r1, err)
+	}
+	m1, err := readMarker(f.marker)
+	if err != nil || m1.restoredMS != firstAt.UnixMilli() {
+		t.Fatalf("marker after first restore = %+v, %v; want restoredMS %d", m1, err, firstAt.UnixMilli())
+	}
+
+	// Restore the same pre-first-restore backup (restored_ms=0) while the host clock is behind.
+	f.put(early)
+	behind := firstAt.Add(-time.Minute)
+	r2, err := restoreWitness(f.ctx, f.db, f.marker, f.signing, f.publisher.Public(), func() time.Time { return behind })
+	if err != nil || !r2.Lossy {
+		t.Fatalf("second restore = %+v, %v", r2, err)
+	}
+	w, err = f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	cp, err := w.Current(f.ctx, f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.RestoredMS <= firstAt.UnixMilli() {
+		t.Fatalf("restored_ms went backwards: got %d, first was %d", cp.RestoredMS, firstAt.UnixMilli())
+	}
+	m2, err := readMarker(f.marker)
+	if err != nil || m2.restoredMS != cp.RestoredMS {
+		t.Fatalf("marker after second restore = %+v, %v; want restoredMS %d", m2, err, cp.RestoredMS)
+	}
+}
+
+// RestoreWitness validates the marker before creating or modifying witness_counter in the
+// database, so a failed restore on a bad marker never turns an upgrade into a lossy restore
+// (review r2 #5a).
+func TestWitnessRestoreValidatesMarkerBeforeTouchingDatabase(t *testing.T) {
+	f := newWitnessFixture(t)
+	w, err := f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.advance(w)
+	if _, err := w.db.ExecContext(f.ctx, `DROP TABLE witness_counter`); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+
+	// Write a malformed marker and attempt RestoreWitness: it must fail without touching the DB.
+	if err := os.WriteFile(f.marker, []byte("not a number\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreWitness(f.ctx, f.db, f.marker, f.signing, f.publisher.Public()); err == nil {
+		t.Fatal("RestoreWitness succeeded with a malformed marker")
+	}
+
+	// Removing the malformed marker and retrying must still see a pre-marker upgrade (Lossy: false),
+	// proving witness_counter was not written before the marker check failed.
+	if err := os.Remove(f.marker); err != nil {
+		t.Fatal(err)
+	}
+	r, err := RestoreWitness(f.ctx, f.db, f.marker, f.signing, f.publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Lossy {
+		t.Fatalf("failed marker validation mutated the database before failing: retry = %+v", r)
+	}
 }

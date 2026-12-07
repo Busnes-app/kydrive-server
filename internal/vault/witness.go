@@ -30,6 +30,11 @@ const MaxReceipts = 32
 // copy and has forgotten heads it signed. Only RestoreWitness accepts it.
 var ErrRolledBack = errors.New("witness database is older than its rollback marker")
 
+type markerState struct {
+	counter    int64
+	restoredMS int64
+}
+
 // Witness uses its own database and key. Its publisher key authorizes only opaque log receipts.
 // Every head change bumps a counter in the database and then in the marker file, which lives
 // outside the database's directory and its backups; a database behind the marker never opens.
@@ -40,8 +45,8 @@ type Witness struct {
 	publisher *hybridsig.PublicKey
 	marker    string
 	lock      *os.File
-	mu        sync.Mutex // guards marked and orders marker writes
-	marked    int64      // the value last written to the marker
+	mu        sync.Mutex  // guards marked and orders marker writes
+	marked    markerState // the state last written to the marker
 	now       func() time.Time
 }
 
@@ -49,6 +54,17 @@ type Witness struct {
 // new database is older than whatever that marker counted. OpenWitness only opens initialized
 // state.
 func InitializeWitness(ctx context.Context, path, marker string, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey) (*Witness, error) {
+	return initializeWitness(ctx, path, marker, key, publisher, false, time.Now)
+}
+
+// InitializeRestoredWitness is InitializeWitness for a replacement witness whose predecessor
+// may have lost heads (for example key rotation alongside a KyDrive capsule restore): its
+// checkpoints carry a non-zero RestoredMS stamp from the start, recorded in the marker too.
+func InitializeRestoredWitness(ctx context.Context, path, marker string, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey) (*Witness, error) {
+	return initializeWitness(ctx, path, marker, key, publisher, true, time.Now)
+}
+
+func initializeWitness(ctx context.Context, path, marker string, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey, restored bool, now func() time.Time) (*Witness, error) {
 	lock, err := lockMarker(marker)
 	if err != nil {
 		return nil, err
@@ -67,10 +83,18 @@ func InitializeWitness(ctx context.Context, path, marker string, key *hybridsig.
 		_ = os.Remove(path)
 		return nil, err
 	}
-	witness, err := openWitness(ctx, path, marker, lock, key, publisher, true)
+	var restoredMS int64
+	if restored {
+		restoredMS = max(now().UnixMilli(), 1)
+	}
+	witness, err := openWitness(ctx, path, marker, lock, key, publisher, true, restoredMS)
 	if err == nil {
-		if err = writeMarker(marker, 0); err != nil {
+		witness.now = now
+		state := markerState{counter: 0, restoredMS: restoredMS}
+		if err = writeMarker(marker, state); err != nil {
 			witness.Close()
+		} else {
+			witness.marked = state
 		}
 	}
 	if err != nil {
@@ -80,17 +104,17 @@ func InitializeWitness(ctx context.Context, path, marker string, key *hybridsig.
 	return witness, nil
 }
 
-// OpenWitness opens initialized state whose counter has reached the marker.
+// OpenWitness opens initialized state whose counter and restore stamp have reached the marker.
 func OpenWitness(ctx context.Context, path, marker string, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey) (*Witness, error) {
 	lock, err := lockMarker(marker)
 	if err != nil {
 		return nil, err
 	}
-	w, err := openWitness(ctx, path, marker, lock, key, publisher, false)
+	w, err := openWitness(ctx, path, marker, lock, key, publisher, false, 0)
 	if err != nil {
 		return nil, err
 	}
-	counter, err := w.counter(ctx)
+	state, err := w.counterState(ctx)
 	if err != nil {
 		w.Close()
 		return nil, fmt.Errorf("witness database has no rollback counter; if it is the newest copy, run -restore: %w", err)
@@ -99,12 +123,14 @@ func OpenWitness(ctx context.Context, path, marker string, key *hybridsig.Privat
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		err = errors.New("witness rollback marker is missing; if this database is the newest copy, run -restore")
-	case err == nil && counter < stored:
-		err = fmt.Errorf("%w: %d head changes are missing; see the restore procedure", ErrRolledBack, stored-counter)
+	case err == nil && state.counter < stored.counter:
+		err = fmt.Errorf("%w: %d head changes are missing; see the restore procedure", ErrRolledBack, stored.counter-state.counter)
+	case err == nil && state.restoredMS < stored.restoredMS:
+		err = fmt.Errorf("%w: restore stamp is behind the marker; see the restore procedure", ErrRolledBack)
 	}
 	if err == nil {
 		w.marked = stored
-		err = w.markTo(counter) // a crash after a commit and before its marker write
+		err = w.markTo(state) // a crash after a commit and before its marker write
 	}
 	if err != nil {
 		w.Close()
@@ -124,39 +150,61 @@ type Restored struct {
 // that added the marker). The counter and the marker both move past the higher of the two, so
 // the marker never goes down and an older copy is still refused. A restore that may have lost
 // heads (the database is behind the marker, or a database with a counter has no marker) stamps
-// every later checkpoint with the restore's time (Checkpoint.RestoredMS).
+// every later checkpoint with the restore's time (Checkpoint.RestoredMS), never below the
+// stamp recorded in either the database or the marker.
 func RestoreWitness(ctx context.Context, path, marker string, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey) (Restored, error) {
+	return restoreWitness(ctx, path, marker, key, publisher, time.Now)
+}
+
+func restoreWitness(ctx context.Context, path, marker string, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey, now func() time.Time) (Restored, error) {
 	var r Restored
 	lock, err := lockMarker(marker)
 	if err != nil {
 		return r, err
 	}
-	w, err := openWitness(ctx, path, marker, lock, key, publisher, false)
+	stored, err := readMarker(marker)
+	if errors.Is(err, fs.ErrNotExist) {
+		stored, err = markerState{counter: -1}, nil
+	}
+	if err != nil {
+		lock.Close()
+		return r, err
+	}
+	w, err := openWitness(ctx, path, marker, lock, key, publisher, false, 0)
 	if err != nil {
 		return r, err
 	}
 	defer w.Close()
-	_, noCounter := w.counter(ctx)
-	if _, err := w.db.ExecContext(ctx, witnessCounterSchema+`INSERT OR IGNORE INTO witness_counter(id,value,restored_ms) VALUES(1,0,0);`); err != nil {
-		return r, err
-	}
-	if r.Counter, err = w.counter(ctx); err != nil {
-		return r, err
-	}
-	r.Replaced, err = readMarker(marker)
-	if errors.Is(err, fs.ErrNotExist) {
-		r.Replaced, err = -1, nil
-	}
+	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
 		return r, err
 	}
+	defer tx.Rollback()
+	var dbCounter, dbRestoredMS int64
+	noCounter := tx.QueryRowContext(ctx, `SELECT value, restored_ms FROM witness_counter WHERE id=1`).Scan(&dbCounter, &dbRestoredMS)
+	if noCounter != nil {
+		if _, err := tx.ExecContext(ctx, witnessCounterSchema+`INSERT OR IGNORE INTO witness_counter(id,value,restored_ms) VALUES(1,0,0);`); err != nil {
+			return r, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT value, restored_ms FROM witness_counter WHERE id=1`).Scan(&dbCounter, &dbRestoredMS); err != nil {
+			return r, err
+		}
+	}
+	r.Counter = dbCounter
+	r.Replaced = stored.counter
 	r.Marker = max(r.Counter, r.Replaced) + 1
-	r.Lossy = r.Replaced > r.Counter || r.Replaced < 0 && noCounter == nil
-	if _, err := w.db.ExecContext(ctx, `UPDATE witness_counter SET value=?, restored_ms=CASE WHEN ? THEN MAX(?, restored_ms+1) ELSE restored_ms END WHERE id=1`,
-		r.Marker, r.Lossy, w.now().UnixMilli()); err != nil {
+	r.Lossy = r.Replaced > r.Counter || dbRestoredMS < stored.restoredMS || r.Replaced < 0 && noCounter == nil
+	restoredMS := max(dbRestoredMS, stored.restoredMS)
+	if r.Lossy {
+		restoredMS = max(now().UnixMilli(), restoredMS+1)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE witness_counter SET value=?, restored_ms=? WHERE id=1`, r.Marker, restoredMS); err != nil {
 		return r, err
 	}
-	return r, writeMarker(marker, r.Marker)
+	if err := tx.Commit(); err != nil {
+		return r, err
+	}
+	return r, writeMarker(marker, markerState{counter: r.Marker, restoredMS: restoredMS})
 }
 
 func checkDatabaseFile(path string) error {
@@ -174,22 +222,23 @@ const witnessCounterSchema = `CREATE TABLE IF NOT EXISTS witness_counter (
 id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL CHECK(value>=0),
 restored_ms INTEGER NOT NULL DEFAULT 0 CHECK(restored_ms>=0));`
 
-// markTo raises the marker to counter before any head it covers is answered. Hold w.mu.
-func (w *Witness) markTo(counter int64) error {
-	if counter <= w.marked {
+// markTo raises the marker to target before any head it covers is answered. Hold w.mu.
+func (w *Witness) markTo(target markerState) error {
+	next := markerState{counter: max(w.marked.counter, target.counter), restoredMS: max(w.marked.restoredMS, target.restoredMS)}
+	if next == w.marked {
 		return nil
 	}
-	if err := writeMarker(w.marker, counter); err != nil {
+	if err := writeMarker(w.marker, next); err != nil {
 		return err
 	}
-	w.marked = counter
+	w.marked = next
 	return nil
 }
 
-func (w *Witness) counter(ctx context.Context) (int64, error) {
-	var n int64
-	err := w.db.QueryRowContext(ctx, `SELECT value FROM witness_counter WHERE id=1`).Scan(&n)
-	return n, err
+func (w *Witness) counterState(ctx context.Context) (markerState, error) {
+	var s markerState
+	err := w.db.QueryRowContext(ctx, `SELECT value, restored_ms FROM witness_counter WHERE id=1`).Scan(&s.counter, &s.restoredMS)
+	return s, err
 }
 
 // lockMarker checks that the marker's directory is owner-only and not a link, and holds an
@@ -214,31 +263,46 @@ func lockMarker(marker string) (*os.File, error) {
 	return f, nil
 }
 
-func readMarker(path string) (int64, error) {
+func readMarker(path string) (markerState, error) {
 	if info, err := os.Lstat(path); err != nil {
-		return 0, err
+		return markerState{}, err
 	} else if !info.Mode().IsRegular() {
-		return 0, errors.New("witness rollback marker must be a regular file, not a link")
+		return markerState{}, errors.New("witness rollback marker must be a regular file, not a link")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0, err
+		return markerState{}, err
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || n < 0 {
-		return 0, errors.New("witness rollback marker is malformed")
+	fields := strings.Fields(string(data))
+	if len(fields) != 1 && len(fields) != 2 {
+		return markerState{}, errors.New("witness rollback marker is malformed")
 	}
-	return n, nil
+	counter, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || counter < 0 {
+		return markerState{}, errors.New("witness rollback marker is malformed")
+	}
+	var restoredMS int64
+	if len(fields) == 2 {
+		restoredMS, err = strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || restoredMS < 0 {
+			return markerState{}, errors.New("witness rollback marker is malformed")
+		}
+	}
+	return markerState{counter: counter, restoredMS: restoredMS}, nil
 }
 
 // writeMarker replaces the marker durably: a temporary file, fsync, rename, directory fsync.
-func writeMarker(path string, value int64) error {
+func writeMarker(path string, state markerState) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".marker-*")
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(strconv.FormatInt(value, 10) + "\n")
+	line := strconv.FormatInt(state.counter, 10)
+	if state.restoredMS > 0 {
+		line += " " + strconv.FormatInt(state.restoredMS, 10)
+	}
+	_, err = f.WriteString(line + "\n")
 	if err == nil {
 		err = f.Sync()
 	}
@@ -257,7 +321,7 @@ func writeMarker(path string, value int64) error {
 }
 
 // openWitness takes over lock, releasing it on failure.
-func openWitness(ctx context.Context, path, marker string, lock *os.File, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey, initialize bool) (*Witness, error) {
+func openWitness(ctx context.Context, path, marker string, lock *os.File, key *hybridsig.PrivateKey, publisher *hybridsig.PublicKey, initialize bool, restoredMS int64) (*Witness, error) {
 	if key == nil || publisher == nil || bytes.Equal(key.Public().Bytes(), publisher.Bytes()) {
 		lock.Close()
 		return nil, ErrInvalid
@@ -276,7 +340,7 @@ func openWitness(ctx context.Context, path, marker string, lock *os.File, key *h
 	}
 	db.SetMaxOpenConns(1)
 	if initialize {
-		err = createWitnessSchema(ctx, db, key.Public(), publisher)
+		err = createWitnessSchema(ctx, db, key.Public(), publisher, restoredMS)
 	} else {
 		err = checkWitnessSchema(ctx, db, key.Public(), publisher)
 	}
@@ -288,7 +352,7 @@ func openWitness(ctx context.Context, path, marker string, lock *os.File, key *h
 	return &Witness{db: db, key: key, publisher: publisher, marker: marker, lock: lock, now: time.Now}, nil
 }
 
-func createWitnessSchema(ctx context.Context, db *sql.DB, signing, publisher *hybridsig.PublicKey) error {
+func createWitnessSchema(ctx context.Context, db *sql.DB, signing, publisher *hybridsig.PublicKey, restoredMS int64) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -298,7 +362,10 @@ func createWitnessSchema(ctx context.Context, db *sql.DB, signing, publisher *hy
 log TEXT PRIMARY KEY, sequence INTEGER NOT NULL CHECK(sequence>0), hash TEXT NOT NULL);
 CREATE TABLE witness_identity (
 id INTEGER PRIMARY KEY CHECK(id=1), signing BLOB NOT NULL, publisher BLOB NOT NULL);
-`+witnessCounterSchema+`INSERT INTO witness_counter(id,value,restored_ms) VALUES(1,0,0);`); err != nil {
+`+witnessCounterSchema); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO witness_counter(id,value,restored_ms) VALUES(1,0,?)`, restoredMS); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO witness_identity(id,signing,publisher) VALUES(1,?,?)`,
@@ -352,7 +419,7 @@ WHERE h.log=? AND c.id=1`, log).Scan(&head.Sequence, &head.Hash, &counter, &rest
 		return Checkpoint{}, err
 	}
 	// A head whose marker write failed is answered only once the marker holds it.
-	if err := w.markTo(counter); err != nil {
+	if err := w.markTo(markerState{counter: counter, restoredMS: restored}); err != nil {
 		return Checkpoint{}, err
 	}
 	return w.sign(head, at, restored)
@@ -424,7 +491,7 @@ ON CONFLICT(log) DO UPDATE SET sequence=excluded.sequence, hash=excluded.hash`, 
 	}
 	// The head is answered only once the marker holds it, on a retry too: a restore can then
 	// never start on a database older than a head a device was given.
-	if err := w.markTo(counter); err != nil {
+	if err := w.markTo(markerState{counter: counter, restoredMS: restored}); err != nil {
 		return Checkpoint{}, err
 	}
 	return cp, nil

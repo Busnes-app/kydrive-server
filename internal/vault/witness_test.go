@@ -150,8 +150,8 @@ func TestWitnessRefusesRollback(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := readMarker(marker); err != nil || n != 2 {
-		t.Fatalf("marker = %d, %v; want 2", n, err)
+	if m, err := readMarker(marker); err != nil || m.counter != 2 {
+		t.Fatalf("marker = %+v, %v; want counter 2", m, err)
 	}
 
 	// The backup is put back: the witness refuses to start, and says so.
@@ -194,8 +194,8 @@ func TestWitnessRefusesRollback(t *testing.T) {
 	if err != nil || cp.Head.Sequence != 2 || cp.Head.Hash != links[1].Hash() {
 		t.Fatalf("forwarded head = %+v, %v", cp.Head, err)
 	}
-	if n, err := readMarker(marker); err != nil || n != 4 {
-		t.Fatalf("marker after catch-up = %d, %v", n, err)
+	if m, err := readMarker(marker); err != nil || m.counter != 4 {
+		t.Fatalf("marker after catch-up = %+v, %v; want counter 4", m, err)
 	}
 }
 
@@ -216,15 +216,15 @@ func TestWitnessMarkerCatchUpAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Close()
-	if err := writeMarker(marker, 0); err != nil { // the lost marker write
+	if err := writeMarker(marker, markerState{counter: 0}); err != nil { // the lost marker write
 		t.Fatal(err)
 	}
 	w, err = OpenWitness(ctx, db, marker, signing, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := readMarker(marker); err != nil || n != 1 {
-		t.Fatalf("marker = %d, %v; want 1", n, err)
+	if m, err := readMarker(marker); err != nil || m.counter != 1 {
+		t.Fatalf("marker = %+v, %v; want counter 1", m, err)
 	}
 	if _, err := w.db.ExecContext(ctx, `DROP TABLE witness_counter`); err != nil { // a pre-marker database
 		t.Fatal(err)
@@ -291,8 +291,8 @@ func TestWitnessMarkerWriteFailure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", retry, err)
 		}
-		if n, err := readMarker(marker); err != nil || n != 1 {
-			t.Fatalf("%s: marker = %d, %v; want 1", retry, n, err)
+		if m, err := readMarker(marker); err != nil || m.counter != 1 {
+			t.Fatalf("%s: marker = %+v, %v; want counter 1", retry, m, err)
 		}
 		w.Close()
 		if err := os.Rename(backup, db); err != nil {
