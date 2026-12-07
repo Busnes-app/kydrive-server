@@ -14,8 +14,10 @@ and the WebAssembly adapter.
   stored by the caller after each open); a history that is shorter or forked at its sequence
   is refused (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`). A nil pin needs
   `FirstOpen`; a `Session` also refuses any head below the one it last opened per vault.
-- `ConfirmReplay` is the replay after a witness restore that lost heads: it confirms the
-  device's own head, which may be past the witness's.
+- `ConfirmReplay` is the replay after a witness restore that lost heads: it sets `ConfirmHead`
+  on the last batch to the device's own verified head, which may be past the witness's, and
+  refuses early when the caller is not a manager by the end of every batch past the witness's
+  head (or absent from the checkpoint record for an earlier batch).
 - Callers own transport, enrollment, session serialization and durable key storage. Native
   clients keep secrets in the OS keystore. The standalone staging adapter keeps its fixture
   key storage local.

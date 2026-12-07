@@ -14,8 +14,10 @@ Interface and behaviour changes, newest first.
   browser vault keep one pin per vault. The marker's directory must be owner-only, one
   process holds it locked, and it belongs on a separate volume (a warning when it shares the
   state's filesystem). A `-restore` that may have lost heads stamps checkpoints
-  (`restored_ms`); after a capsule restore KyDrive then reopens a vault only on a manager's
-  `confirm` (`Session.ConfirmReplay`, drive schema 48). The restore procedure is in
+  (`restored_ms`, also kept monotonic in the marker); `-initialize -restored` stamps a
+  replacement witness when key rotation coincides with a capsule restore. After a capsule
+  restore KyDrive then lets only a manager stage past the witness's head or reopen the vault
+  with `confirm_head` (`Session.ConfirmReplay`, drive schema 48). The restore procedure is in
   `docs/VAULT-INTEGRATION.md` ("Witness rollback and restore").
 - **The Krotri operator line is now "Krotri, built on Ky Technologies."** (ky-ui 0.19.1; Krotri is a registered
   D/B/A). The Krotri build's sign-in and About line no longer names busnes.app LLC; the Ky

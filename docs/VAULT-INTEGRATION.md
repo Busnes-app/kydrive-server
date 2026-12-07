@@ -56,8 +56,11 @@ the checkpoint is answered. The witness refuses to start on a database behind it
 with no marker, so a backup can never be served silently. `-restore` moves both past the
 higher of the two, so the marker never goes down. A restore that may have lost heads (the
 database is behind the marker, or a database with a counter has no marker) stamps every later
-checkpoint with the restore's time (`restored_ms`, signed); KyDrive then lets only a manager
-reopen a vault it restored too (below). Devices keep the newest head they
+checkpoint with the restore's time (`restored_ms`, signed), and records the highest stamp in
+the marker too so a later restore never moves it backwards; KyDrive then lets only a manager
+reopen a vault it restored too (below). A replacement witness initialized during key rotation
+alongside a KyDrive capsule restore uses `-initialize -restored` so its checkpoints carry a
+non-zero `restored_ms` from the start. Devices keep the newest head they
 verified per vault (`HistoryInput.Pin`, `Session.Head` in `pkg/vaultclient`; the web vault and
 the separate-origin browser vault keep one per vault in the browser) and refuse a shorter or
 forked log, whatever checkpoint a witness signs. A `Session` also never reopens a vault below
@@ -91,22 +94,28 @@ witness account.
    and exits. Serve. Vaults that changed in the lost window refuse writes (409) until a
    member's device opens them and forwards the receipts; a device that saw a lost head refuses
    the older one.
-2. **Witness host lost.** Rebuild it with the same key, the newest backup and a new, empty
-   marker directory. It refuses to start (no marker); run `-restore`, then serve, as in 1. The
-   refusal no longer measures the loss, so this step relies on the operator knowing the
-   database is a backup, and the restore stamps checkpoints as lossy. If the witness key may
-   have left the host, rotate instead: generate a new key, and `-initialize` a new database
-   with a new `-marker-file` path in a new, empty owner-only directory (`-initialize` refuses an
-   existing marker). Set `KYDRIVE_VAULT_WITNESS_KEY` and ship the key to native apps through
-   their signed configuration; devices forward every receipt again.
+2. **Witness host lost.** Verify clock synchronization (NTP) on the replacement host first.
+   Rebuild it with the same key, the newest backup and a new, empty marker directory. It refuses
+   to start (no marker); run `-restore`, then serve, as in 1. The refusal no longer measures the
+   loss, so this step relies on the operator knowing the database is a backup, and the restore
+   stamps checkpoints as lossy. If the witness key may have left the host, rotate instead:
+   generate a new key, and `-initialize` a new database with a new `-marker-file` path in a new,
+   empty owner-only directory (`-initialize` refuses an existing marker). **If KyDrive is also
+   being restored from a capsule (step 3), pass `-initialize -restored`** so the replacement
+   witness stamps its checkpoints (`restored_ms`) from the start; without `-restored`, an empty
+   replacement has `restored_ms = 0` and would let a removed member reopen a restored vault at
+   the old head. Set `KYDRIVE_VAULT_WITNESS_KEY` and ship the key to native apps through their
+   signed configuration; devices forward every receipt again.
 3. **KyDrive restored too.** Do 1 or 2 first and leave the witness running, then restore
-   KyDrive ([RESTORE.md](RESTORE.md)). A restore in 1 or 2 that lost heads stamped its
-   checkpoints, and a vault whose capsule state predates that stamp is not reopened by the
-   witness's head: its replay stages, and a manager's device confirms the head it holds
-   (`Session.ConfirmReplay`, "After a capsule restore" below). Records both copies lost exist
-   only on devices: a device that saw them refuses the restored log, and a manager's native
-   device that holds them replays and confirms them, past the witness's head; KyDrive then
-   serves their receipts again and devices forward them to the witness.
+   KyDrive ([RESTORE.md](RESTORE.md)). If step 2 rotated the witness key, `-initialize -restored`
+   is required so the replacement witness stamps its checkpoints. A restore in 1 or 2 that lost
+   heads (or `-initialize -restored`) stamped its checkpoints, and a vault whose capsule state
+   predates that stamp is not reopened by the witness's head: only a manager may stage records
+   past the witness's head, and a manager's device confirms the exact head it holds
+   (`confirm_head`, `Session.ConfirmReplay`, "After a capsule restore" below). Records both
+   copies lost exist only on devices: a device that saw them refuses the restored log, and a
+   manager's native device that holds them replays and confirms them, past the witness's head;
+   KyDrive then serves their receipts again and devices forward them to the witness.
 
 Never copy an older database over a running witness, delete or edit the marker to make it
 start, run `-initialize` to replace a database (it refuses while the marker exists), or back
@@ -157,12 +166,20 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
 - A checkpoint stamped with a witness restore newer than any the vault's own state recorded
   (`restored_ms`; KyDrive keeps the newest stamp each vault saw while not restored) means the
   witness may have lost heads together with KyDrive: its head cannot say which is newest. Then
-  every batch stages, past the witness's head too, and the mark clears only when a manager
-  sends `confirm: true`. That installs the staged tip, which must contain the witness's head.
+  only a manager may stage records past the witness's head (403 otherwise), and the mark clears
+  only when a manager sends `confirm_head` naming the exact head to install (which must contain
+  the witness's head). With records, the batch's end must equal `confirm_head`; with an empty
+  batch, `confirm_head` must name a record between the restored head and the staged tip where
+  the caller is a manager, and staged records above `confirm_head` are discarded.
   `Session.ConfirmReplay(history, serverHead)` builds the batches from the device's own
-  records and the stamped checkpoint and confirms the last one. A member who is not a manager
-  gets 403 for `confirm`. A manager removed in the lost window can still confirm the restored
-  head; members' devices that saw the removal refuse that log (pins).
+  records and the stamped checkpoint and sets `confirm_head` on the last one. Because the
+  witness never signed records past its checkpoint, a multi-batch `ConfirmReplay` requires the
+  caller to be a manager by the end of every batch past the witness's head (and present at the
+  checkpoint's record for any earlier batch where they are absent); a manager added or promoted
+  only in a later batch past the checkpoint is refused early by `ConfirmReplay`, and an earlier
+  manager must confirm the vault. A member who is not a manager gets 403 for `confirm_head` or
+  staging past the witness's head. A manager removed in the lost window can still confirm the
+  restored head; members' devices that saw the removal refuse that log (pins).
 - If no device holds the later records, the vault stays read-only: there is no re-baseline.
   Keep the public recovery segments alongside retained vault history so that rekeys can
   be verified after target erasure. Replay uses those segments solely to validate history.
