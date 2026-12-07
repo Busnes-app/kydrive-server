@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { brandHtml, brandManifest } from './src/brandBuild';
@@ -95,6 +96,17 @@ export default defineConfig(({ mode }) => ({
   resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
   server: {
     port: 5173,
+    // Allow vaultBrowser.test.ts to import the standalone staging script from ../deploy/vault-browser.
+    ...(mode === 'test'
+      ? {
+          fs: {
+            allow: [
+              fileURLToPath(new URL('.', import.meta.url)),
+              fileURLToPath(new URL('../deploy/vault-browser', import.meta.url)),
+            ],
+          },
+        }
+      : {}),
     proxy: {
       '/api': 'http://localhost:8080',
       '/scim': 'http://localhost:8080',
