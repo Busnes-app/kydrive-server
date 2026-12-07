@@ -24,7 +24,9 @@ type Replay struct {
 	Membership *Record `json:"membership,omitempty"`
 	// Recovery holds public authority proofs keyed by the sequence of each replayed rekey.
 	Recovery map[int64][]RecoveryRecord `json:"recovery,omitempty"`
-	// Confirm, from a manager, installs the staged log when the witness was restored since the
-	// vault's capsule state (Checkpoint.RestoredMS): its head then cannot say which is newest.
-	Confirm bool `json:"confirm,omitempty"`
+	// ConfirmHead, from a manager, names the exact head to install when the witness was restored
+	// since the vault's capsule state (Checkpoint.RestoredMS): its head then cannot say which is
+	// newest. With records, the staged end must equal ConfirmHead; with an empty batch, staged
+	// records above ConfirmHead are discarded and ConfirmHead is installed.
+	ConfirmHead *Head `json:"confirm_head,omitempty"`
 }

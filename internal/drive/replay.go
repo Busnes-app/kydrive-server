@@ -49,8 +49,9 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 // must be a member in a batch state or the checkpoint's terminal record. A checkpoint issued
 // after the restore bounds the batch: at the witness's sequence it must be the witness's head.
 // A checkpoint from a witness restored since the vault's capsule state (Checkpoint.RestoredMS)
-// bounds nothing: that witness may have lost newer heads too, so batches past its head stage,
-// and only a manager's Confirm installs the staged log, which must contain the witness's head.
+// bounds nothing: that witness may have lost newer heads too, so only a manager may stage past
+// its head, and only a manager's ConfirmHead installs that exact head, discarding any staged
+// records above it; the installed log must contain the witness's head.
 func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Replay, witness *hybridsig.PublicKey, clock func() time.Time) (vault.Head, bool, error) {
 	var head vault.Head
 	var still bool
@@ -80,8 +81,14 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			return err
 		}
 		from := tip + 1
-		if len(in.Records) > 0 {
+		switch {
+		case len(in.Records) > 0:
 			from = in.Records[0].Sequence
+		case in.ConfirmHead != nil:
+			if in.ConfirmHead.Log != current.Log || in.ConfirmHead.Sequence < current.Sequence || in.ConfirmHead.Sequence > tip {
+				return vault.ErrConflict
+			}
+			from = in.ConfirmHead.Sequence + 1
 		}
 		if from <= current.Sequence || from > tip+1 {
 			return vault.ErrConflict // the restored records are never rewritten
@@ -164,6 +171,9 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		if !lost && (end.Sequence > cp.Head.Sequence || end.Sequence == cp.Head.Sequence && end != cp.Head) {
 			return vault.ErrConflict
 		}
+		if in.ConfirmHead != nil && *in.ConfirmHead != end {
+			return vault.ErrConflict
+		}
 		if terminal := in.Membership; terminal != nil {
 			if terminal.Org != org || terminal.Vault != id || terminal.Sequence != cp.Head.Sequence ||
 				terminal.Link().Hash() != cp.Head.Hash {
@@ -176,7 +186,12 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		}
 		still = end != cp.Head
 		if lost {
-			still = !in.Confirm
+			still = in.ConfirmHead == nil
+			if !still || end.Sequence > cp.Head.Sequence {
+				if m, _ := before.State.Member(user); m.Role != vault.Manager {
+					return vault.ErrDenied // only a manager stages past a restored witness or decides which head is current
+				}
+			}
 			if !still {
 				// The log installed must hold the witness's head, or the witness never names it.
 				if end.Sequence < cp.Head.Sequence {
@@ -192,9 +207,6 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				}
 				if at.Link().Hash() != cp.Head.Hash {
 					return vault.ErrConflict
-				}
-				if m, _ := before.State.Member(user); m.Role != vault.Manager {
-					return vault.ErrDenied // only a manager decides which head is current
 				}
 			}
 		}

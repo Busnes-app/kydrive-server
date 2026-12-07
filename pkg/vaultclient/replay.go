@@ -32,7 +32,12 @@ func (b *Session) Replay(server vault.Head) ([]Replay, error) {
 // (Checkpoint.RestoredMS, spec "Coordinated restore"): the witness may hold an older head than
 // this device, so OpenHistory cannot open the device's own records. in holds those records
 // and the witness's fresh checkpoint, whose head they must contain. The last batch asks the
-// server to install this device's head (Replay.Confirm); the server does so for a manager.
+// server to install this device's verified head (Replay.ConfirmHead); the server does so for
+// a manager. Because the witness never signed records past its checkpoint, every batch that
+// stages past the checkpoint must end in a state where this account is already a manager, and
+// any earlier batch where this account is absent must find it in the checkpoint's record; a
+// manager added or promoted only in a later batch past the checkpoint cannot complete a
+// multi-batch confirmation and is refused here.
 func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, error) {
 	verified, err := b.verifyHistory(in)
 	if err != nil {
@@ -43,11 +48,30 @@ func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, e
 	if err != nil || cp.RestoredMS == 0 || vault.VerifyCheckpoint(witness, cp, cp.Head, time.Now()) != nil || !verified.holds(cp.Head) {
 		return nil, errors.New("The vault witness checkpoint did not verify")
 	}
+	if m, ok := verified.records[len(verified.records)-1].State.Member(b.user); !ok || m.Role != vault.Manager {
+		return nil, errors.New("Only a vault manager can confirm a restored head")
+	}
 	out, err := b.replay(&openVault{verifiedHistory: verified, checkpoint: cp}, server, int(cp.Head.Sequence))
 	if err != nil {
 		return nil, err
 	}
-	out[len(out)-1].Confirm = true
+	for _, batch := range out {
+		if batch.Membership != nil {
+			if _, ok := batch.Membership.State.Member(b.user); !ok {
+				return nil, errors.New("This account is not a member at the restored witness head and cannot stage an earlier batch; a manager who was already a member must confirm this vault")
+			}
+		}
+		if len(batch.Records) > 0 {
+			last := batch.Records[len(batch.Records)-1]
+			if last.Sequence > cp.Head.Sequence {
+				if m, ok := last.State.Member(b.user); !ok || m.Role != vault.Manager {
+					return nil, errors.New("This account is not yet a manager at the end of a batch past the restored witness head; a manager from earlier in the log must confirm this vault")
+				}
+			}
+		}
+	}
+	head := verified.head
+	out[len(out)-1].ConfirmHead = &head
 	return out, nil
 }
 
