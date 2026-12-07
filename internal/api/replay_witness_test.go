@@ -184,7 +184,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	batches[0].Checkpoint = cp
 	// Nor can a different record at the witness's sequence be confirmed.
 	fork := records[2]
-	fork.State.NameIndex = records[1].State.NameIndex
+	fork.State.NameIndex = append([]byte("another index "), fork.State.NameIndex...)
 	forked := batches[0]
 	forked.Records = []vault.Record{must(fork.Sign(signingKey(t, mgrKey)))}
 	replay(mgr, forked, 409)
