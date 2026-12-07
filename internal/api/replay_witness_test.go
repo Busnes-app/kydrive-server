@@ -182,6 +182,12 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	}
 	replay(mgr, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, Confirm: true}, 409)
 	batches[0].Checkpoint = cp
+	// Nor can a different record at the witness's sequence be confirmed.
+	fork := records[2]
+	fork.State.NameIndex = records[1].State.NameIndex
+	forked := batches[0]
+	forked.Records = []vault.Record{must(fork.Sign(signingKey(t, mgrKey)))}
+	replay(mgr, forked, 409)
 	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != removed {
 		t.Fatalf("confirmed replay to the witness's head = %+v", got)
 	}
