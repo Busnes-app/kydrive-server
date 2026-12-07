@@ -156,3 +156,102 @@ func TestWitnessCommandInitializeRestored(t *testing.T) {
 		t.Fatalf("checkpoint from -initialize -restored has restored_ms = %d", cp.RestoredMS)
 	}
 }
+
+// Low #3 (review r3): -restore prints distinct, accurate log messages for a missing marker
+// (r.Replaced < 0) vs. a database whose restore stamp is behind an existing marker, as well as
+// head-change loss and lossless restores.
+func TestWitnessCommandRestoreLogMessages(t *testing.T) {
+	dir := t.TempDir()
+	state, markers := filepath.Join(dir, "state"), filepath.Join(dir, "marker")
+	for _, d := range []string{state, markers} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keyFile, publisherFile := filepath.Join(dir, "witness.key"), filepath.Join(dir, "publisher.key")
+	for _, f := range []string{keyFile, publisherFile} {
+		if err := run([]string{"-generate-key", "-key-file", f}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := vault.ReadSigningKey(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := vault.ReadSigningKey(publisherFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(markers, "witness.marker")
+	flags := func(extra ...string) []string {
+		return append([]string{"-state-dir", state, "-key-file", keyFile, "-marker-file", marker,
+			"-publisher-key", base64.StdEncoding.EncodeToString(publisher.Public().Bytes())}, extra...)
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	if err := run(flags("-initialize")); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(state, "witness.db")
+	w, err := vault.OpenWitness(t.Context(), db, marker, key, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := vault.Link{Sequence: 1, Record: vault.Digest([]byte("create"))}
+	receipt, err := vault.SignReceipt(publisher, link.Hash(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Advance(t.Context(), link.Hash(), []vault.Receipt{receipt}); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	// Save a copy with counter=1, restored_ms=0.
+	unstampedDB, err := os.ReadFile(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Missing marker with an existing counter (r.Replaced < 0, r.Lossy == true).
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	logged.Reset()
+	if err := run(flags("-restore")); err != nil {
+		t.Fatal(err)
+	}
+	if got := logged.String(); !strings.Contains(got, "no previous marker") ||
+		!strings.Contains(got, "Checkpoints now carry the restore time") ||
+		strings.Contains(got, "restore stamp is behind the marker") {
+		t.Fatalf("missing-marker restore log = %q", got)
+	}
+
+	// 2. Restore stamp behind the marker with counter not behind (r.Replaced == r.Counter, dbRestoredMS < stored.restoredMS).
+	if err := os.WriteFile(db, unstampedDB, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("1 1700000000000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logged.Reset()
+	if err := run(flags("-restore")); err != nil {
+		t.Fatal(err)
+	}
+	if got := logged.String(); !strings.Contains(got, "restore stamp is behind the marker") ||
+		!strings.Contains(got, "Checkpoints now carry the restore time") ||
+		strings.Contains(got, "no previous marker") {
+		t.Fatalf("stamp-behind-marker restore log = %q", got)
+	}
+
+	// 3. Lossless restore (current database and marker agree on counter and restore stamp).
+	logged.Reset()
+	if err := run(flags("-restore")); err != nil {
+		t.Fatal(err)
+	}
+	if got := logged.String(); !strings.Contains(got, "nothing lost") ||
+		strings.Contains(got, "Checkpoints now carry the restore time") {
+		t.Fatalf("lossless restore log = %q", got)
+	}
+}

@@ -120,8 +120,10 @@ func run(args []string) error {
 		switch {
 		case r.Replaced > r.Counter:
 			log.Printf("witness restore: %d head changes lost; marker set to %d.", r.Replaced-r.Counter, r.Marker)
-		case r.Lossy:
+		case r.Lossy && r.Replaced < 0:
 			log.Printf("witness restore: no previous marker, so the loss is unknown; marker set to %d.", r.Marker)
+		case r.Lossy:
+			log.Printf("witness restore: database restore stamp is behind the marker, so the loss is unknown; marker set to %d.", r.Marker)
 		default:
 			log.Printf("witness restore: nothing lost; marker set to %d", r.Marker)
 		}

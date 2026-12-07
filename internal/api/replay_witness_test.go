@@ -323,9 +323,15 @@ func TestVaultConfirmHeadBindsTargetAndManagerStages(t *testing.T) {
 		t.Fatalf("non-manager staged records past cp.Head: max seq = %d, want %d", got, before.Sequence)
 	}
 
-	// 2. With records, ConfirmHead must equal the staged batch's end.
+	// 2. With records, ConfirmHead must equal the staged batch's end (including Log).
+	wrongLogStep4 := step4
+	wrongLogStep4.Log = vault.Digest([]byte("other-log"))
 	replay(mgrADev, vault.Replay{Records: records[3:4], Keys: allKeys, Checkpoint: cp, ConfirmHead: &before}, 409)
 	replay(mgrADev, vault.Replay{Records: records[3:4], Keys: allKeys, Checkpoint: cp, ConfirmHead: &step5}, 409)
+	replay(mgrADev, vault.Replay{Records: records[3:4], Keys: allKeys, Checkpoint: cp, ConfirmHead: &wrongLogStep4}, 409)
+	if got := maxSeq(); got != before.Sequence {
+		t.Fatalf("mismatched ConfirmHead.Log staged records: max seq = %d, want %d", got, before.Sequence)
+	}
 
 	// 3. Manager A stages seq 4..5 without confirming, then disconnects.
 	if got := replay(mgrADev, vault.Replay{Records: records[3:5], Keys: allKeys, Checkpoint: cp}, 200); !got.Restored || got.Head != before {
@@ -335,12 +341,18 @@ func TestVaultConfirmHeadBindsTargetAndManagerStages(t *testing.T) {
 		t.Fatalf("staged max seq = %d, want %d", got, step5.Sequence)
 	}
 
-	// 4. Empty batch validation: wrong hash, below current, above tip, or non-manager all fail
-	// without deleting the staged records.
+	// 4. Empty batch validation: wrong log, wrong hash, below current, above tip, or non-manager
+	// all fail without deleting the staged records.
+	wrongLogBefore := before
+	wrongLogBefore.Log = vault.Digest([]byte("other-log"))
+	wrongLogStep5 := step5
+	wrongLogStep5.Log = vault.Digest([]byte("other-log"))
 	wrongHash := before
 	wrongHash.Hash = step5.Hash
 	belowCurrent := vault.Head{Log: before.Log, Sequence: 2, Hash: records[1].Link().Hash()}
 	aboveTip := vault.Head{Log: before.Log, Sequence: step5.Sequence + 1, Hash: step5.Hash}
+	replay(mgrBDev, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &wrongLogBefore}, 409)
+	replay(mgrADev, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &wrongLogStep5}, 409)
 	replay(mgrBDev, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &wrongHash}, 409)
 	replay(mgrBDev, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &belowCurrent}, 409)
 	replay(mgrBDev, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &aboveTip}, 409)
@@ -482,5 +494,145 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 	batches := must(device.ConfirmReplay(in, before))
 	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != before {
 		t.Fatalf("manager confirm after key rotation = %+v, want %+v", got, before)
+	}
+}
+
+// Low #2 (review r3): when the witness lost heads (lost == true), only a manager at the
+// relevant state may stage records at all — even at or below cp.Head — so a non-manager
+// cannot overwrite/DELETE a manager's staged records above their batch.
+func TestVaultLostWitnessNonManagerCannotStageOrDelete(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	_, st, cfg := setupTestServer(t)
+	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
+	witnessDB, marker := filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t)
+	witness := must(vault.InitializeWitness(ctx, witnessDB, marker, witnessKey, publisher.Public()))
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	srv := api.NewServer(cfg, st)
+	f := recoveryFixture{t: t, srv: srv}
+	origin := api.DeviceOriginForTest(srv)
+	const mgrAUser, mgrBUser, eveUser = "usr_r4mgra", "usr_r4mgrb", "usr_r4eve"
+	mgrADev := linkSigned(t, srv, loginAs(t, srv, st, "r4mgra", "user"), origin)
+	mgrBDev := linkSigned(t, srv, loginAs(t, srv, st, "r4mgrb", "user"), origin)
+	eveDev := linkSigned(t, srv, loginAs(t, srv, st, "r4eve", "user"), origin)
+	mgrAKey, mgrBKey, eveKey := must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateIdentity())
+	f.do(mgrADev, "PUT", "/api/vault-keys", mgrAKey.PublicKey(), 204)
+	f.do(mgrBDev, "PUT", "/api/vault-keys", mgrBKey.PublicKey(), 204)
+	f.do(eveDev, "PUT", "/api/vault-keys", eveKey.PublicKey(), 204)
+	sessA := must(vaultclient.NewSession(mgrAUser, drive.DefaultOrg, mgrAKey))
+	d := st.Drive()
+
+	var records []vault.Record
+	keys := map[string]vaultclient.MemberKey{mgrAUser: mgrAKey.PublicKey(), mgrBUser: mgrBKey.PublicKey(), eveUser: eveKey.PublicKey()}
+	commit := func(r vault.Record) vault.Head {
+		t.Helper()
+		head := must(d.CommitVaultRecord(ctx, mgrAUser, r))
+		records = append(records, r)
+		receipts := make([]vault.Receipt, len(records))
+		for i, rec := range records {
+			receipts[i] = must(vault.SignReceipt(publisher, head.Log, rec.Link()))
+		}
+		cp := must(witness.Advance(ctx, head.Log, receipts))
+		h, seen := sessA.Head()
+		in := vaultclient.HistoryInput{
+			Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(mgrAUser, mgrAKey.PublicKey())},
+			Records:    records,
+			Keys:       keys,
+			Checkpoint: cp,
+			WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()),
+			FirstOpen:  !seen,
+		}
+		if seen {
+			in.Pin = &h
+		}
+		must(sessA.OpenHistory(in))
+		return head
+	}
+	// Seq 1: create (mgrA); Seq 2: add eve (editor); Seq 3: add mgrB (manager).
+	seq1 := commit(must(sessA.CreateVault()))
+	commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
+		Action: "add", Role: vault.Editor,
+		Target: vaultclient.MemberPin{User: eveUser, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey(),
+	})))
+	seq3 := commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
+		Action: "add", Role: vault.Manager,
+		Target: vaultclient.MemberPin{User: mgrBUser, Fingerprint: mgrBKey.PublicKey().Fingerprint()}, Key: mgrBKey.PublicKey(),
+	})))
+
+	if err := witness.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backup := must(os.ReadFile(witnessDB)) // witness backup holds up to seq 3
+	witness = must(vault.OpenWitness(ctx, witnessDB, marker, witnessKey, publisher.Public()))
+	// Seq 4: remove eve (lost in coordinated restore).
+	seq4 := commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
+		Action: "remove",
+		Target: vaultclient.MemberPin{User: eveUser, Fingerprint: eveKey.PublicKey().Fingerprint()},
+	})))
+
+	// Coordinated restore: witness restored to seq 3 (lossy), KyDrive capsule rewound to seq 1.
+	if err := witness.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(witnessDB, backup, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := must(vault.RestoreWitness(ctx, witnessDB, marker, witnessKey, publisher.Public())); !r.Lossy {
+		t.Fatalf("restore = %+v", r)
+	}
+	witness = must(vault.OpenWitness(ctx, witnessDB, marker, witnessKey, publisher.Public()))
+	t.Cleanup(func() { witness.Close() })
+	db := testdb.Open(t, cfg.Database)
+	cp := rewindVaultForReplay(t, db, records[0].Vault, seq1, witness)
+	if cp.Head != seq3 || cp.RestoredMS == 0 {
+		t.Fatalf("restored witness cp = %+v, want head %+v with RestoredMS > 0", cp, seq3)
+	}
+
+	path := "/api/vaults/" + records[0].Vault
+	type result struct {
+		vault.Head
+		Restored bool `json:"restored"`
+	}
+	replay := func(dev *signer, in vault.Replay, want int) result {
+		t.Helper()
+		var got result
+		f.decode(f.do(dev, "POST", path+"/replay", in, want), &got)
+		return got
+	}
+	maxSeq := func() int64 {
+		t.Helper()
+		var seq int64
+		if err := db.QueryRowContext(ctx, `SELECT MAX(sequence) FROM drive_vault_records WHERE org_id=? AND vault_id=?`, drive.DefaultOrg, records[0].Vault).Scan(&seq); err != nil {
+			t.Fatal(err)
+		}
+		return seq
+	}
+
+	allKeys := []vault.Key{vault.Key(mgrAKey.PublicKey())}
+	// Manager A stages seq 2..4 without confirming yet.
+	if got := replay(mgrADev, vault.Replay{Records: records[1:4], Keys: allKeys, Checkpoint: cp}, 200); !got.Restored || got.Head != seq1 {
+		t.Fatalf("manager A staging = %+v", got)
+	}
+	if got := maxSeq(); got != seq4.Sequence {
+		t.Fatalf("staged max seq = %d, want %d", got, seq4.Sequence)
+	}
+
+	// Non-manager Eve tries to stage seq 2 (below cp.Head) or seq 2..3 (at cp.Head), both
+	// without and with Membership=&records[2]. Every attempt must be refused 403 and must NOT
+	// DELETE manager A's staged records 3..4.
+	replay(eveDev, vault.Replay{Records: records[1:2], Keys: allKeys, Checkpoint: cp}, 403)
+	replay(eveDev, vault.Replay{Records: records[1:3], Keys: allKeys, Checkpoint: cp}, 403)
+	replay(eveDev, vault.Replay{Records: records[1:2], Keys: allKeys, Checkpoint: cp, Membership: &records[2]}, 403)
+	if got := maxSeq(); got != seq4.Sequence {
+		t.Fatalf("non-manager deleted manager's staged records: max seq = %d, want %d", got, seq4.Sequence)
+	}
+
+	// Manager B (absent at seq 2, manager at cp.Head seq 3) can stage seq 2 using Membership=&records[2],
+	// and Manager A can still confirm seq 4.
+	if got := replay(mgrBDev, vault.Replay{Records: records[1:2], Keys: allKeys, Checkpoint: cp, Membership: &records[2]}, 200); !got.Restored {
+		t.Fatalf("manager B staging earlier batch with Membership = %+v", got)
+	}
+	if got := replay(mgrADev, vault.Replay{Records: records[2:4], Keys: allKeys, Checkpoint: cp, ConfirmHead: &seq4}, 200); got.Restored || got.Head != seq4 {
+		t.Fatalf("manager A confirm = %+v, want %+v", got, seq4)
 	}
 }

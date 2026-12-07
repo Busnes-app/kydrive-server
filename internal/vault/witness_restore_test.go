@@ -410,3 +410,136 @@ func TestWitnessRestoreValidatesMarkerBeforeTouchingDatabase(t *testing.T) {
 		t.Fatalf("failed marker validation mutated the database before failing: retry = %+v", r)
 	}
 }
+
+// Low #4a (review r3): OpenWitness refuses a database whose restore stamp is behind the
+// marker even when its counter has caught up to the marker.
+func TestOpenWitnessRefusesRestoreStampBehindMarker(t *testing.T) {
+	f := newWitnessFixture(t)
+	w, err := f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.advance(w) // counter 1
+	f.advance(w) // counter 2, restored_ms 0
+	w.Close()
+
+	if err := os.WriteFile(f.marker, []byte("2 1700000000000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err = f.open()
+	if !errors.Is(err, ErrRolledBack) || !strings.Contains(err.Error(), "restore stamp is behind the marker") {
+		if w != nil {
+			w.Close()
+		}
+		t.Fatalf("OpenWitness with restore stamp behind marker = %v, want ErrRolledBack (restore stamp behind)", err)
+	}
+}
+
+// Low #4b (review r3): RestoreWitness marks Lossy when dbRestoredMS < stored.restoredMS even
+// when the database counter is not behind the marker counter.
+func TestRestoreWitnessMarksLossyWhenRestoreStampBehindMarker(t *testing.T) {
+	f := newWitnessFixture(t)
+	w, err := f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.advance(w) // counter 1
+	f.advance(w) // counter 2, restored_ms 0
+	w.Close()
+
+	const markerStamp int64 = 1_700_000_000_000
+	if err := os.WriteFile(f.marker, []byte("2 1700000000000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restoreAt := time.UnixMilli(1_800_000_000_000)
+	r, err := restoreWitness(f.ctx, f.db, f.marker, f.signing, f.publisher.Public(), func() time.Time { return restoreAt })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Restored{Counter: 2, Replaced: 2, Marker: 3, Lossy: true}
+	if r != want {
+		t.Fatalf("restore = %+v, want %+v", r, want)
+	}
+	m, err := readMarker(f.marker)
+	if err != nil || m.counter != 3 || m.restoredMS != restoreAt.UnixMilli() || m.restoredMS <= markerStamp {
+		t.Fatalf("marker = %+v, %v; want counter 3, restoredMS %d", m, err, restoreAt.UnixMilli())
+	}
+	w, err = f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if cp, err := w.Current(f.ctx, f.log); err != nil || cp.RestoredMS != restoreAt.UnixMilli() {
+		t.Fatalf("Current after restore = %+v, %v; want RestoredMS %d", cp, err, restoreAt.UnixMilli())
+	}
+}
+
+// Low #4c (review r3): readMarker/OpenWitness reject malformed markers ("5 -1", "5 abc",
+// empty file), and opening with a legacy single-field "5" marker upgrades it to carry the
+// database's existing restored_ms > 0.
+func TestWitnessMarkerParseErrorsAndLegacyUpgrade(t *testing.T) {
+	f := newWitnessFixture(t)
+	w, err := f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.advance(w) // counter 1
+	early := f.backup(w, "early.db")
+	f.advance(w) // counter 2
+	w.Close()
+
+	// Lossy restore at a fixed stamp -> counter 3, restored_ms = stamp.
+	const stamp int64 = 1_750_000_000_000
+	f.put(early)
+	if r, err := restoreWitness(f.ctx, f.db, f.marker, f.signing, f.publisher.Public(), func() time.Time { return time.UnixMilli(stamp) }); err != nil || !r.Lossy {
+		t.Fatalf("restore = %+v, %v", r, err)
+	}
+	// Advance twice more so the DB holds counter=5, restored_ms=stamp.
+	w, err = f.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.links = f.links[:1]
+	f.advance(w) // counter 4
+	f.advance(w) // counter 5
+	w.Close()
+
+	for name, content := range map[string]string{
+		"empty":              "",
+		"negative restored":  "5 -1\n",
+		"non-numeric second": "5 abc\n",
+	} {
+		if err := os.WriteFile(f.marker, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readMarker(f.marker); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("%s: readMarker = %v, want malformed error", name, err)
+		}
+		if w, err := f.open(); err == nil {
+			w.Close()
+			t.Fatalf("%s: OpenWitness accepted malformed marker %q", name, content)
+		}
+	}
+
+	// Legacy single-field "5" marker: OpenWitness accepts it and upgrades the marker file to
+	// carry the database's restored_ms > 0.
+	if err := os.WriteFile(f.marker, []byte("5\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err = f.open()
+	if err != nil {
+		t.Fatalf("OpenWitness refused legacy marker: %v", err)
+	}
+	w.Close()
+	m, err := readMarker(f.marker)
+	if err != nil || m != (markerState{counter: 5, restoredMS: stamp}) {
+		t.Fatalf("upgraded marker state = %+v, %v; want {counter:5 restoredMS:%d}", m, err, stamp)
+	}
+	raw, err := os.ReadFile(f.marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "5 1750000000000\n" {
+		t.Fatalf("upgraded marker bytes = %q, want %q", string(raw), "5 1750000000000\n")
+	}
+}

@@ -49,9 +49,9 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 // must be a member in a batch state or the checkpoint's terminal record. A checkpoint issued
 // after the restore bounds the batch: at the witness's sequence it must be the witness's head.
 // A checkpoint from a witness restored since the vault's capsule state (Checkpoint.RestoredMS)
-// bounds nothing: that witness may have lost newer heads too, so only a manager may stage past
-// its head, and only a manager's ConfirmHead installs that exact head, discarding any staged
-// records above it; the installed log must contain the witness's head.
+// bounds nothing: that witness may have lost newer heads too, so only a manager may stage
+// records or confirm a head, and only a manager's ConfirmHead installs that exact head,
+// discarding any staged records above it; the installed log must contain the witness's head.
 func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Replay, witness *hybridsig.PublicKey, clock func() time.Time) (vault.Head, bool, error) {
 	var head vault.Head
 	var still bool
@@ -187,9 +187,13 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		still = end != cp.Head
 		if lost {
 			still = in.ConfirmHead == nil
-			if !still || end.Sequence > cp.Head.Sequence {
-				if m, _ := before.State.Member(user); m.Role != vault.Manager {
-					return vault.ErrDenied // only a manager stages past a restored witness or decides which head is current
+			if !still || len(in.Records) > 0 {
+				state := before.State
+				if still && end.Sequence <= cp.Head.Sequence && in.Membership != nil {
+					state = in.Membership.State
+				}
+				if m, _ := state.Member(user); m.Role != vault.Manager {
+					return vault.ErrDenied // only a manager stages or confirms after a lossy witness restore
 				}
 			}
 			if !still {

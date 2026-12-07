@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -333,4 +334,368 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 			t.Fatalf("%s final batch ConfirmHead = %+v, want %+v", s.user, last.ConfirmHead, latestHead)
 		}
 	}
+}
+
+// Medium #1 (review r3): ConfirmReplay must include ConfirmHead before checking
+// vault.MaxReplayBytes. When a multi-record final batch falls just under the limit without
+// ConfirmHead, it splits so every batch fits. When a single final record plus ConfirmHead
+// exceeds the limit, it emits that record as a staging batch followed by an empty confirming
+// batch.
+func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
+	t.Parallel()
+	org := uuid.NewString()
+	witness, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessKeyB64 := base64.StdEncoding.EncodeToString(witness.Public().Bytes())
+	stampedCheckpoint := func(head vault.Head) vault.Checkpoint {
+		cp := vault.Checkpoint{Head: head, IssuedMS: time.Now().UnixMilli(), RestoredMS: time.Now().UnixMilli()}
+		msg, _ := json.Marshal(struct {
+			Head       vault.Head `json:"head"`
+			IssuedMS   int64      `json:"issued_ms"`
+			RestoredMS int64      `json:"restored_ms,omitempty"`
+		}{cp.Head, cp.IssuedMS, cp.RestoredMS})
+		if cp.Signature, err = witness.Sign("kydrive-vault-checkpoint-v1", msg); err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	marshalLen := func(r Replay) int {
+		t.Helper()
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(b)
+	}
+	padBytes := func(seed byte, n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return b
+	}
+	newRecipient := func() string {
+		t.Helper()
+		id, err := age.GenerateHybridIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id.Recipient().String()
+	}
+
+	t.Run("multi-record final batch within 200 bytes of limit", func(t *testing.T) {
+		mgrID := mustIdentity(t)
+		mgr, err := NewSession("mgr", org, mgrID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		create, err := mgr.CreateVault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		invite := Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}}
+		keys := map[string]MemberKey{"mgr": mgrID.PublicKey()}
+		records := []vault.Record{create}
+		genesisHead := vault.Head{Log: create.Link().Hash(), Sequence: 1, Hash: create.Link().Hash()}
+		cp := stampedCheckpoint(genesisHead)
+
+		makeRotate := func(prev vault.Record, padLen int, seed byte) vault.Record {
+			r := prev
+			r.Sequence, r.Previous, r.Change, r.Target = prev.Sequence+1, prev.Link().Hash(), "rotate", ""
+			r.State.Generation++
+			r.State.Recipient = newRecipient()
+			r.State.Previous = padBytes(seed, padLen)
+			r.State.NameIndex = padBytes(seed+1, padLen)
+			r.State.Members = []vault.Member{{
+				User: "mgr", Role: vault.Manager,
+				Fingerprint: mgrID.PublicKey().Fingerprint(),
+				Wrap:        padBytes(seed+2, padLen),
+			}}
+			signed, err := r.Sign(mgrID.signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return signed
+		}
+
+		// Add ~23 KiB rotation records until adding one max-size (~39 KiB) record would
+		// cross vault.MaxReplayBytes; because 23 KiB < the 32 KiB tunable span of the final
+		// record, binary-searching the final record's padding always lands right under the limit.
+		for {
+			cand := makeRotate(records[len(records)-1], 4096, byte(len(records)))
+			probeMax := makeRotate(records[len(records)-1], 8192, byte(len(records)))
+			probe := Replay{
+				Records:    append(append([]vault.Record(nil), records[1:]...), probeMax),
+				Keys:       []vault.Key{vault.Key(mgrID.PublicKey())},
+				Checkpoint: cp,
+			}
+			if marshalLen(probe) > vault.MaxReplayBytes-40 {
+				break
+			}
+			records = append(records, cand)
+		}
+
+		// Tune the final rotation record's field lengths so without ConfirmHead it lands
+		// within 100 bytes of MaxReplayBytes, and with ConfirmHead it exceeds MaxReplayBytes.
+		base := records[len(records)-1]
+		measure := func(extra int) (vault.Record, int) {
+			p1 := min(8192, 1+extra)
+			rem := max(0, extra-(p1-1))
+			p2 := min(8192, 1+rem)
+			rem = max(0, rem-(p2-1))
+			p3 := min(8192, 1+rem)
+			r := base
+			r.Sequence, r.Previous, r.Change, r.Target = base.Sequence+1, base.Link().Hash(), "rotate", ""
+			r.State.Generation++
+			r.State.Recipient = newRecipient()
+			r.State.Previous = padBytes(0x41, p1)
+			r.State.NameIndex = padBytes(0x42, p2)
+			r.State.Members = []vault.Member{{
+				User: "mgr", Role: vault.Manager,
+				Fingerprint: mgrID.PublicKey().Fingerprint(),
+				Wrap:        padBytes(0x43, p3),
+			}}
+			signed, err := r.Sign(mgrID.signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := marshalLen(Replay{
+				Records:    append(append([]vault.Record(nil), records[1:]...), signed),
+				Keys:       []vault.Key{vault.Key(mgrID.PublicKey())},
+				Checkpoint: cp,
+			})
+			return signed, n
+		}
+		lo, hi := 0, 3*8191
+		var finalRec vault.Record
+		var withoutConfirm int
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			rec, sz := measure(mid)
+			if sz <= vault.MaxReplayBytes-40 {
+				finalRec, withoutConfirm = rec, sz
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		records = append(records, finalRec)
+		latestHead := vault.Head{Log: genesisHead.Log, Sequence: finalRec.Sequence, Hash: finalRec.Link().Hash()}
+		withConfirm := marshalLen(Replay{
+			Records:     records[1:],
+			Keys:        []vault.Key{vault.Key(mgrID.PublicKey())},
+			Checkpoint:  cp,
+			ConfirmHead: &latestHead,
+		})
+		if withoutConfirm > vault.MaxReplayBytes || vault.MaxReplayBytes-withoutConfirm > 200 || withConfirm <= vault.MaxReplayBytes {
+			t.Fatalf("fixture sizing failed: withoutConfirm=%d withConfirm=%d limit=%d", withoutConfirm, withConfirm, vault.MaxReplayBytes)
+		}
+
+		in := HistoryInput{
+			Invite: invite, Records: records, Keys: keys, FirstOpen: true,
+			WitnessKey: witnessKeyB64, Checkpoint: cp,
+		}
+		batches, err := mgr.ConfirmReplay(in, genesisHead)
+		if err != nil {
+			t.Fatalf("ConfirmReplay failed: %v", err)
+		}
+		if len(batches) < 2 {
+			t.Fatalf("expected split into >= 2 batches, got %d", len(batches))
+		}
+		var replayed []vault.Record
+		for i, batch := range batches {
+			if sz := marshalLen(batch); sz > vault.MaxReplayBytes {
+				t.Fatalf("batch %d exceeds MaxReplayBytes: %d > %d", i, sz, vault.MaxReplayBytes)
+			}
+			if i < len(batches)-1 && batch.ConfirmHead != nil {
+				t.Fatalf("non-final batch %d set ConfirmHead", i)
+			}
+			replayed = append(replayed, batch.Records...)
+		}
+		last := batches[len(batches)-1]
+		if last.ConfirmHead == nil || *last.ConfirmHead != latestHead {
+			t.Fatalf("final batch ConfirmHead = %+v, want %+v", last.ConfirmHead, latestHead)
+		}
+		if len(replayed) != len(records)-1 {
+			t.Fatalf("replayed %d records, want %d", len(replayed), len(records)-1)
+		}
+		for i, r := range replayed {
+			if r.Link() != records[i+1].Link() {
+				t.Fatalf("replayed record %d mismatch", i)
+			}
+		}
+	})
+
+	t.Run("single record plus ConfirmHead exceeds limit", func(t *testing.T) {
+		mgrID := mustIdentity(t)
+		targetOld, targetNew := mustIdentity(t), mustIdentity(t)
+		recKey1, err := GenerateRecoveryKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recKey2, err := GenerateRecoveryKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewSession("mgr", org, mgrID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		create, err := mgr.CreateVault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		invite := Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}}
+		keys := map[string]MemberKey{
+			"mgr": mgrID.PublicKey(),
+			"u00": targetNew.PublicKey(),
+		}
+		records := []vault.Record{create}
+
+		// Add u00 (using targetOld) plus u01..u62 (sharing mgrID's valid key) to reach 64 members.
+		addMember := func(user string, key MemberKey, role string) {
+			prev := records[len(records)-1]
+			r := prev
+			r.Sequence, r.Previous, r.Change, r.Target = prev.Sequence+1, prev.Link().Hash(), "add", user
+			members := append([]vault.Member(nil), prev.State.Members...)
+			members = append(members, vault.Member{
+				User: user, Role: role, Fingerprint: key.Fingerprint(),
+				Wrap: padBytes(0x11, 8192),
+			})
+			// Keep members sorted by user ID.
+			for i := len(members) - 1; i > 0 && members[i].User < members[i-1].User; i-- {
+				members[i], members[i-1] = members[i-1], members[i]
+			}
+			r.State.Members = members
+			signed, err := r.Sign(mgrID.signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, signed)
+		}
+		addMember("u00", targetOld.PublicKey(), vault.Editor)
+		for i := 1; i <= 62; i++ {
+			u := fmt.Sprintf("u%02d", i)
+			keys[u] = mgrID.PublicKey()
+			addMember(u, mgrID.PublicKey(), vault.Reader)
+		}
+		beforeRekey := records[len(records)-1]
+		serverHead := vault.Head{Log: create.Link().Hash(), Sequence: beforeRekey.Sequence, Hash: beforeRekey.Link().Hash()}
+		cp := stampedCheckpoint(serverHead)
+
+		// Build a recovery chain for u00 long enough that one rekey record + its recovery proof
+		// sits just below vault.MaxReplayBytes without ConfirmHead. Move through an intermediate
+		// identity so the shortest replacement segment from targetOld to targetNew keeps every link.
+		reg, err := RegisterRecovery(org, "u00", targetOld, recKey1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetMid := mustIdentity(t)
+		firstRep, err := ReplaceIdentity(reg.Record, recKey1, targetMid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := []RecoveryRecord{reg.Record, firstRep.Record}
+		curRec, altRec := recKey1, recKey2
+		for range 37 {
+			rot, err := RotateRecovery(chain[len(chain)-1], targetMid, curRec, altRec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain = append(chain, rot.Record)
+			curRec, altRec = altRec, curRec
+		}
+		rep, err := ReplaceIdentity(chain[len(chain)-1], curRec, targetNew)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, rep.Record)
+
+		buildRekey := func(pad int) (vault.Record, int) {
+			r := beforeRekey
+			r.Sequence, r.Previous, r.Change, r.Target = beforeRekey.Sequence+1, beforeRekey.Link().Hash(), "rekey", "u00"
+			r.State.Generation++
+			r.State.Recipient = newRecipient()
+			r.State.Previous = padBytes(0x51, 8192)
+			r.State.NameIndex = padBytes(0x52, 8192)
+			members := make([]vault.Member, len(beforeRekey.State.Members))
+			rem := pad
+			for i, m := range beforeRekey.State.Members {
+				wLen := 1 + min(8191, rem)
+				rem -= wLen - 1
+				fp := m.Fingerprint
+				if m.User == "u00" {
+					fp = targetNew.PublicKey().Fingerprint()
+				}
+				members[i] = vault.Member{
+					User: m.User, Role: m.Role, Fingerprint: fp,
+					Wrap: padBytes(byte(0x60+i), wLen),
+				}
+			}
+			r.State.Members = members
+			signed, err := r.Sign(mgrID.signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := marshalLen(Replay{
+				Records:    []vault.Record{signed},
+				Keys:       []vault.Key{vault.Key(mgrID.PublicKey())},
+				Checkpoint: cp,
+				Recovery:   map[int64][]RecoveryRecord{signed.Sequence: chain},
+			})
+			return signed, n
+		}
+		lo, hi := 0, len(beforeRekey.State.Members)*8191
+		var rekeyRec vault.Record
+		var withoutConfirm int
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			rec, sz := buildRekey(mid)
+			if sz <= vault.MaxReplayBytes-40 {
+				rekeyRec, withoutConfirm = rec, sz
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		records = append(records, rekeyRec)
+		latestHead := vault.Head{Log: serverHead.Log, Sequence: rekeyRec.Sequence, Hash: rekeyRec.Link().Hash()}
+		withConfirm := marshalLen(Replay{
+			Records:     []vault.Record{rekeyRec},
+			Keys:        []vault.Key{vault.Key(mgrID.PublicKey())},
+			Checkpoint:  cp,
+			Recovery:    map[int64][]RecoveryRecord{rekeyRec.Sequence: chain},
+			ConfirmHead: &latestHead,
+		})
+		if withoutConfirm > vault.MaxReplayBytes || vault.MaxReplayBytes-withoutConfirm > 200 || withConfirm <= vault.MaxReplayBytes {
+			t.Fatalf("single-record fixture sizing failed: withoutConfirm=%d withConfirm=%d limit=%d", withoutConfirm, withConfirm, vault.MaxReplayBytes)
+		}
+
+		in := HistoryInput{
+			Invite: invite, Records: records, Keys: keys,
+			Recovery:   map[string][]RecoveryRecord{"u00": chain},
+			FirstOpen:  true,
+			WitnessKey: witnessKeyB64, Checkpoint: cp,
+		}
+		batches, err := mgr.ConfirmReplay(in, serverHead)
+		if err != nil {
+			t.Fatalf("ConfirmReplay failed on oversized single+confirm record: %v", err)
+		}
+		if len(batches) != 2 {
+			t.Fatalf("expected 2 batches (stage + empty confirm), got %d", len(batches))
+		}
+		for i, batch := range batches {
+			if sz := marshalLen(batch); sz > vault.MaxReplayBytes {
+				t.Fatalf("batch %d exceeds MaxReplayBytes: %d > %d", i, sz, vault.MaxReplayBytes)
+			}
+		}
+		if len(batches[0].Records) != 1 || batches[0].Records[0].Link() != rekeyRec.Link() || batches[0].ConfirmHead != nil {
+			t.Fatalf("batch 0 = records:%d confirmHead:%+v, want 1 staging record without ConfirmHead", len(batches[0].Records), batches[0].ConfirmHead)
+		}
+		if len(batches[1].Records) != 0 || batches[1].ConfirmHead == nil || *batches[1].ConfirmHead != latestHead {
+			t.Fatalf("batch 1 = records:%d confirmHead:%+v, want empty confirming batch for %+v", len(batches[1].Records), batches[1].ConfirmHead, latestHead)
+		}
+	})
 }
