@@ -39,7 +39,9 @@ export class FakeVault {
   failKeyPut = false;
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
-  histories: { action: string; recovery: unknown }[] = [];
+  histories: { action: string; recovery: unknown; pin?: unknown }[] = [];
+  // conflicts answers that many tree changes and upload starts 409, as a server whose head moved.
+  conflicts = 0;
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
@@ -72,6 +74,16 @@ export class FakeVault {
     },
   };
 
+  // As the adapter: a pinned head the history no longer reaches is a rollback, and no pin must be
+  // an explicit first open.
+  private pinned(action: string, input: Record<string, unknown>): Rec[] {
+    const recs = input.Records as Rec[], pin = input.Pin as { sequence: number } | null;
+    this.histories.push({ action, recovery: input.Recovery, pin });
+    if (!pin && input.FirstOpen !== true) throw new Error('Pass the vault head this device saw last, or FirstOpen if it never opened the vault');
+    if (pin && pin.sequence > recs.length) throw new Error('The vault log is older than one this device has seen: it was rolled back or forked');
+    return recs;
+  }
+
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
       case 'lock': this.locked = true; this.active = undefined; this.handles.clear(); return null;
@@ -92,8 +104,8 @@ export class FakeVault {
       case 'recoveryRestore': return toBase64(enc.encode('restored-sealed'));
       case 'closeVault': this.active = undefined; return null;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
-      case 'verifyHistory': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
-      case 'openVault': { const recs = (input.Records as Rec[]); this.histories.push({ action, recovery: input.Recovery }); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
+      case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
+      case 'openVault': { const recs = this.pinned(action, input); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
       // As the adapter: only a checkpoint of the head that was verified and opened.
       case 'refreshCheckpoint': if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
       case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
@@ -215,6 +227,7 @@ export class FakeVault {
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
       if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false }); }
+      if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }
       if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {
         const manifest = header('KyDrive-Vault-Revision'), sid = crypto.randomUUID();

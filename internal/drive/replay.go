@@ -16,6 +16,11 @@ import (
 // a member replays the records it lost.
 const vaultRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN restored BIGINT NOT NULL DEFAULT 0;`
 
+// Schema 48 (vault witness rollback spec): the newest witness restore time (Checkpoint.RestoredMS)
+// a checkpoint for this vault carried while the vault was not restored. A capsule restore keeps
+// the capsule's value, so a witness restored since then shows as newer.
+const vaultWitnessRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN witness_restored BIGINT NOT NULL DEFAULT 0;`
+
 // vaultWritable refuses a write to a restored vault.
 func vaultWritable(ctx context.Context, q queryer, org, id string) error {
 	_, err := vaultRestored(ctx, q, org, id)
@@ -43,6 +48,10 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 // the key that state pins. A rekey needs stored or supplied recovery authority. The caller
 // must be a member in a batch state or the checkpoint's terminal record. A checkpoint issued
 // after the restore bounds the batch: at the witness's sequence it must be the witness's head.
+// A checkpoint from a witness restored since the vault's capsule state (Checkpoint.RestoredMS)
+// bounds nothing: that witness may have lost newer heads too, so only a manager may stage
+// records or confirm a head, and only a manager's ConfirmHead installs that exact head,
+// discarding any staged records above it; the installed log must contain the witness's head.
 func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Replay, witness *hybridsig.PublicKey, clock func() time.Time) (vault.Head, bool, error) {
 	var head vault.Head
 	var still bool
@@ -67,13 +76,19 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		if err != nil {
 			return err
 		}
-		var restored, tip int64
-		if err := tx.QueryRowContext(ctx, `SELECT v.restored,(SELECT MAX(r.sequence) FROM drive_vault_records r WHERE r.org_id=v.org_id AND r.vault_id=v.id) FROM drive_vaults v WHERE v.org_id=? AND v.id=?`, org, id).Scan(&restored, &tip); err != nil {
+		var restored, witnessRestored, tip int64
+		if err := tx.QueryRowContext(ctx, `SELECT v.restored,v.witness_restored,(SELECT MAX(r.sequence) FROM drive_vault_records r WHERE r.org_id=v.org_id AND r.vault_id=v.id) FROM drive_vaults v WHERE v.org_id=? AND v.id=?`, org, id).Scan(&restored, &witnessRestored, &tip); err != nil {
 			return err
 		}
 		from := tip + 1
-		if len(in.Records) > 0 {
+		switch {
+		case len(in.Records) > 0:
 			from = in.Records[0].Sequence
+		case in.ConfirmHead != nil:
+			if in.ConfirmHead.Log != current.Log || in.ConfirmHead.Sequence < current.Sequence || in.ConfirmHead.Sequence > tip {
+				return vault.ErrConflict
+			}
+			from = in.ConfirmHead.Sequence + 1
 		}
 		if from <= current.Sequence || from > tip+1 {
 			return vault.ErrConflict // the restored records are never rewritten
@@ -148,8 +163,15 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		end := vault.Head{Log: current.Log, Sequence: before.Sequence, Hash: before.Link().Hash()}
 		// A checkpoint from before the restore cannot say which head is newest now.
 		cp := in.Checkpoint
-		if cp.IssuedMS <= restored || vault.VerifyCheckpoint(witness, cp, cp.Head, clock()) != nil || cp.Head.Log != end.Log ||
-			end.Sequence > cp.Head.Sequence || end.Sequence == cp.Head.Sequence && end != cp.Head {
+		if cp.IssuedMS <= restored || vault.VerifyCheckpoint(witness, cp, cp.Head, clock()) != nil || cp.Head.Log != end.Log {
+			return vault.ErrConflict
+		}
+		// The witness lost heads since the capsule (coordinated restore, T5 in the spec).
+		lost := cp.RestoredMS > witnessRestored
+		if !lost && (end.Sequence > cp.Head.Sequence || end.Sequence == cp.Head.Sequence && end != cp.Head) {
+			return vault.ErrConflict
+		}
+		if in.ConfirmHead != nil && *in.ConfirmHead != end {
 			return vault.ErrConflict
 		}
 		if terminal := in.Membership; terminal != nil {
@@ -163,6 +185,35 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			}
 		}
 		still = end != cp.Head
+		if lost {
+			still = in.ConfirmHead == nil
+			if !still || len(in.Records) > 0 {
+				state := before.State
+				if still && end.Sequence <= cp.Head.Sequence && in.Membership != nil {
+					state = in.Membership.State
+				}
+				if m, _ := state.Member(user); m.Role != vault.Manager {
+					return vault.ErrDenied // only a manager stages or confirms after a lossy witness restore
+				}
+			}
+			if !still {
+				// The log installed must hold the witness's head, or the witness never names it.
+				if end.Sequence < cp.Head.Sequence {
+					return vault.ErrConflict
+				}
+				var at vault.Record
+				if cp.Head.Sequence < from {
+					if at, err = vaultRecordAt(ctx, tx, org, id, cp.Head.Sequence); err != nil {
+						return err
+					}
+				} else {
+					at = in.Records[cp.Head.Sequence-from]
+				}
+				if at.Link().Hash() != cp.Head.Hash {
+					return vault.ErrConflict
+				}
+			}
+		}
 		if still && len(in.Records) == 0 {
 			return vault.ErrConflict // nothing to stage, and not the witness's head
 		}
@@ -189,7 +240,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		}
 		head = current
 		if !still {
-			result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=?,restored=0 WHERE org_id=? AND id=? AND sequence=? AND hash=? AND restored=?`, end.Sequence, end.Hash, org, id, current.Sequence, current.Hash, restored)
+			result, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=?,restored=0,witness_restored=? WHERE org_id=? AND id=? AND sequence=? AND hash=? AND restored=?`, end.Sequence, end.Hash, max(witnessRestored, cp.RestoredMS), org, id, current.Sequence, current.Hash, restored)
 			if err != nil {
 				return err
 			}
@@ -204,6 +255,21 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 		return event(WithOrg(ctx, org), tx, user, "vault.replay", id)
 	})
 	return head, still, err
+}
+
+// noteWitnessRestore keeps the newest witness restore time a verified checkpoint for a vault
+// that is not restored carried (schema 48).
+func noteWitnessRestore(ctx context.Context, q queryer, org, id string, cp vault.Checkpoint) error {
+	if cp.RestoredMS == 0 {
+		return nil
+	}
+	var one int
+	err := q.QueryRowContext(ctx, `UPDATE drive_vaults SET witness_restored=? WHERE org_id=? AND id=? AND restored=0 AND witness_restored<? RETURNING 1`,
+		cp.RestoredMS, org, id, cp.RestoredMS).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 // vaultRecordAt is the vault's record with that sequence.

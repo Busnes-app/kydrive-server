@@ -239,9 +239,15 @@ account or recovery state.
 
 A publisher can withhold receipts or submit unusable hashes to the witness. This can interrupt
 service. A trusted client must verify the signed log against pinned member keys before it
-relies on a checkpoint. A witness restore to an older head can undercut freshness for a
-device without the newer pinned head. The operator must preserve the latest witnessed
-state independently. Signed revision manifests bind the ciphertext digest and file revision
+relies on a checkpoint. The witness refuses to start on a database older than its marker,
+kept on its own volume outside the database and its backups, until the operator accepts the
+restore; the marker never goes down, and a restore that may have lost heads stamps every later
+checkpoint, after which KyDrive reopens a vault it restored too only on a manager's
+confirmation. Devices pin the newest head they verified and refuse a shorter or forked log.
+Every member device that did not open the vault after a revocation, not only a new device,
+accepts KyDrive and the witness rolling back together, and the web vault, whose code KyDrive
+serves, cannot defend against KyDrive at all. Native pin adoption and tree (file) rollback are
+open release gates (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`). Signed revision manifests bind the ciphertext digest and file revision
 to the exact vault head. A signed binding reserves fresh rooms and wraps each capability
 to its member and reserves the exact encrypted blob IDs. The staging gateway verifies
 the active binding and device before each WebSocket frame and blob request. Its fixed

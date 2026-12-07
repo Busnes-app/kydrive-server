@@ -9,6 +9,18 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 - Witness checkpoints bind the exact log ID, sequence, hash and issue time. A delayed response
   must not renew a superseded head. The witness signs only extensions or the exact current head.
 - The witness receives opaque hashes and keeps its own durable state and distinct signing key.
+- Every head change bumps `witness_counter` in the same transaction. No checkpoint is answered
+  (`Advance`, retries included, or `Current`) until the marker file outside the database holds
+  the database's counter. `OpenWitness` refuses a database
+  behind the marker, without a marker or without the counter; only `RestoreWitness` accepts
+  one, and `InitializeWitness` refuses an existing marker.
+- `RestoreWitness` validates the marker before touching the database in one transaction, never
+  lowers the marker (`max(counter, marker) + 1` to both) and stamps `restored_ms` when heads
+  may have been lost, keeping the highest `restored_ms` in the marker too so a second restore
+  on a lagging clock never moves it back. `InitializeRestoredWitness` initializes a replacement
+  witness with a non-zero `restored_ms` for key rotation alongside a capsule restore.
+  `Checkpoint.RestoredMS` is signed and omitted when 0, so an unrestored witness signs the
+  bytes it always did.
 - Accept only age `mlkem768x25519` hybrid recipients (`ValidRecipient`). Post-quantum marketing
   claims rest on it (`docs/superpowers/specs/2026-11-28-kydrive-pq-status.md`).
 - Browser WebAssembly builds the wire verification code. The SQLite witness is native-only.
@@ -32,6 +44,7 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 - `Replay` carries at most 256 records in 1 MiB of signed JSON. Optional `membership`
   carries the checkpoint's terminal record. Optional `recovery` maps each replayed rekey's
   sequence to its public recovery records from the old pin through the replacement pin.
+  Optional `confirm_head` names the exact head a manager confirms after a lossy witness restore.
 
 ## Verification
 Run `go test -race ./internal/vault` and `go test -race ./internal/api -run TestVault`.

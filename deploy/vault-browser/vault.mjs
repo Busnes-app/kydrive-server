@@ -128,6 +128,20 @@ async function start() {
     return uuidPattern.test(stored ?? '') ? { vault: stored, owner: wasm('identity') } : JSON.parse(stored);
   };
   const recordsPath = id => '/api/vaults/' + id + '/records';
+  // headPin is the newest head this browser verified for a vault (one key per vault, so tabs
+  // never overwrite each other's); the WebAssembly refuses a shorter or forked log. Damaged
+  // state fails closed rather than reading as a first open.
+  const headKey = id => storage + ':head:' + user + ':' + id;
+  const headPin = id => {
+    const stored = localStorage.getItem(headKey(id));
+    if (stored === null) return { Pin: null, FirstOpen: true };
+    let head;
+    try { head = JSON.parse(stored); } catch { head = undefined; }
+    if (typeof head?.log !== 'string' || !Number.isSafeInteger(head.sequence) || typeof head.hash !== 'string') {
+      throw new Error('This browser\'s saved vault head is damaged; do not use this vault here and tell its manager');
+    }
+    return { Pin: head, FirstOpen: false };
+  };
   async function openVault(invite) {
     closeEditor();
     active = undefined;
@@ -156,7 +170,7 @@ async function start() {
     const members = new Set(records.flatMap(record => record.state.members.map(member => member.user)));
     const keys = Object.fromEntries(await Promise.all([...members].map(async id => [id, await keyFor(id)])));
     const input = { Invite: invite, Records: records, Keys: keys, WitnessKey: config.witnessKey };
-    const head = wasm('verifyHistory', input);
+    const head = wasm('verifyHistory', { ...input, ...headPin(invite.vault) });
     if (head.log !== page.head.log || head.hash !== page.head.hash || head.sequence !== page.head.sequence) {
       throw new Error('The returned vault head does not match the verified records');
     }
@@ -172,7 +186,10 @@ async function start() {
       }
     }
     const checkpoint = await (await checked(await request(log))).json();
-    const state = wasm('openVault', { ...input, Checkpoint: checkpoint });
+    // Read the pin again: another tab may have opened a newer head while this one waited.
+    // Re-read before saving too, so a concurrent tab's newer pin is never lowered.
+    const state = wasm('openVault', { ...input, ...headPin(invite.vault), Checkpoint: checkpoint });
+    if ((headPin(invite.vault).Pin?.sequence ?? 0) <= head.sequence) localStorage.setItem(headKey(invite.vault), JSON.stringify(head));
     try {
       await checked(await api('POST', '/api/vaults/' + invite.vault + '/check', { checkpoint, edit: false }));
     } catch (error) {

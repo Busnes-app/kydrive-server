@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,7 +35,10 @@ func run(args []string) error {
 	publisher := flags.String("publisher-key", "", "base64 KyDrive receipt verification key")
 	cert := flags.String("tls-cert", "", "TLS certificate chain file")
 	tlsKey := flags.String("tls-key", "", "TLS private key file")
+	marker := flags.String("marker-file", "", "rollback marker file, outside -state-dir and its backups")
 	initialize := flags.Bool("initialize", false, "initialize a new witness database and exit")
+	restored := flags.Bool("restored", false, "with -initialize, mark the new witness as replacing one that may have lost heads")
+	restore := flags.Bool("restore", false, "accept the database after a restore or upgrade, set the marker and exit")
 	generate := flags.Bool("generate-key", false, "create a new signing seed file and print its public key")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -48,10 +52,31 @@ func run(args []string) error {
 		}
 		return generateKey(*keyPath)
 	}
-	if *state == "" || *publisher == "" {
-		return errors.New("-state-dir and -publisher-key are required")
+	if *state == "" || *publisher == "" || *marker == "" {
+		return errors.New("-state-dir, -publisher-key and -marker-file are required")
 	}
-	if !*initialize && (*cert == "" || *tlsKey == "") {
+	if *initialize && *restore {
+		return errors.New("initialize and restore are separate operations")
+	}
+	if *restored && !*initialize {
+		return errors.New("-restored is only valid with -initialize")
+	}
+	// A marker copied or backed up with the database would agree with an old copy.
+	stateDir, err := filepath.EvalSymlinks(*state)
+	if err != nil {
+		return err
+	}
+	markerDir, err := filepath.EvalSymlinks(filepath.Dir(*marker))
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(stateDir, markerDir); err != nil || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("-marker-file must be outside -state-dir")
+	}
+	if vault.SameFilesystem(stateDir, markerDir) {
+		log.Print("warning: -marker-file is on the same filesystem as -state-dir. A snapshot or restore of that volume or disk takes both back together and defeats the marker; keep the marker on a separate persistent volume that the state's snapshots and backups exclude (docs/VAULT-INTEGRATION.md)")
+	}
+	if !*initialize && !*restore && (*cert == "" || *tlsKey == "") {
 		return errors.New("serving requires -tls-cert and -tls-key")
 	}
 	info, err := os.Lstat(*state)
@@ -73,13 +98,41 @@ func run(args []string) error {
 	defer stop()
 	dbPath := filepath.Join(*state, "witness.db")
 	if *initialize {
-		witness, err := vault.InitializeWitness(ctx, dbPath, key, pub)
+		var witness *vault.Witness
+		if *restored {
+			witness, err = vault.InitializeRestoredWitness(ctx, dbPath, *marker, key, pub)
+		} else {
+			witness, err = vault.InitializeWitness(ctx, dbPath, *marker, key, pub)
+		}
 		if err != nil {
 			return err
 		}
+		if *restored {
+			log.Print("witness initialize: marked as restored (lossy). Checkpoints now carry the restore time: a vault KyDrive restored too reopens only when a manager confirms its head (docs/VAULT-INTEGRATION.md).")
+		}
 		return witness.Close()
 	}
-	witness, err := vault.OpenWitness(ctx, dbPath, key, pub)
+	if *restore {
+		r, err := vault.RestoreWitness(ctx, dbPath, *marker, key, pub)
+		if err != nil {
+			return err
+		}
+		switch {
+		case r.Replaced > r.Counter:
+			log.Printf("witness restore: %d head changes lost; marker set to %d.", r.Replaced-r.Counter, r.Marker)
+		case r.Lossy && r.Replaced < 0:
+			log.Printf("witness restore: no previous marker, so the loss is unknown; marker set to %d.", r.Marker)
+		case r.Lossy:
+			log.Printf("witness restore: database restore stamp is behind the marker, so the loss is unknown; marker set to %d.", r.Marker)
+		default:
+			log.Printf("witness restore: nothing lost; marker set to %d", r.Marker)
+		}
+		if r.Lossy {
+			log.Print("Checkpoints now carry the restore time: devices forward the receipts KyDrive still holds, and a vault KyDrive restored too reopens only when a manager confirms its head (docs/VAULT-INTEGRATION.md).")
+		}
+		return nil
+	}
+	witness, err := vault.OpenWitness(ctx, dbPath, *marker, key, pub)
 	if err != nil {
 		return err
 	}

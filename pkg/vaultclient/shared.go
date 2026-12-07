@@ -39,6 +39,12 @@ type HistoryInput struct {
 	// Older records may pin a chain's earlier keys, and a rekey verifies only when its target's
 	// chain replaces the pinned key with the new one.
 	Recovery map[string][]RecoveryRecord
+	// Pin is the newest head this device verified for the vault before (Session.Head), kept
+	// on the device. A history that does not contain it is a rollback or a fork, whatever
+	// fresh checkpoint a witness signs for it, so it is refused. A nil Pin needs FirstOpen:
+	// a device that has never opened the vault cannot tell an old head from the newest.
+	Pin       *vault.Head
+	FirstOpen bool
 }
 
 // key returns the user's key, current or from their recovery chain, with this fingerprint.
@@ -77,6 +83,13 @@ type verifiedHistory struct {
 	records  []vault.Record
 	keys     map[string]MemberKey       // by fingerprint, each pinned by a verified record
 	recovery map[int64][]RecoveryRecord // by rekey sequence
+}
+
+// holds reports whether h is one of the history's heads: same log, and the record at its
+// sequence hashes to it.
+func (v verifiedHistory) holds(h vault.Head) bool {
+	return h.Log == v.head.Log && h.Sequence >= 1 && h.Sequence <= v.head.Sequence &&
+		v.records[h.Sequence-1].Link().Hash() == h.Hash
 }
 
 type openVault struct {
@@ -145,7 +158,16 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		before = record
 	}
 	current := in.Records[len(in.Records)-1]
-	return verifiedHistory{vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}, in.Records, pinned, proofs}, nil
+	head := vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}
+	verified := verifiedHistory{head, in.Records, pinned, proofs}
+	if in.Pin == nil && !in.FirstOpen {
+		return verifiedHistory{}, errors.New("Pass the vault head this device saw last, or FirstOpen if it never opened the vault")
+	}
+	floor, seen := b.floor[in.Invite.Vault]
+	if in.Pin != nil && !verified.holds(*in.Pin) || seen && !verified.holds(floor) {
+		return verifiedHistory{}, errors.New("The vault log is older than one this device has seen: it was rolled back or forked")
+	}
+	return verified, nil
 }
 
 func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
@@ -175,6 +197,10 @@ func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
 		return vault.State{}, errors.New("The vault name-index key did not verify")
 	}
 	b.active = &openVault{verified, key, index, in.Checkpoint, witness}
+	if b.floor == nil {
+		b.floor = map[string]vault.Head{}
+	}
+	b.floor[in.Invite.Vault] = verified.head
 	return state, nil
 }
 

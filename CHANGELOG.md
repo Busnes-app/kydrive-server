@@ -4,6 +4,21 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The vault witness refuses a rolled-back database, and devices refuse a rolled-back
+  vault.** `vault-witness` now requires `-marker-file` (outside `-state-dir` and its backups)
+  and refuses to start on a database older than the marker, or without one, until the
+  operator runs `-restore`. Upgrade an existing witness by running its flags with `-restore`
+  once. `pkg/vaultclient` takes `HistoryInput.Pin` (from `Session.Head`) and refuses a history
+  shorter than, or forked from, it; a nil pin now needs `FirstOpen: true`, and a `Session`
+  never reopens a vault below the head it opened. The web vault and the separate-origin
+  browser vault keep one pin per vault. The marker's directory must be owner-only, one
+  process holds it locked, and it belongs on a separate volume (a warning when it shares the
+  state's filesystem). A `-restore` that may have lost heads stamps checkpoints
+  (`restored_ms`, also kept monotonic in the marker); `-initialize -restored` stamps a
+  replacement witness when key rotation coincides with a capsule restore. After a capsule
+  restore KyDrive then lets only a manager stage past the witness's head or reopen the vault
+  with `confirm_head` (`Session.ConfirmReplay`, drive schema 48). The restore procedure is in
+  `docs/VAULT-INTEGRATION.md` ("Witness rollback and restore").
 - **The Krotri operator line is now "Krotri, built on Ky Technologies."** (ky-ui 0.19.1; Krotri is a registered
   D/B/A). The Krotri build's sign-in and About line no longer names busnes.app LLC; the Ky
   build keeps "Built on Ky Technologies.".

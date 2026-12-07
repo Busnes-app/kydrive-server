@@ -96,6 +96,7 @@ type Session struct {
 	member    *age.HybridIdentity
 	signing   *hybridsig.PrivateKey
 	active    *openVault
+	floor     map[string]vault.Head // per vault, the newest head this Session opened
 }
 
 func NewSession(user, org string, identity *Identity) (*Session, error) {
@@ -121,6 +122,15 @@ func (b *Session) RefreshCheckpoint(checkpoint Checkpoint) error {
 	}
 	b.active.checkpoint = checkpoint
 	return nil
+}
+
+// Head is the open vault's verified head. Store it on the device after each open and pass it
+// back as HistoryInput.Pin.
+func (b *Session) Head() (Head, bool) {
+	if b.active == nil {
+		return Head{}, false
+	}
+	return b.active.head, true
 }
 
 func (b *Session) Close() { b.active = nil }

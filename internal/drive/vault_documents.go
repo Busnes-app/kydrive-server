@@ -68,6 +68,9 @@ func vaultDocumentSigner(ctx context.Context, q queryer, user string, doc vault.
 	if doc.Generation != record.State.Generation || doc.Head != head || vault.VerifyCheckpoint(witness, cp, head, clock()) != nil {
 		return nil, vault.ErrConflict
 	}
+	if err := noteWitnessRestore(ctx, q, record.Org, doc.Vault, cp); err != nil {
+		return nil, err
+	}
 	key, err := vaultUserKey(ctx, q, record.Org, user)
 	if err != nil {
 		return nil, err

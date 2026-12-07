@@ -44,9 +44,14 @@ type Head struct {
 }
 
 type Checkpoint struct {
-	Head      Head   `json:"head"`
-	IssuedMS  int64  `json:"issued_ms"`
-	Signature []byte `json:"signature"`
+	Head     Head  `json:"head"`
+	IssuedMS int64 `json:"issued_ms"`
+	// RestoredMS is when the witness last took back a database that lost heads it had signed
+	// (Unix ms, 0 if never). Its head may then be older than one it signed before; KyDrive
+	// replays only with a manager's confirmation (drive.ReplayVault). Omitted when 0, so
+	// checkpoints of a witness never restored sign the same bytes as before.
+	RestoredMS int64  `json:"restored_ms,omitempty"`
+	Signature  []byte `json:"signature"`
 }
 
 func Digest(data []byte) string {
@@ -104,9 +109,10 @@ func (r Receipt) verify(key *hybridsig.PublicKey) error {
 
 func (c Checkpoint) message() []byte {
 	data, _ := json.Marshal(struct {
-		Head     Head  `json:"head"`
-		IssuedMS int64 `json:"issued_ms"`
-	}{c.Head, c.IssuedMS})
+		Head       Head  `json:"head"`
+		IssuedMS   int64 `json:"issued_ms"`
+		RestoredMS int64 `json:"restored_ms,omitempty"`
+	}{c.Head, c.IssuedMS, c.RestoredMS})
 	return data
 }
 
@@ -114,7 +120,7 @@ func (c Checkpoint) message() []byte {
 func VerifyCheckpoint(key *hybridsig.PublicKey, c Checkpoint, want Head, now time.Time) error {
 	age := now.Sub(time.UnixMilli(c.IssuedMS))
 	if key == nil || c.Head != want || !validDigest(want.Log) || !validDigest(want.Hash) ||
-		want.Sequence < 1 || c.IssuedMS <= 0 || age < 0 || age >= MaxCheckpointAge ||
+		want.Sequence < 1 || c.IssuedMS <= 0 || c.RestoredMS < 0 || age < 0 || age >= MaxCheckpointAge ||
 		key.Verify(checkpointDomain, c.message(), c.Signature) != nil {
 		return ErrInvalid
 	}

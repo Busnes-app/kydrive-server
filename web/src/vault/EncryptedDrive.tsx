@@ -272,7 +272,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     <p className="alert alert-error">{pin.message}</p>
     {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.forgetPin('key', pin.id); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
   </section>
-    : phase === 'loading' || phase === 'opening' ? <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>
+    : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)
     : phase === 'needs-manager' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Encryption is not set up yet</h3><p>A manager of this workspace must open it once to turn on end-to-end encryption. Then its files open here.</p></div>
     : phase === 'link' ? keyPanel('Set up encryption on this browser', <>
       <p>Files in this workspace are end-to-end encrypted: this browser seals and opens them, and the server never sees their names or contents. First link this browser to your account and protect its key with a passphrase.</p>

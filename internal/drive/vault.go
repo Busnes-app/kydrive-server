@@ -279,13 +279,13 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 // exact head. A newer committed head immediately invalidates a cached checkpoint.
 func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.Checkpoint, key *hybridsig.PublicKey, edit bool, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		_, head, err := vaultDocumentScope(ctx, tx, user, id, edit)
+		record, head, err := vaultDocumentScope(ctx, tx, user, id, edit)
 		if err != nil {
 			return err
 		}
 		if vault.VerifyCheckpoint(key, cp, head, clock()) != nil {
 			return vault.ErrConflict
 		}
-		return nil
+		return noteWitnessRestore(ctx, tx, record.Org, id, cp)
 	})
 }

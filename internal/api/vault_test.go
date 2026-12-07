@@ -46,8 +46,8 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 		t.Fatalf("unconfigured vault routes returned %d", inactiveRoutes.Code)
 	}
 	publisher, witnessKey := hybrid(), hybrid()
-	witnessPath := filepath.Join(t.TempDir(), "witness.db")
-	witness, err := vault.InitializeWitness(t.Context(), witnessPath, witnessKey, publisher.Public())
+	witnessPath, markerPath := filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t)
+	witness, err := vault.InitializeWitness(t.Context(), witnessPath, markerPath, witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	if err := witness.Close(); err != nil {
 		t.Fatal(err)
 	}
-	witness, err = vault.OpenWitness(t.Context(), witnessPath, witnessKey, publisher.Public())
+	witness, err = vault.OpenWitness(t.Context(), witnessPath, markerPath, witnessKey, publisher.Public())
 	if err != nil {
 		t.Fatal(err)
 	}

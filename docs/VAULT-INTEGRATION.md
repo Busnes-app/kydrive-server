@@ -8,8 +8,10 @@ bind a CryptPad editing session to a signed vault head.
 
 Install the command with `go install ./cmd/vault-witness` or build the local image with
 `docker build --target vault-witness -t kydrive-vault-witness:local .`. The witness image
-runs as UID and GID 1000. For a container, mount owner-only durable state read-write and
-mount the signing and TLS files read-only. Listen on `0.0.0.0:9443` inside the container.
+runs as UID and GID 1000. For a container, mount owner-only durable state read-write, the
+marker's directory as a second persistent volume (never the container's own layer, which a
+recreate loses), and the signing and TLS files read-only. Listen on `0.0.0.0:9443` inside the
+container.
 Run the witness under a separate account with a private key file and a TLS certificate. The
 witness signing key, accounts and storage should be independent of the KyDrive deployment.
 
@@ -27,18 +29,97 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   is off.
 - Leave `KYDRIVE_KEY_STEWARD` unset or `off`. Any other value refuses startup: the Enterprise
   Key Steward is not built.
-- Run the witness once with `-initialize -state-dir /private/state -key-file
-  /private/witness.key -publisher-key <publisher-public-key>`. Keep the database on durable
-  storage.
+- Run the witness once with `-initialize -state-dir /private/state -marker-file
+  /private/marker/witness.marker -key-file /private/witness.key -publisher-key
+  <publisher-public-key>`. Keep the database on durable storage. The marker file must be
+  outside `-state-dir` (the witness refuses otherwise), in an owner-only (`0700`) directory
+  that is not a symbolic link, and outside every backup. Only one witness process may use a
+  marker: it holds the directory locked.
+- Put the marker on a different volume or disk from the state, one that state snapshots and
+  backups never include. A VM, disk or volume snapshot restore that takes the marker back with
+  the database defeats it: the witness then starts on the older database silently, and only
+  device pins catch the rollback. The witness logs a warning at startup when the two share a
+  filesystem.
 - Serve with the same flags, replacing `-initialize` with `-listen <address> -tls-cert <chain>
   -tls-key <key>`. The listener requires TLS 1.3. The default bind is loopback. The witness
   accepts only the stored publisher and witness identities after initialization.
+- A witness initialized before the marker existed refuses to start until it is upgraded once:
+  stop it, run the same flags with `-restore` instead of `-listen …`, then serve.
 
-Retain the publisher key separately from the KyDrive database backup. Preserve the latest
-witness database and signing key independently. Starting with an older witness database and
-the same signing key can let a device with no newer checkpoint accept an old head. Witness
-state rollback detection and coordinated restore are release gates. Keep both machines and
+Retain the publisher key separately from the KyDrive database backup. Keep both machines and
 the trusted clients on synchronized clocks.
+
+### Witness rollback and restore
+
+Every head change bumps a counter in the witness database and then in the marker file, before
+the checkpoint is answered. The witness refuses to start on a database behind its marker, or
+with no marker, so a backup can never be served silently. `-restore` moves both past the
+higher of the two, so the marker never goes down. A restore that may have lost heads (the
+database is behind the marker, or a database with a counter has no marker) stamps every later
+checkpoint with the restore's time (`restored_ms`, signed), and records the highest stamp in
+the marker too so a later restore never moves it backwards; KyDrive then lets only a manager
+reopen a vault it restored too (below). A replacement witness initialized during key rotation
+alongside a KyDrive capsule restore uses `-initialize -restored` so its checkpoints carry a
+non-zero `restored_ms` from the start. Devices keep the newest head they
+verified per vault (`HistoryInput.Pin`, `Session.Head` in `pkg/vaultclient`; the web vault and
+the separate-origin browser vault keep one per vault in the browser) and refuse a shorter or
+forked log, whatever checkpoint a witness signs. A `Session` also never reopens a vault below
+the head it opened, and a history without a pin is refused unless the caller sets `FirstOpen`
+(a device that has never opened the vault). Native apps (kydrive-desktop) are protected only
+once they adopt this `pkg/vaultclient` and store the pin; until then this stays a release gate
+for them. The witness only ever holds heads KyDrive committed and signed receipts for,
+so an intact KyDrive still holds every head a restored witness lost, and any device that
+opens the vault forwards them. The threats, the alternatives and the residual (a device that
+never saw the newer head cannot detect KyDrive and the witness rolling back together) are in
+[the rollback design](superpowers/specs/2026-12-06-vault-witness-rollback.md).
+
+**Open release gate: tree and file rollback.** The witness and the pins cover the membership
+log only. The encrypted tree (`TreeHead`, "Encrypted tree" below) is checked as a signed chain
+but not pinned or witnessed: a KyDrive that serves an older tree feed, within one membership
+generation, makes every device show older files as current. Pinning the tree head on devices
+alone would lock every device out of every vault after an honest capsule restore, which
+legitimately loses files uploaded after the snapshot and has no tree replay. The proposed
+design is in the rollback spec ("Open release gate: tree rollback"). It is not built.
+
+Keep apart: the witness signing key (offline escrow), the database backups, and the marker
+(on the witness host, outside the state directory and the backups). Run each step as the
+witness account.
+
+1. **Database lost or damaged, host and marker intact.** Stop the witness and leave the
+   marker alone. Delete any `witness.db-journal`, `-wal` or `-shm` file left in the state
+   directory (they belong to the lost database), then put the newest backup at
+   `<state-dir>/witness.db`, owner-only. Start it: it refuses and says how many head changes
+   the backup lacks. Do not restore KyDrive. Run the
+   serving flags with `-restore` instead of `-listen …`: it prints the loss, sets the marker
+   and exits. Serve. Vaults that changed in the lost window refuse writes (409) until a
+   member's device opens them and forwards the receipts; a device that saw a lost head refuses
+   the older one.
+2. **Witness host lost.** Verify clock synchronization (NTP) on the replacement host first.
+   Rebuild it with the same key, the newest backup and a new, empty marker directory. It refuses
+   to start (no marker); run `-restore`, then serve, as in 1. The refusal no longer measures the
+   loss, so this step relies on the operator knowing the database is a backup, and the restore
+   stamps checkpoints as lossy. If the witness key may have left the host, rotate instead:
+   generate a new key, and `-initialize` a new database with a new `-marker-file` path in a new,
+   empty owner-only directory (`-initialize` refuses an existing marker). **If KyDrive is also
+   being restored from a capsule (step 3), pass `-initialize -restored`** so the replacement
+   witness stamps its checkpoints (`restored_ms`) from the start; without `-restored`, an empty
+   replacement has `restored_ms = 0` and would let a removed member reopen a restored vault at
+   the old head. Set `KYDRIVE_VAULT_WITNESS_KEY` and ship the key to native apps through their
+   signed configuration; devices forward every receipt again.
+3. **KyDrive restored too.** Do 1 or 2 first and leave the witness running, then restore
+   KyDrive ([RESTORE.md](RESTORE.md)). If step 2 rotated the witness key, `-initialize -restored`
+   is required so the replacement witness stamps its checkpoints. A restore in 1 or 2 that lost
+   heads (or `-initialize -restored`) stamped its checkpoints, and a vault whose capsule state
+   predates that stamp is not reopened by the witness's head: only a manager may stage records,
+   and a manager's device confirms the exact head it holds
+   (`confirm_head`, `Session.ConfirmReplay`, "After a capsule restore" below). Records both
+   copies lost exist only on devices: a device that saw them refuses the restored log, and a
+   manager's native device that holds them replays and confirms them, past the witness's head;
+   KyDrive then serves their receipts again and devices forward them to the witness.
+
+Never copy an older database over a running witness, delete or edit the marker to make it
+start, run `-initialize` to replace a database (it refuses while the marker exists), or back
+up the marker with the database.
 
 ## Device protocol
 
@@ -82,6 +163,24 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
   the vault, and the removal applies once the true log is installed. An empty replay clears
   the mark only when the staged tip is the witness's head. The normal commit's target-key
   checks do not apply.
+- A checkpoint stamped with a witness restore newer than any the vault's own state recorded
+  (`restored_ms`; KyDrive keeps the newest stamp each vault saw while not restored) means the
+  witness may have lost heads together with KyDrive: its head cannot say which is newest. Then
+  only a manager may stage records at all (403 otherwise), and the mark clears
+  only when a manager sends `confirm_head` naming the exact head to install (which must contain
+  the witness's head). With records, the batch's end must equal `confirm_head`; with an empty
+  batch, `confirm_head` must name a record between the restored head and the staged tip where
+  the caller is a manager, and staged records above `confirm_head` are discarded.
+  `Session.ConfirmReplay(history, serverHead)` builds the batches from the device's own
+  records and the stamped checkpoint, sizing the final batch with `confirm_head` included (and
+  splitting an oversized single final record into a staging batch plus an empty confirming
+  batch). Because the witness never signed records past its checkpoint, a multi-batch
+  `ConfirmReplay` requires the caller to be a manager for every batch (at the checkpoint's
+  record when absent from an earlier batch, or at the batch end); a manager added or promoted
+  only in a later batch is refused early by `ConfirmReplay`, and an earlier
+  manager must confirm the vault. A member who is not a manager gets 403 for `confirm_head` or
+  staging records. A manager removed in the lost window can still confirm the
+  restored head; members' devices that saw the removal refuse that log (pins).
 - If no device holds the later records, the vault stays read-only: there is no re-baseline.
   Keep the public recovery segments alongside retained vault history so that rekeys can
   be verified after target erasure. Replay uses those segments solely to validate history.
@@ -481,8 +580,10 @@ publishing its encrypted room state, restart that document in a fresh binding wi
 new witnessed head. Staging uses disposable data and profiles.
 
 Production qualification still needs the client recovery flow (the server side is
-`TestVaultRecoveryKeyReplacement`) and coordinated recovery of KyDrive,
-CryptPad history and witness state. Peak-load memory up to 20 open documents or 20 editors was
+`TestVaultRecoveryKeyReplacement`) and coordinated recovery of KyDrive and CryptPad history.
+Witness restore follows "Witness rollback and restore" above
+(`TestWitnessRefusesRollback`, `TestWitnessCommandRestore`, `TestPinRefusesRolledBackWitness`,
+`TestPinAcceptsHonestWitnessRestore`). Peak-load memory up to 20 open documents or 20 editors was
 measured on one host; see the [cost measurements](superpowers/specs/2026-11-29-cryptpad-cost-measurements.md),
 which also show the relay-check limit closing sockets above about 5 continuous typists per
 gateway document. The adapter serves pinned assets in the local fixture. A remote
