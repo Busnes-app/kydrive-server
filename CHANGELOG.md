@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Every signed-in page ends with the legal footer.** `LegalFooter` renders the ky-ui
+  `.ky-legal-footer` (Krotri builds: EULA and Privacy Policy links; every build: the operator
+  line) as the last child of `.ky-content`, at the bottom of the main column when the page is
+  short and after the content when it is long. The sidebar keeps the full height.
+
 - **The vault witness refuses a rolled-back database, and devices refuse a rolled-back
   vault.** `vault-witness` now requires `-marker-file` (outside `-state-dir` and its backups)
   and refuses to start on a database older than the marker, or without one, until the

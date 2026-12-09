@@ -126,6 +126,11 @@ describe('AppHeader licence footer', () => {
     user={{ display_name: 'Ada', username: 'ada', role: 'user' }} onLogout={() => {}} workspaces={[]}
     selectedWorkspace="" onWorkspaceSelect={() => {}} version={version} />);
 
+  it('ends the main column with the legal footer', () => {
+    const { container } = header();
+    expect(container.querySelector('.ky-app > .ky-content > .ky-legal-footer:last-child')).not.toBeNull();
+  });
+
   it('opens the MIT licence with the server version', () => {
     header('1.2.3');
     // The sidebar foot and, on phones, the end of the page carry the same licence line.
