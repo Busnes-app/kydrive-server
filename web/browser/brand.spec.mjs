@@ -22,6 +22,21 @@ test('brand: sign-in names, brand line and default theme', async ({ page }, test
   await shot(page, testInfo, 'sign-in');
 });
 
+test('brand: the signed-in shell ends its main column with the legal footer', async ({ page }, testInfo) => {
+  await page.goto('/');
+  expect((await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
+  await page.goto('/');
+  const footer = page.locator('.ky-content > .ky-legal-footer:last-child');
+  await expect(footer.locator('.ky-legal-line')).toBeVisible();
+  expect(plain(await footer.locator('.ky-legal-line').textContent())).toBe(want.line);
+  await expect(footer.getByRole('link')).toHaveCount(krotri ? 2 : 0);
+  // Never under the sidebar: beside it on desktop, below it on phones.
+  const [side, foot] = await Promise.all([page.locator('.ky-sidebar').boundingBox(), footer.boundingBox()]);
+  if (page.viewportSize().width > 720) expect(foot.x).toBeGreaterThanOrEqual(side.x + side.width - 1);
+  else expect(foot.y).toBeGreaterThanOrEqual(side.y + side.height - 1);
+  await shot(page, testInfo, 'shell');
+});
+
 test('brand: Appearance offers the build brand pair only, following the OS', async ({ page }, testInfo) => {
   await page.goto('/');
   // Every playwright run starts fresh servers, and globalSetup (setup.mjs) has already replaced

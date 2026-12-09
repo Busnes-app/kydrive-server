@@ -5,6 +5,7 @@ import type { Workspace } from '../pages/Drive';
 import mitLicenseText from '../mit.txt?raw';
 import { appMark } from '../ky-ui/appmarks.js';
 import { SettingsMenu } from './SettingsMenu';
+import { LegalFooter } from './LegalFooter';
 import { names, brandLine } from '../brand';
 
 function revealNavItem(row: HTMLElement, item: Element) {
@@ -144,6 +145,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false,
       <main className="ky-content">
         {children}
         <footer className="ky-content-foot"><AppRail apps={apps} />{storage}{licence}</footer>
+        <LegalFooter />
       </main>
       {aboutOpen && <dialog ref={aboutRef} className="ky-about" aria-label={`About ${name}`} {...{ closedby: 'any' }} onClose={() => setAboutOpen(false)}>
         <div className="ky-about-head">
