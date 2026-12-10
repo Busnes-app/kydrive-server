@@ -9,6 +9,7 @@ import { GuestPage } from './pages/GuestPage';
 import { SharePage } from './pages/SharePage';
 import { takeShareFragment } from './vault/links';
 import { names } from './brand';
+import { landKeyring, setLanding } from './vault/keyring';
 
 // A public link's fragment (/s/#<id>.<key>) leaves the address bar before anything else runs.
 const share = /^\/s\/?$/.test(location.pathname) ? takeShareFragment() : null;
@@ -27,8 +28,11 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 
 watchForUpdate({ name: names.drive });
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+// A keyring sign-in returns with #kh= in the address bar: it is opened and stripped before the router mounts.
+const landing = share === null && !/^\/g(\/|$)/.test(location.pathname) ? landKeyring() : Promise.resolve(null);
+
+void landing.then(setLanding).finally(() => ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     {share !== null ? <SharePage fragment={share} /> : /^\/g(\/|$)/.test(location.pathname) ? <GuestPage /> : <App />}
   </React.StrictMode>
-);
+));

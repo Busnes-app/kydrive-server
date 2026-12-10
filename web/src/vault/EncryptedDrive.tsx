@@ -9,6 +9,7 @@ import { FileIcon, FolderIcon } from '../pages/drive/FileIcon';
 import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/upload';
 import type { Entry } from '../pages/drive/upload';
 import { Alert } from '../components/Alert';
+import { names } from '../brand';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
@@ -17,6 +18,8 @@ import { loadBridge } from './bridge';
 import { PinChanged, VaultChanged, vaultSession } from './client';
 import type { Checked } from './client';
 import { sealLink, sharingStatus } from './links';
+import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
+import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 
@@ -24,7 +27,7 @@ import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 // D13 (amended 29 Nov) fixes this wording; the suite name follows the brand catalogue.
 export const NOTICE = `Code not verified: you're trusting ${brand.suite}'s server for this page.`;
 
-type Phase = 'loading' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'ready';
+type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; run: () => Promise<void> };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Tree = { dirs: string[][]; files: Entry[] };
@@ -54,6 +57,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [phase, setPhase] = useState<Phase>('loading');
   const [message, setMessage] = useState('');
   const [pin, setPin] = useState<PinChanged | null>(null);
+  const [lockedBy, setLockedBy] = useState<KeyringErrorCode | null>(null);
   const [busy, setBusy] = useState(false);
   const [passphrase, setPassphrase] = useState('');
   const [again, setAgain] = useState('');
@@ -137,13 +141,35 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     vaultSession(user, config).then(async s => {
       if (!live) return;
       setSession(s);
-      if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
+      if (keyringScope()) {
+        // A hosted account has no passphrase and no recovery key: the keyring key opens everything,
+        // and without it nothing is created, opened or written.
+        const { kek, error } = await currentKek();
+        if (!live) return;
+        if (!kek) { setLockedBy(error ?? 'continued_without_key'); setPhase('locked'); return; }
+        s.useKeyring(wrapFor(kek));
+        if (!s.isUnlocked()) {
+          try {
+            if (s.needsPassphrase()) { setPhase('unlock'); return; }
+            if (s.hasKey()) await s.unlockHosted();
+            else if (await s.link(body => stepUp(() => change('/api/devices/approve', 'POST', body))) === 'new') await s.createKeyHosted();
+            else await s.restoreHosted();
+          } catch (e) {
+            // A refused first write may only mean the 60-second window passed: sign in once more, then stop.
+            if (e instanceof HttpError && restartOnce()) { await unlockWithAccount(); return; }
+            throw e;
+          }
+          restartDone();
+        }
+        if (!live) return;
+      } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
       await open(s);
     }).catch(e => { if (live) fail(e); });
     return () => { live = false; };
     // Only a change of workspace or vault reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role]);
 
+  const unlockWithAccount = () => startSignIn(location.pathname + location.search + location.hash, keyringScope()?.[0] ?? '', true).catch(e => setMessage(e instanceof Error ? e.message : 'Could not start sign-in'));
   async function run(action: () => Promise<unknown>) {
     setBusy(true); setMessage('');
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
@@ -273,6 +299,12 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.forgetPin('key', pin.id); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
   </section>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)
+    : phase === 'locked' ? keyPanel(`Unlock with ${names.account}`, <>
+      <p>{lockedBy === 'downgrade_refused' || lockedBy === 'decrypt_failed'
+        ? `${names.account} did not deliver a valid key, so nothing was opened. Sign in again to retry.`
+        : lockedBy === 'storage_unavailable' ? 'This browser blocks site storage. Allow it for this site, then sign in again.'
+        : `Encrypted files open with the key ${names.account} holds for you. Nothing is saved or shown until you unlock.`}</p>
+      <div className="button-row"><button onClick={() => void unlockWithAccount()}>Unlock with {names.account}</button></div></>)
     : phase === 'needs-manager' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Encryption is not set up yet</h3><p>A manager of this workspace must open it once to turn on end-to-end encryption. Then its files open here.</p></div>
     : phase === 'link' ? keyPanel('Set up encryption on this browser', <>
       <p>Files in this workspace are end-to-end encrypted: this browser seals and opens them, and the server never sees their names or contents. First link this browser to your account and protect its key with a passphrase.</p>
@@ -286,7 +318,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       <label className="field">Recovery key<input autoFocus required autoComplete="off" spellCheck={false} value={recoveryInput} onChange={e => setRecoveryInput(e.target.value)} /></label>
       {passphraseFields(true)}
       <div className="button-row"><button disabled={busy || !newOk || !recoveryInput.trim()}>Restore key</button></div></form>)
-    : phase === 'unlock' ? keyPanel('Unlock encrypted files', <form className="form" onSubmit={e => { e.preventDefault(); if (passphrase) void keyStep(s => s.unlock(passphrase)); }}>
+    : phase === 'unlock' ? keyPanel('Unlock encrypted files', <form className="form" onSubmit={e => { e.preventDefault(); if (passphrase) void keyStep(s => keyringScope() ? s.adoptPassphrase(passphrase) : s.unlock(passphrase)); }}>
       <p>Enter the passphrase that protects your encryption key on this browser.</p>
       {passphraseFields(false)}
       <div className="button-row"><button disabled={busy || !passphrase}>Unlock</button></div></form>)

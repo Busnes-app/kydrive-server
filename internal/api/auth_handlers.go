@@ -183,6 +183,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if sess.ExportOnly {
 		out["export_only"] = true
 	}
+	// The browser caches the keyring key for exactly this [issuer, org_id, user_id, client_id].
+	if s.multi() && !sess.ExportOnly && user.SSOSubject != "" {
+		if org, err := s.store.Drive().UserOrg(r.Context(), user.ID); err == nil && org != "" {
+			out["keyring_scope"] = []string{strings.TrimRight(s.config.SSO.KySignOnIssuer, "/"), org, user.SSOSubject, s.config.SSO.KySignOnClientID}
+		}
+	}
 	s.writeJSON(w, http.StatusOK, out)
 }
 

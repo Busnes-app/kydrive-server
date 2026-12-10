@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { names } from '../brand';
+import { startSignIn } from '../vault/keyring';
 
 export function SignInNotice({ title, children }: { title: string; children: ReactNode }) {
   return <main className="ky-auth">
@@ -19,8 +20,18 @@ export function hostedSignInURL({ current, retry = false }: { current: URL; retr
   return `/api/sso/kysignon/login?${query}`;
 }
 
-export function HostedSignIn({ signedOut, begin = (url: string) => location.replace(url) }: {
+// startKeyring is the hosted sign-in: the browser's key goes by POST and the sign-in returns with the
+// app's key in the address bar. A start that fails lands on the retry screen.
+function startKeyring(url: string, issuer: string) {
+  const query = new URL(url, location.origin).searchParams;
+  void startSignIn(query.get('return') ?? '/', issuer, query.get('retry') === '1').catch(() => {
+    location.replace(`/login?${new URLSearchParams({ return: query.get('return')?.split('#')[0] ?? '/', sso_failed: '1' })}`);
+  });
+}
+
+export function HostedSignIn({ signedOut, issuer = '', begin = (url: string) => issuer ? startKeyring(url, issuer) : location.replace(url) }: {
   signedOut: boolean;
+  issuer?: string;
   begin?: (url: string) => void;
 }) {
   const current = new URL(location.href);

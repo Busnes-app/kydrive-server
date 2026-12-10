@@ -21,6 +21,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/Busnes-app/ky-primitives/kt"
+	"github.com/Busnes-app/ky-primitives/xwing"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
@@ -118,6 +119,23 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return b.unlock(in.Passphrase, in.Sealed)
+	case "xwingGenerate":
+		// The keyring handoff's ephemeral pair (ky-ui keyring XWingAdapter); the seed stays in the page for one sign-in.
+		key, err := xwing.Generate()
+		if err != nil {
+			return nil, err
+		}
+		return struct{ Seed, PublicKey []byte }{key.Seed(), key.Public().Bytes()}, nil
+	case "xwingOpen":
+		var in struct{ Seed, Info, AAD, Packet []byte }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		key, err := xwing.FromSeed(in.Seed)
+		if err != nil {
+			return nil, err
+		}
+		return xwing.Open(key, in.Info, in.AAD, in.Packet)
 	case "publicKey":
 		if b.identity == nil {
 			return nil, errors.New("Unlock your vault key first")

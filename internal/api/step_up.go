@@ -21,13 +21,17 @@ func stepUpMethod(u *store.User) string {
 	return "sso"
 }
 
+func (s *Server) stepUpFresh(sess *store.Session) bool {
+	return !sess.StepUpAt.IsZero() && s.now().Sub(sess.StepUpAt) <= stepUpWindow
+}
+
 // requireStepUp guards creation of credentials that outlive the session (service tokens,
 // linked computers, guest links): the session must have re-proved its user within
 // stepUpWindow. Bearer callers have no session and are refused the same way.
 func (s *Server) requireStepUp(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
-		if sess == nil || sess.StepUpAt.IsZero() || s.now().Sub(sess.StepUpAt) > stepUpWindow {
+		if sess == nil || !s.stepUpFresh(sess) {
 			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": stepUpMethod(s.driveUser(r))})
 			return
 		}

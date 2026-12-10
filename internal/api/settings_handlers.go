@@ -40,6 +40,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		out["sso_required"] = true
 		// Clients offer only vault routes: hosted refuses plaintext content (hosted_plaintext.go).
 		out["e2e_only"] = true
+		out["keyring_issuer"] = strings.TrimRight(s.config.SSO.KySignOnIssuer, "/")
 	}
 
 	user, _, err := s.sessions.AuthenticateRequest(r)

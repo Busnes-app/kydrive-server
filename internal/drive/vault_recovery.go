@@ -26,6 +26,13 @@ ALTER TABLE drive_vault_recovery ADD COLUMN key_fingerprint TEXT NOT NULL DEFAUL
 ALTER TABLE drive_vault_recovery ADD COLUMN chain_bytes BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX drive_vault_recovery_keys ON drive_vault_recovery(org_id,user_id,key_fingerprint,sequence);`
 
+// Schema 49: the recovery identity sealed under the keyring key (a keyring/1 envelope, opaque
+// here), kept beside the copy on the newest row. Its integrity is its own AEAD, not the chain.
+const vaultRecoveryEnvelopeSchema = `ALTER TABLE drive_vault_recovery ADD COLUMN keyring_envelope TEXT NOT NULL DEFAULT '';`
+
+// MaxKeyringEnvelope bounds the envelope: the recovery identity's text plus 33 bytes of framing.
+const MaxKeyringEnvelope = 4 << 10
+
 // recoveryErasVersion is the schema version whose transaction fills those columns.
 const recoveryErasVersion = 40
 
@@ -41,6 +48,14 @@ const (
 type VaultRecovery struct {
 	Record vault.RecoveryRecord `json:"record"`
 	Copy   []byte               `json:"copy"`
+	// Envelope is the keyring/1 envelope of the recovery identity; empty for a self-hosted
+	// account. It carries no signature: the browser opens it only under its own keyring key.
+	Envelope []byte `json:"keyring_envelope,omitempty"`
+}
+
+// validKeyringEnvelope accepts none or a keyring/1 envelope: 0x01, key version, nonce, tag.
+func validKeyringEnvelope(b []byte) bool {
+	return len(b) == 0 || len(b) >= 33 && len(b) <= MaxKeyringEnvelope && b[0] == 1
 }
 
 // vaultRecoveryHead returns the newest record and the chain's bytes through it.
@@ -102,7 +117,7 @@ func fillRecoveryEras(ctx context.Context, tx *sql.Tx) error {
 // CommitVaultRecovery registers, rotates or (signed by the enrolled recovery key) replaces
 // the caller's account key. A retry of the newest record succeeds unchanged.
 func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRecovery) error {
-	if !vault.ValidRecoveryCopy(in.Copy, in.Record.Copy) {
+	if !vault.ValidRecoveryCopy(in.Copy, in.Record.Copy) || !validKeyringEnvelope(in.Envelope) {
 		return vault.ErrInvalid
 	}
 	body, err := json.Marshal(in.Record)
@@ -153,11 +168,11 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 				return errors.Join(vault.ErrConflict, err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_recovery SET recovery_copy=NULL WHERE org_id=? AND user_id=?`, org, user); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE org_id=? AND user_id=?`, org, user); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,recovery_copy,key_fingerprint,chain_bytes) VALUES(?,?,?,?,?,?,?)`,
-			org, user, in.Record.Sequence, string(body), base64.StdEncoding.EncodeToString(in.Copy), in.Record.Key.Fingerprint(), size); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,recovery_copy,key_fingerprint,chain_bytes,keyring_envelope) VALUES(?,?,?,?,?,?,?,?)`,
+			org, user, in.Record.Sequence, string(body), base64.StdEncoding.EncodeToString(in.Copy), in.Record.Key.Fingerprint(), size, base64.StdEncoding.EncodeToString(in.Envelope)); err != nil {
 			if uniqueViolation(err) {
 				return vault.ErrConflict
 			}
@@ -176,8 +191,8 @@ func (s *Store) VaultRecoveryCopy(ctx context.Context, user string) (VaultRecove
 		if err != nil {
 			return err
 		}
-		var body, sealed string
-		err = tx.QueryRowContext(ctx, `SELECT body,recovery_copy FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND recovery_copy IS NOT NULL`, org, user).Scan(&body, &sealed)
+		var body, sealed, envelope string
+		err = tx.QueryRowContext(ctx, `SELECT body,recovery_copy,keyring_envelope FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND recovery_copy IS NOT NULL`, org, user).Scan(&body, &sealed, &envelope)
 		if errors.Is(err, sql.ErrNoRows) {
 			return vault.ErrMissing
 		}
@@ -186,6 +201,9 @@ func (s *Store) VaultRecoveryCopy(ctx context.Context, user string) (VaultRecove
 		}
 		if out.Copy, err = base64.StdEncoding.DecodeString(sealed); err != nil {
 			return err
+		}
+		if out.Envelope, err = base64.StdEncoding.DecodeString(envelope); err != nil || len(out.Envelope) == 0 {
+			out.Envelope = nil
 		}
 		return json.Unmarshal([]byte(body), &out.Record)
 	})

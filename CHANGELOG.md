@@ -4,6 +4,22 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
+  A hosted (multi-tenant) browser POSTs its X-Wing `keyring_pk` to `POST /api/sso/kysignon/start`
+  (a GET start with `keyring_pk` is 400), checks the returned authorize URL, and returns from
+  KyIdentity with `#kh=` in the address bar. The callback records a single-use, 60-second binding
+  on the session (migration 17) and redirects without a fragment; `POST /api/auth/sso/keyring-binding`
+  claims it once (404 on replay or expiry, 10 a minute per session). The flow cookies of a
+  `keyring_pk` flow live ten minutes. The vault key is sealed under a random secret that only a
+  `keyring/1` envelope under the keyring key holds, and the recovery identity travels as a
+  `keyring_envelope` field of `POST /api/vault-recovery` (drive schema 49, stored beside the copy,
+  returned by GET). `POST /api/devices/approve` skips step-up for one `vault-browser` link, once,
+  within 60 seconds of a claimed binding whose ID-token `keyring_handoff.delivered` is true; no
+  other step-up route and no other platform is affected, and `StepUpAt` is untouched. With no key
+  from KyIdentity a hosted member stays on a locked screen and nothing is written. Self-hosted
+  installs keep the passphrase and recovery-key screens. `/api/settings` adds `keyring_issuer` and
+  `/api/auth/me` adds `keyring_scope` on a hosted install.
+
 - **Every signed-in page ends with the legal footer.** `LegalFooter` renders the ky-ui
   `.ky-legal-footer` (Krotri builds: EULA and Privacy Policy links; every build: the operator
   line) as the last child of `.ky-content`, at the bottom of the main column when the page is

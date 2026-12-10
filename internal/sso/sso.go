@@ -30,4 +30,18 @@ type IdentityClaims struct {
 	IssuedAt time.Time `json:"-"`
 	// AuthTime is the ID token's auth_time, when the user last authenticated at the provider; zero if absent.
 	AuthTime time.Time `json:"-"`
+	// Issuer is the verified ID token's iss.
+	Issuer string `json:"-"`
+	// Keyring is the keyring_handoff claim, present only when the authorization carried keyring_pk
+	// and a member went through the handoff.
+	Keyring *KeyringClaim `json:"-"`
+}
+
+// KeyringClaim is KyIdentity's keyring_handoff ID-token claim. Delivered is KyIdentity's own
+// evidence that the browser held a device capability; the app never learns it from the browser.
+type KeyringClaim struct {
+	OrgID          string `json:"org_id"`
+	KeyringVersion string `json:"keyring_version"`
+	KeyVersion     int    `json:"key_version"`
+	Delivered      bool   `json:"delivered"`
 }

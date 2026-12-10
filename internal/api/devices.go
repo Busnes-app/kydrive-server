@@ -25,7 +25,7 @@ const (
 )
 
 func (s *Server) deviceRoutes() {
-	s.mux.HandleFunc("POST /api/devices/approve", s.requireAuthenticated(s.requireStepUp(s.handleApproveDevice)))
+	s.mux.HandleFunc("POST /api/devices/approve", s.requireAuthenticated(s.requireStepUpOrKeyring(s.handleApproveDevice)))
 	s.mux.HandleFunc("POST /api/devices/phone-code", s.requireAuthenticated(s.requireStepUp(s.handlePhoneCode)))
 	s.mux.HandleFunc("POST /api/devices/token", s.handleDeviceToken)
 	s.mux.HandleFunc("GET /api/devices/tls-pin", s.handleTLSPin)

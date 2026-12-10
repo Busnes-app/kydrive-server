@@ -22,6 +22,7 @@ import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { lockVaultSession } from './vault/client';
+import { clearKeyring, setKeyringScope } from './vault/keyring';
 import { Alert } from './components/Alert';
 import { names } from './brand';
 
@@ -68,12 +69,16 @@ export const App: React.FC = () => {
         const authResp = await fetch('/api/auth/me');
         const a: unknown = authResp.ok ? await authResp.json() : null;
         if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
+          const scope = a.keyring_scope;
+          setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
           setUser(a.user);
           if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
           if (typeof a.version === 'string') setVersion(a.version);
           await loadSettings();
         } else {
-          await loadSettings(true);
+          // A session that ended elsewhere (back-channel logout) takes the cached key with it.
+          const open = await loadSettings(true);
+          if (typeof open?.keyring_issuer === 'string') await clearKeyring();
         }
       } catch (err) {
         console.error('Initialization error:', err);
@@ -114,8 +119,9 @@ export const App: React.FC = () => {
     const resp = await fetch(signIn ? '/api/settings?sso_route=1' : '/api/settings');
     if (resp.ok) {
       const s: unknown = await resp.json();
-      if (isRecord(s)) setSettings(s);
+      if (isRecord(s)) { setSettings(s); return s; }
     }
+    return null;
   };
 
   const loadPreferences = async () => {
@@ -136,6 +142,7 @@ export const App: React.FC = () => {
   const handleLogout = async () => {
     // Lock the browser vault first: signing and decryption end with the session.
     await lockVaultSession();
+    if (typeof settings?.keyring_issuer === 'string') await clearKeyring();
     const resp = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
     if (!resp?.ok) {
       setNotice('Sign out failed. Try again.');
@@ -164,7 +171,7 @@ export const App: React.FC = () => {
   }
 
   if (!user) {
-    if (hostedSignedOut || settings?.sso_required === true) return <HostedSignIn signedOut={hostedSignedOut} />;
+    if (hostedSignedOut || settings?.sso_required === true) return <HostedSignIn signedOut={hostedSignedOut} issuer={typeof settings?.keyring_issuer === 'string' ? settings.keyring_issuer : ''} />;
     if (!settings) return <SignInNotice title="Couldn’t load sign-in">
       <button type="button" onClick={() => location.reload()}>Try again</button>
     </SignInNotice>;

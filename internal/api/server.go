@@ -434,6 +434,8 @@ func (s *Server) routes() {
 	// SSO
 	s.mux.HandleFunc("POST /api/sso/route", s.handleSignInRoute)
 	s.mux.HandleFunc("/api/sso/kysignon/login", s.handleKySignOnLogin)
+	s.mux.HandleFunc("POST /api/sso/kysignon/start", s.handleKeyringStart)
+	s.mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.requireAuthenticated(s.handleKeyringBinding))
 	s.mux.HandleFunc("/api/sso/kysignon/callback", s.handleKySignOnCallback)
 	s.mux.HandleFunc("/api/sso/kysignon/sync", s.handleKySignOnSyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kysignon/backchannel-logout", s.handleKySignOnBackchannelLogout)
@@ -748,12 +750,12 @@ func guestPath(p string) bool {
 	return p == "/g" || strings.HasPrefix(p, "/g/") || p == "/s" || strings.HasPrefix(p, "/s/") || strings.HasPrefix(p, "/api/public/")
 }
 
-// csrfExempt routes never act on a session; /api/public/ and the device token exchange still
+// csrfExempt routes never act on a session (the keyring start only mints an authorize URL, so a stale cookie must not block it); /api/public/ and the device token exchange still
 // get the same-site check. /api/devices/self takes only a Bearer device token, which a browser
 // never sends on its own, so a forged request carries no credential; a stray session cookie
 // gets its 401 rather than a CSRF 403.
 func csrfExempt(path string) bool {
-	return credentialRoute(path) || path == "/api/sso/kysignon/sync" || strings.HasPrefix(path, "/api/public/") || path == "/api/devices/token" || path == "/api/devices/self"
+	return credentialRoute(path) || path == "/api/sso/kysignon/sync" || path == "/api/sso/kysignon/start" || strings.HasPrefix(path, "/api/public/") || path == "/api/devices/token" || path == "/api/devices/self"
 }
 
 func isJSON(r *http.Request) bool {

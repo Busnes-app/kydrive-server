@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/ky-primitives/xwing"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
@@ -433,5 +434,35 @@ func TestSafetyNumberSharedVectors(t *testing.T) {
 	}
 	if ran < 8 {
 		t.Fatalf("only %d vectors ran", ran)
+	}
+}
+
+// The keyring handoff's X-Wing pair runs in this WebAssembly: a packet sealed to the generated
+// public key opens only with its seed, the exact info and AAD, and nothing else.
+func TestXWingForKeyringHandoff(t *testing.T) {
+	var pair struct{ Seed, PublicKey []byte }
+	must(t, "xwingGenerate", nil, &pair)
+	pub, err := xwing.ParsePublicKey(pair.PublicKey)
+	if err != nil || len(pair.Seed) != xwing.SeedBytes {
+		t.Fatalf("generated pair: %v", err)
+	}
+	info, aad, subkey := []byte("kyidentity/keyring-handoff/2\x00ctx"), []byte("transcript"), bytes.Repeat([]byte{9}, 32)
+	packet, err := xwing.Seal(pub, info, aad, subkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened []byte
+	must(t, "xwingOpen", map[string][]byte{"Seed": pair.Seed, "Info": info, "AAD": aad, "Packet": packet}, &opened)
+	if !bytes.Equal(opened, subkey) {
+		t.Fatal("the handoff packet did not open")
+	}
+	for name, in := range map[string]map[string][]byte{
+		"another aad":  {"Seed": pair.Seed, "Info": info, "AAD": []byte("other"), "Packet": packet},
+		"another info": {"Seed": pair.Seed, "Info": []byte("kyidentity/keyring-handoff/2\x00other"), "AAD": aad, "Packet": packet},
+		"another seed": {"Seed": bytes.Repeat([]byte{1}, 32), "Info": info, "AAD": aad, "Packet": packet},
+	} {
+		if call(t, "xwingOpen", in, nil) == "" {
+			t.Fatalf("%s opened the packet", name)
+		}
 	}
 }

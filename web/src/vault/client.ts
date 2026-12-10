@@ -1,6 +1,7 @@
 import { record, response } from '../pages/drive/client';
 import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge } from './bridge';
+import type { Wrap } from './keyring';
 
 // The browser's vault client: every vault request is signed by the browser's linked device key
 // inside the WebAssembly, every name and byte is sealed or opened there, and every membership
@@ -34,6 +35,7 @@ const pinName = (user: string) => `kydrive-vault-pins:${user}`;
 // refused. One key per vault, so tabs opening different vaults never overwrite each other's.
 const headName = (user: string, vault: string) => `kydrive-vault-head:${user}:${vault}`;
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
+const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
 const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -65,6 +67,11 @@ export class VaultSession {
   private active?: { vault: string; checkpoint: Checkpoint; state: State };
   private cursor = 0;
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
+
+  // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
+  // this browser's key are wrapped under it, so no passphrase or recovery key is typed.
+  private keys?: Wrap;
+  useKeyring(keys: Wrap) { this.keys = keys; }
 
   hasKey(): boolean { return localStorage.getItem(keyName(this.user)) !== null; }
   isUnlocked(): boolean { return this.unlocked; }
@@ -130,7 +137,8 @@ export class VaultSession {
     const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: pending && pending !== '1' ? pending : null });
     if (typeof made.sealed !== 'string' || !made.sealed) throw invalid();
     localStorage.setItem(pendingName(this.user), made.sealed);
-    await this.api('POST', '/api/vault-recovery', made.upload);
+    const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
+    await this.api('POST', '/api/vault-recovery', upload);
     localStorage.removeItem(pendingName(this.user));
     return made.recovery;
   }
@@ -154,13 +162,53 @@ export class VaultSession {
 
   // restore opens the account's key on a newly linked browser with the recovery key.
   async restore(recovery: string, passphrase: string): Promise<void> {
+    await this.restoreFrom(await this.api('GET', '/api/vault-recovery'), recovery, passphrase);
+  }
+
+  private async restoreFrom(copy: unknown, recovery: string, passphrase: string): Promise<void> {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
-    const copy = await this.api('GET', '/api/vault-recovery');
     const sealed = this.b.call<string>('recoveryRestore', { Recovery: recovery.trim(), Upload: copy, Passphrase: passphrase });
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('The recovery key belongs to another account.');
     await this.checkEnrolled(this.b.call<Key>('publicKey'));
     localStorage.setItem(keyName(this.user), sealed);
     this.unlocked = true;
+  }
+
+  // The hosted key flows. This browser's sealed key still uses the WebAssembly's passphrase seal, but the
+  // passphrase is 32 random bytes that only a keyring envelope holds, so the keyring key opens it.
+  private async localSecret(): Promise<string> {
+    const secret = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    localStorage.setItem(localName(this.user), toBase64(await this.wrap().seal('local', new TextEncoder().encode(secret))));
+    return secret;
+  }
+  private wrap(): Wrap { if (!this.keys) throw new Error('The keyring key is not available.'); return this.keys; }
+
+  // createKeyHosted makes the account's key and registers its recovery identity under the keyring key.
+  async createKeyHosted(): Promise<void> { await this.createKey(await this.localSecret()); }
+
+  // A browser set up before the keyring has a passphrase-sealed key and no envelope: it opens once
+  // with that passphrase, which the keyring then keeps (adoptPassphrase) so it is asked for no more.
+  needsPassphrase(): boolean { return this.hasKey() && localStorage.getItem(localName(this.user)) === null; }
+  async adoptPassphrase(passphrase: string): Promise<string | null> {
+    const recovery = await this.unlock(passphrase);
+    localStorage.setItem(localName(this.user), toBase64(await this.wrap().seal('local', new TextEncoder().encode(passphrase))));
+    return recovery;
+  }
+
+  // unlockHosted opens this browser's sealed key with the secret its keyring envelope holds.
+  async unlockHosted(): Promise<void> {
+    const env = localStorage.getItem(localName(this.user));
+    if (!env) throw new Error('This browser has no encryption key.');
+    await this.unlock(new TextDecoder().decode(await this.wrap().open('local', fromBase64(env))));
+  }
+
+  // restoreHosted opens the recovery identity from the server's copy with the keyring key alone.
+  async restoreHosted(): Promise<void> {
+    const copy = await this.api('GET', '/api/vault-recovery');
+    const env = record(copy) && typeof copy.keyring_envelope === 'string' ? fromBase64(copy.keyring_envelope) : null;
+    if (!env) throw new Error('This account\'s recovery key was not saved under your account key, so it cannot be restored here.');
+    const recovery = new TextDecoder().decode(await this.wrap().open('recovery', env));
+    await this.restoreFrom(copy, recovery, await this.localSecret());
   }
 
   // pins fails closed: damaged pins are never read as none.

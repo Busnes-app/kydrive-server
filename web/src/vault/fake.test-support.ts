@@ -34,6 +34,7 @@ export class FakeVault {
   locked = false;
   recoveries = 0;
   recoveryPosts: string[] = [];
+  recoveryBody: { keyring_envelope?: string } | null = null;
   // loseRecoveryReply commits the next registration, then drops its reply.
   loseRecoveryReply = false;
   failKeyPut = false;
@@ -89,7 +90,7 @@ export class FakeVault {
       case 'lock': this.locked = true; this.active = undefined; this.handles.clear(); return null;
       case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
       case 'device': return 'REVWSUNFLVBVQg==';
-      case 'link': return (input as { user_id: string }).user_id;
+      case 'link': this.locked = false; return (input as { user_id: string }).user_id;
       case 'createKey': return toBase64(enc.encode('sealed-under-passphrase'));
       case 'unlock': this.locked = false; return this.user;
       case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
@@ -202,10 +203,11 @@ export class FakeVault {
     }
     if (path === '/api/vault-recovery' && method === 'POST') {
       this.recoveryPosts.push(dec.decode(body));
+      this.recoveryBody = JSON.parse(dec.decode(body)) as { keyring_envelope?: string };
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
       return json(null, 204);
     }
-    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==' });
+    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', keyring_envelope: this.recoveryBody?.keyring_envelope });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
       const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));

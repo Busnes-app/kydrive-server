@@ -153,6 +153,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	// Public links (publiclinks.go, docs/PUBLIC-LINKS.md).
 	publicLinksSchema(sqlite),
 	vaultWitnessRestoredSchema,
+	// The recovery identity's keyring envelope (vault_recovery.go).
+	vaultRecoveryEnvelopeSchema,
 }
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),

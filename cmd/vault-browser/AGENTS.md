@@ -21,6 +21,7 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - Revision bytes go through `kyDriveVaultBytes` with `js.CopyBytesToGo`/`CopyBytesToJS`, never
   base64. Handles are small integers, at most `maxStreams`; an error, `End`, `closeVault` or
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
+- `xwingGenerate` and `xwingOpen` are the keyring handoff's X-Wing adapter (`ky-ui` `keyring`): a fresh pair, and a packet opened with a seed, info and AAD. The seed stays in the page for one sign-in. `TestXWingForKeyringHandoff`.
 - `recoveryRestore` restores only the linked account's copy and seals it like `createKey`.
 
 ## Verification

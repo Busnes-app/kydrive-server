@@ -1,0 +1,337 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { FakeVault, RECOVERY } from './fake.test-support';
+import { resetVaultSession } from './client';
+import { toBase64 } from './bridge';
+import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
+import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
+import type { Workspace } from '../pages/drive/client';
+
+// The in-memory store stands in for IndexedDB; every other keyring function is the real one.
+const mem = { seeds: new Map<string, SeedRow>(), kek: undefined as CachedKek | undefined };
+const store: KeyringStore = {
+  putSeed: async row => { mem.seeds.set(row.keyring_pk, row); },
+  getSeed: async pk => mem.seeds.get(pk),
+  deleteSeed: async pk => { mem.seeds.delete(pk); },
+  purgeSeeds: async now => { for (const [pk, row] of mem.seeds) if (row.expiresAt <= now) mem.seeds.delete(pk); },
+  putKek: async record => { mem.kek = record; },
+  getKek: async () => mem.kek,
+  deleteKek: async () => { mem.kek = undefined; },
+};
+vi.mock('../ky-ui/keyring.js', async original => ({ ...await original<typeof import('../ky-ui/keyring.js')>(), openKeyringStore: () => store }));
+
+let fake: FakeVault;
+vi.mock('./bridge', async original => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
+const { EncryptedDrive } = await import('./EncryptedDrive');
+const keyring = await import('./keyring');
+
+const ISSUER = 'https://id.example.test';
+const SCOPE = [ISSUER, 'org-a', 'sub-1', 'client-1'];
+const RING = '0b6f2c6e-1d1a-4f5b-8f55-3d6d6b7d9a11';
+const SUBKEY = Uint8Array.from({ length: 32 }, (_, i) => 0xa0 + i);
+const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin };
+const ws = (): Workspace => ({ id: 'w1', name: 'Mine', kind: 'personal', role: 'manager', quota: 1, used: 0, vault: '' } as unknown as Workspace);
+const hex = (b: Uint8Array) => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+const encodings = (b: Uint8Array) => [toBase64(b), toBase64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), hex(b)];
+
+type Spy = { url: string; method: string; headers: string; body: string };
+let spy: Spy[];
+let sealed: Uint8Array;
+let expected: { info: Uint8Array; aad: Uint8Array } | null;
+
+function bridgeWithXWing() {
+  const real = fake.bridge.call;
+  fake.bridge.call = <T,>(action: string, input?: unknown): T => {
+    if (action === 'xwingGenerate') return { Seed: toBase64(crypto.getRandomValues(new Uint8Array(32))), PublicKey: toBase64(crypto.getRandomValues(new Uint8Array(1216))) } as T;
+    if (action === 'xwingOpen') {
+      const i = input as { Seed: string; Info: string; AAD: string; Packet: string };
+      // As AEAD: only the packet sealed for this transcript opens.
+      if (!expected || i.Info !== toBase64(expected.info) || i.AAD !== toBase64(expected.aad) || i.Packet !== toBase64(sealed)) throw new Error('open failed');
+      return toBase64(SUBKEY) as T;
+    }
+    return real<T>(action, input);
+  };
+}
+
+const binding = (over: Partial<HandoffBinding> = {}): HandoffBinding => ({ issuer: ISSUER, org_id: 'org-a', user_id: 'sub-1', client_id: 'client-1', redirect_uri: `${location.origin}/api/sso/kysignon/callback`, code: 'code-1', nonce: 'nonce-1', keyring_pk: keyring.pendingKeyForTest() ?? '', ...over });
+
+// beginReturn plays KyIdentity: a started handoff, a claimable binding, and a fragment on the address bar.
+async function beginReturn(opts: { fragment?: boolean; kh_pk?: string; claim?: number; noScope?: boolean; tamper?: Partial<HandoffBinding> } = {}) {
+  await keyring.startSignInForTest();
+  const pk = sessionStorage.getItem('ky-keyring-pending')!;
+  const real = binding({ keyring_pk: pk });
+  sealed = new Uint8Array(1169).fill(7); sealed[0] = 1;
+  expected = handoffTranscript(real, { kh_kv: 1, kh_rv: RING });
+  const served = { ...real, ...opts.tamper };
+  const claim = vi.fn(async () => opts.claim === 404 ? new Response('{}', { status: 404 }) : new Response(JSON.stringify(served), { status: 200 }));
+  const inner = fake.fetch;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    spy.push({ url, method: init?.method ?? 'GET', headers: JSON.stringify(init?.headers ?? {}), body: typeof init?.body === 'string' ? init.body : '' });
+    if (url === '/api/auth/sso/keyring-binding') return claim();
+    if (url === '/api/auth/me') return new Response(JSON.stringify(opts.noScope ? {} : { keyring_scope: SCOPE }), { status: 200 });
+    if (url === '/api/sso/kysignon/start') return new Response(JSON.stringify({ url: `${ISSUER}/authorize?keyring_pk=${pk}&x=1` }), { status: 200 });
+    return inner(input, init);
+  });
+  if (opts.fragment !== false) history.replaceState(null, '', `/#kh=${encodeBytes(sealed)}&kh_pk=${encodeURIComponent(opts.kh_pk ?? 'xwing:1')}&kh_kv=1&kh_rv=${RING}`);
+  return { pk, claim };
+}
+
+beforeEach(() => {
+  fake = new FakeVault(); bridgeWithXWing();
+  spy = []; mem.seeds.clear(); mem.kek = undefined;
+  localStorage.clear(); sessionStorage.clear(); resetVaultSession(); keyring.setKeyringScope(null); keyring.setLanding(null);
+  history.replaceState(null, '', '/');
+  vi.stubGlobal('fetch', fake.fetch);
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+describe('keyring sign-in', () => {
+  it('starts by POST with the public key, and checks the authorize URL before leaving', async () => {
+    const fetched: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => { fetched.push(`${init?.method ?? 'GET'} ${String(input)}`); return new Response(JSON.stringify({ url: `${ISSUER}/authorize?keyring_pk=${[...mem.seeds.keys()][0]}` }), { status: 200 }); });
+    const go = vi.fn();
+    await keyring.startSignIn('/?view=files#/settings/devices', ISSUER, false, go);
+    expect(fetched).toEqual(['POST /api/sso/kysignon/start']);
+    expect(sessionStorage.getItem('ky-keyring-return-hash')).toBe('#/settings/devices');
+    expect(go).toHaveBeenCalledWith(expect.stringMatching(/^https:\/\/id\.example\.test\/authorize\?keyring_pk=/));
+    expect(fetched[0]).not.toContain('keyring_pk');
+  });
+
+  it.each([
+    ['another origin', () => `https://evil.example.test/authorize?keyring_pk=${[...mem.seeds.keys()][0]}`],
+    ['another keyring_pk', () => `${ISSUER}/authorize?keyring_pk=${'A'.repeat(1622)}`],
+    ['no keyring_pk', () => `${ISSUER}/authorize`],
+  ])('aborts on an authorize URL with %s', async (_name, url) => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ url: url() }), { status: 200 }));
+    const go = vi.fn();
+    await expect(keyring.startSignIn('/', ISSUER, false, go)).rejects.toMatchObject({ code: 'invalid_authorize_url' });
+    expect(go).not.toHaveBeenCalled();
+  });
+
+  it.each(['https://evil.example.test/', '//evil.example.test/', '/\\evil.example.test'])('refuses returnTo %s before any request', async back => {
+    const fetched = vi.fn();
+    vi.stubGlobal('fetch', fetched);
+    await expect(keyring.startSignIn(back, ISSUER)).rejects.toMatchObject({ code: 'invalid_return_to' });
+    expect(fetched).not.toHaveBeenCalled();
+  });
+
+  it('restores the return fragment once the handoff landed, and never a #kh= look-alike', async () => {
+    sessionStorage.setItem('ky-keyring-return-hash', '#/settings/devices');
+    await beginReturn();
+    await keyring.landKeyring();
+    expect(location.hash).toBe('#/settings/devices');
+    expect(sessionStorage.getItem('ky-keyring-return-hash')).toBeNull();
+  });
+
+  it('opens the handoff, strips #kh=, caches a non-extractable key and keeps the subkey off the network and out of storage', async () => {
+    const { pk } = await beginReturn();
+    const landing = await keyring.landKeyring();
+    expect(landing?.error).toBeNull();
+    expect(location.hash).toBe('');
+    expect(landing?.kek?.kek.extractable).toBe(false);
+    expect(mem.kek).toBe(landing?.kek);
+    expect(mem.seeds.has(pk)).toBe(false);
+    expect(sessionStorage.getItem('ky-keyring-pending')).toBeNull();
+    const everything = JSON.stringify(spy) + JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage });
+    for (const e of encodings(SUBKEY)) expect(everything).not.toContain(e);
+    expect(everything).not.toContain('kh=');
+  });
+
+  it('landing from a restarted sign-in keeps the one-restart limit', async () => {
+    sessionStorage.setItem('ky-keyring-retried', '1');
+    await beginReturn();
+    expect((await keyring.landKeyring())?.error).toBeNull();
+    expect(keyring.restartOnce()).toBe(false);
+    keyring.restartDone();
+    expect(keyring.restartOnce()).toBe(true);
+  });
+
+  it('reads a handoff only for the exact scope, and drops a cache of another account', async () => {
+    await beginReturn();
+    keyring.setKeyringScope(SCOPE);
+    keyring.setLanding(await keyring.landKeyring());
+    keyring.setLanding(null); // a reload: no fragment, so the cache serves
+    expect((await keyring.currentKek()).kek).toBe(mem.kek);
+    keyring.setKeyringScope([ISSUER, 'org-a', 'someone-else', 'client-1']);
+    expect((await keyring.currentKek()).kek).toBeNull();
+    expect(mem.kek).toBeUndefined();
+  });
+
+  it.each([
+    ['a downgraded kh_pk', { kh_pk: 'xwing:0' }, 'downgrade_refused'],
+    ['a replayed binding', { claim: 404 }, 'binding_expired'],
+    ['an altered coordinate', { tamper: { code: 'code-2' } }, 'decrypt_failed'],
+    ['another client', { tamper: { client_id: 'client-2' } }, 'decrypt_failed'],
+    ['a session with no keyring scope', { noScope: true }, 'decrypt_failed'],
+    ['no fragment (continue without a key)', { fragment: false }, 'continued_without_key'],
+  ] as const)('refuses %s, wipes the seed and never unlocks', async (_name, opts, code) => {
+    const { pk } = await beginReturn(opts);
+    const landing = await keyring.landKeyring();
+    expect(landing).toEqual({ kek: null, error: code });
+    expect(mem.kek).toBeUndefined();
+    expect(mem.seeds.has(pk)).toBe(false);
+  });
+
+  it('never replaces the cache of an earlier sign-in with a failed handoff', async () => {
+    await beginReturn();
+    const first = await keyring.landKeyring();
+    await beginReturn({ tamper: { code: 'code-2' } });
+    expect((await keyring.landKeyring())?.error).toBe('decrypt_failed');
+    expect(mem.kek).toBe(first?.kek);
+  });
+
+  it('is not a keyring return without a fragment or a started sign-in', async () => {
+    expect(await keyring.landKeyring()).toBeNull();
+    expect(spy).toEqual([]);
+  });
+});
+
+async function hostedKek(): Promise<CachedKek> {
+  const kek = await crypto.subtle.importKey('raw', SUBKEY, 'HKDF', false, ['deriveKey', 'deriveBits']);
+  return { scope: SCOPE, keyring_version: RING, key_version: 1, kek, cachedAt: Date.now() };
+}
+
+describe('hosted EncryptedDrive', () => {
+  const open = () => render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+  const noPassphrase = () => {
+    expect(screen.queryByLabelText(/Passphrase/)).toBeNull();
+    expect(screen.queryByLabelText('Recovery key')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Set up encryption' })).toBeNull();
+  };
+
+  it('on first open creates the key and the recovery envelope with no prompt, and wraps both under the keyring key', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const created: unknown[] = [];
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'createKey' || action === 'unlock') created.push(input); return real<T>(action, input); };
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    noPassphrase();
+    // The sealed key is under a random 32-byte secret that only a keyring envelope holds.
+    const secret = created[0] as string;
+    expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(JSON.stringify({ ...localStorage })).not.toContain(secret);
+    const ctx = (purpose: string) => ({ app: 'kydrive', orgId: 'org-a', userId: 'sub-1', purpose, keyVersion: 1 });
+    const local = Uint8Array.from(atob(localStorage.getItem('kydrive-vault-local:u1')!), c => c.charCodeAt(0));
+    expect(new TextDecoder().decode(await openEnvelope(kek.kek, ctx('local'), local))).toBe(secret);
+    // The recovery identity travels as an envelope, and opens only under the right key, org, user and version.
+    const envelope = Uint8Array.from(atob(fake.recoveryBody!.keyring_envelope!), c => c.charCodeAt(0));
+    expect(new TextDecoder().decode(await openEnvelope(kek.kek, ctx('recovery'), envelope))).toBe(RECOVERY);
+    const other = await crypto.subtle.importKey('raw', crypto.getRandomValues(new Uint8Array(32)), 'HKDF', false, ['deriveKey']);
+    for (const [name, key, c] of [['key', other, ctx('recovery')], ['org', kek.kek, { ...ctx('recovery'), orgId: 'org-b' }], ['user', kek.kek, { ...ctx('recovery'), userId: 'sub-2' }], ['version', kek.kek, { ...ctx('recovery'), keyVersion: 2 }], ['purpose', kek.kek, ctx('local')]] as const) {
+      await expect(openEnvelope(key, c, envelope), name).rejects.toMatchObject({ code: 'decrypt_failed' });
+    }
+    // Nothing the server sees holds the subkey, the secret or the recovery identity.
+    const sent = JSON.stringify(fake.requests.map(r => ({ u: r.url, h: r.headers, b: new TextDecoder().decode(r.body) })));
+    for (const e of [...encodings(SUBKEY), secret]) expect(sent).not.toContain(e);
+    expect(sent).not.toContain(RECOVERY);
+    expect(kek.kek.extractable).toBe(false);
+  });
+
+  it('opens again after a reload from the cached key alone, and on a new browser from the server envelope', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    cleanup(); resetVaultSession(); fake.locked = true;
+
+    // Reload: no fragment, the cache is all there is.
+    keyring.setLanding(null); mem.kek = kek;
+    const unlocked: unknown[] = [];
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'unlock') unlocked.push(input); return real<T>(action, input); };
+    open();
+    await waitFor(() => expect(unlocked.length).toBe(1));
+    noPassphrase();
+
+    // A new browser: empty storage, the account's key already enrolled, and the recovery key is not typed.
+    cleanup(); resetVaultSession(); localStorage.clear(); fake.locked = true;
+    const restored: unknown[] = [];
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'recoveryRestore') restored.push(input); return real<T>(action, input); };
+    open();
+    await waitFor(() => expect(restored.length).toBe(1));
+    expect((restored[0] as { Recovery: string }).Recovery).toBe(RECOVERY);
+    noPassphrase();
+    await waitFor(() => expect(localStorage.getItem('kydrive-vault-key:u1')).toBeTruthy());
+  });
+
+  it('a browser set up with a passphrase before the keyring asks for it once, then keeps it under the keyring key', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    localStorage.setItem('kydrive-vault-key:u1', 'old-sealed-key'); fake.locked = true;
+    const unlocked: unknown[] = [];
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'unlock') unlocked.push(input); return real<T>(action, input); };
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    const field = await screen.findByLabelText(/Passphrase/);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBeNull();
+    fireEvent.change(field, { target: { value: 'the old passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect((unlocked[0] as { Passphrase: string }).Passphrase).toBe('the old passphrase');
+    // The passphrase is now held by a keyring envelope, not stored in the clear.
+    const env = Uint8Array.from(atob(localStorage.getItem('kydrive-vault-local:u1')!), c => c.charCodeAt(0));
+    expect(new TextDecoder().decode(await openEnvelope(kek.kek, { app: 'kydrive', orgId: 'org-a', userId: 'sub-1', purpose: 'local', keyVersion: 1 }, env))).toBe('the old passphrase');
+    expect(JSON.stringify({ ...localStorage })).not.toContain('the old passphrase');
+  });
+
+  it('stays locked, writing nothing, without a key (continue without encryption key, failed or expired handoffs)', async () => {
+    for (const error of ['continued_without_key', 'binding_expired', 'seed_missing', 'decrypt_failed', 'downgrade_refused', 'storage_unavailable'] as const) {
+      cleanup(); resetVaultSession(); fake.requests.length = 0; mem.kek = undefined;
+      // A refused key is never replaced by an older cache; any other failure with no cache has no key at all.
+      if (error === 'decrypt_failed') mem.kek = await hostedKek();
+      keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek: null, error });
+      open();
+      expect(await screen.findByRole('button', { name: /^Unlock with / })).toBeTruthy();
+      noPassphrase();
+      expect(fake.requests.filter(r => r.method !== 'GET')).toEqual([]);
+      expect(localStorage.getItem('kydrive-vault-key:u1')).toBeNull();
+    }
+  });
+
+  it('runs no hosted flow without a keyring scope: the passphrase screens are unchanged', async () => {
+    open();
+    expect(await screen.findByRole('button', { name: 'Set up encryption' })).toBeTruthy();
+  });
+
+  it('signs in again once when the first write is refused, then stops on a message', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const starts = vi.fn(async () => new Response(JSON.stringify({ url: `${ISSUER}/authorize?keyring_pk=${[...mem.seeds.keys()][0]}` }), { status: 200 }));
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/sso/kysignon/start') return starts();
+      if (String(input) === '/api/devices/approve') return new Response(JSON.stringify({ error: 'no' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+      return fake.fetch(input, init);
+    });
+    open();
+    await waitFor(() => expect(starts).toHaveBeenCalledTimes(1));
+    cleanup(); resetVaultSession();
+    open();
+    expect(await screen.findByText(/no/)).toBeTruthy();
+    expect(starts).toHaveBeenCalledTimes(1);
+    // Landing from the restart must not forget it: only a successful write does.
+    expect(sessionStorage.getItem('ky-keyring-retried')).toBe('1');
+    expect(fake.requests.filter(r => r.method !== 'GET' && r.url !== '/api/devices/approve')).toEqual([]);
+  });
+
+  it('forgets the cached key when the session is gone (back-channel logout) and at sign-out', async () => {
+    mem.kek = await hostedKek();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => Response.json(
+      String(input) === '/api/settings?sso_route=1' ? { sso_required: true, sso_enabled: true, keyring_issuer: ISSUER } : { authenticated: false },
+    )));
+    const { App } = await import('../App');
+    render(<App />);
+    await waitFor(() => expect(mem.kek).toBeUndefined());
+  });
+
+  it('forgets the cached key at sign-out', async () => {
+    mem.kek = await hostedKek();
+    await keyring.clearKeyring();
+    expect(mem.kek).toBeUndefined();
+  });
+});
