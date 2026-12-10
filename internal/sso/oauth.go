@@ -196,15 +196,16 @@ func strongOIDCContext(ctx context.Context) context.Context {
 
 func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	var raw struct {
-		Sub               string `json:"sub"`
-		SID               string `json:"sid"`
-		Email             string `json:"email"`
-		Name              string `json:"name"`
-		PreferredUsername string `json:"preferred_username"`
-		Role              string `json:"role"`
-		OrgID             string `json:"org_id"`
-		ExportOnly        bool   `json:"export_only"`
-		AuthTime          int64  `json:"auth_time"`
+		Sub               string        `json:"sub"`
+		SID               string        `json:"sid"`
+		Email             string        `json:"email"`
+		Name              string        `json:"name"`
+		PreferredUsername string        `json:"preferred_username"`
+		Role              string        `json:"role"`
+		OrgID             string        `json:"org_id"`
+		ExportOnly        bool          `json:"export_only"`
+		AuthTime          int64         `json:"auth_time"`
+		Keyring           *KeyringClaim `json:"keyring_handoff"`
 	}
 	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" {
 		return nil, ErrInvalidIDToken
@@ -220,5 +221,5 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	if username == "" {
 		username = raw.Sub
 	}
-	return &IdentityClaims{Subject: raw.Sub, Email: raw.Email, Name: raw.Name, PreferredUsername: username, Role: raw.Role, OrgID: raw.OrgID, ExportOnly: raw.ExportOnly, SessionID: raw.SID, IssuedAt: idToken.IssuedAt, AuthTime: authTime}, nil
+	return &IdentityClaims{Subject: raw.Sub, Email: raw.Email, Name: raw.Name, PreferredUsername: username, Role: raw.Role, OrgID: raw.OrgID, ExportOnly: raw.ExportOnly, SessionID: raw.SID, IssuedAt: idToken.IssuedAt, AuthTime: authTime, Issuer: idToken.Issuer, Keyring: raw.Keyring}, nil
 }

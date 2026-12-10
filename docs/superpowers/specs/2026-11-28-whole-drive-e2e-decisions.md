@@ -66,6 +66,11 @@ below them is kept as the record of what was weighed.
   Enterprise deployments, never on the shared install.
 - Clients tell users plainly, when the key is created: losing every device and the recovery
   key loses your personal files.
+- **Hosted keyring (9 Dec, option A of KyIdentity's app-keyring design):** a hosted account's
+  browser never asks for a passphrase or shows a recovery key. The recovery identity is sealed under
+  the app subkey KyIdentity hands over (`#kh=`), stored as `keyring_envelope` beside the copy, and
+  the one `KYR1` Emergency Kit restores it on a new browser. Self-hosted installs keep this section
+  as written. The chain and the copy are unchanged, so 12A and 12C stand.
 
 ### D13. Decrypting code never comes from a server the user has to trust
 

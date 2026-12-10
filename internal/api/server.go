@@ -434,6 +434,8 @@ func (s *Server) routes() {
 	// SSO
 	s.mux.HandleFunc("POST /api/sso/route", s.handleSignInRoute)
 	s.mux.HandleFunc("/api/sso/kysignon/login", s.handleKySignOnLogin)
+	s.mux.HandleFunc("POST /api/sso/kysignon/start", s.handleKeyringStart)
+	s.mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.requireAuthenticated(s.handleKeyringBinding))
 	s.mux.HandleFunc("/api/sso/kysignon/callback", s.handleKySignOnCallback)
 	s.mux.HandleFunc("/api/sso/kysignon/sync", s.handleKySignOnSyncWebhook)
 	s.mux.HandleFunc("POST /api/sso/kysignon/backchannel-logout", s.handleKySignOnBackchannelLogout)

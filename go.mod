@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	filippo.io/age v1.4.0
-	github.com/Busnes-app/ky-primitives v0.13.2-0.20261205050136-f9e50bcc51d6
+	github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae
 	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/aws/smithy-go v1.28.11
@@ -38,7 +38,7 @@ require (
 	github.com/q-uint/xsd-datetime v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/scim2/filter-parser/v2 v2.3.1 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

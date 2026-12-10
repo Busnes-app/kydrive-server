@@ -190,3 +190,37 @@ func TestRecoveryChainPastTheOldLimit(t *testing.T) {
 		}
 	}
 }
+
+// Only the newest row keeps a keyring envelope: a rotation takes the older ciphertext with it.
+func TestRecoveryKeyringEnvelopeLivesOnTheNewestRow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "enveloped", Username: "enveloped", Email: "e@local.test", Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	d := st.Drive()
+	identity := recoveryMust(vaultclient.GenerateIdentity())
+	if err := d.EnrollVaultKey(ctx, "enveloped", drive.VaultKey(identity.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	first, second := recoveryMust(vaultclient.GenerateRecoveryKey()), recoveryMust(vaultclient.GenerateRecoveryKey())
+	envelope := append([]byte{1}, make([]byte, 40)...)
+	up := recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "enveloped", identity, first))
+	if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: up.Record, Copy: up.Copy, Envelope: envelope}); err != nil {
+		t.Fatal(err)
+	}
+	rotated := recoveryMust(vaultclient.RotateRecovery(up.Record, identity, first, second))
+	if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: rotated.Record, Copy: rotated.Copy}); err != nil {
+		t.Fatal(err)
+	}
+	var kept int
+	if err := testdb.Open(t, cfg).QueryRow(`SELECT COUNT(*) FROM drive_vault_recovery WHERE keyring_envelope<>''`).Scan(&kept); err != nil || kept != 0 {
+		t.Fatalf("%d envelopes survive the rotation (%v)", kept, err)
+	}
+}

@@ -469,3 +469,51 @@ func TestVaultRecoveryLimitsAndOrigin(t *testing.T) {
 		t.Fatalf("recovery attempts were not all audited: %v", counted)
 	}
 }
+
+// A hosted account's recovery identity also travels as a keyring/1 envelope the server cannot open
+// (spec 7, item 12): it is stored with the copy, returned with it, and replaced with it.
+func TestVaultRecoveryKeyringEnvelope(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	publisher, witnessKey := must(hybridsig.Generate()), must(hybridsig.Generate())
+	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	srv = api.NewServer(cfg, st)
+	f := recoveryFixture{t: t, srv: srv}
+	device := linkSigned(t, srv, loginAs(t, srv, st, "vrenv", "user"), api.DeviceOriginForTest(srv))
+	identity, recovery := must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateRecoveryKey())
+	f.do(device, "PUT", "/api/vault-keys", identity.PublicKey(), 204)
+	upload := must(vaultclient.RegisterRecovery(drive.DefaultOrg, "usr_vrenv", identity, recovery))
+	body := func(envelope []byte) map[string]any {
+		return map[string]any{"record": upload.Record, "copy": upload.Copy, "keyring_envelope": envelope}
+	}
+	envelope := append([]byte{1, 0, 0, 0, 1}, bytes.Repeat([]byte{7}, 28+len("AGE-SECRET-KEY-PQ-1")+64)...)
+	for name, bad := range map[string][]byte{"wrong version": append([]byte{2}, envelope[1:]...), "too short": envelope[:32], "too long": bytes.Repeat([]byte{1}, drive.MaxKeyringEnvelope+1)} {
+		f.do(device, "POST", "/api/vault-recovery", body(bad), 400)
+		_ = name
+	}
+	f.do(device, "POST", "/api/vault-recovery", body(envelope), 204)
+	f.do(device, "POST", "/api/vault-recovery", body(envelope), 204) // an exact retry
+
+	var got struct {
+		Envelope []byte `json:"keyring_envelope"`
+	}
+	f.decode(f.do(device, "GET", "/api/vault-recovery", nil, 200), &got)
+	if !bytes.Equal(got.Envelope, envelope) {
+		t.Fatal("the stored envelope did not round-trip")
+	}
+	var fetched vaultclient.RecoveryUpload
+	f.decode(f.do(device, "GET", "/api/vault-recovery", nil, 200), &fetched)
+	if opened, err := vaultclient.OpenRecovery(fetched, recovery); err != nil || opened.PublicKey().Fingerprint() != identity.PublicKey().Fingerprint() {
+		t.Fatalf("the signed copy no longer opens beside an envelope: %v", err)
+	}
+	// A rotation replaces the copy and drops the old envelope with it.
+	head := f.head(device, "usr_vrenv")
+	next := must(vaultclient.GenerateRecoveryKey())
+	rotated := must(vaultclient.RotateRecovery(head, identity, recovery, next))
+	f.do(device, "POST", "/api/vault-recovery", rotated, 204)
+	got.Envelope = nil
+	f.decode(f.do(device, "GET", "/api/vault-recovery", nil, 200), &got)
+	if len(got.Envelope) != 0 {
+		t.Fatal("a rotation without an envelope kept the previous one")
+	}
+}

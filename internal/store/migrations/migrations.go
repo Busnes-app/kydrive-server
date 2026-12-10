@@ -347,6 +347,21 @@ CREATE INDEX IF NOT EXISTS shared_dav_locks_expiry ON shared_dav_locks(expires_a
 		Name:     "shared_dav_locks_hashed",
 		Postgres: `DELETE FROM shared_dav_locks;`,
 	},
+	{
+		// Keyring handoff (docs/KEYRING.md in KyIdentity): the single-use binding a keyring sign-in
+		// leaves on its session, and the single-use flag that lets the first browser link skip
+		// step-up. Unix seconds; empty or zero means none.
+		Version: 17,
+		Name:    "session_keyring_binding",
+		SQLite: `ALTER TABLE sessions ADD COLUMN keyring_binding TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN keyring_binding_until BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN keyring_delivered BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE sessions ADD COLUMN keyring_approve_until BIGINT NOT NULL DEFAULT 0;`,
+		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_binding TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_binding_until BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_delivered BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_approve_until BIGINT NOT NULL DEFAULT 0;`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

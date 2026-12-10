@@ -1080,6 +1080,51 @@ func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Tim
 	return nil
 }
 
+func (s *sessionStore) SetKeyringBinding(ctx context.Context, tokenHash, binding string, delivered bool, until time.Time) error {
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_binding = ?, keyring_binding_until = ?, keyring_delivered = ?, keyring_approve_until = 0 WHERE token_hash = ?`), binding, until.Unix(), delivered, tokenHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrNotFound, err)
+	}
+	return nil
+}
+
+func (s *sessionStore) ClaimKeyringBinding(ctx context.Context, tokenHash string, now time.Time) (string, error) {
+	var binding string
+	var delivered bool
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT keyring_binding, keyring_delivered FROM sessions WHERE token_hash = ?`), tokenHash).Scan(&binding, &delivered)
+	if errorsIs(err, sql.ErrNoRows) || err == nil && binding == "" {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	approve := int64(0)
+	if delivered {
+		approve = now.Add(KeyringApproveWindow).Unix()
+	}
+	// Matching the binding just read, unexpired, makes this statement the single winner of a race.
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_binding = '', keyring_binding_until = 0, keyring_delivered = false, keyring_approve_until = ? WHERE token_hash = ? AND keyring_binding = ? AND keyring_binding_until > ?`), approve, tokenHash, binding, now.Unix())
+	if err != nil {
+		return "", err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return "", errors.Join(ErrNotFound, err)
+	}
+	return binding, nil
+}
+
+func (s *sessionStore) SpendKeyringApprove(ctx context.Context, tokenHash string, now time.Time) (bool, error) {
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_approve_until = 0 WHERE token_hash = ? AND keyring_approve_until > ?`), tokenHash, now.Unix())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) error {
 	q := s.store.rebind("DELETE FROM sessions WHERE token_hash = ?")
 	_, err := s.store.db.ExecContext(ctx, q, tokenHash)

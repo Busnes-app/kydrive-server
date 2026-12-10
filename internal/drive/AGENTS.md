@@ -88,6 +88,7 @@ Own drive schema and domain operations over the application's database and blob 
   and linked device for gateway reads. Schema 35 reserves checkpoint bytes in the vault and
   org pool before streaming to sealed blob storage. Publication rechecks the live grant and
   commits the digest. Failed uploads release their reservation, and interrupted uploads age out.
+- Schema 49 (`vault_recovery.go`) adds `drive_vault_recovery.keyring_envelope`: the recovery identity sealed under the hosted keyring key (`VaultRecovery.Envelope`, JSON `keyring_envelope`), kept beside the copy on the newest row, cleared with it by the next commit, bounded to `MaxKeyringEnvelope` and a leading `0x01`. The server cannot open it and the `hybridsig` chain does not cover it; its integrity is its AES-GCM tag.
 - Schema 36 (`vault_recovery.go`) keeps each account's recovery chain, derived from its user
   key row, with only the newest row holding the opaque copy. A recovery-signed replacement
   updates the user key in the same transaction. Vault records and revisions need a signer

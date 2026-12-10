@@ -99,6 +99,9 @@ type UserStore interface {
 	CountUsers(ctx context.Context) (int, error)
 }
 
+// KeyringApproveWindow is how long after a delivered claim one browser link may skip step-up.
+const KeyringApproveWindow = 60 * time.Second
+
 // SessionStore defines repository operations for active login sessions.
 type SessionStore interface {
 	// CreateSession refuses when the password or the MFA state changed since the caller checked them.
@@ -106,6 +109,15 @@ type SessionStore interface {
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
 	// StepUp records at as the session's latest step-up; ErrNotFound when the session is gone.
 	StepUp(ctx context.Context, tokenHash string, at time.Time) error
+	// SetKeyringBinding records the single-use handoff binding a keyring sign-in made, claimable
+	// until the given time. delivered is KyIdentity's ID-token verdict, never the browser's.
+	SetKeyringBinding(ctx context.Context, tokenHash, binding string, delivered bool, until time.Time) error
+	// ClaimKeyringBinding returns and deletes the binding in one statement; ErrNotFound when none is
+	// live (never set, spent or past until). A delivered binding also opens the session's
+	// approve-only window until now+KeyringApproveWindow.
+	ClaimKeyringBinding(ctx context.Context, tokenHash string, now time.Time) (string, error)
+	// SpendKeyringApprove consumes the approve-only window; false when none is open.
+	SpendKeyringApprove(ctx context.Context, tokenHash string, now time.Time) (bool, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	// EndSSOSubject ends the provider subject's sessions whose credentials were verified

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
@@ -24,10 +25,28 @@ import (
 func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	stepUp := q.Get("step_up") == "1"
-	browser := s.multi() && !stepUp && q.Get("web") == "1"
-	back := signInReturn(q.Get("return"))
+	// keyring_pk starts only by POST (handleKeyringStart), so it never reaches an access log.
+	if q.Has("keyring_pk") {
+		s.writeError(w, http.StatusBadRequest, "keyring_pk must be sent by POST")
+		return
+	}
+	s.startKySignOn(w, r, ssoStart{
+		stepUp: stepUp, browser: s.multi() && !stepUp && q.Get("web") == "1", back: signInReturn(q.Get("return")),
+		retry: q.Get("retry") == "1", failed: q.Get("sso_failed") == "1", hint: q.Get("login_hint"),
+	})
+}
+
+// ssoStart is one sign-in start. keyringPK is set only by the POST start; json answers
+// {"url"} instead of redirecting.
+type ssoStart struct {
+	stepUp, browser, retry, failed, json bool
+	back, hint, keyringPK                string
+}
+
+func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStart) {
+	stepUp, browser, back := o.stepUp, o.browser, o.back
 	fail := func(status int, message string) {
-		if browser {
+		if browser && !o.json {
 			http.Redirect(w, r, signInPage(back, true), http.StatusSeeOther)
 		} else {
 			s.writeError(w, status, message)
@@ -36,6 +55,10 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.config.SSO.Enabled {
 		fail(http.StatusNotFound, "Sign-on is disabled")
 		return
+	}
+	ttl := 300
+	if o.keyringPK != "" {
+		ttl = int(keyringFlowTTL / time.Second)
 	}
 	state := crypto.RandomHex(16)
 	var loopMarker string
@@ -47,7 +70,7 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 		if c, err := r.Cookie(ssoRecentCookie); err == nil {
 			marker = c.Value
 		}
-		if q.Get("retry") != "1" && !ssoroute.ShouldAutoRedirect(key, marker, now, q.Get("sso_failed") == "1") {
+		if !o.retry && !ssoroute.ShouldAutoRedirect(key, marker, now, o.failed) {
 			fail(http.StatusConflict, "Sign-in already attempted")
 			return
 		}
@@ -80,12 +103,15 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kysignon/callback", s.config.Server.AppURL)
 	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp)
+	if err == nil && o.keyringPK != "" {
+		authURL, err = keyringhandoff.WithKeyringPK(authURL, o.keyringPK)
+	}
 	if err != nil {
 		log.Printf("sso: authorization URL: %v", err)
 		fail(http.StatusBadGateway, "Sign-on provider unavailable")
 		return
 	}
-	if hint := q.Get("login_hint"); hint != "" && !s.multi() && !stepUp && s.config.SSO.Configured() &&
+	if hint := o.hint; hint != "" && !s.multi() && !stepUp && s.config.SSO.Configured() &&
 		ssoroute.Decide(hint, s.signInDomains(r.Context())) == ssoroute.SSO {
 		if withHint, err := ssoroute.WithLoginHint(authURL, hint); err == nil {
 			w.Header().Set("Referrer-Policy", "no-referrer")
@@ -98,7 +124,7 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 		Name:     s.flowCookie("ky_pkce_") + state,
 		Value:    verifier,
 		Path:     "/",
-		MaxAge:   300,
+		MaxAge:   ttl,
 		HttpOnly: true,
 		Secure:   s.config.Security.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
@@ -107,15 +133,23 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 		Name:     s.flowCookie("ky_nonce_") + state,
 		Value:    nonce,
 		Path:     "/",
-		MaxAge:   300,
+		MaxAge:   ttl,
 		HttpOnly: true,
 		Secure:   s.config.Security.CookieSecure,
 		SameSite: http.SameSiteLaxMode,
 	})
+	if o.keyringPK != "" {
+		s.browserSSOCookie(w, keyringCookie+state, s.keyringCookieValue(state, o.keyringPK), ttl)
+	}
 
 	if browser {
 		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
-		s.browserSSOCookie(w, ssoReturnCookie+state, base64.RawURLEncoding.EncodeToString([]byte(back)), 300)
+		s.browserSSOCookie(w, ssoReturnCookie+state, base64.RawURLEncoding.EncodeToString([]byte(back)), ttl)
+	}
+	if o.json {
+		w.Header().Set("Cache-Control", "no-store")
+		s.writeJSON(w, http.StatusOK, map[string]string{"url": authURL})
+		return
 	}
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
@@ -158,10 +192,25 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	keyringPK := ""
+	if c, err := r.Cookie(s.flowCookie(keyringCookie) + state); err == nil {
+		s.browserSSOCookie(w, keyringCookie+state, "", -1)
+		if keyringPK = s.keyringCookiePK(state, c.Value); keyringPK == "" {
+			fail(http.StatusBadRequest, "Invalid or expired SSO state")
+			return
+		}
+	}
+
 	redirectURI := fmt.Sprintf("%s/api/sso/kysignon/callback", s.config.Server.AppURL)
 	claims, err := s.kysignon.ExchangeCode(r.Context(), code, verifier, redirectURI, nonceCookie.Value)
 	if err != nil {
 		fail(http.StatusUnauthorized, "SSO verification failed")
+		return
+	}
+	// The SPA checks the binding's issuer against the configured one, so a different iss is refused here.
+	if keyringPK != "" && (!s.multi() || claims.Issuer != strings.TrimRight(s.config.SSO.KySignOnIssuer, "/") ||
+		claims.Keyring != nil && claims.Keyring.OrgID != claims.OrgID) {
+		fail(http.StatusForbidden, "Keyring claim refused")
 		return
 	}
 	if c, err := r.Cookie("ky_stepup_" + state); err == nil {
@@ -234,10 +283,11 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		fail(403, "Account is inactive")
 		return
 	}
+	var issued *store.Session
 	if exportOnly {
-		_, _, err = s.sessions.IssueExportSession(r.Context(), w, r, user, claims.SessionID, claims.IssuedAt)
+		issued, _, err = s.sessions.IssueExportSession(r.Context(), w, r, user, claims.SessionID, claims.IssuedAt)
 	} else {
-		_, _, err = s.sessions.IssueSSOSession(r.Context(), w, r, user, claims.SessionID, claims.IssuedAt)
+		issued, _, err = s.sessions.IssueSSOSession(r.Context(), w, r, user, claims.SessionID, claims.IssuedAt)
 	}
 	if errors.Is(err, store.ErrSSOSessionEnded) {
 		fail(http.StatusUnauthorized, "SSO session already ended")
@@ -250,6 +300,11 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 
 	if exportOnly {
 		back = "/api/export"
+	}
+	if keyringPK != "" {
+		// A fragment on Location would be replaced by the handoff's #kh=; the SPA keeps it aside.
+		back, _, _ = strings.Cut(back, "#")
+		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI, exportOnly)
 	}
 	if browser {
 		writeSSOLoopCookie(w, "", -1)
