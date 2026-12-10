@@ -18,7 +18,7 @@ import { loadBridge } from './bridge';
 import { PinChanged, VaultChanged, vaultSession } from './client';
 import type { Checked } from './client';
 import { sealLink, sharingStatus } from './links';
-import { currentKek, keyringScope, restartOnce, startSignIn, wrapFor } from './keyring';
+import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
@@ -159,6 +159,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
             if (e instanceof HttpError && restartOnce()) { await unlockWithAccount(); return; }
             throw e;
           }
+          restartDone();
         }
         if (!live) return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }

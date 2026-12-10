@@ -305,6 +305,8 @@ describe('hosted EncryptedDrive', () => {
     open();
     expect(await screen.findByText(/no/)).toBeTruthy();
     expect(starts).toHaveBeenCalledTimes(1);
+    // Landing from the restart must not forget it: only a successful write does.
+    expect(sessionStorage.getItem('ky-keyring-retried')).toBe('1');
     expect(fake.requests.filter(r => r.method !== 'GET' && r.url !== '/api/devices/approve')).toEqual([]);
   });
 

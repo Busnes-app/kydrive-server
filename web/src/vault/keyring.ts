@@ -70,7 +70,6 @@ export async function landKeyring(): Promise<Landing | null> {
     const have = typeof me === 'object' && me !== null ? (me as { keyring_scope?: unknown }).keyring_scope : null;
     if (!Array.isArray(have) || have.length !== 4) throw new KeyringError('decrypt_failed');
     const kek = await consumeHandoff({ fragment, binding, expected: { issuer: have[0], clientId: have[3], redirectUri: `${location.origin}/api/sso/kysignon/callback` }, adapter: wasmAdapter(await loadBridge()), store: keys });
-    sessionStorage.removeItem(RETRIED);
     restoreReturnHash();
     return { kek, error: null };
   } catch (e) {
@@ -118,6 +117,9 @@ export function restartOnce(): boolean {
   sessionStorage.setItem(RETRIED, '1');
   return true;
 }
+
+// restartDone forgets the restart once a hosted write succeeded, so a later failure may restart again.
+export function restartDone(): void { sessionStorage.removeItem(RETRIED); }
 
 // Test seams: the public key a started sign-in left in this tab, and a start that skips the browser redirect check.
 export const pendingKeyForTest = () => sessionStorage.getItem(PENDING);
