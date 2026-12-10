@@ -4,7 +4,7 @@ import { Devices } from './Devices';
 import { KyPostSwitch } from './KyPost';
 import { OwnPassword } from './OwnPassword';
 import { PublicLinks } from '../vault/PublicLinks';
-import { names } from '../brand';
+import { names, profile } from '../brand';
 
 export const SETTINGS_SECTIONS = [
   { id: 'account', label: 'Account' },
@@ -25,10 +25,11 @@ export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, use
   const open = SETTINGS_SECTIONS.find(s => s.id === section) ?? SETTINGS_SECTIONS[0];
   // Each section opens with its own description, so the tabs stay put when switching.
   // Never the same word twice: a display name that repeats the username or role is left out.
-  const role = user.role === 'admin' ? 'Administrator' : 'Everyday account';
-  const named = user.display_name && ![user.username.toLowerCase(), role.toLowerCase()].includes(user.display_name.toLowerCase());
+  const role = user.role === 'admin' ? 'Administrator' : profile === 'krotri' ? null : 'Everyday account';
+  const named = user.display_name && ![user.username.toLowerCase(), role?.toLowerCase()].includes(user.display_name.toLowerCase());
+  const who = named ? `${user.display_name} (${user.username})` : user.username;
   const intro = {
-    account: `Signed in as ${named ? `${user.display_name} (${user.username})` : user.username}, ${role === 'Administrator' ? 'an administrator' : 'an everyday account'}.`,
+    account: `Signed in as ${who}${role ? `, an ${role.toLowerCase()}` : ''}.`,
     devices: 'The phones and computers linked to your account.',
     appearance: 'Pick a palette and how it handles light and dark. Match system switches with your device’s setting; Light or Dark keeps one. Your choice applies straight away and is saved in this browser only.',
     files: `How ${names.drive} opens your files, what ${names.mail} may do with them, and your public links.`,
