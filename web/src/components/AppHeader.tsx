@@ -6,7 +6,7 @@ import mitLicenseText from '../mit.txt?raw';
 import { appMark } from '../ky-ui/appmarks.js';
 import { SettingsMenu } from './SettingsMenu';
 import { LegalFooter } from './LegalFooter';
-import { names, brandLine } from '../brand';
+import { names, brandLine, profile } from '../brand';
 
 function revealNavItem(row: HTMLElement, item: Element) {
   if (row.scrollWidth <= row.clientWidth) return;
@@ -70,9 +70,9 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false,
   const [aboutOpen, setAboutOpen] = useState(false);
   const year = new Date().getFullYear();
   const name = appName || names.drive;
-  const role = user.role === 'admin' ? 'Administrator' : 'Everyday account';
+  const role = user.role === 'admin' ? 'Administrator' : profile === 'krotri' ? null : 'Everyday account';
   // Never the same word twice: a display name that repeats the role shows the username instead.
-  const shownName = user.display_name && user.display_name.toLowerCase() !== role.toLowerCase() ? user.display_name : user.username;
+  const shownName = user.display_name && (!role || user.display_name.toLowerCase() !== role.toLowerCase()) ? user.display_name : user.username;
   const personal = workspaces.find(w => w.kind === 'personal');
   // Phones scroll the navigation as one row: keep the current destination in view. Only the
   // row scrolls; scrollIntoView would also move the page.
@@ -135,7 +135,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false,
           <div className="ky-user">
             <div className="ky-user-copy">
               <p className="ky-user-name">{shownName}</p>
-              <p className="ky-user-role">{role}</p>
+              {role && <p className="ky-user-role">{role}</p>}
             </div>
             <div className="ky-user-actions">{actions('ky-settings-menu')}</div>
           </div>
