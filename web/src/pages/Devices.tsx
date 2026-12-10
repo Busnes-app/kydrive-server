@@ -32,6 +32,7 @@ export function Devices() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [linking, setLinking] = useState(false);
+  const [stepUp, stepUpNode] = useStepUp();
 
   async function run(action: () => Promise<void>) {
     setError(''); setBusy(true);
@@ -45,7 +46,7 @@ export function Devices() {
   useEffect(() => { void run(async () => { setRules(await loadPolicy()); await load(); }); }, []);
 
   const revoke = (d: Device, wipe: boolean) => void run(async () => {
-    await remove(`/api/devices/${encodeURIComponent(d.id)}?wipe=${wipe}`);
+    await stepUp(() => remove(`/api/devices/${encodeURIComponent(d.id)}?wipe=${wipe}`));
     setRevoking(null);
     await load();
   });
@@ -61,6 +62,7 @@ export function Devices() {
     </li>)}</ul> : <p className="empty-note">No devices linked.</p>}
     {linking && <LinkPhoneDialog known={list.map(d => d.id)} onClose={() => { setLinking(false); void run(load); }} onRevoke={d => { setLinking(false); setRevoking(d); }} />}
     {revoking && rules && <RevokeDialog device={revoking} rules={rules} busy={busy} onCancel={() => setRevoking(null)} onRevoke={wipe => revoke(revoking, wipe)} />}
+    {stepUpNode}
     {error && <div style={{ marginTop: '1rem' }}><Alert>{error}</Alert></div>}
   </section>;
 }

@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A wipe needs a step-up, and a hosted step-up needs a second factor.** `DELETE /api/devices/{id}`
+  answers `403 step_up_required` when the revoke wipes (`wipe=true`, or the policy default or lock
+  makes it one) and the session has not re-proved itself in the last five minutes; a revoke without
+  a wipe is unchanged. The KyIdentity step-up now sends `acr_values=urn:kysignon:acr:mfa` with
+  `max_age=0`, and a multi-tenant install accepts it only if the ID token's `acr`/`amr` show a
+  password plus an OTP, push or WebAuthn factor, or a passkey (never a recovery code). This covers
+  device approval, phone codes, service tokens, guest and public links and the backup routes.
+  Single-tenant installs are unchanged.
+
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
   A hosted (multi-tenant) browser POSTs its X-Wing `keyring_pk` to `POST /api/sso/kysignon/start`
   (a GET start with `keyring_pk` is 400), checks the returned authorize URL, and returns from

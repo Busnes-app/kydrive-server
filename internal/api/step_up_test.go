@@ -127,7 +127,7 @@ func TestSSOStepUp(t *testing.T) {
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
 		loc, err := url.Parse(w.Header().Get("Location"))
-		if w.Code != http.StatusFound || err != nil || loc.Query().Get("max_age") != "0" {
+		if w.Code != http.StatusFound || err != nil || loc.Query().Get("max_age") != "0" || loc.Query().Get("acr_values") != "urn:kysignon:acr:mfa" {
 			t.Fatalf("step-up redirect: %d %s", w.Code, w.Header().Get("Location"))
 		}
 		claims["nonce"] = loc.Query().Get("nonce")
@@ -225,5 +225,48 @@ func TestSSOStepUp(t *testing.T) {
 	}
 	if err != nil || audited != 6 { // five off-site returns and the second step-up
 		t.Fatalf("SSO step-ups audited %d times: %v", audited, err)
+	}
+}
+
+// TestRevokeWithWipeNeedsStepUp: a wipe erases a device's files, so a stale session cannot ask
+// for one; a plain revoke only cuts access and stays open.
+func TestRevokeWithWipeNeedsStepUp(t *testing.T) {
+	srv, st, _ := setupTestServer(t)
+	user := loginAs(t, srv, st, "wiper", "user")
+	start := time.Now()
+	devices := func() []string {
+		var out []struct{ ID string }
+		got := send(t, srv, "GET", "/api/devices", "", user, "")
+		if err := json.Unmarshal(got.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, len(out))
+		for i, d := range out {
+			ids[i] = d.ID
+		}
+		return ids
+	}
+	linkDevice(t, srv, user)
+	api.SetClockForTest(srv, func() time.Time { return start.Add(stepUpAge()) })
+	id := devices()[0]
+	got := send(t, srv, "DELETE", "/api/devices/"+id+"?wipe=true", "", user, "")
+	if got.Code != http.StatusForbidden || stepUpCode(got) != "password" || len(devices()) != 1 {
+		t.Fatalf("stale wipe: %d %s", got.Code, got.Body.String())
+	}
+	// A policy default of wipe, with no query, is a wipe too.
+	if got = send(t, srv, "DELETE", "/api/devices/"+id, "", user, ""); got.Code != http.StatusForbidden || len(devices()) != 1 {
+		t.Fatalf("stale default wipe: %d %s", got.Code, got.Body.String())
+	}
+	if got = send(t, srv, "POST", "/api/auth/step-up", `{"password":"SuperSecretPass123!"}`, user, ""); got.Code != http.StatusOK {
+		t.Fatalf("step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got = send(t, srv, "DELETE", "/api/devices/"+id+"?wipe=true", "", user, ""); got.Code != http.StatusOK {
+		t.Fatalf("fresh wipe: %d %s", got.Code, got.Body.String())
+	}
+	// Without a wipe, a stale session still revokes.
+	linkDevice(t, srv, user)
+	api.SetClockForTest(srv, func() time.Time { return start.Add(2 * stepUpAge()) })
+	if got = send(t, srv, "DELETE", "/api/devices/"+devices()[0]+"?wipe=false", "", user, ""); got.Code != http.StatusOK {
+		t.Fatalf("stale plain revoke: %d %s", got.Code, got.Body.String())
 	}
 }

@@ -376,6 +376,11 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		s.writeError(w, http.StatusForbidden, "KyIdentity did not ask you to sign in again, so this was not confirmed")
 		return
 	}
+	// A hosted account has a second factor, so a fresh password sign-in alone does not confirm it.
+	if s.multi() && !claims.HasFactor() {
+		s.writeError(w, http.StatusForbidden, "KyIdentity did not confirm a second factor, so this was not confirmed")
+		return
+	}
 	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, claims.AuthTime); err != nil {
 		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
 		return

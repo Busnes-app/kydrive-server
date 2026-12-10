@@ -205,6 +205,8 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		OrgID             string        `json:"org_id"`
 		ExportOnly        bool          `json:"export_only"`
 		AuthTime          int64         `json:"auth_time"`
+		ACR               string        `json:"acr"`
+		AMR               []string      `json:"amr"`
 		Keyring           *KeyringClaim `json:"keyring_handoff"`
 	}
 	if err := idToken.Claims(&raw); err != nil || raw.Sub == "" {
@@ -221,5 +223,5 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	if username == "" {
 		username = raw.Sub
 	}
-	return &IdentityClaims{Subject: raw.Sub, Email: raw.Email, Name: raw.Name, PreferredUsername: username, Role: raw.Role, OrgID: raw.OrgID, ExportOnly: raw.ExportOnly, SessionID: raw.SID, IssuedAt: idToken.IssuedAt, AuthTime: authTime, Issuer: idToken.Issuer, Keyring: raw.Keyring}, nil
+	return &IdentityClaims{Subject: raw.Sub, Email: raw.Email, Name: raw.Name, PreferredUsername: username, Role: raw.Role, OrgID: raw.OrgID, ExportOnly: raw.ExportOnly, SessionID: raw.SID, IssuedAt: idToken.IssuedAt, AuthTime: authTime, ACR: raw.ACR, AMR: raw.AMR, Issuer: idToken.Issuer, Keyring: raw.Keyring}, nil
 }

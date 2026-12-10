@@ -190,6 +190,11 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A wipe erases a device's data, so it needs a fresh step-up; a plain revoke only cuts access
+	// (the owner can always link the device again) and stays one click.
+	if wipe && !s.stepUpOK(w, r) {
+		return
+	}
 	if err = s.store.Drive().RevokeDevice(r.Context(), user, r.PathValue("id"), wipe); err != nil {
 		s.driveError(w, err)
 		return

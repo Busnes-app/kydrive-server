@@ -291,3 +291,31 @@ func TestKySignOnWebhookMFAResetSignsOut(t *testing.T) {
 		t.Fatalf("post-reset login: %v", err)
 	}
 }
+
+func TestHasFactor(t *testing.T) {
+	const mfa, pw = "urn:kysignon:acr:mfa", "urn:kysignon:acr:password"
+	for name, c := range map[string]struct {
+		acr  string
+		amr  []string
+		want bool
+	}{
+		"password and otp":     {mfa, []string{"pwd", "mfa", "otp"}, true},
+		"password and push":    {mfa, []string{"pwd", "mfa", "urn:kysignon:amr:push"}, true},
+		"password and key":     {mfa, []string{"pwd", "mfa", "urn:kysignon:amr:webauthn"}, true},
+		"passkey":              {mfa, []string{"urn:kysignon:amr:webauthn", "mfa"}, true},
+		"nothing":              {"", nil, false},
+		"password":             {pw, []string{"pwd"}, false},
+		"mfa without a factor": {mfa, []string{"pwd", "mfa"}, false},
+		"no mfa marker":        {mfa, []string{"pwd", "otp"}, false},
+		"password acr":         {pw, []string{"pwd", "mfa", "otp"}, false},
+		"recovery":             {mfa, []string{"pwd", "mfa", "otp", "urn:kysignon:amr:recovery"}, false},
+		"otp alone":            {mfa, []string{"otp", "mfa"}, false},
+	} {
+		if got := (&sso.IdentityClaims{ACR: c.acr, AMR: c.amr}).HasFactor(); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+	if (*sso.IdentityClaims)(nil).HasFactor() {
+		t.Error("nil claims")
+	}
+}

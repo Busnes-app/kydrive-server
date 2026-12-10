@@ -30,13 +30,21 @@ func (s *Server) stepUpFresh(sess *store.Session) bool {
 // stepUpWindow. Bearer callers have no session and are refused the same way.
 func (s *Server) requireStepUp(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
-		if sess == nil || !s.stepUpFresh(sess) {
-			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": stepUpMethod(s.driveUser(r))})
-			return
+		if s.stepUpOK(w, r) {
+			h(w, r)
 		}
-		h(w, r)
 	}
+}
+
+// stepUpOK is requireStepUp's check for a handler that needs it only on some requests; it
+// writes the step_up_required answer when it returns false.
+func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request) bool {
+	sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
+	if sess != nil && s.stepUpFresh(sess) {
+		return true
+	}
+	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": stepUpMethod(s.driveUser(r))})
+	return false
 }
 
 // handleStepUp re-proves a local account by its password, under the login limits.
