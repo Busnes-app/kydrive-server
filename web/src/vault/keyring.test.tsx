@@ -138,6 +138,15 @@ describe('keyring sign-in', () => {
     expect(everything).not.toContain('kh=');
   });
 
+  it('landing from a restarted sign-in keeps the one-restart limit', async () => {
+    sessionStorage.setItem('ky-keyring-retried', '1');
+    await beginReturn();
+    expect((await keyring.landKeyring())?.error).toBeNull();
+    expect(keyring.restartOnce()).toBe(false);
+    keyring.restartDone();
+    expect(keyring.restartOnce()).toBe(true);
+  });
+
   it('reads a handoff only for the exact scope, and drops a cache of another account', async () => {
     await beginReturn();
     keyring.setKeyringScope(SCOPE);
