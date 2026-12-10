@@ -2,14 +2,31 @@ package api
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
-// stepUpWindow is how long a re-proof of identity lets a session mint credentials that outlive it.
+// stepUpWindow is how long a re-proof of identity stays usable.
 const stepUpWindow = 5 * time.Minute
+
+// Two actions take a step-up of their own, proved for that action alone and spent by it: a
+// wipe (per device) and the approval of a linked device, which can enrol a first vault key.
+// Every other guarded route takes the general step-up, action "", good for stepUpWindow.
+const (
+	stepUpApprove = "approve"
+	wipePrefix    = "wipe:"
+)
+
+func stepUpWipe(deviceID string) string { return wipePrefix + deviceID }
+
+// validStepUpAction accepts the general step-up or one of the two bound actions.
+func validStepUpAction(a string) bool {
+	id, wipe := strings.CutPrefix(a, wipePrefix)
+	return a == "" || a == stepUpApprove || wipe && id != "" && len(id) <= 64
+}
 
 type sessionKey struct{}
 
@@ -21,29 +38,55 @@ func stepUpMethod(u *store.User) string {
 	return "sso"
 }
 
-func (s *Server) stepUpFresh(sess *store.Session) bool {
-	return !sess.StepUpAt.IsZero() && s.now().Sub(sess.StepUpAt) <= stepUpWindow
+// stepUpFresh reports whether sess holds an unspent, unexpired step-up for action: the general
+// one for "", otherwise the one proved for that action.
+func (s *Server) stepUpFresh(sess *store.Session, action string) bool {
+	at := sess.StepUpAt
+	if action != "" {
+		if sess.StepUpAction != action {
+			return false
+		}
+		at = sess.BoundStepUpAt
+	}
+	return !at.IsZero() && s.now().Sub(at) <= stepUpWindow
 }
 
 // requireStepUp guards creation of credentials that outlive the session (service tokens,
-// linked computers, guest links): the session must have re-proved its user within
-// stepUpWindow. Bearer callers have no session and are refused the same way.
+// guest links, backup keys): the session must have re-proved its user within stepUpWindow.
+// Bearer callers have no session and are refused the same way.
 func (s *Server) requireStepUp(h http.HandlerFunc) http.HandlerFunc {
+	return s.requireStepUpFor("", h)
+}
+
+// requireStepUpFor is requireStepUp for one bound action, whose proof the request spends.
+func (s *Server) requireStepUpFor(action string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.stepUpOK(w, r) {
+		if s.stepUpOK(w, r, action) {
 			h(w, r)
 		}
 	}
 }
 
-// stepUpOK is requireStepUp's check for a handler that needs it only on some requests; it
-// writes the step_up_required answer when it returns false.
-func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request) bool {
+// takeStepUp checks the session's step-up for action and, for a bound action, spends it.
+func (s *Server) takeStepUp(r *http.Request, action string) bool {
 	sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
-	if sess != nil && s.stepUpFresh(sess) {
+	if sess == nil || !s.stepUpFresh(sess, action) {
+		return false
+	}
+	if action == "" {
 		return true
 	}
-	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": stepUpMethod(s.driveUser(r))})
+	ok, err := s.store.Sessions().SpendStepUp(r.Context(), sess.TokenHash, action)
+	return err == nil && ok
+}
+
+// stepUpOK is requireStepUp's check for a handler that needs it only on some requests; it
+// writes the step_up_required answer when it returns false.
+func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request, action string) bool {
+	if s.takeStepUp(r, action) {
+		return true
+	}
+	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": stepUpMethod(s.driveUser(r)), "action": action})
 	return false
 }
 
@@ -61,8 +104,9 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Password string `json:"password"`
+		Action   string `json:"action"`
 	}
-	if decodeDrive(r, &in) != nil || in.Password == "" {
+	if decodeDrive(r, &in) != nil || in.Password == "" || !validStepUpAction(in.Action) {
 		s.writeError(w, http.StatusBadRequest, "Password is required")
 		return
 	}
@@ -76,10 +120,10 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.resetAttempts(accountKey)
-	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, s.now()); err != nil {
+	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, s.now(), in.Action); err != nil {
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
-	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=password", IPAddress: s.requestIP(r)})
+	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=password action=" + in.Action, IPAddress: s.requestIP(r)})
 	s.writeJSON(w, http.StatusOK, map[string]bool{"confirmed": true})
 }

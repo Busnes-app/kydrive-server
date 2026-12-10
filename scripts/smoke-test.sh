@@ -202,7 +202,12 @@ check "device pairing routes are gone" "$(status "$BASE/api/devices/pair/poll?se
 echo "==> Linked computers (loopback + PKCE)"
 VERIFIER="smoke-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 CHALLENGE="$(printf %s "$VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
-approve() { # approve <redirect>: the JSON answer
+stepup() { # stepup <action>: re-prove the password for one action, which spends it
+  curl -s -o /dev/null -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -X POST \
+    -d '{"password":"FinalSmokePassword123!","action":"'"$1"'"}' "$BASE/api/auth/step-up"
+}
+approve() { # approve <redirect>: the JSON answer, after the step-up an approval takes
+  stepup approve
   curl -s -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -X POST \
     -d '{"redirect":"'"$1"'","challenge":"'"$CHALLENGE"'","state":"smoke","name":"Smoke laptop","platform":"linux"}' "$BASE/api/devices/approve"
 }
@@ -246,8 +251,14 @@ check "admin locks the wipe policy" \
   "$(status -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -X PUT \
     -d '{"wipe_default":true,"wipe_locked":true}' "$BASE/api/drive/device-policy")" "200"
 DEVICE_ID="$(curl -s -b "$WORK/cookies" "$BASE/api/devices" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-contains "a locked policy overrides wipe=false" \
-  "$(curl -s -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X DELETE "$BASE/api/devices/$DEVICE_ID?wipe=false")" '"wipe":true'
+contains "a locked policy revokes at once and queues the wipe" \
+  "$(curl -s -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X DELETE "$BASE/api/devices/$DEVICE_ID?wipe=false")" '"wipe":false,"wipe_pending":true'
+contains "the queued wipe is not yet sent" "$(signed GET /api/drive/workspaces)" '{"error":"device_revoked","wipe":false}'
+check "confirming the wipe needs a step-up" \
+  "$(status -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -d '{}' -X POST "$BASE/api/devices/$DEVICE_ID/wipe")" "403"
+stepup "wipe:$DEVICE_ID"
+check "confirming the wipe with it succeeds" \
+  "$(status -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -d '{}' -X POST "$BASE/api/devices/$DEVICE_ID/wipe")" "200"
 contains "revoked token is told to wipe on the API" "$(signed GET /api/drive/workspaces)" '{"error":"device_revoked","wipe":true}'
 
 echo "==> Retired integrations"

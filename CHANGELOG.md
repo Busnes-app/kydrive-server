@@ -4,14 +4,24 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **A wipe needs a step-up, and a hosted step-up needs a second factor.** `DELETE /api/devices/{id}`
-  answers `403 step_up_required` when the revoke wipes (`wipe=true`, or the policy default or lock
-  makes it one) and the session has not re-proved itself in the last five minutes; a revoke without
-  a wipe is unchanged. The KyIdentity step-up now sends `acr_values=urn:kysignon:acr:mfa` with
-  `max_age=0`, and a multi-tenant install accepts it only if the ID token's `acr`/`amr` show a
-  password plus an OTP, push or WebAuthn factor, or a passkey (never a recovery code). This covers
-  device approval, phone codes, service tokens, guest and public links and the backup routes.
-  Single-tenant installs are unchanged.
+- **A wipe and a device approval each take a step-up of their own, used once; a revoke never
+  waits for one.** `DELETE /api/devices/{id}` always revokes. If the revoke should wipe (`wipe=true`,
+  or the policy default or lock) and the session holds no step-up for that device, the device is
+  revoked without a wipe and the answer is `{"wipe":false,"wipe_pending":true}`; the wipe is queued
+  (`GET /api/devices/pending-wipes`) and `POST /api/devices/{id}/wipe` confirms it, once the user
+  has stepped up for `wipe:<id>`, for a device revoked in the last 30 days. The step-up for a wipe
+  or for `POST /api/devices/approve` (which can enrol a first vault key) is proved for that action
+  alone and spent by it: `POST /api/auth/step-up` and `/api/sso/kysignon/login?step_up=1` take an
+  `action` (`approve`, `wipe:<id>`, or none for the general step-up), and a `step_up_required`
+  answer names the `action` it wants. Service tokens, guest and public links, phone codes and the
+  backup routes keep the general five-minute step-up. A password sign-in still opens only the
+  general one, so the first device approval after sign-in asks again. Database migration 18 adds
+  the session columns.
+- **A hosted KyIdentity step-up needs a second factor; a self-hosted one does not.** The step-up
+  always sends `max_age=0`. A multi-tenant install also sends `acr_values=urn:kysignon:acr:mfa` and
+  accepts the return only if the ID token's `acr`/`amr` show a password plus an OTP, push or
+  WebAuthn factor, or a passkey (never a recovery code). A single-tenant install sends and
+  requires no factor, as before, so self-hosted users without a second factor keep every step-up.
 
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
   A hosted (multi-tenant) browser POSTs its X-Wing `keyring_pk` to `POST /api/sso/kysignon/start`

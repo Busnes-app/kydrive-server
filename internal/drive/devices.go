@@ -283,7 +283,7 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 	}
 	var id, user, status, pubkey, platform string
 	var lastUsed, revokedAt int64
-	var wipe bool
+	var wipe int64
 	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END FROM drive_devices d WHERE d.hash=?`, tokenHash(token)).Scan(&id, &user, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrDenied
@@ -314,7 +314,7 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 	t := time.Now()
 	if revokedAt != 0 {
 		if t.Sub(time.Unix(revokedAt, 0)) < deviceRevokedKeep {
-			return "", ErrDeviceRevoked{Wipe: wipe}
+			return "", ErrDeviceRevoked{Wipe: wipe == wipeNow}
 		}
 		return "", ErrDenied
 	}
@@ -355,21 +355,74 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 	return out, rows.Err()
 }
 
+// The drive_devices.wipe states: a revoked device is told to wipe only in wipeNow. wipeQueued is
+// a wipe the user asked for and has not yet confirmed with a step-up.
+const (
+	wipeNone   = 0
+	wipeNow    = 1
+	wipeQueued = 2
+)
+
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
-// for 30 days.
-func (s *Store) RevokeDevice(ctx context.Context, user, id string, wipe bool) error {
+// for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
+func (s *Store) RevokeDevice(ctx context.Context, user, id string, wipe, queued bool) error {
 	if narrowed(ctx) {
 		return ErrDenied
 	}
+	state := wipeNone
+	if wipe {
+		state = wipeNow
+	} else if queued {
+		state = wipeQueued
+	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND user_id=? AND revoked_at=0`, time.Now().Unix(), wipe, id, user)
+		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND user_id=? AND revoked_at=0`, time.Now().Unix(), state, id, user)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n != 1 {
 			return errors.Join(err, ErrDenied)
 		}
-		return event(ctx, tx, user, "device.revoked", fmt.Sprintf("%s wipe=%v", id, wipe))
+		return event(ctx, tx, user, "device.revoked", fmt.Sprintf("%s wipe=%v queued=%v", id, wipe, queued))
+	})
+}
+
+// PendingWipes lists the user's devices revoked in the last 30 days whose wipe is queued.
+func (s *Store) PendingWipes(ctx context.Context, user string) ([]Device, error) {
+	if isPeer(ctx) {
+		return nil, ErrDenied
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,platform,created,last_used FROM drive_devices WHERE user_id=? AND wipe=? AND revoked_at>? ORDER BY created`, user, wipeQueued, time.Now().Add(-deviceRevokedKeep).Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Device{}
+	for rows.Next() {
+		var d Device
+		if err = rows.Scan(&d.ID, &d.Name, &d.Platform, &d.Created, &d.LastUsed); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// WipeRevokedDevice confirms a queued wipe: the device, revoked in the last 30 days, is told to
+// wipe when its token next answers. ErrDenied when no such wipe is queued.
+func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
+	if narrowed(ctx) {
+		return ErrDenied
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=1 WHERE id=? AND user_id=? AND revoked_at>? AND wipe=?`, id, user, time.Now().Add(-deviceRevokedKeep).Unix(), wipeQueued)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(err, ErrDenied)
+		}
+		return event(ctx, tx, user, "device.wipe_confirmed", id)
 	})
 }
 

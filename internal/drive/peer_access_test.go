@@ -22,10 +22,10 @@ var (
 	peerRefused = []string{
 		"AddFolder", "ApproveLink", "ApprovePhone", "Authorize", "AuthorizeItem", "AuthorizeSharedManager", "CancelUpload", "Changes", "Children",
 		"CopyFile", "CreateGuestLink", "CreatePublicLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
-		"DeletedWorkspaces", "Devices", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
+		"DeletedWorkspaces", "Devices", "PendingWipes", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
 		"Folders", "Grant", "Grants", "GuestLinks", "Lookup", "MoveFile", "MoveFolder",
 		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
-		"RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
+		"RevokeDevice", "WipeRevokedDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
 		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces"}
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
@@ -282,7 +282,9 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			}
 			return d.RestoreWorkspace(c, "admin", x.ID)
 		},
-		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false) },
+		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false, true) },
+		"WipeRevokedDevice":  func(c context.Context) error { return d.WipeRevokedDevice(c, "worker", dev) },
+		"PendingWipes":       func(c context.Context) error { _, err := d.PendingWipes(c, "worker"); return err },
 		"RevokeLink":         func(c context.Context) error { return d.RevokeLink(c, "worker", guestLink.ID) },
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },
 		"SetEditorsShare":    func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },

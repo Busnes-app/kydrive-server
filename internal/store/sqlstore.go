@@ -1046,16 +1046,16 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, step_up_action, bound_step_up_at, export_only
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
-	var stepUp sql.NullTime
+	var stepUp, bound sql.NullTime
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
-		&sess.CreatedAt, &sess.ExpiresAt, &sess.SSOSID, &stepUp, &sess.ExportOnly,
+		&sess.CreatedAt, &sess.ExpiresAt, &sess.SSOSID, &stepUp, &sess.StepUpAction, &bound, &sess.ExportOnly,
 	)
-	sess.StepUpAt = stepUp.Time
+	sess.StepUpAt, sess.BoundStepUpAt = stepUp.Time, bound.Time
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -1069,8 +1069,14 @@ FROM sessions WHERE token_hash = ?
 	return &sess, nil
 }
 
-func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Time) error {
-	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ?`), at.UTC(), tokenHash, time.Now().UTC())
+func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Time, action string) error {
+	query := s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ?`)
+	args := []any{at.UTC(), tokenHash, time.Now().UTC()}
+	if action != "" {
+		query = s.store.rebind(`UPDATE sessions SET bound_step_up_at = ?, step_up_action = ? WHERE token_hash = ? AND expires_at > ?`)
+		args = []any{at.UTC(), action, tokenHash, time.Now().UTC()}
+	}
+	res, err := s.store.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -1078,6 +1084,15 @@ func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Tim
 		return errors.Join(ErrNotFound, err)
 	}
 	return nil
+}
+
+func (s *sessionStore) SpendStepUp(ctx context.Context, tokenHash, action string) (bool, error) {
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET bound_step_up_at = NULL, step_up_action = '' WHERE token_hash = ? AND step_up_action = ? AND step_up_action <> '' AND expires_at > ?`), tokenHash, action, time.Now().UTC())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *sessionStore) SetKeyringBinding(ctx context.Context, tokenHash, binding string, delivered bool, until time.Time) error {

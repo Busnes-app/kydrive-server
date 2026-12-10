@@ -31,7 +31,30 @@ func approveBody(redirect string) string {
 }
 
 // approve returns the code the server put in the loopback redirect.
+// stepUpFor re-proves a local test user's password for one bound action.
+func stepUpFor(t *testing.T, srv *api.Server, cookie *http.Cookie, action string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"password": "SuperSecretPass123!", "action": action})
+	if got := send(t, srv, "POST", "/api/auth/step-up", string(body), cookie, ""); got.Code != http.StatusOK {
+		t.Fatalf("step-up for %q: %d %s", action, got.Code, got.Body.String())
+	}
+}
+
+// sendApprove posts a device approval after the single-use step-up it needs.
+func sendApprove(t *testing.T, srv *api.Server, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	stepUpFor(t, srv, cookie, "approve")
+	return send(t, srv, "POST", "/api/devices/approve", body, cookie, "")
+}
+
 func approve(t *testing.T, srv *api.Server, cookie *http.Cookie) string {
+	t.Helper()
+	stepUpFor(t, srv, cookie, "approve")
+	return approveStepped(t, srv, cookie)
+}
+
+// approveStepped approves with a step-up the caller already made.
+func approveStepped(t *testing.T, srv *api.Server, cookie *http.Cookie) string {
 	t.Helper()
 	out := send(t, srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), cookie, "")
 	var got struct{ Redirect string }
@@ -101,9 +124,9 @@ func TestDeviceLink(t *testing.T) {
 	}
 
 	for _, redirect := range []string{"http://localhost:53682/cb", "http://127.0.0.1/cb", "http://[::1]/cb", "http://evil.example:53682/cb", "http://user@127.0.0.1:53682/cb", "http://127.0.0.1:53682/cb#x", "https://127.0.0.1:53682/cb"} {
-		expect(send(t, srv, "POST", "/api/devices/approve", approveBody(redirect), user, ""), 400, redirect)
+		expect(sendApprove(t, srv, approveBody(redirect), user), 400, redirect)
 	}
-	expect(send(t, srv, "POST", "/api/devices/approve", strings.Replace(approveBody("http://127.0.0.1:53682/cb"), `"state":"st-123"`, `"state":""`, 1), user, ""), 400, "no state")
+	expect(sendApprove(t, srv, strings.Replace(approveBody("http://127.0.0.1:53682/cb"), `"state":"st-123"`, `"state":""`, 1), user), 400, "no state")
 
 	// Wrong verifier, reuse and expiry are refused; a wrong verifier also burns the code.
 	code := approve(t, srv, user)
@@ -186,6 +209,7 @@ func TestDeviceToken(t *testing.T) {
 	}
 	other := loginAs(t, srv, st, "devother", "user")
 	expect(send(t, srv, "DELETE", "/api/devices/"+devices[0].ID+"?wipe=false", "", other, ""), 403, "another user's device")
+	stepUpFor(t, srv, user, "wipe:"+devices[0].ID)
 	expect(send(t, srv, "DELETE", "/api/devices/"+devices[0].ID+"?wipe=false", "", user, ""), 200, "revoke")
 	for _, path := range []string{"/api/drive/workspaces"} {
 		got = send(t, srv, "GET", path, "", nil, token)
@@ -434,10 +458,11 @@ func TestDeviceDirectoryClaims(t *testing.T) {
 	m := setupMultiServer(t)
 	m.cfg.SSO.KySignOnIssuer = "https://identity.e2e.test/tenant/"
 	for _, row := range []struct{ id, sub, org string }{{"a1", "Exact:Alice", "org-a"}, {"b1", "Exact:Bob", "org-b"}} {
+		stepUpFor(t, m.srv, m.session[row.id], "approve") // while the account still has a password
 		if _, err := m.db.Exec(`UPDATE users SET sso_provider='kysignon',sso_subject=? WHERE id=?`, row.sub, row.id); err != nil {
 			t.Fatal(err)
 		}
-		out := redeem(m.srv, approve(t, m.srv, m.session[row.id]), linkVerifier)
+		out := redeem(m.srv, approveStepped(t, m.srv, m.session[row.id]), linkVerifier)
 		var got map[string]string
 		if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &got) != nil {
 			t.Fatalf("token: %d %s", out.Code, out.Body)

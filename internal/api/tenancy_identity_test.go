@@ -117,8 +117,9 @@ func TestMultiTenantStepUpChecksTheOrg(t *testing.T) {
 		w := httptest.NewRecorder()
 		m.srv.ServeHTTP(w, req)
 		loc, err := url.Parse(w.Header().Get("Location"))
-		if w.Code != http.StatusFound || err != nil {
-			t.Fatalf("step-up redirect: %d", w.Code)
+		// A hosted install asks KyIdentity for the second factor; a self-hosted one does not.
+		if w.Code != http.StatusFound || err != nil || loc.Query().Get("acr_values") != "urn:kysignon:acr:mfa" {
+			t.Fatalf("step-up redirect: %d %s", w.Code, w.Header().Get("Location"))
 		}
 		claims["nonce"], claims["sub"], claims["sid"], claims["auth_time"] = loc.Query().Get("nonce"), "alice", "sid-1", time.Now().Unix()
 		f.idToken = f.sign(t, "", claims)

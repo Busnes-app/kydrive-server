@@ -119,3 +119,68 @@ func TestKeyringBindingClaimAndApproveWindow(t *testing.T) {
 		t.Fatal("a new binding left the old window open")
 	}
 }
+
+// A step-up for one action is spent by exactly one of any racing requests, and only for that
+// action; the general step-up is a separate slot that a bound one neither opens nor erases.
+func TestStepUpIsBoundAndSpentOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	db := testdb.Open(t, cfg)
+	if _, err := db.Exec(`INSERT INTO users(id,username,sso_provider,sso_subject,created_at,updated_at) VALUES('u1','u1','kysignon','u1',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	sessions := st.Sessions()
+	if err := sessions.CreateSession(ctx, &store.Session{TokenHash: "s1", UserID: "u1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessions.StepUp(ctx, "gone", now, "approve"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("step-up on a missing session: %v", err)
+	}
+	if ok, _ := sessions.SpendStepUp(ctx, "s1", "approve"); ok {
+		t.Fatal("spent a step-up that was never made")
+	}
+	if err := sessions.StepUp(ctx, "s1", now, ""); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := sessions.SpendStepUp(ctx, "s1", ""); ok {
+		t.Fatal("spent the general step-up as a bound one")
+	}
+	if err := sessions.StepUp(ctx, "s1", now, "wipe:d1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sessions.GetSession(ctx, "s1")
+	if err != nil || got.StepUpAt.IsZero() || got.StepUpAction != "wipe:d1" || got.BoundStepUpAt.IsZero() {
+		t.Fatalf("session after both step-ups: %+v %v", got, err)
+	}
+	if ok, _ := sessions.SpendStepUp(ctx, "s1", "wipe:d2"); ok {
+		t.Fatal("spent a step-up for another action")
+	}
+	var wins int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := sessions.SpendStepUp(ctx, "s1", "wipe:d1"); err == nil && ok {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("%d racing spends won, want 1", wins)
+	}
+	if got, _ = sessions.GetSession(ctx, "s1"); got.StepUpAction != "" || !got.BoundStepUpAt.IsZero() || got.StepUpAt.IsZero() {
+		t.Fatalf("after the spend the general step-up must stay and the bound one go: %+v", got)
+	}
+}

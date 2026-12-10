@@ -56,7 +56,6 @@ func TestStepUpGuardsSessionOutlivingCredentials(t *testing.T) {
 	}
 	creates := []struct{ path, body string }{
 		{"/api/drive/workspaces/" + w.ID + "/tokens", `{"name":"Robot","role":"editor"}`},
-		{"/api/devices/approve", approveBody("http://127.0.0.1:53682/cb")},
 		{"/api/devices/phone-code", `{}`},
 		{"/api/drive/folders/" + folder.ID + "/guest-links", `{"days":7}`}, // Q3: a guest link outlives the session too
 	}
@@ -120,14 +119,15 @@ func TestSSOStepUp(t *testing.T) {
 		t.Fatalf("password step-up for SSO account: %d", got.Code)
 	}
 
+	action := ""
 	stepUpWith := func(claims map[string]any, back string, forge func(*http.Cookie)) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&return="+url.QueryEscape(back), nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&action="+url.QueryEscape(action)+"&return="+url.QueryEscape(back), nil)
 		req.AddCookie(alice)
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
 		loc, err := url.Parse(w.Header().Get("Location"))
-		if w.Code != http.StatusFound || err != nil || loc.Query().Get("max_age") != "0" || loc.Query().Get("acr_values") != "urn:kysignon:acr:mfa" {
+		if w.Code != http.StatusFound || err != nil || loc.Query().Get("max_age") != "0" || loc.Query().Has("acr_values") { // self-hosted: no factor asked for
 			t.Fatalf("step-up redirect: %d %s", w.Code, w.Header().Get("Location"))
 		}
 		claims["nonce"] = loc.Query().Get("nonce")
@@ -216,24 +216,47 @@ func TestSSOStepUp(t *testing.T) {
 	if got := send(t, srv, "POST", "/api/devices/phone-code", create, alice, ""); got.Code != http.StatusOK {
 		t.Fatalf("after a second SSO step-up: %d %s", got.Code, got.Body.String())
 	}
+	// A step-up for the approval opens that and nothing else, and only once.
+	action = "approve"
+	api.SetClockForTest(srv, time.Now)
+	now = time.Now().Unix()
+	if got := stepUp(map[string]any{"sub": "alice", "sid": "sid-1", "auth_time": now}, "/"); got.Code != http.StatusFound {
+		t.Fatalf("approve step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got := stepUp(map[string]any{"sub": "alice", "sid": "sid-1", "auth_time": now}, "/"); got.Code != http.StatusFound {
+		t.Fatalf("second approve step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got := send(t, srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), alice, ""); got.Code != http.StatusOK {
+		t.Fatalf("approve after its step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got := send(t, srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), alice, ""); stepUpCode(got) != "sso" {
+		t.Fatalf("a second approve reused the step-up: %d", got.Code)
+	}
+	// The browser cannot name an action the server does not know.
+	req = httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&action=anything&return=/", nil)
+	req.AddCookie(alice)
+	bad := httptest.NewRecorder()
+	srv.ServeHTTP(bad, req)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("unknown action: %d", bad.Code)
+	}
 	records, _, err := st.Audit().ListAuditRecords(context.Background(), 0, 100)
 	audited := 0
 	for _, r := range records {
-		if r.Action == "auth.step_up" && r.Details == "method=sso" {
+		if r.Action == "auth.step_up" && strings.HasPrefix(r.Details, "method=sso") {
 			audited++
 		}
 	}
-	if err != nil || audited != 6 { // five off-site returns and the second step-up
+	if err != nil || audited != 8 { // five off-site returns, the second step-up and two approve step-ups
 		t.Fatalf("SSO step-ups audited %d times: %v", audited, err)
 	}
 }
 
-// TestRevokeWithWipeNeedsStepUp: a wipe erases a device's files, so a stale session cannot ask
-// for one; a plain revoke only cuts access and stays open.
-func TestRevokeWithWipeNeedsStepUp(t *testing.T) {
+// TestWipeStepUpIsBoundAndSingleUse: a wipe needs a step-up for that device, spent by it; a
+// revoke never waits for one, so a lost phone can always be cut off.
+func TestWipeStepUpIsBoundAndSingleUse(t *testing.T) {
 	srv, st, _ := setupTestServer(t)
 	user := loginAs(t, srv, st, "wiper", "user")
-	start := time.Now()
 	devices := func() []string {
 		var out []struct{ ID string }
 		got := send(t, srv, "GET", "/api/devices", "", user, "")
@@ -246,27 +269,106 @@ func TestRevokeWithWipeNeedsStepUp(t *testing.T) {
 		}
 		return ids
 	}
-	linkDevice(t, srv, user)
-	api.SetClockForTest(srv, func() time.Time { return start.Add(stepUpAge()) })
-	id := devices()[0]
-	got := send(t, srv, "DELETE", "/api/devices/"+id+"?wipe=true", "", user, "")
-	if got.Code != http.StatusForbidden || stepUpCode(got) != "password" || len(devices()) != 1 {
-		t.Fatalf("stale wipe: %d %s", got.Code, got.Body.String())
+	revokedAs := func(token string) string {
+		return strings.TrimSpace(send(t, srv, "GET", "/api/drive/workspaces", "", nil, token).Body.String())
 	}
-	// A policy default of wipe, with no query, is a wipe too.
-	if got = send(t, srv, "DELETE", "/api/devices/"+id, "", user, ""); got.Code != http.StatusForbidden || len(devices()) != 1 {
-		t.Fatalf("stale default wipe: %d %s", got.Code, got.Body.String())
+	tokens := []string{linkDevice(t, srv, user), linkDevice(t, srv, user), linkDevice(t, srv, user)}
+	ids := devices()
+	if len(ids) != 3 {
+		t.Fatalf("devices: %v", ids)
 	}
-	if got = send(t, srv, "POST", "/api/auth/step-up", `{"password":"SuperSecretPass123!"}`, user, ""); got.Code != http.StatusOK {
-		t.Fatalf("step-up: %d %s", got.Code, got.Body.String())
+	del := func(id string) *httptest.ResponseRecorder {
+		return send(t, srv, "DELETE", "/api/devices/"+id+"?wipe=true", "", user, "")
 	}
-	if got = send(t, srv, "DELETE", "/api/devices/"+id+"?wipe=true", "", user, ""); got.Code != http.StatusOK {
-		t.Fatalf("fresh wipe: %d %s", got.Code, got.Body.String())
+	body := func(w *httptest.ResponseRecorder) string { return strings.TrimSpace(w.Body.String()) }
+
+	// Without a step-up the revoke still happens, unwiped, and says the wipe is pending.
+	if got := del(ids[0]); got.Code != http.StatusOK || body(got) != `{"wipe":false,"wipe_pending":true}` || len(devices()) != 2 {
+		t.Fatalf("revoke without step-up: %d %s", got.Code, got.Body.String())
 	}
-	// Without a wipe, a stale session still revokes.
-	linkDevice(t, srv, user)
-	api.SetClockForTest(srv, func() time.Time { return start.Add(2 * stepUpAge()) })
-	if got = send(t, srv, "DELETE", "/api/devices/"+devices()[0]+"?wipe=false", "", user, ""); got.Code != http.StatusOK {
-		t.Fatalf("stale plain revoke: %d %s", got.Code, got.Body.String())
+	if got := revokedAs(tokens[0]); got != `{"error":"device_revoked","wipe":false}` {
+		t.Fatalf("revoked without step-up: %s", got)
+	}
+	if got := send(t, srv, "GET", "/api/devices/pending-wipes", "", user, ""); !strings.Contains(got.Body.String(), ids[0]) || strings.Contains(got.Body.String(), ids[1]) {
+		t.Fatalf("pending wipes: %s", got.Body.String())
+	}
+	// The wipe itself needs the step-up, for that device.
+	wipe := func(id string) *httptest.ResponseRecorder {
+		return send(t, srv, "POST", "/api/devices/"+id+"/wipe", `{}`, user, "")
+	}
+	if got := wipe(ids[0]); got.Code != http.StatusForbidden || stepUpCode(got) != "password" {
+		t.Fatalf("wipe without step-up: %d %s", got.Code, got.Body.String())
+	}
+	// A general step-up and one for another action or device open nothing.
+	for _, action := range []string{"", "approve", "wipe:" + ids[1]} {
+		stepUpFor(t, srv, user, action)
+		if got := wipe(ids[0]); got.Code != http.StatusForbidden {
+			t.Fatalf("step-up for %q wiped: %d %s", action, got.Code, got.Body.String())
+		}
+	}
+	stepUpFor(t, srv, user, "wipe:"+ids[0])
+	if got := wipe(ids[0]); got.Code != http.StatusOK {
+		t.Fatalf("wipe with its step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got := revokedAs(tokens[0]); got != `{"error":"device_revoked","wipe":true}` {
+		t.Fatalf("wipe not delivered: %s", got)
+	}
+	// Single use: the same step-up does not wipe again, nor another device.
+	if got := wipe(ids[0]); got.Code != http.StatusForbidden {
+		t.Fatalf("a spent step-up wiped: %d", got.Code)
+	}
+	// A live device cannot be wiped through this route.
+	stepUpFor(t, srv, user, "wipe:"+ids[1])
+	if got := wipe(ids[1]); got.Code != http.StatusForbidden && got.Code != http.StatusNotFound {
+		t.Fatalf("wipe of a live device: %d %s", got.Code, got.Body.String())
+	}
+	if len(devices()) != 2 {
+		t.Fatal("wiping a live device revoked it")
+	}
+	// With the step-up in hand the revoke wipes at once, and uses it up.
+	stepUpFor(t, srv, user, "wipe:"+ids[1])
+	if got := del(ids[1]); got.Code != http.StatusOK || body(got) != `{"wipe":true,"wipe_pending":false}` {
+		t.Fatalf("revoke with step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got := revokedAs(tokens[1]); got != `{"error":"device_revoked","wipe":true}` {
+		t.Fatalf("revoke with step-up did not wipe: %s", got)
+	}
+	if got := del(ids[2]); body(got) != `{"wipe":false,"wipe_pending":true}` {
+		t.Fatalf("a spent step-up wiped the next device: %d %s", got.Code, got.Body.String())
+	}
+	// The window still bounds it: a step-up older than five minutes opens nothing.
+	stepUpFor(t, srv, user, "wipe:"+ids[2])
+	api.SetClockForTest(srv, func() time.Time { return time.Now().Add(stepUpAge()) })
+	if got := wipe(ids[2]); got.Code != http.StatusForbidden {
+		t.Fatalf("an expired step-up wiped: %d", got.Code)
+	}
+}
+
+// TestApproveStepUpIsBoundAndSingleUse: approving a linked device, which can enrol a first
+// vault key, takes a step-up for that action alone, once.
+func TestApproveStepUpIsBoundAndSingleUse(t *testing.T) {
+	srv, st, _ := setupTestServer(t)
+	user := loginAs(t, srv, st, "approver", "user")
+	try := func() int {
+		return send(t, srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), user, "").Code
+	}
+	// The sign-in's own general step-up, and one for another action, do not approve.
+	if got := try(); got != http.StatusForbidden {
+		t.Fatalf("approve on a general step-up: %d", got)
+	}
+	stepUpFor(t, srv, user, "wipe:x")
+	if got := try(); got != http.StatusForbidden {
+		t.Fatalf("approve on a wipe step-up: %d", got)
+	}
+	stepUpFor(t, srv, user, "approve")
+	if got := try(); got != http.StatusOK {
+		t.Fatalf("approve on its step-up: %d", got)
+	}
+	if got := try(); got != http.StatusForbidden {
+		t.Fatalf("a second approve reused the step-up: %d", got)
+	}
+	body, _ := json.Marshal(map[string]string{"password": "SuperSecretPass123!", "action": "nonsense"})
+	if got := send(t, srv, "POST", "/api/auth/step-up", string(body), user, ""); got.Code != http.StatusBadRequest {
+		t.Fatalf("unknown action: %d", got.Code)
 	}
 }

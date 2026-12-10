@@ -33,12 +33,16 @@ func NewKySignOnClient(cfg config.SSOConfig, st store.Store) *KySignOnClient {
 }
 
 // BuildAuthURL generates the authorization code URL with PKCE for KySignOn. A step-up sends
-// max_age=0 and the MFA assurance so KyIdentity makes the user sign in again with a second
-// factor rather than reuse its session.
-func (k *KySignOnClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, stepUp bool) (string, error) {
+// max_age=0 so KyIdentity makes the user sign in again rather than reuse its session; factor
+// (hosted installs only) adds the MFA assurance. A self-hosted user may have no second factor, and
+// KyIdentity answers factor_enrollment_required to one asked for it.
+func (k *KySignOnClient) BuildAuthURL(ctx context.Context, redirectURI, state, verifier, nonce string, stepUp, factor bool) (string, error) {
 	var opts []oauth2.AuthCodeOption
 	if stepUp {
-		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"), oauth2.SetAuthURLParam("acr_values", MFAACR))
+		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"))
+		if factor {
+			opts = append(opts, oauth2.SetAuthURLParam("acr_values", MFAACR))
+		}
 	}
 	return k.flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
 }
