@@ -46,7 +46,7 @@ export async function startSignIn(returnTo: string, issuer: string, retry = fals
   const adapter = wasmAdapter(await loadBridge());
   const keyringPk = await beginHandoff({ adapter, store: keyringStore() });
   sessionStorage.setItem(PENDING, keyringPk);
-  const r = await fetch('/api/sso/kysignon/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyring_pk: keyringPk, return: path, retry }), cache: 'no-store' });
+  const r = await secureFetch('/api/sso/kysignon/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyring_pk: keyringPk, return: path, retry }), cache: 'no-store' });
   const body: unknown = r.ok ? await r.json() : null;
   if (typeof body !== 'object' || body === null || typeof (body as { url?: unknown }).url !== 'string') throw new KeyringError(r.status === 429 ? 'rate_limited' : 'invalid_authorize_url');
   go(assertAuthorizeUrl((body as { url: string }).url, { issuerOrigin: issuer, keyringPk }));

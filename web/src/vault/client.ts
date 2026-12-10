@@ -186,6 +186,15 @@ export class VaultSession {
   // createKeyHosted makes the account's key and registers its recovery identity under the keyring key.
   async createKeyHosted(): Promise<void> { await this.createKey(await this.localSecret()); }
 
+  // A browser set up before the keyring has a passphrase-sealed key and no envelope: it opens once
+  // with that passphrase, which the keyring then keeps (adoptPassphrase) so it is asked for no more.
+  needsPassphrase(): boolean { return this.hasKey() && localStorage.getItem(localName(this.user)) === null; }
+  async adoptPassphrase(passphrase: string): Promise<string | null> {
+    const recovery = await this.unlock(passphrase);
+    localStorage.setItem(localName(this.user), toBase64(await this.wrap().seal('local', new TextEncoder().encode(passphrase))));
+    return recovery;
+  }
+
   // unlockHosted opens this browser's sealed key with the secret its keyring envelope holds.
   async unlockHosted(): Promise<void> {
     const env = localStorage.getItem(localName(this.user));

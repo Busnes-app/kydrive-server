@@ -150,6 +150,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         s.useKeyring(wrapFor(kek));
         if (!s.isUnlocked()) {
           try {
+            if (s.needsPassphrase()) { setPhase('unlock'); return; }
             if (s.hasKey()) await s.unlockHosted();
             else if (await s.link(body => stepUp(() => change('/api/devices/approve', 'POST', body))) === 'new') await s.createKeyHosted();
             else await s.restoreHosted();
@@ -316,7 +317,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       <label className="field">Recovery key<input autoFocus required autoComplete="off" spellCheck={false} value={recoveryInput} onChange={e => setRecoveryInput(e.target.value)} /></label>
       {passphraseFields(true)}
       <div className="button-row"><button disabled={busy || !newOk || !recoveryInput.trim()}>Restore key</button></div></form>)
-    : phase === 'unlock' ? keyPanel('Unlock encrypted files', <form className="form" onSubmit={e => { e.preventDefault(); if (passphrase) void keyStep(s => s.unlock(passphrase)); }}>
+    : phase === 'unlock' ? keyPanel('Unlock encrypted files', <form className="form" onSubmit={e => { e.preventDefault(); if (passphrase) void keyStep(s => keyringScope() ? s.adoptPassphrase(passphrase) : s.unlock(passphrase)); }}>
       <p>Enter the passphrase that protects your encryption key on this browser.</p>
       {passphraseFields(false)}
       <div className="button-row"><button disabled={busy || !passphrase}>Unlock</button></div></form>)

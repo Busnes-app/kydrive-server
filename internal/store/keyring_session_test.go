@@ -69,14 +69,28 @@ func TestKeyringBindingClaimAndApproveWindow(t *testing.T) {
 		t.Fatalf("%d claims won and %d lost, want exactly one winner", wins, losses)
 	}
 
-	if ok, _ := sessions.SpendKeyringApprove(ctx, "s1", now.Add(time.Second+store.KeyringApproveWindow)); ok {
+	if until, _ := sessions.SpendKeyringApprove(ctx, "s1", now.Add(time.Second+store.KeyringApproveWindow)); until != 0 {
 		t.Fatal("the approve window outlived sixty seconds")
 	}
-	if ok, err := sessions.SpendKeyringApprove(ctx, "s1", now.Add(2*time.Second)); err != nil || !ok {
-		t.Fatalf("first spend: %v %v", ok, err)
+	until, err := sessions.SpendKeyringApprove(ctx, "s1", now.Add(2*time.Second))
+	if err != nil || until == 0 {
+		t.Fatalf("first spend: %v %v", until, err)
 	}
-	if ok, _ := sessions.SpendKeyringApprove(ctx, "s1", now.Add(2*time.Second)); ok {
+	if again, _ := sessions.SpendKeyringApprove(ctx, "s1", now.Add(2*time.Second)); again != 0 {
 		t.Fatal("the approve window was spent twice")
+	}
+	// A failed approval gives its window back, with the same end, once; an elapsed one stays gone.
+	if err := sessions.RefundKeyringApprove(ctx, "s1", until, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if back, _ := sessions.SpendKeyringApprove(ctx, "s1", now.Add(3*time.Second)); back != until {
+		t.Fatalf("refunded window ends %d, want %d", back, until)
+	}
+	if err := sessions.RefundKeyringApprove(ctx, "s1", until, now.Add(time.Second+store.KeyringApproveWindow)); err != nil {
+		t.Fatal(err)
+	}
+	if late, _ := sessions.SpendKeyringApprove(ctx, "s1", now.Add(time.Second+store.KeyringApproveWindow)); late != 0 {
+		t.Fatal("a refund reopened an elapsed window")
 	}
 
 	// An undelivered binding opens no window; a binding past its time cannot be claimed.
@@ -87,7 +101,7 @@ func TestKeyringBindingClaimAndApproveWindow(t *testing.T) {
 	if _, err := sessions.ClaimKeyringBinding(ctx, "s2", now); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := sessions.SpendKeyringApprove(ctx, "s2", now); ok {
+	if until, _ := sessions.SpendKeyringApprove(ctx, "s2", now); until != 0 {
 		t.Fatal("an undelivered claim opened the approve window")
 	}
 	session("s3")
@@ -101,7 +115,7 @@ func TestKeyringBindingClaimAndApproveWindow(t *testing.T) {
 	if err := sessions.SetKeyringBinding(ctx, "s1", `{"d":1}`, false, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := sessions.SpendKeyringApprove(ctx, "s1", now); ok {
+	if until, _ := sessions.SpendKeyringApprove(ctx, "s1", now); until != 0 {
 		t.Fatal("a new binding left the old window open")
 	}
 }

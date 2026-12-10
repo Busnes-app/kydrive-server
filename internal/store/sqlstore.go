@@ -1116,13 +1116,33 @@ func (s *sessionStore) ClaimKeyringBinding(ctx context.Context, tokenHash string
 	return binding, nil
 }
 
-func (s *sessionStore) SpendKeyringApprove(ctx context.Context, tokenHash string, now time.Time) (bool, error) {
-	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_approve_until = 0 WHERE token_hash = ? AND keyring_approve_until > ?`), tokenHash, now.Unix())
-	if err != nil {
-		return false, err
+func (s *sessionStore) SpendKeyringApprove(ctx context.Context, tokenHash string, now time.Time) (int64, error) {
+	var until int64
+	err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT keyring_approve_until FROM sessions WHERE token_hash = ?`), tokenHash).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && until <= now.Unix()) {
+		return 0, nil
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil {
+		return 0, err
+	}
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_approve_until = 0 WHERE token_hash = ? AND keyring_approve_until = ?`), tokenHash, until)
+	if err != nil {
+		return 0, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return 0, err
+	}
+	return until, nil
+}
+
+// RefundKeyringApprove puts a spent window back, with its original end, when the approval it
+// was spent on failed. A window that was meanwhile replaced (or is spent again) is left alone.
+func (s *sessionStore) RefundKeyringApprove(ctx context.Context, tokenHash string, until int64, now time.Time) error {
+	if until <= now.Unix() {
+		return nil
+	}
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET keyring_approve_until = ? WHERE token_hash = ? AND keyring_approve_until = 0`), until, tokenHash)
+	return err
 }
 
 func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) error {

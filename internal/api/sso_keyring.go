@@ -129,25 +129,57 @@ func (s *Server) requireStepUpOrKeyring(h http.HandlerFunc) http.HandlerFunc {
 	strict := s.requireStepUp(h)
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
-		if sess != nil && !s.stepUpFresh(sess) && s.spendKeyringApprove(r, sess) {
-			s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_keyring", Resource: "session", IPAddress: s.requestIP(r)})
-			h(w, r)
-			return
+		if sess != nil && !s.stepUpFresh(sess) {
+			if until := s.spendKeyringApprove(r, sess); until != 0 {
+				s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_keyring", Resource: "session", IPAddress: s.requestIP(r)})
+				rec := &statusRecorder{ResponseWriter: w}
+				h(rec, r)
+				// A refused or failed approval linked nothing, so it must not use up the one window.
+				if rec.status >= 400 {
+					_ = s.store.Sessions().RefundKeyringApprove(r.Context(), sess.TokenHash, until, s.now())
+				}
+				return
+			}
 		}
 		strict(w, r)
 	}
 }
 
 // spendKeyringApprove consumes the window only for a request that names the vault-browser platform.
-func (s *Server) spendKeyringApprove(r *http.Request, sess *store.Session) bool {
+func (s *Server) spendKeyringApprove(r *http.Request, sess *store.Session) int64 {
 	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 64<<10))
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	var in struct {
 		Platform string `json:"platform"`
 	}
 	if err != nil || json.Unmarshal(body, &in) != nil || in.Platform != drive.VaultBrowserPlatform {
-		return false
+		return 0
 	}
-	ok, err := s.store.Sessions().SpendKeyringApprove(r.Context(), sess.TokenHash, s.now())
-	return err == nil && ok
+	until, err := s.store.Sessions().SpendKeyringApprove(r.Context(), sess.TokenHash, s.now())
+	if err != nil {
+		return 0
+	}
+	return until
 }
+
+// statusRecorder remembers the status a handler wrote (200 when it wrote only a body).
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

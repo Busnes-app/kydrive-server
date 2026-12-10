@@ -322,4 +322,33 @@ func TestKeyringApproveFlag(t *testing.T) {
 		send(t, h.srv, http.MethodPost, keyringBinding, `{"delivered":true}`, session, "")
 		wantStepUp(t, h.approve(session, vb), "a forged flag")
 	})
+	t.Run("a refused approval keeps the window", func(t *testing.T) {
+		session, _ := h.signIn("/", keyringClaim(true))
+		h.claim(session)
+		bad := send(t, h.srv, http.MethodPost, "/api/devices/approve", `{"redirect":"https://evil.example/","state":"s","name":"Browser","platform":"vault-browser","challenge":"x"}`, session, "")
+		if bad.Code < 400 || bad.Code == 403 && strings.Contains(bad.Body.String(), "step_up_required") {
+			t.Fatalf("the bad approval: %d %s", bad.Code, bad.Body)
+		}
+		if w := h.approve(session, vb); w.Code != 200 {
+			t.Fatalf("a refused request burned the window: %d %s", w.Code, w.Body)
+		}
+		wantStepUp(t, h.approve(session, vb), "after the successful approval")
+	})
+}
+
+// A member who still holds a session cookie (a locked screen, a stale cookie) must be able to
+// start the keyring sign-in: the route sends no CSRF token and acts on no session.
+func TestKeyringStartIgnoresSessionCookie(t *testing.T) {
+	h := newKeyringHarness(t)
+	session, _ := h.signIn("/", keyringClaim(true))
+	data, _ := json.Marshal(map[string]any{"keyring_pk": h.pk, "return": "/"})
+	req := httptest.NewRequest(http.MethodPost, keyringStart, strings.NewReader(string(data)))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "192.0.2.1:1"
+	req.AddCookie(session)
+	w := httptest.NewRecorder()
+	h.srv.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"url"`) {
+		t.Fatalf("start with a session cookie and no CSRF token: %d %s", w.Code, w.Body)
+	}
 }

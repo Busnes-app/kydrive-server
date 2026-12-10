@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FakeVault, RECOVERY } from './fake.test-support';
 import { resetVaultSession } from './client';
 import { toBase64 } from './bridge';
@@ -248,6 +248,27 @@ describe('hosted EncryptedDrive', () => {
     expect((restored[0] as { Recovery: string }).Recovery).toBe(RECOVERY);
     noPassphrase();
     await waitFor(() => expect(localStorage.getItem('kydrive-vault-key:u1')).toBeTruthy());
+  });
+
+  it('a browser set up with a passphrase before the keyring asks for it once, then keeps it under the keyring key', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    localStorage.setItem('kydrive-vault-key:u1', 'old-sealed-key'); fake.locked = true;
+    const unlocked: unknown[] = [];
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'unlock') unlocked.push(input); return real<T>(action, input); };
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    const field = await screen.findByLabelText(/Passphrase/);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBeNull();
+    fireEvent.change(field, { target: { value: 'the old passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect((unlocked[0] as { Passphrase: string }).Passphrase).toBe('the old passphrase');
+    // The passphrase is now held by a keyring envelope, not stored in the clear.
+    const env = Uint8Array.from(atob(localStorage.getItem('kydrive-vault-local:u1')!), c => c.charCodeAt(0));
+    expect(new TextDecoder().decode(await openEnvelope(kek.kek, { app: 'kydrive', orgId: 'org-a', userId: 'sub-1', purpose: 'local', keyVersion: 1 }, env))).toBe('the old passphrase');
+    expect(JSON.stringify({ ...localStorage })).not.toContain('the old passphrase');
   });
 
   it('stays locked, writing nothing, without a key (continue without encryption key, failed or expired handoffs)', async () => {

@@ -116,8 +116,10 @@ type SessionStore interface {
 	// live (never set, spent or past until). A delivered binding also opens the session's
 	// approve-only window until now+KeyringApproveWindow.
 	ClaimKeyringBinding(ctx context.Context, tokenHash string, now time.Time) (string, error)
-	// SpendKeyringApprove consumes the approve-only window; false when none is open.
-	SpendKeyringApprove(ctx context.Context, tokenHash string, now time.Time) (bool, error)
+	// SpendKeyringApprove consumes the approve-only window and returns its end; 0 when none is open.
+	SpendKeyringApprove(ctx context.Context, tokenHash string, now time.Time) (int64, error)
+	// RefundKeyringApprove restores a spent window (same end) after the approval it covered failed.
+	RefundKeyringApprove(ctx context.Context, tokenHash string, until int64, now time.Time) error
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	// EndSSOSubject ends the provider subject's sessions whose credentials were verified
