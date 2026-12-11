@@ -363,14 +363,25 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_delivered BOOLEAN NOT NULL
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_approve_until BIGINT NOT NULL DEFAULT 0;`,
 	},
 	{
-		// Hosted multi-tenant session ceilings: sliding idle activity and absolute hard expiry.
-		// Single-tenant rows leave both NULL and keep fixed expires_at semantics.
+		// Hosted multi-tenant session ceilings: sliding idle activity, absolute hard expiry,
+		// and session_logouts fence so sign-out blocks bound vault-browser devices before
+		// session deletion and survives interrupted/cancelled device revocation.
 		Version: 18,
 		Name:    "session_idle_and_hard_expiry",
 		SQLite: `ALTER TABLE sessions ADD COLUMN hard_expires_at DATETIME;
-ALTER TABLE sessions ADD COLUMN last_active_at DATETIME;`,
+ALTER TABLE sessions ADD COLUMN last_active_at DATETIME;
+CREATE TABLE session_logouts (
+    token_hash TEXT PRIMARY KEY,
+    expires_at DATETIME NOT NULL
+);
+CREATE INDEX idx_session_logouts_expires ON session_logouts(expires_at);`,
 		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS hard_expires_at TIMESTAMPTZ;
-ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;`,
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS session_logouts (
+    token_hash TEXT PRIMARY KEY,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_logouts_expires ON session_logouts(expires_at);`,
 	},
 }
 

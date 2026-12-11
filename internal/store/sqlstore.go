@@ -21,15 +21,16 @@ import (
 
 // SQLStore implements Store on top of database/sql.
 type SQLStore struct {
-	db       *sql.DB
-	drive    *drive.Store
-	driver   string
-	now      func() time.Time
-	users    *userStore
-	sessions *sessionStore
-	groups   *groupStore
-	audit    *auditStore
-	settings *settingsStore
+	db                    *sql.DB
+	drive                 *drive.Store
+	driver                string
+	now                   func() time.Time
+	afterEndSessionDelete func()
+	users                 *userStore
+	sessions              *sessionStore
+	groups                *groupStore
+	audit                 *auditStore
+	settings              *settingsStore
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -83,6 +84,12 @@ func (s *SQLStore) SetClock(now func() time.Time) {
 	if s.drive != nil {
 		s.drive.SetClock(now)
 	}
+}
+
+// SetAfterEndSessionDeleteHook installs a callback invoked in EndSession after the fence and
+// session deletion commit and before bound vault-browser revocation runs. For tests.
+func (s *SQLStore) SetAfterEndSessionDeleteHook(fn func()) {
+	s.afterEndSessionDelete = fn
 }
 
 // ResetAfterRestore ends restored access grants and turns scheduled deposits off in one
@@ -1206,12 +1213,29 @@ func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) erro
 	return err
 }
 
-// EndSession is sign-out: it deletes the session first (committing before revoking linked
-// vault-browser devices so a concurrent redeem under read committed sees either the deleted
-// session or the post-commit revocation).
+// EndSession is sign-out: it persists a session_logouts fence and deletes the session in one
+// transaction first, so bound vault-browser devices are rejected immediately even during a
+// concurrent request or if the follow-up device revocation is interrupted or cancelled.
 func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
-	if _, err := s.store.db.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE token_hash = ?"), tokenHash); err != nil {
+	now := s.store.now().UTC()
+	fenceTTL := 91 * 24 * time.Hour
+	if s.store.drive != nil && s.store.drive.Multi() {
+		fenceTTL = drive.HostedVaultBrowserHard + time.Hour
+	}
+	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_logouts WHERE expires_at <= ?`), now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO session_logouts (token_hash, expires_at) VALUES (?, ?) ON CONFLICT (token_hash) DO UPDATE SET expires_at = excluded.expires_at`), tokenHash, now.Add(fenceTTL)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE token_hash = ?"), tokenHash)
 		return err
+	}); err != nil {
+		return err
+	}
+	if hook := s.store.afterEndSessionDelete; hook != nil {
+		hook()
 	}
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
 		return s.store.drive.RevokeSessionVaultBrowsers(ctx, tx, tokenHash)

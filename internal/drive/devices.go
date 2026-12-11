@@ -268,11 +268,13 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 			name, platform = phoneName, phonePlatform
 		}
 		if platform == VaultBrowserPlatform && sessionHash != "" {
-			var live int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)`, sessionHash, nowT, nowT).Scan(&live); err != nil {
+			var live, fenced int
+			if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)),
+ (SELECT COUNT(*) FROM session_logouts WHERE token_hash=? AND expires_at>?)`, sessionHash, nowT, nowT, sessionHash, nowT).Scan(&live, &fenced); err != nil {
 				return err
 			}
-			if live == 0 {
+			if live == 0 || fenced > 0 {
 				denied = true
 				return nil
 			}
@@ -314,8 +316,10 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 	if redeemedPlatform == VaultBrowserPlatform && (redeemedSessionHash != "" || ssoSID != "" || loginAt > 0) {
 		nowT := s.nowTime().UTC()
 		if redeemedSessionHash != "" {
-			var live int
-			if serr := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)`, redeemedSessionHash, nowT, nowT).Scan(&live); serr != nil || live == 0 {
+			var live, fenced int
+			if serr := s.db.QueryRowContext(ctx, `SELECT
+ (SELECT COUNT(1) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)),
+ (SELECT COUNT(1) FROM session_logouts WHERE token_hash=? AND expires_at>?)`, redeemedSessionHash, nowT, nowT, redeemedSessionHash, nowT).Scan(&live, &fenced); serr != nil || live == 0 || fenced > 0 {
 				_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
 				return "", "", ErrDenied
 			}
@@ -349,16 +353,17 @@ func (s *Store) deviceLimits(platform string) (idle, hard time.Duration) {
 }
 
 func (s *Store) deviceLiveClause(at time.Time) (string, []any) {
+	notFenced := `NOT EXISTS(SELECT 1 FROM session_logouts f WHERE drive_devices.platform=? AND drive_devices.session_hash<>'' AND f.token_hash=drive_devices.session_hash AND f.expires_at>?)`
 	if !s.Multi() {
-		return `revoked_at=0`, nil
+		return `revoked_at=0 AND ` + notFenced, []any{VaultBrowserPlatform, at}
 	}
 	nowUnix := at.Unix()
 	vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()
 	vbCreated := at.Add(-HostedVaultBrowserHard).UTC().Format(time.RFC3339Nano)
 	natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
 	natCreated := at.Add(-HostedNativeDeviceHard).UTC().Format(time.RFC3339Nano)
-	return `revoked_at=0 AND ((platform=? AND last_used>? AND ((hard_expires_at>0 AND hard_expires_at>?) OR (hard_expires_at=0 AND julianday(created)>julianday(?)))) OR (platform<>? AND last_used>? AND ((hard_expires_at>0 AND hard_expires_at>?) OR (hard_expires_at=0 AND julianday(created)>julianday(?)))))`,
-		[]any{VaultBrowserPlatform, vbIdle, nowUnix, vbCreated, VaultBrowserPlatform, natIdle, nowUnix, natCreated}
+	return `revoked_at=0 AND ` + notFenced + ` AND ((platform=? AND last_used>? AND ((hard_expires_at>0 AND hard_expires_at>?) OR (hard_expires_at=0 AND julianday(created)>julianday(?)))) OR (platform<>? AND last_used>? AND ((hard_expires_at>0 AND hard_expires_at>?) OR (hard_expires_at=0 AND julianday(created)>julianday(?)))))`,
+		[]any{VaultBrowserPlatform, at, VaultBrowserPlatform, vbIdle, nowUnix, vbCreated, VaultBrowserPlatform, natIdle, nowUnix, natCreated}
 }
 
 func parseDeviceCreated(raw string) (time.Time, error) {
@@ -399,10 +404,11 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 	if !strings.HasPrefix(token, DevicePrefix) {
 		return "", ErrDenied
 	}
+	t := s.nowTime().UTC()
 	var id, user, status, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt int64
-	var wipe bool
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END FROM drive_devices d WHERE d.hash=?`, tokenHash(token)).Scan(&id, &user, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status)
+	var wipe, fenced bool
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,EXISTS(SELECT 1 FROM session_logouts f WHERE d.platform=? AND d.session_hash<>'' AND f.token_hash=d.session_hash AND f.expires_at>?) FROM drive_devices d WHERE d.hash=?`, VaultBrowserPlatform, t, tokenHash(token)).Scan(&id, &user, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrDenied
 	}
@@ -429,7 +435,6 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 			return "", err
 		}
 	}
-	t := s.nowTime().UTC()
 	if revokedAt != 0 {
 		if t.Sub(time.Unix(revokedAt, 0)) < deviceRevokedKeep {
 			return "", ErrDeviceRevoked{Wipe: wipe}
@@ -437,7 +442,7 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 		return "", ErrDenied
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
-	if status != "active" || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
+	if fenced || status != "active" || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
 		return "", ErrDenied
 	}
 	if hardLimit > 0 {
@@ -525,9 +530,19 @@ func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 	})
 }
 
-// PruneDevices deletes devices past revocation retention or idle/hard lifetime limits, and expired codes.
+// PruneDevices deletes devices past revocation retention or idle/hard lifetime limits,
+// finishes revoking any vault-browser rows stranded by an interrupted fenced logout, and drops expired codes/fences.
 func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	at = at.UTC()
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND session_hash<>'' AND EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_device_codes.session_hash)`, VaultBrowserPlatform); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND session_hash<>'' AND EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_devices.session_hash)`, at.Unix(), VaultBrowserPlatform); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM session_logouts WHERE expires_at<=?`, at); err != nil {
+		return err
+	}
 	if !s.Multi() {
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE (revoked_at>0 AND revoked_at<?) OR (revoked_at=0 AND last_used<?)`, at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()); err != nil {
 			return err

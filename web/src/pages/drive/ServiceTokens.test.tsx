@@ -84,4 +84,30 @@ describe('ServiceTokens', () => {
     const ul = await screen.findByRole('list', { name: 'Service tokens' });
     expect(within(ul).getByText('CI bot')).toBeTruthy();
   });
+
+  it('clears stale tokens on workspace switch and ignores late responses from the previous workspace', async () => {
+    const ws2: Workspace = { ...ws, id: 'ws-2', name: 'Operations' };
+    const exp = Math.floor(Date.now() / 1000) + 60 * 86400;
+    let resolveWs1!: (r: Response) => void;
+    const ws1Promise = new Promise<Response>(resolve => { resolveWs1 = resolve; });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `/api/drive/workspaces/${ws.id}/tokens`) return ws1Promise;
+      if (url === `/api/drive/workspaces/${ws2.id}/tokens`) {
+        return jsonResponse([{ id: 't-ws2', workspace: ws2.id, name: 'Ops bot', role: 'reader', expires: exp, expired: false }]);
+      }
+      return jsonResponse({ error: 'unexpected' }, 404);
+    });
+
+    const { rerender } = render(<ServiceTokens workspace={ws} />);
+    rerender(<ServiceTokens workspace={ws2} />);
+
+    const ul = await screen.findByRole('list', { name: 'Service tokens' });
+    expect(within(ul).getByText('Ops bot')).toBeTruthy();
+
+    resolveWs1(jsonResponse([{ id: 't-ws1', workspace: ws.id, name: 'Stale Eng bot', role: 'editor', expires: exp, expired: false }]));
+    await new Promise(r => setTimeout(r, 20));
+    expect(within(ul).getByText('Ops bot')).toBeTruthy();
+    expect(within(ul).queryByText('Stale Eng bot')).toBeNull();
+  });
 });

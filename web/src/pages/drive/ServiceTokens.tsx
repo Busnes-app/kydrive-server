@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, KeyRound, RefreshCw } from 'lucide-react';
 import { Alert } from '../../components/Alert';
 import { useConfirm } from '../../components/Dialog';
@@ -43,20 +43,30 @@ export function ServiceTokens({ workspace }: { workspace: Workspace }) {
   const [busy, setBusy] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
   const [confirm, confirmNode] = useConfirm();
+  const loadSeq = useRef(0);
 
-  const load = useCallback(async () => {
-    const v = await response(await fetch(`/api/drive/workspaces/${encodeURIComponent(workspace.id)}/tokens`));
+  const load = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++loadSeq.current;
+    const v = await response(await fetch(`/api/drive/workspaces/${encodeURIComponent(workspace.id)}/tokens`, { signal }));
     if (!Array.isArray(v) || !v.every(isServiceToken)) throw new Error('Invalid service token list');
-    setTokens(v);
+    if (seq === loadSeq.current) setTokens(v);
   }, [workspace.id]);
 
   useEffect(() => {
-    let active = true;
+    const ac = new AbortController();
+    const seq = loadSeq.current + 1;
+    setTokens([]);
     setMinted(null);
     setCopied(false);
     setError('');
-    void load().catch(e => { if (active) setError(e instanceof Error ? e.message : 'Service tokens unavailable'); });
-    return () => { active = false; };
+    void load(ac.signal).catch(e => {
+      if (ac.signal.aborted || seq !== loadSeq.current) return;
+      setError(e instanceof Error ? e.message : 'Service tokens unavailable');
+    });
+    return () => {
+      loadSeq.current++;
+      ac.abort();
+    };
   }, [load]);
 
   async function run(action: () => Promise<void>) {

@@ -87,6 +87,14 @@ func SetClockForTest(s *Server, now func() time.Time) {
 	}
 }
 
+// SetAfterEndSessionDeleteForTest installs a hook run in EndSession right after the logout fence
+// and session deletion commit and before bound vault-browser revocation executes. Test-only.
+func SetAfterEndSessionDeleteForTest(s *Server, fn func()) {
+	if sqlSt, ok := s.store.(*store.SQLStore); ok {
+		sqlSt.SetAfterEndSessionDeleteHook(fn)
+	}
+}
+
 // OfficeBudgetForTest is the shared office budget per per-IP limit.
 const OfficeBudgetForTest = officeBudget
 

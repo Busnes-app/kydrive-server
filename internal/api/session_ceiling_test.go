@@ -514,6 +514,97 @@ func TestHostedNativeDeviceCeiling(t *testing.T) {
 	})
 }
 
+func TestLogoutFencesConcurrentVaultBrowserRequest(t *testing.T) {
+	m, f := multiSSO(t)
+	const origin = "https://vault.example.test"
+	m.cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}
+	m.srv = api.NewServer(m.cfg, m.st)
+	f.org = "org-a"
+
+	cur := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time { return cur }
+	api.SetClockForTest(m.srv, clock)
+
+	loginResp := ssoLogin(t, m.srv, f, "alice", "sid-vb-fence")
+	sess := cookieByName(loginResp, auth.SessionCookieName)
+	csrf := cookieByName(loginResp, auth.CSRFCookieName)
+	if sess == nil || csrf == nil {
+		t.Fatalf("missing session or csrf cookie")
+	}
+	sessHash := crypto.SHA256Hex([]byte(sess.Value))
+	if err := m.st.Sessions().StepUp(context.Background(), sessHash, cur); err != nil {
+		t.Fatal(err)
+	}
+	vb := linkVaultBrowserForTest(t, m.srv, sess, origin, clock)
+	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusOK {
+		t.Fatalf("vb before logout: got %d, want 200", w.Code)
+	}
+
+	// Pause EndSession after the fence and session deletion commit, before device revocation runs.
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	api.SetAfterEndSessionDeleteForTest(m.srv, func() {
+		close(paused)
+		<-release
+	})
+
+	logoutCtx, cancelLogout := context.WithCancel(context.Background())
+	logoutDone := make(chan struct{})
+	go func() {
+		defer close(logoutDone)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil).WithContext(logoutCtx)
+		req.AddCookie(sess)
+		req.Header.Set(auth.HeaderCSRF, csrf.Value)
+		w := httptest.NewRecorder()
+		m.srv.ServeHTTP(w, req)
+	}()
+	released := false
+	defer func() {
+		cancelLogout()
+		if !released {
+			close(release)
+		}
+		<-logoutDone
+		api.SetAfterEndSessionDeleteForTest(m.srv, nil)
+	}()
+
+	<-paused
+
+	// 1. Session is deleted, device row is NOT yet marked revoked, yet fence immediately refuses with 401.
+	if n := m.count(t, `SELECT COUNT(*) FROM sessions WHERE token_hash=?`, sessHash); n != 0 {
+		t.Fatalf("session still present while paused after deletion: %d", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE session_hash=? AND revoked_at=0`, sessHash); n != 1 {
+		t.Fatalf("expected unrevoked device row before phase-2 revocation: %d", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bound vault-browser during paused logout: got %d, want 401", w.Code)
+	}
+
+	// 2. Cancel the logout request so phase-2 revocation fails; resume and wait for logout to return.
+	cancelLogout()
+	released = true
+	close(release)
+	<-logoutDone
+	api.SetAfterEndSessionDeleteForTest(m.srv, nil)
+
+	// 3. After cancellation, the device row is still unrevoked, yet fence keeps returning 401.
+	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bound vault-browser after cancelled logout: got %d, want 401", w.Code)
+	}
+
+	// 4. Retry-safe PruneDevices finishes revoking the stranded row.
+	if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE session_hash=? AND revoked_at=0`, sessHash); n != 0 {
+		t.Fatalf("PruneDevices left %d unrevoked fenced vault-browser rows", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bound vault-browser after PruneDevices: got %d, want 401", w.Code)
+	}
+}
+
 func TestServiceTokensListRenewAndExpiryReason(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)

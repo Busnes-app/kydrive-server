@@ -324,7 +324,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         <button className="btn-secondary" disabled={busy}>Save retention</button>
       </form>
     </section>}
-    {current.role === 'manager' && <ServiceTokens workspace={current} />}
+    {current.role === 'manager' && <ServiceTokens key={current.id} workspace={current} />}
     {/* Deleting clears the selection; the next load picks My files. */}
     {admin && <WorkspaceAdmin workspace={current} onRenamed={() => void run(reload)} onDeleted={() => onSelectWorkspace('')} />}
   </div>;
