@@ -72,4 +72,16 @@ func TestReplicaFingerprint(t *testing.T) {
 	if strings.Contains(string(raw), "another/host") {
 		t.Fatal("path leaked")
 	}
+	// CryptPad origins enter the fingerprint only when configured, so existing records stay unchanged.
+	if _, ok := original["KYDRIVE_CRYPTPAD_ORIGIN"]; ok {
+		t.Fatal("unset CryptPad origin appeared in fingerprint")
+	}
+	cpA := cfg
+	cpA.Vault.CryptPadOrigin = "https://pad.example.test"
+	cpA.Vault.CryptPadSandboxOrigin = "https://sandbox.example.test"
+	cpB := cpA
+	cpB.Vault.CryptPadSandboxOrigin = "https://sandbox2.example.test"
+	if got := DiffFingerprint(ReplicaFingerprint(&cpA), ReplicaFingerprint(&cpB)); !slices.Equal(got, []string{"KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN"}) {
+		t.Fatalf("cryptpad fingerprint diff = %v", got)
+	}
 }

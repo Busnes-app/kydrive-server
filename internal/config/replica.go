@@ -67,6 +67,10 @@ func ReplicaFingerprint(c *Config) map[string]string {
 	if c.Vault.WitnessURL != "" { // only when set, so an existing record never changes
 		fields["KYDRIVE_VAULT_WITNESS_URL"] = c.Vault.WitnessURL
 	}
+	if c.Vault.CryptPadOrigin != "" || c.Vault.CryptPadSandboxOrigin != "" { // only when set, so an existing record never changes
+		fields["KYDRIVE_CRYPTPAD_ORIGIN"] = c.Vault.CryptPadOrigin
+		fields["KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN"] = c.Vault.CryptPadSandboxOrigin
+	}
 	if c.Vault.Publisher != nil && c.Vault.Witness != nil {
 		fields["KYDRIVE_VAULT_PUBLISHER_KEY_FILE"] = string(c.Vault.Publisher.Public().Bytes())
 		fields["KYDRIVE_VAULT_WITNESS_KEY"] = string(c.Vault.Witness.Bytes())
