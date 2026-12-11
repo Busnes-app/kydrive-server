@@ -130,7 +130,8 @@ func TestHostedRefusesPlaintext(t *testing.T) {
 	if _, err := d.CreateServiceToken(ctx, "a1", ids["workspace"], "robot", "editor", service); err != nil {
 		t.Fatal(err)
 	}
-	device := linkDevice(t, m.srv, m.session["a1"])
+	stepUpSession(t, m.st, m.session["a1"], "approve")
+	device := redeemToken(t, m.srv, approveStepped(t, m.srv, m.session["a1"]))
 	// Real upload sessions, so a request that reached its handler would change one.
 	session := func(name string) string {
 		u, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: name, Size: 4}, 1<<20)

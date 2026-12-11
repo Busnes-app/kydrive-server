@@ -52,9 +52,11 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   fingerprint only when set, so existing records stay unchanged.
 - `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (needs both vault keys, and both
   must be set together) name CryptPad's exact main and sandbox origins (`ValidOrigin` /
-  `CryptPadOrigins`: canonical HTTPS or loopback HTTP in development, strict IP/DNS host with no
-  wildcards, semicolons, paths, queries or credentials, distinct from each other and from
-  `KY_APP_URL`; `TestCryptPadOrigins`). Both join the replica fingerprint only when set.
+  `CryptPadOrigins`: canonical HTTPS or loopback HTTP in development, host normalized to compressed
+  lowercase IPv6 via `net/netip`, dotted-quad IPv4, or lowercase IDNA Lookup ASCII DNS with legacy
+  numeric IPv4 forms, zone IDs, wildcards, semicolons, paths, queries and credentials refused,
+  distinct from each other and from canonical `KY_APP_URL`; `TestCryptPadOrigins`,
+  `TestCryptPadOriginsHostCanonicalization`). Both join the replica fingerprint only when set.
 - `KYDRIVE_KEY_STEWARD` is unset or `off`. Any other value refuses startup ("the Enterprise Key
   Steward is not built"): a Steward-dependent configuration never runs without it
   (`TestKeyStewardRefusesToStart`).

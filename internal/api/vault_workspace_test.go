@@ -504,7 +504,7 @@ func linkBrowser(t *testing.T, srv *api.Server, user *http.Cookie, origin string
 	digest := sha256.Sum256([]byte(linkVerifier))
 	data, _ := json.Marshal(map[string]string{"redirect": origin + "/", "state": "s", "name": "Browser", "platform": "vault-browser",
 		"challenge": base64.RawURLEncoding.EncodeToString(digest[:])})
-	out := send(t, srv, "POST", "/api/devices/approve", string(data), user, "")
+	out := sendApprove(t, srv, string(data), user)
 	var approval struct{ Redirect string }
 	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &approval) != nil {
 		t.Fatalf("approval: %d %s", out.Code, out.Body)
@@ -536,7 +536,7 @@ func TestAppOriginIsTheVaultBrowser(t *testing.T) {
 	app := api.DeviceOriginForTest(srv)
 	user := loginAs(t, srv, st, "webvault", "user")
 	data, _ := json.Marshal(map[string]string{"redirect": evilOrigin + "/", "state": "s", "platform": "vault-browser", "challenge": strings.Repeat("A", 43)})
-	if out := send(t, srv, "POST", "/api/devices/approve", string(data), user, ""); out.Code != 400 {
+	if out := sendApprove(t, srv, string(data), user); out.Code != 400 {
 		t.Fatalf("a foreign callback was approved: %d", out.Code)
 	}
 	browser := linkBrowser(t, srv, user, app)

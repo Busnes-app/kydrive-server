@@ -45,7 +45,6 @@ func TestCrossOrgDriveRequests(t *testing.T) {
 	if err := m.st.Settings().SetSetting(ctx, "drive_guest_links", "on"); err != nil {
 		t.Fatal(err)
 	}
-	requireStatus(t, send(t, m.srv, "POST", "/api/auth/step-up", `{"password":"SuperSecretPass123!"}`, m.session["a1"], ""), 200)
 
 	// Retain an actual older revision. Purge and restore would both be valid for B.
 	upload := "/api/drive/workspaces/" + b["workspace"] + "/uploads"

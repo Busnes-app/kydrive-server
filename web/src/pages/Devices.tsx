@@ -32,6 +32,8 @@ export function Devices() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [linking, setLinking] = useState(false);
+  const [pending, setPending] = useState<Device[]>([]);
+  const [stepUp, stepUpNode] = useStepUp();
 
   async function run(action: () => Promise<void>) {
     setError(''); setBusy(true);
@@ -41,14 +43,25 @@ export function Devices() {
     const v = await response(await fetch('/api/devices'));
     if (!Array.isArray(v) || !v.every(device)) throw new Error('Unexpected server response.');
     setList(v);
+    const p = await response(await fetch('/api/devices/pending-wipes'));
+    if (!Array.isArray(p) || !p.every(device)) throw new Error('Unexpected server response.');
+    setPending(p);
   };
   useEffect(() => { void run(async () => { setRules(await loadPolicy()); await load(); }); }, []);
 
+  // A revoke always goes through. A wipe needs a step-up, so the server revokes first and queues
+  // the wipe; it is confirmed here, and stays on the list below if the user does not.
+  const wipeNow = (d: Device) => stepUp(() => change(`/api/devices/${encodeURIComponent(d.id)}/wipe`, 'POST', {}));
   const revoke = (d: Device, wipe: boolean) => void run(async () => {
-    await remove(`/api/devices/${encodeURIComponent(d.id)}?wipe=${wipe}`);
+    const out = await remove(`/api/devices/${encodeURIComponent(d.id)}?wipe=${wipe}`);
     setRevoking(null);
     await load();
+    if (record(out) && out.wipe_pending === true) {
+      try { await wipeNow(d); } catch (e) { throw new Error(`${d.name} is revoked, but its files are not removed yet: ${e instanceof Error ? e.message : 'try again below.'}`); }
+      await load();
+    }
   });
+  const finishWipe = (d: Device) => void run(async () => { await wipeNow(d); await load(); });
 
   return <section className="panel" aria-labelledby="devices-heading">
     <h2 id="devices-heading">Devices</h2>
@@ -59,8 +72,16 @@ export function Devices() {
         <span className="item-meta">{platforms[d.platform] ?? d.platform} · linked <When value={d.created} dateOnly /> · {d.last_used ? <>last used <When value={d.last_used} relativeOnly /></> : 'never used'}</span></div>
       <div className="item-actions"><button type="button" className="btn-danger-quiet btn-sm" disabled={busy || !rules} onClick={() => setRevoking(d)}>Revoke</button></div>
     </li>)}</ul> : <p className="empty-note">No devices linked.</p>}
+    {pending.length > 0 && <>
+      <h3>Revoked, files not removed yet</h3>
+      <ul className="item-list" aria-label="Revoked devices waiting to be wiped">{pending.map(d => <li key={d.id}>
+        <div className="item-main"><span className="item-title">{d.name}</span><span className="item-meta">Confirm it's you to remove {names.drive} files the next time it connects.</span></div>
+        <div className="item-actions"><button type="button" className="btn-danger-quiet btn-sm" disabled={busy} onClick={() => finishWipe(d)}>Remove files</button></div>
+      </li>)}</ul>
+    </>}
     {linking && <LinkPhoneDialog known={list.map(d => d.id)} onClose={() => { setLinking(false); void run(load); }} onRevoke={d => { setLinking(false); setRevoking(d); }} />}
     {revoking && rules && <RevokeDialog device={revoking} rules={rules} busy={busy} onCancel={() => setRevoking(null)} onRevoke={wipe => revoke(revoking, wipe)} />}
+    {stepUpNode}
     {error && <div style={{ marginTop: '1rem' }}><Alert>{error}</Alert></div>}
   </section>;
 }

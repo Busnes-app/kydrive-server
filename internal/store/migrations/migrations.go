@@ -362,6 +362,17 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_binding_until BIGINT NOT N
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_delivered BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_approve_until BIGINT NOT NULL DEFAULT 0;`,
 	},
+	{
+		// A step-up for one action (a wipe, a device approval) is kept apart from the general
+		// step_up_at: step_up_action names the action and bound_step_up_at dates it; spending it
+		// empties both. Sessions from before have none.
+		Version: 18,
+		Name:    "session_step_up_action",
+		SQLite: `ALTER TABLE sessions ADD COLUMN step_up_action TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN bound_step_up_at DATETIME;`,
+		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS step_up_action TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bound_step_up_at TIMESTAMPTZ;`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

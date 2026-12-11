@@ -146,7 +146,7 @@ func TestKeylessDeviceIsToldItWasRevokedThenRefused(t *testing.T) {
 	if _, err := d.DeviceUser(ctx, token, refuse); !errors.Is(err, keyless) {
 		t.Fatalf("live keyless device: %v", err)
 	}
-	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[0].ID, true); err != nil {
+	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[0].ID, true, false); err != nil {
 		t.Fatal(err)
 	}
 	// It still learns it must wipe: its token is all it has.
@@ -171,7 +171,7 @@ func TestDeviceVerifyRunsBeforeRevocationOrUseIsRevealed(t *testing.T) {
 	if n, err := drive.QueryInt(ctx, d, `SELECT last_used FROM drive_devices`); err != nil || n != 1 {
 		t.Fatalf("a refused request kept the device alive: %d %v", n, err)
 	}
-	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[0].ID, true); err != nil {
+	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[0].ID, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.DeviceUser(ctx, token, func(string, *drive.DeviceKey) error { return refused }); !errors.Is(err, refused) || errors.As(err, new(drive.ErrDeviceRevoked)) {
