@@ -87,6 +87,10 @@ func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStar
 			return
 		}
 		if stepUpMethod(user) != "sso" {
+			if s.multi() {
+				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
+				return
+			}
 			s.writeError(w, http.StatusConflict, "Confirm it's you with your password")
 			return
 		}

@@ -18,6 +18,8 @@ const stepUpWindow = 5 * time.Minute
 const (
 	stepUpApprove = "approve"
 	wipePrefix    = "wipe:"
+
+	hostedStepUpError = "Password step-up is not available on a hosted deployment; confirm with KyIdentity and a second factor"
 )
 
 func stepUpWipe(deviceID string) string { return wipePrefix + deviceID }
@@ -90,7 +92,7 @@ func (s *Server) takeStepUp(r *http.Request, action string) bool {
 	if action == "" {
 		return true
 	}
-	ok, err := s.store.Sessions().SpendStepUp(r.Context(), sess.TokenHash, action)
+	ok, err := s.store.Sessions().SpendStepUp(r.Context(), sess.TokenHash, action, s.now().Add(-stepUpWindow))
 	return err == nil && ok
 }
 
@@ -100,7 +102,12 @@ func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request, action string)
 	if s.takeStepUp(r, action) {
 		return true
 	}
-	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": stepUpMethod(s.driveUser(r)), "action": action})
+	method := stepUpMethod(s.driveUser(r))
+	if s.multi() && method == "password" {
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
+		return false
+	}
+	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": method, "action": action})
 	return false
 }
 
@@ -114,6 +121,12 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	}
 	if stepUpMethod(user) != "password" {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Confirm it's you with KyIdentity", "code": "step_up_sso"})
+		return
+	}
+	// Hosted step-ups require a second factor from KyIdentity; Drive has no local MFA, so
+	// local break-glass accounts cannot step up (and cannot approve devices or confirm wipes).
+	if s.multi() {
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
 		return
 	}
 	var in struct {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -72,9 +73,23 @@ func redeem(srv *api.Server, code, verifier string) *httptest.ResponseRecorder {
 	return redeemDevice(srv, url.Values{"code": {code}, "verifier": {verifier}})
 }
 
+// stepUpSession records a bound step-up on cookie's session directly in the store for
+// multi-tenant fixture tests that do not exercise the SSO callback itself.
+func stepUpSession(t *testing.T, st store.Store, cookie *http.Cookie, action string) {
+	t.Helper()
+	if err := st.Sessions().StepUp(t.Context(), crypto.SHA256Hex([]byte(cookie.Value)), time.Now().UTC(), action); err != nil {
+		t.Fatalf("seed step-up %q: %v", action, err)
+	}
+}
+
 func linkDevice(t *testing.T, srv *api.Server, cookie *http.Cookie) string {
 	t.Helper()
-	out := redeem(srv, approve(t, srv, cookie), linkVerifier)
+	return redeemToken(t, srv, approve(t, srv, cookie))
+}
+
+func redeemToken(t *testing.T, srv *api.Server, code string) string {
+	t.Helper()
+	out := redeem(srv, code, linkVerifier)
 	var got struct {
 		Token, User string
 		DevicesURL  string `json:"devices_url"`
@@ -458,7 +473,7 @@ func TestDeviceDirectoryClaims(t *testing.T) {
 	m := setupMultiServer(t)
 	m.cfg.SSO.KySignOnIssuer = "https://identity.e2e.test/tenant/"
 	for _, row := range []struct{ id, sub, org string }{{"a1", "Exact:Alice", "org-a"}, {"b1", "Exact:Bob", "org-b"}} {
-		stepUpFor(t, m.srv, m.session[row.id], "approve") // while the account still has a password
+		stepUpSession(t, m.st, m.session[row.id], "approve")
 		if _, err := m.db.Exec(`UPDATE users SET sso_provider='kysignon',sso_subject=? WHERE id=?`, row.sub, row.id); err != nil {
 			t.Fatal(err)
 		}

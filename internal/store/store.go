@@ -110,9 +110,10 @@ type SessionStore interface {
 	// StepUp records at as the session's general step-up, or, for a non-empty action, its step-up
 	// for that action alone (replacing any unspent one); ErrNotFound when the session is gone.
 	StepUp(ctx context.Context, tokenHash string, at time.Time, action string) error
-	// SpendStepUp consumes the session's step-up if it is for the non-empty action, in one
-	// statement, so two requests cannot both use it. The caller checks its age.
-	SpendStepUp(ctx context.Context, tokenHash, action string) (bool, error)
+	// SpendStepUp consumes the session's step-up if it is for the non-empty action and
+	// bound_step_up_at is at or after since, in one statement, so two requests cannot both
+	// use it and a stalled request cannot spend an expired proof.
+	SpendStepUp(ctx context.Context, tokenHash, action string, since time.Time) (bool, error)
 	// SetKeyringBinding records the single-use handoff binding a keyring sign-in made, claimable
 	// until the given time. delivered is KyIdentity's ID-token verdict, never the browser's.
 	SetKeyringBinding(ctx context.Context, tokenHash, binding string, delivered bool, until time.Time) error

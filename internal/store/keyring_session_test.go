@@ -136,6 +136,7 @@ func TestStepUpIsBoundAndSpentOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
+	cutoff := now.Add(-5 * time.Minute)
 	sessions := st.Sessions()
 	if err := sessions.CreateSession(ctx, &store.Session{TokenHash: "s1", UserID: "u1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, "", false); err != nil {
 		t.Fatal(err)
@@ -143,13 +144,13 @@ func TestStepUpIsBoundAndSpentOnce(t *testing.T) {
 	if err := sessions.StepUp(ctx, "gone", now, "approve"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("step-up on a missing session: %v", err)
 	}
-	if ok, _ := sessions.SpendStepUp(ctx, "s1", "approve"); ok {
+	if ok, _ := sessions.SpendStepUp(ctx, "s1", "approve", cutoff); ok {
 		t.Fatal("spent a step-up that was never made")
 	}
 	if err := sessions.StepUp(ctx, "s1", now, ""); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := sessions.SpendStepUp(ctx, "s1", ""); ok {
+	if ok, _ := sessions.SpendStepUp(ctx, "s1", "", cutoff); ok {
 		t.Fatal("spent the general step-up as a bound one")
 	}
 	if err := sessions.StepUp(ctx, "s1", now, "wipe:d1"); err != nil {
@@ -159,9 +160,26 @@ func TestStepUpIsBoundAndSpentOnce(t *testing.T) {
 	if err != nil || got.StepUpAt.IsZero() || got.StepUpAction != "wipe:d1" || got.BoundStepUpAt.IsZero() {
 		t.Fatalf("session after both step-ups: %+v %v", got, err)
 	}
-	if ok, _ := sessions.SpendStepUp(ctx, "s1", "wipe:d2"); ok {
+	if ok, _ := sessions.SpendStepUp(ctx, "s1", "wipe:d2", cutoff); ok {
 		t.Fatal("spent a step-up for another action")
 	}
+	// Freshness is enforced atomically in the conditional UPDATE: a spend just past the
+	// five-minute window is refused even when action matches.
+	if ok, err := sessions.SpendStepUp(ctx, "s1", "wipe:d1", now.Add(time.Millisecond)); err != nil || ok {
+		t.Fatalf("spent a step-up 1ms past the freshness cutoff: ok=%v err=%v", ok, err)
+	}
+	if ok, err := sessions.SpendStepUp(ctx, "s1", "wipe:d1", now.Add(time.Second)); err != nil || ok {
+		t.Fatalf("spent a step-up 1s past the freshness cutoff: ok=%v err=%v", ok, err)
+	}
+	// Whole-second timestamps (as OIDC auth_time produces) also reject a spend just past the window.
+	whole := time.Unix(now.Unix(), 0).UTC()
+	if err := sessions.StepUp(ctx, "s1", whole, "wipe:d1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := sessions.SpendStepUp(ctx, "s1", "wipe:d1", whole.Add(time.Millisecond)); err != nil || ok {
+		t.Fatalf("spent a whole-second step-up 1ms past the cutoff: ok=%v err=%v", ok, err)
+	}
+	// Exact boundary (bound_step_up_at == since) is still accepted once by racing callers.
 	var wins int
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -169,7 +187,7 @@ func TestStepUpIsBoundAndSpentOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if ok, err := sessions.SpendStepUp(ctx, "s1", "wipe:d1"); err == nil && ok {
+			if ok, err := sessions.SpendStepUp(ctx, "s1", "wipe:d1", whole); err == nil && ok {
 				mu.Lock()
 				wins++
 				mu.Unlock()

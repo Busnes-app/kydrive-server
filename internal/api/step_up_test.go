@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -490,5 +492,109 @@ func TestQueuedWipeDeliverableAfterInterimPoll(t *testing.T) {
 	}
 	if _, err := os.Stat(keepFile); err != nil {
 		t.Fatalf("non-wipe revoke removed local copy: %v", err)
+	}
+}
+
+// TestHostedPasswordStepUpRefused verifies that in multi-tenant mode a password alone never
+// satisfies a step-up (including approve and wipe:<id>), so hosted local break-glass accounts
+// cannot approve devices or confirm wipes, while single-tenant password step-up keeps working.
+func TestHostedPasswordStepUpRefused(t *testing.T) {
+	m := setupMultiServer(t)
+	w := postLogin(m.srv, "192.0.2.55", map[string]string{"username": "staff", "password": "SuperSecretPass123!"})
+	staffCookie := sessionCookie(w)
+	if w.Code != http.StatusOK || staffCookie == nil {
+		t.Fatalf("break-glass login: %d %s", w.Code, w.Body.String())
+	}
+
+	// Give the break-glass account a revoked device with a queued wipe via the store so we can
+	// verify POST /api/devices/{id}/wipe stays refused even after a password step-up attempt.
+	code, err := m.st.Drive().ApproveLink(t.Context(), "staff", "Recovery laptop", "linux", linkChallenge(), "http://127.0.0.1:53682/cb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := redeem(m.srv, code, linkVerifier); out.Code != http.StatusOK {
+		t.Fatalf("redeem device: %d %s", out.Code, out.Body.String())
+	}
+	var devs []struct{ ID string }
+	if err := json.Unmarshal(send(t, m.srv, "GET", "/api/devices", "", staffCookie, "").Body.Bytes(), &devs); err != nil || len(devs) != 1 {
+		t.Fatalf("list devices: %v %v", devs, err)
+	}
+	if got := send(t, m.srv, "DELETE", "/api/devices/"+devs[0].ID+"?wipe=true", "", staffCookie, ""); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"wipe":false,"wipe_pending":true}` {
+		t.Fatalf("queue wipe: %d %s", got.Code, got.Body.String())
+	}
+
+	for _, action := range []string{"", "approve", "wipe:" + devs[0].ID} {
+		body, _ := json.Marshal(map[string]string{"password": "SuperSecretPass123!", "action": action})
+		got := send(t, m.srv, "POST", "/api/auth/step-up", string(body), staffCookie, "")
+		if got.Code != http.StatusForbidden {
+			t.Fatalf("hosted password step-up for %q: got %d %s, want 403", action, got.Code, got.Body.String())
+		}
+		var resp struct{ Code, Error string }
+		if json.Unmarshal(got.Body.Bytes(), &resp) != nil || resp.Code != "step_up_mfa_required" || resp.Error == "" {
+			t.Fatalf("hosted password step-up body for %q: %s", action, got.Body.String())
+		}
+	}
+	sess, err := m.st.Sessions().GetSession(t.Context(), crypto.SHA256Hex([]byte(staffCookie.Value)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.StepUpAction != "" || !sess.BoundStepUpAt.IsZero() {
+		t.Fatalf("refused password step-up wrote bound step-up state: %+v", sess)
+	}
+	if got := send(t, m.srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), staffCookie, ""); got.Code != http.StatusForbidden {
+		t.Fatalf("hosted break-glass approve: got %d %s, want 403", got.Code, got.Body.String())
+	}
+	if got := send(t, m.srv, "POST", "/api/devices/"+devs[0].ID+"/wipe", `{}`, staffCookie, ""); got.Code != http.StatusForbidden {
+		t.Fatalf("hosted break-glass wipe: got %d %s, want 403", got.Code, got.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&action=approve&return=/", nil)
+	req.AddCookie(staffCookie)
+	ssoStart := httptest.NewRecorder()
+	m.srv.ServeHTTP(ssoStart, req)
+	if ssoStart.Code != http.StatusForbidden {
+		t.Fatalf("hosted break-glass SSO step-up start: got %d %s, want 403", ssoStart.Code, ssoStart.Body.String())
+	}
+
+	// Single-tenant/self-hosted password step-up still works for general, approve and wipe:<id>.
+	singleSrv, singleSt, _ := setupTestServer(t)
+	localUser := loginAs(t, singleSrv, singleSt, "selfhost", "admin")
+	stepUpFor(t, singleSrv, localUser, "")
+	token := linkDevice(t, singleSrv, localUser) // uses password step-up for "approve"
+	var singleDevs []struct{ ID string }
+	if err := json.Unmarshal(send(t, singleSrv, "GET", "/api/devices", "", localUser, "").Body.Bytes(), &singleDevs); err != nil || len(singleDevs) != 1 {
+		t.Fatalf("single-tenant devices: %v %v", singleDevs, err)
+	}
+	stepUpFor(t, singleSrv, localUser, "wipe:"+singleDevs[0].ID)
+	if got := send(t, singleSrv, "DELETE", "/api/devices/"+singleDevs[0].ID+"?wipe=true", "", localUser, ""); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"wipe":true,"wipe_pending":false}` {
+		t.Fatalf("single-tenant wipe with password step-up: %d %s", got.Code, got.Body.String())
+	}
+	if got := strings.TrimSpace(send(t, singleSrv, "GET", "/api/drive/workspaces", "", nil, token).Body.String()); got != `{"error":"device_revoked","wipe":true}` {
+		t.Fatalf("single-tenant wiped device poll: %s", got)
+	}
+}
+
+// TestBoundStepUpSpendRejectsStalledExpiry verifies that a request validated just before the
+// five-minute window expires cannot stall and spend the proof after the window has closed.
+func TestBoundStepUpSpendRejectsStalledExpiry(t *testing.T) {
+	srv, st, _ := setupTestServer(t)
+	user := loginAs(t, srv, st, "staller", "user")
+	start := time.Now().UTC().Truncate(time.Second)
+	api.SetClockForTest(srv, func() time.Time { return start })
+	stepUpFor(t, srv, user, "approve")
+
+	// First two s.now() calls (stepUpFresh in requireStepUpOrKeyring and takeStepUp) see 4m59s
+	// (fresh); the third s.now() call when calling SpendStepUp sees 5m01s (just past the window).
+	var calls atomic.Int32
+	api.SetClockForTest(srv, func() time.Time {
+		if calls.Add(1) <= 2 {
+			return start.Add(5*time.Minute - time.Second)
+		}
+		return start.Add(5*time.Minute + time.Second)
+	})
+	if got := send(t, srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), user, ""); got.Code != http.StatusForbidden {
+		t.Fatalf("stalled approve past step-up window: got %d %s, want 403", got.Code, got.Body.String())
+	}
+	if got := calls.Load(); got < 3 {
+		t.Fatalf("expected SpendStepUp to be reached after stepUpFresh passed, got %d clock reads", got)
 	}
 }

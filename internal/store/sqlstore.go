@@ -1070,11 +1070,15 @@ FROM sessions WHERE token_hash = ?
 }
 
 func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Time, action string) error {
+	// Truncate to microseconds (PostgreSQL TIMESTAMPTZ resolution) and strip any monotonic
+	// clock reading so SQLite's string comparison matches SpendStepUp's cutoff exactly.
+	stamp := at.UTC().Truncate(time.Microsecond)
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	query := s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ?`)
-	args := []any{at.UTC(), tokenHash, time.Now().UTC()}
+	args := []any{stamp, tokenHash, now}
 	if action != "" {
 		query = s.store.rebind(`UPDATE sessions SET bound_step_up_at = ?, step_up_action = ? WHERE token_hash = ? AND expires_at > ?`)
-		args = []any{at.UTC(), action, tokenHash, time.Now().UTC()}
+		args = []any{stamp, action, tokenHash, now}
 	}
 	res, err := s.store.db.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -1086,8 +1090,10 @@ func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Tim
 	return nil
 }
 
-func (s *sessionStore) SpendStepUp(ctx context.Context, tokenHash, action string) (bool, error) {
-	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET bound_step_up_at = NULL, step_up_action = '' WHERE token_hash = ? AND step_up_action = ? AND step_up_action <> '' AND expires_at > ?`), tokenHash, action, time.Now().UTC())
+func (s *sessionStore) SpendStepUp(ctx context.Context, tokenHash, action string, since time.Time) (bool, error) {
+	cutoff := since.UTC().Truncate(time.Microsecond)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET bound_step_up_at = NULL, step_up_action = '' WHERE token_hash = ? AND step_up_action = ? AND step_up_action <> '' AND bound_step_up_at >= ? AND expires_at > ?`), tokenHash, action, cutoff, now)
 	if err != nil {
 		return false, err
 	}

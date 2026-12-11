@@ -20,11 +20,15 @@ Interface and behaviour changes, newest first.
   backup routes keep the general five-minute step-up. A password sign-in still opens only the
   general one, so the first device approval after sign-in asks again. Database migration 18 adds
   the session columns.
-- **A hosted KyIdentity step-up needs a second factor; a self-hosted one does not.** The step-up
-  always sends `max_age=0`. A multi-tenant install also sends `acr_values=urn:kysignon:acr:mfa` and
-  accepts the return only if the ID token's `acr`/`amr` show a password plus an OTP, push or
-  WebAuthn factor, or a passkey (never a recovery code). A single-tenant install sends and
-  requires no factor, as before, so self-hosted users without a second factor keep every step-up.
+- **A hosted step-up needs a second factor through KyIdentity; a self-hosted one does not.** The
+  SSO step-up always sends `max_age=0`. A multi-tenant install also sends
+  `acr_values=urn:kysignon:acr:mfa` and accepts the return only if the ID token's `acr`/`amr` show
+  a password plus an OTP, push or WebAuthn factor, or a passkey (never a recovery code), and
+  `POST /api/auth/step-up` refuses password step-ups (`403 step_up_mfa_required`), so hosted
+  break-glass local administrators cannot approve devices or confirm remote wipes. Spending a
+  bound step-up checks the five-minute freshness window atomically in the database update. A
+  single-tenant install keeps password step-ups and sends and requires no SSO factor, as before,
+  so self-hosted users without a second factor keep every step-up.
 - **Vendor ky-ui 0.21.1 (`18235c80`):** adds shared `account.js` (`accountName`, `storageMeter`, `formatBytes`) and `.ky-storage` styles, puts each sentence of the update notice on its own line (`update.js` + `shell.css`), updates `keyring.js` with lone-surrogate rejection and optional memory-only handoffs (`persistKek: false`), and drops the redundant local legal-footer CSS shim now supplied by `shell.css`.
 
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
