@@ -362,6 +362,16 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_binding_until BIGINT NOT N
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_delivered BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keyring_approve_until BIGINT NOT NULL DEFAULT 0;`,
 	},
+	{
+		// Hosted multi-tenant session ceilings: sliding idle activity and absolute hard expiry.
+		// Single-tenant rows leave both NULL and keep fixed expires_at semantics.
+		Version: 18,
+		Name:    "session_idle_and_hard_expiry",
+		SQLite: `ALTER TABLE sessions ADD COLUMN hard_expires_at DATETIME;
+ALTER TABLE sessions ADD COLUMN last_active_at DATETIME;`,
+		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS hard_expires_at TIMESTAMPTZ;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

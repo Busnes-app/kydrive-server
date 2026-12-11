@@ -33,15 +33,15 @@ var (
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
 		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreatePublicLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "Grant", "Quota",
-		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
+		"RenameWorkspace", "RenewServiceToken", "RestoreWorkspace", "RevokeDevice", "RevokeLink", "RevokeServiceToken", "ServiceTokens", "SetEditorsShare", "SetRetention",
 		"SetPeerSetting", "Share", "Unshare"}
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "ExpireUploads", "GuestFile", "GuestUpload",
-		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
+		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevokeSSOSIDVaultBrowsers", "RevokeSSOSubjectVaultBrowsers", "RevokeSessionVaultBrowsers", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
@@ -98,6 +98,10 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	svcRenew, err := d.CreateServiceToken(ctx, "worker", w.ID, "Robot Renew", "reader", "svc-device-renew-test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	link(t, d, "worker")
 	dev := mustDevices(t, d, "worker")[0].ID
 
@@ -122,6 +126,14 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		"AuthorizeSharedManager": func(c context.Context) error { return d.AuthorizeSharedManager(c, "worker", w.ID) },
 		"CreateServiceToken": func(c context.Context) error {
 			_, err := d.CreateServiceToken(c, "worker", w.ID, "Robot 2", "reader", "svc-device-access-test-2")
+			return err
+		},
+		"ServiceTokens": func(c context.Context) error {
+			_, err := d.ServiceTokens(c, "worker", w.ID)
+			return err
+		},
+		"RenewServiceToken": func(c context.Context) error {
+			_, err := d.RenewServiceToken(c, "worker", svcRenew, "svc-device-renewed-"+strconv.FormatBool(c == device))
 			return err
 		},
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },

@@ -30,7 +30,9 @@ func (s *Server) driveRoutes() {
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/directory", s.requireAuthenticated(s.driveWorkspaceDirectory))
+	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.driveListTokens))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.requireStepUp(s.driveCreateToken)))
+	s.mux.HandleFunc("POST /api/drive/tokens/{id}/renew", s.requireAuthenticated(s.requireStepUp(s.driveRenewToken)))
 	s.mux.HandleFunc("DELETE /api/drive/tokens/{id}", s.requireAuthenticated(s.driveRevokeToken))
 	s.mux.HandleFunc("POST /api/drive/personal-workspace", s.requireAuthenticated(s.drivePersonalWorkspace))
 	s.mux.HandleFunc("GET /api/drive/kypost", s.requireAuthenticated(s.handleKyPostSetting))
@@ -640,6 +642,15 @@ func (s *Server) driveRestore(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 201, out)
 }
 
+func (s *Server) driveListTokens(w http.ResponseWriter, r *http.Request) {
+	tokens, err := s.store.Drive().ServiceTokens(r.Context(), s.driveUser(r).ID, r.PathValue("id"))
+	if err != nil {
+		s.driveError(w, err)
+		return
+	}
+	s.writeJSON(w, 200, tokens)
+}
+
 func (s *Server) driveCreateToken(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name string `json:"name"`
@@ -656,8 +667,26 @@ func (s *Server) driveCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, 201, map[string]string{"id": id, "token": token})
+	s.writeJSON(w, 201, map[string]any{"id": id, "token": token, "expires": s.now().UTC().Add(drive.ServiceTokenMaxTTL).Unix()})
 }
+
+func (s *Server) driveRenewToken(w http.ResponseWriter, r *http.Request) {
+	token := crypto.RandomHex(32)
+	info, err := s.store.Drive().RenewServiceToken(r.Context(), s.driveUser(r).ID, r.PathValue("id"), token)
+	if err != nil {
+		s.driveError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeJSON(w, 201, map[string]any{
+		"id":      info.ID,
+		"token":   token,
+		"name":    info.Name,
+		"role":    info.Role,
+		"expires": info.Expires,
+	})
+}
+
 func (s *Server) driveRevokeToken(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Drive().RevokeServiceToken(r.Context(), s.driveUser(r).ID, r.PathValue("id")); err != nil {
 		s.driveError(w, err)

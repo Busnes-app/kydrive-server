@@ -419,6 +419,11 @@ func load(existing bool) (*Config, error) {
 		return nil, err
 	}
 
+	sessionTTL := 7 * 24 * time.Hour
+	if multi {
+		sessionTTL = 24 * time.Hour
+	}
+
 	cfg := &Config{
 		ObjectStorage: storage,
 		Server: ServerConfig{
@@ -451,7 +456,7 @@ func load(existing bool) (*Config, error) {
 			TLSPinProbe:             envBool("KYDRIVE_TLS_PIN_PROBE", false),
 			CookieSecure:            envBool("KY_COOKIE_SECURE", env == "production"),
 			CookieDomain:            getEnv("KY_COOKIE_DOMAIN", ""),
-			SessionTTL:              7 * 24 * time.Hour,
+			SessionTTL:              sessionTTL,
 			TrustedProxies:          trustedProxies,
 			RateLimitExemptNetworks: exemptNetworks.String(),
 		},

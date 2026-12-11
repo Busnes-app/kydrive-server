@@ -249,6 +249,10 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 			drive_public_link_usage_org_exists(), drive_public_link_usage_org_fixed(),
 			drive_public_strikes_org_exists(), drive_public_strikes_org_fixed()`,
 		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at`,
+		`DROP INDEX drive_devices_sids`,
+		`DROP INDEX drive_devices_session`,
+		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
+		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`DELETE FROM drive_schema WHERE version >= 31`,
 		`INSERT INTO drive_workspaces(id,name,quota) VALUES('upgrade-workspace','Upgrade workspace',1024)`,
 		`INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires) VALUES('upgrade-session','owner','upgrade-workspace','','Upload','test','',0,4,unixepoch()+3600)`,
@@ -288,6 +292,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`SELECT COUNT(*) FROM drive_suite_feed`,
 		`SELECT COUNT(*) FROM drive_suite_subjects`,
 		`SELECT COUNT(*) FROM drive_suite_foreign_orgs`,
+		`SELECT sso_sid, login_at, session_hash, hard_expires_at FROM drive_devices LIMIT 1`,
+		`SELECT sso_sid, login_at, session_hash, hard_expires_at FROM drive_device_codes LIMIT 1`,
 	} {
 		if _, err := db.ExecContext(ctx, query); err != nil {
 			t.Fatalf("post-upgrade query %q failed: %v", query, err)
