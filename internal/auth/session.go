@@ -64,7 +64,7 @@ func (sm *SessionManager) multi() bool {
 }
 
 // IssueSession creates an active session in the database and writes HttpOnly cookie + CSRF token.
-// The password was just verified, so the session starts stepped up.
+// The password was just verified, so the session starts with a general step-up.
 func (sm *SessionManager) IssueSession(ctx context.Context, w http.ResponseWriter, r *http.Request, user *store.User) (*store.Session, string, error) {
 	now := sm.nowTime().UTC()
 	return sm.issue(ctx, w, r, user, now, "", now, false)

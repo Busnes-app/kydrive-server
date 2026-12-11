@@ -322,6 +322,8 @@ var noChange = map[string]string{
 	"RenameWorkspace":               "workspace setting",
 	"RestoreWorkspace":              "workspace lists carry access (Decision 1); the feed resumes from its kept rows",
 	"RevokeDevice":                  "device credential bookkeeping",
+	"WipeRevokedDevice":             "device credential bookkeeping",
+	"PendingWipes":                  "read",
 	"RevokeLink":                    "links never change items (Decision 4)",
 	"RevokeServiceToken":            "credential",
 	"RevokeUserCredentials":         "credential",

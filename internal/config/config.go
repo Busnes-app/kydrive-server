@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -22,6 +24,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/netallow"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"golang.org/x/net/idna"
 )
 
 // Config encapsulates all runtime configuration for kydrive-server.
@@ -50,6 +53,13 @@ type VaultConfig struct {
 	// same key the relay lists in adminKeys. It signs the gateway's history reports; without
 	// it no edit reaches the relay, as the history it adds could not be charged.
 	Gateway ed25519.PublicKey
+	// CryptPadOrigin (KYDRIVE_CRYPTPAD_ORIGIN) and CryptPadSandboxOrigin
+	// (KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN) are the two distinct HTTPS origins of the configured
+	// CryptPad editor (loopback HTTP in development). Both must be set together and separate
+	// from KY_APP_URL; when set, only these exact origins are admitted to frame-src and
+	// connect-src in the app CSP.
+	CryptPadOrigin        string
+	CryptPadSandboxOrigin string
 }
 
 // DriveConfig bounds resumable uploads, in bytes.
@@ -539,6 +549,16 @@ func load(existing bool) (*Config, error) {
 			return nil, fmt.Errorf("KYDRIVE_VAULT_WITNESS_URL: %w", err)
 		}
 	}
+	if cpMain, cpSandbox := getEnv("KYDRIVE_CRYPTPAD_ORIGIN", ""), getEnv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", ""); cpMain != "" || cpSandbox != "" {
+		if cfg.Vault.Publisher == nil || cfg.Vault.Witness == nil {
+			return nil, errors.New("KYDRIVE_CRYPTPAD_ORIGIN and KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN require vault publisher and witness keys")
+		}
+		origins, err := CryptPadOrigins(VaultConfig{CryptPadOrigin: cpMain, CryptPadSandboxOrigin: cpSandbox}, cfg.Server.AppURL, env == "development")
+		if err != nil {
+			return nil, err
+		}
+		cfg.Vault.CryptPadOrigin, cfg.Vault.CryptPadSandboxOrigin = origins[0], origins[1]
+	}
 	// The Enterprise Key Steward is designed, not built: a configuration that relies on it
 	// refuses to start rather than run without it.
 	if steward := getEnv("KYDRIVE_KEY_STEWARD", ""); steward != "" && steward != "off" {
@@ -707,36 +727,224 @@ func vaultBrowserOrigin(raw, appURL string, development bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if app, err := url.Parse(appURL); err == nil && originOf(app) == base {
-		return "", errors.New("must be separate from KY_APP_URL")
+	if appURL != "" {
+		appOrigin, err := originOf(appURL)
+		if err != nil {
+			return "", fmt.Errorf("KY_APP_URL: %w", err)
+		}
+		if appOrigin == base {
+			return "", errors.New("must be separate from KY_APP_URL")
+		}
 	}
 	return base, nil
 }
 
-// httpsOrigin is raw as a bare origin: HTTPS, or loopback HTTP in development.
+// ValidOrigin parses raw as a canonical bare HTTPS origin (or loopback HTTP in development),
+// rejecting wildcards, whitespace, credentials, paths, queries, fragments and invalid hosts.
+func ValidOrigin(raw string, development bool) (string, error) {
+	return httpsOrigin(raw, development)
+}
+
+// CryptPadOrigins validates and canonicalizes the configured CryptPad main and sandbox origins.
+// When neither is set it returns nil, nil. Partial, malformed, duplicate or KY_APP_URL-matching
+// origins are rejected.
+func CryptPadOrigins(v VaultConfig, appURL string, development bool) ([]string, error) {
+	if v.CryptPadOrigin == "" && v.CryptPadSandboxOrigin == "" {
+		return nil, nil
+	}
+	if v.CryptPadOrigin == "" || v.CryptPadSandboxOrigin == "" {
+		return nil, errors.New("KYDRIVE_CRYPTPAD_ORIGIN and KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN must both be set")
+	}
+	mainOrigin, err := httpsOrigin(v.CryptPadOrigin, development)
+	if err != nil {
+		return nil, fmt.Errorf("KYDRIVE_CRYPTPAD_ORIGIN: %w", err)
+	}
+	sandboxOrigin, err := httpsOrigin(v.CryptPadSandboxOrigin, development)
+	if err != nil {
+		return nil, fmt.Errorf("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN: %w", err)
+	}
+	if mainOrigin == sandboxOrigin {
+		return nil, errors.New("KYDRIVE_CRYPTPAD_ORIGIN and KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN must be distinct origins")
+	}
+	if appURL != "" {
+		appOrigin, err := originOf(appURL)
+		if err != nil {
+			return nil, fmt.Errorf("KY_APP_URL: %w", err)
+		}
+		if mainOrigin == appOrigin {
+			return nil, errors.New("KYDRIVE_CRYPTPAD_ORIGIN: must be separate from KY_APP_URL")
+		}
+		if sandboxOrigin == appOrigin {
+			return nil, errors.New("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN: must be separate from KY_APP_URL")
+		}
+	}
+	return []string{mainOrigin, sandboxOrigin}, nil
+}
+
+// httpsOrigin is raw as a canonical bare origin: HTTPS, or loopback HTTP in development.
 func httpsOrigin(raw string, development bool) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", errors.New("must be an HTTPS origin without credentials, path or query")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || r == '%' || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", errors.New("must be an HTTPS origin without credentials, path or query")
+		}
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
 		(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.ForceQuery || u.RawQuery != "" ||
-		strings.Contains(raw, "#") {
+		strings.Contains(raw, "#") || strings.HasSuffix(u.Host, ":") {
 		return "", errors.New("must be an HTTPS origin without credentials, path or query")
 	}
-	loopback := u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
+	host, isIPv6, err := canonicalOriginHost(u.Hostname(), strings.HasPrefix(u.Host, "["))
+	if err != nil {
+		return "", errors.New("must be an HTTPS origin with a valid host and no wildcards")
+	}
+	port, err := validOriginPort(u.Port())
+	if err != nil {
+		return "", errors.New("must be an HTTPS origin with a valid port")
+	}
+	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
 	if u.Scheme != "https" && !(development && u.Scheme == "http" && loopback) {
 		return "", errors.New("HTTPS is required outside loopback development")
 	}
-	return originOf(u), nil
+	return formatOrigin(u.Scheme, host, isIPv6, port), nil
 }
 
-// originOf is the scheme and lowercase host of uri, without a default port.
-func originOf(uri *url.URL) string {
-	host := strings.ToLower(uri.Host)
-	if uri.Scheme == "https" {
-		host = strings.TrimSuffix(host, ":443")
-	} else if uri.Scheme == "http" {
-		host = strings.TrimSuffix(host, ":80")
+// canonicalOriginHost normalizes host to its canonical ASCII form: compressed lowercase IPv6
+// (when bracketed), dotted-quad IPv4, or lowercase IDNA Lookup ASCII DNS name. Legacy numeric
+// IPv4 forms (shorthand, decimal, octal, hex), zone IDs, wildcards and trailing dots are refused.
+func canonicalOriginHost(host string, bracketed bool) (string, bool, error) {
+	if host == "" {
+		return "", false, errors.New("empty host")
 	}
-	return uri.Scheme + "://" + host
+	if bracketed {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", false, errors.New("invalid IPv6 host")
+		}
+		return addr.String(), true, nil
+	}
+	if strings.ContainsRune(host, ':') {
+		return "", false, errors.New("unbracketed IPv6 host")
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil {
+		return "", false, err
+	}
+	ascii = strings.ToLower(ascii)
+	if addr, err := netip.ParseAddr(ascii); err == nil && addr.Is4() {
+		return addr.String(), false, nil
+	}
+	// WHATWG URL §3.5 parses any host whose final label is decimal digits or 0x-prefixed hex
+	// as an IPv4 address; refuse any non-dotted-quad form rather than accepting alternate spellings.
+	if endsInNumber(ascii) {
+		return "", false, errors.New("non-canonical numeric host")
+	}
+	if !validASCIIHost(ascii) {
+		return "", false, errors.New("invalid DNS host")
+	}
+	return ascii, false, nil
+}
+
+// endsInNumber reports whether the final label of a lowercased ASCII host is all decimal digits
+// or a 0x-prefixed hex number (the WHATWG URL IPv4 trigger).
+func endsInNumber(host string) bool {
+	last := host
+	if i := strings.LastIndexByte(host, '.'); i >= 0 {
+		last = host[i+1:]
+	}
+	if last == "" {
+		return false
+	}
+	if strings.HasPrefix(last, "0x") {
+		for i := 2; i < len(last); i++ {
+			c := last[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validASCIIHost checks an already-lowercased ASCII RFC 1035/1123 hostname without trailing dot.
+func validASCIIHost(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validOriginPort(port string) (string, error) {
+	if port == "" {
+		return "", nil
+	}
+	if len(port) > 5 || port[0] == '0' {
+		return "", errors.New("invalid port")
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return "", errors.New("invalid port")
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", errors.New("invalid port")
+	}
+	return port, nil
+}
+
+func formatOrigin(scheme, host string, isIPv6 bool, port string) string {
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if isIPv6 {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// originOf parses raw and returns its canonical scheme://host[:port] origin without a default port.
+func originOf(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", errors.New("must have a valid HTTP(S) origin")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		strings.HasSuffix(u.Host, ":") || strings.ContainsRune(u.Host, '%') {
+		return "", errors.New("must have a valid HTTP(S) origin")
+	}
+	host, isIPv6, err := canonicalOriginHost(u.Hostname(), strings.HasPrefix(u.Host, "["))
+	if err != nil {
+		return "", errors.New("must have a valid canonical origin host")
+	}
+	port, err := validOriginPort(u.Port())
+	if err != nil {
+		return "", errors.New("must have a valid port")
+	}
+	return formatOrigin(u.Scheme, host, isIPv6, port), nil
 }
 
 // testIssuer refuses an issuer outside the reserved .test domain (RFC 2606). The

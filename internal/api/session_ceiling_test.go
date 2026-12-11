@@ -230,10 +230,10 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		clock := func() time.Time { return cur }
 		api.SetClockForTest(m.srv, clock)
 
-		stepUpSession := func(cookie *http.Cookie) {
+		stepUpSession := func(cookie *http.Cookie, action string) {
 			t.Helper()
 			hash := crypto.SHA256Hex([]byte(cookie.Value))
-			if err := m.st.Sessions().StepUp(context.Background(), hash, cur); err != nil {
+			if err := m.st.Sessions().StepUp(context.Background(), hash, cur, action); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -241,8 +241,9 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		// Sign in twice (two SSO sids) + link one native desktop device.
 		s1 := sessionCookie(ssoLogin(t, m.srv, f, "alice", "sid-vb-1"))
 		s2 := sessionCookie(ssoLogin(t, m.srv, f, "alice", "sid-vb-2"))
-		stepUpSession(s1)
-		stepUpSession(s2)
+		stepUpSession(s1, "approve")
+		stepUpSession(s1, "")
+		stepUpSession(s2, "approve")
 
 		vb1 := linkVaultBrowserForTest(t, m.srv, s1, origin, clock)
 		vb2 := linkVaultBrowserForTest(t, m.srv, s2, origin, clock)
@@ -269,7 +270,7 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 
 		// 2. Pending vault-browser approval code is deleted/refused if back-channel logout arrives before redemption.
 		sRace := sessionCookie(ssoLogin(t, m.srv, f, "alice", "sid-vb-race"))
-		stepUpSession(sRace)
+		stepUpSession(sRace, "approve")
 		digest := sha256.Sum256([]byte(linkVerifier))
 		approveBody, _ := json.Marshal(map[string]string{
 			"redirect": origin + "/", "state": "race", "name": "Web browser",
@@ -296,7 +297,7 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 
 		// 3. Web sign-out (/api/auth/logout) revokes that session's vault-browser device, leaving native device alive.
 		sOut := sessionCookie(ssoLogin(t, m.srv, f, "alice", "sid-vb-signout"))
-		stepUpSession(sOut)
+		stepUpSession(sOut, "approve")
 		vbOut := linkVaultBrowserForTest(t, m.srv, sOut, origin, clock)
 		if w := vaultBrowserAccount(m.srv, vbOut, origin); w.Code != http.StatusOK {
 			t.Fatalf("vbOut before sign-out: %d", w.Code)
@@ -325,8 +326,9 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		// 5. Idle boundary (8h) and absolute boundary (24h) on vault-browser.
 		cur = time.Now().UTC().Truncate(time.Second).Add(15 * time.Minute) // past 10m logout fence
 		sIdle := sessionCookie(ssoLogin(t, m.srv, f, "bob", "sid-vb-idle"))
-		stepUpSession(sIdle)
+		stepUpSession(sIdle, "approve")
 		vbIdle := linkVaultBrowserForTest(t, m.srv, sIdle, origin, clock)
+		stepUpSession(sIdle, "approve")
 		vbAbs := linkVaultBrowserForTest(t, m.srv, sIdle, origin, clock)
 
 		// Advance 7h59m59s: vbAbs touches and slides; vbIdle stays untouched.
@@ -366,7 +368,7 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		if code := authCheck(t, m.srv, sLate); code != http.StatusOK {
 			t.Fatalf("sLate at +10h: %d", code)
 		}
-		stepUpSession(sLate)
+		stepUpSession(sLate, "approve")
 		vbLate := linkVaultBrowserForTest(t, m.srv, sLate, origin, clock)
 		// Advance 6h (session +16h), touch, advance 6h (session +22h), touch, advance 1h59m59s (session +23h59m59s).
 		for _, step := range []time.Duration{6 * time.Hour, 6 * time.Hour, 1*time.Hour + 59*time.Minute + 59*time.Second} {
@@ -393,6 +395,9 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		api.SetClockForTest(srv, clock)
 
 		user := loginAs(t, srv, st, "singlevb", "user")
+		if err := st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(user.Value)), cur, "approve"); err != nil {
+			t.Fatal(err)
+		}
 		vb := linkVaultBrowserForTest(t, srv, user, origin, clock)
 		cur = cur.Add(36 * time.Hour) // past both 8h and 24h
 		if w := vaultBrowserAccount(srv, vb, origin); w.Code != http.StatusOK {
@@ -411,7 +416,7 @@ func TestHostedNativeDeviceCeiling(t *testing.T) {
 
 		// Step up a1's session so we can link devices.
 		a1Cookie := m.session["a1"]
-		if err := m.st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(a1Cookie.Value)), cur); err != nil {
+		if err := m.st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(a1Cookie.Value)), cur, ""); err != nil {
 			t.Fatal(err)
 		}
 		devIdle := linkSigned(t, m.srv, a1Cookie, api.DeviceOriginForTest(m.srv))
@@ -532,7 +537,7 @@ func TestLogoutFencesConcurrentVaultBrowserRequest(t *testing.T) {
 		t.Fatalf("missing session or csrf cookie")
 	}
 	sessHash := crypto.SHA256Hex([]byte(sess.Value))
-	if err := m.st.Sessions().StepUp(context.Background(), sessHash, cur); err != nil {
+	if err := m.st.Sessions().StepUp(context.Background(), sessHash, cur, "approve"); err != nil {
 		t.Fatal(err)
 	}
 	vb := linkVaultBrowserForTest(t, m.srv, sess, origin, clock)
@@ -616,7 +621,7 @@ func TestServiceTokensListRenewAndExpiryReason(t *testing.T) {
 	a1 := m.session["a1"]
 	stepUpA1 := func() {
 		t.Helper()
-		if err := m.st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(a1.Value)), cur); err != nil {
+		if err := m.st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(a1.Value)), cur, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -679,9 +684,9 @@ func TestServiceTokensListRenewAndExpiryReason(t *testing.T) {
 		t.Fatalf("list expired token: %d %s", listResp.Code, listResp.Body)
 	}
 
-	// 5. Renew requires step-up (403 step_up_required when stale).
+	// 5. Renew requires step-up (403 step_up_mfa_required for hosted local fixture when stale).
 	cur = cur.Add(6 * time.Minute)
-	if w := send(t, m.srv, http.MethodPost, "/api/drive/tokens/"+created.ID+"/renew", `{}`, a1, ""); stepUpCode(w) != "password" {
+	if w := send(t, m.srv, http.MethodPost, "/api/drive/tokens/"+created.ID+"/renew", `{}`, a1, ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"step_up_mfa_required"`) {
 		t.Fatalf("renew without fresh step-up: %d %s", w.Code, w.Body)
 	}
 	stepUpA1()

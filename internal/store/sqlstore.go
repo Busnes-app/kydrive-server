@@ -1083,17 +1083,17 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only, hard_expires_at, last_active_at
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, step_up_action, bound_step_up_at, export_only, hard_expires_at, last_active_at
 FROM sessions WHERE token_hash = ?
 `)
 	var sess Session
-	var stepUp, hardExp, lastActive sql.NullTime
+	var stepUp, bound, hardExp, lastActive sql.NullTime
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
-		&sess.CreatedAt, &sess.ExpiresAt, &sess.SSOSID, &stepUp, &sess.ExportOnly,
+		&sess.CreatedAt, &sess.ExpiresAt, &sess.SSOSID, &stepUp, &sess.StepUpAction, &bound, &sess.ExportOnly,
 		&hardExp, &lastActive,
 	)
-	sess.StepUpAt = stepUp.Time
+	sess.StepUpAt, sess.BoundStepUpAt = stepUp.Time, bound.Time
 	sess.HardExpiresAt = hardExp.Time
 	sess.LastActiveAt = lastActive.Time
 	if err != nil {
@@ -1130,9 +1130,18 @@ WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR (hard_ex
 	return nil
 }
 
-func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Time) error {
-	now := s.store.now().UTC()
-	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`), at.UTC(), tokenHash, now, now)
+func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Time, action string) error {
+	// Truncate to microseconds (PostgreSQL TIMESTAMPTZ resolution) and strip any monotonic
+	// clock reading so SQLite's string comparison matches SpendStepUp's cutoff exactly.
+	stamp := at.UTC().Truncate(time.Microsecond)
+	now := s.store.now().UTC().Truncate(time.Microsecond)
+	query := s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`)
+	args := []any{stamp, tokenHash, now, now}
+	if action != "" {
+		query = s.store.rebind(`UPDATE sessions SET bound_step_up_at = ?, step_up_action = ? WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`)
+		args = []any{stamp, action, tokenHash, now, now}
+	}
+	res, err := s.store.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -1140,6 +1149,17 @@ func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Tim
 		return errors.Join(ErrNotFound, err)
 	}
 	return nil
+}
+
+func (s *sessionStore) SpendStepUp(ctx context.Context, tokenHash, action string, since time.Time) (bool, error) {
+	cutoff := since.UTC().Truncate(time.Microsecond)
+	now := s.store.now().UTC().Truncate(time.Microsecond)
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET bound_step_up_at = NULL, step_up_action = '' WHERE token_hash = ? AND step_up_action = ? AND step_up_action <> '' AND bound_step_up_at >= ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`), tokenHash, action, cutoff, now, now)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *sessionStore) SetKeyringBinding(ctx context.Context, tokenHash, binding string, delivered bool, until time.Time) error {

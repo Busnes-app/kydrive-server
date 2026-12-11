@@ -63,7 +63,7 @@ describe('ShareDialog', () => {
       const url = String(input), method = init?.method ?? 'GET';
       if (url === '/api/drive/guest-links-policy') return json({ enabled: true, max_days: 30 });
       if (url === '/api/auth/step-up') { confirmed = JSON.parse(String(init?.body)).password === 'right one'; return json({ confirmed: true }); }
-      if (method === 'POST') { posts.push(url); return confirmed ? json({ link: {}, url: 'https://drive.example/g/#guest' }, 201) : json({ error: "Confirm it's you to continue", code: 'step_up_required', method: 'password' }, 403); }
+      if (method === 'POST') { posts.push(url); return confirmed ? json({ link: {}, url: 'https://drive.example/g/#guest' }, 201) : json({ error: "Confirm it's you to continue", code: 'step_up_required', method: 'password', action: '' }, 403); }
       return json([]);
     }));
     render(<ShareDialog kind="folder" id="d1" name="Reports" groups={[]} maxRole="manager" onClose={() => {}} />);

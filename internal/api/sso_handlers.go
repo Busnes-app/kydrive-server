@@ -31,7 +31,7 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.startKySignOn(w, r, ssoStart{
-		stepUp: stepUp, browser: s.multi() && !stepUp && q.Get("web") == "1", back: signInReturn(q.Get("return")),
+		stepUp: stepUp, action: q.Get("action"), browser: s.multi() && !stepUp && q.Get("web") == "1", back: signInReturn(q.Get("return")),
 		retry: q.Get("retry") == "1", failed: q.Get("sso_failed") == "1", hint: q.Get("login_hint"),
 	})
 }
@@ -40,7 +40,7 @@ func (s *Server) handleKySignOnLogin(w http.ResponseWriter, r *http.Request) {
 // {"url"} instead of redirecting.
 type ssoStart struct {
 	stepUp, browser, retry, failed, json bool
-	back, hint, keyringPK                string
+	back, hint, keyringPK, action        string
 }
 
 func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStart) {
@@ -87,12 +87,20 @@ func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStar
 			return
 		}
 		if stepUpMethod(user) != "sso" {
+			if s.multi() {
+				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
+				return
+			}
 			s.writeError(w, http.StatusConflict, "Confirm it's you with your password")
+			return
+		}
+		if !validStepUpAction(o.action) {
+			s.writeError(w, http.StatusBadRequest, "Unknown step-up action")
 			return
 		}
 		http.SetCookie(w, &http.Cookie{
 			Name:     "ky_stepup_" + state,
-			Value:    s.stepUpCookie(state, strconv.FormatInt(s.now().Unix(), 10)+"|"+back),
+			Value:    s.stepUpCookie(state, strconv.FormatInt(s.now().Unix(), 10)+"|"+o.action+"|"+back),
 			Path:     "/api/sso/kysignon/callback",
 			MaxAge:   300,
 			HttpOnly: true,
@@ -102,7 +110,7 @@ func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStar
 	}
 
 	redirectURI := fmt.Sprintf("%s/api/sso/kysignon/callback", s.config.Server.AppURL)
-	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp)
+	authURL, err := s.kysignon.BuildAuthURL(r.Context(), redirectURI, state, verifier, nonce, stepUp, s.multi())
 	if err == nil && o.keyringPK != "" {
 		authURL, err = keyringhandoff.WithKeyringPK(authURL, o.keyringPK)
 	}
@@ -353,9 +361,10 @@ func (s *Server) stepUpCookie(state, value string) string {
 func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, cookie string, claims *sso.IdentityClaims) {
 	payload, mac, _ := strings.Cut(cookie, ".")
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
-	startText, back, found := strings.Cut(string(raw), "|")
+	startText, rest, found := strings.Cut(string(raw), "|")
+	action, back, found2 := strings.Cut(rest, "|")
 	start, perr := strconv.ParseInt(startText, 10, 64)
-	if !crypto.VerifyHMACSHA256([]byte("ky-stepup:"+state+"|"+payload), s.config.Security.SessionSecret, mac) || err != nil || !found || perr != nil ||
+	if !crypto.VerifyHMACSHA256([]byte("ky-stepup:"+state+"|"+payload), s.config.Security.SessionSecret, mac) || err != nil || !found || !found2 || !validStepUpAction(action) || perr != nil ||
 		s.now().Sub(time.Unix(start, 0)) > 6*time.Minute { // the cookie's 300 s plus a minute of skew
 		s.writeError(w, http.StatusBadRequest, "Invalid or expired SSO state")
 		return
@@ -376,12 +385,17 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		s.writeError(w, http.StatusForbidden, "KyIdentity did not ask you to sign in again, so this was not confirmed")
 		return
 	}
-	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, claims.AuthTime); err != nil {
+	// A hosted account has a second factor, so a fresh password sign-in alone does not confirm it.
+	if s.multi() && !claims.HasFactor() {
+		s.writeError(w, http.StatusForbidden, "KyIdentity did not confirm a second factor, so this was not confirmed")
+		return
+	}
+	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, claims.AuthTime, action); err != nil {
 		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
 		return
 	}
-	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=sso", IPAddress: s.requestIP(r)})
-	http.Redirect(w, r, back, http.StatusFound)
+	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=sso action=" + action, IPAddress: s.requestIP(r)})
+	http.Redirect(w, r, signInReturn(back), http.StatusFound)
 }
 
 func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Request) {

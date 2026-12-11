@@ -88,3 +88,248 @@ func TestKeyStewardRefusesToStart(t *testing.T) {
 		}
 	}
 }
+
+// TestCryptPadOrigins pins the CryptPad main and sandbox origin settings: both require vault
+// keys, both must be set together as distinct canonical HTTPS origins (loopback HTTP in
+// development only) separate from KY_APP_URL, and wildcards or malformed values are refused.
+func TestCryptPadOrigins(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	t.Setenv("KY_APP_URL", "https://drive.example.test")
+	t.Setenv("KY_SESSION_SECRET", strings.Repeat("s", 32))
+	t.Setenv("KY_SCIM_ENABLED", "false")
+	t.Setenv("KY_ENV", "production")
+
+	// Neither set: allowed and empty.
+	if cfg, err := config.LoadFromEnv(); err != nil || cfg.Vault.CryptPadOrigin != "" || cfg.Vault.CryptPadSandboxOrigin != "" {
+		t.Fatalf("unset cryptpad: cfg=%v err=%v", cfg != nil, err)
+	}
+
+	// Refused without vault keys.
+	t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", "https://pad.example.test")
+	t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", "https://sandbox.example.test")
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "require vault publisher and witness keys") {
+		t.Fatalf("cryptpad without vault keys: %v", err)
+	}
+
+	vaultKeys(t)
+	// Valid canonical HTTPS origins.
+	t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", "https://Pad.Example.Test:443/")
+	t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", "https://Sandbox.Example.Test:8443")
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatalf("valid cryptpad origins: %v", err)
+	}
+	if cfg.Vault.CryptPadOrigin != "https://pad.example.test" || cfg.Vault.CryptPadSandboxOrigin != "https://sandbox.example.test:8443" {
+		t.Fatalf("canonicalized = (%q, %q)", cfg.Vault.CryptPadOrigin, cfg.Vault.CryptPadSandboxOrigin)
+	}
+
+	// Valid loopback HTTP origins in development.
+	t.Setenv("KY_ENV", "development")
+	t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", "http://localhost:18951")
+	t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", "http://127.0.0.1:18952")
+	cfg, err = config.LoadFromEnv()
+	if err != nil || cfg.Vault.CryptPadOrigin != "http://localhost:18951" || cfg.Vault.CryptPadSandboxOrigin != "http://127.0.0.1:18952" {
+		t.Fatalf("dev loopback cryptpad: cfg=%v err=%v", cfg, err)
+	}
+
+	// Rejected configurations: partial, duplicate, same as KY_APP_URL, wildcards, CSP injection,
+	// non-HTTPS in production, paths/queries/userinfo/fragments/invalid ports.
+	badCases := []struct {
+		name, env, main, sandbox, wantErr string
+	}{
+		{"only main", "production", "https://pad.example.test", "", "must both be set"},
+		{"only sandbox", "production", "", "https://sandbox.example.test", "must both be set"},
+		{"duplicate", "production", "https://pad.example.test:443/", "https://PAD.EXAMPLE.TEST", "must be distinct"},
+		{"main equals app", "production", "https://drive.example.test", "https://sandbox.example.test", "KY_APP_URL"},
+		{"sandbox equals app", "production", "https://pad.example.test", "https://drive.example.test:443", "KY_APP_URL"},
+		{"wildcard main", "production", "https://*.example.test", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"wildcard sandbox", "production", "https://pad.example.test", "https://*.sandbox.example.test", "KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN"},
+		{"csp semicolon injection", "production", "https://pad.example.test;script-src", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"csp space injection", "production", "https://pad.example.test https://evil.test", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"path in origin", "production", "https://pad.example.test/edit", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"query in origin", "production", "https://pad.example.test?a=1", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"fragment in origin", "production", "https://pad.example.test#x", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"userinfo in origin", "production", "https://user@pad.example.test", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"http in prod", "production", "http://localhost:18951", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"http remote in dev", "development", "http://pad.example.test", "http://127.0.0.1:18952", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"javascript scheme", "production", "javascript:alert(1)", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"empty port", "production", "https://pad.example.test:", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"bad port", "production", "https://pad.example.test:70000", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+		{"trailing dot", "production", "https://pad.example.test.", "https://sandbox.example.test", "KYDRIVE_CRYPTPAD_ORIGIN"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KY_ENV", tc.env)
+			t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", tc.main)
+			t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", tc.sandbox)
+			got, err := config.LoadFromEnv()
+			if err == nil || got != nil {
+				t.Fatalf("accepted (%q, %q) as %+v", tc.main, tc.sandbox, got)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestCryptPadOriginsHostCanonicalization verifies that origin hosts are canonicalized to their
+// browser ASCII form before distinct-origin checks and CSP emission, and that legacy numeric IPv4
+// spellings and malformed hosts are refused.
+func TestCryptPadOriginsHostCanonicalization(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	t.Setenv("KY_APP_URL", "https://drive.example.test")
+	t.Setenv("KY_SESSION_SECRET", strings.Repeat("s", 32))
+	t.Setenv("KY_SCIM_ENABLED", "false")
+	vaultKeys(t)
+
+	// Valid non-canonical origins canonicalize to compressed lowercase IPv6, dotted-quad IPv4,
+	// and IDNA Lookup ASCII, and round-trip idempotently through ValidOrigin.
+	validCases := []struct {
+		name, env, main, sandbox, wantMain, wantSandbox string
+	}{
+		{
+			"expanded ipv6 and unicode idn", "production",
+			"https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/", "https://Bücher.Example.Test",
+			"https://[2001:db8::1]", "https://xn--bcher-kva.example.test",
+		},
+		{
+			"expanded ipv6 with non-default port", "production",
+			"https://[2001:0DB8::1]:8443", "https://[2001:0db8::2]:8443",
+			"https://[2001:db8::1]:8443", "https://[2001:db8::2]:8443",
+		},
+		{
+			"expanded loopback ipv6 in dev", "development",
+			"http://[0:0:0:0:0:0:0:1]:18951", "http://LOCALHOST:18952",
+			"http://[::1]:18951", "http://localhost:18952",
+		},
+		{
+			"dotted-quad ipv4 origins", "production",
+			"https://192.0.2.1", "https://192.0.2.2",
+			"https://192.0.2.1", "https://192.0.2.2",
+		},
+		{
+			"numeric-looking dns subdomains", "production",
+			"https://0x1.example.test", "https://127.example.test",
+			"https://0x1.example.test", "https://127.example.test",
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			t.Setenv("KY_ENV", tc.env)
+			t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", tc.main)
+			t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", tc.sandbox)
+			cfg, err := config.LoadFromEnv()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.Vault.CryptPadOrigin != tc.wantMain || cfg.Vault.CryptPadSandboxOrigin != tc.wantSandbox {
+				t.Fatalf("got (%q, %q), want (%q, %q)", cfg.Vault.CryptPadOrigin, cfg.Vault.CryptPadSandboxOrigin, tc.wantMain, tc.wantSandbox)
+			}
+			dev := tc.env == "development"
+			for _, canon := range []string{cfg.Vault.CryptPadOrigin, cfg.Vault.CryptPadSandboxOrigin} {
+				again, err := config.ValidOrigin(canon, dev)
+				if err != nil || again != canon {
+					t.Fatalf("ValidOrigin(%q) = (%q, %v), want idempotent", canon, again, err)
+				}
+			}
+		})
+	}
+
+	// Browser-equivalent main/sandbox pairs must be rejected as not distinct.
+	equivalentPairs := []struct {
+		name, env, main, sandbox string
+	}{
+		{"expanded vs compressed ipv6", "production", "https://[2001:0db8:0000:0000:0000:0000:0000:0001]", "https://[2001:db8::1]"},
+		{"uppercase vs lowercase ipv6", "production", "https://[2001:DB8::1]", "https://[2001:db8::1]"},
+		{"expanded vs compressed ipv6 with default port", "production", "https://[2001:0db8::1]:443/", "https://[2001:db8::1]"},
+		{"expanded vs compressed loopback ipv6 dev", "development", "http://[0:0:0:0:0:0:0:1]:18951", "http://[::1]:18951"},
+		{"ipv4-mapped ipv6 dotted vs hex", "production", "https://[::ffff:127.0.0.1]", "https://[::ffff:7f00:1]"},
+		{"unicode idn vs punycode", "production", "https://bücher.example.test", "https://xn--bcher-kva.example.test"},
+		{"uppercase unicode idn vs punycode", "production", "https://BÜCHER.EXAMPLE.TEST", "https://xn--bcher-kva.example.test"},
+		{"uppercase punycode vs unicode idn", "production", "https://XN--BCHER-KVA.EXAMPLE.TEST", "https://bücher.example.test"},
+		{"nfd vs nfc unicode idn", "production", "https://bu\u0308cher.example.test", "https://bücher.example.test"},
+		{"ideographic dot vs ascii dot", "production", "https://pad。example.test", "https://pad.example.test"},
+		{"fullwidth ipv4 vs ascii ipv4", "production", "https://１２７.０.０.１", "https://127.0.0.1"},
+	}
+	for _, tc := range equivalentPairs {
+		t.Run("distinct/"+tc.name, func(t *testing.T) {
+			t.Setenv("KY_ENV", tc.env)
+			t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", tc.main)
+			t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", tc.sandbox)
+			got, err := config.LoadFromEnv()
+			if err == nil || got != nil {
+				t.Fatalf("accepted equivalent pair (%q, %q) as %+v", tc.main, tc.sandbox, got)
+			}
+			if !strings.Contains(err.Error(), "must be distinct") {
+				t.Fatalf("err = %q, want substring %q", err.Error(), "must be distinct")
+			}
+		})
+	}
+
+	// Browser-equivalent KY_APP_URL spellings must also be rejected.
+	appURLCases := []struct {
+		name, appURL, main, sandbox, wantErr string
+	}{
+		{"unicode app url vs punycode main", "https://bücher.example.test", "https://xn--bcher-kva.example.test", "https://sandbox.example.test", "KY_APP_URL"},
+		{"expanded ipv6 app url vs compressed sandbox", "https://[2001:0db8:0000::1]", "https://pad.example.test", "https://[2001:db8::1]", "KY_APP_URL"},
+		{"legacy ipv4 app url fails closed", "https://127.1", "https://127.0.0.1", "https://sandbox.example.test", "KY_APP_URL"},
+	}
+	for _, tc := range appURLCases {
+		t.Run("appurl/"+tc.name, func(t *testing.T) {
+			t.Setenv("KY_ENV", "production")
+			t.Setenv("KY_APP_URL", tc.appURL)
+			t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", tc.main)
+			t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", tc.sandbox)
+			got, err := config.LoadFromEnv()
+			if err == nil || got != nil {
+				t.Fatalf("accepted (%q, %q) with KY_APP_URL=%q as %+v", tc.main, tc.sandbox, tc.appURL, got)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	// Legacy IPv4 forms (shorthand, decimal, octal, hex), invalid numeric hosts, zone IDs,
+	// malformed punycode, trailing Unicode dots and Unicode spaces must be refused outright.
+	refusedHosts := []struct {
+		name, main, sandbox string
+	}{
+		{"shorthand ipv4 vs dotted quad", "https://127.1", "https://127.0.0.1"},
+		{"shorthand ipv4 alone", "https://127.1", "https://sandbox.example.test"},
+		{"three-part ipv4", "https://127.0.1", "https://127.0.0.1"},
+		{"decimal integer ipv4", "https://2130706433", "https://127.0.0.1"},
+		{"octal ipv4", "https://0177.0.0.1", "https://127.0.0.1"},
+		{"octal last octet ipv4", "https://127.0.0.01", "https://127.0.0.1"},
+		{"hex integer ipv4", "https://0x7f000001", "https://127.0.0.1"},
+		{"mixed hex ipv4", "https://0x7f.0.0.1", "https://127.0.0.1"},
+		{"hex last octet ipv4", "https://127.0.0.0x1", "https://127.0.0.1"},
+		{"bare 0x ipv4", "https://0x", "https://sandbox.example.test"},
+		{"fullwidth shorthand ipv4", "https://１２７。１", "https://127.0.0.1"},
+		{"out-of-range numeric host", "https://999.999.999.999", "https://sandbox.example.test"},
+		{"invalid octal ipv4", "https://08.0.0.1", "https://sandbox.example.test"},
+		{"numeric tld", "https://foo.123", "https://sandbox.example.test"},
+		{"ipv6 zone id", "https://[fe80::1%25eth0]", "https://sandbox.example.test"},
+		{"invalid punycode", "https://xn--invalid---.example.test", "https://sandbox.example.test"},
+		{"trailing ideographic dot", "https://bücher.example.test。", "https://sandbox.example.test"},
+		{"unicode nbsp in host", "https://pad\u00a0.example.test", "https://sandbox.example.test"},
+	}
+	for _, tc := range refusedHosts {
+		t.Run("refused/"+tc.name, func(t *testing.T) {
+			t.Setenv("KY_ENV", "production")
+			t.Setenv("KY_APP_URL", "https://drive.example.test")
+			t.Setenv("KYDRIVE_CRYPTPAD_ORIGIN", tc.main)
+			t.Setenv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", tc.sandbox)
+			got, err := config.LoadFromEnv()
+			if err == nil || got != nil {
+				t.Fatalf("accepted refused host (%q, %q) as %+v", tc.main, tc.sandbox, got)
+			}
+			if !strings.Contains(err.Error(), "KYDRIVE_CRYPTPAD_ORIGIN") {
+				t.Fatalf("err = %q, want substring %q", err.Error(), "KYDRIVE_CRYPTPAD_ORIGIN")
+			}
+		})
+	}
+}
