@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Configured CryptPad origins are admitted to the release CSP.** Setting both
+  `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (distinct canonical HTTPS origins
+  separate from `KY_APP_URL`, requiring vault keys; loopback HTTP in development only; no wildcards)
+  adds only those exact two origins to `frame-src` and `connect-src` on non-guest API responses and
+  the main app document. Unconfigured installs keep the exact existing CSP, guest/public routes and
+  `/whiteboard.html` never widen, and malformed or partial origin settings are refused at startup.
+
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
   A hosted (multi-tenant) browser POSTs its X-Wing `keyring_pk` to `POST /api/sso/kysignon/start`
   (a GET start with `keyring_pk` is 400), checks the returned authorize URL, and returns from
