@@ -158,7 +158,7 @@ func (s *Server) publicComplete(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	l, err := s.store.Drive().CompletePublicLink(r.Context(), s.stagingRoot(), s.blobRoot(), s.driveUser(r).ID, r.PathValue("id"))
 	if err != nil {
-		s.driveError(w, err)
+		s.driveError(w, completionErr(err))
 		return
 	}
 	s.writeJSON(w, 201, l)

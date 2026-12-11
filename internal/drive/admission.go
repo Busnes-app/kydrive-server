@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
 // Completion admission (Daybreak DB-H3). A completion re-reads and re-seals a whole file, so a
@@ -27,6 +28,8 @@ CREATE INDEX drive_completions_cell ON drive_completions(cell,lease);`
 type Admission struct {
 	Cell, Org, Queue int
 	Wait             time.Duration
+	// WaitFor, when non-nil, overrides the wait between admission polls.
+	WaitFor func(ctx context.Context, remaining, poll time.Duration) error
 }
 
 // DefaultAdmission is what Open sets.
@@ -51,6 +54,29 @@ var completionBudget = func(size int64) time.Duration {
 	return 2*time.Minute + time.Duration(size/minCompletionRate)*time.Second
 }
 
+// admissionLookup bounds pre-admission reads to the admission wait budget.
+func (s *Store) admissionLookup(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
+}
+
+// admissionLookupErr reports ErrBusy when a pre-admission lookup outlasted Admission.Wait,
+// matching admit so callers receive a retryable 503 with Retry-After.
+func admissionLookupErr(lookup context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrBusy
+	}
+	if errors.Is(lookup.Err(), context.DeadlineExceeded) &&
+		!errors.Is(err, ErrDenied) && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrConflict) &&
+		!errors.Is(err, vault.ErrMissing) && !errors.Is(err, vault.ErrDenied) && !errors.Is(err, vault.ErrInvalid) &&
+		!errors.Is(err, vault.ErrConflict) && !errors.Is(err, vault.ErrRestored) {
+		return ErrBusy
+	}
+	return err
+}
+
 // admit waits for session's lease while ctx lasts, up to Wait; every attempt ends by then too.
 // The first attempt ignores ctx's cancellation, so a free slot is taken even for a dropped
 // connection; later ones heed it. The returned context, which runs the work, ignores it (a
@@ -66,7 +92,7 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		lease, err = s.tryAdmit(bounded, org, session, budget)
 		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded) && waitCtx.Err() == nil
 		cancel()
-		if err != nil && (timedOut || time.Now().After(giveUp)) {
+		if err != nil && !errors.Is(err, ErrConflict) && (timedOut || time.Now().After(giveUp)) {
 			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
 		}
 		if err != nil {
@@ -75,12 +101,12 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		if lease > 0 {
 			break
 		}
-		select {
-		case <-waitCtx.Done():
-			return nil, nil, waitCtx.Err()
-		case <-time.After(time.Until(giveUp)):
+		remaining := time.Until(giveUp)
+		if remaining <= 0 {
 			return nil, nil, ErrBusy
-		case <-time.After(admitPoll/2 + rand.N(admitPoll)):
+		}
+		if err := s.waitAdmission(waitCtx, remaining, admitPoll/2+rand.N(admitPoll)); err != nil {
+			return nil, nil, err
 		}
 	}
 	work, cancel := context.WithTimeout(ctx, budget)
@@ -90,6 +116,23 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		defer stop()
 		_, _ = s.db.ExecContext(cleanup, `DELETE FROM drive_completions WHERE session=? AND lease=?`, session, lease)
 	}, nil
+}
+
+func (s *Store) waitAdmission(ctx context.Context, remaining, poll time.Duration) error {
+	if s.admission.WaitFor != nil {
+		return s.admission.WaitFor(ctx, remaining, poll)
+	}
+	timer := time.NewTimer(min(remaining, poll))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		if remaining <= poll {
+			return ErrBusy
+		}
+		return nil
+	}
 }
 
 func completionCleanup(ctx context.Context) (context.Context, context.CancelFunc) {

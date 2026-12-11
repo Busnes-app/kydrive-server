@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 func putChunk(t *testing.T, srv *api.Server, cookie *http.Cookie, id, contentRange, body string) *httptest.ResponseRecorder {
@@ -218,5 +220,82 @@ func TestDetachedTrackingCoversACompletionInFlight(t *testing.T) {
 	srv.WaitDetached()
 	if _, err := st.Drive().Upload(context.Background(), "usr_inflight", session.ID); err == nil {
 		t.Fatal("WaitDetached returned with a completion still running; shutdown would close the store under it")
+	}
+}
+
+// File upload completion shares admission and busy mapping with vault completions: every busy or
+// deadline path answers 503 with Retry-After: 5 and keeps the session for retry.
+func TestFileUploadCompletionBusyIsRetried(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	user := loginAs(t, srv, st, "filebusy", "user")
+	var mine struct{ ID string }
+	if out := send(t, srv, "POST", "/api/drive/personal-workspace", "{}", user, ""); json.Unmarshal(out.Body.Bytes(), &mine) != nil || mine.ID == "" {
+		t.Fatalf("personal workspace: %d %s", out.Code, out.Body.String())
+	}
+	stage := func(name, content string) string {
+		t.Helper()
+		out := send(t, srv, "POST", "/api/drive/workspaces/"+mine.ID+"/upload-sessions", fmt.Sprintf(`{"name":%q,"size":%d}`, name, len(content)), user, "")
+		var session struct{ ID string }
+		if out.Code != 201 || json.Unmarshal(out.Body.Bytes(), &session) != nil {
+			t.Fatalf("start %s: %d %s", name, out.Code, out.Body.String())
+		}
+		if got := putChunk(t, srv, user, session.ID, fmt.Sprintf("bytes 0-%d/%d", len(content)-1, len(content)), content); got.Code != 204 {
+			t.Fatalf("chunk %s: %d %s", name, got.Code, got.Body.String())
+		}
+		return session.ID
+	}
+	s1, s2 := stage("one.txt", "one"), stage("two.txt", "two")
+	d := st.Drive()
+	org, err := d.UserOrg(t.Context(), "usr_filebusy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := testdb.Open(t, cfg.Database)
+	nowMS, leaseMS := time.Now().UnixMilli(), time.Now().Add(time.Hour).UnixMilli()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES('held-file-slot','',?,?,?,?)`, org, nowMS, nowMS, leaseMS); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = db.Exec(`DELETE FROM drive_completions WHERE session='held-file-slot'`)
+	}()
+
+	checkBusy := func(label, sid string) {
+		t.Helper()
+		got := send(t, srv, "POST", "/api/drive/upload-sessions/"+sid+"/complete", "", user, "")
+		if got.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status %d, want 503 (%s)", label, got.Code, got.Body.String())
+		}
+		if ra := got.Header().Get("Retry-After"); ra != "5" {
+			t.Fatalf("%s: Retry-After = %q, want 5", label, ra)
+		}
+		if st := send(t, srv, "GET", "/api/drive/upload-sessions/"+sid, "", user, ""); st.Code != 200 {
+			t.Fatalf("%s: session lost (%d)", label, st.Code)
+		}
+	}
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute, WaitFor: func(context.Context, time.Duration, time.Duration) error { return drive.ErrBusy }})
+	checkBusy("queued-expired", s1)
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute, WaitFor: func(context.Context, time.Duration, time.Duration) error {
+		t.Error("queue-full must not wait")
+		return drive.ErrBusy
+	}})
+	checkBusy("queue-full", s2)
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 2, Wait: time.Minute, WaitFor: func(context.Context, time.Duration, time.Duration) error { return context.DeadlineExceeded }})
+	checkBusy("deadline-exceeded", s2)
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: 0})
+	checkBusy("lookup-timeout", s2)
+
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM drive_completions WHERE session='held-file-slot'`); err != nil {
+		t.Fatal(err)
+	}
+	d.SetAdmission(drive.DefaultAdmission)
+	for _, sid := range []string{s1, s2} {
+		if got := send(t, srv, "POST", "/api/drive/upload-sessions/"+sid+"/complete", "", user, ""); got.Code != 201 {
+			t.Fatalf("retry %s: %d %s", sid, got.Code, got.Body.String())
+		}
 	}
 }

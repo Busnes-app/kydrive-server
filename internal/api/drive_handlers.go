@@ -161,6 +161,15 @@ func completionsBusy(w http.ResponseWriter) string {
 	return "Server busy completing uploads; retry"
 }
 
+// completionErr maps any completion deadline expiry to drive.ErrBusy so file, vault and public
+// link completion handlers all answer 503 with Retry-After through completionsBusy.
+func completionErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return drive.ErrBusy
+	}
+	return err
+}
+
 func decodeDrive(r *http.Request, out any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()

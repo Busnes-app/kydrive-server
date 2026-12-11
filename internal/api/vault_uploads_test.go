@@ -698,23 +698,108 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 	}
 }
 
-// A completion that finds no free slot answers 503 with Retry-After and keeps its session, so
-// the client's retry completes it (DB-H3).
+// A completion that finds no free slot answers 503 with Retry-After and keeps its session across
+// every busy path (queued then wait expired, queue full, pre-admission lookup wait expired, and
+// completion deadline exceeded), so the client's retry completes it once capacity returns (DB-H3).
 func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
 	t.Parallel()
 	v := newUploadVault(t)
-	body := v.seal([]byte("busy"))
-	size := int64(len(body))
-	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 201)
-	v.chunk(v.mgrA, u.ID, 0, body, size, 204)
-	v.st.Drive().SetAdmission(drive.Admission{Cell: 0, Org: 1, Queue: 1, Wait: 100 * time.Millisecond})
-	w := v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
-	if w.Header().Get("Retry-After") == "" {
-		t.Fatal("busy completion without Retry-After")
+	d := v.st.Drive()
+	org, err := d.UserOrg(t.Context(), "usr_upmgr")
+	if err != nil {
+		t.Fatal(err)
 	}
-	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u.ID, nil, 200)
-	v.st.Drive().SetAdmission(drive.DefaultAdmission)
-	v.complete(v.mgrA, u.ID, 204)
+	stage := func(data string) drive.VaultUpload {
+		t.Helper()
+		body := v.seal([]byte(data))
+		size := int64(len(body))
+		u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 201)
+		v.chunk(v.mgrA, u.ID, 0, body, size, 204)
+		return u
+	}
+	u1, u2 := stage("queued-then-expired"), stage("queue-full")
+
+	// Hold the cell's single completion slot explicitly in drive_completions so none of the busy
+	// paths depend on wall-clock timing.
+	db := testdb.Open(t, v.cfg.Database)
+	nowMS := time.Now().UnixMilli()
+	leaseMS := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES('held-slot','',?,?,?,?)`, org, nowMS, nowMS, leaseMS); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = db.Exec(`DELETE FROM drive_completions WHERE session='held-slot'`)
+	}()
+
+	// Path 1: queued, then the admission wait expires before a slot frees.
+	waited := 0
+	d.SetAdmission(drive.Admission{
+		Cell: 1, Org: 1, Queue: 1, Wait: time.Minute,
+		WaitFor: func(_ context.Context, _, _ time.Duration) error {
+			waited++
+			if n := v.count(`SELECT COUNT(*) FROM drive_completions WHERE session=? AND lease=0`, u1.ID); n != 1 {
+				t.Errorf("queued session %s missing from drive_completions: %d", u1.ID, n)
+			}
+			return drive.ErrBusy
+		},
+	})
+	w := v.call(v.mgrA, "POST", "/api/vault-uploads/"+u1.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	if waited != 1 {
+		t.Fatalf("queued wait hook ran %d times, want 1", waited)
+	}
+	if got := w.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("queued-expired Retry-After = %q, want 5", got)
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u1.ID, nil, 200)
+	if n := v.count(`SELECT COUNT(*) FROM drive_completions WHERE session=? AND lease=0`, u1.ID); n != 1 {
+		t.Fatalf("queued session %s lost its queue place: %d", u1.ID, n)
+	}
+
+	// Path 2: per-org queue is full (u1 holds the one queue slot), refused immediately without waiting.
+	d.SetAdmission(drive.Admission{
+		Cell: 1, Org: 1, Queue: 1, Wait: time.Minute,
+		WaitFor: func(_ context.Context, _, _ time.Duration) error {
+			t.Error("queue-full completion must not enter the wait loop")
+			return drive.ErrBusy
+		},
+	})
+	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	if got := w.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("queue-full Retry-After = %q, want 5", got)
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u2.ID, nil, 200)
+	if n := v.count(`SELECT COUNT(*) FROM drive_completions WHERE session=?`, u2.ID); n != 0 {
+		t.Fatalf("queue-full session %s was unexpectedly queued: %d", u2.ID, n)
+	}
+
+	// Path 3: completion deadline error (e.g. caller/work budget deadline) also sets Retry-After.
+	d.SetAdmission(drive.Admission{
+		Cell: 1, Org: 1, Queue: 2, Wait: time.Minute,
+		WaitFor: func(_ context.Context, _, _ time.Duration) error {
+			return context.DeadlineExceeded
+		},
+	})
+	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	if got := w.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("deadline-exceeded Retry-After = %q, want 5", got)
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u2.ID, nil, 200)
+
+	// Path 4: pre-admission lookup expires at Admission.Wait.
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: 0})
+	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	if got := w.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("lookup-timeout Retry-After = %q, want 5", got)
+	}
+	v.call(v.mgrA, "GET", "/api/vault-uploads/"+u2.ID, nil, 200)
+
+	// Releasing the slot lets both kept sessions complete cleanly.
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM drive_completions WHERE session='held-slot'`); err != nil {
+		t.Fatal(err)
+	}
+	d.SetAdmission(drive.DefaultAdmission)
+	v.complete(v.mgrA, u1.ID, 204)
+	v.complete(v.mgrA, u2.ID, 204)
 }
 
 // timeoutStage represents an object backend timing out before the first ciphertext bytes.

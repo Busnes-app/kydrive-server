@@ -347,3 +347,35 @@ func TestCompletionDeadlineReachesBlobPublication(t *testing.T) {
 		t.Fatalf("retry: %+v %v", f, err)
 	}
 }
+
+// Pre-admission lookups bounded by Admission.Wait report ErrBusy when they expire, matching admit.
+func TestCompletionLookupTimeoutReturnsBusy(t *testing.T) {
+	t.Parallel()
+	st, w, blobs := fixture(t)
+	d, staging := st.Drive(), t.TempDir()
+	u := startUpload(t, d, "worker", drive.UploadSession{Workspace: w.ID, Name: "lookup.bin", Size: 4})
+	if _, err := appendChunk(d, staging, "worker", u.ID, 0, "data"); err != nil {
+		t.Fatal(err)
+	}
+	link, err := d.CreatePublicLink(t.Context(), "worker", 4, 7, 1, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AppendPublicLink(t.Context(), objects.DirTree(staging), "worker", link.ID, 0, 4, strings.NewReader("data")); err != nil {
+		t.Fatal(err)
+	}
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: 0})
+	if _, err := d.CompleteUpload(t.Context(), objects.DirTree(staging), objects.Dir(blobs), "worker", u.ID); !errors.Is(err, drive.ErrBusy) {
+		t.Fatalf("file completion lookup timeout = %v, want ErrBusy", err)
+	}
+	if _, err := d.CompletePublicLink(t.Context(), objects.DirTree(staging), objects.Dir(blobs), "worker", link.ID); !errors.Is(err, drive.ErrBusy) {
+		t.Fatalf("public link completion lookup timeout = %v, want ErrBusy", err)
+	}
+	d.SetAdmission(drive.DefaultAdmission)
+	if f, err := d.CompleteUpload(t.Context(), objects.DirTree(staging), objects.Dir(blobs), "worker", u.ID); err != nil || readFile(t, blobs, f) != "data" {
+		t.Fatalf("file retry: %+v %v", f, err)
+	}
+	if got, err := d.CompletePublicLink(t.Context(), objects.DirTree(staging), objects.Dir(blobs), "worker", link.ID); err != nil || got.Status != "active" {
+		t.Fatalf("public link retry: %+v %v", got, err)
+	}
+}

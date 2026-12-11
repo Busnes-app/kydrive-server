@@ -88,7 +88,7 @@ func (s *Server) completeVaultUpload(w http.ResponseWriter, r *http.Request, use
 	// Re-sealing can outlast KY_WRITE_TIMEOUT; the completion budget bounds the work.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	if err := s.store.Drive().CompleteVaultUpload(r.Context(), s.stagingRoot(), s.blobRoot(), user, vaultDeviceOf(r), r.PathValue("sid"), cp, s.config.Vault.Witness, s.now); err != nil {
-		s.vaultError(w, err)
+		s.vaultError(w, completionErr(err))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
