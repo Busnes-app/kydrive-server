@@ -32,9 +32,12 @@ Interface and behaviour changes, newest first.
 - **Configured CryptPad origins are admitted to the release CSP.** Setting both
   `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (distinct canonical HTTPS origins
   separate from `KY_APP_URL`, requiring vault keys; loopback HTTP in development only; no wildcards)
-  adds only those exact two origins to `frame-src` and `connect-src` on non-guest API responses and
-  the main app document. Unconfigured installs keep the exact existing CSP, guest/public routes and
-  `/whiteboard.html` never widen, and malformed or partial origin settings are refused at startup.
+  normalizes each host to compressed lowercase IPv6, dotted-quad IPv4 or IDNA Lookup ASCII
+  (refusing non-canonical numeric IPv4 spellings) before comparing origins and emitting CSP, and
+  adds only those exact two canonical origins to `frame-src` and `connect-src` on non-guest API
+  responses and the main app document. Unconfigured installs keep the exact existing CSP,
+  guest/public routes and `/whiteboard.html` never widen, and malformed or partial origin settings
+  are refused at startup.
 - **Vendor ky-ui 0.21.1 (`18235c80`):** adds shared `account.js` (`accountName`, `storageMeter`, `formatBytes`) and `.ky-storage` styles, puts each sentence of the update notice on its own line (`update.js` + `shell.css`), updates `keyring.js` with lone-surrogate rejection and optional memory-only handoffs (`persistKek: false`), and drops the redundant local legal-footer CSS shim now supplied by `shell.css`.
 
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
