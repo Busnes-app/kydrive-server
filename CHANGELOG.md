@@ -4,6 +4,31 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A wipe and a device approval each take a step-up of their own, used once; a revoke never
+  waits for one.** `DELETE /api/devices/{id}` always revokes. If the revoke should wipe (`wipe=true`,
+  or the policy default or lock) and the session holds no step-up for that device, the device is
+  revoked without a wipe and the answer is `{"wipe":false,"wipe_pending":true}`; the wipe is queued
+  (`GET /api/devices/pending-wipes`) and `POST /api/devices/{id}/wipe` confirms it, once the user
+  has stepped up for `wipe:<id>`, for a device revoked in the last 30 days. While a wipe is queued,
+  the revoked device gets `401 {"error":"device_wipe_pending"}` instead of final `device_revoked`
+  with `wipe:false`, so clients retain their credential and retry until confirmation delivers
+  `401 {"error":"device_revoked","wipe":true}`. The step-up for a wipe
+  or for `POST /api/devices/approve` (which can enrol a first vault key) is proved for that action
+  alone and spent by it: `POST /api/auth/step-up` and `/api/sso/kysignon/login?step_up=1` take an
+  `action` (`approve`, `wipe:<id>`, or none for the general step-up), and a `step_up_required`
+  answer names the `action` it wants. Service tokens, guest and public links, phone codes and the
+  backup routes keep the general five-minute step-up. A password sign-in still opens only the
+  general one, so the first device approval after sign-in asks again. Database migration 18 adds
+  the session columns.
+- **A hosted step-up needs a second factor through KyIdentity; a self-hosted one does not.** The
+  SSO step-up always sends `max_age=0`. A multi-tenant install also sends
+  `acr_values=urn:kysignon:acr:mfa` and accepts the return only if the ID token's `acr`/`amr` show
+  a password plus an OTP, push or WebAuthn factor, or a passkey (never a recovery code), and
+  `POST /api/auth/step-up` refuses password step-ups (`403 step_up_mfa_required`), so hosted
+  break-glass local administrators cannot approve devices or confirm remote wipes. Spending a
+  bound step-up checks the five-minute freshness window atomically in the database update. A
+  single-tenant install keeps password step-ups and sends and requires no SSO factor, as before,
+  so self-hosted users without a second factor keep every step-up.
 - **Configured CryptPad origins are admitted to the release CSP.** Setting both
   `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (distinct canonical HTTPS origins
   separate from `KY_APP_URL`, requiring vault keys; loopback HTTP in development only; no wildcards)

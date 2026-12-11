@@ -126,10 +126,10 @@ func (s *Server) handleKeyringBinding(w http.ResponseWriter, r *http.Request) {
 // approve-only window without step-up. Computers and other credentials, and every other
 // step-up route, keep the normal check.
 func (s *Server) requireStepUpOrKeyring(h http.HandlerFunc) http.HandlerFunc {
-	strict := s.requireStepUp(h)
+	strict := s.requireStepUpFor(stepUpApprove, h)
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
-		if sess != nil && !s.stepUpFresh(sess) {
+		if sess != nil && !s.stepUpFresh(sess, stepUpApprove) {
 			if until := s.spendKeyringApprove(r, sess); until != 0 {
 				s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_keyring", Resource: "session", IPAddress: s.requestIP(r)})
 				rec := &statusRecorder{ResponseWriter: w}

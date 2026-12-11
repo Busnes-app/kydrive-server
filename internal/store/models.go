@@ -56,8 +56,12 @@ type Session struct {
 	ExportOnly bool `json:"-"`
 	// SSOSID is the identity provider's sid for an SSO login; empty for local sign-in.
 	SSOSID string `json:"-"`
-	// StepUpAt is when the user last re-proved who they are in this session; zero if never.
+	// StepUpAt is when the user last re-proved who they are in this session, for any action that
+	// takes only a general step-up; zero if never.
 	StepUpAt time.Time `json:"-"`
+	// StepUpAction and BoundStepUpAt are a step-up for that one action, until it is spent; empty if none.
+	StepUpAction  string    `json:"-"`
+	BoundStepUpAt time.Time `json:"-"`
 }
 
 type MFAChallenge struct {

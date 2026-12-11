@@ -29,8 +29,10 @@ func (s *Server) deviceRoutes() {
 	s.mux.HandleFunc("POST /api/devices/phone-code", s.requireAuthenticated(s.requireStepUp(s.handlePhoneCode)))
 	s.mux.HandleFunc("POST /api/devices/token", s.handleDeviceToken)
 	s.mux.HandleFunc("GET /api/devices/tls-pin", s.handleTLSPin)
+	s.mux.HandleFunc("GET /api/devices/pending-wipes", s.requireAuthenticated(s.handlePendingWipes))
 	s.mux.HandleFunc("GET /api/devices", s.requireAuthenticated(s.handleDevices))
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.requireAuthenticated(s.handleRevokeDevice))
+	s.mux.HandleFunc("POST /api/devices/{id}/wipe", s.requireAuthenticated(s.handleWipeDevice))
 	s.mux.HandleFunc("DELETE /api/devices/self", s.handleUnlinkDevice)
 	s.mux.HandleFunc("GET /api/drive/device", s.handleDeviceAccount)
 	s.mux.HandleFunc("GET /api/drive/device-policy", s.requireAuthenticated(s.driveDevicePolicy))
@@ -173,7 +175,10 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, out)
 }
 
-// handleRevokeDevice takes ?wipe=true|false; a locked policy forces its default.
+// handleRevokeDevice takes ?wipe=true|false; a locked policy forces its default. A revoke always
+// goes through: a user whose only second factor is on the lost phone must still be able to cut
+// it off. A wipe needs a step-up for this device; without one the device is revoked unwiped and
+// the answer says wipe_pending, for handleWipeDevice to finish once the user has stepped up.
 func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.credentialActor(w, r)
 	if !ok {
@@ -190,11 +195,45 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err = s.store.Drive().RevokeDevice(r.Context(), user, r.PathValue("id"), wipe); err != nil {
+	id := r.PathValue("id")
+	pending := wipe && !s.takeStepUp(r, stepUpWipe(id))
+	if err = s.store.Drive().RevokeDevice(r.Context(), user, id, wipe && !pending, pending); err != nil {
 		s.driveError(w, err)
 		return
 	}
-	s.writeJSON(w, 200, map[string]bool{"wipe": wipe})
+	s.writeJSON(w, 200, map[string]bool{"wipe": wipe && !pending, "wipe_pending": pending})
+}
+
+// handlePendingWipes lists revoked devices whose wipe waits for a step-up.
+func (s *Server) handlePendingWipes(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.credentialActor(w, r)
+	if !ok {
+		return
+	}
+	out, err := s.store.Drive().PendingWipes(r.Context(), user)
+	if err != nil {
+		s.driveError(w, err)
+		return
+	}
+	s.writeJSON(w, 200, out)
+}
+
+// handleWipeDevice confirms a queued wipe: the device, revoked in the last 30 days, wipes the
+// next time it reaches the server. A wipe erases the device's files, so it needs a step-up for this device, spent here.
+func (s *Server) handleWipeDevice(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.credentialActor(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if !s.stepUpOK(w, r, stepUpWipe(id)) {
+		return
+	}
+	if err := s.store.Drive().WipeRevokedDevice(r.Context(), user, id); err != nil {
+		s.driveError(w, err)
+		return
+	}
+	s.writeJSON(w, 200, map[string]bool{"wipe": true})
 }
 
 // handleUnlinkDevice lets a desktop client revoke itself with its own device token, never a
@@ -266,8 +305,9 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]bool{"wipe_default": *in.WipeDefault, "wipe_locked": *in.WipeLocked})
 }
 
-// deviceUser authenticates a device token. A revoked one is told whether to wipe; every
-// other failure is a plain 401. Dedicated installer administrators never hold one.
+// deviceUser authenticates a device token. A revoked one is told whether to wipe (or
+// device_wipe_pending while a queued wipe awaits step-up confirmation); every other failure
+// is a plain 401. Dedicated installer administrators never hold one.
 func (s *Server) deviceUser(w http.ResponseWriter, r *http.Request, token string) (*store.User, bool) {
 	user, _, ok := s.devicePrincipal(w, r, token)
 	return user, ok
@@ -292,6 +332,10 @@ func (s *Server) devicePrincipal(w http.ResponseWriter, r *http.Request, token s
 		s.writeError(w, http.StatusRequestEntityTooLarge, "Request body too large")
 		return nil, "", false
 	case errors.As(err, &revoked):
+		if revoked.WipePending {
+			s.writeJSON(w, 401, map[string]string{"error": "device_wipe_pending"})
+			return nil, "", false
+		}
 		s.writeJSON(w, 401, map[string]any{"error": "device_revoked", "wipe": revoked.Wipe})
 		return nil, "", false
 	case errors.Is(err, drive.ErrDenied):

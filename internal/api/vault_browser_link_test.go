@@ -48,7 +48,7 @@ func TestVaultBrowserScope(t *testing.T) {
 	}
 	approve := func() *httptest.ResponseRecorder {
 		data, _ := json.Marshal(body)
-		return send(t, srv, "POST", "/api/devices/approve", string(data), user, "")
+		return sendApprove(t, srv, string(data), user)
 	}
 	if out := approve(); out.Code != 400 {
 		t.Fatalf("external callback: %d %s", out.Code, out.Body)

@@ -157,7 +157,7 @@ func TestDeviceLink(t *testing.T) {
 	if _, err = approve("http://127.0.0.1:8080/cb"); !errors.Is(err, drive.ErrQuota) {
 		t.Fatalf("21st device approved: %v", err)
 	}
-	if err = d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[0].ID, false); err != nil {
+	if err = d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[0].ID, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = approve("http://127.0.0.1:8080/cb"); err != nil {
@@ -247,13 +247,13 @@ func TestDeviceToken(t *testing.T) {
 	for _, wipe := range []bool{true, false} {
 		token := link(t, d, "worker")
 		id := mustDevices(t, d, "worker")[len(mustDevices(t, d, "worker"))-1].ID
-		if err := d.RevokeDevice(ctx, "stranger", id, wipe); !errors.Is(err, drive.ErrDenied) {
+		if err := d.RevokeDevice(ctx, "stranger", id, wipe, false); !errors.Is(err, drive.ErrDenied) {
 			t.Fatalf("revoked another user's device: %v", err)
 		}
-		if err := d.RevokeDevice(ctx, "worker", id, wipe); err != nil {
+		if err := d.RevokeDevice(ctx, "worker", id, wipe, false); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.RevokeDevice(ctx, "worker", id, !wipe); !errors.Is(err, drive.ErrDenied) {
+		if err := d.RevokeDevice(ctx, "worker", id, !wipe, false); !errors.Is(err, drive.ErrDenied) {
 			t.Fatalf("revoked twice: %v", err)
 		}
 		var revoked drive.ErrDeviceRevoked
@@ -279,7 +279,7 @@ func TestDeviceToken(t *testing.T) {
 	// Pruning removes revoked rows after 30 days, idle-dead rows and spent or expired codes.
 	live := link(t, d, "worker")
 	recent := link(t, d, "worker")
-	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[len(mustDevices(t, d, "worker"))-1].ID, true); err != nil {
+	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[len(mustDevices(t, d, "worker"))-1].ID, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.ApproveLink(ctx, "worker", "Pending", "macos", challengeOf(verifier), "http://127.0.0.1:9/cb"); err != nil {
@@ -330,6 +330,59 @@ func TestDeviceToken(t *testing.T) {
 	}
 }
 
+// A queued wipe revokes the device but does not tell it to wipe until it is confirmed, and
+// only for devices revoked in the last 30 days.
+func TestQueuedWipe(t *testing.T) {
+	t.Parallel()
+	st, _, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	token := link(t, d, "worker")
+	id := mustDevices(t, d, "worker")[0].ID
+	if err := d.WipeRevokedDevice(ctx, "worker", id); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("confirmed a wipe of a live device: %v", err)
+	}
+	if err := d.RevokeDevice(ctx, "worker", id, false, true); err != nil {
+		t.Fatal(err)
+	}
+	var revoked drive.ErrDeviceRevoked
+	if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, &revoked) || revoked.Wipe || !revoked.WipePending {
+		t.Fatalf("queued wipe should report WipePending without Wipe: %v (%+v)", err, revoked)
+	}
+	if p, err := d.PendingWipes(ctx, "worker"); err != nil || len(p) != 1 || p[0].ID != id {
+		t.Fatalf("pending: %v %v", p, err)
+	}
+	if p, _ := d.PendingWipes(ctx, "stranger"); len(p) != 0 {
+		t.Fatalf("another user's pending wipes: %v", p)
+	}
+	if err := d.WipeRevokedDevice(ctx, "stranger", id); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("another user confirmed it: %v", err)
+	}
+	if err := d.WipeRevokedDevice(ctx, "worker", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, &revoked) || !revoked.Wipe || revoked.WipePending {
+		t.Fatalf("confirmed wipe not delivered cleanly: %v (%+v)", err, revoked)
+	}
+	if p, _ := d.PendingWipes(ctx, "worker"); len(p) != 0 {
+		t.Fatalf("still pending: %v", p)
+	}
+	if err := d.WipeRevokedDevice(ctx, "worker", id); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("confirmed twice: %v", err)
+	}
+	// Past 30 days the device is no longer told anything, so a late confirmation is refused.
+	link(t, d, "worker")
+	lateID := mustDevices(t, d, "worker")[0].ID
+	if err := d.RevokeDevice(ctx, "worker", lateID, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := drive.ExecSQL(ctx, d, `UPDATE drive_devices SET revoked_at=? WHERE id=?`, time.Now().Add(-31*24*time.Hour).Unix(), lateID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WipeRevokedDevice(ctx, "worker", lateID); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("confirmed after 30 days: %v", err)
+	}
+}
+
 func TestUnlinkDevice(t *testing.T) {
 	t.Parallel()
 	st, _, _ := fixture(t)
@@ -339,7 +392,7 @@ func TestUnlinkDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	var revoked drive.ErrDeviceRevoked
-	if _, err := d.DeviceUser(ctx, mine, anyKey); !errors.As(err, &revoked) || revoked.Wipe {
+	if _, err := d.DeviceUser(ctx, mine, anyKey); !errors.As(err, &revoked) || revoked.Wipe || revoked.WipePending {
 		t.Fatalf("unlinked: %v %+v", err, revoked)
 	}
 	if _, err := d.DeviceUser(ctx, other, anyKey); err != nil {

@@ -310,7 +310,7 @@ func TestSignedDeviceRequestsHybrid(t *testing.T) {
 		"name":      "Linux Workstation",
 		"platform":  "linux",
 	})
-	approveOut := send(t, srv, "POST", "/api/devices/approve", string(approveBody), user, "")
+	approveOut := sendApprove(t, srv, string(approveBody), user)
 	var approved struct{ Redirect string }
 	if approveOut.Code != 200 || json.Unmarshal(approveOut.Body.Bytes(), &approved) != nil {
 		t.Fatalf("approve %d %s", approveOut.Code, approveOut.Body.String())

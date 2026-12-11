@@ -30,6 +30,9 @@ type IdentityClaims struct {
 	IssuedAt time.Time `json:"-"`
 	// AuthTime is the ID token's auth_time, when the user last authenticated at the provider; zero if absent.
 	AuthTime time.Time `json:"-"`
+	// ACR and AMR are the ID token's acr and amr: how the user authenticated.
+	ACR string   `json:"-"`
+	AMR []string `json:"-"`
 	// Issuer is the verified ID token's iss.
 	Issuer string `json:"-"`
 	// Keyring is the keyring_handoff claim, present only when the authorization carried keyring_pk
@@ -44,4 +47,40 @@ type KeyringClaim struct {
 	KeyringVersion string `json:"keyring_version"`
 	KeyVersion     int    `json:"key_version"`
 	Delivered      bool   `json:"delivered"`
+}
+
+// MFAACR is the assurance a step-up requests from KyIdentity: a password plus a second factor.
+const MFAACR = "urn:kysignon:acr:mfa"
+
+// HasFactor reports whether the sign-in was a real second-factor one: the MFA assurance, a
+// password, "mfa" and an OTP, push or WebAuthn method among the methods, and never a recovery
+// code. A bare password sign-in, or a token that omits acr/amr, fails.
+func (c *IdentityClaims) HasFactor() bool {
+	if c == nil || c.ACR != MFAACR {
+		return false
+	}
+	pwd, mfa, factor := false, false, false
+	for _, m := range c.AMR {
+		switch m {
+		case "pwd":
+			pwd = true
+		case "mfa":
+			mfa = true
+		case "otp", "urn:kysignon:amr:push", "urn:kysignon:amr:webauthn":
+			factor = true
+		case "urn:kysignon:amr:recovery":
+			return false
+		}
+	}
+	return mfa && factor && (pwd || c.passkey())
+}
+
+// passkey is KyIdentity's passwordless WebAuthn result, which carries no "pwd".
+// OIDC defines amr as an unordered array, so accept either order of the two entries.
+func (c *IdentityClaims) passkey() bool {
+	if len(c.AMR) != 2 {
+		return false
+	}
+	a, b := c.AMR[0], c.AMR[1]
+	return (a == "urn:kysignon:amr:webauthn" && b == "mfa") || (a == "mfa" && b == "urn:kysignon:amr:webauthn")
 }
