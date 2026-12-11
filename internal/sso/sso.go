@@ -76,6 +76,11 @@ func (c *IdentityClaims) HasFactor() bool {
 }
 
 // passkey is KyIdentity's passwordless WebAuthn result, which carries no "pwd".
+// OIDC defines amr as an unordered array, so accept either order of the two entries.
 func (c *IdentityClaims) passkey() bool {
-	return len(c.AMR) == 2 && c.AMR[0] == "urn:kysignon:amr:webauthn" && c.AMR[1] == "mfa"
+	if len(c.AMR) != 2 {
+		return false
+	}
+	a, b := c.AMR[0], c.AMR[1]
+	return (a == "urn:kysignon:amr:webauthn" && b == "mfa") || (a == "mfa" && b == "urn:kysignon:amr:webauthn")
 }
