@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -607,6 +608,269 @@ func TestLogoutFencesConcurrentVaultBrowserRequest(t *testing.T) {
 	}
 	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusUnauthorized {
 		t.Fatalf("bound vault-browser after PruneDevices: got %d, want 401", w.Code)
+	}
+}
+
+func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T) {
+	m, f := multiSSO(t)
+	const origin = "https://vault.example.test"
+	m.cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}
+	m.srv = api.NewServer(m.cfg, m.st)
+	f.org = "org-a"
+
+	base := time.Now().UTC().Truncate(time.Second)
+	cur := base
+	clock := func() time.Time { return cur }
+	api.SetClockForTest(m.srv, clock)
+
+	stepUp := func(cookie *http.Cookie, action string) {
+		t.Helper()
+		if err := m.st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(cookie.Value)), cur, action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	postLogoutWithCtx := func(ctx context.Context, tok string) *httptest.ResponseRecorder {
+		form := url.Values{"logout_token": {tok}}.Encode()
+		req := httptest.NewRequest(http.MethodPost, "/api/sso/kysignon/backchannel-logout", strings.NewReader(form)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		m.srv.ServeHTTP(w, req)
+		return w
+	}
+
+	// --- Part 1: SID back-channel logout ---
+	s1 := sessionCookie(ssoLoginAt(t, m.srv, f, "alice", "sid-bc-fence-1", base.Add(-10*time.Second)))
+	s2 := sessionCookie(ssoLoginAt(t, m.srv, f, "alice", "sid-bc-fence-2", base.Add(-10*time.Second)))
+	stepUp(s1, "approve")
+	stepUp(s1, "")
+	stepUp(s2, "approve")
+	vb1 := linkVaultBrowserForTest(t, m.srv, s1, origin, clock)
+	vb2 := linkVaultBrowserForTest(t, m.srv, s2, origin, clock)
+	native := linkSigned(t, m.srv, s1, api.DeviceOriginForTest(m.srv))
+	native.now = clock
+	// Also stage an unredeemed vault-browser code under sid-bc-fence-1.
+	stepUp(s1, "approve")
+	digest := sha256.Sum256([]byte(linkVerifier))
+	codeBody, _ := json.Marshal(map[string]string{
+		"redirect": origin + "/", "state": "bc-pending-1", "name": "Pending browser",
+		"platform": drive.VaultBrowserPlatform, "challenge": base64.RawURLEncoding.EncodeToString(digest[:]),
+	})
+	if appResp := send(t, m.srv, http.MethodPost, "/api/devices/approve", string(codeBody), s1, ""); appResp.Code != http.StatusOK {
+		t.Fatalf("approve pending sid code: %d %s", appResp.Code, appResp.Body)
+	}
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	api.SetAfterSSOLogoutFenceForTest(m.srv, func() {
+		close(paused)
+		<-release
+	})
+	logoutCtx, cancelLogout := context.WithCancel(context.Background())
+	logoutDone := make(chan struct{})
+	go func() {
+		defer close(logoutDone)
+		postLogoutWithCtx(logoutCtx, f.logoutToken(t, "alice", "sid-bc-fence-1"))
+	}()
+	released := false
+	defer func() {
+		cancelLogout()
+		if !released {
+			close(release)
+		}
+		<-logoutDone
+		api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
+	}()
+
+	<-paused
+
+	// 1a. Device row is still unrevoked, yet live sso_logouts fence rejects vb1 immediately while keeping vb2 & native working.
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-1' AND revoked_at=0`); n != 1 {
+		t.Fatalf("expected unrevoked sid device row while paused: %d", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb1, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vb1 during paused sid back-channel logout: got %d, want 401", w.Code)
+	}
+	if w := vaultBrowserAccount(m.srv, vb2, origin); w.Code != http.StatusOK {
+		t.Fatalf("unrelated sid vb2 affected: got %d, want 200", w.Code)
+	}
+	if w := serve(m.srv, native.request(http.MethodGet, "/api/drive/device", nil)); w.Code != http.StatusOK {
+		t.Fatalf("native device affected by sid fence: got %d, want 200", w.Code)
+	}
+
+	// 1b. Cancel the back-channel logout so phase-2 revocation fails; fence still refuses vb1.
+	cancelLogout()
+	released = true
+	close(release)
+	<-logoutDone
+	api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
+
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-1' AND revoked_at=0`); n != 1 {
+		t.Fatalf("expected stranded unrevoked sid device row after cancellation: %d", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb1, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vb1 after cancelled sid back-channel logout: got %d, want 401", w.Code)
+	}
+
+	// 1c. Advance past SSOLogoutFence (10m) before PruneDevices runs: vb1 must stay rejected,
+	// and PruneDevices must reconcile the stranded device and pending code before removing the expired fence.
+	cur = cur.Add(store.SSOLogoutFence + 5*time.Minute)
+	if w := vaultBrowserAccount(m.srv, vb1, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vb1 past fence expires_at before pruning: got %d, want 401", w.Code)
+	}
+	if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-1' AND revoked_at=0`); n != 0 {
+		t.Fatalf("PruneDevices left %d unrevoked sid-fenced vault-browser rows", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_device_codes WHERE sso_sid='sid-bc-fence-1'`); n != 0 {
+		t.Fatalf("PruneDevices left %d sid-fenced device codes", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sso_logouts WHERE sid='sid-bc-fence-1'`); n != 0 {
+		t.Fatalf("PruneDevices left %d expired sso_logouts rows", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb1, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vb1 after PruneDevices removed expired sso_logouts fence: got %d, want 401", w.Code)
+	}
+	if w := vaultBrowserAccount(m.srv, vb2, origin); w.Code != http.StatusOK {
+		t.Fatalf("vb2 after PruneDevices: got %d, want 200", w.Code)
+	}
+
+	// --- Part 2: Subject-wide back-channel logout ---
+	// Reset cur back to wall-clock base so SSO iat/cutoff match the logout token's wall-clock iat.
+	cur = base
+	sBobOld := sessionCookie(ssoLoginAt(t, m.srv, f, "bob", "sid-sub-old", base.Add(-10*time.Second)))
+	stepUp(sBobOld, "approve")
+	stepUp(sBobOld, "")
+	vbBobOld := linkVaultBrowserForTest(t, m.srv, sBobOld, origin, clock)
+	nativeBob := linkSigned(t, m.srv, sBobOld, api.DeviceOriginForTest(m.srv))
+	nativeBob.now = clock
+	stepUp(sBobOld, "approve")
+	if appResp := send(t, m.srv, http.MethodPost, "/api/devices/approve", string(codeBody), sBobOld, ""); appResp.Code != http.StatusOK {
+		t.Fatalf("approve pending subject code: %d %s", appResp.Code, appResp.Body)
+	}
+
+	subPaused := make(chan struct{})
+	subRelease := make(chan struct{})
+	api.SetAfterSSOLogoutFenceForTest(m.srv, func() {
+		close(subPaused)
+		<-subRelease
+	})
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	subDone := make(chan struct{})
+	go func() {
+		defer close(subDone)
+		postLogoutWithCtx(subCtx, f.logoutToken(t, "bob", ""))
+	}()
+	subReleased := false
+	defer func() {
+		cancelSub()
+		if !subReleased {
+			close(subRelease)
+		}
+		<-subDone
+		api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
+	}()
+
+	<-subPaused
+
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-sub-old' AND revoked_at=0`); n != 1 {
+		t.Fatalf("expected unrevoked subject device row while paused: %d", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vbBobOld, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vbBobOld during paused subject back-channel logout: got %d, want 401", w.Code)
+	}
+	if w := serve(m.srv, nativeBob.request(http.MethodGet, "/api/drive/device", nil)); w.Code != http.StatusOK {
+		t.Fatalf("nativeBob affected by subject fence: got %d, want 200", w.Code)
+	}
+
+	cancelSub()
+	subReleased = true
+	close(subRelease)
+	<-subDone
+	api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
+
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-sub-old' AND revoked_at=0`); n != 1 {
+		t.Fatalf("expected stranded unrevoked subject device row after cancellation: %d", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vbBobOld, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vbBobOld after cancelled subject back-channel logout: got %d, want 401", w.Code)
+	}
+
+	// A fresh post-cutoff SSO login for bob succeeds and its vault-browser device works while vbBobOld stays fenced.
+	cur = cur.Add(5 * time.Second)
+	sBobNew := sessionCookie(ssoLoginAt(t, m.srv, f, "bob", "sid-sub-new", cur))
+	stepUp(sBobNew, "approve")
+	vbBobNew := linkVaultBrowserForTest(t, m.srv, sBobNew, origin, clock)
+	if w := vaultBrowserAccount(m.srv, vbBobNew, origin); w.Code != http.StatusOK {
+		t.Fatalf("post-cutoff vbBobNew: got %d, want 200", w.Code)
+	}
+	if w := vaultBrowserAccount(m.srv, vbBobOld, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vbBobOld after bob's new login: got %d, want 401", w.Code)
+	}
+
+	// Advance past SSOLogoutFence and prune: stranded pre-cutoff device + code are reconciled,
+	// expired subject fence is removed, and post-cutoff vbBobNew stays usable.
+	cur = cur.Add(store.SSOLogoutFence + 5*time.Minute)
+	if w := vaultBrowserAccount(m.srv, vbBobOld, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vbBobOld past subject fence expires_at before pruning: got %d, want 401", w.Code)
+	}
+	if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-sub-old' AND revoked_at=0`); n != 0 {
+		t.Fatalf("PruneDevices left %d unrevoked subject-fenced vault-browser rows", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_device_codes WHERE sso_sid='sid-sub-old'`); n != 0 {
+		t.Fatalf("PruneDevices left %d subject-fenced device codes", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sso_subject_logouts WHERE subject='bob'`); n != 0 {
+		t.Fatalf("PruneDevices left %d expired sso_subject_logouts rows", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vbBobOld, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vbBobOld after PruneDevices removed expired subject fence: got %d, want 401", w.Code)
+	}
+	if w := vaultBrowserAccount(m.srv, vbBobNew, origin); w.Code != http.StatusOK {
+		t.Fatalf("post-cutoff vbBobNew after PruneDevices: got %d, want 200", w.Code)
+	}
+	if w := serve(m.srv, nativeBob.request(http.MethodGet, "/api/drive/device", nil)); w.Code != http.StatusOK {
+		t.Fatalf("nativeBob after PruneDevices: got %d, want 200", w.Code)
+	}
+
+	// --- Part 3: Expired SSO fence pruned by a subsequent logout reconciles first ---
+	cur = base
+	s3 := sessionCookie(ssoLoginAt(t, m.srv, f, "alice", "sid-bc-fence-3", base.Add(-10*time.Second)))
+	stepUp(s3, "approve")
+	vb3 := linkVaultBrowserForTest(t, m.srv, s3, origin, clock)
+
+	p3 := make(chan struct{})
+	r3 := make(chan struct{})
+	api.SetAfterSSOLogoutFenceForTest(m.srv, func() {
+		close(p3)
+		<-r3
+	})
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan struct{})
+	go func() {
+		defer close(done3)
+		postLogoutWithCtx(ctx3, f.logoutToken(t, "alice", "sid-bc-fence-3"))
+	}()
+	<-p3
+	cancel3()
+	close(r3)
+	<-done3
+	api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
+
+	// Advance past fence expires_at and trigger an unrelated SID logout (no PruneDevices yet).
+	cur = cur.Add(store.SSOLogoutFence + 5*time.Minute)
+	if w := postLogout(m.srv, f.logoutToken(t, "alice", "sid-bc-unrelated")); w.Code != http.StatusOK {
+		t.Fatalf("unrelated sid logout: %d %s", w.Code, w.Body)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-3' AND revoked_at=0`); n != 0 {
+		t.Fatalf("subsequent logout dropped expired fence without reconciling stranded device: %d unrevoked", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb3, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vb3 after subsequent logout pruned expired fence: got %d, want 401", w.Code)
 	}
 }
 

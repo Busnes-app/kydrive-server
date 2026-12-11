@@ -89,6 +89,27 @@ func (s *Store) RevokeSSOSubjectVaultBrowsers(ctx context.Context, tx *sql.Tx, p
 	return err
 }
 
+// ReconcileLogoutFences deletes pending vault-browser codes and revokes unrevoked vault-browser
+// devices matching any durable session_logouts, sso_logouts, or sso_subject_logouts fence, inside
+// the caller's transaction so expired fences are never dropped before stranded credentials are revoked.
+func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.Time) error {
+	if s == nil {
+		return nil
+	}
+	revokedAt := at.UTC().Unix()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND (
+		(session_hash<>'' AND EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_device_codes.session_hash)) OR
+		(sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=drive_device_codes.sso_sid)) OR
+		EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+` WHERE u.id=drive_device_codes.user_id AND u.org_id=drive_device_codes.org_id AND `+s.codeBeforeSubjectCutoff("drive_device_codes", "f")+`)
+	)`, VaultBrowserPlatform); err != nil {
+		return err
+	}
+	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("drive_devices")
+	args := append([]any{revokedAt}, fencedArgs...)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE revoked_at=0 AND `+fencedSQL, args...)
+	return err
+}
+
 // RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
 // outlive a password: pending computer links are deleted,
 // linked computers revoked (no wipe), and service tokens, guest links and public links revoked. Nil (no

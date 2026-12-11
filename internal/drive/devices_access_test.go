@@ -41,7 +41,7 @@ var (
 		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "PendingWipes", "ExpireUploads", "GuestFile", "GuestUpload",
-		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevokeSSOSIDVaultBrowsers", "RevokeSSOSubjectVaultBrowsers", "RevokeSessionVaultBrowsers", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
+		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "RedeemLink", "RedeemPhone", "RevokeSSOSIDVaultBrowsers", "RevokeSSOSubjectVaultBrowsers", "RevokeSessionVaultBrowsers", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.

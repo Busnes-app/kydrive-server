@@ -247,6 +247,7 @@ var noChange = map[string]string{
 	"RevokeSessionVaultBrowsers":    "credential revocation on sign-out",
 	"RevokeSSOSIDVaultBrowsers":     "credential revocation on SSO back-channel logout",
 	"RevokeSSOSubjectVaultBrowsers": "credential revocation on SSO subject back-channel logout",
+	"ReconcileLogoutFences":         "credential revocation from durable logout fences",
 	"ConfigureCells":                "validated deployment serving state, not drive items",
 	"ObjectPrefix":                  "read; internal storage routing",
 	"OrgHomeRegion":                 "read",

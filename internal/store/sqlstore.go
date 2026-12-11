@@ -26,6 +26,7 @@ type SQLStore struct {
 	driver                string
 	now                   func() time.Time
 	afterEndSessionDelete func()
+	afterSSOLogoutFence   func()
 	users                 *userStore
 	sessions              *sessionStore
 	groups                *groupStore
@@ -90,6 +91,12 @@ func (s *SQLStore) SetClock(now func() time.Time) {
 // session deletion commit and before bound vault-browser revocation runs. For tests.
 func (s *SQLStore) SetAfterEndSessionDeleteHook(fn func()) {
 	s.afterEndSessionDelete = fn
+}
+
+// SetAfterSSOLogoutFenceHook installs a callback invoked in EndSSOSession and EndSSOSubject
+// after the durable SSO logout fence commits and before session/device revocation runs. For tests.
+func (s *SQLStore) SetAfterSSOLogoutFenceHook(fn func()) {
+	s.afterSSOLogoutFence = fn
 }
 
 // ResetAfterRestore ends restored access grants and turns scheduled deposits off in one
@@ -940,11 +947,20 @@ const ssoSubjectUser = `u.sso_subject = f.subject AND (u.sso_provider = f.provid
 
 func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (int, error) {
 	now := s.store.now().UTC()
-	if _, err := s.store.db.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logouts WHERE expires_at <= ?`), now); err != nil {
+	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.store.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logouts WHERE expires_at <= ?`), now); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, expires_at) VALUES (?, ?) ON CONFLICT (sid) DO UPDATE SET expires_at = excluded.expires_at`), sid, fenceUntil.UTC())
+		return err
+	}); err != nil {
 		return 0, err
 	}
-	if _, err := s.store.db.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, expires_at) VALUES (?, ?) ON CONFLICT (sid) DO UPDATE SET expires_at = excluded.expires_at`), sid, fenceUntil.UTC()); err != nil {
-		return 0, err
+	if hook := s.store.afterSSOLogoutFence; hook != nil {
+		hook()
 	}
 	if org == "" {
 		return 0, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
@@ -982,18 +998,27 @@ func (s *sessionStore) spendLogoutToken(ctx context.Context, tx *sql.Tx, token L
 // fenceUntil. Callers commit it before deleting sessions; see CreateSession.
 
 func (s *SQLStore) fenceSSOSubject(ctx context.Context, provider, subject string, cutoff, fenceUntil time.Time) error {
-	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM sso_subject_logouts WHERE expires_at <= ?`), s.now().UTC()); err != nil {
-		return err
-	}
-	// Keyed by subject, not user, so it also fences a first login that is still provisioning.
-	_, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO sso_subject_logouts (provider, subject, cutoff, expires_at) VALUES (?, ?, ?, ?)
+	now := s.now().UTC()
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM sso_subject_logouts WHERE expires_at <= ?`), now); err != nil {
+			return err
+		}
+		// Keyed by subject, not user, so it also fences a first login that is still provisioning.
+		_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO sso_subject_logouts (provider, subject, cutoff, expires_at) VALUES (?, ?, ?, ?)
 ON CONFLICT (provider, subject) DO UPDATE SET cutoff = excluded.cutoff, expires_at = excluded.expires_at WHERE sso_subject_logouts.cutoff < excluded.cutoff`), provider, subject, cutoff.UTC(), fenceUntil.UTC())
-	return err
+		return err
+	})
 }
 
 func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject string, cutoff, fenceUntil time.Time, token LogoutToken) error {
 	if err := s.store.fenceSSOSubject(ctx, provider, subject, cutoff, fenceUntil); err != nil {
 		return err
+	}
+	if hook := s.store.afterSSOLogoutFence; hook != nil {
+		hook()
 	}
 	subjectUsers := `SELECT u.id FROM users u, sso_subject_logouts f WHERE f.provider = ? AND f.subject = ? AND ` + ssoSubjectUser
 	return s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
@@ -1243,6 +1268,9 @@ func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
 		fenceTTL = drive.HostedVaultBrowserHard + time.Hour
 	}
 	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.store.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_logouts WHERE expires_at <= ?`), now); err != nil {
 			return err
 		}

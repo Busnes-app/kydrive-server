@@ -95,6 +95,14 @@ func SetAfterEndSessionDeleteForTest(s *Server, fn func()) {
 	}
 }
 
+// SetAfterSSOLogoutFenceForTest installs a hook run in EndSSOSession/EndSSOSubject right after
+// the durable SSO logout fence commits and before session/device revocation executes. Test-only.
+func SetAfterSSOLogoutFenceForTest(s *Server, fn func()) {
+	if sqlSt, ok := s.store.(*store.SQLStore); ok {
+		sqlSt.SetAfterSSOLogoutFenceHook(fn)
+	}
+}
+
 // OfficeBudgetForTest is the shared office budget per per-IP limit.
 const OfficeBudgetForTest = officeBudget
 
