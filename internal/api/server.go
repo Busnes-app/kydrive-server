@@ -83,7 +83,13 @@ type Server struct {
 	// plaintextForTest lets in-package tests reach hosted plaintext routes (hosted_plaintext.go).
 	// Only export_test.go sets it (TestPlaintextRoutesAreGuarded).
 	plaintextForTest atomic.Bool
+	// csp is the baseline Content-Security-Policy for non-guest responses; cryptPadOrigins
+	// holds the validated CryptPad main and sandbox origins (empty when unconfigured).
+	csp             string
+	cryptPadOrigins []string
 }
+
+const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // detachedCounter is a WaitGroup that tolerates a registration arriving while the wait is
 // already running. sync.WaitGroup panics on an Add from zero concurrent with Wait, and there is
@@ -188,6 +194,12 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		shared:    st.Shared(),
 	}
 	s.vaultBudget = defaultVaultBudget
+	s.csp = defaultCSP
+	if origins, err := config.CryptPadOrigins(cfg.Vault, cfg.Server.AppURL, cfg.Server.Environment == "development"); err == nil && len(origins) == 2 {
+		s.cryptPadOrigins = origins
+		extra := origins[0] + " " + origins[1]
+		s.csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' " + extra + "; frame-src 'self' " + extra + "; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
 	s.collecting, s.stopCollecting = context.WithCancel(context.Background())
 	if s.shared != nil {
 		// A salt stays spent through its expiry second, the last one verifyPoW accepts.
@@ -481,7 +493,7 @@ func (s *Server) routes() {
 	})
 
 	// The whiteboard is a separate HTML entry, not part of the signed-in SPA.
-	frontend := web.Handler()
+	frontend := web.Handler(s.cryptPadOrigins...)
 	if s.multi() {
 		s.mux.HandleFunc("GET /whiteboard.html", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -626,13 +638,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	csp := s.csp
 	if guestPath(r.URL.Path) {
-		// Guest and public link pages and their API never pass a referrer, are never indexed or cached.
+		// Guest and public link pages and their API never pass a referrer, are never indexed or cached,
+		// and keep the strict base CSP without CryptPad origins.
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Cache-Control", "no-store")
+		csp = defaultCSP
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+	w.Header().Set("Content-Security-Policy", csp)
 	if s.config.Security.CookieSecure {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}

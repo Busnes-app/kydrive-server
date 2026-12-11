@@ -51,3 +51,54 @@ func TestEntryDocumentRevalidatesAndAssetsKeepCaching(t *testing.T) {
 		t.Errorf("a stricter Cache-Control was replaced: %q", got)
 	}
 }
+
+func TestExtendCSPAndHandlerCryptPadOrigins(t *testing.T) {
+	base := "default-src 'none'; script-src 'sha384-abc' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; worker-src 'none'; frame-ancestors 'self'; form-action 'self'; manifest-src 'self'"
+	// Unconfigured: byte-for-byte identical.
+	if got := extendCSP(base, nil); got != base {
+		t.Fatalf("unconfigured CSP changed: %q", got)
+	}
+	// Configured: only connect-src and frame-src gain the exact origins.
+	main, sandbox := "https://pad.example.test", "https://sandbox.example.test"
+	got := extendCSP(base, []string{main, sandbox})
+	want := strings.Replace(
+		strings.Replace(base, "connect-src 'self'", "connect-src 'self' "+main+" "+sandbox, 1),
+		"frame-src 'self'", "frame-src 'self' "+main+" "+sandbox, 1,
+	)
+	if got != want {
+		t.Fatalf("extended CSP:\n got: %s\nwant: %s", got, want)
+	}
+	// Malformed or wildcard origins fail closed and return base unchanged.
+	for _, bad := range [][]string{
+		{"https://*.example.test", sandbox},
+		{"https://pad.example.test; script-src 'unsafe-inline'", sandbox},
+		{"https://pad.example.test/path", sandbox},
+		{"javascript:alert(1)", sandbox},
+		{"pad.example.test", sandbox},
+	} {
+		if got := extendCSP(base, bad); got != base {
+			t.Errorf("bad origins %v widened CSP: %q", bad, got)
+		}
+	}
+
+	// Handler serves the extended CSP on app routes and keeps guest/public pages strict.
+	h := Handler(main, sandbox)
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"/", true},
+		{"/drive/workspaces", true},
+		{"/g/secret", false},
+		{"/s/share", false},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", tc.path, nil))
+		csp := rec.Header().Get("Content-Security-Policy")
+		hasMain := strings.Contains(csp, main)
+		hasSandbox := strings.Contains(csp, sandbox)
+		if hasMain != tc.want || hasSandbox != tc.want {
+			t.Errorf("%s: CSP=%q (want cryptpad=%v)", tc.path, csp, tc.want)
+		}
+	}
+}

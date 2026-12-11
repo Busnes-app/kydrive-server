@@ -27,6 +27,11 @@ witness signing key, accounts and storage should be independent of the KyDrive d
 - Set `KYDRIVE_VAULT_WITNESS_URL` to the witness's HTTPS origin (loopback HTTP in
   development) to turn on the web vault ("Workspace vaults" below). Without it the web vault
   is off.
+- Set `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` together (with both vault
+  keys) to CryptPad's two distinct HTTPS origins (matching `KY_VAULT_RELAY_ORIGIN` and
+  `KY_VAULT_SANDBOX_ORIGIN`, separate from `KY_APP_URL`; loopback HTTP in development only). When
+  set, KyDrive adds only those two exact origins to `frame-src` and `connect-src` in its app CSP
+  (leaving guest/public pages, the whiteboard and unconfigured installs unchanged; no wildcards).
 - Leave `KYDRIVE_KEY_STEWARD` unset or `off`. Any other value refuses startup: the Enterprise
   Key Steward is not built.
 - Run the witness once with `-initialize -state-dir /private/state -marker-file
