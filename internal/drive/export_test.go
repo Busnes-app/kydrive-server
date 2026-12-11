@@ -366,6 +366,11 @@ func Admit(ctx context.Context, s *Store, org, session string, size int64) (cont
 	return s.admit(ctx, org, session, size)
 }
 
+// AdmissionLookupErr exposes admissionLookupErr for unit testing. Test-only.
+func AdmissionLookupErr(lookup context.Context, err error) error {
+	return admissionLookupErr(lookup, err)
+}
+
 // SetCompletionBudget replaces the completions' wall-time budget until the returned restore.
 func SetCompletionBudget(budget time.Duration) (restore func()) {
 	old := completionBudget

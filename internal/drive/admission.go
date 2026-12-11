@@ -54,24 +54,51 @@ var completionBudget = func(size int64) time.Duration {
 	return 2*time.Minute + time.Duration(size/minCompletionRate)*time.Second
 }
 
+// domainRefusals lists every drive and vault refusal that handlers and callers map directly,
+// so completion deadline mapping never replaces a real refusal with ErrBusy.
+var domainRefusals = [...]error{
+	ErrDenied,
+	ErrNotFound,
+	ErrPassword,
+	ErrGone,
+	ErrInvalid,
+	ErrEncrypted,
+	ErrConflict,
+	ErrQuota,
+	ErrBusy,
+	ErrPoolRefreshing,
+	ErrPeerOff,
+	ErrPeerGone,
+	vault.ErrDenied,
+	vault.ErrInvalid,
+	vault.ErrConflict,
+	vault.ErrMissing,
+	vault.ErrRestored,
+}
+
+// HasDomainRefusal reports whether err carries a recognized drive or vault refusal.
+func HasDomainRefusal(err error) bool {
+	for _, target := range domainRefusals {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // admissionLookup bounds pre-admission reads to the admission wait budget.
 func (s *Store) admissionLookup(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
 }
 
-// admissionLookupErr reports ErrBusy when a pre-admission lookup outlasted Admission.Wait,
-// matching admit so callers receive a retryable 503 with Retry-After.
+// admissionLookupErr reports ErrBusy only when a pre-admission lookup failed from a deadline
+// or cancellation without a recognized domain refusal, so refusals racing Admission.Wait stay
+// intact.
 func admissionLookupErr(lookup context.Context, err error) error {
-	if err == nil {
-		return nil
+	if err == nil || HasDomainRefusal(err) {
+		return err
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return ErrBusy
-	}
-	if errors.Is(lookup.Err(), context.DeadlineExceeded) &&
-		!errors.Is(err, ErrDenied) && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrConflict) &&
-		!errors.Is(err, vault.ErrMissing) && !errors.Is(err, vault.ErrDenied) && !errors.Is(err, vault.ErrInvalid) &&
-		!errors.Is(err, vault.ErrConflict) && !errors.Is(err, vault.ErrRestored) {
+	if errors.Is(err, context.DeadlineExceeded) || (lookup != nil && lookup.Err() != nil && errors.Is(err, context.Canceled)) {
 		return ErrBusy
 	}
 	return err
@@ -92,7 +119,7 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		lease, err = s.tryAdmit(bounded, org, session, budget)
 		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded) && waitCtx.Err() == nil
 		cancel()
-		if err != nil && !errors.Is(err, ErrConflict) && (timedOut || time.Now().After(giveUp)) {
+		if err != nil && !HasDomainRefusal(err) && (timedOut || time.Now().After(giveUp)) {
 			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
 		}
 		if err != nil {

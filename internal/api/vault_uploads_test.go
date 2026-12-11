@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -835,6 +836,63 @@ func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
 		t.Fatalf("staging timeout: %v", err)
 	}
 	v.complete(v.mgrA, u.ID, 204)
+}
+
+// timeoutDropTree simulates staging cleanup hitting the completion deadline after a permanent
+// refusal, causing CompleteVaultUpload to return errors.Join(refusal, context.DeadlineExceeded).
+type timeoutDropTree struct{ objects.Tree }
+
+func (timeoutDropTree) RemoveAll(context.Context, string) error { return context.DeadlineExceeded }
+
+func TestVaultCompletionJoinedCleanupDeadlinePreservesRefusal(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	db := testdb.Open(t, v.cfg.Database)
+	staging := timeoutDropTree{objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))}
+	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
+
+	// Quota refusal joined with cleanup DeadlineExceeded must still answer 413, never 503.
+	body := v.seal(bytes.Repeat([]byte("q"), 4096))
+	size := int64(len(body))
+	uQuota := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 201)
+	v.chunk(v.mgrA, uQuota.ID, 0, body, size, 204)
+	var device string
+	if err := db.QueryRowContext(t.Context(), `SELECT device FROM drive_vault_uploads WHERE id=?`, uQuota.ID).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_workspaces SET quota=? WHERE id=(SELECT workspace FROM drive_vaults)`, size-1); err != nil {
+		t.Fatal(err)
+	}
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uQuota.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	if !errors.Is(err, drive.ErrQuota) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("quota + cleanup deadline = %v, want joined ErrQuota and DeadlineExceeded", err)
+	}
+	w := httptest.NewRecorder()
+	api.VaultCompletionErrorForTest(v.srv, w, err)
+	if w.Code != http.StatusRequestEntityTooLarge || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("quota + cleanup deadline response = %d Retry-After=%q, want 413 empty", w.Code, w.Header().Get("Retry-After"))
+	}
+
+	// Invalid ciphertext refusal joined with cleanup DeadlineExceeded must still answer 400, never 503.
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_workspaces SET quota=? WHERE id=(SELECT workspace FROM drive_vaults)`, int64(1)<<30); err != nil {
+		t.Fatal(err)
+	}
+	good := v.seal([]byte("signed bytes"))
+	bad := v.seal([]byte("other bytes!"))
+	if len(bad) != len(good) {
+		t.Fatalf("fixture mismatch: %d != %d", len(bad), len(good))
+	}
+	uBad := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(good), int64(len(good))), 201)
+	v.chunk(v.mgrA, uBad.ID, 0, bad, int64(len(bad)), 204)
+	err = v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uBad.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	if !errors.Is(err, vault.ErrInvalid) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("invalid + cleanup deadline = %v, want joined vault.ErrInvalid and DeadlineExceeded", err)
+	}
+	w = httptest.NewRecorder()
+	api.VaultCompletionErrorForTest(v.srv, w, err)
+	if w.Code != http.StatusBadRequest || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("invalid + cleanup deadline response = %d Retry-After=%q, want 400 empty", w.Code, w.Header().Get("Retry-After"))
+	}
 }
 
 // Tree statements and membership records are charged to the org and count against the

@@ -9,12 +9,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
 // admitted is one Admit call run in the background, reporting when its lease came.
@@ -377,5 +379,161 @@ func TestCompletionLookupTimeoutReturnsBusy(t *testing.T) {
 	}
 	if got, err := d.CompletePublicLink(t.Context(), objects.DirTree(staging), objects.Dir(blobs), "worker", link.ID); err != nil || got.Status != "active" {
 		t.Fatalf("public link retry: %+v %v", got, err)
+	}
+}
+
+// Pre-admission lookup mapping preserves every domain refusal (including KyPost peer refusals
+// and joined deadline errors) and maps to ErrBusy only when the lookup itself failed from a
+// deadline or cancellation.
+func TestAdmissionLookupErrPreservesDomainRefusals(t *testing.T) {
+	t.Parallel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	live := t.Context()
+
+	refusals := []struct {
+		name string
+		err  error
+	}{
+		{"ErrDenied", drive.ErrDenied},
+		{"ErrSharingOff", drive.ErrSharingOff},
+		{"ErrNotFound", drive.ErrNotFound},
+		{"ErrPassword", drive.ErrPassword},
+		{"ErrGone", drive.ErrGone},
+		{"ErrInvalid", drive.ErrInvalid},
+		{"ErrEncrypted", drive.ErrEncrypted},
+		{"ErrConflict", drive.ErrConflict},
+		{"ErrQuota", drive.ErrQuota},
+		{"ErrTooLarge", drive.ErrTooLarge},
+		{"ErrPoolRefreshing", drive.ErrPoolRefreshing},
+		{"ErrPeerOff", drive.ErrPeerOff},
+		{"ErrPeerGone", drive.ErrPeerGone},
+		{"vault.ErrDenied", vault.ErrDenied},
+		{"vault.ErrInvalid", vault.ErrInvalid},
+		{"vault.ErrConflict", vault.ErrConflict},
+		{"vault.ErrMissing", vault.ErrMissing},
+		{"vault.ErrRestored", vault.ErrRestored},
+	}
+	for _, tc := range refusals {
+		for _, sample := range []struct {
+			label string
+			err   error
+		}{
+			{"bare", tc.err},
+			{"joined-deadline-after", errors.Join(tc.err, context.DeadlineExceeded)},
+			{"joined-deadline-before", errors.Join(context.DeadlineExceeded, tc.err)},
+			{"joined-cancel", errors.Join(tc.err, context.Canceled)},
+		} {
+			got := drive.AdmissionLookupErr(expired, sample.err)
+			if !errors.Is(got, tc.err) || errors.Is(got, drive.ErrBusy) {
+				t.Errorf("%s (%s): got %v, want %v (not ErrBusy)", tc.name, sample.label, got, tc.err)
+			}
+		}
+	}
+
+	// Non-domain, non-timeout errors must not become ErrBusy merely because lookup expired.
+	other := errors.New("unexpected store failure")
+	if got := drive.AdmissionLookupErr(expired, other); !errors.Is(got, other) || errors.Is(got, drive.ErrBusy) {
+		t.Errorf("non-timeout error on expired lookup = %v, want %v", got, other)
+	}
+	if got := drive.AdmissionLookupErr(expired, drive.ErrNoOrgKey); !errors.Is(got, drive.ErrNoOrgKey) || errors.Is(got, drive.ErrBusy) {
+		t.Errorf("ErrNoOrgKey on expired lookup = %v, want ErrNoOrgKey", got)
+	}
+	if got := drive.AdmissionLookupErr(live, context.Canceled); !errors.Is(got, context.Canceled) || errors.Is(got, drive.ErrBusy) {
+		t.Errorf("context.Canceled on live lookup = %v, want context.Canceled", got)
+	}
+
+	// Pure deadline or cancellation from an expired lookup maps to ErrBusy.
+	for _, sample := range []struct {
+		label string
+		ctx   context.Context
+		err   error
+	}{
+		{"deadline-expired", expired, context.DeadlineExceeded},
+		{"wrapped-deadline", expired, fmt.Errorf("query: %w", context.DeadlineExceeded)},
+		{"canceled-expired", expired, context.Canceled},
+		{"wrapped-canceled-expired", expired, fmt.Errorf("query: %w", context.Canceled)},
+	} {
+		if got := drive.AdmissionLookupErr(sample.ctx, sample.err); !errors.Is(got, drive.ErrBusy) {
+			t.Errorf("%s: got %v, want ErrBusy", sample.label, got)
+		}
+	}
+}
+
+// A KyPost unpair or switch-off refusal during CompleteUpload's pre-admission lookup must stay
+// ErrPeerGone/ErrPeerOff even when the lookup deadline expires concurrently, so TicketUpload
+// drops the refused ticket and staged session immediately.
+func TestTicketUploadPeerRefusalNearLookupExpiryDropsTicket(t *testing.T) {
+	t.Parallel()
+	st, _, blobs := fixture(t)
+	d, staging := st.Drive(), objects.DirTree(t.TempDir())
+	basePeer := drive.Peer{SwitchDefault: true, Live: func() bool { return true }, Pairing: "pair-1"}
+	ctx := drive.WithPeer(t.Context(), basePeer)
+
+	token, tk, err := d.IssueTicket(ctx, "worker", "mail.txt", 4, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stage the first half so the ticket has a bound upload session on disk.
+	if _, _, err := d.TicketUpload(ctx, staging, objects.Dir(blobs), tk, 0, 2, strings.NewReader("ab")); err != nil {
+		t.Fatalf("first chunk: %v", err)
+	}
+	tk, err = d.Ticket(t.Context(), token)
+	if err != nil || tk.Session == "" {
+		t.Fatalf("reload ticket: %+v %v", tk, err)
+	}
+
+	// On the final chunk, Live succeeds during AppendUpload (call 1), then waits past
+	// Admission.Wait before returning false during CompleteUpload's pre-admission lookup (call 2).
+	const wait = 150 * time.Millisecond
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: wait})
+	var calls atomic.Int32
+	racePeer := drive.Peer{
+		SwitchDefault: true,
+		Pairing:       "pair-1",
+		Live: func() bool {
+			if calls.Add(1) == 1 {
+				return true
+			}
+			time.Sleep(wait + 80*time.Millisecond)
+			return false
+		},
+	}
+	_, _, err = d.TicketUpload(drive.WithPeer(t.Context(), racePeer), staging, objects.Dir(blobs), tk, 2, 2, strings.NewReader("cd"))
+	if !errors.Is(err, drive.ErrPeerGone) {
+		t.Fatalf("TicketUpload peer unpair near lookup expiry = %v, want ErrPeerGone", err)
+	}
+	if _, err := d.Ticket(t.Context(), token); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatalf("refused ticket still present: %v", err)
+	}
+	if n, err := drive.QueryInt(t.Context(), d, `SELECT COUNT(*) FROM drive_upload_sessions WHERE id=?`, tk.Session); err != nil || n != 0 {
+		t.Fatalf("refused upload session count = %d (err %v), want 0", n, err)
+	}
+
+	// Switch turned off before completion also returns ErrPeerOff and drops ticket + session.
+	d.SetAdmission(drive.DefaultAdmission)
+	token2, tk2, err := d.IssueTicket(ctx, "worker", "mail2.txt", 4, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.TicketUpload(ctx, staging, objects.Dir(blobs), tk2, 0, 2, strings.NewReader("ab")); err != nil {
+		t.Fatalf("first chunk 2: %v", err)
+	}
+	tk2, err = d.Ticket(t.Context(), token2)
+	if err != nil || tk2.Session == "" {
+		t.Fatalf("reload ticket 2: %+v %v", tk2, err)
+	}
+	if err := d.SetPeerSetting(t.Context(), "worker", false); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = d.TicketUpload(ctx, staging, objects.Dir(blobs), tk2, 2, 2, strings.NewReader("cd"))
+	if !errors.Is(err, drive.ErrPeerOff) {
+		t.Fatalf("TicketUpload switch off = %v, want ErrPeerOff", err)
+	}
+	if _, err := d.Ticket(t.Context(), token2); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatalf("switch-off ticket still present: %v", err)
+	}
+	if n, err := drive.QueryInt(t.Context(), d, `SELECT COUNT(*) FROM drive_upload_sessions WHERE id=?`, tk2.Session); err != nil || n != 0 {
+		t.Fatalf("switch-off upload session count = %d (err %v), want 0", n, err)
 	}
 }
