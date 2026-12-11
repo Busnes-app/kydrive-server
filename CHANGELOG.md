@@ -10,6 +10,7 @@ Interface and behaviour changes, newest first.
   adds only those exact two origins to `frame-src` and `connect-src` on non-guest API responses and
   the main app document. Unconfigured installs keep the exact existing CSP, guest/public routes and
   `/whiteboard.html` never widen, and malformed or partial origin settings are refused at startup.
+- **Vendor ky-ui 0.21.1 (`18235c80`):** adds shared `account.js` (`accountName`, `storageMeter`, `formatBytes`) and `.ky-storage` styles, puts each sentence of the update notice on its own line (`update.js` + `shell.css`), updates `keyring.js` with lone-surrogate rejection and optional memory-only handoffs (`persistKek: false`), and drops the redundant local legal-footer CSS shim now supplied by `shell.css`.
 
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
   A hosted (multi-tenant) browser POSTs its X-Wing `keyring_pk` to `POST /api/sso/kysignon/start`
