@@ -9,7 +9,10 @@ Interface and behaviour changes, newest first.
   or the policy default or lock) and the session holds no step-up for that device, the device is
   revoked without a wipe and the answer is `{"wipe":false,"wipe_pending":true}`; the wipe is queued
   (`GET /api/devices/pending-wipes`) and `POST /api/devices/{id}/wipe` confirms it, once the user
-  has stepped up for `wipe:<id>`, for a device revoked in the last 30 days. The step-up for a wipe
+  has stepped up for `wipe:<id>`, for a device revoked in the last 30 days. While a wipe is queued,
+  the revoked device gets `401 {"error":"device_wipe_pending"}` instead of final `device_revoked`
+  with `wipe:false`, so clients retain their credential and retry until confirmation delivers
+  `401 {"error":"device_revoked","wipe":true}`. The step-up for a wipe
   or for `POST /api/devices/approve` (which can enrol a first vault key) is proved for that action
   alone and spent by it: `POST /api/auth/step-up` and `/api/sso/kysignon/login?step_up=1` take an
   `action` (`approve`, `wipe:<id>`, or none for the general step-up), and a `step_up_required`
@@ -22,6 +25,7 @@ Interface and behaviour changes, newest first.
   accepts the return only if the ID token's `acr`/`amr` show a password plus an OTP, push or
   WebAuthn factor, or a passkey (never a recovery code). A single-tenant install sends and
   requires no factor, as before, so self-hosted users without a second factor keep every step-up.
+- **Vendor ky-ui 0.21.1 (`18235c80`):** adds shared `account.js` (`accountName`, `storageMeter`, `formatBytes`) and `.ky-storage` styles, puts each sentence of the update notice on its own line (`update.js` + `shell.css`), updates `keyring.js` with lone-surrogate rejection and optional memory-only handoffs (`persistKek: false`), and drops the redundant local legal-footer CSS shim now supplied by `shell.css`.
 
 - **Hosted sign-in carries the suite keyring, so Drive asks for no passphrase and no recovery key.**
   A hosted (multi-tenant) browser POSTs its X-Wing `keyring_pk` to `POST /api/sso/kysignon/start`
