@@ -23,9 +23,23 @@ const (
 func stepUpWipe(deviceID string) string { return wipePrefix + deviceID }
 
 // validStepUpAction accepts the general step-up or one of the two bound actions.
+// Device IDs allow only ASCII identifier characters so an action cannot split the
+// "|"-delimited step-up cookie or inject spaces into audit details.
 func validStepUpAction(a string) bool {
+	if a == "" || a == stepUpApprove {
+		return true
+	}
 	id, wipe := strings.CutPrefix(a, wipePrefix)
-	return a == "" || a == stepUpApprove || wipe && id != "" && len(id) <= 64
+	if !wipe || id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 type sessionKey struct{}

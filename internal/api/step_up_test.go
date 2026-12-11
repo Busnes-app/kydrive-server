@@ -232,13 +232,15 @@ func TestSSOStepUp(t *testing.T) {
 	if got := send(t, srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), alice, ""); stepUpCode(got) != "sso" {
 		t.Fatalf("a second approve reused the step-up: %d", got.Code)
 	}
-	// The browser cannot name an action the server does not know.
-	req = httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&action=anything&return=/", nil)
-	req.AddCookie(alice)
-	bad := httptest.NewRecorder()
-	srv.ServeHTTP(bad, req)
-	if bad.Code != http.StatusBadRequest {
-		t.Fatalf("unknown action: %d", bad.Code)
+	// The browser cannot name an action the server does not know or smuggle cookie delimiters.
+	for _, bogus := range []string{"anything", "wipe:", "wipe:dev1|https://evil.example/", "wipe:dev1 evil"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&action="+url.QueryEscape(bogus)+"&return=/", nil)
+		req.AddCookie(alice)
+		bad := httptest.NewRecorder()
+		srv.ServeHTTP(bad, req)
+		if bad.Code != http.StatusBadRequest {
+			t.Fatalf("bad action %q: %d", bogus, bad.Code)
+		}
 	}
 	records, _, err := st.Audit().ListAuditRecords(context.Background(), 0, 100)
 	audited := 0
@@ -367,8 +369,10 @@ func TestApproveStepUpIsBoundAndSingleUse(t *testing.T) {
 	if got := try(); got != http.StatusForbidden {
 		t.Fatalf("a second approve reused the step-up: %d", got)
 	}
-	body, _ := json.Marshal(map[string]string{"password": "SuperSecretPass123!", "action": "nonsense"})
-	if got := send(t, srv, "POST", "/api/auth/step-up", string(body), user, ""); got.Code != http.StatusBadRequest {
-		t.Fatalf("unknown action: %d", got.Code)
+	for _, bogus := range []string{"nonsense", "wipe:", "wipe:dev1|https://evil.example/", "wipe:dev1 evil"} {
+		body, _ := json.Marshal(map[string]string{"password": "SuperSecretPass123!", "action": bogus})
+		if got := send(t, srv, "POST", "/api/auth/step-up", string(body), user, ""); got.Code != http.StatusBadRequest {
+			t.Fatalf("bad action %q: %d", bogus, got.Code)
+		}
 	}
 }

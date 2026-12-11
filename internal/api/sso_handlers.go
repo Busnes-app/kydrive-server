@@ -391,7 +391,7 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		return
 	}
 	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=sso action=" + action, IPAddress: s.requestIP(r)})
-	http.Redirect(w, r, back, http.StatusFound)
+	http.Redirect(w, r, signInReturn(back), http.StatusFound)
 }
 
 func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Request) {
