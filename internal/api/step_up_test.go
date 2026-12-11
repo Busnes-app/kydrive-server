@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -288,8 +290,8 @@ func TestWipeStepUpIsBoundAndSingleUse(t *testing.T) {
 	if got := del(ids[0]); got.Code != http.StatusOK || body(got) != `{"wipe":false,"wipe_pending":true}` || len(devices()) != 2 {
 		t.Fatalf("revoke without step-up: %d %s", got.Code, got.Body.String())
 	}
-	if got := revokedAs(tokens[0]); got != `{"error":"device_revoked","wipe":false}` {
-		t.Fatalf("revoked without step-up: %s", got)
+	if got := revokedAs(tokens[0]); got != `{"error":"device_wipe_pending"}` {
+		t.Fatalf("revoked with queued wipe should report device_wipe_pending, got: %s", got)
 	}
 	if got := send(t, srv, "GET", "/api/devices/pending-wipes", "", user, ""); !strings.Contains(got.Body.String(), ids[0]) || strings.Contains(got.Body.String(), ids[1]) {
 		t.Fatalf("pending wipes: %s", got.Body.String())
@@ -374,5 +376,119 @@ func TestApproveStepUpIsBoundAndSingleUse(t *testing.T) {
 		if got := send(t, srv, "POST", "/api/auth/step-up", string(body), user, ""); got.Code != http.StatusBadRequest {
 			t.Fatalf("bad action %q: %d", bogus, got.Code)
 		}
+	}
+}
+
+// TestQueuedWipeDeliverableAfterInterimPoll exercises a device sync client across a queued wipe:
+// queuing a wipe denies access immediately with device_wipe_pending (not final device_revoked
+// with wipe=false) so an interim poll retains its credential and receives the wipe instruction
+// once step-up confirms it, removing synced files. A non-wipe revoke still returns final
+// device_revoked with wipe=false immediately.
+func TestQueuedWipeDeliverableAfterInterimPoll(t *testing.T) {
+	srv, st, _ := setupTestServer(t)
+	user := loginAs(t, srv, st, "wiper-client", "user")
+	tokens := []string{linkDevice(t, srv, user), linkDevice(t, srv, user)}
+	var listed []struct{ ID string }
+	if err := json.Unmarshal(send(t, srv, "GET", "/api/devices", "", user, "").Body.Bytes(), &listed); err != nil || len(listed) != 2 {
+		t.Fatalf("list devices: %v %v", listed, err)
+	}
+
+	// Simulate a sync client holding its credential in the keyring and synced files on disk.
+	type syncClient struct {
+		token      string
+		syncedFile string
+		stopped    bool
+	}
+	poll := func(c *syncClient) (int, string) {
+		if c.token == "" {
+			t.Fatal("client polled after deleting its credential")
+		}
+		got := send(t, srv, "GET", "/api/drive/workspaces", "", nil, c.token)
+		if got.Code == http.StatusUnauthorized {
+			var resp struct {
+				Error string `json:"error"`
+				Wipe  bool   `json:"wipe"`
+			}
+			_ = json.Unmarshal(got.Body.Bytes(), &resp)
+			switch resp.Error {
+			case "device_revoked":
+				c.stopped = true
+				c.token = ""
+				if resp.Wipe {
+					_ = os.Remove(c.syncedFile)
+				}
+			case "device_wipe_pending":
+				// Access is denied, but a wipe confirmation is pending: stop syncing and keep
+				// the credential so a subsequent poll receives the confirmed wipe.
+				c.stopped = true
+			}
+		}
+		return got.Code, strings.TrimSpace(got.Body.String())
+	}
+
+	dir := t.TempDir()
+	queuedFile := filepath.Join(dir, "synced.txt")
+	if err := os.WriteFile(queuedFile, []byte("sensitive synced copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &syncClient{token: tokens[0], syncedFile: queuedFile}
+
+	// Sanity check: before revocation the client can sync.
+	if code, body := poll(client); code != http.StatusOK {
+		t.Fatalf("live device poll: %d %s", code, body)
+	}
+
+	// Queue a wipe without step-up: device is revoked immediately and wipe_pending=true.
+	if got := send(t, srv, "DELETE", "/api/devices/"+listed[0].ID+"?wipe=true", "", user, ""); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"wipe":false,"wipe_pending":true}` {
+		t.Fatalf("queue wipe: %d %s", got.Code, got.Body.String())
+	}
+
+	// Interim poll before step-up confirmation: access is denied with device_wipe_pending,
+	// credential is retained, and DELETE /api/devices/self cannot clear the pending wipe.
+	if code, body := poll(client); code != http.StatusUnauthorized || body != `{"error":"device_wipe_pending"}` {
+		t.Fatalf("interim poll: %d %s", code, body)
+	}
+	if !client.stopped || client.token == "" {
+		t.Fatalf("interim poll should stop syncing while retaining credential: %+v", client)
+	}
+	if got := send(t, srv, "DELETE", "/api/devices/self", "", nil, client.token); got.Code != http.StatusUnauthorized || strings.TrimSpace(got.Body.String()) != `{"error":"device_wipe_pending"}` {
+		t.Fatalf("self-unlink during pending wipe: %d %s", got.Code, got.Body.String())
+	}
+
+	// Confirm the wipe with a bound step-up.
+	stepUpFor(t, srv, user, "wipe:"+listed[0].ID)
+	if got := send(t, srv, "POST", "/api/devices/"+listed[0].ID+"/wipe", `{}`, user, ""); got.Code != http.StatusOK {
+		t.Fatalf("confirm wipe: %d %s", got.Code, got.Body.String())
+	}
+
+	// Next poll with the retained credential delivers final device_revoked with wipe=true and removes synced files.
+	if code, body := poll(client); code != http.StatusUnauthorized || body != `{"error":"device_revoked","wipe":true}` {
+		t.Fatalf("post-confirmation poll: %d %s", code, body)
+	}
+	if client.token != "" {
+		t.Fatal("client kept credential after final device_revoked")
+	}
+	if _, err := os.Stat(queuedFile); !os.IsNotExist(err) {
+		t.Fatalf("synced file still present after confirmed wipe: %v", err)
+	}
+
+	// Contrast: a plain non-wipe revoke immediately returns final device_revoked with wipe=false,
+	// deleting the credential while preserving synced files.
+	keepFile := filepath.Join(dir, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("keep local copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonWipe := &syncClient{token: tokens[1], syncedFile: keepFile}
+	if got := send(t, srv, "DELETE", "/api/devices/"+listed[1].ID+"?wipe=false", "", user, ""); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"wipe":false,"wipe_pending":false}` {
+		t.Fatalf("non-wipe revoke: %d %s", got.Code, got.Body.String())
+	}
+	if code, body := poll(nonWipe); code != http.StatusUnauthorized || body != `{"error":"device_revoked","wipe":false}` {
+		t.Fatalf("non-wipe revoke poll: %d %s", code, body)
+	}
+	if nonWipe.token != "" {
+		t.Fatal("non-wipe revoke should drop credential immediately")
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("non-wipe revoke removed local copy: %v", err)
 	}
 }

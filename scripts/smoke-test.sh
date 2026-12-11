@@ -253,7 +253,7 @@ check "admin locks the wipe policy" \
 DEVICE_ID="$(curl -s -b "$WORK/cookies" "$BASE/api/devices" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 contains "a locked policy revokes at once and queues the wipe" \
   "$(curl -s -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -X DELETE "$BASE/api/devices/$DEVICE_ID?wipe=false")" '"wipe":false,"wipe_pending":true'
-contains "the queued wipe is not yet sent" "$(signed GET /api/drive/workspaces)" '{"error":"device_revoked","wipe":false}'
+contains "the queued wipe reports pending without final wipe:false" "$(signed GET /api/drive/workspaces)" '{"error":"device_wipe_pending"}'
 check "confirming the wipe needs a step-up" \
   "$(status -b "$WORK/cookies" -H "X-CSRF-Token: $CSRF" -H 'Content-Type: application/json' -d '{}' -X POST "$BASE/api/devices/$DEVICE_ID/wipe")" "403"
 stepup "wipe:$DEVICE_ID"

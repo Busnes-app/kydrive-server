@@ -305,8 +305,9 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]bool{"wipe_default": *in.WipeDefault, "wipe_locked": *in.WipeLocked})
 }
 
-// deviceUser authenticates a device token. A revoked one is told whether to wipe; every
-// other failure is a plain 401. Dedicated installer administrators never hold one.
+// deviceUser authenticates a device token. A revoked one is told whether to wipe (or
+// device_wipe_pending while a queued wipe awaits step-up confirmation); every other failure
+// is a plain 401. Dedicated installer administrators never hold one.
 func (s *Server) deviceUser(w http.ResponseWriter, r *http.Request, token string) (*store.User, bool) {
 	user, _, ok := s.devicePrincipal(w, r, token)
 	return user, ok
@@ -331,6 +332,10 @@ func (s *Server) devicePrincipal(w http.ResponseWriter, r *http.Request, token s
 		s.writeError(w, http.StatusRequestEntityTooLarge, "Request body too large")
 		return nil, "", false
 	case errors.As(err, &revoked):
+		if revoked.WipePending {
+			s.writeJSON(w, 401, map[string]string{"error": "device_wipe_pending"})
+			return nil, "", false
+		}
 		s.writeJSON(w, 401, map[string]any{"error": "device_revoked", "wipe": revoked.Wipe})
 		return nil, "", false
 	case errors.Is(err, drive.ErrDenied):

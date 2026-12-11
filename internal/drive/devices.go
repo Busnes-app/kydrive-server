@@ -49,7 +49,13 @@ type Device struct {
 }
 
 // ErrDeviceRevoked answers a revoked token for 30 days, telling the device whether to wipe.
-type ErrDeviceRevoked struct{ Wipe bool }
+// WipePending is true while a queued wipe still awaits step-up confirmation: access is
+// denied immediately, and the API holds off sending final device_revoked with wipe=false so
+// the client retains its credential and retries until the wipe is confirmed.
+type ErrDeviceRevoked struct {
+	Wipe        bool
+	WipePending bool
+}
 
 func (ErrDeviceRevoked) Error() string { return "device revoked" }
 
@@ -314,7 +320,7 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 	t := time.Now()
 	if revokedAt != 0 {
 		if t.Sub(time.Unix(revokedAt, 0)) < deviceRevokedKeep {
-			return "", ErrDeviceRevoked{Wipe: wipe == wipeNow}
+			return "", ErrDeviceRevoked{Wipe: wipe == wipeNow, WipePending: wipe == wipeQueued}
 		}
 		return "", ErrDenied
 	}

@@ -345,8 +345,8 @@ func TestQueuedWipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	var revoked drive.ErrDeviceRevoked
-	if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, &revoked) || revoked.Wipe {
-		t.Fatalf("queued wipe already wipes: %v", err)
+	if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, &revoked) || revoked.Wipe || !revoked.WipePending {
+		t.Fatalf("queued wipe should report WipePending without Wipe: %v (%+v)", err, revoked)
 	}
 	if p, err := d.PendingWipes(ctx, "worker"); err != nil || len(p) != 1 || p[0].ID != id {
 		t.Fatalf("pending: %v %v", p, err)
@@ -360,8 +360,8 @@ func TestQueuedWipe(t *testing.T) {
 	if err := d.WipeRevokedDevice(ctx, "worker", id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, &revoked) || !revoked.Wipe {
-		t.Fatalf("confirmed wipe not delivered: %v", err)
+	if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, &revoked) || !revoked.Wipe || revoked.WipePending {
+		t.Fatalf("confirmed wipe not delivered cleanly: %v (%+v)", err, revoked)
 	}
 	if p, _ := d.PendingWipes(ctx, "worker"); len(p) != 0 {
 		t.Fatalf("still pending: %v", p)
@@ -392,7 +392,7 @@ func TestUnlinkDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	var revoked drive.ErrDeviceRevoked
-	if _, err := d.DeviceUser(ctx, mine, anyKey); !errors.As(err, &revoked) || revoked.Wipe {
+	if _, err := d.DeviceUser(ctx, mine, anyKey); !errors.As(err, &revoked) || revoked.Wipe || revoked.WipePending {
 		t.Fatalf("unlinked: %v %+v", err, revoked)
 	}
 	if _, err := d.DeviceUser(ctx, other, anyKey); err != nil {
