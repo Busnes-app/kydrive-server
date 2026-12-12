@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,10 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
 func putChunk(t *testing.T, srv *api.Server, cookie *http.Cookie, id, contentRange, body string) *httptest.ResponseRecorder {
@@ -218,5 +222,184 @@ func TestDetachedTrackingCoversACompletionInFlight(t *testing.T) {
 	srv.WaitDetached()
 	if _, err := st.Drive().Upload(context.Background(), "usr_inflight", session.ID); err == nil {
 		t.Fatal("WaitDetached returned with a completion still running; shutdown would close the store under it")
+	}
+}
+
+// File upload completion shares admission and busy mapping with vault completions: every busy or
+// deadline path answers 503 with Retry-After: 5 and keeps the session for retry.
+func TestFileUploadCompletionBusyIsRetried(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	user := loginAs(t, srv, st, "filebusy", "user")
+	var mine struct{ ID string }
+	if out := send(t, srv, "POST", "/api/drive/personal-workspace", "{}", user, ""); json.Unmarshal(out.Body.Bytes(), &mine) != nil || mine.ID == "" {
+		t.Fatalf("personal workspace: %d %s", out.Code, out.Body.String())
+	}
+	stage := func(name, content string) string {
+		t.Helper()
+		out := send(t, srv, "POST", "/api/drive/workspaces/"+mine.ID+"/upload-sessions", fmt.Sprintf(`{"name":%q,"size":%d}`, name, len(content)), user, "")
+		var session struct{ ID string }
+		if out.Code != 201 || json.Unmarshal(out.Body.Bytes(), &session) != nil {
+			t.Fatalf("start %s: %d %s", name, out.Code, out.Body.String())
+		}
+		if got := putChunk(t, srv, user, session.ID, fmt.Sprintf("bytes 0-%d/%d", len(content)-1, len(content)), content); got.Code != 204 {
+			t.Fatalf("chunk %s: %d %s", name, got.Code, got.Body.String())
+		}
+		return session.ID
+	}
+	s1, s2 := stage("one.txt", "one"), stage("two.txt", "two")
+	d := st.Drive()
+	org, err := d.UserOrg(t.Context(), "usr_filebusy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := testdb.Open(t, cfg.Database)
+	nowMS, leaseMS := time.Now().UnixMilli(), time.Now().Add(time.Hour).UnixMilli()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES('held-file-slot','',?,?,?,?)`, org, nowMS, nowMS, leaseMS); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = db.Exec(`DELETE FROM drive_completions WHERE session='held-file-slot'`)
+	}()
+
+	checkBusy := func(label, sid string) {
+		t.Helper()
+		got := send(t, srv, "POST", "/api/drive/upload-sessions/"+sid+"/complete", "", user, "")
+		if got.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status %d, want 503 (%s)", label, got.Code, got.Body.String())
+		}
+		if ra := got.Header().Get("Retry-After"); ra != "5" {
+			t.Fatalf("%s: Retry-After = %q, want 5", label, ra)
+		}
+		if st := send(t, srv, "GET", "/api/drive/upload-sessions/"+sid, "", user, ""); st.Code != 200 {
+			t.Fatalf("%s: session lost (%d)", label, st.Code)
+		}
+	}
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute, WaitFor: func(context.Context, time.Duration, time.Duration) error { return drive.ErrBusy }})
+	checkBusy("queued-expired", s1)
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute, WaitFor: func(context.Context, time.Duration, time.Duration) error {
+		t.Error("queue-full must not wait")
+		return drive.ErrBusy
+	}})
+	checkBusy("queue-full", s2)
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 2, Wait: time.Minute, WaitFor: func(context.Context, time.Duration, time.Duration) error { return context.DeadlineExceeded }})
+	checkBusy("deadline-exceeded", s2)
+
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: 0})
+	checkBusy("lookup-timeout", s2)
+
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM drive_completions WHERE session='held-file-slot'`); err != nil {
+		t.Fatal(err)
+	}
+	d.SetAdmission(drive.DefaultAdmission)
+	for _, sid := range []string{s1, s2} {
+		if got := send(t, srv, "POST", "/api/drive/upload-sessions/"+sid+"/complete", "", user, ""); got.Code != 201 {
+			t.Fatalf("retry %s: %d %s", sid, got.Code, got.Body.String())
+		}
+	}
+}
+
+// Joined completion errors that carry both a recognized domain refusal and context.DeadlineExceeded
+// must preserve the domain status instead of turning into a retryable 503 ErrBusy.
+func TestCompletionErrPreservesDomainRefusals(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := setupTestServer(t)
+
+	driveCases := []struct {
+		name           string
+		err            error
+		wantStatus     int
+		wantRetryAfter string
+	}{
+		{"ErrDenied", drive.ErrDenied, http.StatusForbidden, ""},
+		{"ErrNotFound", drive.ErrNotFound, http.StatusNotFound, ""},
+		{"ErrPassword", drive.ErrPassword, http.StatusUnauthorized, ""},
+		{"ErrGone", drive.ErrGone, http.StatusGone, ""},
+		{"ErrInvalid", drive.ErrInvalid, http.StatusBadRequest, ""},
+		{"ErrEncrypted", drive.ErrEncrypted, http.StatusConflict, ""},
+		{"ErrConflict", drive.ErrConflict, http.StatusConflict, ""},
+		{"ErrQuota", drive.ErrQuota, http.StatusRequestEntityTooLarge, ""},
+		{"ErrTooLarge", drive.ErrTooLarge, http.StatusRequestEntityTooLarge, ""},
+		{"errChunkLimit", api.ErrChunkLimitForTest, http.StatusRequestEntityTooLarge, ""},
+		{"MaxBytesError", &http.MaxBytesError{Limit: 1}, http.StatusRequestEntityTooLarge, ""},
+		{"ErrPoolRefreshing", drive.ErrPoolRefreshing, http.StatusServiceUnavailable, "10"},
+	}
+	for _, tc := range driveCases {
+		for _, joined := range []error{
+			errors.Join(tc.err, context.DeadlineExceeded),
+			errors.Join(context.DeadlineExceeded, tc.err),
+		} {
+			w := httptest.NewRecorder()
+			api.DriveCompletionErrorForTest(srv, w, joined)
+			if w.Code != tc.wantStatus {
+				t.Errorf("drive %s (%v): status %d, want %d (%s)", tc.name, joined, w.Code, tc.wantStatus, w.Body.String())
+			}
+			if ra := w.Header().Get("Retry-After"); ra != tc.wantRetryAfter {
+				t.Errorf("drive %s (%v): Retry-After = %q, want %q", tc.name, joined, ra, tc.wantRetryAfter)
+			}
+		}
+	}
+
+	vaultCases := []struct {
+		name           string
+		err            error
+		wantStatus     int
+		wantRetryAfter string
+	}{
+		{"vault.ErrInvalid", vault.ErrInvalid, http.StatusBadRequest, ""},
+		{"drive.ErrInvalid", drive.ErrInvalid, http.StatusBadRequest, ""},
+		{"vault.ErrDenied", vault.ErrDenied, http.StatusForbidden, ""},
+		{"drive.ErrDenied", drive.ErrDenied, http.StatusForbidden, ""},
+		{"vault.ErrMissing", vault.ErrMissing, http.StatusNotFound, ""},
+		{"drive.ErrQuota", drive.ErrQuota, http.StatusRequestEntityTooLarge, ""},
+		{"vault.ErrRestored", vault.ErrRestored, http.StatusConflict, ""},
+		{"vault.ErrConflict", vault.ErrConflict, http.StatusConflict, ""},
+		{"drive.ErrConflict", drive.ErrConflict, http.StatusConflict, ""},
+		{"drive.ErrPoolRefreshing", drive.ErrPoolRefreshing, http.StatusServiceUnavailable, "10"},
+	}
+	for _, tc := range vaultCases {
+		for _, joined := range []error{
+			errors.Join(tc.err, context.DeadlineExceeded),
+			errors.Join(context.DeadlineExceeded, tc.err),
+		} {
+			w := httptest.NewRecorder()
+			api.VaultCompletionErrorForTest(srv, w, joined)
+			if w.Code != tc.wantStatus {
+				t.Errorf("vault %s (%v): status %d, want %d (%s)", tc.name, joined, w.Code, tc.wantStatus, w.Body.String())
+			}
+			if ra := w.Header().Get("Retry-After"); ra != tc.wantRetryAfter {
+				t.Errorf("vault %s (%v): Retry-After = %q, want %q", tc.name, joined, ra, tc.wantRetryAfter)
+			}
+		}
+	}
+
+	// Pure deadline errors with no domain refusal map to 503 with Retry-After: 5.
+	for _, err := range []error{context.DeadlineExceeded, fmt.Errorf("work budget: %w", context.DeadlineExceeded)} {
+		dw := httptest.NewRecorder()
+		api.DriveCompletionErrorForTest(srv, dw, err)
+		if dw.Code != http.StatusServiceUnavailable || dw.Header().Get("Retry-After") != "5" {
+			t.Errorf("drive deadline %v: %d Retry-After=%q, want 503 Retry-After=5", err, dw.Code, dw.Header().Get("Retry-After"))
+		}
+		vw := httptest.NewRecorder()
+		api.VaultCompletionErrorForTest(srv, vw, err)
+		if vw.Code != http.StatusServiceUnavailable || vw.Header().Get("Retry-After") != "5" {
+			t.Errorf("vault deadline %v: %d Retry-After=%q, want 503 Retry-After=5", err, vw.Code, vw.Header().Get("Retry-After"))
+		}
+	}
+
+	// Non-deadline unknown errors stay non-busy.
+	unknown := errors.New("storage failure")
+	dw := httptest.NewRecorder()
+	api.DriveCompletionErrorForTest(srv, dw, unknown)
+	if dw.Code != http.StatusInternalServerError || dw.Header().Get("Retry-After") != "" {
+		t.Errorf("drive unknown: %d Retry-After=%q, want 500 empty", dw.Code, dw.Header().Get("Retry-After"))
+	}
+	vw := httptest.NewRecorder()
+	api.VaultCompletionErrorForTest(srv, vw, unknown)
+	if vw.Code != http.StatusServiceUnavailable || vw.Header().Get("Retry-After") != "" {
+		t.Errorf("vault unknown: %d Retry-After=%q, want 503 empty", vw.Code, vw.Header().Get("Retry-After"))
 	}
 }

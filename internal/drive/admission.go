@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
 // Completion admission (Daybreak DB-H3). A completion re-reads and re-seals a whole file, so a
@@ -27,6 +28,8 @@ CREATE INDEX drive_completions_cell ON drive_completions(cell,lease);`
 type Admission struct {
 	Cell, Org, Queue int
 	Wait             time.Duration
+	// WaitFor, when non-nil, overrides the wait between admission polls.
+	WaitFor func(ctx context.Context, remaining, poll time.Duration) error
 }
 
 // DefaultAdmission is what Open sets.
@@ -51,6 +54,56 @@ var completionBudget = func(size int64) time.Duration {
 	return 2*time.Minute + time.Duration(size/minCompletionRate)*time.Second
 }
 
+// domainRefusals lists every drive and vault refusal that handlers and callers map directly,
+// so completion deadline mapping never replaces a real refusal with ErrBusy.
+var domainRefusals = [...]error{
+	ErrDenied,
+	ErrNotFound,
+	ErrPassword,
+	ErrGone,
+	ErrInvalid,
+	ErrEncrypted,
+	ErrConflict,
+	ErrQuota,
+	ErrBusy,
+	ErrPoolRefreshing,
+	ErrPeerOff,
+	ErrPeerGone,
+	vault.ErrDenied,
+	vault.ErrInvalid,
+	vault.ErrConflict,
+	vault.ErrMissing,
+	vault.ErrRestored,
+}
+
+// HasDomainRefusal reports whether err carries a recognized drive or vault refusal.
+func HasDomainRefusal(err error) bool {
+	for _, target := range domainRefusals {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// admissionLookup bounds pre-admission reads to the admission wait budget.
+func (s *Store) admissionLookup(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
+}
+
+// admissionLookupErr reports ErrBusy only when a pre-admission lookup failed from a deadline
+// or cancellation without a recognized domain refusal, so refusals racing Admission.Wait stay
+// intact.
+func admissionLookupErr(lookup context.Context, err error) error {
+	if err == nil || HasDomainRefusal(err) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (lookup != nil && lookup.Err() != nil && errors.Is(err, context.Canceled)) {
+		return ErrBusy
+	}
+	return err
+}
+
 // admit waits for session's lease while ctx lasts, up to Wait; every attempt ends by then too.
 // The first attempt ignores ctx's cancellation, so a free slot is taken even for a dropped
 // connection; later ones heed it. The returned context, which runs the work, ignores it (a
@@ -66,7 +119,7 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		lease, err = s.tryAdmit(bounded, org, session, budget)
 		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded) && waitCtx.Err() == nil
 		cancel()
-		if err != nil && (timedOut || time.Now().After(giveUp)) {
+		if err != nil && !HasDomainRefusal(err) && (timedOut || time.Now().After(giveUp)) {
 			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
 		}
 		if err != nil {
@@ -75,12 +128,12 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		if lease > 0 {
 			break
 		}
-		select {
-		case <-waitCtx.Done():
-			return nil, nil, waitCtx.Err()
-		case <-time.After(time.Until(giveUp)):
+		remaining := time.Until(giveUp)
+		if remaining <= 0 {
 			return nil, nil, ErrBusy
-		case <-time.After(admitPoll/2 + rand.N(admitPoll)):
+		}
+		if err := s.waitAdmission(waitCtx, remaining, admitPoll/2+rand.N(admitPoll)); err != nil {
+			return nil, nil, err
 		}
 	}
 	work, cancel := context.WithTimeout(ctx, budget)
@@ -90,6 +143,23 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		defer stop()
 		_, _ = s.db.ExecContext(cleanup, `DELETE FROM drive_completions WHERE session=? AND lease=?`, session, lease)
 	}, nil
+}
+
+func (s *Store) waitAdmission(ctx context.Context, remaining, poll time.Duration) error {
+	if s.admission.WaitFor != nil {
+		return s.admission.WaitFor(ctx, remaining, poll)
+	}
+	timer := time.NewTimer(min(remaining, poll))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		if remaining <= poll {
+			return ErrBusy
+		}
+		return nil
+	}
 }
 
 func completionCleanup(ctx context.Context) (context.Context, context.CancelFunc) {

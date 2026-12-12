@@ -146,3 +146,16 @@ func SetWitnessTimeoutForTest(d time.Duration) func() {
 // SetHostedPlaintextForTest lets a multi-tenant test reach the plaintext routes hosted
 // refuses (hosted_plaintext.go), to exercise the storage paths they share with vaults.
 func SetHostedPlaintextForTest(s *Server, on bool) { s.plaintextForTest.Store(on) }
+
+// DriveCompletionErrorForTest writes a drive completion error through completionErr + driveError.
+func DriveCompletionErrorForTest(s *Server, w http.ResponseWriter, err error) {
+	s.driveError(w, completionErr(err))
+}
+
+// VaultCompletionErrorForTest writes a vault completion error through completionErr + vaultError.
+func VaultCompletionErrorForTest(s *Server, w http.ResponseWriter, err error) {
+	s.vaultError(w, completionErr(err))
+}
+
+// ErrChunkLimitForTest exposes errChunkLimit for completion error mapping tests.
+var ErrChunkLimitForTest = errChunkLimit

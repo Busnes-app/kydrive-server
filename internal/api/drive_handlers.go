@@ -163,6 +163,18 @@ func completionsBusy(w http.ResponseWriter) string {
 	return "Server busy completing uploads; retry"
 }
 
+// completionErr maps a completion deadline expiry to drive.ErrBusy only when no recognized
+// domain refusal is present, so joined cleanup deadlines never hide a real refusal behind 503.
+func completionErr(err error) error {
+	if err == nil || drive.HasDomainRefusal(err) || errors.Is(err, errChunkLimit) || errors.As(err, new(*http.MaxBytesError)) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return drive.ErrBusy
+	}
+	return err
+}
+
 func decodeDrive(r *http.Request, out any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
