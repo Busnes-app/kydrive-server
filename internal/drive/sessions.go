@@ -98,7 +98,8 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 	}
 	revokedAt := at.UTC().Unix()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND (
-		(session_hash<>'' AND EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_device_codes.session_hash)) OR
+		session_hash='' OR
+		EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_device_codes.session_hash) OR
 		(sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=drive_device_codes.sso_sid)) OR
 		EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+` WHERE u.id=drive_device_codes.user_id AND u.org_id=drive_device_codes.org_id AND `+s.codeBeforeSubjectCutoff("drive_device_codes", "f")+`)
 	)`, VaultBrowserPlatform); err != nil {

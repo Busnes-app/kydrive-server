@@ -104,6 +104,9 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 		login, _ := ctx.Value(loginKey{}).(Login)
 		ssoSID = login.SSOSID
 		sessionHash = login.TokenHash
+		if sessionHash == "" {
+			return "", ErrDenied
+		}
 		if !login.At.IsZero() {
 			loginAt = login.At.Unix()
 		}
@@ -273,11 +276,15 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		if platform == "" {
 			name, platform = phoneName, phonePlatform
 		}
-		if platform == VaultBrowserPlatform && sessionHash != "" {
+		if platform == VaultBrowserPlatform {
+			if sessionHash == "" {
+				denied = true
+				return nil
+			}
 			var live, fenced int
 			if err := tx.QueryRowContext(ctx, `SELECT
  (SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)),
- (SELECT COUNT(*) FROM session_logouts WHERE token_hash=? AND expires_at>?)`, sessionHash, nowT, nowT, sessionHash, nowT).Scan(&live, &fenced); err != nil {
+ (SELECT COUNT(*) FROM session_logouts WHERE token_hash=?)`, sessionHash, nowT, nowT, sessionHash).Scan(&live, &fenced); err != nil {
 				return err
 			}
 			if live == 0 || fenced > 0 {
@@ -321,24 +328,26 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 	// always revokes the browser device.
 	if redeemedPlatform == VaultBrowserPlatform {
 		nowT := s.nowTime().UTC()
-		if redeemedSessionHash != "" {
-			var live, fenced int
-			if serr := s.db.QueryRowContext(ctx, `SELECT
+		if redeemedSessionHash == "" {
+			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
+			return "", "", ErrDenied
+		}
+		var live, fenced int
+		if serr := s.db.QueryRowContext(ctx, `SELECT
  (SELECT COUNT(1) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)),
  (SELECT COUNT(1) FROM session_logouts WHERE token_hash=?)`, redeemedSessionHash, nowT, nowT, redeemedSessionHash).Scan(&live, &fenced); serr != nil || live == 0 || fenced > 0 {
-				_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
-				return "", "", ErrDenied
-			}
+			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
+			return "", "", ErrDenied
 		}
 		loginTime := nowT
 		if loginAt > 0 {
 			loginTime = time.Unix(loginAt, 0).UTC()
 		}
-		var fenced int
+		var ssoFenced int
 		if ferr := s.db.QueryRowContext(ctx, `SELECT
  (SELECT COUNT(1) FROM sso_logouts WHERE sid=? AND sid<>'') +
  (SELECT COUNT(1) FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+`
-  WHERE u.id=? AND f.cutoff>?)`, ssoSID, user, loginTime).Scan(&fenced); ferr != nil || fenced > 0 {
+  WHERE u.id=? AND f.cutoff>?)`, ssoSID, user, loginTime).Scan(&ssoFenced); ferr != nil || ssoFenced > 0 {
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
 			return "", "", ErrDenied
 		}
@@ -370,12 +379,14 @@ func (s *Store) codeBeforeSubjectCutoff(code, f string) string {
 	return `(` + code + `.login_at=0 OR julianday(` + code + `.login_at,'unixepoch')<` + cutoff + `)`
 }
 
-// vaultBrowserFencedSQL reports whether a vault-browser drive_devices row matches any durable
-// session, SSO sid, or SSO subject logout fence. Fences keep rejecting until pruning reconciles
-// and removes them, so an interrupted logout never revives a stranded device.
+// vaultBrowserFencedSQL reports whether a vault-browser drive_devices row lacks a session binding
+// or matches any durable session, SSO sid, or SSO subject logout fence. Unbound and fenced rows
+// stay rejected until pruning reconciles and removes them, so an interrupted logout never revives
+// a stranded device.
 func (s *Store) vaultBrowserFencedSQL(dev string) (string, []any) {
 	return `(` + dev + `.platform=? AND (` +
-			`(` + dev + `.session_hash<>'' AND EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=` + dev + `.session_hash)) OR ` +
+			dev + `.session_hash='' OR ` +
+			`EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=` + dev + `.session_hash) OR ` +
 			`(` + dev + `.sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=` + dev + `.sso_sid)) OR ` +
 			`EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON ` + ssoSubjectUserMatch + ` WHERE u.id=` + dev + `.user_id AND u.org_id=` + dev + `.org_id AND ` + s.deviceBeforeSubjectCutoff(dev, "f") + `)` +
 			`))`,

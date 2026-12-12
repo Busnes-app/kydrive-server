@@ -12,7 +12,8 @@ Interface and behaviour changes, newest first.
     export-only sessions keep their 1 h absolute cap).
   - `vault-browser` `kyd_` devices are capped at 8 h sliding idle / 24 h absolute (never past the
     approving SSO session's hard cap) and bound to their approving session and SSO `sid`/`iat`
-    (drive schema 50), so web sign-out and KyIdentity back-channel logout (`sid` or `sub`) revoke
+    (drive schema 50, which revokes pre-upgrade unbound `vault-browser` devices and deletes unbound
+    pending codes), so web sign-out and KyIdentity back-channel logout (`sid` or `sub`) revoke
     them and delete pending codes, with post-commit fence checks closing read-committed races.
   - Native `kyd_` devices (`windows`/`macos`/`linux`/`android`/`ios`) are capped at 14 d sliding
     idle / 30 d absolute.
