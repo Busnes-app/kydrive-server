@@ -101,7 +101,7 @@ func (s *Server) driveCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	f, err := s.store.Drive().CompleteUpload(r.Context(), s.stagingRoot(), s.blobRoot(), s.driveUser(r).ID, r.PathValue("sid"))
 	if err != nil {
-		s.driveError(w, err)
+		s.driveError(w, completionErr(err))
 		return
 	}
 	s.writeJSON(w, 201, f)
