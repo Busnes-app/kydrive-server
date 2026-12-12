@@ -107,6 +107,9 @@ type SessionStore interface {
 	// CreateSession refuses when the password or the MFA state changed since the caller checked them.
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string, mfaEnabled bool) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
+	// TouchSession advances a live sliding session's activity and idle expiry without extending
+	// an existing hard_expires_at. ErrNotFound when the session is gone or already expired.
+	TouchSession(ctx context.Context, tokenHash string, activeAt, expiresAt, hardExpiresAt time.Time) error
 	// StepUp records at as the session's general step-up, or, for a non-empty action, its step-up
 	// for that action alone (replacing any unspent one); ErrNotFound when the session is gone.
 	StepUp(ctx context.Context, tokenHash string, at time.Time, action string) error

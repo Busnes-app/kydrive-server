@@ -21,14 +21,17 @@ import (
 
 // SQLStore implements Store on top of database/sql.
 type SQLStore struct {
-	db       *sql.DB
-	drive    *drive.Store
-	driver   string
-	users    *userStore
-	sessions *sessionStore
-	groups   *groupStore
-	audit    *auditStore
-	settings *settingsStore
+	db                    *sql.DB
+	drive                 *drive.Store
+	driver                string
+	now                   func() time.Time
+	afterEndSessionDelete func()
+	afterSSOLogoutFence   func()
+	users                 *userStore
+	sessions              *sessionStore
+	groups                *groupStore
+	audit                 *auditStore
+	settings              *settingsStore
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -46,6 +49,7 @@ func newSQLStore(ctx context.Context, db *sql.DB, driver string, key []byte, ten
 	s := &SQLStore{
 		db:     db,
 		driver: driver,
+		now:    time.Now,
 	}
 
 	s.users = &userStore{store: s}
@@ -71,6 +75,29 @@ func (s *SQLStore) Settings() SettingsStore { return s.settings }
 func (s *SQLStore) Driver() string                 { return s.driver }
 func (s *SQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 func (s *SQLStore) Close() error                   { return s.db.Close() }
+
+// SetClock replaces the store's and drive store's clock (nil restores time.Now). For tests.
+func (s *SQLStore) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+	if s.drive != nil {
+		s.drive.SetClock(now)
+	}
+}
+
+// SetAfterEndSessionDeleteHook installs a callback invoked in EndSession after the fence and
+// session deletion commit and before bound vault-browser revocation runs. For tests.
+func (s *SQLStore) SetAfterEndSessionDeleteHook(fn func()) {
+	s.afterEndSessionDelete = fn
+}
+
+// SetAfterSSOLogoutFenceHook installs a callback invoked in EndSSOSession and EndSSOSubject
+// after the durable SSO logout fence commits and before session/device revocation runs. For tests.
+func (s *SQLStore) SetAfterSSOLogoutFenceHook(fn func()) {
+	s.afterSSOLogoutFence = fn
+}
 
 // ResetAfterRestore ends restored access grants and turns scheduled deposits off in one
 // transaction. Passwords, MFA secrets,
@@ -876,11 +903,17 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if enabled != mfaEnabled {
 			return ErrNotFound
 		}
-		var stepUp any
+		var stepUp, hardExp, lastActive any
 		if !sess.StepUpAt.IsZero() {
-			stepUp = sess.StepUpAt
+			stepUp = sess.StepUpAt.UTC()
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, sess.SSOSID, stepUp, sess.ExportOnly)
+		if !sess.HardExpiresAt.IsZero() {
+			hardExp = sess.HardExpiresAt.UTC()
+		}
+		if !sess.LastActiveAt.IsZero() {
+			lastActive = sess.LastActiveAt.UTC()
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only, hard_expires_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt.UTC(), sess.ExpiresAt, sess.SSOSID, stepUp, sess.ExportOnly, hardExp, lastActive)
 		return err
 	})
 	if err != nil {
@@ -889,12 +922,10 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 	// Check the fences only after the session committed: EndSSOSession and EndSSOSubject
 	// commit their fence before deleting, so under read committed one of the two always
 	// sees the other.
-	now := time.Now().UTC()
-	var fenced int
-	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT
- (SELECT COUNT(1) FROM sso_logouts WHERE sid = ? AND sid <> '' AND expires_at > ?) +
- (SELECT COUNT(1) FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUser+`
-  WHERE u.id = ? AND f.cutoff > ? AND f.expires_at > ?)`), sess.SSOSID, now, sess.UserID, sess.CreatedAt.UTC(), now).Scan(&fenced); err != nil || fenced > 0 {
+	var live bool
+	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT EXISTS (
+		SELECT 1 FROM sessions WHERE token_hash = ? AND NOT `+drive.SessionFencedSQL+`
+	)`), sess.TokenHash).Scan(&live); err != nil || !live {
 		_ = s.DeleteSession(ctx, sess.TokenHash)
 		if err != nil {
 			return err
@@ -913,21 +944,35 @@ const SSOLogoutFence = 10 * time.Minute
 const ssoSubjectUser = `u.sso_subject = f.subject AND (u.sso_provider = f.provider OR (f.provider = 'kysignon' AND u.sso_provider = 'scim'))`
 
 func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (int, error) {
-	now := time.Now().UTC()
-	if _, err := s.store.db.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logouts WHERE expires_at <= ?`), now); err != nil {
+	now := s.store.now().UTC()
+	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.store.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logouts WHERE expires_at <= ?`), now); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, org_id, expires_at) VALUES (?, ?, ?)
+ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid, org, fenceUntil.UTC())
+		return err
+	}); err != nil {
 		return 0, err
 	}
-	if _, err := s.store.db.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, expires_at) VALUES (?, ?) ON CONFLICT (sid) DO UPDATE SET expires_at = excluded.expires_at`), sid, fenceUntil.UTC()); err != nil {
-		return 0, err
+	if hook := s.store.afterSSOLogoutFence; hook != nil {
+		hook()
 	}
 	if org == "" {
-		return 0, s.deleteSessions(ctx, token, `sso_sid = ?`, sid)
+		return 0, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
+			return s.store.drive.RevokeSSOSIDVaultBrowsers(ctx, tx, sid, "")
+		}, `sso_sid = ?`, sid)
 	}
 	var other int
 	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.sso_sid = ? AND u.org_id <> ?`), sid, org).Scan(&other); err != nil {
 		return 0, err
 	}
-	return other, s.deleteSessions(ctx, token, `sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, sid, org)
+	return other, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
+		return s.store.drive.RevokeSSOSIDVaultBrowsers(ctx, tx, sid, org)
+	}, `sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, sid, org)
 }
 
 // spendLogoutToken records token's jti until it expires, or answers ErrLogoutTokenSpent.
@@ -935,7 +980,7 @@ func (s *sessionStore) spendLogoutToken(ctx context.Context, tx *sql.Tx, token L
 	if token.JTI == "" {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logout_tokens WHERE expires_at <= ?`), time.Now().UTC()); err != nil {
+	if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logout_tokens WHERE expires_at <= ?`), s.store.now().UTC()); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logout_tokens (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING`), token.JTI, token.Expires.UTC())
@@ -952,31 +997,47 @@ func (s *sessionStore) spendLogoutToken(ctx context.Context, tx *sql.Tx, token L
 // fenceUntil. Callers commit it before deleting sessions; see CreateSession.
 
 func (s *SQLStore) fenceSSOSubject(ctx context.Context, provider, subject string, cutoff, fenceUntil time.Time) error {
-	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM sso_subject_logouts WHERE expires_at <= ?`), time.Now().UTC()); err != nil {
-		return err
-	}
-	// Keyed by subject, not user, so it also fences a first login that is still provisioning.
-	_, err := s.db.ExecContext(ctx, s.rebind(`INSERT INTO sso_subject_logouts (provider, subject, cutoff, expires_at) VALUES (?, ?, ?, ?)
+	now := s.now().UTC()
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM sso_subject_logouts WHERE expires_at <= ?`), now); err != nil {
+			return err
+		}
+		// Keyed by subject, not user, so it also fences a first login that is still provisioning.
+		_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO sso_subject_logouts (provider, subject, cutoff, expires_at) VALUES (?, ?, ?, ?)
 ON CONFLICT (provider, subject) DO UPDATE SET cutoff = excluded.cutoff, expires_at = excluded.expires_at WHERE sso_subject_logouts.cutoff < excluded.cutoff`), provider, subject, cutoff.UTC(), fenceUntil.UTC())
-	return err
+		return err
+	})
 }
 
 func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject string, cutoff, fenceUntil time.Time, token LogoutToken) error {
 	if err := s.store.fenceSSOSubject(ctx, provider, subject, cutoff, fenceUntil); err != nil {
 		return err
 	}
+	if hook := s.store.afterSSOLogoutFence; hook != nil {
+		hook()
+	}
 	subjectUsers := `SELECT u.id FROM users u, sso_subject_logouts f WHERE f.provider = ? AND f.subject = ? AND ` + ssoSubjectUser
-	return s.deleteSessions(ctx, token, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
+	return s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
+		return s.store.drive.RevokeSSOSubjectVaultBrowsers(ctx, tx, provider, subject, cutoff)
+	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-// deleteSessions spends token and deletes the sessions matching where, in one transaction.
-func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, where string, args ...any) error {
+// deleteSessions spends token, deletes the sessions matching where, and runs extra in one transaction.
+func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, extra func(*sql.Tx) error, where string, args ...any) error {
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...)
-		return err
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...); err != nil {
+			return err
+		}
+		if extra != nil {
+			return extra(tx)
+		}
+		return nil
 	})
 }
 
@@ -1046,39 +1107,62 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, step_up_action, bound_step_up_at, export_only
-FROM sessions WHERE token_hash = ?
-`)
+SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, step_up_action, bound_step_up_at, export_only, hard_expires_at, last_active_at
+FROM sessions WHERE token_hash = ? AND NOT ` + drive.SessionFencedSQL)
 	var sess Session
-	var stepUp, bound sql.NullTime
+	var stepUp, bound, hardExp, lastActive sql.NullTime
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &sess.SSOSID, &stepUp, &sess.StepUpAction, &bound, &sess.ExportOnly,
+		&hardExp, &lastActive,
 	)
 	sess.StepUpAt, sess.BoundStepUpAt = stepUp.Time, bound.Time
+	sess.HardExpiresAt = hardExp.Time
+	sess.LastActiveAt = lastActive.Time
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	if time.Now().UTC().After(sess.ExpiresAt) {
+	now := s.store.now().UTC()
+	if !now.Before(sess.ExpiresAt) || (!sess.HardExpiresAt.IsZero() && !now.Before(sess.HardExpiresAt)) {
 		// The hourly sweep removes a row this delete misses.
 		return nil, errors.Join(ErrSessionExpired, s.DeleteSession(ctx, tokenHash))
 	}
 	return &sess, nil
 }
 
+func (s *sessionStore) TouchSession(ctx context.Context, tokenHash string, activeAt, expiresAt, hardExpiresAt time.Time) error {
+	now := s.store.now().UTC()
+	var hard any
+	if !hardExpiresAt.IsZero() {
+		hard = hardExpiresAt.UTC()
+	}
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`
+UPDATE sessions
+SET last_active_at = ?, expires_at = ?, hard_expires_at = COALESCE(hard_expires_at, ?)
+WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR (hard_expires_at > ? AND ? <= hard_expires_at))
+`), activeAt.UTC(), expiresAt.UTC(), hard, tokenHash, now, now, expiresAt.UTC())
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(ErrNotFound, err)
+	}
+	return nil
+}
+
 func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Time, action string) error {
 	// Truncate to microseconds (PostgreSQL TIMESTAMPTZ resolution) and strip any monotonic
 	// clock reading so SQLite's string comparison matches SpendStepUp's cutoff exactly.
 	stamp := at.UTC().Truncate(time.Microsecond)
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	query := s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ?`)
-	args := []any{stamp, tokenHash, now}
+	now := s.store.now().UTC().Truncate(time.Microsecond)
+	query := s.store.rebind(`UPDATE sessions SET step_up_at = ? WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`)
+	args := []any{stamp, tokenHash, now, now}
 	if action != "" {
-		query = s.store.rebind(`UPDATE sessions SET bound_step_up_at = ?, step_up_action = ? WHERE token_hash = ? AND expires_at > ?`)
-		args = []any{stamp, action, tokenHash, now}
+		query = s.store.rebind(`UPDATE sessions SET bound_step_up_at = ?, step_up_action = ? WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`)
+		args = []any{stamp, action, tokenHash, now, now}
 	}
 	res, err := s.store.db.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -1092,8 +1176,8 @@ func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Tim
 
 func (s *sessionStore) SpendStepUp(ctx context.Context, tokenHash, action string, since time.Time) (bool, error) {
 	cutoff := since.UTC().Truncate(time.Microsecond)
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET bound_step_up_at = NULL, step_up_action = '' WHERE token_hash = ? AND step_up_action = ? AND step_up_action <> '' AND bound_step_up_at >= ? AND expires_at > ?`), tokenHash, action, cutoff, now)
+	now := s.store.now().UTC().Truncate(time.Microsecond)
+	res, err := s.store.db.ExecContext(ctx, s.store.rebind(`UPDATE sessions SET bound_step_up_at = NULL, step_up_action = '' WHERE token_hash = ? AND step_up_action = ? AND step_up_action <> '' AND bound_step_up_at >= ? AND expires_at > ? AND (hard_expires_at IS NULL OR hard_expires_at > ?)`), tokenHash, action, cutoff, now, now)
 	if err != nil {
 		return false, err
 	}
@@ -1172,9 +1256,36 @@ func (s *sessionStore) DeleteSession(ctx context.Context, tokenHash string) erro
 	return err
 }
 
-// EndSession is sign-out: it deletes the session.
+// EndSession is sign-out: it persists a session_logouts fence and deletes the session in one
+// transaction first, so bound vault-browser devices are rejected immediately even during a
+// concurrent request or if the follow-up device revocation is interrupted or cancelled.
 func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
-	return s.DeleteSession(ctx, tokenHash)
+	now := s.store.now().UTC()
+	fenceTTL := 91 * 24 * time.Hour
+	if s.store.drive != nil && s.store.drive.Multi() {
+		fenceTTL = drive.HostedVaultBrowserHard + time.Hour
+	}
+	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.store.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_logouts WHERE expires_at <= ?`), now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO session_logouts (token_hash, expires_at) VALUES (?, ?) ON CONFLICT (token_hash) DO UPDATE SET expires_at = excluded.expires_at`), tokenHash, now.Add(fenceTTL)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE token_hash = ?"), tokenHash)
+		return err
+	}); err != nil {
+		return err
+	}
+	if hook := s.store.afterEndSessionDelete; hook != nil {
+		hook()
+	}
+	return s.store.inTx(ctx, func(tx *sql.Tx) error {
+		return s.store.drive.RevokeSessionVaultBrowsers(ctx, tx, tokenHash)
+	})
 }
 
 func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) error {
@@ -1183,8 +1294,9 @@ func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) er
 }
 
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
-	q := s.store.rebind("DELETE FROM sessions WHERE expires_at < ?")
-	_, err := s.store.db.ExecContext(ctx, q, time.Now().UTC())
+	now := s.store.now().UTC()
+	q := s.store.rebind("DELETE FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)")
+	_, err := s.store.db.ExecContext(ctx, q, now, now)
 	return err
 }
 

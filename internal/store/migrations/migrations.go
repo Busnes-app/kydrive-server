@@ -373,6 +373,40 @@ ALTER TABLE sessions ADD COLUMN bound_step_up_at DATETIME;`,
 		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS step_up_action TEXT NOT NULL DEFAULT '';
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bound_step_up_at TIMESTAMPTZ;`,
 	},
+	{
+		// Hosted multi-tenant session ceilings: sliding idle activity, absolute hard expiry,
+		// and session_logouts fence so sign-out blocks bound vault-browser devices before
+		// session deletion and survives interrupted/cancelled device revocation.
+		// Scope SID fences to the logout's org. Existing fences have no recorded
+		// org and retain their original unscoped meaning until pruned.
+		Version: 19,
+		Name:    "session_idle_and_hard_expiry",
+		SQLite: `ALTER TABLE sessions ADD COLUMN hard_expires_at DATETIME;
+ALTER TABLE sessions ADD COLUMN last_active_at DATETIME;
+CREATE TABLE session_logouts (
+    token_hash TEXT PRIMARY KEY,
+    expires_at DATETIME NOT NULL
+);
+CREATE INDEX idx_session_logouts_expires ON session_logouts(expires_at);
+CREATE TABLE scoped_sso_logouts (
+    sid TEXT NOT NULL,
+    expires_at DATETIME NOT NULL,
+    org_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (sid, org_id)
+);
+INSERT INTO scoped_sso_logouts (sid, expires_at) SELECT sid, expires_at FROM sso_logouts;
+DROP TABLE sso_logouts;
+ALTER TABLE scoped_sso_logouts RENAME TO sso_logouts;`,
+		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS hard_expires_at TIMESTAMPTZ;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS session_logouts (
+    token_hash TEXT PRIMARY KEY,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_logouts_expires ON session_logouts(expires_at);
+ALTER TABLE sso_logouts ADD COLUMN org_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sso_logouts DROP CONSTRAINT sso_logouts_pkey, ADD PRIMARY KEY (sid, org_id);`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

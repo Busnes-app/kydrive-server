@@ -24,13 +24,13 @@ var (
 		"CopyFile", "CreateGuestLink", "CreatePublicLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace",
 		"DeletedWorkspaces", "Devices", "PendingWipes", "EnsurePersonalWorkspace", "Events", "File", "Files", "FolderChildren", "FolderPath",
 		"Folders", "Grant", "Grants", "GuestLinks", "Lookup", "MoveFile", "MoveFolder",
-		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RestoreVersion", "RestoreWorkspace",
-		"RevokeDevice", "WipeRevokedDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
+		"People", "PurgeFile", "PurgeFolder", "PurgeVersion", "Quota", "RenameWorkspace", "RenewServiceToken", "RestoreVersion", "RestoreWorkspace",
+		"RevokeDevice", "WipeRevokedDevice", "RevokeLink", "RevokeServiceToken", "ServiceTokens", "SetEditorsShare", "SetFolderTrash", "SetFolderTrashSince", "SetPeerSetting", "SetRetention", "SetTrash", "Share",
 		"SharedWithMe", "Shares", "Snapshot", "Unshare", "Versions", "Workspaces"}
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
 	peerUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetVaultMeter",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter",
 		// Vault routes require a signed device, which a KyPost peer never holds.
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "ReplayVault",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
@@ -44,7 +44,7 @@ var (
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
 		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
-		"PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
+		"PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeSSOSIDVaultBrowsers", "RevokeSSOSubjectVaultBrowsers", "RevokeSessionVaultBrowsers", "RevokeUserCredentials", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 	}
 )
 
@@ -139,6 +139,10 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc, err := d.CreateServiceToken(ctx, "worker", e.shared, "Robot", "reader", "svc-peer-access-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcRenew, err := d.CreateServiceToken(ctx, "worker", e.shared, "Robot Renew", "reader", "svc-peer-renew-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +291,12 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 		"PendingWipes":       func(c context.Context) error { _, err := d.PendingWipes(c, "worker"); return err },
 		"RevokeLink":         func(c context.Context) error { return d.RevokeLink(c, "worker", guestLink.ID) },
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },
-		"SetEditorsShare":    func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },
+		"ServiceTokens":      func(c context.Context) error { _, err := d.ServiceTokens(c, "worker", e.shared); return err },
+		"RenewServiceToken": func(c context.Context) error {
+			_, err := d.RenewServiceToken(c, "worker", svcRenew, name("svc-peer-renewed"))
+			return err
+		},
+		"SetEditorsShare": func(c context.Context) error { return d.SetEditorsShare(c, "worker", e.shared, true) },
 		"SetFolderTrash": func(c context.Context) error {
 			x, err := d.AddFolder(ctx, "worker", e.home, e.attachments, name("t"))
 			if err != nil {

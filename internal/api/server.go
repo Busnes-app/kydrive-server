@@ -596,6 +596,10 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 			}
 			id, access, err := s.store.Drive().ServiceToken(r.Context(), token)
 			if err != nil {
+				if errors.Is(err, drive.ErrTokenExpired) {
+					s.writeJSON(w, 401, map[string]string{"error": "Service token expired; renew it in Workspace settings", "code": "service_token_expired"})
+					return
+				}
 				s.writeError(w, 401, "Invalid service credential")
 				return
 			}
@@ -625,7 +629,7 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 		if !s.allowInstallerActor(w, r, user) {
 			return
 		}
-		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt})
+		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, HardExpiresAt: sess.HardExpiresAt})
 		ctx = context.WithValue(ctx, sessionKey{}, sess)
 		h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 	}

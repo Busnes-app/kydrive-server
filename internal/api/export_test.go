@@ -77,9 +77,31 @@ func RegisterDetachedForTest(s *Server) func() {
 	return s.detached.done
 }
 
-// SetClockForTest replaces the server's clock (step-up, rate-limit windows), so a
-// test can age a token or hold a window still. Test-only.
-func SetClockForTest(s *Server, now func() time.Time) { s.now = now }
+// SetClockForTest replaces the server's, session manager's, and store's clock (step-up,
+// rate-limit windows, session and device lifetimes), so a test can age a token deterministically.
+func SetClockForTest(s *Server, now func() time.Time) {
+	s.now = now
+	s.sessions.SetClock(now)
+	if sqlSt, ok := s.store.(*store.SQLStore); ok {
+		sqlSt.SetClock(now)
+	}
+}
+
+// SetAfterEndSessionDeleteForTest installs a hook run in EndSession right after the logout fence
+// and session deletion commit and before bound vault-browser revocation executes. Test-only.
+func SetAfterEndSessionDeleteForTest(s *Server, fn func()) {
+	if sqlSt, ok := s.store.(*store.SQLStore); ok {
+		sqlSt.SetAfterEndSessionDeleteHook(fn)
+	}
+}
+
+// SetAfterSSOLogoutFenceForTest installs a hook run in EndSSOSession/EndSSOSubject right after
+// the durable SSO logout fence commits and before session/device revocation executes. Test-only.
+func SetAfterSSOLogoutFenceForTest(s *Server, fn func()) {
+	if sqlSt, ok := s.store.(*store.SQLStore); ok {
+		sqlSt.SetAfterSSOLogoutFenceHook(fn)
+	}
+}
 
 // OfficeBudgetForTest is the shared office budget per per-IP limit.
 const OfficeBudgetForTest = officeBudget

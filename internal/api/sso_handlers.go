@@ -442,7 +442,7 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	// delivery and changes nothing, and a failed revocation leaves it for the retry.
 	token := store.LogoutToken{JTI: claims.JTI, Expires: claims.Expires}
 	rec := &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", IPAddress: s.requestIP(r)}
-	fenceUntil := time.Now().Add(store.SSOLogoutFence)
+	fenceUntil := s.now().Add(store.SSOLogoutFence)
 	if claims.SessionID != "" {
 		org := ""
 		if s.multi() {

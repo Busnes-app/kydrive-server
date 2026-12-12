@@ -155,7 +155,29 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultWitnessRestoredSchema,
 	// The recovery identity's keyring envelope (vault_recovery.go).
 	vaultRecoveryEnvelopeSchema,
+	// Hosted session & device lifetime ceilings, vault-browser SSO binding, and 90d service token cap.
+	deviceSessionLifetimeSchema,
 }
+
+// deviceSessionLifetimeSchema is drive schema 50: binds vault-browser device codes and devices to
+// their approving SSO login/session for logout enforcement, invalidates pre-upgrade unbound
+// vault-browser devices and pending codes, and enforces hard expiry caps on hosted devices and
+// service tokens.
+const deviceSessionLifetimeSchema = `
+ALTER TABLE drive_device_codes ADD COLUMN sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_device_codes ADD COLUMN login_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_device_codes ADD COLUMN session_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_device_codes ADD COLUMN hard_expires_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_devices ADD COLUMN sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_devices ADD COLUMN login_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_devices ADD COLUMN session_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_devices ADD COLUMN hard_expires_at BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX drive_devices_sids ON drive_devices(sso_sid) WHERE revoked_at=0 AND sso_sid!='';
+CREATE INDEX drive_devices_session ON drive_devices(session_hash) WHERE revoked_at=0 AND session_hash!='';
+UPDATE drive_service_tokens SET expires=unixepoch()+7776000 WHERE revoked=false AND (expires<=0 OR expires>unixepoch()+7776000);
+DELETE FROM drive_device_codes WHERE platform='vault-browser' AND session_hash='';
+UPDATE drive_devices SET revoked_at=unixepoch(),wipe=0 WHERE platform='vault-browser' AND revoked_at=0 AND session_hash='';
+`
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),
 // multi-tenant only. Opaque IDs, never deleted, so an erased person is never provisioned again.

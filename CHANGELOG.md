@@ -4,6 +4,26 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted session and device lifetime ceilings, `vault-browser` SSO logout binding, and service token renewal.**
+  KyIdentity back-channel logout takes effect for matching browser sessions as soon as
+  KyDrive records the logout. Session IDs are scoped to the verified organization.
+  Migration 19 changes the SID fence key, so upgrade all replicas together.
+  In hosted multi-tenant mode (`KYDRIVE_TENANCY=multi`; single-tenant/self-hosted installs keep
+  existing lifetimes unchanged):
+  - Web `ky_session` cookies are capped at 24 h absolute / 8 h sliding idle (5-minute touch
+    granularity, migration 19 `sessions.hard_expires_at` / `last_active_at`, cookie `Expires` ≤ 24 h;
+    export-only sessions keep their 1 h absolute cap).
+  - `vault-browser` `kyd_` devices are capped at 8 h sliding idle / 24 h absolute (never past the
+    approving SSO session's hard cap) and bound to their approving session and SSO `sid`/`iat`
+    (drive schema 50, which revokes pre-upgrade unbound `vault-browser` devices and deletes unbound
+    pending codes), so web sign-out and KyIdentity back-channel logout (`sid` or `sub`) revoke
+    them and delete pending codes, with post-commit fence checks closing read-committed races.
+  - Native `kyd_` devices (`windows`/`macos`/`linux`/`android`/`ios`) are capped at 14 d sliding
+    idle / 30 d absolute.
+  - Workspace service tokens stay capped at 90 d absolute (drive schema 50 clamps any out-of-range
+    unrevoked rows), return a visible 401 `service_token_expired` reason when expired, and gain
+    listing (`GET /api/drive/workspaces/{id}/tokens`), step-up-gated renewal/rotation
+    (`POST /api/drive/tokens/{id}/renew`), and a Workspace settings panel showing expiry and Renew/Revoke.
 - **A wipe and a device approval each take a step-up of their own, used once; a revoke never
   waits for one.** `DELETE /api/devices/{id}` always revokes. If the revoke should wipe (`wipe=true`,
   or the policy default or lock) and the session holds no step-up for that device, the device is

@@ -46,6 +46,12 @@ func TestEndSSOSessionStaysInItsOrg(t *testing.T) {
 	if _, err := st.Sessions().GetSession(ctx, "in-b"); err != nil {
 		t.Error("another org's session was ended:", err)
 	}
+	if err := st.Drive().PruneDevices(ctx, time.Now().Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Sessions().GetSession(ctx, "in-b"); err != nil {
+		t.Error("pruning ended another org's session:", err)
+	}
 	// Unscoped (single-tenant), the sid ends everywhere.
 	if other, err := st.Sessions().EndSSOSession(ctx, "shared-sid", "", time.Now().Add(time.Minute), store.LogoutToken{}); err != nil || other != 0 {
 		t.Fatalf("unscoped: other=%d err=%v", other, err)
@@ -56,7 +62,7 @@ func TestEndSSOSessionStaysInItsOrg(t *testing.T) {
 }
 
 // A logout token is spent in the transaction that revokes: a revocation that fails leaves
-// it unspent, so the retry ends the browser session, and only then is it spent.
+// it unspent for retry. The committed fence already denies the browser session.
 func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -77,9 +83,15 @@ func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 	if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "browser", UserID: "u", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), SSOSID: "sid"}, "", false); err != nil {
 		t.Fatal(err)
 	}
-	open := func() bool {
-		_, err := st.Sessions().GetSession(ctx, "browser")
-		return err == nil
+	checkRevocation := func(wantRows int) {
+		t.Helper()
+		if _, err := st.Sessions().GetSession(ctx, "browser"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("fenced session lookup: %v, want ErrNotFound", err)
+		}
+		var rows int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE token_hash='browser'`).Scan(&rows); err != nil || rows != wantRows {
+			t.Fatalf("session rows=%d err=%v, want %d", rows, err, wantRows)
+		}
 	}
 
 	// One revocation fails after the token would have been spent.
@@ -93,17 +105,13 @@ func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 	if _, err := st.Sessions().EndSSOSession(ctx, "sid", "", time.Now().Add(time.Minute), token); err == nil {
 		t.Fatal("the injected failure did not fail the revocation")
 	}
-	if !open() {
-		t.Fatal("a failed revocation half applied")
-	}
+	checkRevocation(1)
 	exec(`DROP TRIGGER fail_once` + map[bool]string{true: ` ON sessions`}[testdb.Postgres()])
 
 	if _, err := st.Sessions().EndSSOSession(ctx, "sid", "", time.Now().Add(time.Minute), token); err != nil {
 		t.Fatal("retry:", err)
 	}
-	if open() {
-		t.Fatal("the retry left the browser session")
-	}
+	checkRevocation(0)
 	if _, err := st.Sessions().EndSSOSession(ctx, "sid", "", time.Now().Add(time.Minute), token); !errors.Is(err, store.ErrLogoutTokenSpent) {
 		t.Fatalf("a replay was not recognised: %v", err)
 	}
