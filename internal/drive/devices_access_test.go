@@ -41,7 +41,7 @@ var (
 		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "PendingWipes", "ExpireUploads", "GuestFile", "GuestUpload",
-		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "RedeemLink", "RedeemPhone", "RevokeSSOSIDVaultBrowsers", "RevokeSSOSubjectVaultBrowsers", "RevokeSessionVaultBrowsers", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
+		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "RedeemLink", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeSessionGrants", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
@@ -140,10 +140,13 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false, true) },
 		"WipeRevokedDevice":  func(c context.Context) error { return d.WipeRevokedDevice(c, "worker", dev) },
 		"ApproveLink": func(c context.Context) error {
-			_, err := d.ApproveLink(c, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+			_, err := d.ApproveLink(signedInAs(t, d, c, "worker"), "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 			return err
 		},
-		"ApprovePhone":    func(c context.Context) error { _, err := d.ApprovePhone(c, "worker"); return err },
+		"ApprovePhone": func(c context.Context) error {
+			_, err := d.ApprovePhone(signedInAs(t, d, c, "worker"), "worker")
+			return err
+		},
 		"CreateWorkspace": func(c context.Context) error { _, err := d.CreateWorkspace(c, "admin", "Second", 10); return err },
 		"Quota":           func(c context.Context) error { return d.Quota(c, "admin", w.ID, 200) },
 		"RenameWorkspace": func(c context.Context) error { return d.RenameWorkspace(c, "admin", w.ID, "Renamed") },

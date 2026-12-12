@@ -157,7 +157,24 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultRecoveryEnvelopeSchema,
 	// Hosted session & device lifetime ceilings, vault-browser SSO binding, and 90d service token cap.
 	deviceSessionLifetimeSchema,
+	// Logout lookups of device codes and devices by approving session and SID.
+	deviceLogoutIndexSchema,
 }
+
+// deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
+// devices of its own session, SID or user by index instead of scanning them all. Schema 50's
+// partial device indexes gave the planner no way to match a bound sid or hash, so they are
+// replaced by ones whose predicate the queries repeat. A pending code without a
+// session binding is refused at redemption and expires within two minutes.
+const deviceLogoutIndexSchema = `
+DROP INDEX drive_devices_sids;
+DROP INDEX drive_devices_session;
+CREATE INDEX drive_devices_sids ON drive_devices(sso_sid) WHERE revoked_at=0;
+CREATE INDEX drive_devices_session ON drive_devices(session_hash) WHERE revoked_at=0;
+CREATE INDEX drive_device_codes_session ON drive_device_codes(session_hash);
+CREATE INDEX drive_device_codes_sids ON drive_device_codes(sso_sid);
+CREATE INDEX drive_device_codes_user ON drive_device_codes(user_id);
+`
 
 // deviceSessionLifetimeSchema is drive schema 50: binds vault-browser device codes and devices to
 // their approving SSO login/session for logout enforcement, invalidates pre-upgrade unbound

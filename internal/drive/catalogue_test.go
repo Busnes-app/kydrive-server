@@ -249,6 +249,7 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 			drive_public_link_usage_org_exists(), drive_public_link_usage_org_fixed(),
 			drive_public_strikes_org_exists(), drive_public_strikes_org_fixed()`,
 		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at`,
+		`DROP INDEX drive_device_codes_session, drive_device_codes_sids, drive_device_codes_user`,
 		`DROP INDEX drive_devices_sids`,
 		`DROP INDEX drive_devices_session`,
 		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,

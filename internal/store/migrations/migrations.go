@@ -407,6 +407,18 @@ CREATE INDEX IF NOT EXISTS idx_session_logouts_expires ON session_logouts(expire
 ALTER TABLE sso_logouts ADD COLUMN org_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE sso_logouts DROP CONSTRAINT sso_logouts_pkey, ADD PRIMARY KEY (sid, org_id);`,
 	},
+	{
+		// Expired SSO logout fences are reconciled and pruned by expiry in bounded batches, and a
+		// subject logout finds its accounts by subject.
+		Version: 20,
+		Name:    "sso_logout_fence_expiry_indexes",
+		SQLite: `CREATE INDEX idx_sso_logouts_expires ON sso_logouts(expires_at);
+CREATE INDEX idx_sso_subject_logouts_expires ON sso_subject_logouts(expires_at);
+CREATE INDEX idx_users_sso_subject ON users(sso_subject);`,
+		Postgres: `CREATE INDEX IF NOT EXISTS idx_sso_logouts_expires ON sso_logouts(expires_at);
+CREATE INDEX IF NOT EXISTS idx_sso_subject_logouts_expires ON sso_subject_logouts(expires_at);
+CREATE INDEX IF NOT EXISTS idx_users_sso_subject ON users(sso_subject);`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

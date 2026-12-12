@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -507,14 +508,16 @@ func TestDeviceIssuerMatchesVerifiedOIDCIssuer(t *testing.T) {
 	f := newFakeKySignOn(t)
 	cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.AutoProvision = f.issuer+"/", "client", true
 	srv := api.NewServer(cfg, st)
-	if sessionCookie(ssoLogin(t, srv, f, "ExactSubject", "sid-device")) == nil {
+	cookie := sessionCookie(ssoLogin(t, srv, f, "ExactSubject", "sid-device"))
+	if cookie == nil {
 		t.Fatal("OIDC login failed")
 	}
 	user, err := st.Users().GetUserBySSO(context.Background(), "kysignon", "ExactSubject")
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, err := st.Drive().ApproveLink(context.Background(), user.ID, "Work laptop", "linux", linkChallenge(), "http://127.0.0.1:53682/cb")
+	login := drive.WithLogin(context.Background(), drive.Login{TokenHash: crypto.SHA256Hex([]byte(cookie.Value)), SSOSID: "sid-device", At: time.Now()})
+	code, err := st.Drive().ApproveLink(login, user.ID, "Work laptop", "linux", linkChallenge(), "http://127.0.0.1:53682/cb")
 	if err != nil {
 		t.Fatal(err)
 	}

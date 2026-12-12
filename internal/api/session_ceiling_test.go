@@ -599,15 +599,26 @@ func TestLogoutFencesConcurrentVaultBrowserRequest(t *testing.T) {
 		t.Fatalf("bound vault-browser after cancelled logout: got %d, want 401", w.Code)
 	}
 
-	// 4. Retry-safe PruneDevices finishes revoking the stranded row.
+	// 4. The prune keeps the fence while it lasts, so the stranded row stays refused; once the
+	// fence expires the prune reconciles the row and drops the fence.
+	if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM session_logouts WHERE token_hash=?`, sessHash); n != 1 {
+		t.Fatalf("prune dropped an unexpired sign-out fence: %d left", n)
+	}
+	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bound vault-browser after a prune before fence expiry: got %d, want 401", w.Code)
+	}
+	cur = cur.Add(drive.HostedVaultBrowserHard + time.Hour + time.Minute)
 	if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
 		t.Fatal(err)
 	}
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE session_hash=? AND revoked_at=0`, sessHash); n != 0 {
 		t.Fatalf("PruneDevices left %d unrevoked fenced vault-browser rows", n)
 	}
-	if w := vaultBrowserAccount(m.srv, vb, origin); w.Code != http.StatusUnauthorized {
-		t.Fatalf("bound vault-browser after PruneDevices: got %d, want 401", w.Code)
+	if n := m.count(t, `SELECT COUNT(*) FROM session_logouts WHERE token_hash=?`, sessHash); n != 0 {
+		t.Fatalf("prune left the expired sign-out fence: %d", n)
 	}
 }
 
@@ -886,20 +897,37 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	<-done3
 	api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
 
-	// Advance past fence expires_at and trigger an unrelated SID logout (no PruneDevices yet).
+	// Advance past the fence's expiry and log out an unrelated SID. That logout touches only its
+	// own rows: the stranded device stays unrevoked, and stays refused because the expired
+	// fence is still there until the prune reconciles it.
 	cur = cur.Add(store.SSOLogoutFence + 5*time.Minute)
 	if w := postLogout(m.srv, f.logoutToken(t, "alice", "sid-bc-unrelated")); w.Code != http.StatusOK {
 		t.Fatalf("unrelated sid logout: %d %s", w.Code, w.Body)
 	}
-	if n := m.count(t, `SELECT COUNT(*) FROM sessions WHERE sso_sid='sid-bc-fence-3'`); n != 0 {
-		t.Errorf("subsequent SID logout: %d session rows left", n)
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-3' AND revoked_at=0`); n != 1 {
+		t.Fatalf("an unrelated logout reconciled another sid's stranded device: %d unrevoked, want 1", n)
 	}
-	checkSession("subsequent SID logout", s3, http.StatusUnauthorized)
-	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-3' AND revoked_at=0`); n != 0 {
-		t.Fatalf("subsequent logout dropped expired fence without reconciling stranded device: %d unrevoked", n)
+	if n := m.count(t, `SELECT COUNT(*) FROM sso_logouts WHERE sid='sid-bc-fence-3'`); n != 1 {
+		t.Fatalf("an unrelated logout pruned another sid's expired fence: %d left, want 1", n)
 	}
 	if w := vaultBrowserAccount(m.srv, vb3, origin); w.Code != http.StatusUnauthorized {
-		t.Fatalf("vb3 after subsequent logout pruned expired fence: got %d, want 401", w.Code)
+		t.Fatalf("vb3 behind its expired fence after an unrelated logout: got %d, want 401", w.Code)
+	}
+	if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-3' AND revoked_at=0`); n != 0 {
+		t.Fatalf("prune dropped the expired fence without reconciling the stranded device: %d unrevoked", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sso_logouts WHERE sid='sid-bc-fence-3'`); n != 0 {
+		t.Fatalf("prune left the expired fence: %d", n)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sessions WHERE sso_sid='sid-bc-fence-3'`); n != 0 {
+		t.Errorf("prune left %d session rows of the fenced sid", n)
+	}
+	checkSession("prune of the expired fence", s3, http.StatusUnauthorized)
+	if w := vaultBrowserAccount(m.srv, vb3, origin); w.Code != http.StatusUnauthorized {
+		t.Fatalf("vb3 after the prune: got %d, want 401", w.Code)
 	}
 }
 

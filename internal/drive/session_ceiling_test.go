@@ -185,11 +185,12 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 	)
 	pubB64 := base64.StdEncoding.EncodeToString(devKey)
 	for _, stmt := range []string{
+		`DROP INDEX drive_device_codes_session, drive_device_codes_sids, drive_device_codes_user`,
 		`DROP INDEX drive_devices_sids`,
 		`DROP INDEX drive_devices_session`,
 		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
-		`DELETE FROM drive_schema WHERE version = 50`,
+		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
@@ -251,12 +252,13 @@ func assertLegacyVaultBrowserDenied(t *testing.T, ctx context.Context, st store.
 	if _, _, err := d.RedeemLink(vbCtx, legacyVBCode, verifier, devKey); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("RedeemLink accepted legacy vault-browser code: err=%v, want ErrDenied", err)
 	}
-	// 3. Pre-upgrade native device and code remain valid across the upgrade.
+	// 3. A pre-upgrade native device stays valid across the upgrade; its pending code, which no
+	// sign-in vouches for, is refused.
 	if user, err := d.DeviceUser(ctx, legacyNatToken, anyKey); err != nil || user != "u1" {
 		t.Fatalf("legacy native device after upgrade: user=%q err=%v", user, err)
 	}
-	if tok, user, err := d.RedeemLink(ctx, legacyNatCode, verifier, devKey); err != nil || user != "u1" || tok == "" {
-		t.Fatalf("legacy native code after upgrade: user=%q err=%v", user, err)
+	if _, _, err := d.RedeemLink(ctx, legacyNatCode, verifier, devKey); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("legacy native code after upgrade: err=%v, want ErrDenied", err)
 	}
 
 	// 4. Runtime enforcement: unbound vault-browser credentials are refused even if unrevoked/present.
@@ -295,12 +297,12 @@ func assertLegacyVaultBrowserDenied(t *testing.T, ctx context.Context, st store.
 	if _, err := d.ApproveLink(ctx, "u1", "Browser", drive.VaultBrowserPlatform, challengeOf(verifier), ""); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("ApproveLink accepted unbound vault-browser approval: err=%v, want ErrDenied", err)
 	}
-	// PruneDevices reconciles any stranded unrevoked unbound vault-browser device.
+	// An unbound device stays refused through a prune.
 	if err := d.PruneDevices(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if revokedAt, err := drive.QueryInt(ctx, d, `SELECT revoked_at FROM drive_devices WHERE id='vb-unbound'`); err != nil || revokedAt == 0 {
-		t.Fatalf("PruneDevices left unbound vault-browser device unrevoked: revoked_at=%d err=%v", revokedAt, err)
+	if _, err := d.DeviceUser(vbCtx, unboundToken, anyKey); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("DeviceUser accepted unbound vault-browser device after prune: err=%v, want ErrDenied", err)
 	}
 
 	// 5. Contrast: a session-bound vault-browser credential succeeds while live and is denied after sign-out.

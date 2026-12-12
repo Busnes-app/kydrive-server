@@ -44,7 +44,7 @@ var (
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
 		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
-		"PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeSSOSIDVaultBrowsers", "RevokeSSOSubjectVaultBrowsers", "RevokeSessionVaultBrowsers", "RevokeUserCredentials", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
+		"PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeSessionGrants", "RevokeUserCredentials", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 	}
 )
 
@@ -157,9 +157,12 @@ func TestPeerCannotReachAnythingElse(t *testing.T) {
 			_, err := d.AddFolder(c, "worker", e.home, e.attachments, name("sub"))
 			return err
 		},
-		"ApprovePhone": func(c context.Context) error { _, err := d.ApprovePhone(c, "worker"); return err },
+		"ApprovePhone": func(c context.Context) error {
+			_, err := d.ApprovePhone(signedInAs(t, d, c, "worker"), "worker")
+			return err
+		},
 		"ApproveLink": func(c context.Context) error {
-			_, err := d.ApproveLink(c, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+			_, err := d.ApproveLink(signedInAs(t, d, c, "worker"), "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 			return err
 		},
 		"Authorize": func(c context.Context) error { return d.Authorize(c, "worker", e.home, 1) },

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"time"
 )
 
@@ -58,79 +59,147 @@ func (s *Store) liveLogin(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// RevokeSessionVaultBrowsers revokes vault-browser devices and pending codes minted under a
-// browser session, inside the caller's sign-out transaction. Nil store or empty hash is a no-op.
-func (s *Store) RevokeSessionVaultBrowsers(ctx context.Context, tx *sql.Tx, sessionHash string) error {
+// The statements a logout and the prune run, each reaching its rows by index
+// (TestLogoutStatementsUseIndexes).
+const (
+	expiredSessionFencesSQL = `SELECT token_hash FROM session_logouts WHERE expires_at<=? ORDER BY expires_at LIMIT ?`
+	expiredSIDFencesSQL     = `SELECT sid,org_id FROM sso_logouts WHERE expires_at<=? ORDER BY expires_at LIMIT ?`
+	expiredSubjectFencesSQL = `SELECT provider,subject,cutoff FROM sso_subject_logouts WHERE expires_at<=? ORDER BY expires_at LIMIT ?`
+
+	subjectUsersSQL = `SELECT u.id FROM users u WHERE u.sso_subject=? AND (u.sso_provider=? OR (?='kysignon' AND u.sso_provider='scim'))`
+
+	codesOfSessionSQL = `DELETE FROM drive_device_codes WHERE session_hash=?`
+	codesOfSIDSQL     = `DELETE FROM drive_device_codes WHERE sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
+	codesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE user_id IN (` + subjectUsersSQL + `) AND (login_at=0 OR login_at<?)`
+
+	browsersOfSessionSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND session_hash<>'' AND session_hash=?`
+	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
+	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
+)
+
+// RevokeSessionGrants ends what one browser session approved, inside the caller's sign-out
+// transaction: its pending device codes of every platform and its vault-browser devices.
+// Linked native devices stay. Nil store or empty hash is a no-op.
+func (s *Store) RevokeSessionGrants(ctx context.Context, tx *sql.Tx, sessionHash string) error {
 	if s == nil || sessionHash == "" {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND session_hash=?`, VaultBrowserPlatform, sessionHash); err != nil {
+	if _, err := tx.ExecContext(ctx, codesOfSessionSQL, sessionHash); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND session_hash=? AND revoked_at=0`, s.nowTime().Unix(), VaultBrowserPlatform, sessionHash)
+	_, err := tx.ExecContext(ctx, browsersOfSessionSQL, s.nowTime().Unix(), VaultBrowserPlatform, sessionHash)
 	return err
 }
 
-// RevokeSSOSIDVaultBrowsers revokes vault-browser devices and pending codes bound to an SSO sid
-// (scoped to org when non-empty), inside the caller's back-channel logout transaction.
-func (s *Store) RevokeSSOSIDVaultBrowsers(ctx context.Context, tx *sql.Tx, sid, org string) error {
+// RevokeSSOSIDGrants is RevokeSessionGrants for the logins of one SSO sid (scoped to org when
+// non-empty), inside the caller's back-channel logout transaction.
+func (s *Store) RevokeSSOSIDGrants(ctx context.Context, tx *sql.Tx, sid, org string) error {
 	if s == nil || sid == "" {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND sso_sid=? AND (?='' OR org_id=?)`, VaultBrowserPlatform, sid, org, org); err != nil {
+	if _, err := tx.ExecContext(ctx, codesOfSIDSQL, sid, org, org); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND sso_sid=? AND (?='' OR org_id=?) AND revoked_at=0`, s.nowTime().Unix(), VaultBrowserPlatform, sid, org, org)
+	_, err := tx.ExecContext(ctx, browsersOfSIDSQL, s.nowTime().Unix(), VaultBrowserPlatform, sid, org, org)
 	return err
 }
 
-// RevokeSSOSubjectVaultBrowsers revokes vault-browser devices and pending codes of provider's
-// subject whose SSO login predates cutoff, inside the caller's back-channel logout transaction.
-func (s *Store) RevokeSSOSubjectVaultBrowsers(ctx context.Context, tx *sql.Tx, provider, subject string, cutoff time.Time) error {
+// RevokeSSOSubjectGrants is RevokeSessionGrants for the logins of provider's subject that
+// predate cutoff, inside the caller's back-channel logout transaction.
+func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider, subject string, cutoff time.Time) error {
 	if s == nil || subject == "" {
 		return nil
 	}
-	cutoffUnix := cutoff.UTC().Unix()
-	cutoffRFC := cutoff.UTC().Format(time.RFC3339Nano)
-	const usersMatch = `SELECT u.id FROM users u WHERE u.sso_subject=? AND (u.sso_provider=? OR (?='kysignon' AND u.sso_provider='scim'))`
-	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND user_id IN (`+usersMatch+`) AND (login_at=0 OR login_at<?)`, VaultBrowserPlatform, subject, provider, provider, cutoffUnix); err != nil {
+	cutoff = cutoff.UTC()
+	if _, err := tx.ExecContext(ctx, codesOfSubjectSQL, subject, provider, provider, cutoff.Unix()); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (`+usersMatch+`) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`, s.nowTime().Unix(), VaultBrowserPlatform, subject, provider, provider, cutoffUnix, cutoffRFC)
+	_, err := tx.ExecContext(ctx, browsersOfSubjectSQL, s.nowTime().Unix(), VaultBrowserPlatform, subject, provider, provider, cutoff.Unix(), cutoff.Format(time.RFC3339Nano))
 	return err
 }
 
-// ReconcileLogoutFences removes sessions covered by expiring fences and ends
-// fenced browser devices and pending codes in the transaction that prunes fences.
-func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.Time) error {
+// fenceBatch bounds the fences of each kind one prune transaction reconciles.
+const fenceBatch = 500
+
+// ReconcileLogoutFences ends, in the prune transaction, what up to fenceBatch expired fences of
+// each kind still cover (straggler sessions, pending codes, bound browser devices) and deletes
+// those fences. It reports whether more expired fences wait. A logout reconciles only its own
+// session, sid or subject; this is the only place fences are scanned.
+func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.Time) (more bool, err error) {
 	if s == nil {
-		return nil
+		return false, nil
 	}
-	// Start from expired fences so unrelated logouts need no full session scan.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash IN (
-		SELECT s.token_hash FROM sso_logouts f JOIN sessions s ON s.sso_sid=f.sid
-		JOIN users u ON u.id=s.user_id
-		WHERE f.expires_at<=? AND s.sso_sid<>'' AND (f.org_id='' OR f.org_id=u.org_id)
-		UNION ALL
-		SELECT s.token_hash FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+`
-		JOIN sessions s ON s.user_id=u.id
-		WHERE f.expires_at<=? AND s.created_at<f.cutoff
-	)`, at.UTC(), at.UTC()); err != nil {
-		return err
+	at = at.UTC()
+	hashes, err := column(ctx, tx, expiredSessionFencesSQL, at, fenceBatch)
+	if err != nil {
+		return false, err
 	}
-	revokedAt := at.UTC().Unix()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND (
-		session_hash='' OR
-		EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_device_codes.session_hash) OR
-		(sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=drive_device_codes.sso_sid AND (f.org_id='' OR f.org_id=drive_device_codes.org_id))) OR
-		EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+` WHERE u.id=drive_device_codes.user_id AND u.org_id=drive_device_codes.org_id AND `+s.codeBeforeSubjectCutoff("drive_device_codes", "f")+`)
-	)`, VaultBrowserPlatform); err != nil {
-		return err
+	for _, hash := range hashes {
+		if err = s.RevokeSessionGrants(ctx, tx, hash); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM session_logouts WHERE token_hash=? AND expires_at<=?`, hash, at); err != nil {
+			return false, err
+		}
 	}
-	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("drive_devices")
-	args := append([]any{revokedAt}, fencedArgs...)
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE revoked_at=0 AND `+fencedSQL, args...)
-	return err
+	type sidFence struct{ sid, org string }
+	var sids []sidFence
+	rows, err := tx.QueryContext(ctx, expiredSIDFencesSQL, at, fenceBatch)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var f sidFence
+		if err = rows.Scan(&f.sid, &f.org); err != nil {
+			break
+		}
+		sids = append(sids, f)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, f := range sids {
+		if err = s.RevokeSSOSIDGrants(ctx, tx, f.sid, f.org); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE sso_sid<>'' AND sso_sid=? AND (?='' OR user_id IN (SELECT id FROM users WHERE org_id=?))`, f.sid, f.org, f.org); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sso_logouts WHERE sid=? AND org_id=? AND expires_at<=?`, f.sid, f.org, at); err != nil {
+			return false, err
+		}
+	}
+	type subjectFence struct {
+		provider, subject string
+		cutoff            time.Time
+	}
+	var subjects []subjectFence
+	rows, err = tx.QueryContext(ctx, expiredSubjectFencesSQL, at, fenceBatch)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var f subjectFence
+		if err = rows.Scan(&f.provider, &f.subject, &f.cutoff); err != nil {
+			break
+		}
+		subjects = append(subjects, f)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, f := range subjects {
+		if err = s.RevokeSSOSubjectGrants(ctx, tx, f.provider, f.subject, f.cutoff); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sessions WHERE created_at<? AND user_id IN (`+subjectUsersSQL+`)`, f.cutoff.UTC(), f.subject, f.provider, f.provider); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM sso_subject_logouts WHERE provider=? AND subject=? AND expires_at<=?`, f.provider, f.subject, at); err != nil {
+			return false, err
+		}
+	}
+	return len(hashes) == fenceBatch || len(sids) == fenceBatch || len(subjects) == fenceBatch, nil
 }
 
 // RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that

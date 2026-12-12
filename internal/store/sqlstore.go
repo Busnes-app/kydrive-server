@@ -943,15 +943,10 @@ const SSOLogoutFence = 10 * time.Minute
 // DirectorySubject, a KySignOn subject also names the SCIM account with that subject.
 const ssoSubjectUser = `u.sso_subject = f.subject AND (u.sso_provider = f.provider OR (f.provider = 'kysignon' AND u.sso_provider = 'scim'))`
 
+// A logout only inserts its fence and ends its own sessions, codes and devices. Expired fences
+// are reconciled and removed together by drive.PruneDevices.
 func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (int, error) {
-	now := s.store.now().UTC()
 	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
-		if err := s.store.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logouts WHERE expires_at <= ?`), now); err != nil {
-			return err
-		}
 		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, org_id, expires_at) VALUES (?, ?, ?)
 ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid, org, fenceUntil.UTC())
 		return err
@@ -963,7 +958,7 @@ ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid,
 	}
 	if org == "" {
 		return 0, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
-			return s.store.drive.RevokeSSOSIDVaultBrowsers(ctx, tx, sid, "")
+			return s.store.drive.RevokeSSOSIDGrants(ctx, tx, sid, "")
 		}, `sso_sid = ?`, sid)
 	}
 	var other int
@@ -971,7 +966,7 @@ ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid,
 		return 0, err
 	}
 	return other, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
-		return s.store.drive.RevokeSSOSIDVaultBrowsers(ctx, tx, sid, org)
+		return s.store.drive.RevokeSSOSIDGrants(ctx, tx, sid, org)
 	}, `sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, sid, org)
 }
 
@@ -997,14 +992,7 @@ func (s *sessionStore) spendLogoutToken(ctx context.Context, tx *sql.Tx, token L
 // fenceUntil. Callers commit it before deleting sessions; see CreateSession.
 
 func (s *SQLStore) fenceSSOSubject(ctx context.Context, provider, subject string, cutoff, fenceUntil time.Time) error {
-	now := s.now().UTC()
 	return s.inTx(ctx, func(tx *sql.Tx) error {
-		if err := s.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM sso_subject_logouts WHERE expires_at <= ?`), now); err != nil {
-			return err
-		}
 		// Keyed by subject, not user, so it also fences a first login that is still provisioning.
 		_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO sso_subject_logouts (provider, subject, cutoff, expires_at) VALUES (?, ?, ?, ?)
 ON CONFLICT (provider, subject) DO UPDATE SET cutoff = excluded.cutoff, expires_at = excluded.expires_at WHERE sso_subject_logouts.cutoff < excluded.cutoff`), provider, subject, cutoff.UTC(), fenceUntil.UTC())
@@ -1021,7 +1009,7 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 	}
 	subjectUsers := `SELECT u.id FROM users u, sso_subject_logouts f WHERE f.provider = ? AND f.subject = ? AND ` + ssoSubjectUser
 	return s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
-		return s.store.drive.RevokeSSOSubjectVaultBrowsers(ctx, tx, provider, subject, cutoff)
+		return s.store.drive.RevokeSSOSubjectGrants(ctx, tx, provider, subject, cutoff)
 	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
@@ -1266,12 +1254,6 @@ func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
 		fenceTTL = drive.HostedVaultBrowserHard + time.Hour
 	}
 	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
-		if err := s.store.drive.ReconcileLogoutFences(ctx, tx, now); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_logouts WHERE expires_at <= ?`), now); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO session_logouts (token_hash, expires_at) VALUES (?, ?) ON CONFLICT (token_hash) DO UPDATE SET expires_at = excluded.expires_at`), tokenHash, now.Add(fenceTTL)); err != nil {
 			return err
 		}
@@ -1284,7 +1266,7 @@ func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
 		hook()
 	}
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
-		return s.store.drive.RevokeSessionVaultBrowsers(ctx, tx, tokenHash)
+		return s.store.drive.RevokeSessionGrants(ctx, tx, tokenHash)
 	})
 }
 

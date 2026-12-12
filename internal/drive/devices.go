@@ -98,55 +98,66 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
 		return "", ErrDenied
 	}
-	var ssoSID, sessionHash string
-	var loginAt, hardExp int64
-	if platform == VaultBrowserPlatform {
-		login, _ := ctx.Value(loginKey{}).(Login)
-		ssoSID = login.SSOSID
-		sessionHash = login.TokenHash
-		if sessionHash == "" {
-			return "", ErrDenied
+	login, loginAt, err := approvingLogin(ctx)
+	if err != nil {
+		return "", err
+	}
+	var hardExp int64
+	if platform == VaultBrowserPlatform && s.Multi() {
+		capAt := s.nowTime().UTC().Add(HostedVaultBrowserHard)
+		if !login.HardExpiresAt.IsZero() && login.HardExpiresAt.Before(capAt) {
+			capAt = login.HardExpiresAt
 		}
-		if !login.At.IsZero() {
-			loginAt = login.At.Unix()
-		}
-		if s.Multi() {
-			capAt := s.nowTime().UTC().Add(HostedVaultBrowserHard)
-			if !login.HardExpiresAt.IsZero() && login.HardExpiresAt.Before(capAt) {
-				capAt = login.HardExpiresAt
-			}
-			hardExp = capAt.Unix()
-		}
+		hardExp = capAt.Unix()
 	}
 	code := secret256()
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
 		if err := s.deviceSlot(ctx, tx, user); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, name, platform, challenge, s.nowTime().Add(deviceCodeLife).Unix(), ssoSID, loginAt, sessionHash, hardExp, user)
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, name, platform, challenge, s.nowTime().Add(deviceCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, hardExp, user)
 		return err
 	})
 	return code, err
 }
 
+// approvingLogin is the browser sign-in a device code binds to, so a logout of it deletes the
+// code and redemption needs it live. A code without one is never issued.
+func approvingLogin(ctx context.Context) (Login, int64, error) {
+	login, _ := ctx.Value(loginKey{}).(Login)
+	if login.TokenHash == "" {
+		return Login{}, 0, ErrDenied
+	}
+	var at int64
+	if !login.At.IsZero() {
+		at = login.At.Unix()
+	}
+	return login, at, nil
+}
+
 // ApprovePhone returns a one-time code, valid 120 seconds, that the signed-in user shows as a
-// QR code for a phone to scan. A phone code carries no challenge: whoever holds it first links.
+// QR code for a phone to scan. A phone code carries no challenge: whoever holds it first links,
+// while the approving sign-in lasts.
 func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
 		return "", ErrDenied
 	}
+	login, loginAt, err := approvingLogin(ctx)
+	if err != nil {
+		return "", err
+	}
 	code := secret256()
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
 		if err := s.deviceSlot(ctx, tx, user); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,org_id) VALUES(?,?,'','','',?,`+userOrg("?")+`)`, tokenHash(code), user, s.nowTime().Add(phoneCodeLife).Unix(), user)
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,org_id) VALUES(?,?,'','','',?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, s.nowTime().Add(phoneCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, user)
 		return err
 	})
 	return code, err
@@ -240,7 +251,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		return "", "", err
 	}
 	var denied bool
-	var deviceID, ssoSID, redeemedPlatform, redeemedSessionHash string
+	var deviceID, ssoSID, sessionHash string
 	var loginAt int64
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		denied = false
@@ -248,10 +259,9 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		user = ""
 		deviceID = ""
 		ssoSID = ""
-		redeemedPlatform = ""
-		redeemedSessionHash = ""
+		sessionHash = ""
 		loginAt = 0
-		var name, platform, challenge, sessionHash string
+		var name, platform, challenge string
 		var expires, codeHardExp int64
 		err := tx.QueryRowContext(ctx, `SELECT user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,hard_expires_at FROM drive_device_codes WHERE code_hash=?`, tokenHash(code)).Scan(&user, &name, &platform, &challenge, &expires, &ssoSID, &loginAt, &sessionHash, &codeHardExp)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -276,21 +286,11 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		if platform == "" {
 			name, platform = phoneName, phonePlatform
 		}
-		if platform == VaultBrowserPlatform {
-			if sessionHash == "" {
-				denied = true
-				return nil
-			}
-			var live, fenced int
-			if err := tx.QueryRowContext(ctx, `SELECT
- (SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?) AND NOT `+SessionFencedSQL+`),
- (SELECT COUNT(*) FROM session_logouts WHERE token_hash=?)`, sessionHash, nowT, nowT, sessionHash).Scan(&live, &fenced); err != nil {
-				return err
-			}
-			if live == 0 || fenced > 0 {
-				denied = true
-				return nil
-			}
+		if live, err := s.approverLive(ctx, tx, sessionHash, nowT); err != nil {
+			return err
+		} else if !live {
+			denied = true
+			return nil
 		}
 		if err := s.deviceSlot(ctx, tx, user); err != nil {
 			return err
@@ -313,9 +313,12 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		token = DevicePrefix + secret256()
 		deviceID = uuid.NewString()
-		redeemedPlatform = platform
-		redeemedSessionHash = sessionHash
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), nowT.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), ssoSID, loginAt, sessionHash, hardExp, user); err != nil {
+		// Only a vault browser lives and dies with the sign-in; a linked computer or phone outlives it.
+		bindSID, bindHash, bindAt := ssoSID, sessionHash, loginAt
+		if platform != VaultBrowserPlatform {
+			bindSID, bindHash, bindAt = "", "", 0
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), nowT.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, bindAt, bindHash, hardExp, user); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "device.linked", deviceID)
@@ -323,37 +326,26 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 	if err != nil || denied {
 		return "", "", errors.Join(err, ErrDenied)
 	}
-	// Check session liveness and durable logout fences only after the insert committed, matching
-	// CreateSession's read-committed race fence so a concurrent sign-out or back-channel logout
-	// always revokes the browser device.
-	if redeemedPlatform == VaultBrowserPlatform {
-		nowT := s.nowTime().UTC()
-		if redeemedSessionHash == "" {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
-			return "", "", ErrDenied
-		}
-		var live, fenced int
-		if serr := s.db.QueryRowContext(ctx, `SELECT
- (SELECT COUNT(1) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?) AND NOT `+SessionFencedSQL+`),
- (SELECT COUNT(1) FROM session_logouts WHERE token_hash=?)`, redeemedSessionHash, nowT, nowT, redeemedSessionHash).Scan(&live, &fenced); serr != nil || live == 0 || fenced > 0 {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
-			return "", "", ErrDenied
-		}
-		loginTime := nowT
-		if loginAt > 0 {
-			loginTime = time.Unix(loginAt, 0).UTC()
-		}
-		var ssoFenced int
-		if ferr := s.db.QueryRowContext(ctx, `SELECT
- (SELECT COUNT(1) FROM sso_logouts f JOIN users u ON u.id=?
-  WHERE f.sid=? AND f.sid<>'' AND (f.org_id='' OR f.org_id=u.org_id)) +
- (SELECT COUNT(1) FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+`
-  WHERE u.id=? AND f.cutoff>?)`, user, ssoSID, user, loginTime).Scan(&ssoFenced); ferr != nil || ssoFenced > 0 {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
-			return "", "", ErrDenied
-		}
+	// Check the approving sign-in again once the insert has committed, matching CreateSession's
+	// read-committed race fence: a logout racing the redemption takes the new device back.
+	if live, err := s.approverLive(ctx, s.db, sessionHash, s.nowTime().UTC()); err != nil || !live {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
+		return "", "", ErrDenied
 	}
 	return token, user, nil
+}
+
+// approverLive reports whether the browser session that approved a device code is unexpired,
+// unfenced and not signed out. A code without one (hash "") never is.
+func (s *Store) approverLive(ctx context.Context, q queryer, hash string, now time.Time) (bool, error) {
+	if hash == "" {
+		return false, nil
+	}
+	var live, fenced int
+	err := q.QueryRowContext(ctx, `SELECT
+ (SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?) AND NOT `+SessionFencedSQL+`),
+ (SELECT COUNT(*) FROM session_logouts WHERE token_hash=?)`, hash, now, now, hash).Scan(&live, &fenced)
+	return live > 0 && fenced == 0, err
 }
 
 // ssoSubjectUserMatch joins a subject logout fence f to accounts u matching its subject.
@@ -368,16 +360,6 @@ func (s *Store) deviceBeforeSubjectCutoff(dev, f string) string {
 	}
 	cutoff := `julianday(REPLACE(` + f + `.cutoff,' +0000 UTC','Z'))`
 	return `((` + dev + `.login_at>0 AND julianday(` + dev + `.login_at,'unixepoch')<` + cutoff + `) OR (` + dev + `.login_at=0 AND ` + dev + `.created<>'' AND julianday(` + dev + `.created)<` + cutoff + `))`
-}
-
-// codeBeforeSubjectCutoff matches a drive_device_codes row alias whose SSO login predates
-// subject logout fence f.cutoff (or has no login_at recorded).
-func (s *Store) codeBeforeSubjectCutoff(code, f string) string {
-	if s.pg {
-		return `(` + code + `.login_at=0 OR to_timestamp(` + code + `.login_at)<` + f + `.cutoff)`
-	}
-	cutoff := `julianday(REPLACE(` + f + `.cutoff,' +0000 UTC','Z'))`
-	return `(` + code + `.login_at=0 OR julianday(` + code + `.login_at,'unixepoch')<` + cutoff + `)`
 }
 
 // vaultBrowserFencedSQL reports whether a vault-browser drive_devices row lacks a session binding
@@ -638,24 +620,25 @@ func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 	})
 }
 
-// PruneDevices deletes devices past revocation retention or idle/hard lifetime limits,
-// reconciles any vault-browser rows and pending codes stranded by an interrupted session or
-// SSO logout fence before removing expired fences, and drops expired device codes.
+// maxFenceBatches bounds the batches one prune reconciles; the next prune continues.
+const maxFenceBatches = 20
+
+// PruneDevices deletes devices past revocation retention or idle/hard lifetime limits and
+// expired device codes. Before it removes an expired logout fence it ends what the fence still
+// covers, in bounded batches (ReconcileLogoutFences), so an interrupted logout never revives
+// a stranded device or code.
 func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	at = at.UTC()
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := s.ReconcileLogoutFences(ctx, tx, at); err != nil {
+	for more, i := true, 0; more && i < maxFenceBatches; i++ {
+		err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
+			more, err = s.ReconcileLogoutFences(ctx, tx, at)
+			return err
+		})
+		if err != nil {
 			return err
 		}
-		for _, q := range []string{
-			`DELETE FROM session_logouts WHERE expires_at<=?`,
-			`DELETE FROM sso_logouts WHERE expires_at<=?`,
-			`DELETE FROM sso_subject_logouts WHERE expires_at<=?`,
-		} {
-			if _, err := tx.ExecContext(ctx, q, at); err != nil {
-				return err
-			}
-		}
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
 		if !s.Multi() {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE (revoked_at>0 AND revoked_at<?) OR (revoked_at=0 AND last_used<?)`, at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()); err != nil {
 				return err

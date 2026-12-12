@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,8 +26,9 @@ func TestDeviceLink(t *testing.T) {
 	st, w, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	challenge := challengeOf(verifier)
+	login := signedIn(t, d, "worker")
 	approve := func(redirect string) (string, error) {
-		return d.ApproveLink(ctx, "worker", "Laptop", "linux", challenge, redirect)
+		return d.ApproveLink(login, "worker", "Laptop", "linux", challenge, redirect)
 	}
 
 	for _, redirect := range []string{
@@ -177,10 +179,30 @@ func mustDevices(t *testing.T, d *drive.Store, user string) []drive.Device {
 	return list
 }
 
+// signedIn is a context acting through a new live browser sign-in of user, as the API gives
+// every device approval.
+func signedIn(t *testing.T, d *drive.Store, user string) context.Context {
+	t.Helper()
+	return signedInAs(t, d, context.Background(), user)
+}
+
+// signedInAs is signedIn on top of ctx's other markers (a peer or device).
+func signedInAs(t *testing.T, d *drive.Store, ctx context.Context, user string) context.Context {
+	t.Helper()
+	hash := fmt.Sprintf("test-sign-in-%s-%d", user, signIns.Add(1))
+	now := time.Now().UTC()
+	if err := drive.ExecSQL(context.Background(), d, `INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES(?,?,'','',?,?)`, hash, user, now, now.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	return drive.WithLogin(ctx, drive.Login{TokenHash: hash, At: now})
+}
+
+var signIns atomic.Int64
+
 func link(t *testing.T, d *drive.Store, user string) string {
 	t.Helper()
 	ctx := context.Background()
-	code, err := d.ApproveLink(ctx, user, "Laptop", "windows", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+	code, err := d.ApproveLink(signedIn(t, d, user), user, "Laptop", "windows", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +304,7 @@ func TestDeviceToken(t *testing.T) {
 	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[len(mustDevices(t, d, "worker"))-1].ID, true, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ApproveLink(ctx, "worker", "Pending", "macos", challengeOf(verifier), "http://127.0.0.1:9/cb"); err != nil {
+	if _, err := d.ApproveLink(signedIn(t, d, "worker"), "worker", "Pending", "macos", challengeOf(verifier), "http://127.0.0.1:9/cb"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.PruneDevices(ctx, time.Now().Add(2*time.Minute)); err != nil {
@@ -414,7 +436,7 @@ func TestPhoneLink(t *testing.T) {
 	d, ctx := st.Drive(), context.Background()
 	phone := func() string {
 		t.Helper()
-		code, err := d.ApprovePhone(ctx, "worker")
+		code, err := d.ApprovePhone(signedIn(t, d, "worker"), "worker")
 		if err != nil || len(code) < 43 {
 			t.Fatalf("approve phone: %q %v", code, err)
 		}
@@ -453,7 +475,7 @@ func TestPhoneLink(t *testing.T) {
 	if _, _, err = d.RedeemPhone(ctx, code, "Pixel 9", "android", devKey); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("phone code reused after a computer attempt: %v", err)
 	}
-	link, err := d.ApproveLink(ctx, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+	link, err := d.ApproveLink(signedIn(t, d, "worker"), "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 	if err != nil {
 		t.Fatal(err)
 	}
