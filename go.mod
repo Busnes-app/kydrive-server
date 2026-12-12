@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	filippo.io/age v1.4.0
-	github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae
+	github.com/Busnes-app/ky-primitives v0.14.0
 	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/aws/smithy-go v1.28.11

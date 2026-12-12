@@ -299,7 +299,7 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.device_policy", Resource: "drive", Details: fmt.Sprintf("wipe_default=%v wipe_locked=%v", *in.WipeDefault, *in.WipeLocked), IPAddress: s.requestIP(r)}); err != nil {
+	if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.device_policy", Resource: "drive", Details: fmt.Sprintf("wipe_default=%v wipe_locked=%v", *in.WipeDefault, *in.WipeLocked)}); err != nil {
 		log.Printf("device policy audit not recorded: %v", err)
 	}
 	s.writeJSON(w, 200, map[string]bool{"wipe_default": *in.WipeDefault, "wipe_locked": *in.WipeLocked})

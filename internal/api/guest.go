@@ -76,7 +76,7 @@ func (s *Server) driveSetGuestPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.guest_links", Resource: "drive", Details: fmt.Sprintf("enabled=%v max_days=%d", *in.Enabled, in.MaxDays), IPAddress: s.requestIP(r)}); err != nil {
+	if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.guest_links", Resource: "drive", Details: fmt.Sprintf("enabled=%v max_days=%d", *in.Enabled, in.MaxDays)}); err != nil {
 		log.Printf("guest link policy audit not recorded: %v", err)
 	}
 	s.writeJSON(w, 200, map[string]any{"enabled": *in.Enabled, "max_days": in.MaxDays})

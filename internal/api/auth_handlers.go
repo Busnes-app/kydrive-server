@@ -119,7 +119,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if breakGlass {
 		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
-			UserID: user.ID, Action: "auth.break_glass_login", Resource: "session", IPAddress: s.requestIP(r),
+			UserID: user.ID, Action: "auth.break_glass_login", Resource: "session",
 		}); err != nil {
 			log.Printf("break-glass sign-in refused: audit not recorded: %v", err)
 			s.refundAttempt(accountKey)

@@ -140,7 +140,7 @@ func main() {
 			if err = st.Users().RenameLocalAdmin(context.Background(), *from, *to); err != nil {
 				log.Fatal(err)
 			}
-			log.Printf("Local administrator renamed from %q to %q; identity and privileges preserved", *from, *to)
+			log.Print("Local administrator renamed; identity and privileges preserved")
 			return
 		case "backup-drill":
 			runBackupDrill(os.Args[2:])
@@ -227,6 +227,7 @@ func runServer() {
 	}
 
 	srv := api.NewServer(cfg, st)
+	defer srv.Close()
 	if err := srv.StorageConfigurationError(); err != nil {
 		log.Fatalf("Object storage: %v", err)
 	}
@@ -373,7 +374,7 @@ func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
 		return fmt.Errorf("failed to create bootstrap admin: %w", err)
 	}
 	if created && initialFile != "" {
-		log.Printf("[SECURITY] Initial bootstrap: created admin account %q; its password is in %s (delete the file after first sign-in)", "admin", initialFile)
+		log.Printf("[SECURITY] Initial bootstrap: created local admin account; its password is in %s (delete the file after first sign-in)", initialFile)
 	}
 	return nil
 }
@@ -624,7 +625,7 @@ func runInitAdmin(args []string) {
 		if err := st.Users().ResetAdminPassword(ctx, existing.ID, hash); err != nil {
 			log.Fatalf("Failed to update admin: %v", err)
 		}
-		log.Printf("✓ Admin user %q password successfully reset", *username)
+		log.Print("✓ Admin user password successfully reset")
 		return
 	}
 
@@ -642,7 +643,7 @@ func runInitAdmin(args []string) {
 	if err := st.Users().CreateUser(ctx, user); err != nil {
 		log.Fatalf("Failed to create admin: %v", err)
 	}
-	log.Printf("✓ Admin user %q created successfully", *username)
+	log.Print("✓ Admin user created successfully")
 }
 
 // openExisting opens a deployment for a CLI backup with the configuration the server runs

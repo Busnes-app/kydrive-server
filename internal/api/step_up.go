@@ -151,6 +151,6 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return
 	}
-	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=password action=" + in.Action, IPAddress: s.requestIP(r)})
+	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=password action=" + in.Action})
 	s.writeJSON(w, http.StatusOK, map[string]bool{"confirmed": true})
 }
