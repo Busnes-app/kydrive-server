@@ -332,18 +332,18 @@ func (s *Store) AppendPublicLink(ctx context.Context, staging objects.Tree, user
 // CompletePublicLink seals the staged ciphertext as the link's blob and opens the link. Like
 // CompleteUpload it waits for a completion lease, then ignores cancellation.
 func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, blobs objects.Store, user, id string) (PublicLink, error) {
-	lookup, stop := context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
+	lookup, stop := s.admissionLookup(ctx)
 	defer stop()
 	l, err := s.publicUpload(lookup, user, id)
 	if err != nil {
-		return l, err
+		return l, admissionLookupErr(lookup, err)
 	}
 	if l.Received != l.Size {
 		return l, fmt.Errorf("%w: upload incomplete", ErrConflict)
 	}
 	k, err := s.UserKeys(lookup, user)
 	if err != nil {
-		return l, err
+		return l, admissionLookupErr(lookup, err)
 	}
 	ctx, admitted, err := s.admit(ctx, k.org, id, l.Size)
 	if err != nil {

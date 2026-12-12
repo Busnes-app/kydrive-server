@@ -231,15 +231,15 @@ func writeSegment(segments objects.Store, name string, k Keys, r io.Reader, leng
 // long re-seal drops the connection, and stopping then would only make every Retry re-seal the
 // whole file again. The completion's budget bounds the work; past it the session stays.
 func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, id string) (File, error) {
-	lookup, stopLookup := context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
+	lookup, stopLookup := s.admissionLookup(ctx)
 	defer stopLookup()
 	u, err := s.Upload(lookup, user, id)
 	if err != nil {
-		return File{}, err
+		return File{}, admissionLookupErr(lookup, err)
 	}
 	key, err := s.KeysFor(lookup, u.Workspace)
 	if err != nil {
-		return File{}, err
+		return File{}, admissionLookupErr(lookup, err)
 	}
 	ctx, admitted, err := s.admit(ctx, key.org, id, u.Size)
 	if err != nil {

@@ -128,11 +128,11 @@ func (s *Store) AppendVaultUpload(ctx context.Context, staging objects.Tree, use
 // any other refusal keeps it for a retry with a fresh checkpoint. Like CompleteUpload it waits
 // for a completion lease, then ignores cancellation until its budget ends.
 func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, device, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
-	lookup, stopLookup := context.WithTimeout(context.WithoutCancel(ctx), s.admission.Wait)
+	lookup, stopLookup := s.admissionLookup(ctx)
 	defer stopLookup()
 	u, r, err := vaultUpload(lookup, s.db, user, device, id, true)
 	if err != nil {
-		return err
+		return admissionLookupErr(lookup, err)
 	}
 	if u.Received != u.Size {
 		return fmt.Errorf("%w: upload incomplete", vault.ErrConflict)
