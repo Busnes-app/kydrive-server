@@ -52,6 +52,10 @@ type Session struct {
 	IPAddress string    `json:"ip_address"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// HardExpiresAt is the absolute ceiling for a sliding multi-tenant session; zero in single mode.
+	HardExpiresAt time.Time `json:"-"`
+	// LastActiveAt is the last recorded activity time for idle enforcement; zero in single mode.
+	LastActiveAt time.Time `json:"-"`
 	// ExportOnly never authorizes ordinary product operations.
 	ExportOnly bool `json:"-"`
 	// SSOSID is the identity provider's sid for an SSO login; empty for local sign-in.

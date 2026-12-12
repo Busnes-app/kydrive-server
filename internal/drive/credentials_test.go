@@ -179,7 +179,7 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 			st, w, _ := fixture(t)
 			d := st.Drive()
 			managers(t, d, w)
-			code, err := d.ApproveLink(ctx, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+			code, err := d.ApproveLink(signedIn(t, d, "worker"), "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 			if err != nil {
 				t.Fatal(err)
 			}

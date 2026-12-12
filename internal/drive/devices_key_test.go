@@ -43,7 +43,7 @@ func TestDeviceEnrolsItsKeyOnlyWhenLinking(t *testing.T) {
 	st, _, _ := fixture(t)
 	d, ctx := st.Drive(), context.Background()
 	priv, der := deviceKey(t, elliptic.P256())
-	code, err := d.ApprovePhone(ctx, "worker")
+	code, err := d.ApprovePhone(signedIn(t, d, "worker"), "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestDeviceEnrolsItsKeyOnlyWhenLinking(t *testing.T) {
 		t.Fatalf("enrolled key not handed to verify: %q %v", gotID, gotKey)
 	}
 	// A link without a key is refused, and the code survives for the real client.
-	code, err = d.ApprovePhone(ctx, "worker")
+	code, err = d.ApprovePhone(signedIn(t, d, "worker"), "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestDeviceEnrolsHybridKey(t *testing.T) {
 	wrongTag := bytes.Clone(pubBytes)
 	wrongTag[0] ^= 0xff
 
-	code, err := d.ApprovePhone(ctx, "worker")
+	code, err := d.ApprovePhone(signedIn(t, d, "worker"), "worker")
 	if err != nil {
 		t.Fatal(err)
 	}

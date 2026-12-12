@@ -254,7 +254,11 @@ func TestWritesNameTheirOrg(t *testing.T) {
 	must("personal", err)
 	_, err = d.CreateServiceToken(ctx, "a1", personal, "robot", "reader", "svc-a")
 	must("service token", err)
-	_, err = d.ApprovePhone(ctx, "a1")
+	if _, err = d.ApprovePhone(drive.WithLogin(ctx, drive.Login{TokenHash: "a1-session"}), "a1"); err == nil {
+		t.Fatal("phone code without a live sign-in")
+	}
+	must("a1 sign-in", drive.ExecSQL(ctx, d, `INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES('a1-session','a1','','',?,?)`, time.Now().UTC(), time.Now().UTC().Add(time.Hour)))
+	_, err = d.ApprovePhone(drive.WithLogin(ctx, drive.Login{TokenHash: "a1-session", At: time.Now()}), "a1")
 	must("phone code", err)
 	must("peer setting", d.SetPeerSetting(ctx, "a1", true))
 	_, _, err = d.IssueTicket(drive.WithPeer(ctx, livePeer), "a1", "mail.pdf", 3, 1<<20)

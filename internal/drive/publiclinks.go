@@ -202,7 +202,7 @@ func (s *Store) CreatePublicLink(ctx context.Context, user string, size int64, d
 	l := PublicLink{ID: base64.RawURLEncoding.EncodeToString(raw), Status: "uploading", Size: size, Created: now.Unix(),
 		Expires: now.Add(time.Duration(days) * 24 * time.Hour).Unix(), MaxDownloads: int64(maxDownloads)}
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := liveLogin(ctx, tx); err != nil {
+		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
 		mine, err := ensurePersonal(ctx, tx, user) // also requires an active principal

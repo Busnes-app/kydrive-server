@@ -33,15 +33,15 @@ var (
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{
 		"ApproveLink", "ApprovePhone", "AuthorizeSharedManager", "CreateGuestLink", "CreatePublicLink", "CreateServiceToken", "CreateWorkspace", "DeleteWorkspace", "Grant", "Quota",
-		"RenameWorkspace", "RestoreWorkspace", "RevokeDevice", "WipeRevokedDevice", "RevokeLink", "RevokeServiceToken", "SetEditorsShare", "SetRetention",
+		"RenameWorkspace", "RenewServiceToken", "RestoreWorkspace", "RevokeDevice", "WipeRevokedDevice", "RevokeLink", "RevokeServiceToken", "ServiceTokens", "SetEditorsShare", "SetRetention",
 		"SetPeerSetting", "Share", "Unshare"}
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "PendingWipes", "ExpireUploads", "GuestFile", "GuestUpload",
-		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "RedeemLink", "RedeemPhone", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
+		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "RedeemLink", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeSessionGrants", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
@@ -98,6 +98,10 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	svcRenew, err := d.CreateServiceToken(ctx, "worker", w.ID, "Robot Renew", "reader", "svc-device-renew-test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	link(t, d, "worker")
 	dev := mustDevices(t, d, "worker")[0].ID
 
@@ -124,14 +128,25 @@ func TestDeviceCannotCreateAccess(t *testing.T) {
 			_, err := d.CreateServiceToken(c, "worker", w.ID, "Robot 2", "reader", "svc-device-access-test-2")
 			return err
 		},
+		"ServiceTokens": func(c context.Context) error {
+			_, err := d.ServiceTokens(c, "worker", w.ID)
+			return err
+		},
+		"RenewServiceToken": func(c context.Context) error {
+			_, err := d.RenewServiceToken(c, "worker", svcRenew, "svc-device-renewed-"+strconv.FormatBool(c == device))
+			return err
+		},
 		"RevokeServiceToken": func(c context.Context) error { return d.RevokeServiceToken(c, "worker", svc) },
 		"RevokeDevice":       func(c context.Context) error { return d.RevokeDevice(c, "worker", dev, false, true) },
 		"WipeRevokedDevice":  func(c context.Context) error { return d.WipeRevokedDevice(c, "worker", dev) },
 		"ApproveLink": func(c context.Context) error {
-			_, err := d.ApproveLink(c, "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+			_, err := d.ApproveLink(signedInAs(t, d, c, "worker"), "worker", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
 			return err
 		},
-		"ApprovePhone":    func(c context.Context) error { _, err := d.ApprovePhone(c, "worker"); return err },
+		"ApprovePhone": func(c context.Context) error {
+			_, err := d.ApprovePhone(signedInAs(t, d, c, "worker"), "worker")
+			return err
+		},
 		"CreateWorkspace": func(c context.Context) error { _, err := d.CreateWorkspace(c, "admin", "Second", 10); return err },
 		"Quota":           func(c context.Context) error { return d.Quota(c, "admin", w.ID, 200) },
 		"RenameWorkspace": func(c context.Context) error { return d.RenameWorkspace(c, "admin", w.ID, "Renamed") },

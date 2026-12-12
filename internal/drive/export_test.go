@@ -395,3 +395,47 @@ var OrgTurnForTest = orgTurn
 func BoundMembership(ctx context.Context, s *Store, org string, r vault.Record) error {
 	return boundMembership(ctx, s.db, org, r)
 }
+
+// LogoutStatements are the statements one logout runs, keyed by name.
+var LogoutStatements = map[string]string{
+	"codes of session":       codesOfSessionSQL,
+	"codes of sid":           codesOfSIDSQL,
+	"codes of subject":       codesOfSubjectSQL,
+	"browsers of session":    browsersOfSessionSQL,
+	"browsers of sid":        browsersOfSIDSQL,
+	"browsers of subject":    browsersOfSubjectSQL,
+	"expired session fences": expiredSessionFencesSQL,
+	"expired sid fences":     expiredSIDFencesSQL,
+	"expired subject fences": expiredSubjectFencesSQL,
+}
+
+// Plan is SQLite's query plan for q, one line per step.
+func Plan(ctx context.Context, s *Store, q string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err = rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			return nil, err
+		}
+		out = append(out, detail)
+	}
+	return out, rows.Err()
+}
+
+// ReconcileOnce runs one bounded batch of ReconcileLogoutFences in its own transaction.
+func ReconcileOnce(ctx context.Context, s *Store, at time.Time) (more bool, err error) {
+	err = s.transaction(ctx, func(tx *sql.Tx) (err error) {
+		more, err = s.ReconcileLogoutFences(ctx, tx, at)
+		return err
+	})
+	return more, err
+}
+
+// FenceBatch is how many fences of each kind one prune transaction reconciles.
+const FenceBatch = fenceBatch

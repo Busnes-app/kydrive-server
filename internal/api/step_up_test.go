@@ -508,7 +508,8 @@ func TestHostedPasswordStepUpRefused(t *testing.T) {
 
 	// Give the break-glass account a revoked device with a queued wipe via the store so we can
 	// verify POST /api/devices/{id}/wipe stays refused even after a password step-up attempt.
-	code, err := m.st.Drive().ApproveLink(t.Context(), "staff", "Recovery laptop", "linux", linkChallenge(), "http://127.0.0.1:53682/cb")
+	login := drive.WithLogin(t.Context(), drive.Login{TokenHash: crypto.SHA256Hex([]byte(staffCookie.Value)), At: time.Now()})
+	code, err := m.st.Drive().ApproveLink(login, "staff", "Recovery laptop", "linux", linkChallenge(), "http://127.0.0.1:53682/cb")
 	if err != nil {
 		t.Fatal(err)
 	}

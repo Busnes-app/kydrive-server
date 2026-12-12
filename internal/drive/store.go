@@ -35,7 +35,24 @@ type Store struct {
 	orgPurger func(context.Context, string) error
 	admission Admission
 	meter     VaultMeter
+	now       func() time.Time
 }
+
+// SetClock replaces the store's clock (nil restores time.Now). For tests.
+func (s *Store) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+}
+
+func (s *Store) nowTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
 type Workspace struct {
 	Kind         string `json:"kind"`
 	ID           string `json:"id"`
@@ -151,7 +168,7 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 	if err = recordTenancy(ctx, db, t); err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, pg: pg, key: key, names: n, tenancy: t, admission: DefaultAdmission, meter: DefaultVaultMeter}
+	s := &Store{db: db, pg: pg, key: key, names: n, tenancy: t, admission: DefaultAdmission, meter: DefaultVaultMeter, now: time.Now}
 	if err = s.migrateTo(ctx, version); err != nil {
 		return nil, err
 	}

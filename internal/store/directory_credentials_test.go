@@ -87,7 +87,8 @@ func TestRevokeDirectoryCredentialsFencesPendingLogins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified := time.Now().Add(-time.Minute) // the paused callback's ID token iat
+	// The login and the cutoff can be expressed in different time zones.
+	verified := time.Now().Add(-time.Minute).In(time.FixedZone("east", 5*60*60))
 	if err := st.Users().RevokeDirectoryCredentials(ctx, u.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +101,7 @@ func TestRevokeDirectoryCredentialsFencesPendingLogins(t *testing.T) {
 	if _, err := st.Sessions().GetSession(ctx, "pending"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("pre-reset session kept", err)
 	}
-	if err := session("fresh", time.Now().Add(2*time.Second)); err != nil {
+	if err := session("fresh", time.Now().Add(2*time.Second).In(time.FixedZone("west", -5*60*60))); err != nil {
 		t.Fatalf("post-reset login: %v", err)
 	}
 }

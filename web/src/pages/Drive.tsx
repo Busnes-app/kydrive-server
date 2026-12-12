@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import { ArrowLeft, ChevronRight, Copy, Download, ExternalLink, FolderInput, FolderOpen, FolderPlus, FolderUp, History, PenLine, RefreshCw, RotateCcw, Share2, Trash2, Upload, X } from 'lucide-react';
 import { HttpError, bytes, breadcrumb, change, ownFilesRefused, editorURL, file, folder, hasEditor, grant, group, list, record, remove, response, version, workspace } from './drive/client';
 import { WorkspaceAdmin } from './drive/WorkspaceAdmin';
+import { ServiceTokens } from './drive/ServiceTokens';
 import { MoveDialog } from './drive/MoveDialog';
 import { ShareDialog } from './drive/ShareDialog';
 import { FileIcon, FolderIcon, iconFor } from './drive/FileIcon';
@@ -323,6 +324,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
         <button className="btn-secondary" disabled={busy}>Save retention</button>
       </form>
     </section>}
+    {current.role === 'manager' && <ServiceTokens key={current.id} workspace={current} />}
     {/* Deleting clears the selection; the next load picks My files. */}
     {admin && <WorkspaceAdmin workspace={current} onRenamed={() => void run(reload)} onDeleted={() => onSelectWorkspace('')} />}
   </div>;
