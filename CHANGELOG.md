@@ -5,6 +5,9 @@ Interface and behaviour changes, newest first.
 ## Unreleased
 
 - **Hosted session and device lifetime ceilings, `vault-browser` SSO logout binding, and service token renewal.**
+  KyIdentity back-channel logout takes effect for matching browser sessions as soon as
+  KyDrive records the logout. Session IDs are scoped to the verified organization.
+  Migration 19 changes the SID fence key, so upgrade all replicas together.
   In hosted multi-tenant mode (`KYDRIVE_TENANCY=multi`; single-tenant/self-hosted installs keep
   existing lifetimes unchanged):
   - Web `ky_session` cookies are capped at 24 h absolute / 8 h sliding idle (5-minute touch

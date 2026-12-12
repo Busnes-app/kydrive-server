@@ -166,3 +166,26 @@ func TestBackchannelMigrationEndsUnboundSSOLogins(t *testing.T) {
 		t.Fatalf("second start: sessions of %q", s)
 	}
 }
+
+func TestSSOLogoutScopeUpgrade(t *testing.T) {
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	db := testdb.Open(t, cfg)
+	if err := run(ctx, db, cfg.Driver, registry[:18]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sso_logouts(sid,expires_at) VALUES('shared',CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, db, cfg.Driver); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sso_logouts(sid,org_id,expires_at) VALUES
+		('shared','a',CURRENT_TIMESTAMP),('shared','b',CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	var legacy int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sso_logouts WHERE sid='shared' AND org_id=''`).Scan(&legacy); err != nil || legacy != 1 {
+		t.Fatalf("unscoped fences=%d err=%v, want 1", legacy, err)
+	}
+}

@@ -31,6 +31,17 @@ func WithLogin(ctx context.Context, l Login) context.Context {
 	return context.WithValue(ctx, loginKey{}, l)
 }
 
+// SessionFencedSQL matches a sessions row until the fence and its remaining
+// sessions are pruned together. A blank org covers single-mode and legacy SIDs.
+const SessionFencedSQL = `(
+	(sessions.sso_sid<>'' AND EXISTS (
+		SELECT 1 FROM sso_logouts f JOIN users u ON u.id=sessions.user_id
+		WHERE f.sid=sessions.sso_sid AND (f.org_id='' OR f.org_id=u.org_id)))
+	OR EXISTS (
+		SELECT 1 FROM sso_subject_logouts f JOIN users u ON ` + ssoSubjectUserMatch + `
+		WHERE u.id=sessions.user_id AND sessions.created_at<f.cutoff)
+)`
+
 // liveLogin refuses, inside tx, a request whose browser sign-in has ended or expired since it
 // was authenticated: a logout or password reset that finds no grant to revoke must not be
 // followed by one. Requests without a browser sign-in (service, device) pass.
@@ -41,7 +52,7 @@ func (s *Store) liveLogin(ctx context.Context, tx *sql.Tx) error {
 	}
 	now := s.nowTime().UTC()
 	var live int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)`, login.TokenHash, now, now).Scan(&live); err != nil || live == 0 {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?) AND NOT `+SessionFencedSQL, login.TokenHash, now, now).Scan(&live); err != nil || live == 0 {
 		return cmp.Or(err, ErrDenied)
 	}
 	return nil
@@ -89,18 +100,29 @@ func (s *Store) RevokeSSOSubjectVaultBrowsers(ctx context.Context, tx *sql.Tx, p
 	return err
 }
 
-// ReconcileLogoutFences deletes pending vault-browser codes and revokes unrevoked vault-browser
-// devices matching any durable session_logouts, sso_logouts, or sso_subject_logouts fence, inside
-// the caller's transaction so expired fences are never dropped before stranded credentials are revoked.
+// ReconcileLogoutFences removes sessions covered by expiring fences and ends
+// fenced browser devices and pending codes in the transaction that prunes fences.
 func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.Time) error {
 	if s == nil {
 		return nil
+	}
+	// Start from expired fences so unrelated logouts need no full session scan.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash IN (
+		SELECT s.token_hash FROM sso_logouts f JOIN sessions s ON s.sso_sid=f.sid
+		JOIN users u ON u.id=s.user_id
+		WHERE f.expires_at<=? AND s.sso_sid<>'' AND (f.org_id='' OR f.org_id=u.org_id)
+		UNION ALL
+		SELECT s.token_hash FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+`
+		JOIN sessions s ON s.user_id=u.id
+		WHERE f.expires_at<=? AND s.created_at<f.cutoff
+	)`, at.UTC(), at.UTC()); err != nil {
+		return err
 	}
 	revokedAt := at.UTC().Unix()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE platform=? AND (
 		session_hash='' OR
 		EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=drive_device_codes.session_hash) OR
-		(sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=drive_device_codes.sso_sid)) OR
+		(sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=drive_device_codes.sso_sid AND (f.org_id='' OR f.org_id=drive_device_codes.org_id))) OR
 		EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+` WHERE u.id=drive_device_codes.user_id AND u.org_id=drive_device_codes.org_id AND `+s.codeBeforeSubjectCutoff("drive_device_codes", "f")+`)
 	)`, VaultBrowserPlatform); err != nil {
 		return err

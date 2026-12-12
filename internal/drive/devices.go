@@ -283,7 +283,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 			}
 			var live, fenced int
 			if err := tx.QueryRowContext(ctx, `SELECT
- (SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)),
+ (SELECT COUNT(*) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?) AND NOT `+SessionFencedSQL+`),
  (SELECT COUNT(*) FROM session_logouts WHERE token_hash=?)`, sessionHash, nowT, nowT, sessionHash).Scan(&live, &fenced); err != nil {
 				return err
 			}
@@ -334,7 +334,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		var live, fenced int
 		if serr := s.db.QueryRowContext(ctx, `SELECT
- (SELECT COUNT(1) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?)),
+ (SELECT COUNT(1) FROM sessions WHERE token_hash=? AND expires_at>? AND (hard_expires_at IS NULL OR hard_expires_at>?) AND NOT `+SessionFencedSQL+`),
  (SELECT COUNT(1) FROM session_logouts WHERE token_hash=?)`, redeemedSessionHash, nowT, nowT, redeemedSessionHash).Scan(&live, &fenced); serr != nil || live == 0 || fenced > 0 {
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
 			return "", "", ErrDenied
@@ -345,9 +345,10 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		var ssoFenced int
 		if ferr := s.db.QueryRowContext(ctx, `SELECT
- (SELECT COUNT(1) FROM sso_logouts WHERE sid=? AND sid<>'') +
+ (SELECT COUNT(1) FROM sso_logouts f JOIN users u ON u.id=?
+  WHERE f.sid=? AND f.sid<>'' AND (f.org_id='' OR f.org_id=u.org_id)) +
  (SELECT COUNT(1) FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUserMatch+`
-  WHERE u.id=? AND f.cutoff>?)`, ssoSID, user, loginTime).Scan(&ssoFenced); ferr != nil || ssoFenced > 0 {
+  WHERE u.id=? AND f.cutoff>?)`, user, ssoSID, user, loginTime).Scan(&ssoFenced); ferr != nil || ssoFenced > 0 {
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
 			return "", "", ErrDenied
 		}
@@ -387,7 +388,7 @@ func (s *Store) vaultBrowserFencedSQL(dev string) (string, []any) {
 	return `(` + dev + `.platform=? AND (` +
 			dev + `.session_hash='' OR ` +
 			`EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=` + dev + `.session_hash) OR ` +
-			`(` + dev + `.sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=` + dev + `.sso_sid)) OR ` +
+			`(` + dev + `.sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=` + dev + `.sso_sid AND (f.org_id='' OR f.org_id=` + dev + `.org_id))) OR ` +
 			`EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON ` + ssoSubjectUserMatch + ` WHERE u.id=` + dev + `.user_id AND u.org_id=` + dev + `.org_id AND ` + s.deviceBeforeSubjectCutoff(dev, "f") + `)` +
 			`))`,
 		[]any{VaultBrowserPlatform}

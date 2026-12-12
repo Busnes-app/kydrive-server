@@ -638,6 +638,13 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 		return w
 	}
 
+	checkSession := func(stage string, cookie *http.Cookie, want int) {
+		t.Helper()
+		if got := authCheck(t, m.srv, cookie); got != want {
+			t.Errorf("%s: browser session got %d, want %d", stage, got, want)
+		}
+	}
+
 	// --- Part 1: SID back-channel logout ---
 	s1 := sessionCookie(ssoLoginAt(t, m.srv, f, "alice", "sid-bc-fence-1", base.Add(-10*time.Second)))
 	s2 := sessionCookie(ssoLoginAt(t, m.srv, f, "alice", "sid-bc-fence-2", base.Add(-10*time.Second)))
@@ -683,6 +690,8 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 
 	<-paused
 
+	checkSession("paused SID logout", s1, http.StatusUnauthorized)
+	checkSession("other SID", s2, http.StatusOK)
 	// 1a. Device row is still unrevoked, yet live sso_logouts fence rejects vb1 immediately while keeping vb2 & native working.
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-1' AND revoked_at=0`); n != 1 {
 		t.Fatalf("expected unrevoked sid device row while paused: %d", n)
@@ -711,9 +720,12 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 		t.Fatalf("vb1 after cancelled sid back-channel logout: got %d, want 401", w.Code)
 	}
 
+	checkSession("cancelled SID logout", s1, http.StatusUnauthorized)
+
 	// 1c. Advance past SSOLogoutFence (10m) before PruneDevices runs: vb1 must stay rejected,
 	// and PruneDevices must reconcile the stranded device and pending code before removing the expired fence.
 	cur = cur.Add(store.SSOLogoutFence + 5*time.Minute)
+	checkSession("expired SID fence", s1, http.StatusUnauthorized)
 	if w := vaultBrowserAccount(m.srv, vb1, origin); w.Code != http.StatusUnauthorized {
 		t.Fatalf("vb1 past fence expires_at before pruning: got %d, want 401", w.Code)
 	}
@@ -726,6 +738,10 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_device_codes WHERE sso_sid='sid-bc-fence-1'`); n != 0 {
 		t.Fatalf("PruneDevices left %d sid-fenced device codes", n)
 	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sessions WHERE sso_sid='sid-bc-fence-1'`); n != 0 {
+		t.Errorf("pruned SID fence: %d session rows left", n)
+	}
+	checkSession("pruned SID fence", s1, http.StatusUnauthorized)
 	if n := m.count(t, `SELECT COUNT(*) FROM sso_logouts WHERE sid='sid-bc-fence-1'`); n != 0 {
 		t.Fatalf("PruneDevices left %d expired sso_logouts rows", n)
 	}
@@ -774,6 +790,7 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 
 	<-subPaused
 
+	checkSession("paused subject logout", sBobOld, http.StatusUnauthorized)
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-sub-old' AND revoked_at=0`); n != 1 {
 		t.Fatalf("expected unrevoked subject device row while paused: %d", n)
 	}
@@ -797,6 +814,8 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 		t.Fatalf("vbBobOld after cancelled subject back-channel logout: got %d, want 401", w.Code)
 	}
 
+	checkSession("cancelled subject logout", sBobOld, http.StatusUnauthorized)
+
 	// A fresh post-cutoff SSO login for bob succeeds and its vault-browser device works while vbBobOld stays fenced.
 	cur = cur.Add(5 * time.Second)
 	sBobNew := sessionCookie(ssoLoginAt(t, m.srv, f, "bob", "sid-sub-new", cur))
@@ -812,6 +831,7 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	// Advance past SSOLogoutFence and prune: stranded pre-cutoff device + code are reconciled,
 	// expired subject fence is removed, and post-cutoff vbBobNew stays usable.
 	cur = cur.Add(store.SSOLogoutFence + 5*time.Minute)
+	checkSession("expired subject fence", sBobOld, http.StatusUnauthorized)
 	if w := vaultBrowserAccount(m.srv, vbBobOld, origin); w.Code != http.StatusUnauthorized {
 		t.Fatalf("vbBobOld past subject fence expires_at before pruning: got %d, want 401", w.Code)
 	}
@@ -824,6 +844,11 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_device_codes WHERE sso_sid='sid-sub-old'`); n != 0 {
 		t.Fatalf("PruneDevices left %d subject-fenced device codes", n)
 	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sessions WHERE sso_sid='sid-sub-old'`); n != 0 {
+		t.Errorf("pruned subject fence: %d session rows left", n)
+	}
+	checkSession("pruned subject fence", sBobOld, http.StatusUnauthorized)
+	checkSession("post-cutoff login after pruning", sBobNew, http.StatusOK)
 	if n := m.count(t, `SELECT COUNT(*) FROM sso_subject_logouts WHERE subject='bob'`); n != 0 {
 		t.Fatalf("PruneDevices left %d expired sso_subject_logouts rows", n)
 	}
@@ -866,6 +891,10 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	if w := postLogout(m.srv, f.logoutToken(t, "alice", "sid-bc-unrelated")); w.Code != http.StatusOK {
 		t.Fatalf("unrelated sid logout: %d %s", w.Code, w.Body)
 	}
+	if n := m.count(t, `SELECT COUNT(*) FROM sessions WHERE sso_sid='sid-bc-fence-3'`); n != 0 {
+		t.Errorf("subsequent SID logout: %d session rows left", n)
+	}
+	checkSession("subsequent SID logout", s3, http.StatusUnauthorized)
 	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE sso_sid='sid-bc-fence-3' AND revoked_at=0`); n != 0 {
 		t.Fatalf("subsequent logout dropped expired fence without reconciling stranded device: %d unrevoked", n)
 	}

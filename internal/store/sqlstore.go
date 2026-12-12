@@ -913,7 +913,7 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if !sess.LastActiveAt.IsZero() {
 			lastActive = sess.LastActiveAt.UTC()
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only, hard_expires_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt, sess.ExpiresAt, sess.SSOSID, stepUp, sess.ExportOnly, hardExp, lastActive)
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only, hard_expires_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt.UTC(), sess.ExpiresAt, sess.SSOSID, stepUp, sess.ExportOnly, hardExp, lastActive)
 		return err
 	})
 	if err != nil {
@@ -922,12 +922,10 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 	// Check the fences only after the session committed: EndSSOSession and EndSSOSubject
 	// commit their fence before deleting, so under read committed one of the two always
 	// sees the other.
-	now := s.store.now().UTC()
-	var fenced int
-	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT
- (SELECT COUNT(1) FROM sso_logouts WHERE sid = ? AND sid <> '' AND expires_at > ?) +
- (SELECT COUNT(1) FROM sso_subject_logouts f JOIN users u ON `+ssoSubjectUser+`
-  WHERE u.id = ? AND f.cutoff > ? AND f.expires_at > ?)`), sess.SSOSID, now, sess.UserID, sess.CreatedAt.UTC(), now).Scan(&fenced); err != nil || fenced > 0 {
+	var live bool
+	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT EXISTS (
+		SELECT 1 FROM sessions WHERE token_hash = ? AND NOT `+drive.SessionFencedSQL+`
+	)`), sess.TokenHash).Scan(&live); err != nil || !live {
 		_ = s.DeleteSession(ctx, sess.TokenHash)
 		if err != nil {
 			return err
@@ -954,7 +952,8 @@ func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fence
 		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sso_logouts WHERE expires_at <= ?`), now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, expires_at) VALUES (?, ?) ON CONFLICT (sid) DO UPDATE SET expires_at = excluded.expires_at`), sid, fenceUntil.UTC())
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, org_id, expires_at) VALUES (?, ?, ?)
+ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid, org, fenceUntil.UTC())
 		return err
 	}); err != nil {
 		return 0, err
@@ -1109,8 +1108,7 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
 	q := s.store.rebind(`
 SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, step_up_action, bound_step_up_at, export_only, hard_expires_at, last_active_at
-FROM sessions WHERE token_hash = ?
-`)
+FROM sessions WHERE token_hash = ? AND NOT ` + drive.SessionFencedSQL)
 	var sess Session
 	var stepUp, bound, hardExp, lastActive sql.NullTime
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
