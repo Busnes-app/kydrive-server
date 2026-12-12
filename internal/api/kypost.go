@@ -281,9 +281,10 @@ func (s *Server) kypostSigned(event string, limit int, h func(r *http.Request, u
 				storageGrantPending(w)
 			}
 		}
-		rec := &store.AuditRecord{UserID: cmp.Or(user, "kypost"), Action: "kypost." + strings.TrimPrefix(event, "kypost.drive."), Resource: "event:" + id, Details: "outcome=ok", IPAddress: s.requestIP(r)}
+		rec := &store.AuditRecord{UserID: cmp.Or(user, "kypost"), Action: "kypost." + strings.TrimPrefix(event, "kypost.drive."), Resource: "event:" + id, Details: "outcome=ok"}
 		if out.code != "" && out.code != "duplicate" {
 			rec.Details = "refused=" + out.code
+			rec.IPAddress = s.hashIP(r)
 			out.body = map[string]string{"error": http.StatusText(out.status), "code": out.code}
 		}
 		// Only verified events are audited: an unsigned caller must not fill the log.
@@ -546,7 +547,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		w.Header().Set("Upload-Offset", strconv.FormatInt(received, 10))
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		s.audit(r.Context(), &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID, IPAddress: s.requestIP(r)})
+		s.audit(r.Context(), &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
 		s.writeJSON(w, http.StatusCreated, map[string]any{"file_id": f.ID, "name": f.Name, "size": f.Size})
 	}
 }
@@ -590,7 +591,7 @@ func (s *Server) handleKyPostSetting(w http.ResponseWriter, r *http.Request) {
 			s.driveError(w, err)
 			return
 		}
-		s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "kypost.switch", Resource: "user:" + user.ID, Details: "enabled=" + strconv.FormatBool(*in.Enabled), IPAddress: s.requestIP(r)})
+		s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "kypost.switch", Resource: "user:" + user.ID, Details: "enabled=" + strconv.FormatBool(*in.Enabled)})
 	}
 	p, _ := s.kypostFor(r.Context(), user.ID, s.kypost.peer.Load())
 	out := map[string]bool{"paired": p != nil, "enabled": false}

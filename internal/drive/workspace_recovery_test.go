@@ -144,11 +144,11 @@ func TestRecoverableDeleteWorkspace(t *testing.T) {
 	}
 
 	del := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" recoverable=true files=2 folders=1 links=1 service_tokens=1`
+	want := w.ID + ` recoverable=true files=2 folders=1 links=1 service_tokens=1`
 	if len(del) != 1 || del[0] != want {
 		t.Fatalf("delete events %q, want [%q]", del, want)
 	}
-	if got := events(t, d, "workspace.restored"); len(got) != 1 || got[0] != w.ID+` name="Organization"` {
+	if got := events(t, d, "workspace.restored"); len(got) != 1 || got[0] != w.ID {
 		t.Fatalf("restore events %q", got)
 	}
 }
@@ -222,7 +222,7 @@ func TestPurgeDeletedWorkspaces(t *testing.T) {
 		t.Fatalf("still listed: %v %v", gone, err)
 	}
 	got := events(t, d, "workspace.purged")
-	want := w.ID + ` name="Organization" versions=2 files=2 folders=1 links=0 shares=1 grants=1 service_tokens=0`
+	want := w.ID + ` versions=2 files=2 folders=1 links=0 shares=1 grants=1 service_tokens=0`
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("purge events %q, want [%q]", got, want)
 	}

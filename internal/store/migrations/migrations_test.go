@@ -1,8 +1,10 @@
 package migrations
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,8 +41,16 @@ func TestCaseDuplicateUsernamesDeferTheUniqueIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var logs bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prevOut)
 	if err = Run(ctx, db, cfg.Driver); err != nil {
 		t.Fatalf("upgrade stopped by case-only duplicates: %v", err)
+	}
+	log.SetOutput(prevOut)
+	if got := logs.String(); !strings.Contains(got, "2 accounts have usernames that differ only by case") || strings.Contains(strings.ToLower(got), "alice") {
+		t.Fatalf("case-duplicate warning must log count without usernames, got %q", got)
 	}
 	var applied int
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM schema_migrations").Scan(&applied); err != nil || applied != len(registry) {

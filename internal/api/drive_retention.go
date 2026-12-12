@@ -41,7 +41,7 @@ func (s *Server) driveTrashRetention(w http.ResponseWriter, r *http.Request) {
 			s.driveError(w, err)
 			return
 		}
-		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.trash_retention", Resource: "drive", Details: fmt.Sprintf("trash_days=%d", *in.TrashDays), IPAddress: s.requestIP(r)}); err != nil {
+		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.trash_retention", Resource: "drive", Details: fmt.Sprintf("trash_days=%d", *in.TrashDays)}); err != nil {
 			log.Printf("trash retention audit not recorded: %v", err)
 		}
 	}

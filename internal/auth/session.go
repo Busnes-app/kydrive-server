@@ -71,8 +71,6 @@ func (sm *SessionManager) issue(ctx context.Context, w http.ResponseWriter, r *h
 		ExportOnly: exportOnly,
 		TokenHash:  tokenHash,
 		UserID:     user.ID,
-		UserAgent:  r.UserAgent(),
-		IPAddress:  ClientIP(r, sm.config.TrustedProxies),
 		CreatedAt:  authenticatedAt,
 		ExpiresAt:  time.Now().UTC().Add(ttl),
 		SSOSID:     sid,

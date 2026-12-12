@@ -386,46 +386,35 @@ var errSkipDDL = errors.New("skip migration DDL")
 
 const usernameIndex = `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username))`
 
-// caseDuplicateUsernames lists, quoted, the usernames that differ from another only by case.
-func caseDuplicateUsernames(ctx context.Context, q interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT username FROM users WHERE LOWER(username) IN (SELECT LOWER(username) FROM users GROUP BY LOWER(username) HAVING COUNT(*) > 1) ORDER BY LOWER(username), username`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, fmt.Sprintf("%q", name))
-	}
-	return names, rows.Err()
+// caseDuplicateUsernameCount counts accounts whose usernames differ from another only by case.
+func caseDuplicateUsernameCount(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int, error) {
+	var count int
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE LOWER(username) IN (SELECT LOWER(username) FROM users GROUP BY LOWER(username) HAVING COUNT(*) > 1)`).Scan(&count)
+	return count, err
 }
 
 // deferIndexWhileCaseDuplicates never stops an upgrade: which account keeps a name is an
 // operator decision, so while names clash the index waits (ensureUsernameIndex) and the store
 // refuses new case variants; nothing is renamed.
 func deferIndexWhileCaseDuplicates(ctx context.Context, tx *sql.Tx) error {
-	names, err := caseDuplicateUsernames(ctx, tx)
-	if err == nil && len(names) > 0 {
+	count, err := caseDuplicateUsernameCount(ctx, tx)
+	if err == nil && count > 0 {
 		err = errSkipDDL
 	}
 	return err
 }
 
 // ensureUsernameIndex creates the case-insensitive username index once no names clash, and
-// otherwise names the clashes at every start until an operator renames them.
+// otherwise logs the clash count at every start until an operator renames them.
 func ensureUsernameIndex(ctx context.Context, db *sql.DB) error {
-	names, err := caseDuplicateUsernames(ctx, db)
+	count, err := caseDuplicateUsernameCount(ctx, db)
 	if err != nil {
 		return err
 	}
-	if len(names) > 0 {
-		log.Printf("usernames differ only by case: %s; new case variants are refused, and the case-insensitive username index is created once all but one of each are renamed (rename-local-admin or the directory)", strings.Join(names, ", "))
+	if count > 0 {
+		log.Printf("%d accounts have usernames that differ only by case; new case variants are refused, and the case-insensitive username index is created once all but one of each are renamed (rename-local-admin or the directory)", count)
 		return nil
 	}
 	_, err = db.ExecContext(ctx, usernameIndex)

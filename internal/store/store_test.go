@@ -143,6 +143,9 @@ func TestSessionStoreLifecycle(t *testing.T) {
 	if got.UserID != userID {
 		t.Errorf("expected userID %s, got %s", userID, got.UserID)
 	}
+	if got.UserAgent != "" || got.IPAddress != "" {
+		t.Errorf("session persisted user_agent=%q ip_address=%q, want both empty", got.UserAgent, got.IPAddress)
+	}
 
 	if err := st.Sessions().DeleteSession(ctx, tokenHash); err != nil {
 		t.Fatalf("DeleteSession error: %v", err)

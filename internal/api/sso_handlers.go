@@ -334,7 +334,7 @@ func (s *Server) inOrg(r *http.Request, u *store.User, org, entry string) bool {
 	if err == nil && have == org && org != "" {
 		return true
 	}
-	s.audit(r.Context(), &store.AuditRecord{UserID: u.ID, Action: "tenancy.org_mismatch", Resource: "user", Details: "entry=" + entry, IPAddress: s.requestIP(r)})
+	s.audit(r.Context(), &store.AuditRecord{UserID: u.ID, Action: "tenancy.org_mismatch", Resource: "user", Details: "entry=" + entry, IPAddress: s.hashIP(r)})
 	return false
 }
 
@@ -394,7 +394,7 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
 		return
 	}
-	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=sso action=" + action, IPAddress: s.requestIP(r)})
+	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=sso action=" + action})
 	http.Redirect(w, r, signInReturn(back), http.StatusFound)
 }
 
@@ -441,7 +441,7 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	// A token acts once, spent with the revocation it carries: a replay answers like the first
 	// delivery and changes nothing, and a failed revocation leaves it for the retry.
 	token := store.LogoutToken{JTI: claims.JTI, Expires: claims.Expires}
-	rec := &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", IPAddress: s.requestIP(r)}
+	rec := &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session"}
 	fenceUntil := time.Now().Add(store.SSOLogoutFence)
 	if claims.SessionID != "" {
 		org := ""
