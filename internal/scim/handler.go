@@ -92,7 +92,7 @@ func (h *userResourceHandler) Create(r *http.Request, attrs protocol.ResourceAtt
 	if err != nil {
 		return protocol.Resource{}, scimStoreError(err, "")
 	}
-	if err := h.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "scim.user.create", Resource: user.Username}); err != nil {
+	if err := h.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "scim.user.create", Resource: user.ID}); err != nil {
 		log.Printf("audit scim.user.create not recorded: %v", err)
 	}
 	return userResource(user), nil

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/iphash"
 	"github.com/Busnes-app/ky-primitives/netallow"
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/ky-primitives/syncauth"
@@ -87,6 +88,8 @@ type Server struct {
 	// holds the validated CryptPad main and sandbox origins (empty when unconfigured).
 	csp             string
 	cryptPadOrigins []string
+	// ipHasher produces ephemeral 24-hour rotating keyed IP hashes for failure/denial audit rows.
+	ipHasher *iphash.Hasher
 }
 
 const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
@@ -192,6 +195,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		now:       time.Now,
 		maxExport: maxExport,
 		shared:    st.Shared(),
+		ipHasher:  iphash.New(),
 	}
 	s.vaultBudget = defaultVaultBudget
 	s.csp = defaultCSP
@@ -211,6 +215,14 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	s.newKyPost()
 	s.routes()
 	return s
+}
+
+// Close releases background resources owned by the server, including stopping
+// the ephemeral IP hasher's rotation timer and zeroing its in-memory key.
+func (s *Server) Close() {
+	if s.ipHasher != nil {
+		s.ipHasher.Close()
+	}
 }
 
 // StopBackupCollection cancels detached deposits still collecting their payload, so shutdown
@@ -368,11 +380,20 @@ func bumpWindow(entry attemptWindow, now time.Time, window time.Duration) attemp
 	return entry
 }
 
-// requestIP is the limiter's key for unauthenticated routes. It resolves to the same address
-// a session is bound to, and honours X-Forwarded-For only from a configured trusted proxy:
-// keying on a caller-supplied header would make every limit here bypassable.
+// requestIP is the limiter's key for unauthenticated routes. It honours X-Forwarded-For only
+// from a configured trusted proxy: keying on a caller-supplied header would make every limit
+// here bypassable.
 func (s *Server) requestIP(r *http.Request) string {
 	return auth.ClientIP(r, s.config.Security.TrustedProxies)
+}
+
+// hashIP returns an ephemeral 24-hour rotating keyed hash ("iph_...") of the caller's IP for
+// failure and denial audit rows. Raw IPs are never written to audit records or logs.
+func (s *Server) hashIP(r *http.Request) string {
+	if r == nil || s.ipHasher == nil {
+		return ""
+	}
+	return s.ipHasher.Hash(s.requestIP(r))
 }
 
 // officeBudget is what all allowlisted office networks together may spend each minute on one
@@ -562,7 +583,11 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 		}
 		ctx := drive.WithOrg(r.Context(), org)
 		if r.Method == http.MethodGet {
-			if err := d.StaffRead(ctx, s.driveUser(r).ID, r.URL.Path); err != nil {
+			route := r.Pattern
+			if route == "" {
+				route = "orgAdmin.read"
+			}
+			if err := d.StaffRead(ctx, s.driveUser(r).ID, route); err != nil {
 				s.writeError(w, http.StatusInternalServerError, "Internal server error")
 				return
 			}

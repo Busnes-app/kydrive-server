@@ -213,3 +213,49 @@ func TestSCIMPatchAcceptsSchemaURNPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestSCIMUserCreateAuditUsesOpaqueUserID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t), testdb.Key)
+	if err != nil {
+		t.Fatalf("failed to open test store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := scim.NewServer(st, config.SCIMConfig{Enabled: true, BearerToken: "tok"}, "http://localhost")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+
+	const canaryUsername = "scim_canary_user_99"
+	body, _ := json.Marshal(map[string]any{
+		"schemas":     []string{scim.SchemaUser},
+		"userName":    canaryUsername,
+		"displayName": "Canary User",
+		"active":      true,
+	})
+	req := httptest.NewRequest("POST", "/scim/v2/Users", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.AuthMiddleware(mux).ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var created struct{ ID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("decode created: %v %s", err, w.Body.String())
+	}
+
+	records, n, err := st.Audit().ListAuditRecords(ctx, 0, 10)
+	if err != nil || n != 1 {
+		t.Fatalf("ListAuditRecords: n=%d err=%v", n, err)
+	}
+	rec := records[0]
+	if rec.Action != "scim.user.create" || rec.Resource != created.ID {
+		t.Fatalf("audit record = %+v, want action=scim.user.create resource=%q", rec, created.ID)
+	}
+	if rec.Resource == canaryUsername || rec.Details != "" || rec.IPAddress != "" {
+		t.Fatalf("audit record leaked PII or IP: %+v", rec)
+	}
+}

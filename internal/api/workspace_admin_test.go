@@ -81,7 +81,7 @@ func TestWorkspaceRenameAndDeleteRoutes(t *testing.T) {
 	expect("GET", ws+"/changes", "", "boss", 403)
 	expect("GET", ws+"/snapshot", "", "boss", 403)
 	body := expect("GET", "/api/drive/audit", "", "boss", 200)
-	if strings.Count(body, `"workspace.deleted"`) != 1 || !strings.Contains(body, `name=\"Design\"`) || !strings.Contains(body, `from=\"Studio\" to=\"Design\"`) {
+	if strings.Count(body, `"workspace.deleted"`) != 1 || strings.Count(body, `"workspace.renamed"`) != 1 || !strings.Contains(body, studio) || strings.Contains(body, "Studio") || strings.Contains(body, "Design") {
 		t.Fatalf("audit: %s", body)
 	}
 }

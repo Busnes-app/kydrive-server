@@ -40,4 +40,7 @@ func TestRenameLocalAdminKeepsDirectoryIdentitySeparate(t *testing.T) {
 	if err != nil || n != 1 || rows[0].Action != "auth.local_admin_renamed" {
 		t.Fatal("missing atomic audit", rows, n, err)
 	}
+	if rows[0].Resource != "local" || rows[0].Details != "local administrator renamed" {
+		t.Fatalf("rename audit leaked usernames: resource=%q details=%q", rows[0].Resource, rows[0].Details)
+	}
 }

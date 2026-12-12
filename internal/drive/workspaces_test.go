@@ -79,7 +79,7 @@ func TestRenameWorkspace(t *testing.T) {
 		t.Fatalf("names after rename: %v", names)
 	}
 	got := events(t, d, "workspace.renamed")
-	want := []string{studio.ID + ` from="studio" to="Design"`, studio.ID + ` from="Studio" to="studio"`}
+	want := []string{studio.ID, studio.ID}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("rename events %q, want %q", got, want)
 	}
@@ -178,7 +178,7 @@ func TestDeleteWorkspace(t *testing.T) {
 	// Deleting again changes nothing and records nothing.
 	must(deleteEmpty(d, ctx, "admin", w.ID))
 	got := events(t, d, "workspace.deleted")
-	want := w.ID + ` name="Organization" links=1 shares=1 grants=1 service_tokens=1`
+	want := w.ID + ` links=1 shares=1 grants=1 service_tokens=1`
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("delete events %q, want [%q]", got, want)
 	}
