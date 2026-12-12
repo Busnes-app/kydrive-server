@@ -20,11 +20,11 @@ const (
 )
 
 func (s *Server) auditRecovery(ctx context.Context, r *http.Request, user, action string, err error) {
-	result := "ok"
+	result, ip := "ok", ""
 	if err != nil {
-		result = "refused"
+		result, ip = "refused", s.hashIP(r)
 	}
-	s.audit(ctx, &store.AuditRecord{UserID: user, Action: action, Resource: "vault-recovery", Details: "result=" + result, IPAddress: s.requestIP(r)})
+	s.audit(ctx, &store.AuditRecord{UserID: user, Action: action, Resource: "vault-recovery", Details: "result=" + result, IPAddress: ip})
 }
 
 var errRecoveryLimit = errors.New("recovery rate limit")

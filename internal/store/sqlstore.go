@@ -256,7 +256,7 @@ func (u *userStore) RenameLocalAdmin(ctx context.Context, oldName, newName strin
 		if _, err = tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET username=?, updated_at=? WHERE id=? AND sso_provider='local' AND role='admin'`), newName, now, id); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, u.store.auditSQL(), id, "auth.local_admin_renamed", id, oldName+" -> "+newName, "operator-cli", now); err != nil {
+		if _, err = tx.ExecContext(ctx, u.store.auditSQL(), id, "auth.local_admin_renamed", id, "local administrator renamed", "operator-cli", now); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -913,7 +913,7 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 		if !sess.LastActiveAt.IsZero() {
 			lastActive = sess.LastActiveAt.UTC()
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only, hard_expires_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.UserAgent, sess.IPAddress, sess.CreatedAt.UTC(), sess.ExpiresAt, sess.SSOSID, stepUp, sess.ExportOnly, hardExp, lastActive)
+		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sessions (token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, export_only, hard_expires_at, last_active_at) VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)`), sess.TokenHash, sess.UserID, sess.CreatedAt.UTC(), sess.ExpiresAt, sess.SSOSID, stepUp, sess.ExportOnly, hardExp, lastActive)
 		return err
 	})
 	if err != nil {
@@ -1063,7 +1063,7 @@ func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash,
 		if n != 1 {
 			return ErrNotFound
 		}
-		return u.revokePasswordGrants(ctx, tx, userID, details, ip, now)
+		return u.revokePasswordGrants(ctx, tx, userID, details, now)
 	})
 }
 
@@ -1087,21 +1087,21 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 		if n != 1 {
 			return ErrNotFound
 		}
-		if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions and credentials revoked", "", now); err != nil {
+		if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions and credentials revoked", now); err != nil {
 			return err
 		}
 		return tx.Commit()
 	})
 }
 
-func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details, ip string, now time.Time) error {
+func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID, details string, now time.Time) error {
 	if err := u.store.revokeGrants(ctx, tx, userID); err != nil {
 		return err
 	}
 	if err := u.store.drive.RevokeUserCredentials(ctx, tx, userID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, u.store.auditSQL(), userID, "auth.password_changed", "user", details, ip, now)
+	_, err := tx.ExecContext(ctx, u.store.auditSQL(), userID, "auth.password_changed", "user", details, "", now)
 	return err
 }
 

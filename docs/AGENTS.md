@@ -13,6 +13,7 @@ Own operator documentation, restore instructions, security references, integrati
 - Recovery instructions must restore the sealed integration configuration and the exact bound bulk snapshot; never treat metadata alone as a complete restore.
 
 ## Verification
+- Run `go test ./docs/superpowers/specs` to check the desktop handoff formulas in `2026-12-11-native-vault-clients.md`. This checks the proposed protocol only.
 - Check referenced paths exist. Restore checks are in `internal/backup`.
 - Run `mdbook build docs`, `python3 docs/check-links.py`, and `python3 docs/check-strong-crypto-compose.py`.
 

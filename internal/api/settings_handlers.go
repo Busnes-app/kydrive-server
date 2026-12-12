@@ -175,11 +175,10 @@ func (s *Server) handleSetExemptNetworks(w http.ResponseWriter, r *http.Request)
 	}
 	s.exempt.Store(combined)
 	s.audit(ctx, &store.AuditRecord{
-		UserID:    s.driveUser(r).ID,
-		Action:    "admin.rate_limit_networks",
-		Resource:  "settings",
-		Details:   fmt.Sprintf("from=%q to=%q", previous, stored),
-		IPAddress: s.requestIP(r),
+		UserID:   s.driveUser(r).ID,
+		Action:   "admin.rate_limit_networks",
+		Resource: "settings",
+		Details:  fmt.Sprintf("from=%q to=%q", previous, stored),
 	})
 	s.writeJSON(w, http.StatusOK, s.exemptNetworksStatus(stored))
 }

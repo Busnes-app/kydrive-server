@@ -51,14 +51,10 @@ func (s *Store) RenameWorkspace(ctx context.Context, user, workspace, name strin
 		if err := nameFree(ctx, tx, org, name, workspace); err != nil {
 			return err
 		}
-		var old string
-		if err := tx.QueryRowContext(ctx, `SELECT name FROM drive_workspaces WHERE id=?`, workspace).Scan(&old); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_workspaces SET name=? WHERE id=?`, name, workspace); err != nil {
 			return err
 		}
-		return event(ctx, tx, user, "workspace.renamed", fmt.Sprintf("%s from=%q to=%q", workspace, old, name))
+		return event(ctx, tx, user, "workspace.renamed", workspace)
 	})
 }
 
@@ -113,7 +109,7 @@ func (s *Store) DeleteWorkspace(ctx context.Context, user, workspace, confirm st
 			workspace, workspace, workspace, now.Unix(), now.Unix()-int64(completionClaim/time.Second), workspace, workspace).Scan(&files, &folders, &uploads, &suite, &vaults); err != nil {
 			return err
 		}
-		resource := fmt.Sprintf("%s name=%q", workspace, name)
+		resource := workspace
 		// A suite group's workspace is never removed, even empty: KyIdentity may turn it on again.
 		// A bound workspace holds its vault's files, so it is deleted recoverably too.
 		if files+folders+vaults > 0 || suite > 0 {
@@ -166,11 +162,10 @@ func (s *Store) RestoreWorkspace(ctx context.Context, user, workspace string) er
 				return ErrDenied
 			}
 		}
-		name, err := restoreWorkspace(ctx, tx, workspace)
-		if err != nil {
+		if _, err := restoreWorkspace(ctx, tx, workspace); err != nil {
 			return err
 		}
-		return event(ctx, tx, user, "workspace.restored", fmt.Sprintf("%s name=%q", workspace, name))
+		return event(ctx, tx, user, "workspace.restored", workspace)
 	})
 }
 
@@ -252,8 +247,8 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 		var b []OrgBlob
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
-			var name, org string
-			err := tx.QueryRowContext(ctx, `SELECT name,org_id FROM drive_workspaces WHERE id=? AND `+expired, id, stamp, days).Scan(&name, &org)
+			var org string
+			err := tx.QueryRowContext(ctx, `SELECT org_id FROM drive_workspaces WHERE id=? AND `+expired, id, stamp, days).Scan(&org)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil // restored meanwhile
 			}
@@ -299,7 +294,7 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 				return err
 			}
 			b = inOrg(org, append(ids, vaultBlobs...))
-			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", fmt.Sprintf("%s name=%q", id, name)+counts+rest)
+			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", id+counts+rest)
 		})
 		if err != nil {
 			return blobs, err // a rolled-back purge still references b

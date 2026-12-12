@@ -93,6 +93,7 @@ func setupMultiServer(t *testing.T) *multiAPI {
 	ctx := context.Background()
 	st, raw, dir := m.st, m.db, m.cfg.Database.DataDir
 	m.srv = api.NewServer(m.cfg, st)
+	t.Cleanup(m.srv.Close)
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := raw.Exec(q, args...); err != nil {

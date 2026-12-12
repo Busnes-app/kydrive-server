@@ -131,7 +131,7 @@ func (s *Server) requireStepUpOrKeyring(h http.HandlerFunc) http.HandlerFunc {
 		sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
 		if sess != nil && !s.stepUpFresh(sess, stepUpApprove) {
 			if until := s.spendKeyringApprove(r, sess); until != 0 {
-				s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_keyring", Resource: "session", IPAddress: s.requestIP(r)})
+				s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_keyring", Resource: "session"})
 				rec := &statusRecorder{ResponseWriter: w}
 				h(rec, r)
 				// A refused or failed approval linked nothing, so it must not use up the one window.
