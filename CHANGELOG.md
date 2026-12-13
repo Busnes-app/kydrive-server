@@ -24,7 +24,7 @@ Interface and behaviour changes, newest first.
     unrevoked rows), return a visible 401 `service_token_expired` reason when expired, and gain
     listing (`GET /api/drive/workspaces/{id}/tokens`), step-up-gated renewal/rotation
     (`POST /api/drive/tokens/{id}/renew`), and a Workspace settings panel showing expiry and Renew/Revoke.
-- Krotri Drive shows the shared bird during sign-in and a still image for reduced motion.
+- Krotri Drive shows the shared bird above the app name and session status during sign-in and a still image for reduced motion.
 
 - **A wipe and a device approval each take a step-up of their own, used once; a revoke never
   waits for one.** `DELETE /api/devices/{id}` always revokes. If the revoke should wipe (`wipe=true`,

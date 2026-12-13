@@ -8,7 +8,7 @@ Owns user interface components, static release assets, the web app installation 
 
 ## Local Contracts
 
-- Hosted Krotri sign-in uses the 64px bird while the session or automatic SSO is pending. Keep the static image for reduced motion and show prompts, errors and ready views immediately.
+- Hosted Krotri sign-in shows the 64px bird, the branded app name and “Checking your session” in that order while the session or automatic SSO is pending. Keep the static image for reduced motion and show prompts, errors and ready views immediately.
 - Named suite palettes get their status colours from ky-ui `applyThemeVariables` (inline). Browser regressions measure the five named light halves' status text against both page and panel surfaces. The filled `.btn-danger` takes the page colour (`--bg`) as its label under every named suite palette, because the tint can make the fill too dark for a dark `--button-text`; Busnes keeps `--button-text`. `browser/danger-button.spec.mjs` measures the rendered label in the real "Delete permanently" confirmation at rest, hover and focus.
 - Web themes default to the Busnes.app cream/light and charcoal/dark palettes with orange accents, following the OS until a browser-local choice is saved. Preserve existing named themes and saved choices.
 - Sign-out resets the shell (user, workspaces, selection, tab, settings, new-tab preference) only after the server confirms; a failed or unreachable logout keeps the session and shows an error.
