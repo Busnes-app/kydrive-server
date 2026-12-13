@@ -1,3 +1,4 @@
+import { LoginLoader } from './LoginLoader';
 import React, { useEffect, useState } from 'react';
 import { AppHeader } from './components/AppHeader';
 import type { SuiteApp } from './components/AppHeader';
@@ -24,7 +25,7 @@ import { secureFetch } from './api';
 import { lockVaultSession } from './vault/client';
 import { clearKeyring, setKeyringScope } from './vault/keyring';
 import { Alert } from './components/Alert';
-import { names } from './brand';
+import { names, profile } from './brand';
 
 const ADMIN_TABS = ['workspaces', 'activity', 'backup', 'server-settings'];
 const SETTINGS_TABS = SETTINGS_SECTIONS.map(s => `settings/${s.id}`);
@@ -163,6 +164,7 @@ export const App: React.FC = () => {
   };
 
   if (loading) {
+    if (profile !== 'ky') return <LoginLoader />;
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', color: 'var(--ink)' }}>
         Loading {names.drive}...
