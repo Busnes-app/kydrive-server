@@ -36,6 +36,15 @@ and the WebAssembly adapter.
   versions are contiguous. `CheckSnapshot` trusts a snapshot only against that tree.
   `SignTreeChange` seals names (AES-256-GCM under HKDF of the generation key) and tags them
   with the name-index key bound to the parent.
+- `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
+  `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
+  `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the
+  Session's feed floor, every closed epoch's witness head is held or acknowledged lost, the
+  current epoch's checkpoint names exactly its head (`ErrFeedBehind` when ahead) and the next
+  epoch is `NextUnknown`. Callers show and sign nothing while `Tree.Confirmed` is false.
+  `SignFeedRestart` (managers) acknowledges the loss up to the witness's head, or up to the
+  manager's pin when the checkpoint carries `restored_ms`. A restart verifies only from a
+  manager at a verified membership head, with `From` equal to the computed head.
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
   `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is

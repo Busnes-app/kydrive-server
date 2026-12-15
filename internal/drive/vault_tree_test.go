@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -69,5 +70,65 @@ func TestVaultFeedBackfill(t *testing.T) {
 	var feed int
 	if err := o.db.QueryRow(`SELECT feed_sequence FROM drive_vaults WHERE id=?`, v).Scan(&feed); err != nil || !slices.Equal(got, want) || feed != 4 {
 		t.Fatalf("feed %q (cursor %d), want %q", got, feed, want)
+	}
+}
+
+// TestVaultFeedLinkFill: schema 52 gives every existing feed row the link a client computes
+// for it in the witnessed feed log (vault.FeedLink), per vault from epoch 0's anchor, S1
+// purges included; an empty feed keeps its anchor as the head.
+func TestVaultFeedLinkFill(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	v, empty, log, emptyLog := uuid.NewString(), uuid.NewString(), vault.Digest([]byte("log")), vault.Digest([]byte("empty"))
+	bodies := []struct{ kind, body string }{
+		{"op", `{"action":"create","kind":"file","sequence":1,"nonce":"n1"}`},
+		{"version", `{"number":1,"digest":"d"}`},
+		{"op", `{"action":"purge","revision":1,"nonce":"n2"}`},
+	}
+	for _, q := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace,feed_sequence) VALUES('org-a',?,?,1,'h',?,3)`, []any{v, log, o.teamA.ID}},
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES('org-a',?,?,1,'h',?)`, []any{empty, emptyLog, o.teamA.ID}},
+	} {
+		if _, err := o.db.Exec(q.query, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, b := range bodies {
+		if _, err := o.db.Exec(`INSERT INTO drive_vault_feed(org_id,vault_id,seq,kind,body) VALUES('org-a',?,?,?,?)`, v, i+1, b.kind, b.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := drive.FillVaultFeedLinks(o.ctx, o.d); err != nil {
+		t.Fatal(err)
+	}
+	head := vault.FeedGenesis(log, 0)
+	for i, b := range bodies {
+		var e vault.FeedEntry
+		if b.kind == "op" {
+			e.Op = new(vault.Deletion)
+			_ = json.Unmarshal([]byte(b.body), e.Op)
+		} else {
+			e.Revision = new(vault.Revision)
+			_ = json.Unmarshal([]byte(b.body), e.Revision)
+		}
+		want, _ := vault.FeedLink(log, 0, head, e)
+		var epoch, sequence int64
+		var previous string
+		if err := o.db.QueryRow(`SELECT epoch,link_sequence,link_previous FROM drive_vault_feed WHERE vault_id=? AND seq=?`, v, i+1).Scan(&epoch, &sequence, &previous); err != nil {
+			t.Fatal(err)
+		}
+		if epoch != 0 || sequence != want.Sequence || previous != want.Previous {
+			t.Fatalf("row %d: epoch %d link %d %s, want %+v", i+1, epoch, sequence, previous, want)
+		}
+		head.Sequence, head.Hash = want.Sequence, want.Hash()
+	}
+	if head.Sequence != 4 {
+		t.Fatalf("head %+v", head)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_feed WHERE vault_id=?`, empty); n != 0 {
+		t.Fatalf("empty vault got %d rows", n)
 	}
 }

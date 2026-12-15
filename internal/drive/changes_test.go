@@ -379,6 +379,8 @@ var noChange = map[string]string{
 	"ApplyVaultOp":            "separate vault catalogue; the vault's own signed feed carries it",
 	"VaultDeletions":          "read",
 	"VaultFeed":               "read",
+	"VaultFeedLinks":          "read",
+	"RestartVaultFeed":        "separate vault catalogue; the vault's own signed feed carries it",
 	"VaultTree":               "read",
 	"ApplyVaultRetention":     "separate vault catalogue",
 	"CommitVaultRecovery":     "vault identity",

@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { PinChanged, VaultChanged, vaultSession } from './client';
+import { FeedRolledBack, PinChanged, VaultChanged, vaultSession } from './client';
 import type { Checked } from './client';
 import { sealLink, sharingStatus } from './links';
 import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
@@ -57,6 +57,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [phase, setPhase] = useState<Phase>('loading');
   const [message, setMessage] = useState('');
   const [pin, setPin] = useState<PinChanged | null>(null);
+  const [rolled, setRolled] = useState<FeedRolledBack | null>(null);
   const [lockedBy, setLockedBy] = useState<KeyringErrorCode | null>(null);
   const [busy, setBusy] = useState(false);
   const [passphrase, setPassphrase] = useState('');
@@ -99,6 +100,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
+    if (e instanceof FeedRolledBack) { setRolled(e); return; }
     setMessage(e instanceof Error ? e.message : 'Encrypted files are unavailable');
   }, []);
 
@@ -135,7 +137,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -174,6 +176,12 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     setBusy(true); setMessage('');
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
   }
+  // acceptRestored is a manager's restart after a known restore from a backup (rollback spec).
+  const acceptRestored = async () => {
+    if (!session || !await confirm({ title: 'Accept the restored copy?', body: 'Only do this if your administrator told you the drive was restored from a backup. Everyone will see this copy, and files and versions added after the backup are lost.', confirm: 'Accept the restored copy', danger: true })) return;
+    setRolled(null);
+    await run(async () => { await serial(() => session.acceptRestoredCopy()); await open(session); });
+  };
   // act runs a tree change and shows the verified result.
   const act = (action: (s: VaultSession) => Promise<unknown>) => {
     const vault = shown.current.vault;
@@ -298,6 +306,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     <p className="alert alert-error">{pin.message}</p>
     {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.forgetPin('key', pin.id); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
   </section>
+    : rolled ? <section className="panel" role="alert" aria-labelledby="vault-rolled-heading">
+      <h2 id="vault-rolled-heading">These files are older than before</h2>
+      <p className="alert alert-error">{rolled.message}</p>
+      {rolled.canAccept && <>
+        <p>If your administrator restored the drive from a backup, you can accept the restored copy. Files and versions added after that backup are lost for everyone.</p>
+        <div className="button-row"><button className="btn-danger" disabled={busy} onClick={() => void acceptRestored()}>Accept the restored copy</button></div>
+      </>}
+    </section>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)
     : phase === 'locked' ? keyPanel(`Unlock with ${names.account}`, <>
       <p>{lockedBy === 'downgrade_refused' || lockedBy === 'decrypt_failed'

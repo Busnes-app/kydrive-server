@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FakeVault, RECOVERY, SECRET_KEY } from './fake.test-support';
-import { CHUNK, PinChanged, VaultChanged, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { CHUNK, FeedRolledBack, PinChanged, VaultChanged, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import type { Workspace } from '../pages/drive/client';
 
@@ -229,6 +229,43 @@ describe('vault client', () => {
     expect(head().sequence).toBe(first + 1);
   });
 
+  it('keeps the newest feed head and refuses files rolled back behind it or the witness', async () => {
+    const { s, vault } = await readyVault();
+    const feedPin = () => JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`) ?? 'null');
+    expect(feedPin()).toEqual({ log: 'feed-' + vault, sequence: 1, hash: 'f1' }); // the empty feed's anchor
+    expect(fake.feedChecks[0]).toEqual({ pin: null, first: true, next: true });
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    const newest = fake.feed.get(vault)!.length + 1;
+    expect(feedPin().sequence).toBe(newest);
+    expect(fake.checkpoints.get('feed-' + vault)?.head.sequence).toBe(newest); // the witness was told
+
+    fake.feed.get(vault)!.pop(); // the server serves an older feed
+    const refused = await s.loadTree().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FeedRolledBack);
+    expect(() => s.list('')).toThrow();
+    expect(feedPin().sequence).toBe(newest);
+    // A browser that never saw the newer files is refused by the witness, and may accept only as a manager.
+    localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+    const fresh = await s.loadTree().catch((e: unknown) => e);
+    expect(fresh).toBeInstanceOf(FeedRolledBack);
+    expect((fresh as FeedRolledBack).canAccept).toBe(true);
+    expect(feedPin()).toBeNull();
+  });
+
+  it('lets a manager accept a restored copy, after which the files open again', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    await s.acceptRestoredCopy();
+    expect(fake.restarts).toHaveLength(1);
+    expect(fake.restarts[0]).toMatchObject({ restart: { lost: { sequence: 3 } } });
+    expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
+    expect(JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)!).sequence).toBe(2);
+  });
+
   it('never lowers the head another tab stored while this one was opening', async () => {
     const { s, vault } = await readyVault();
     const key = `kydrive-vault-head:u1:${vault}`, first = fake.records.get(vault)!.length;
@@ -419,6 +456,26 @@ describe('EncryptedDrive', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(/rolled back/)).toBeTruthy();
     expect(screen.queryByText('Opening encrypted files…')).toBeNull();
+  });
+
+  it('shows a manager the restored-copy prompt for files older than before, and accepts only after confirmation', async () => {
+    const { vault } = await readyVault();
+    const list = fake.feed.get(vault) ?? [];
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: 'f1', action: 'create', kind: 'file', name: 'ZmlsZQ==' } }]);
+    fake.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: list.length + 5, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'These files are older than before' })).toBeTruthy();
+    expect(screen.queryByText('Opening encrypted files…')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Accept the restored copy' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('restored from a backup');
+    expect(fake.restarts).toHaveLength(0);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept the restored copy' }).at(-1)!);
+    await waitFor(() => expect(fake.restarts).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'These files are older than before' })).toBeNull());
   });
 
   it('lists the workspace\'s people with their safety numbers and marks one verified after confirmation', async () => {

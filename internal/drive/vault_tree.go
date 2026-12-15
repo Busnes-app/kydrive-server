@@ -89,8 +89,8 @@ func vaultTreeHead(ctx context.Context, q queryer, org, id string) (vault.TreeHe
 	return head, feed, err
 }
 
-// appendVaultFeed adds one tree statement ("op") or version manifest ("version") to the feed.
-func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
+// insertVaultFeedRow adds a feed row as schema 38 had it, with no link (schema 52 fills it).
+func insertVaultFeedRow(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
 	var seq int64
 	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, org, id).Scan(&seq); err != nil {
 		return err
@@ -303,21 +303,16 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 				more = true
 				break
 			}
-			var e vault.FeedEntry
+			var seq int64
 			var kind, body string
-			if err := rows.Scan(&e.Seq, &kind, &body); err != nil {
+			if err := rows.Scan(&seq, &kind, &body); err != nil {
 				return err
 			}
-			if kind == "op" {
-				e.Op = new(vault.Deletion)
-				err = json.Unmarshal([]byte(body), e.Op)
-			} else {
-				e.Revision = new(vault.Revision)
-				err = json.Unmarshal([]byte(body), e.Revision)
-			}
+			e, err := decodeFeedEntry(kind, body)
 			if err != nil {
 				return err
 			}
+			e.Seq = seq
 			entries = append(entries, e)
 		}
 		return rows.Err()
@@ -418,7 +413,7 @@ ORDER BY x.org_id,x.vault_id,x.file_id,x.revision`)
 			cmp.Compare(a.file, b.file), cmp.Compare(a.revision, b.revision))
 	})
 	for _, e := range all {
-		if err := appendVaultFeed(ctx, tx, e.org, e.vault, e.kind, e.body); err != nil {
+		if err := insertVaultFeedRow(ctx, tx, e.org, e.vault, e.kind, e.body); err != nil {
 			return err
 		}
 	}

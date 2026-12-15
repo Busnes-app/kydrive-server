@@ -37,6 +37,8 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", s.vaultDevice(s.vaultDeletions))
 	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", s.vaultDevice(s.postVaultOp))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultDevice(s.vaultFeed))
+	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultDevice(s.vaultFeedReceipts))
+	s.mux.HandleFunc("POST /api/vaults/{id}/feed/restart", s.vaultDevice(s.restartVaultFeed))
 	s.mux.HandleFunc("GET /api/vaults/{id}/tree", s.vaultDevice(s.vaultTree))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.bindVaultEditor))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.readVaultEditor))

@@ -20,7 +20,7 @@ type Member = { user: string; fingerprint: string; role: string };
 // Checked is a member with the shared safety number for their key and whether this user verified it.
 export type Checked = Member & { safety: string; verified: boolean };
 type Head = { log: string; sequence: number; hash: string };
-type Checkpoint = { head: Head; issued_ms: number; signature: string };
+type Checkpoint = { head: Head; issued_ms: number; restored_ms?: number; signature: string };
 type VaultRecord = { vault: string; sequence: number; signer: string; state: { members: Member[] } };
 type Receipt = { log: string; link: { sequence: number } };
 type State = { generation: number; members: Member[] };
@@ -34,6 +34,9 @@ const pinName = (user: string) => `kydrive-vault-pins:${user}`;
 // headName holds the newest head this browser verified for one vault; a shorter or forked log is
 // refused. One key per vault, so tabs opening different vaults never overwrite each other's.
 const headName = (user: string, vault: string) => `kydrive-vault-head:${user}:${vault}`;
+// feedName holds the newest feed head this browser confirmed for one vault: a feed (files and
+// versions) older than it, or than the witness's, is refused (rollback spec, the feed log).
+const feedName = (user: string, vault: string) => `kydrive-vault-feed:${user}:${vault}`;
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
@@ -52,6 +55,11 @@ class Stale extends Error { constructor() { super('The encrypted workspace chang
 
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
+
+// FeedRolledBack is a workspace whose files are older than this browser or the witness has seen.
+// canAccept: this user manages the vault and the witness holds newer files, so after a known
+// restore from a backup they may accept the restored copy (acceptRestoredCopy).
+export class FeedRolledBack extends Error { constructor(message: string, readonly canAccept: boolean) { super(message); } }
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
@@ -223,6 +231,15 @@ export class VaultSession {
   // headPin is the newest head this browser verified for the vault, null before its first open.
   private headPin(vault: string): Head | null {
     const raw = localStorage.getItem(headName(this.user, vault));
+    if (raw === null) return null;
+    let v: unknown;
+    try { v = JSON.parse(raw); } catch { throw damaged(); }
+    if (record(v) && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string') return v as Head;
+    throw damaged();
+  }
+  // feedPin is the newest feed head this browser confirmed for the vault, null before its first open.
+  private feedPin(vault: string): Head | null {
+    const raw = localStorage.getItem(feedName(this.user, vault));
     if (raw === null) return null;
     let v: unknown;
     try { v = JSON.parse(raw); } catch { throw damaged(); }
@@ -431,11 +448,14 @@ export class VaultSession {
   // witness has not seen (a restored witness), which open forwards, or a newer generation.
   private async reopen(vault: string) { await this.open(vault); await this.loadTree(); }
 
-  // loadTree verifies the whole tree feed from the start.
+  // loadTree verifies the whole tree feed from the start, then checks it against the witness.
   async loadTree() { const { vault } = this.need(); this.b.call('treeReset', { Vault: vault }); this.cursor = 0; await this.sync(); }
 
-  // sync verifies the feed entries after the last one verified.
-  async sync() {
+  // sync verifies the feed entries after the last one verified and checks the result: nothing is
+  // listed or signed on the tree until the feed is confirmed.
+  async sync() { await this.read(); await this.confirmFeed(); }
+
+  private async read() {
     const { vault } = this.need();
     for (;;) {
       const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${this.cursor}`);
@@ -445,6 +465,64 @@ export class VaultSession {
       this.cursor = typeof r?.cursor === 'number' ? r.cursor : Number(page.next);
       if (page.more !== true) break;
     }
+  }
+
+  // forwardFeed gives the witness the receipts of one feed epoch it lacks and returns its checkpoint.
+  private async forwardFeed(epoch: number, log: string): Promise<Checkpoint> {
+    const { vault } = this.need();
+    const current = await this.request('GET', this.witnessPath(log));
+    let after = current.status === 404 ? 0 : (await response(current) as Checkpoint).head.sequence;
+    for (let page = 0; page < 4096; page++) {
+      const v = await this.api('GET', `/api/vaults/${vault}/feed/receipts?epoch=${epoch}&after=${after}`);
+      if (!record(v) || !Array.isArray(v.receipts) || v.log !== log) throw invalid();
+      if (!v.receipts.length) break;
+      const r = await this.request('POST', this.witnessPath(log), v.receipts);
+      if (r.status === 409) break; // the witness holds a different, newer head: the check refuses
+      await response(r);
+      after = (v.receipts[v.receipts.length - 1] as Receipt).link.sequence;
+    }
+    return this.checkpoint(log);
+  }
+
+  // confirmFeed forwards the receipts the witness lacks for every epoch of the feed, asks it for
+  // their heads and has the WebAssembly check the feed against them and this browser's feed pin.
+  // A witness ahead may be another device's write: the feed is read again, twice at most.
+  private async confirmFeed() {
+    const { vault } = this.need();
+    for (let attempt = 0; ; attempt++) {
+      const feed = this.b.call<{ head: Head; logs: string[] }>('treeFeed');
+      if (!record(feed) || !Array.isArray(feed.logs) || feed.logs.length < 2) throw invalid();
+      const checkpoints: Checkpoint[] = [];
+      for (let epoch = 0; epoch < feed.logs.length - 1; epoch++) checkpoints.push(await this.forwardFeed(epoch, feed.logs[epoch]));
+      const next = await this.request('GET', this.witnessPath(feed.logs[feed.logs.length - 1]));
+      if (next.status !== 404) await response(next);
+      const last = checkpoints[checkpoints.length - 1];
+      const behind = last.head.sequence > feed.head.sequence;
+      if (behind && attempt < 2) { await this.read(); continue; }
+      // From the pin's read to the save nothing awaits, so another tab's newer pin is checked too.
+      const pin = this.feedPin(vault);
+      let confirmed: Head;
+      try {
+        confirmed = this.b.call<Head>('treeCheckFeed', { Pin: pin, FirstOpen: pin === null, Checkpoints: checkpoints, NextUnknown: next.status === 404 });
+      } catch (e) {
+        throw new FeedRolledBack(e instanceof Error ? e.message : 'The workspace files did not verify', behind && next.status === 404 && this.role() === 'manager');
+      }
+      localStorage.setItem(feedName(this.user, vault), JSON.stringify(confirmed));
+      return;
+    }
+  }
+
+  // acceptRestoredCopy, run by a manager after a known restore from a backup, signs a restart that
+  // acknowledges the files the witness saw past this copy as lost, posts it and confirms the feed.
+  async acceptRestoredCopy(): Promise<void> {
+    const { vault } = this.need();
+    const membership = await this.fresh();
+    const feed = this.b.call<{ head: Head; logs: string[] }>('treeFeed');
+    const epoch = feed.logs.length - 2;
+    const checkpoint = await this.forwardFeed(epoch, feed.logs[epoch]);
+    const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault) });
+    await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
+    await this.sync();
   }
 
   list(parent: string): Item[] {

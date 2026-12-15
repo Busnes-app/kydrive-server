@@ -43,11 +43,21 @@ type Tree struct {
 	kids       map[string]map[string]bool // unpurged items by parent
 	folders    map[string]map[string]bool // folders in any state by parent, for depthFits
 	names      map[[2]string]string       // live items by parent and tag
+	feed       vault.Head                 // the feed log's head; zero until initFeed
+	epoch      int64                      // the feed's epoch: restarts so far
+	links      map[feedPos]string         // feed link hashes by log and sequence
+	closed     map[string][2]vault.Head   // each closed epoch's log: its restart's From and Lost
+	confirmed  bool                       // CheckFeed accepted the feed as it stands
+}
+
+type feedPos struct {
+	log string
+	seq int64
 }
 
 func NewTree(vaultID string) *Tree {
 	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, versions: map[string][]vault.Revision{}, purged: map[string]map[int64]bool{},
-		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}}
+		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}}
 }
 
 // place adds or removes an item in the indexes: its parent's children, and its live name.
@@ -264,67 +274,114 @@ func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybrid
 
 // VerifyFeed applies a page of feed entries to the tree, in order. It refuses, and stops at,
 // the first entry that does not verify: a forged, dropped, reordered, replayed or cross-vault
-// statement, or a version out of sequence. Entries before it stay applied.
+// statement, a version out of sequence or a restart that is not a manager's. Entries before it
+// stay applied. Each entry also extends the feed log (vault.FeedEntry.Next), which CheckFeed
+// compares with the device's pin and the witness.
 func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
+	if err := b.initFeed(t); err != nil {
+		return err
+	}
+	membership := b.active.head.Log
 	for _, e := range entries {
-		if e.Seq <= t.cursor || (e.Op == nil) == (e.Revision == nil) {
+		if e.Seq <= t.cursor || !e.Valid() {
 			return errors.New("The vault feed is out of order")
 		}
-		if e.Op != nil {
-			op := *e.Op
-			key, role, err := b.treeSigner(t, op.Document, op.Kind != "")
-			if err != nil {
-				return err
-			}
-			// Editors trash and restore; only a manager purges, backfilled S1 purges included.
-			if op.Action == vault.Purge && role != vault.Manager {
-				return errors.New("A vault purge must come from a manager")
-			}
-			if op.Kind == "" {
-				// A version purged under S1, backfilled in its revision's place (schema 38). It
-				// stands for exactly the next revision and touches neither chain nor heads.
-				if op.Action != vault.Purge || op.Revision != t.latest[op.File]+1 || op.Verify(key) != nil {
-					return errors.New("The vault feed holds an S1 statement out of place")
-				}
-				t.latest[op.File] = op.Revision
-				if t.purged[op.File] == nil {
-					t.purged[op.File] = map[int64]bool{}
-				}
-				t.purged[op.File][op.Revision] = true
-				t.cursor = e.Seq
-				continue
-			}
-			if op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
-				return errors.New("The vault tree statement did not verify or does not follow the tree head")
-			}
-			if err := t.apply(op, true); err != nil {
-				return err
-			}
-			t.head, t.membership = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, op.Head.Sequence
-		} else {
-			r := *e.Revision
-			key, _, err := b.treeSigner(t, r.Document, true)
-			if err != nil {
-				return err
-			}
-			// A version of an unplaced file only counts; a placed one must be a live file.
-			it, bad := t.items[r.File]
-			if bad {
-				live, _, ok := t.pathLive(it.Parent, r.File)
-				bad = !ok || !live || it.Kind != vault.FileItem || it.State != "live"
-			}
-			if bad || r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
-				return errors.New("The vault version did not verify or is out of sequence")
-			}
-			t.latest[r.File] = r.Number
-			r.Signature = nil
-			t.versions[r.File] = append(t.versions[r.File], r)
-			if it != nil {
-				it.Latest = r.Number
-			}
-			t.membership = r.Head.Sequence
+		if err := b.verifyEntry(t, e); err != nil {
+			return err
 		}
-		t.cursor = e.Seq
+		link, epoch := vault.FeedLink(membership, t.epoch, t.feed, e)
+		if epoch != t.epoch {
+			t.closed[t.feed.Log] = [2]vault.Head{e.Restart.From, e.Restart.Lost}
+			t.epoch, t.feed = epoch, vault.FeedGenesis(membership, epoch)
+			t.links[feedPos{t.feed.Log, 1}] = t.feed.Hash
+		}
+		t.feed.Sequence, t.feed.Hash = link.Sequence, link.Hash()
+		t.links[feedPos{t.feed.Log, t.feed.Sequence}] = t.feed.Hash
+		t.cursor, t.confirmed = e.Seq, false
+	}
+	return nil
+}
+
+// initFeed starts the feed log at epoch 0's anchor, fixed by the open vault's membership log.
+func (b *Session) initFeed(t *Tree) error {
+	if b.active == nil {
+		return errors.New("Open a verified vault first")
+	}
+	if t.feed.Log == "" {
+		t.feed = vault.FeedGenesis(b.active.head.Log, 0)
+		t.links[feedPos{t.feed.Log, 1}] = t.feed.Hash
+	}
+	if t.feed.Log != vault.FeedLog(b.active.head.Log, t.epoch) {
+		return errors.New("The vault tree belongs to another vault")
+	}
+	return nil
+}
+
+func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
+	switch {
+	case e.Restart != nil:
+		r := *e.Restart
+		key, role, err := b.treeSigner(t, r.Document, true)
+		if err != nil {
+			return err
+		}
+		// Only a manager acknowledges a loss, and only of entries past the head verified here.
+		if role != vault.Manager || r.Verify(key) != nil || r.From != t.feed {
+			return errors.New("The vault feed restart did not verify")
+		}
+		t.membership = r.Head.Sequence
+	case e.Op != nil:
+		op := *e.Op
+		key, role, err := b.treeSigner(t, op.Document, op.Kind != "")
+		if err != nil {
+			return err
+		}
+		// Editors trash and restore; only a manager purges, backfilled S1 purges included.
+		if op.Action == vault.Purge && role != vault.Manager {
+			return errors.New("A vault purge must come from a manager")
+		}
+		if op.Kind == "" {
+			// A version purged under S1, backfilled in its revision's place (schema 38). It
+			// stands for exactly the next revision and touches neither chain nor heads.
+			if op.Action != vault.Purge || op.Revision != t.latest[op.File]+1 || op.Verify(key) != nil {
+				return errors.New("The vault feed holds an S1 statement out of place")
+			}
+			t.latest[op.File] = op.Revision
+			if t.purged[op.File] == nil {
+				t.purged[op.File] = map[int64]bool{}
+			}
+			t.purged[op.File][op.Revision] = true
+			return nil
+		}
+		if op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
+			return errors.New("The vault tree statement did not verify or does not follow the tree head")
+		}
+		if err := t.apply(op, true); err != nil {
+			return err
+		}
+		t.head, t.membership = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, op.Head.Sequence
+	default:
+		r := *e.Revision
+		key, _, err := b.treeSigner(t, r.Document, true)
+		if err != nil {
+			return err
+		}
+		// A version of an unplaced file only counts; a placed one must be a live file.
+		it, bad := t.items[r.File]
+		if bad {
+			live, _, ok := t.pathLive(it.Parent, r.File)
+			bad = !ok || !live || it.Kind != vault.FileItem || it.State != "live"
+		}
+		if bad || r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
+			return errors.New("The vault version did not verify or is out of sequence")
+		}
+		t.latest[r.File] = r.Number
+		r.Signature = nil
+		t.versions[r.File] = append(t.versions[r.File], r)
+		if it != nil {
+			it.Latest = r.Number
+		}
+		t.membership = r.Head.Sequence
 	}
 	return nil
 }

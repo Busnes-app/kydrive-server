@@ -46,6 +46,10 @@ export class FakeVault {
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
+  // confirmed: as the adapter, nothing is listed or signed until treeCheckFeed accepts the feed.
+  private confirmed = false;
+  feedChecks: { pin: unknown; first: unknown; next: unknown }[] = [];
+  restarts: Record<string, unknown>[] = [];
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
   // Public links: the fake keeps each link's name by key (the real one seals it inside).
   linkNames = new Map<string, string>();
@@ -118,7 +122,18 @@ export class FakeVault {
         if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
         return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
       }
-      case 'treeReset': this.tree.clear(); this.cursor = 0; return null;
+      case 'treeReset': this.tree.clear(); this.cursor = 0; this.confirmed = false; return null;
+      // The feed log's head is one past the cursor (link 1 is the anchor); the fake has epoch 0 only.
+      case 'treeFeed': { const log = 'feed-' + this.active!.vault; return { head: { log, sequence: this.cursor + 1, hash: 'f' + (this.cursor + 1) }, logs: [log, log + '-1'] }; }
+      case 'treeCheckFeed': {
+        const pin = input.Pin as { sequence: number } | null, cps = input.Checkpoints as { head: { sequence: number } }[], at = this.cursor + 1;
+        this.feedChecks.push({ pin, first: input.FirstOpen, next: input.NextUnknown });
+        if (!pin && input.FirstOpen !== true) throw new Error('Pass the feed head this device saw last, or FirstOpen');
+        if (pin && pin.sequence > at && !this.restarts.length || cps.at(-1)!.head.sequence !== at || input.NextUnknown !== true) throw new Error('This workspace\'s files are older than this device or the witness has seen.');
+        this.confirmed = true;
+        return { log: 'feed-' + this.active!.vault, sequence: at, hash: 'f' + at };
+      }
+      case 'treeRestart': return { from: { sequence: this.cursor + 1 }, lost: (input.Checkpoint as { head: unknown }).head };
       case 'treeVerify': {
         for (const e of input.Entries as { seq: number; op: Op }[]) {
           const { op } = e, node = this.tree.get(op.file);
@@ -128,11 +143,12 @@ export class FakeVault {
           else if (op.action === 'restore' && node) node.state = 'live';
           else if (op.action === 'purge') this.tree.delete(op.file);
           this.cursor = e.seq;
+          this.confirmed = false;
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
-      case 'treeList': return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, name: open(n.sealed) }));
-      case 'treeChange': return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag' };
+      case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, name: open(n.sealed) }));
+      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag' };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;
@@ -228,6 +244,14 @@ export class FakeVault {
       if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length } });
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
       if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
+      if (rest === 'feed/receipts') {
+        const length = (this.feed.get(vault) ?? []).length + 1, log = 'feed-' + vault;
+        const receipts = [];
+        for (let n = after + 1; n <= length && receipts.length < 32; n++) receipts.push({ log, link: { sequence: n } });
+        return json({ log, receipts });
+      }
+      // A restart (a manager's acceptance of a restored copy): the witness's next epoch starts at the served head.
+      if (rest === 'feed/restart') { this.restarts.push(text()); this.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: (this.feed.get(vault) ?? []).length + 1, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' }); return json(null, 204); }
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }

@@ -1,0 +1,105 @@
+package vault
+
+import (
+	"encoding/json"
+	"strconv"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+)
+
+// The feed log (rollback spec, "Tree and file rollback: the feed log"). Every feed entry, a
+// tree statement, a version manifest or a manager's restart, is a Link in a hash chain the
+// witness keeps as it keeps the membership log, so a device can tell a feed that stops before
+// one it or the witness saw. The chain is cut into epochs: epoch 0 starts the vault, and each
+// restart after a restore from a backup starts the next. Each epoch is its own witness log,
+// whose first link is fixed by the membership log and the epoch number, so every log can be
+// forwarded again from KyDrive's receipts after the witness itself is restored or replaced.
+
+const (
+	feedDomain        = "kydrive-vault-feed-v1"
+	feedRestartDomain = "kydrive-vault-feed-restart-v1"
+)
+
+// FeedAnchor is link 1 of a feed epoch's log: it names the membership log and the epoch.
+func FeedAnchor(membership string, epoch int64) Link {
+	return Link{Sequence: 1, Record: Digest([]byte(feedDomain + "\x00" + membership + "\x00" + strconv.FormatInt(epoch, 10)))}
+}
+
+// FeedLog is a feed epoch's log ID, its anchor's hash.
+func FeedLog(membership string, epoch int64) string { return FeedAnchor(membership, epoch).Hash() }
+
+// FeedGenesis is the head of a feed epoch with no entries.
+func FeedGenesis(membership string, epoch int64) Head {
+	log := FeedLog(membership, epoch)
+	return Head{Log: log, Sequence: 1, Hash: log}
+}
+
+// FeedRestart is a manager's acknowledgement, after KyDrive was restored from a backup, that
+// the feed entries of From's epoch between From (the head the restored KyDrive serves, which
+// the manager's device verified) and Lost (the newest head of that epoch the witness or the
+// manager's device holds) are gone. It is the first entry of the next epoch. Document.File is
+// the vault's own ID.
+type FeedRestart struct {
+	Document
+	From      Head   `json:"from"`
+	Lost      Head   `json:"lost"`
+	Signature []byte `json:"signature"`
+}
+
+func (r FeedRestart) unsigned() []byte {
+	r.Signature = nil
+	data, _ := json.Marshal(r)
+	return data
+}
+
+func (r FeedRestart) Sign(key *hybridsig.PrivateKey) (FeedRestart, error) {
+	var err error
+	r.Signature, err = key.Sign(feedRestartDomain, r.unsigned())
+	return r, err
+}
+
+// Valid checks the restart's shape: the vault names itself, and Lost is past From in one log.
+func (r FeedRestart) Valid() bool {
+	return r.Document.valid() && r.File == r.Vault && validDigest(r.From.Log) && r.From.Log == r.Lost.Log &&
+		validDigest(r.From.Hash) && validDigest(r.Lost.Hash) && r.From.Sequence >= 1 && r.Lost.Sequence > r.From.Sequence
+}
+
+func (r FeedRestart) Verify(key *hybridsig.PublicKey) error {
+	if !r.Valid() || key == nil || key.Verify(feedRestartDomain, r.unsigned(), r.Signature) != nil {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// Record names an entry's content, signatures included: SHA-256 of its JSON without the
+// server's cursor. The encoding is Go's encoding/json of these structs; the golden vectors in
+// feed_test.go fix it for other implementations.
+func (e FeedEntry) Record() string {
+	data, _ := json.Marshal(struct {
+		Op       *Deletion    `json:"op,omitempty"`
+		Revision *Revision    `json:"revision,omitempty"`
+		Restart  *FeedRestart `json:"restart,omitempty"`
+	}{e.Op, e.Revision, e.Restart})
+	return Digest(data)
+}
+
+// Valid reports that the entry holds exactly one of a statement, a manifest or a restart.
+func (e FeedEntry) Valid() bool {
+	n := 0
+	for _, set := range []bool{e.Op != nil, e.Revision != nil, e.Restart != nil} {
+		if set {
+			n++
+		}
+	}
+	return n == 1
+}
+
+// FeedLink is the link e adds to a feed whose head is head in epoch epoch, with the epoch it
+// lands in: a restart is link 2 of the next epoch's log, anything else extends head.
+func FeedLink(membership string, epoch int64, head Head, e FeedEntry) (Link, int64) {
+	if e.Restart != nil {
+		epoch++
+		head = FeedGenesis(membership, epoch)
+	}
+	return Link{Sequence: head.Sequence + 1, Previous: head.Hash, Record: e.Record()}, epoch
+}

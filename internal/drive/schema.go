@@ -159,6 +159,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	deviceSessionLifetimeSchema,
 	// Logout lookups of device codes and devices by approving session and SID.
 	deviceLogoutIndexSchema,
+	// The witnessed feed log (vault_feed.go); fillVaultFeedLinks fills existing rows.
+	vaultFeedLinkSchema(sqlite),
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
@@ -362,6 +364,11 @@ func (s *Store) migrateTo(ctx context.Context, version int) error {
 			}
 			if i+1 == treeVersion {
 				if err := backfillVaultFeed(ctx, tx); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+			}
+			if i+1 == vaultFeedLinkVersion {
+				if err := fillVaultFeedLinks(ctx, tx); err != nil {
 					return fmt.Errorf("drive schema %d: %w", i+1, err)
 				}
 			}

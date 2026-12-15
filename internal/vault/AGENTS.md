@@ -38,6 +38,11 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   `move` with a parent, sealed name and tag, and chains by `sequence` and `previous`
   (`Hash`). Its tree fields are `omitempty`, so S1 statements keep their signed bytes.
 
+- The feed log (`feed.go`): one witness log per restart epoch, anchored by
+  `FeedAnchor(membership log, epoch)`; an entry's `Record` is SHA-256 of its JSON without the
+  cursor; a `FeedRestart` (its own domain, `File` is the vault) is link 2 of the next epoch.
+  The golden vectors in `feed_test.go` are a wire contract: change them only with a protocol
+  version.
 - Recovery records (`recovery.go`) chain per account. Each is signed under separate domains by
   its account key and recovery key, and after registration by the previous recovery key. A
   `rekey` membership record changes only its target's pin and rotates the generation.

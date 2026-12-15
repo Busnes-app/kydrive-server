@@ -1,0 +1,252 @@
+package drive
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// The feed log (rollback spec, "Tree and file rollback: the feed log"). Each feed row keeps its
+// link in the witnessed feed log: its epoch (restarts before it, its own included) and its
+// link's sequence and previous hash; its record is the entry's (vault.FeedEntry.Record). The
+// head is the last row's link, or epoch 0's anchor for an empty feed.
+
+// vaultFeedLinkVersion is the schema version whose transaction fills existing rows' links.
+const vaultFeedLinkVersion = 52
+
+// vaultFeedLinkSchema is drive schema 52: feed rows keep their link, and a manager's restart
+// is a feed entry kind.
+func vaultFeedLinkSchema(d dialect) string {
+	if d.pg {
+		return `
+ALTER TABLE drive_vault_feed DROP CONSTRAINT drive_vault_feed_kind_check;
+ALTER TABLE drive_vault_feed ADD CONSTRAINT drive_vault_feed_kind_check CHECK(kind IN ('op','version','restart'));
+ALTER TABLE drive_vault_feed ADD COLUMN epoch BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_vault_feed ADD COLUMN link_sequence BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_vault_feed ADD COLUMN link_previous TEXT NOT NULL DEFAULT '';
+`
+	}
+	return `
+CREATE TABLE drive_vault_feed_linked (
+ org_id TEXT NOT NULL, vault_id TEXT NOT NULL, seq BIGINT NOT NULL CHECK(seq>0), body TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('op','version','restart')),
+ epoch BIGINT NOT NULL DEFAULT 0, link_sequence BIGINT NOT NULL DEFAULT 0, link_previous TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(org_id,vault_id,seq),
+ FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
+);
+INSERT INTO drive_vault_feed_linked(org_id,vault_id,seq,body,kind) SELECT org_id,vault_id,seq,body,kind FROM drive_vault_feed;
+DROP TABLE drive_vault_feed;
+ALTER TABLE drive_vault_feed_linked RENAME TO drive_vault_feed;
+`
+}
+
+// fillVaultFeedLinks computes the links of every existing feed, which has no restarts.
+func fillVaultFeedLinks(ctx context.Context, tx *sql.Tx) error {
+	type row struct {
+		org, vault, log, kind, body string
+		seq                         int64
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT f.org_id,f.vault_id,v.log_id,f.seq,f.kind,f.body FROM drive_vault_feed f
+JOIN drive_vaults v ON v.org_id=f.org_id AND v.id=f.vault_id ORDER BY f.org_id,f.vault_id,f.seq`)
+	if err != nil {
+		return err
+	}
+	var all []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.org, &r.vault, &r.log, &r.seq, &r.kind, &r.body); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var head vault.Head
+	for i, r := range all {
+		if i == 0 || all[i-1].org != r.org || all[i-1].vault != r.vault {
+			head = vault.FeedGenesis(r.log, 0)
+		}
+		e, err := decodeFeedEntry(r.kind, r.body)
+		if err != nil {
+			return err
+		}
+		link, _ := vault.FeedLink(r.log, 0, head, e)
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_feed SET epoch=0,link_sequence=?,link_previous=? WHERE org_id=? AND vault_id=? AND seq=?`,
+			link.Sequence, link.Previous, r.org, r.vault, r.seq); err != nil {
+			return err
+		}
+		head.Sequence, head.Hash = link.Sequence, link.Hash()
+	}
+	return nil
+}
+
+func decodeFeedEntry(kind, body string) (vault.FeedEntry, error) {
+	var e vault.FeedEntry
+	var err error
+	switch kind {
+	case "op":
+		e.Op = new(vault.Deletion)
+		err = json.Unmarshal([]byte(body), e.Op)
+	case "version":
+		e.Revision = new(vault.Revision)
+		err = json.Unmarshal([]byte(body), e.Revision)
+	case "restart":
+		e.Restart = new(vault.FeedRestart)
+		err = json.Unmarshal([]byte(body), e.Restart)
+	default:
+		err = vault.ErrInvalid
+	}
+	return e, err
+}
+
+// vaultFeedHead is the feed log's head and epoch: the last row's link, or epoch 0's anchor.
+func vaultFeedHead(ctx context.Context, q queryer, org, id string) (vault.Head, int64, string, error) {
+	var log string
+	if err := q.QueryRowContext(ctx, `SELECT log_id FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&log); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = vault.ErrMissing
+		}
+		return vault.Head{}, 0, "", err
+	}
+	var epoch, sequence int64
+	var previous, kind, body string
+	err := q.QueryRowContext(ctx, `SELECT epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`,
+		org, id).Scan(&epoch, &sequence, &previous, &kind, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return vault.FeedGenesis(log, 0), 0, log, nil
+	}
+	if err != nil {
+		return vault.Head{}, 0, "", err
+	}
+	e, err := decodeFeedEntry(kind, body)
+	if err != nil {
+		return vault.Head{}, 0, "", err
+	}
+	link := vault.Link{Sequence: sequence, Previous: previous, Record: e.Record()}
+	return vault.Head{Log: vault.FeedLog(log, epoch), Sequence: sequence, Hash: link.Hash()}, epoch, log, nil
+}
+
+// appendVaultFeed adds one tree statement ("op"), version manifest ("version") or restart
+// ("restart") to the feed, linked after the feed log's head. The feed_sequence update orders
+// concurrent appends to one vault.
+func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
+	var seq int64
+	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, org, id).Scan(&seq); err != nil {
+		return err
+	}
+	head, epoch, log, err := vaultFeedHead(ctx, tx, org, id)
+	if err != nil {
+		return err
+	}
+	e, err := decodeFeedEntry(kind, body)
+	if err != nil {
+		return err
+	}
+	link, epoch := vault.FeedLink(log, epoch, head, e)
+	_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
+		org, id, seq, body, kind, epoch, link.Sequence, link.Previous)
+	return err
+}
+
+// VaultFeedLinks returns, for a member, up to vault.MaxReceipts links of one epoch's feed log
+// after sequence after (the anchor first when after is 0), with the log, for the caller to
+// sign as receipts a device forwards to the witness.
+func (s *Store) VaultFeedLinks(ctx context.Context, user, id string, epoch, after int64) (string, []vault.Link, error) {
+	if epoch < 0 || after < 0 {
+		return "", nil, ErrInvalid
+	}
+	var log string
+	var links []vault.Link
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		log, links = "", nil
+		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		if err != nil {
+			return err
+		}
+		_, current, membership, err := vaultFeedHead(ctx, tx, record.Org, id)
+		if err != nil {
+			return err
+		}
+		if epoch > current {
+			return vault.ErrMissing
+		}
+		log = vault.FeedLog(membership, epoch)
+		if after < 1 {
+			links = append(links, vault.FeedAnchor(membership, epoch))
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT link_sequence,link_previous,kind,body FROM drive_vault_feed
+WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY seq LIMIT ?`, record.Org, id, epoch, after, vault.MaxReceipts-len(links))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var l vault.Link
+			var kind, body string
+			if err := rows.Scan(&l.Sequence, &l.Previous, &kind, &body); err != nil {
+				return err
+			}
+			e, err := decodeFeedEntry(kind, body)
+			if err != nil {
+				return err
+			}
+			l.Record = e.Record()
+			links = append(links, l)
+		}
+		return rows.Err()
+	})
+	return log, links, err
+}
+
+// RestartVaultFeed appends a manager's restart after a restore from a backup. The signer must
+// be the caller, a manager at the exact current membership head under a fresh checkpoint (so a
+// restored vault's membership replay comes first); From must be the feed's head; and the
+// witness's fresh checkpoint of that epoch's log must name Lost, or, when the witness says it
+// was itself restored with loss, a head before Lost. Devices check the restart again; these
+// checks keep a mistaken one out of the feed.
+func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedRestart, cp, feed vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+	if !r.Valid() {
+		return vault.ErrInvalid
+	}
+	body, _ := json.Marshal(r)
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		signer, err := vaultDocumentSigner(ctx, tx, user, r.Document, cp, witness, clock)
+		if err != nil {
+			return err
+		}
+		if _, _, err := vaultAccess(ctx, tx, user, r.Vault, roleRank[vault.Manager]); err != nil {
+			return err
+		}
+		if err := r.Verify(signer); err != nil {
+			return err
+		}
+		head, _, _, err := vaultFeedHead(ctx, tx, r.Org, r.Vault)
+		if err != nil {
+			return err
+		}
+		if r.From != head {
+			return vault.ErrConflict
+		}
+		if vault.VerifyCheckpoint(witness, feed, feed.Head, clock()) != nil || feed.Head.Log != head.Log {
+			return vault.ErrInvalid
+		}
+		if feed.Head != r.Lost && (feed.RestoredMS == 0 || feed.Head.Sequence >= r.Lost.Sequence) {
+			return vault.ErrConflict
+		}
+		if err := s.chargeVault(ctx, tx, r.Org, r.Vault, user, vaultTransition, 1, int64(len(body))); err != nil {
+			return err
+		}
+		if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, "restart", string(body)); err != nil {
+			return err
+		}
+		return event(WithOrg(ctx, r.Org), tx, user, "vault.feed_restart", r.Vault)
+	})
+}
