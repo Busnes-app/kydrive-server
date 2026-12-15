@@ -514,15 +514,65 @@ describe('hosted EncryptedDrive', () => {
     expect(screen.queryByText(/has ended|removed from your account/)).toBeNull();
   });
 
-  it.each([
-    ['device_revoked with wipe:true', { error: 'device_revoked', wipe: true }],
-    ['device_wipe_pending', { error: 'device_wipe_pending' }],
-  ])('never links a %s browser again', async (_name, answer) => {
-    const { calls, bound, before } = await staleBrowser(() => new Response(JSON.stringify(answer), { status: 401 }));
-    expect(await screen.findByText('This browser was removed from your account, so it cannot open encrypted files.')).toBeTruthy();
+  // Everything this browser keeps for u1, beside the key and envelope a set-up leaves, plus another account's.
+  const VAULT_STATE = { 'kydrive-vault-pins:u1': '{"vaults":{},"keys":{"u2":"ab"}}', 'kydrive-vault-verified:u1': '{"u2":"ab"}', 'kydrive-vault-head:u1:v1': '{"log":"l","sequence":3,"hash":"h"}' };
+  // A pending recovery registration is finished at unlock, so it is seeded only once the drive is open.
+  const PENDING = 'kydrive-vault-recovery-pending:u1';
+  const OTHER = { 'kydrive-vault-key:u9': 'theirs', 'kydrive-vault-head:u9:v1': '{}', 'ky_theme': 'system' };
+  const seedState = () => { for (const [k, v] of Object.entries({ ...VAULT_STATE, ...OTHER })) localStorage.setItem(k, v); };
+  const removed = 'This browser was removed from your account, so it cannot open encrypted files.';
+
+  it('wipes a hosted browser revoked with wipe:true, and never links it again', async () => {
+    const { calls, bound } = await staleBrowser(() => new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 }), seedState);
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0 });
+    for (const k of ['kydrive-vault-key:u1', 'kydrive-vault-local:u1', ...Object.keys(VAULT_STATE)]) expect(localStorage.getItem(k), k).toBeNull();
+    for (const [k, v] of Object.entries(OTHER)) expect(localStorage.getItem(k), k).toBe(v);
+    // The WebAssembly forgot the account and its device key: nothing signs any more.
+    expect(() => fake.bridge.call('sign', {})).toThrow('Link this browser first');
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('wipes a hosted browser revoked with wipe:true while its files are open, and shows none of them', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    const vault = [...fake.records.keys()][0];
+    fake.feed.set(vault, [{ seq: 1, op: { vault, file: 'f1', action: 'create', kind: 'file', parent: '', name: btoa(String.fromCharCode(...new TextEncoder().encode('report.pdf').map(x => x ^ 0x5a).reverse())) } }]);
+    cleanup();
+    let wipe = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => wipe && String(input).startsWith('/api/vault') ? new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 }) : fake.fetch(input, init));
+    render(<EncryptedDrive workspace={{ ...fresh(), vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    expect(await screen.findByText('report.pdf')).toBeTruthy();
+    seedState(); localStorage.setItem(PENDING, 'cGVuZGluZw=='); wipe = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(screen.queryByText('report.pdf')).toBeNull();
+    for (const k of ['kydrive-vault-key:u1', 'kydrive-vault-local:u1', PENDING, ...Object.keys(VAULT_STATE)]) expect(localStorage.getItem(k), k).toBeNull();
+    expect(localStorage.getItem('kydrive-vault-key:u9')).toBe('theirs');
+  });
+
+  it('keeps everything on device_wipe_pending, and never links it again', async () => {
+    const { calls, bound, before } = await staleBrowser(() => new Response(JSON.stringify({ error: 'device_wipe_pending' }), { status: 401 }), seedState);
+    expect(await screen.findByText(removed)).toBeTruthy();
     expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0 });
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    for (const [k, v] of Object.entries(VAULT_STATE)) expect(localStorage.getItem(k), k).toBe(v);
     expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('keeps a self-hosted browser\'s key on wipe:true (it may be the only copy)', async () => {
+    localStorage.setItem('kydrive-vault-key:u1', 'sealed-under-passphrase'); seedState();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => /^\/api\/vaults\//.test(String(input)) ? new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 }) : fake.fetch(input, init));
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'a long passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe('sealed-under-passphrase');
+    for (const [k, v] of Object.entries(VAULT_STATE)) expect(localStorage.getItem(k), k).toBe(v);
   });
 
   it('never links a self-hosted (passphrase) browser again, and says what happened', async () => {

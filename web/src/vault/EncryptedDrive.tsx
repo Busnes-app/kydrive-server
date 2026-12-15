@@ -117,6 +117,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
+    // A hosted wipe (VaultSession.request) already forgot the key and the open vault: show none of its files.
+    if (keyringScope() && refused(e) && e.message === 'device_revoked' && e.wipe === true) { setItems([]); setFolders([]); setPeople([]); setWaiting([]); setPhase('loading'); }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
   }, []);
 

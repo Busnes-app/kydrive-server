@@ -87,7 +87,26 @@ export class VaultSession {
     const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => name.toLowerCase() === 'content-range'));
     const headers = this.b.call<Record<string, string>>('sign', { Origin: this.origin, Method: method, Path: path, Body: toBase64(bytes), Headers: signed });
     if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
-    return fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
+    const r = await fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
+    // A hosted browser revoked with a wipe forgets everything it holds before the caller sees the
+    // refusal. The keyring restores the key on a later approved link. Self-hosted keeps its key,
+    // which may be the only copy, and device_wipe_pending waits for the wipe to be confirmed.
+    if (r.status === 401 && this.keys) {
+      const v: unknown = await r.clone().json().catch(() => null);
+      if (record(v) && v.error === 'device_revoked' && v.wipe === true) this.wipeLocal();
+    }
+    return r;
+  }
+
+  // wipeLocal forgets this account's device key, its envelope, any pending recovery, the pins,
+  // the verified marks and the newest heads, and locks the WebAssembly (the open vault and tree).
+  private wipeLocal() {
+    this.lock();
+    const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user)), heads = headName(this.user, '');
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k !== null && (exact.includes(k) || k.startsWith(heads))) localStorage.removeItem(k);
+    }
   }
   async api(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> { return response(await this.request(method, path, body, extra)); }
 
