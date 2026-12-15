@@ -169,12 +169,17 @@ export class VaultSession {
   }
 
   private async restoreFrom(copy: unknown, recovery: string, passphrase: string): Promise<void> {
+    localStorage.setItem(keyName(this.user), await this.restoreSealed(copy, recovery, passphrase));
+    this.unlocked = true;
+  }
+  // restoreSealed opens the recovery copy, checks the account and the enrolled key, and returns the
+  // sealed key without storing anything.
+  private async restoreSealed(copy: unknown, recovery: string, passphrase: string): Promise<string> {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
     const sealed = this.b.call<string>('recoveryRestore', { Recovery: recovery.trim(), Upload: copy, Passphrase: passphrase });
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('The recovery key belongs to another account.');
     await this.checkEnrolled(this.b.call<Key>('publicKey'));
-    localStorage.setItem(keyName(this.user), sealed);
-    this.unlocked = true;
+    return sealed;
   }
 
   // The hosted key flows. This browser's sealed key still uses the WebAssembly's passphrase seal, but the
@@ -208,7 +213,33 @@ export class VaultSession {
   // restoreHosted opens the recovery identity from the server's copy with the keyring key alone.
   async restoreHosted(): Promise<void> {
     const copy = await this.api('GET', '/api/vault-recovery');
-    await this.restoreFrom(copy, await this.keyringRecovery(copy), await this.localSecret());
+    await this.restoreStaged(copy, await this.keyringRecovery(copy));
+  }
+
+  // restoreStaged restores under a new keyring-held secret, keeping the new sealed key and its
+  // envelope in memory until the recovery copy opened, the account and the enrolled key matched;
+  // only then does it replace this browser's key, envelope and pending recovery (replaceDevice).
+  private async restoreStaged(copy: unknown, recovery: string): Promise<void> {
+    const secret = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const envelope = toBase64(await this.wrap().seal('local', new TextEncoder().encode(secret)));
+    const sealed = await this.restoreSealed(copy, recovery, secret);
+    this.replaceDevice(sealed, envelope);
+    this.unlocked = true;
+  }
+
+  // replaceDevice stores a new key and envelope and drops the pending recovery, all or none: a
+  // failed write (storage full) puts back what was there.
+  private replaceDevice(sealed: string, envelope: string) {
+    const names = [keyName, localName, pendingName].map(name => name(this.user));
+    const old = names.map(name => localStorage.getItem(name));
+    try {
+      localStorage.setItem(names[1], envelope);
+      localStorage.setItem(names[0], sealed);
+      localStorage.removeItem(names[2]);
+    } catch (e) {
+      names.forEach((name, i) => { const v = old[i]; if (v === null) localStorage.removeItem(name); else localStorage.setItem(name, v); });
+      throw e;
+    }
   }
   private async keyringRecovery(copy: unknown): Promise<string> {
     const env = record(copy) && typeof copy.keyring_envelope === 'string' ? fromBase64(copy.keyring_envelope) : null;
@@ -223,8 +254,9 @@ export class VaultSession {
   // relinkHosted replaces a linked device the server no longer knows (a rebuilt server, a removed
   // device): it links this browser again, then restores the account key from the keyring-held
   // recovery copy, or makes a new key when the server holds none. Hosted only. The old local key
-  // is never deleted unless the server's copy has opened with the keyring key: on restore it goes
-  // once that copy opened; when the server holds no key it is archived (archiveDevice) first, so
+  // is never deleted unless the server's copy has been restored: on restore it is replaced only
+  // once the recovery copy opened, the account and the enrolled key matched and the new key is
+  // stored (restoreStaged); when the server holds no key it is archived (archiveDevice) first, so
   // a key whose only copy is this browser is kept either way.
   async relinkHosted(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     this.wrap();
@@ -237,9 +269,7 @@ export class VaultSession {
       return;
     }
     const copy = await this.api('GET', '/api/vault-recovery');
-    const recovery = await this.keyringRecovery(copy);
-    this.forgetDevice();
-    await this.restoreFrom(copy, recovery, await this.localSecret());
+    await this.restoreStaged(copy, await this.keyringRecovery(copy));
   }
   private forgetDevice() { for (const name of [keyName, localName, pendingName]) localStorage.removeItem(name(this.user)); }
   // archiveDevice moves the sealed key, its envelope and any pending recovery to a timestamped

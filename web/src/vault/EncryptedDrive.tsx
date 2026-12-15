@@ -43,6 +43,7 @@ const binding = new Map<string, Promise<string>>();
 // a wipe (sign-out, back-channel logout, a session ended). A device revoked with a wipe
 // (wipe:true, device_wipe_pending) is never linked again.
 const refused = (e: unknown): e is HttpError => e instanceof HttpError && e.status === 401;
+const revokedDevice = (e: unknown) => refused(e) && (e.message === 'device_revoked' || e.message === 'device_wipe_pending');
 const staleDevice = (e: unknown) => refused(e) && (e.message === 'Invalid device credential' || e.message === 'device_key_required' || (e.message === 'device_revoked' && e.wipe === false));
 
 // deviceMessage says what a refused device means instead of the server's bare code.
@@ -178,6 +179,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
             else await s.restoreHosted();
           } catch (e) {
             if (staleDevice(e)) await relink(e);
+            // A revoked or wiped device is told so: signing in again cannot bring it back.
+            else if (revokedDevice(e)) throw e;
             // A refused first write may only mean the 60-second window passed: sign in once more, then stop.
             else if (e instanceof HttpError && restartOnce()) { await unlockWithAccount(); return; }
             else throw e;

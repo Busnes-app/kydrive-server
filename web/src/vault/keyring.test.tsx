@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { FakeVault, RECOVERY } from './fake.test-support';
+import { FakeVault, RECOVERY, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
@@ -262,7 +262,7 @@ describe('hosted EncryptedDrive', () => {
   it('a browser set up with a passphrase before the keyring asks for it once, then keeps it under the keyring key', async () => {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
-    localStorage.setItem('kydrive-vault-key:u1', 'old-sealed-key'); fake.locked = true;
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('the old passphrase')); fake.locked = true;
     const unlocked: unknown[] = [];
     const real = fake.bridge.call;
     fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'unlock') unlocked.push(input); return real<T>(action, input); };
@@ -343,7 +343,7 @@ describe('hosted EncryptedDrive', () => {
     let token = 0;
     const before = { key: localStorage.getItem('kydrive-vault-key:u1'), local: localStorage.getItem('kydrive-vault-local:u1') };
     expect(before.key).toBeTruthy(); expect(before.local).toBeTruthy();
-    const calls = { approve: 0, restore: 0, create: 0, refused: 0 };
+    const calls = { approve: 0, restore: 0, create: 0, refused: 0, signIn: 0 };
     const real = fake.bridge.call;
     fake.bridge.call = <T,>(action: string, input?: unknown): T => {
       if (action === 'recoveryRestore') calls.restore++;
@@ -353,6 +353,7 @@ describe('hosted EncryptedDrive', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === '/api/devices/approve') calls.approve++;
+      if (url === '/api/sso/kysignon/start') { calls.signIn++; return new Response('{}', { status: 500 }); }
       if (url === '/api/vault-browser/token') { const r = await fake.fetch(input, init); token++; return r; }
       const refused = /^\/api\/(vaults|vault-keys|vault-recovery|vault-witness)/.test(url) ? refuse(url, token) : null;
       if (refused) { calls.refused++; fake.requests.push({ method: init?.method ?? 'GET', url, headers: {}, body: new Uint8Array() }); return refused; }
@@ -364,6 +365,9 @@ describe('hosted EncryptedDrive', () => {
     return { calls, bound, before, relinked: () => token };
   }
   const invalid = () => new Response(JSON.stringify({ error: 'Invalid device credential' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+  // A pending recovery registration: unlock finishes it, so its first signed request is at unlock.
+  const PENDING = 'kydrive-vault-recovery-pending:u1', PENDING_VALUE = toBase64(new TextEncoder().encode('pending-1'));
+  const seedPending = () => { localStorage.setItem(PENDING, PENDING_VALUE); };
   // untilRelinked refuses only the device this browser held before linking again.
   const untilRelinked = (answer: () => Response) => (_url: string, relinked: number) => relinked ? null : answer();
 
@@ -391,20 +395,54 @@ describe('hosted EncryptedDrive', () => {
   });
 
   it('makes a new key when the rebuilt server holds none', async () => {
-    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; });
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; seedPending(); });
     await waitFor(() => expect(bound).toHaveBeenCalled());
-    expect(calls).toMatchObject({ approve: 1, restore: 0, create: 1 });
+    expect(calls).toMatchObject({ approve: 1, restore: 0, create: 1, signIn: 0 });
     expect(fake.keys.has('u1')).toBe(true);
-    // The old key is never deleted on this path: it is archived, out of use, with its envelope and a timestamp.
+    // The old key is never deleted on this path: it is archived, out of use, with its envelope,
+    // its pending recovery registration and a timestamp.
     const archives = Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-archive:u1:'));
     expect(archives).toHaveLength(1);
-    const archived = JSON.parse(localStorage.getItem(archives[0])!) as { archived_at: string; key: string; local: string };
-    expect(archived).toMatchObject({ key: before.key, local: before.local });
+    const archived = JSON.parse(localStorage.getItem(archives[0])!) as { archived_at: string; key: string; local: string; pending: string };
+    expect(archived).toEqual({ archived_at: expect.any(String), key: before.key, local: before.local, pending: PENDING_VALUE });
     expect(Date.parse(archived.archived_at)).toBeGreaterThan(0);
-    // The new key is in use (the fake seals every key alike; its keyring-held secret is new).
+    // The new key is in use and opens under its own keyring-held secret.
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBeTruthy();
-    expect(localStorage.getItem('kydrive-vault-local:u1')).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-key:u1')).not.toBe(before.key);
     expect(localStorage.getItem('kydrive-vault-local:u1')).not.toBe(before.local);
+  });
+
+  it.each([
+    ['a recovery copy the recovery key does not open', () => { fake.badRecoveryCopy = true; }, 'Could not open the recovery copy'],
+    ['an enrolled key other than the restored one', () => { fake.keys.set('u1', { recipient: 'age1other', signing: 'b3RoZXI=' }); }, 'The enrolled encryption key does not match this browser.'],
+  ])('keeps the old key, envelope and pending recovery when restoring fails on %s', async (_name, setup, error) => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { setup(); seedPending(); });
+    expect(await screen.findByText(error)).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0, signIn: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    expect(localStorage.getItem(PENDING)).toBe(PENDING_VALUE);
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('links again once for two refusals on one page load (at unlock, then at open)', async () => {
+    // Unlock finishes the pending registration (refused); after linking again the vault is refused too.
+    const { calls, bound, relinked } = await staleBrowser((url, again) => !again || url.startsWith('/api/vaults/') ? invalid() : null, seedPending);
+    expect(await screen.findByText(/could not be linked to your drive again/)).toBeTruthy();
+    expect(calls).toEqual({ approve: 1, restore: 1, create: 0, refused: 2, signIn: 0 });
+    expect(relinked()).toBe(1);
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['device_revoked with wipe:true', { error: 'device_revoked', wipe: true }],
+    ['device_wipe_pending', { error: 'device_wipe_pending' }],
+  ])('starts no sign-in and no link for %s at unlock (pending recovery)', async (_name, answer) => {
+    const { calls, bound } = await staleBrowser(() => new Response(JSON.stringify(answer), { status: 401 }), seedPending);
+    expect(await screen.findByText('This browser was removed from your account, so it cannot open encrypted files.')).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0, signIn: 0, refused: 1 });
+    expect(sessionStorage.getItem('ky-keyring-retried')).toBeNull();
+    expect(bound).not.toHaveBeenCalled();
   });
 
   it('links again for a device linked before request signing (device_key_required)', async () => {
@@ -419,7 +457,7 @@ describe('hosted EncryptedDrive', () => {
     // The message is set by the last catch of the whole flow, so once it shows nothing else runs.
     expect(await screen.findByText(/could not be linked to your drive again/)).toBeTruthy();
     // One refused open before linking again and one after: no third attempt, no second link.
-    expect(calls).toEqual({ approve: 1, restore: 1, create: 0, refused: 2 });
+    expect(calls).toEqual({ approve: 1, restore: 1, create: 0, refused: 2, signIn: 0 });
     expect(relinked()).toBe(1);
     expect(bound).not.toHaveBeenCalled();
   });
@@ -460,7 +498,7 @@ describe('hosted EncryptedDrive', () => {
   });
 
   it('never links a self-hosted (passphrase) browser again, and says what happened', async () => {
-    localStorage.setItem('kydrive-vault-key:u1', 'sealed-under-passphrase');
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('a long passphrase'));
     const approve = vi.fn();
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -472,7 +510,7 @@ describe('hosted EncryptedDrive', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(/no longer recognises this browser/)).toBeTruthy();
     expect(approve).not.toHaveBeenCalled();
-    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe('sealed-under-passphrase');
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(sealedFor('a long passphrase'));
   });
 
   it('forgets the cached key at sign-out', async () => {

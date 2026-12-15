@@ -10,7 +10,8 @@ Interface and behaviour changes, newest first.
   encrypted drive links the browser again once per page through the
   PKCE approval with step-up and restores its key from the keyring, instead of stopping on "Invalid device
   credential". When the server holds no key it makes a new one and archives the old local key under
-  `kydrive-vault-archive:<user>:<ms>`; the old key is never deleted unless the server's copy opened. `device_revoked` with `wipe:true`, `device_wipe_pending` and self-hosted passphrase browsers never relink,
+  `kydrive-vault-archive:<user>:<ms>`; the old key is never deleted unless the server's copy restored and the new key is stored. A revoked
+  or wiped device at unlock shows its message instead of starting a sign-in. `device_revoked` with `wipe:true`, `device_wipe_pending` and self-hosted passphrase browsers never relink,
   apart from clearer messages.
 - **Hosted session and device lifetime ceilings, `vault-browser` SSO logout binding, and service token renewal.**
   KyIdentity back-channel logout takes effect for matching browser sessions as soon as
