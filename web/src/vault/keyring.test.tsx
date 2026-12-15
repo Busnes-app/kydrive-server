@@ -515,10 +515,10 @@ describe('hosted EncryptedDrive', () => {
   });
 
   // Everything this browser keeps for u1, beside the key and envelope a set-up leaves, plus another account's.
-  const VAULT_STATE = { 'kydrive-vault-pins:u1': '{"vaults":{},"keys":{"u2":"ab"}}', 'kydrive-vault-verified:u1': '{"u2":"ab"}', 'kydrive-vault-head:u1:v1': '{"log":"l","sequence":3,"hash":"h"}' };
+  const VAULT_STATE = { 'kydrive-vault-pins:u1': '{"vaults":{},"keys":{"u2":"ab"}}', 'kydrive-vault-verified:u1': '{"u2":"ab"}', 'kydrive-vault-head:u1:v1': '{"log":"l","sequence":3,"hash":"h"}', 'kydrive-vault-archive:u1:1765800000000': '{"archived_at":"2025-12-15T12:00:00.000Z","key":"old","local":"old","pending":null}' };
   // A pending recovery registration is finished at unlock, so it is seeded only once the drive is open.
   const PENDING = 'kydrive-vault-recovery-pending:u1';
-  const OTHER = { 'kydrive-vault-key:u9': 'theirs', 'kydrive-vault-head:u9:v1': '{}', 'ky_theme': 'system' };
+  const OTHER = { 'kydrive-vault-key:u9': 'theirs', 'kydrive-vault-head:u9:v1': '{}', 'kydrive-vault-archive:u9:1765800000000': '{}', 'kydrive-vault-archive:u10:1765800000000': '{}', 'ky_theme': 'system' };
   const seedState = () => { for (const [k, v] of Object.entries({ ...VAULT_STATE, ...OTHER })) localStorage.setItem(k, v); };
   const removed = 'This browser was removed from your account, so it cannot open encrypted files.';
 

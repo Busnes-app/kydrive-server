@@ -99,13 +99,15 @@ export class VaultSession {
   }
 
   // wipeLocal forgets this account's device key, its envelope, any pending recovery, the pins,
-  // the verified marks and the newest heads, and locks the WebAssembly (the open vault and tree).
+  // the verified marks, the newest heads and every archived key (a wipe removes everything this
+  // browser holds for the account), and locks the WebAssembly (the open vault and tree).
   private wipeLocal() {
     this.lock();
-    const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user)), heads = headName(this.user, '');
+    const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user));
+    const prefixes = [headName(this.user, ''), archiveName(this.user, 0).replace(/0$/, '')];
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
-      if (k !== null && (exact.includes(k) || k.startsWith(heads))) localStorage.removeItem(k);
+      if (k !== null && (exact.includes(k) || prefixes.some(p => k.startsWith(p)))) localStorage.removeItem(k);
     }
   }
   async api(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> { return response(await this.request(method, path, body, extra)); }
