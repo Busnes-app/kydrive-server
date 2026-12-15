@@ -425,6 +425,34 @@ describe('hosted EncryptedDrive', () => {
     expect(bound).not.toHaveBeenCalled();
   });
 
+  it('keeps the old key, envelope and pending recovery when the restored key belongs to another account', async () => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.restoreAs = 'u2'; seedPending(); });
+    expect(await screen.findByText('The recovery key belongs to another account.')).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0, signIn: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    expect(localStorage.getItem(PENDING)).toBe(PENDING_VALUE);
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('puts back the old key, envelope and pending recovery when storing the restored key fails', async () => {
+    let before: { key: string | null } = { key: null };
+    const write = Storage.prototype.setItem;
+    // Storage fills up at the second write of the replacement (the sealed key); putting the old one back still fits.
+    const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (before.key !== null && k === 'kydrive-vault-key:u1' && v !== before.key) throw Object.assign(new Error('The quota has been exceeded.'), { name: 'QuotaExceededError' }); // jsdom's DOMException is no Error
+      return write.call(this, k, v);
+    });
+    const stale = await staleBrowser(untilRelinked(invalid), () => { seedPending(); before = { key: localStorage.getItem('kydrive-vault-key:u1') }; });
+    expect(await screen.findByText('The quota has been exceeded.')).toBeTruthy();
+    expect(stale.calls).toMatchObject({ approve: 1, restore: 1, create: 0, signIn: 0 });
+    full.mockRestore();
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(stale.before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(stale.before.local);
+    expect(localStorage.getItem(PENDING)).toBe(PENDING_VALUE);
+    expect(stale.bound).not.toHaveBeenCalled();
+  });
+
   it('links again once for two refusals on one page load (at unlock, then at open)', async () => {
     // Unlock finishes the pending registration (refused); after linking again the vault is refused too.
     const { calls, bound, relinked } = await staleBrowser((url, again) => !again || url.startsWith('/api/vaults/') ? invalid() : null, seedPending);
@@ -517,5 +545,14 @@ describe('hosted EncryptedDrive', () => {
     mem.kek = await hostedKek();
     await keyring.clearKeyring();
     expect(mem.kek).toBeUndefined();
+  });
+});
+
+describe('test fake', () => {
+  it('opens a sealed key only under the passphrase it was sealed with', () => {
+    const f = new FakeVault();
+    expect(f.bridge.call('unlock', { Passphrase: 'the right secret', Sealed: sealedFor('the right secret') })).toBe('u1');
+    expect(() => f.bridge.call('unlock', { Passphrase: 'a wrong secret', Sealed: sealedFor('the right secret') })).toThrow('Could not unlock the browser vault key');
+    expect(() => f.bridge.call('unlock', { Passphrase: 'the right secret', Sealed: 'c29tZXRoaW5nIGVsc2U=' })).toThrow('Could not unlock the browser vault key');
   });
 });

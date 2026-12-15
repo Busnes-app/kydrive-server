@@ -42,6 +42,9 @@ export class FakeVault {
   failKeyPut = false;
   // badRecoveryCopy makes recoveryRestore refuse, as a copy the recovery key does not open.
   badRecoveryCopy = false;
+  // restoreAs makes recoveryRestore yield a key of that account (a recovery copy of someone else).
+  restoreAs: string | null = null;
+  private foreign = new Map<string, string>();
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
   histories: { action: string; recovery: unknown; pin?: unknown }[] = [];
@@ -97,7 +100,7 @@ export class FakeVault {
       case 'link': this.locked = false; return (input as { user_id: string }).user_id;
       case 'createKey': return sealedFor(input as unknown as string);
       // As the adapter: a sealed key opens only under the passphrase it was sealed with.
-      case 'unlock': if (input.Sealed !== sealedFor(String(input.Passphrase))) throw new Error('Could not unlock the browser vault key'); this.locked = false; return this.user;
+      case 'unlock': if (input.Sealed !== sealedFor(String(input.Passphrase))) throw new Error('Could not unlock the browser vault key'); this.locked = false; return this.foreign.get(String(input.Sealed)) ?? this.user;
       case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
       case 'identity': return { user: this.user, fingerprint: this.keyFP };
       // The real number is ky-primitives' (cmd/vault-browser tests run its vectors); here, both inputs in order.
@@ -107,7 +110,12 @@ export class FakeVault {
         const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
         return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
       }
-      case 'recoveryRestore': if (this.badRecoveryCopy) throw new Error('Could not open the recovery copy'); return sealedFor(String(input.Passphrase));
+      case 'recoveryRestore': {
+        if (this.badRecoveryCopy) throw new Error('Could not open the recovery copy');
+        const sealed = sealedFor(String(input.Passphrase));
+        if (this.restoreAs) this.foreign.set(sealed, this.restoreAs);
+        return sealed;
+      }
       case 'closeVault': this.active = undefined; return null;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
