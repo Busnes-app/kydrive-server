@@ -56,6 +56,10 @@ class Stale extends Error { constructor() { super('The encrypted workspace chang
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
 
+// The adapter's feed refusals (pkg/vaultclient ErrFeedRolledBack, ErrFeedBehind), by their start.
+const ROLLED_BACK = 'This workspace\'s files are older', BEHIND = 'The workspace\'s files changed on the witness';
+const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
+
 // FeedRolledBack is a workspace whose files are older than this browser or the witness has seen.
 // canAccept: this user manages the vault and the witness holds newer files, so after a known
 // restore from a backup they may accept the restored copy (acceptRestoredCopy).
@@ -486,14 +490,15 @@ export class VaultSession {
 
   // confirmFeed forwards the receipts the witness lacks for every epoch of the feed, asks it for
   // their heads and has the WebAssembly check the feed against them and this browser's feed pin.
-  // A witness ahead may be another device's write: the feed is read again, twice at most.
+  // A witness ahead may be another device's write: the feed is read again, twice at most. Only
+  // the check's rollback refusals become FeedRolledBack; any other error (a checkpoint that did
+  // not verify, the witness unavailable) is passed on as it is.
   private async confirmFeed() {
     const { vault } = this.need();
     for (let attempt = 0; ; attempt++) {
-      const feed = this.b.call<{ head: Head; logs: string[] }>('treeFeed');
-      if (!record(feed) || !Array.isArray(feed.logs) || feed.logs.length < 2) throw invalid();
+      const feed = this.treeFeed();
       const checkpoints: Checkpoint[] = [];
-      for (let epoch = 0; epoch < feed.logs.length - 1; epoch++) checkpoints.push(await this.forwardFeed(epoch, feed.logs[epoch]));
+      for (let i = 0; i < feed.epochs.length; i++) checkpoints.push(await this.forwardFeed(feed.epochs[i], feed.logs[i]));
       const next = await this.request('GET', this.witnessPath(feed.logs[feed.logs.length - 1]));
       if (next.status !== 404) await response(next);
       const last = checkpoints[checkpoints.length - 1];
@@ -505,22 +510,39 @@ export class VaultSession {
       try {
         confirmed = this.b.call<Head>('treeCheckFeed', { Pin: pin, FirstOpen: pin === null, Checkpoints: checkpoints, NextUnknown: next.status === 404 });
       } catch (e) {
-        throw new FeedRolledBack(e instanceof Error ? e.message : 'The workspace files did not verify', behind && next.status === 404 && this.role() === 'manager');
+        const message = e instanceof Error ? e.message : '';
+        if (!message.startsWith(ROLLED_BACK) && !message.startsWith(BEHIND)) throw e;
+        // A manager may accept a restored copy when the witness holds newer files of this epoch, a
+        // later epoch, or (the witness itself restored with loss) when this browser saw newer ones.
+        const witnessRestored = (last.restored_ms ?? 0) > 0 && pin !== null && pin.log === feed.head.log && pin.sequence > feed.head.sequence;
+        throw new FeedRolledBack(message.startsWith(BEHIND) ? ROLLED_BACK_MESSAGE : message, this.role() === 'manager' && (behind || next.status !== 404 || witnessRestored));
       }
       localStorage.setItem(feedName(this.user, vault), JSON.stringify(confirmed));
       return;
     }
   }
 
+  private treeFeed() {
+    const feed = this.b.call<{ head: Head; logs: string[]; epoch: number; epochs: number[] }>('treeFeed');
+    if (!record(feed) || !Array.isArray(feed.logs) || !Array.isArray(feed.epochs) || feed.logs.length !== feed.epochs.length + 1 || typeof feed.epoch !== 'number') throw invalid();
+    return feed;
+  }
+
   // acceptRestoredCopy, run by a manager after a known restore from a backup, signs a restart that
-  // acknowledges the files the witness saw past this copy as lost, posts it and confirms the feed.
+  // acknowledges the files the witness (or this browser) saw past this copy as lost, into the first
+  // epoch the witness does not know, posts it and confirms the feed.
   async acceptRestoredCopy(): Promise<void> {
     const { vault } = this.need();
     const membership = await this.fresh();
-    const feed = this.b.call<{ head: Head; logs: string[] }>('treeFeed');
-    const epoch = feed.logs.length - 2;
-    const checkpoint = await this.forwardFeed(epoch, feed.logs[epoch]);
-    const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault) });
+    const feed = this.treeFeed();
+    const checkpoint = await this.forwardFeed(feed.epoch, feed.logs[feed.logs.length - 2]);
+    let epoch = feed.epoch + 1;
+    for (; epoch <= feed.epoch + 64; epoch++) {
+      const known = await this.request('GET', this.witnessPath(this.b.call<string>('treeFeedLog', { Epoch: epoch })));
+      if (known.status === 404) break;
+      await response(known);
+    }
+    const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault), Epoch: epoch });
     await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
     await this.sync();
   }

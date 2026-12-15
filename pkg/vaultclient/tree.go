@@ -44,7 +44,9 @@ type Tree struct {
 	folders    map[string]map[string]bool // folders in any state by parent, for depthFits
 	names      map[[2]string]string       // live items by parent and tag
 	feed       vault.Head                 // the feed log's head; zero until initFeed
-	epoch      int64                      // the feed's epoch: restarts so far
+	epoch      int64                      // the feed's current epoch
+	epochs     []int64                    // the epochs the feed holds, oldest first
+	skipped    map[string]bool            // logs of epochs a restart skipped, acknowledged lost
 	links      map[feedPos]string         // feed link hashes by log and sequence
 	closed     map[string][2]vault.Head   // each closed epoch's log: its restart's From and Lost
 	confirmed  bool                       // CheckFeed accepted the feed as it stands
@@ -57,7 +59,7 @@ type feedPos struct {
 
 func NewTree(vaultID string) *Tree {
 	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, versions: map[string][]vault.Revision{}, purged: map[string]map[int64]bool{},
-		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}}
+		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}, epochs: []int64{0}, skipped: map[string]bool{}}
 }
 
 // place adds or removes an item in the indexes: its parent's children, and its live name.
@@ -130,6 +132,9 @@ func (t *Tree) pathLive(folder, item string) (live, contains, ok bool) {
 	}
 	return live, contains, true
 }
+
+// maxEpochSkip bounds the epochs one restart may skip (each a lost restart's).
+const maxEpochSkip = 64
 
 // maxDepth bounds a folder path, as the server's maxVaultDepth does.
 const maxDepth = 256
@@ -292,6 +297,10 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		link, epoch := vault.FeedLink(membership, t.epoch, t.feed, e)
 		if epoch != t.epoch {
 			t.closed[t.feed.Log] = [2]vault.Head{e.Restart.From, e.Restart.Lost}
+			for skip := t.epoch + 1; skip < epoch; skip++ {
+				t.skipped[vault.FeedLog(membership, skip)] = true
+			}
+			t.epochs = append(t.epochs, epoch)
 			t.epoch, t.feed = epoch, vault.FeedGenesis(membership, epoch)
 			t.links[feedPos{t.feed.Log, 1}] = t.feed.Hash
 		}
@@ -326,7 +335,7 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
 			return err
 		}
 		// Only a manager acknowledges a loss, and only of entries past the head verified here.
-		if role != vault.Manager || r.Verify(key) != nil || r.From != t.feed {
+		if role != vault.Manager || r.Verify(key) != nil || r.From != t.feed || !r.Restarts(t.epoch) || r.Epoch > t.epoch+maxEpochSkip {
 			return errors.New("The vault feed restart did not verify")
 		}
 		t.membership = r.Head.Sequence

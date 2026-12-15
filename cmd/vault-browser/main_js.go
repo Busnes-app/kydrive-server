@@ -70,7 +70,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
-		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin":
+		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -248,7 +248,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		b.tree = vaultclient.NewTree(in.Vault)
 		return nil, nil
-	case "treeVerify", "treeList", "treeChange", "treeFeed", "treeCheckFeed", "treeRestart":
+	case "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
 		}
@@ -367,7 +367,13 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 			return nil, err
 		}
 		logs, err := b.vault.FeedLogs(b.tree)
-		return map[string]any{"head": head, "logs": logs}, err
+		return map[string]any{"head": head, "logs": logs, "epoch": b.tree.Epoch(), "epochs": b.tree.Epochs()}, err
+	case "treeFeedLog":
+		var in struct{ Epoch int64 }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.FeedLog(in.Epoch)
 	case "treeCheckFeed":
 		var in vaultclient.FeedCheck
 		if err := json.Unmarshal(input, &in); err != nil {
@@ -378,11 +384,12 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 		var in struct {
 			Checkpoint vault.Checkpoint
 			Pin        *vault.Head
+			Epoch      int64
 		}
 		if err := json.Unmarshal(input, &in); err != nil {
 			return nil, err
 		}
-		return b.vault.SignFeedRestart(b.tree, in.Checkpoint, in.Pin)
+		return b.vault.SignFeedRestart(b.tree, in.Checkpoint, in.Pin, in.Epoch)
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {

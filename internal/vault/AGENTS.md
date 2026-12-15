@@ -40,7 +40,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 
 - The feed log (`feed.go`): one witness log per restart epoch, anchored by
   `FeedAnchor(membership log, epoch)`; an entry's `Record` is SHA-256 of its JSON without the
-  cursor; a `FeedRestart` (its own domain, `File` is the vault) is link 2 of the next epoch.
+  cursor; a `FeedRestart` (its own domain, `File` is the vault) is link 2 of the epoch it
+  names, later than From's, and must acknowledge a loss (`Restarts`: `Lost` past `From` or an
+  epoch skipped).
   The golden vectors in `feed_test.go` are a wire contract: change them only with a protocol
   version.
 - Recovery records (`recovery.go`) chain per account. Each is signed under separate domains by

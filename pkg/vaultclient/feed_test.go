@@ -4,7 +4,9 @@ package vaultclient
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -47,15 +49,15 @@ func (f *feedWitness) replace(t *testing.T, restored bool) {
 func (f *feedWitness) membership() string { return f.v.records[0].Link().Hash() }
 
 // links are each epoch's links for entries, anchors first, as KyDrive stores them.
-func (f *feedWitness) links(entries []vault.FeedEntry) [][]vault.Link {
+func (f *feedWitness) links(entries []vault.FeedEntry) map[int64][]vault.Link {
 	m := f.membership()
-	out := [][]vault.Link{{vault.FeedAnchor(m, 0)}}
+	out := map[int64][]vault.Link{0: {vault.FeedAnchor(m, 0)}}
 	head, epoch := vault.FeedGenesis(m, 0), int64(0)
 	for _, e := range entries {
 		link, next := vault.FeedLink(m, epoch, head, e)
 		if next != epoch {
 			epoch = next
-			out = append(out, []vault.Link{vault.FeedAnchor(m, epoch)})
+			out[epoch] = []vault.Link{vault.FeedAnchor(m, epoch)}
 		}
 		head = vault.Head{Log: vault.FeedLog(m, epoch), Sequence: link.Sequence, Hash: link.Hash()}
 		out[epoch] = append(out[epoch], link)
@@ -68,7 +70,7 @@ func (f *feedWitness) links(entries []vault.FeedEntry) [][]vault.Link {
 func (f *feedWitness) forward(t *testing.T, entries []vault.FeedEntry) {
 	t.Helper()
 	for epoch, links := range f.links(entries) {
-		log := vault.FeedLog(f.membership(), int64(epoch))
+		log := vault.FeedLog(f.membership(), epoch)
 		var seen int64
 		if cp, err := f.witness.Current(t.Context(), log); err == nil {
 			seen = cp.Head.Sequence
@@ -137,43 +139,49 @@ func TestCheckFeedRefusesOlderTreeAndVersion(t *testing.T) {
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "Reports"})
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Parent: folder, Name: "q3.docx"})
 	v.version(file, 1)
-	v.version(file, 2) // the newest version
-	withVersion := len(v.entries)
 	v.change(v.mgr, v.tree, TreeChange{Action: Move, Kind: FileItem, Item: file, Name: "q3 final.docx"}) // the newest statement
 
-	tree, pin, err := f.open(t, v.ed, v.entries, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !tree.Confirmed() || pin != must(v.ed.FeedHead(tree)) || pin.Log != vault.FeedLog(f.membership(), 0) || pin.Sequence != int64(len(v.entries))+1 {
-		t.Fatalf("pin %+v, confirmed %v", pin, tree.Confirmed())
-	}
-	for name, served := range map[string][]vault.FeedEntry{"older tree": v.entries[:withVersion], "older version": v.entries[:withVersion-1]} {
-		if tree, err := v.verify(served); err != nil {
+	// refused checks a served feed that lacks only the newest entry against each guarantee: the
+	// device's pin, the Session's floor without a pin, and the witness on a fresh device.
+	refused := func(name string, full []vault.FeedEntry) vault.Head {
+		t.Helper()
+		tree, pin, err := f.open(t, v.ed, full, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !tree.Confirmed() || pin != must(v.ed.FeedHead(tree)) || pin.Log != vault.FeedLog(f.membership(), 0) || pin.Sequence != int64(len(full))+1 {
+			t.Fatalf("%s: pin %+v, confirmed %v", name, pin, tree.Confirmed())
+		}
+		served := full[:len(full)-1]
+		if _, err := v.verify(served); err != nil {
 			t.Fatalf("%s: the served feed itself verifies: %v", name, err)
-		} else if it, _ := tree.Item(file); name == "older version" && it.Latest != 1 {
-			t.Fatalf("%s: latest %d", name, it.Latest)
 		}
 		if tree, _, err := f.open(t, v.ed, served, &pin); !errors.Is(err, ErrFeedRolledBack) || tree.Confirmed() {
 			t.Fatalf("%s: pinned device: %v", name, err)
 		}
+		if _, _, err := f.open(t, v.ed, full, &pin); err != nil { // the Session's floor is now the full head
+			t.Fatalf("%s: pinned honest open: %v", name, err)
+		}
+		older := NewTree(v.records[0].Vault)
+		if err := v.ed.VerifyFeed(older, served); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.check(t, v.ed, older, nil); !errors.Is(err, ErrFeedRolledBack) {
+			t.Fatalf("%s: session floor: %v", name, err)
+		}
 		if _, _, err := f.open(t, v.mgr, served, nil); !errors.Is(err, ErrFeedBehind) {
 			t.Fatalf("%s: fresh device: %v", name, err)
 		}
+		return pin
 	}
-	// The Session's own floor refuses an older feed even when the caller passes no pin.
-	if _, _, err := f.open(t, v.ed, v.entries, &pin); err != nil {
-		t.Fatalf("pinned honest open: %v", err)
-	}
-	older := NewTree(v.records[0].Vault)
-	if err := v.ed.VerifyFeed(older, v.entries[:withVersion]); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.check(t, v.ed, older, nil); !errors.Is(err, ErrFeedRolledBack) {
-		t.Fatalf("session floor: %v", err)
+	refused("older tree", v.entries)
+	v.version(file, 2) // the newest entry is now a manifest only
+	pin := refused("older version", v.entries)
+	if tree, _ := v.verify(v.entries[:len(v.entries)-1]); func() int64 { it, _ := tree.Item(file); return it.Latest }() != 1 {
+		t.Fatal("the older-version feed does not show version 1 as current")
 	}
 	// The honest feed opens for a fresh device too, and an entry read after it needs a check.
-	tree, _, err = f.open(t, v.mgr, v.entries, nil)
+	tree, _, err := f.open(t, v.mgr, v.entries, nil)
 	if err != nil {
 		t.Fatalf("fresh honest open: %v", err)
 	}
@@ -221,10 +229,10 @@ func TestCheckFeedRestartAfterRestore(t *testing.T) {
 		t.Fatalf("manager before a restart: %v", err)
 	}
 	lost := must(f.witness.Current(t.Context(), pin.Log))
-	if _, err := v.ed.SignFeedRestart(mgrTree, lost, nil); err == nil {
+	if _, err := v.ed.SignFeedRestart(mgrTree, lost, nil, 1); err == nil {
 		t.Fatal("an editor signed a restart")
 	}
-	restart := must(v.mgr.SignFeedRestart(mgrTree, lost, nil))
+	restart := must(v.mgr.SignFeedRestart(mgrTree, lost, nil, 1))
 	if restart.Lost != pin || restart.From != must(v.mgr.FeedHead(mgrTree)) {
 		t.Fatalf("restart %+v", restart)
 	}
@@ -236,7 +244,13 @@ func TestCheckFeedRestartAfterRestore(t *testing.T) {
 	stale := restart
 	stale.From.Sequence--
 	stale = must(stale.Sign(v.mgr.signing))
-	for name, bad := range map[string]vault.FeedRestart{"editor": edRestart, "stale from": stale} {
+	sameEpoch := restart
+	sameEpoch.Epoch = 0
+	sameEpoch = must(sameEpoch.Sign(v.mgr.signing))
+	nothingLost := restart
+	nothingLost.Lost = restart.From
+	nothingLost = must(nothingLost.Sign(v.mgr.signing))
+	for name, bad := range map[string]vault.FeedRestart{"editor": edRestart, "stale from": stale, "same epoch": sameEpoch, "nothing lost": nothingLost} {
 		if _, err := v.verify(withEntry(restored, vault.FeedEntry{Restart: &bad})); err == nil {
 			t.Fatalf("%s restart accepted", name)
 		}
@@ -322,10 +336,10 @@ func TestCheckFeedCoordinatedRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	cp := must(f.witness.Current(t.Context(), mgrPin.Log))
-	if _, err := v.mgr.SignFeedRestart(mgrTree, cp, nil); err == nil {
+	if _, err := v.mgr.SignFeedRestart(mgrTree, cp, nil, 1); err == nil {
 		t.Fatal("restart with nothing lost")
 	}
-	restart := must(v.mgr.SignFeedRestart(mgrTree, cp, &mgrPin))
+	restart := must(v.mgr.SignFeedRestart(mgrTree, cp, &mgrPin, 1))
 	if restart.Lost != mgrPin {
 		t.Fatalf("restart lost %+v, want the manager's pin", restart.Lost)
 	}
@@ -343,4 +357,82 @@ func must2[A, B any](a A, _ B, err error) A {
 		panic(err)
 	}
 	return a
+}
+
+// A second restore from a backup older than an earlier restart: the witness already holds the
+// later epoch, so a manager's restart skips to the first epoch the witness does not know, and
+// devices pinned in the skipped epoch reopen.
+func TestCheckFeedSecondRestoreAcrossRestart(t *testing.T) {
+	t.Parallel()
+	v := newTreeVault(t)
+	f := newFeedWitness(t, v)
+	file := uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "plan.txt"})
+	backup := len(v.entries) // the older backup
+	v.version(file, 1)
+	firstBackup := len(v.entries)
+	v.version(file, 2)
+	if _, _, err := f.open(t, v.ed, v.entries, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The first restore, to firstBackup, and its restart into epoch 1.
+	mgrTree, _, err := f.open(t, v.mgr, v.entries[:firstBackup], nil)
+	if !errors.Is(err, ErrFeedBehind) {
+		t.Fatal(err)
+	}
+	first := must(v.mgr.SignFeedRestart(mgrTree, must(f.witness.Current(t.Context(), vault.FeedLog(f.membership(), 0))), nil, 1))
+	epoch1 := withEntry(v.entries[:firstBackup], vault.FeedEntry{Restart: &first})
+	tree1, edPin, err := f.open(t, v.ed, epoch1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tree1
+	v.tree, v.entries = must2(f.open(t, v.mgr, epoch1, nil)), epoch1
+	v.version(file, 2)
+	_, edPin, err = f.open(t, v.ed, v.entries, &edPin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The second restore goes back to the older backup, from before the first restart.
+	second := v.entries[:backup]
+	if _, _, err := f.open(t, v.ed, second, &edPin); err == nil {
+		t.Fatal("pinned device opened the older backup")
+	}
+	mgrTree, _, err = f.open(t, v.mgr, second, nil)
+	if err == nil {
+		t.Fatal("fresh device opened a feed whose later epoch the witness knows")
+	}
+	cp := must(f.witness.Current(t.Context(), vault.FeedLog(f.membership(), 0)))
+	// A restart into epoch 1, which the witness already holds, is refused by devices.
+	clash := must(v.mgr.SignFeedRestart(mgrTree, cp, nil, 1))
+	if _, _, err := f.open(t, v.ed, withEntry(second, vault.FeedEntry{Restart: &clash}), &edPin); err == nil {
+		t.Fatal("restart into an epoch the witness already holds accepted")
+	}
+	restart := must(v.mgr.SignFeedRestart(mgrTree, cp, nil, 2))
+	reopened := withEntry(second, vault.FeedEntry{Restart: &restart})
+	if _, head, err := f.open(t, v.ed, reopened, &edPin); err != nil || head.Log != vault.FeedLog(f.membership(), 2) {
+		t.Fatalf("pinned device after the second restart: %+v %v", head, err)
+	}
+	if _, _, err := f.open(t, v.mgr, reopened, nil); err != nil {
+		t.Fatalf("fresh device after the second restart: %v", err)
+	}
+}
+
+// The web vault tells the feed refusals from other errors by how they start
+// (web/src/vault/client.ts ROLLED_BACK and BEHIND); both sides change together.
+func TestFeedRefusalsMatchTheWebVault(t *testing.T) {
+	source, err := os.ReadFile("../../web/src/vault/client.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []error{ErrFeedRolledBack, ErrFeedBehind} {
+		prefix := strings.Join(strings.Fields(e.Error())[:4], " ")
+		if !strings.Contains(string(source), strings.ReplaceAll(prefix, "'", `\'`)) {
+			t.Errorf("client.ts does not recognise %q", prefix)
+		}
+	}
+	if !strings.Contains(string(source), strings.ReplaceAll(ErrFeedRolledBack.Error(), "'", `\'`)) {
+		t.Error("client.ts shows another rollback message than ErrFeedRolledBack")
+	}
 }

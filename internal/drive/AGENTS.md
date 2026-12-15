@@ -194,10 +194,12 @@ Own drive schema and domain operations over the application's database and blob 
 - Schema 52 (`vault_feed.go`, rollback spec "the feed log"): each feed row keeps its epoch and
   link (`epoch`, `link_sequence`, `link_previous`), computed by `appendVaultFeed` with
   `vault.FeedLink` after the head of the last row (`vaultFeedHead`; epoch 0's anchor when
-  empty); `fillVaultFeedLinks` fills existing rows in the migration. Kind `restart` is a
+  empty); `fillVaultFeedLinks` fills existing rows in the migration, 500 rows of a vault at a
+  time. Kind `restart` is a
   manager's `vault.FeedRestart`. `VaultFeedLinks` (reader) returns one epoch's links for receipts.
   `RestartVaultFeed` takes a restart only from a manager at the current membership head under a
-  fresh checkpoint, with `From` equal to the feed head and a fresh witness checkpoint of that
+  fresh checkpoint, with `From` equal to the feed head, a later epoch that acknowledges a loss
+  (`Restarts`, at most 64 ahead) and a fresh witness checkpoint of that
   epoch naming `Lost` (or before it when the checkpoint carries `restored_ms`).
   `TestVaultFeedLinkFill`.
 

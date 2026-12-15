@@ -16,6 +16,9 @@ import (
 // link's sequence and previous hash; its record is the entry's (vault.FeedEntry.Record). The
 // head is the last row's link, or epoch 0's anchor for an empty feed.
 
+// maxFeedEpochSkip bounds the epochs one restart may skip, as pkg/vaultclient does.
+const maxFeedEpochSkip = 64
+
 // vaultFeedLinkVersion is the schema version whose transaction fills existing rows' links.
 const vaultFeedLinkVersion = 52
 
@@ -45,48 +48,74 @@ ALTER TABLE drive_vault_feed_linked RENAME TO drive_vault_feed;
 `
 }
 
-// fillVaultFeedLinks computes the links of every existing feed, which has no restarts.
+// fillVaultFeedLinks computes the links of every existing feed, which has no restarts, a vault
+// and a bounded batch of rows at a time, so memory stays bounded however large the feeds.
 func fillVaultFeedLinks(ctx context.Context, tx *sql.Tx) error {
-	type row struct {
-		org, vault, log, kind, body string
-		seq                         int64
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT f.org_id,f.vault_id,v.log_id,f.seq,f.kind,f.body FROM drive_vault_feed f
-JOIN drive_vaults v ON v.org_id=f.org_id AND v.id=f.vault_id ORDER BY f.org_id,f.vault_id,f.seq`)
+	type vaultRow struct{ org, id, log string }
+	var vaults []vaultRow
+	rows, err := tx.QueryContext(ctx, `SELECT org_id,id,log_id FROM drive_vaults ORDER BY org_id,id`)
 	if err != nil {
 		return err
 	}
-	var all []row
 	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.org, &r.vault, &r.log, &r.seq, &r.kind, &r.body); err != nil {
+		var v vaultRow
+		if err := rows.Scan(&v.org, &v.id, &v.log); err != nil {
 			rows.Close()
 			return err
 		}
-		all = append(all, r)
+		vaults = append(vaults, v)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	var head vault.Head
-	for i, r := range all {
-		if i == 0 || all[i-1].org != r.org || all[i-1].vault != r.vault {
-			head = vault.FeedGenesis(r.log, 0)
+	for _, v := range vaults {
+		head, after := vault.FeedGenesis(v.log, 0), int64(0)
+		for {
+			type row struct {
+				seq        int64
+				kind, body string
+			}
+			var batch []row
+			rows, err := tx.QueryContext(ctx, `SELECT seq,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? AND seq>? ORDER BY seq LIMIT ?`,
+				v.org, v.id, after, feedFillBatch)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var r row
+				if err := rows.Scan(&r.seq, &r.kind, &r.body); err != nil {
+					rows.Close()
+					return err
+				}
+				batch = append(batch, r)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, r := range batch {
+				e, err := decodeFeedEntry(r.kind, r.body)
+				if err != nil {
+					return err
+				}
+				link, _ := vault.FeedLink(v.log, 0, head, e)
+				if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_feed SET epoch=0,link_sequence=?,link_previous=? WHERE org_id=? AND vault_id=? AND seq=?`,
+					link.Sequence, link.Previous, v.org, v.id, r.seq); err != nil {
+					return err
+				}
+				head.Sequence, head.Hash, after = link.Sequence, link.Hash(), r.seq
+			}
+			if len(batch) < feedFillBatch {
+				break
+			}
 		}
-		e, err := decodeFeedEntry(r.kind, r.body)
-		if err != nil {
-			return err
-		}
-		link, _ := vault.FeedLink(r.log, 0, head, e)
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_feed SET epoch=0,link_sequence=?,link_previous=? WHERE org_id=? AND vault_id=? AND seq=?`,
-			link.Sequence, link.Previous, r.org, r.vault, r.seq); err != nil {
-			return err
-		}
-		head.Sequence, head.Hash = link.Sequence, link.Hash()
 	}
 	return nil
 }
+
+// feedFillBatch is how many feed rows fillVaultFeedLinks holds at once.
+const feedFillBatch = 500
 
 func decodeFeedEntry(kind, body string) (vault.FeedEntry, error) {
 	var e vault.FeedEntry
@@ -208,7 +237,8 @@ WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY seq LIMIT
 
 // RestartVaultFeed appends a manager's restart after a restore from a backup. The signer must
 // be the caller, a manager at the exact current membership head under a fresh checkpoint (so a
-// restored vault's membership replay comes first); From must be the feed's head; and the
+// restored vault's membership replay comes first); From must be the feed's head and Epoch a
+// later one that acknowledges a loss (vault.FeedRestart.Restarts); and the
 // witness's fresh checkpoint of that epoch's log must name Lost, or, when the witness says it
 // was itself restored with loss, a head before Lost. Devices check the restart again; these
 // checks keep a mistaken one out of the feed.
@@ -228,11 +258,11 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err := r.Verify(signer); err != nil {
 			return err
 		}
-		head, _, _, err := vaultFeedHead(ctx, tx, r.Org, r.Vault)
+		head, epoch, _, err := vaultFeedHead(ctx, tx, r.Org, r.Vault)
 		if err != nil {
 			return err
 		}
-		if r.From != head {
+		if r.From != head || !r.Restarts(epoch) || r.Epoch > epoch+maxFeedEpochSkip {
 			return vault.ErrConflict
 		}
 		if vault.VerifyCheckpoint(witness, feed, feed.Head, clock()) != nil || feed.Head.Log != head.Log {

@@ -23,9 +23,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
 - `xwingGenerate` and `xwingOpen` are the keyring handoff's X-Wing adapter (`ky-ui` `keyring`): a fresh pair, and a packet opened with a seed, info and AAD. The seed stays in the page for one sign-in. `TestXWingForKeyringHandoff`.
 - `recoveryRestore` restores only the linked account's copy and seals it like `createKey`.
-- The feed log: `treeFeed` returns the current epoch's head and every epoch's log plus the
-  next one's, `treeCheckFeed` takes a `vaultclient.FeedCheck` and returns the head to pin, and
-  `treeRestart` signs a manager's restart. `treeList`, `treeChange` and `openBegin` refuse a
+- The feed log: `treeFeed` returns the current epoch's head, the epochs the feed holds and their
+  logs plus the next one's, `treeFeedLog` names one epoch's log, `treeCheckFeed` takes a
+  `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
+  restart into the given epoch. `treeList`, `treeChange` and `openBegin` refuse a
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`.
 
 ## Verification

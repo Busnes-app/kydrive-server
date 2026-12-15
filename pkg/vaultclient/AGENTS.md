@@ -43,7 +43,8 @@ and the WebAssembly adapter.
   current epoch's checkpoint names exactly its head (`ErrFeedBehind` when ahead) and the next
   epoch is `NextUnknown`. Callers show and sign nothing while `Tree.Confirmed` is false.
   `SignFeedRestart` (managers) acknowledges the loss up to the witness's head, or up to the
-  manager's pin when the checkpoint carries `restored_ms`. A restart verifies only from a
+  manager's pin when the checkpoint carries `restored_ms`, into the epoch the caller names (the
+  first the witness does not know, via `FeedLog`; at most 64 ahead, skipped epochs lost whole). A restart verifies only from a
   manager at a verified membership head, with `From` equal to the computed head.
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share

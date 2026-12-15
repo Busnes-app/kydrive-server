@@ -259,7 +259,12 @@ database.
 Status: built 15 Dec 2026 (ky-launch#12 lane 4, the last hosted-Drive release gate). Revised
 after council round 1: one witness log per restart epoch instead of a chain continued from the
 lost head, a confirmed-tree gate and a Session floor, manager-pin evidence for a coordinated
-restore, golden vectors, and the migration baseline.
+restore, golden vectors, and the migration baseline. Revised after council round 2: a restart
+names its epoch, so a second restore from a backup older than an earlier restart can skip the
+epochs the witness already holds; the web vault offers a manager the restored copy in every
+case `SignFeedRestart` supports and passes on errors that are not rollbacks; the schema 52 fill
+works in bounded batches; the tests separate a dropped manifest from a dropped statement and
+restore a consistent snapshot.
 
 ### What the gate requires
 
@@ -301,7 +306,7 @@ reopens only when a manager acknowledges what was lost.**
   the verified membership log before it reads an entry, and an empty feed is still a log. An
   entry adds `Link{prev.Sequence+1, prev.Hash, Record}`, where `Record`
   (`FeedEntry.Record`) is SHA-256 of the entry's JSON, signatures included, without the
-  server's cursor; a restart is link 2 of the next epoch (`vault.FeedLink`). The encoding is
+  server's cursor; a restart is link 2 of the epoch it names (`vault.FeedLink`). The encoding is
   Go's `encoding/json` of the protocol structs, fixed for other implementations by the golden
   vectors in `internal/vault/feed_test.go` (the anchors checked against an independent
   computation). A feed head is a `vault.Head{Log, Sequence, Hash}`.
@@ -356,8 +361,9 @@ membership checkpoint was unavailable.
 - A refused feed: "This workspace's files are older than this device or the witness has seen.
   The server may have been restored from a backup or changed. Do not add files; tell your
   administrator." The workspace does not open (heading "These files are older than before").
-- A manager sees the same and, when the witness holds newer files of the current epoch,
-  **Accept the restored copy**. It asks for confirmation ("Only do this if your administrator
+- A manager sees the same and **Accept the restored copy** when a restart can be signed: the
+  witness holds newer files of the current epoch, the witness knows a later epoch the feed
+  lacks, or the witness says it was itself restored with loss and this browser saw newer files. It asks for confirmation ("Only do this if your administrator
   told you the drive was restored from a backup…") and then posts a restart.
 - After a restart, every device whose pin the restart covers opens without a prompt.
 
@@ -370,19 +376,25 @@ not replayed. A manager acknowledges them instead:
 - A **feed restart** (`vault.FeedRestart`) is a manager-signed statement under its own domain,
   `kydrive-vault-feed-restart-v1`. It carries the vault's org, the membership head and generation
   it was signed at (as every vault statement does; `File` is the vault's own ID), `From`, the
-  feed head the manager's device verified (`M`), and `Lost`, the newest head of that epoch
-  known lost (`N`), in the same log and past `From`.
-- It is the first entry of epoch `k+1`, link 2 after that epoch's anchor. The old epoch stays as
-  it is: its witness log keeps `N`, and every device sees in the restart which entries were lost
-  and that a manager said so.
+  feed head the manager's device verified (`M`), `Lost`, the newest head of that epoch known
+  lost (`N`, in the same log, at or past `From`), and `Epoch`, the epoch it starts.
+- It is the first entry of epoch `Epoch`, link 2 after that epoch's anchor. `Epoch` is normally
+  `k+1`. When the backup predates an earlier restart, the witness already holds later epochs, and
+  the manager's device picks the first epoch the witness does not know (at most 64 ahead). The
+  epochs in between are acknowledged lost whole, and a pin in one of them is covered. A restart
+  must acknowledge a loss: `Lost` past `From`, or at least one skipped epoch
+  (`FeedRestart.Restarts`). The old epoch stays as it is: its witness log keeps `N`, and every
+  device sees in the restart which entries were lost and that a manager said so.
 - KyDrive accepts it (`POST /api/vaults/{id}/feed/restart`) only from a manager at the exact
   current membership head under a fresh membership checkpoint. That needs a writable vault, so a
-  restored vault's membership replay comes first. `From` must equal KyDrive's feed head. A
+  restored vault's membership replay comes first. `From` must equal KyDrive's feed head and
+  the restart must start a later epoch with a loss, as devices check. A
   fresh witness checkpoint of epoch `k`'s log must name exactly `Lost`, or, when the witness says
   it was itself restored with loss (`restored_ms`), a head before `Lost`. These checks keep a
   mistaken restart out; the devices' checks are what protect.
 - A device verifying the feed checks the restart's signature, that the signer was a manager at
-  the membership head it cites, and that `From` is the head it computed. `SignFeedRestart`
+  the membership head it cites, that `From` is the head it computed, and that it starts a later
+  epoch with a loss. `SignFeedRestart`
   signs only when the witness (or, below, the manager's pin) is past the head.
 
 A restored KyDrive whose feed the witness never saw past (nothing changed since the snapshot)
@@ -416,8 +428,11 @@ epoch `k` past `M`, and the restart's `From` would include it.
   also get the `NextUnknown` answer authenticated.
 - A manager can be talked into accepting a restart. The prompt says to accept only after an
   administrator restored the drive.
+- **Backups.** Any backup can be restored: one from before an earlier restart needs a restart
+  that skips the epochs the witness holds, which the web vault offers. Restore the witness from
+  its own backups as the witness runbook says; it never needs KyDrive's backups.
 - **Baseline.** Existing vaults gain their feed log at schema 52 (`fillVaultFeedLinks` computes
-  epoch-0 links for every row; there were no restarts). Nothing attests what devices saw before
+  epoch-0 links for every row, 500 rows of one vault at a time; there were no restarts). Nothing attests what devices saw before
   the upgrade. The guarantee starts at each vault's first witnessed feed head after the upgrade:
   the first open by any member forwards the receipts, and each device's first open is a
   `FirstOpen`. Deploy the server and the web bundle together.
@@ -431,40 +446,56 @@ Not built here; they are the separate launch item (lane 4, phase 2). Each needs 
   get the witness's checkpoint, and ask about the last log (404 is `NextUnknown`);
 - call `Session.CheckFeed` with the pin (or `FirstOpen`) before showing the tree, and show and
   sign nothing while `Tree.Confirmed` is false;
-- store the returned head, refuse with the message above, and offer managers
-  `Session.SignFeedRestart` (passing the manager's own pin) behind a confirmation.
+- store the returned head, refuse with the message above (`ErrFeedRolledBack`; retry on
+  `ErrFeedBehind`; other errors are not rollbacks), and offer managers `Session.SignFeedRestart`
+  (passing the manager's own pin and the first epoch the witness does not know, found with
+  `Session.FeedLog`) behind a confirmation.
 
 Until then they are not protected.
 
 ### Tests
 
-- `internal/vault`: golden vectors for both anchors and every entry kind's record, the restart
-  link and the cursor's exclusion (`TestFeedLogVectors`); the restart signature covers every
-  field, and its shape needs `Lost` past `From` in one log (`TestFeedRestartSignature`).
-- `pkg/vaultclient` (`feed_test.go`, real witness): a feed without its newest statement, and one
-  without a file's newest version, are refused by the pin, by the Session's floor and, on a
-  fresh device, by the witness. The honest feed opens; an entry read later unconfirms the tree;
-  no pin without `FirstOpen` is refused; a fork at the pin is refused
-  (`TestCheckFeedRefusesOlderTreeAndVersion`). A manager's restart lets pinned and fresh devices
-  open the restored feed, and so does a rebuilt witness. An editor's restart, one with a stale
-  `From`, a pin past the head and a feed without its restart are refused
-  (`TestCheckFeedRestartAfterRestore`). After a coordinated restore, a manager's restart covers
-  the manager's pin, and a feed truncated before a known restart is refused
-  (`TestCheckFeedCoordinatedRestore`).
-- `internal/drive`: schema 52 fills each existing row's link as a client computes it
-  (`TestVaultFeedLinkFill`).
-- `internal/api` (`TestVaultFeedRollbackAndRestart`, real witness): an empty feed's receipts
-  are its anchor; forwarded receipts give the head a client computes; a database taken back
-  under the same key serves a shorter feed than the witness holds. The restart route refuses
-  an editor, a stale `From` and a `Lost` the witness did not sign, and accepts the documented
-  restart. The witness then takes the next epoch, a second restart from the same head is
-  refused, and the feed goes on in the new epoch.
-- WebAssembly (`cmd/vault-browser`): nothing is listed or signed before `treeCheckFeed`, and a
-  feed behind the witness is refused through the JSON bridge.
-- Web vault (`vault.test.tsx`): the feed pin is stored after an open and the witness is told,
-  an older feed is refused and the pin kept, and a fresh browser is refused with the manager's
-  prompt available. A manager's restart reopens the files, and the drive shows the prompt and
-  posts only after confirmation.
+- `internal/vault`: golden vectors for both anchors, every entry kind's record and full link
+  hashes, all computed independently in Python, and the cursor's exclusion
+  (`TestFeedLogVectors`); the restart signature covers every field, epoch included, and its
+  shape needs `Lost` at or past `From` in one log (`TestFeedRestartSignature`).
+- `pkg/vaultclient` (`feed_test.go`, real witness):
+  - `TestCheckFeedRefusesOlderTreeAndVersion`: a feed without only its newest statement, and
+    one without only its newest manifest, are each refused by the pin, by the Session's floor
+    and, on a fresh device, by the witness. The honest feed opens, an entry read later
+    unconfirms the tree, no pin without `FirstOpen` is refused, and a fork at the pin is refused.
+  - `TestCheckFeedRestartAfterRestore`: a manager's restart lets pinned and fresh devices open
+    the restored feed, and so does a rebuilt witness. Refused: an editor's restart, one with a
+    stale `From`, one into the same epoch, one that loses nothing, one short of the witness's
+    head, a pin past the head and a feed without its restart.
+  - `TestCheckFeedCoordinatedRestore`: after a coordinated restore a manager's restart covers the
+    manager's pin, and a feed truncated before a known restart is refused.
+  - `TestCheckFeedSecondRestoreAcrossRestart`: a second restore from before an earlier restart is
+    refused, a restart into the epoch the witness holds is refused, and one that skips to the
+    next unknown epoch reopens pinned and fresh devices.
+  - `TestFeedRefusalsMatchTheWebVault`: the web vault recognises both refusals.
+- `internal/drive`: schema 52 fills each existing row's link as a client computes it, across
+  more than one batch (`TestVaultFeedLinkFill`). The Postgres upgrade tests apply schemas 50 to 52.
+- `internal/api` (`TestVaultFeedRollbackAndRestart`, real witness):
+  - An empty feed's receipts are its anchor, and forwarded receipts give the head a client computes.
+  - A consistent snapshot of every vault table, restored and marked restored as the capsule reset
+    does, serves a shorter feed than the witness holds.
+  - The restart is refused until the membership replay. After it, the route refuses an editor, a
+    stale `From` and a `Lost` the witness did not sign, and accepts the documented restart.
+  - The witness then takes the next epoch, and a second restart from the same head is refused.
+    The feed goes on from the restored tree: the restored file's next version, and a new folder.
+- WebAssembly (`cmd/vault-browser`): nothing is listed or signed before `treeCheckFeed`, `treeFeed`
+  names the epochs, and a feed behind the witness is refused through the JSON bridge.
+- Web vault (`vault.test.tsx`, a fake that models epochs):
+  - The feed pin is stored after an open and the witness is told.
+  - An older feed is refused and the pin kept, and a fresh browser is refused with the manager's
+    prompt available.
+  - A manager's restart opens epoch 1 and keeps the old epoch's witness head, and another session
+    reopens it from its pin.
+  - A second restore and a coordinated restore both offer the restored copy, and a second restore
+    skips to epoch 2.
+  - A check error that is not a rollback is passed on.
+  - The drive shows the prompt and posts only after confirmation.
 
 ## Tests (each fails with its fix reverted)
 

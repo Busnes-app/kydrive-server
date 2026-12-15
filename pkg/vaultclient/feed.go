@@ -2,6 +2,7 @@ package vaultclient
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -44,27 +45,45 @@ func (b *Session) FeedHead(t *Tree) (vault.Head, error) {
 	return t.feed, nil
 }
 
-// FeedLogs lists every epoch's log, oldest first, then the next epoch's, which the witness
-// must not know.
+// FeedLogs lists the log of every epoch the feed holds, oldest first, then the next epoch's,
+// which the witness must not know.
 func (b *Session) FeedLogs(t *Tree) ([]string, error) {
 	if err := b.initFeed(t); err != nil {
 		return nil, err
 	}
-	logs := make([]string, 0, t.epoch+2)
-	for e := int64(0); e <= t.epoch+1; e++ {
+	logs := make([]string, 0, len(t.epochs)+1)
+	for _, e := range append(t.epochs, t.epoch+1) {
 		logs = append(logs, vault.FeedLog(b.active.head.Log, e))
 	}
 	return logs, nil
 }
 
+// FeedLog is the log of one epoch of the open vault's feed, for a manager looking for the first
+// epoch the witness does not know before a restart.
+func (b *Session) FeedLog(epoch int64) (string, error) {
+	if b.active == nil || epoch < 0 {
+		return "", errors.New("Open a verified vault first")
+	}
+	return vault.FeedLog(b.active.head.Log, epoch), nil
+}
+
+// Epoch is the feed's current epoch: a restart starts one past it, or later (SignFeedRestart).
+func (t *Tree) Epoch() int64 { return t.epoch }
+
+// Epochs are the epochs the feed holds, oldest first, in FeedLogs' order.
+func (t *Tree) Epochs() []int64 { return slices.Clone(t.epochs) }
+
 // Confirmed reports that CheckFeed accepted the tree and nothing was applied since.
 func (t *Tree) Confirmed() bool { return t.confirmed }
 
-// holdsFeed reports whether p is a head of the verified feed, or of a closed epoch between its
-// restart's From and Lost, which a manager acknowledged lost.
+// holdsFeed reports whether p is a head of the verified feed, of a closed epoch between its
+// restart's From and Lost, or of an epoch a restart skipped: a manager acknowledged both lost.
 func (t *Tree) holdsFeed(p vault.Head) bool {
 	if hash, ok := t.links[feedPos{p.Log, p.Sequence}]; ok {
 		return hash == p.Hash
+	}
+	if t.skipped[p.Log] {
+		return true
 	}
 	c, ok := t.closed[p.Log]
 	return ok && (p == c[1] || p.Sequence > c[0].Sequence && p.Sequence < c[1].Sequence)
@@ -113,11 +132,13 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 
 // SignFeedRestart is a manager's acknowledgement that the current epoch's entries past the
 // verified head were lost in a restore, up to the witness's head in checkpoint (the current
-// epoch's). When the witness was itself restored with loss (a non-zero RestoredMS), the
-// manager's own pin may name a later head, which the restart then covers too. Post it with
-// the membership checkpoint and this feed checkpoint; afterwards every device whose pin it
-// covers opens the feed.
-func (b *Session) SignFeedRestart(t *Tree, checkpoint vault.Checkpoint, pin *vault.Head) (vault.FeedRestart, error) {
+// epoch's), and that every epoch between the current one and epoch was lost. epoch is the
+// first epoch the witness does not know: the next one, or a later one when the backup predates
+// an earlier restart. When the witness was itself restored with loss (a non-zero RestoredMS),
+// the manager's own pin may name a later head of the current epoch, which the restart then
+// covers too. Post it with the membership checkpoint and this feed checkpoint; afterwards every
+// device whose pin it covers opens the feed.
+func (b *Session) SignFeedRestart(t *Tree, checkpoint vault.Checkpoint, pin *vault.Head, epoch int64) (vault.FeedRestart, error) {
 	head, err := b.FeedHead(t)
 	if err != nil {
 		return vault.FeedRestart{}, err
@@ -136,8 +157,9 @@ func (b *Session) SignFeedRestart(t *Tree, checkpoint vault.Checkpoint, pin *vau
 	if pin != nil && pin.Log == head.Log && pin.Sequence > lost.Sequence && checkpoint.RestoredMS != 0 && !t.holdsFeed(*pin) {
 		lost = *pin
 	}
-	if lost.Sequence <= head.Sequence {
+	r := vault.FeedRestart{Document: doc, From: head, Lost: lost, Epoch: epoch}
+	if lost.Sequence < head.Sequence || !r.Restarts(t.epoch) || epoch > t.epoch+maxEpochSkip || !r.Valid() {
 		return vault.FeedRestart{}, errors.New("Nothing newer than this copy was seen, so there is nothing to accept")
 	}
-	return vault.FeedRestart{Document: doc, From: head, Lost: lost}.Sign(b.signing)
+	return r.Sign(b.signing)
 }

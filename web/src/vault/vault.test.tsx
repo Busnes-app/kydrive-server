@@ -253,7 +253,7 @@ describe('vault client', () => {
     expect(feedPin()).toBeNull();
   });
 
-  it('lets a manager accept a restored copy, after which the files open again', async () => {
+  it('lets a manager accept a restored copy into a new epoch, after which the files open again', async () => {
     const { s, vault } = await readyVault();
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
     await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
@@ -261,9 +261,61 @@ describe('vault client', () => {
     await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
     await s.acceptRestoredCopy();
     expect(fake.restarts).toHaveLength(1);
-    expect(fake.restarts[0]).toMatchObject({ restart: { lost: { sequence: 3 } } });
+    expect(fake.restarts[0]).toMatchObject({ restart: { lost: { sequence: 3 }, epoch: 1 } });
     expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
-    expect(JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)!).sequence).toBe(2);
+    const pin = JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)!);
+    expect(pin).toMatchObject({ log: `feed-${vault}-1`, sequence: 2 });
+    // The old epoch's witness log keeps the head it saw; the new epoch has its own.
+    expect(fake.checkpoints.get('feed-' + vault)?.head.sequence).toBe(3);
+    expect(fake.checkpoints.get(`feed-${vault}-1`)?.head.sequence).toBe(2);
+    // Another browser session of this account opens the restarted feed from its stored pin.
+    const again = new VaultSession('u1', config, fake.bridge);
+    await again.unlock(PASSPHRASE);
+    await again.open(vault);
+    await again.loadTree();
+    expect(again.list('').map(i => i.name)).toEqual(['a.txt']);
+    expect(fake.feedChecks.at(-1)).toMatchObject({ pin: { log: `feed-${vault}-1`, sequence: 2 }, first: false });
+  });
+
+  it('offers a manager the restored copy after a second restore from before an earlier restart', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const older = [...fake.feed.get(vault)!];
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    await s.acceptRestoredCopy(); // epoch 1
+    fake.feed.set(vault, older.slice(0, 0)); // the second backup predates even a.txt and the restart
+    const refused = await s.loadTree().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FeedRolledBack);
+    expect((refused as FeedRolledBack).canAccept).toBe(true); // the witness knows epoch 1
+    await s.acceptRestoredCopy();
+    expect(fake.restarts.at(-1)).toMatchObject({ restart: { epoch: 2 } }); // epoch 1 is the witness's already
+    expect(s.list('')).toEqual([]);
+  });
+
+  it('offers a manager the restored copy when the witness was restored too and this browser saw newer files', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    // The witness lost the newer files too, and says so: it matches the restored feed.
+    fake.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: 2, hash: 'h' }, issued_ms: Date.now(), restored_ms: Date.now(), signature: 'c2ln' } as never);
+    const refused = await s.loadTree().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FeedRolledBack); // this browser's pin is past the restored feed
+    expect((refused as FeedRolledBack).canAccept).toBe(true);
+  });
+
+  it('passes on a check error that is not a rollback', async () => {
+    const { s } = await readyVault();
+    const call = fake.bridge.call;
+    fake.bridge.call = (<T,>(action: string, input?: unknown): T => {
+      if (action === 'treeCheckFeed') throw new Error('The vault witness checkpoint did not verify');
+      return call<T>(action, input);
+    }) as typeof call;
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(FeedRolledBack);
+    expect((err as Error).message).toBe('The vault witness checkpoint did not verify');
   });
 
   it('never lowers the head another tab stored while this one was opening', async () => {

@@ -16,6 +16,9 @@ const json = (v: unknown, status = 200, headers: Record<string, string> = {}) =>
 type Member = { user: string; fingerprint: string; role: string };
 type Rec = { vault: string; sequence: number; signer: string; change?: string; state: { members: Member[] } };
 type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
+// A feed entry is a tree statement or a manager's restart into a later epoch.
+type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number } };
+export const feedLog = (vault: string, epoch: number) => epoch === 0 ? 'feed-' + vault : `feed-${vault}-${epoch}`;
 type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
 
 export class FakeVault {
@@ -24,7 +27,7 @@ export class FakeVault {
   keys = new Map<string, { recipient: string; signing: string }>();
   records = new Map<string, Rec[]>();
   checkpoints = new Map<string, { head: { log: string; sequence: number; hash: string }; issued_ms: number; signature: string }>();
-  feed = new Map<string, { seq: number; op: Op }[]>();
+  feed = new Map<string, FeedEntry[]>();
   versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array }>();
   uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[] }>();
   members: { user_id: string; name: string; role: string }[] = [];
@@ -48,6 +51,10 @@ export class FakeVault {
   private cursor = 0;
   // confirmed: as the adapter, nothing is listed or signed until treeCheckFeed accepts the feed.
   private confirmed = false;
+  // The feed's epochs as the adapter tracks them: restarts move to a later epoch's log.
+  private epoch = 0;
+  private epochStart = 0;
+  private epochs = [0];
   feedChecks: { pin: unknown; first: unknown; next: unknown }[] = [];
   restarts: Record<string, unknown>[] = [];
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
@@ -122,28 +129,38 @@ export class FakeVault {
         if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
         return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
       }
-      case 'treeReset': this.tree.clear(); this.cursor = 0; this.confirmed = false; return null;
-      // The feed log's head is one past the cursor (link 1 is the anchor); the fake has epoch 0 only.
-      case 'treeFeed': { const log = 'feed-' + this.active!.vault; return { head: { log, sequence: this.cursor + 1, hash: 'f' + (this.cursor + 1) }, logs: [log, log + '-1'] }; }
+      case 'treeReset': this.tree.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
+      // The feed log's head: link 1 is each epoch's anchor, a restart its link 2.
+      case 'treeFeed': {
+        const v = this.active!.vault, at = this.cursor - this.epochStart + 1;
+        return { head: { log: feedLog(v, this.epoch), sequence: at, hash: 'f' + at }, logs: [...this.epochs, this.epoch + 1].map(e => feedLog(v, e)), epoch: this.epoch, epochs: [...this.epochs] };
+      }
+      case 'treeFeedLog': return feedLog(this.active!.vault, Number(input.Epoch));
       case 'treeCheckFeed': {
-        const pin = input.Pin as { sequence: number } | null, cps = input.Checkpoints as { head: { sequence: number } }[], at = this.cursor + 1;
+        const v = this.active!.vault, pin = input.Pin as { log: string; sequence: number } | null, cps = input.Checkpoints as { head: { log: string; sequence: number } }[];
+        const at = this.cursor - this.epochStart + 1, log = feedLog(v, this.epoch);
         this.feedChecks.push({ pin, first: input.FirstOpen, next: input.NextUnknown });
         if (!pin && input.FirstOpen !== true) throw new Error('Pass the feed head this device saw last, or FirstOpen');
-        if (pin && pin.sequence > at && !this.restarts.length || cps.at(-1)!.head.sequence !== at || input.NextUnknown !== true) throw new Error('This workspace\'s files are older than this device or the witness has seen.');
+        if (cps.length !== this.epochs.length || cps.some((cp, i) => cp.head.log !== feedLog(v, this.epochs[i]))) throw new Error('Ask the witness about every epoch of the feed');
+        // A pin in an earlier epoch is one a restart acknowledged (the adapter checks Lost exactly).
+        const pinHeld = !pin || (pin.log === log ? pin.sequence <= at : this.epochs.length > 1);
+        if (cps.at(-1)!.head.sequence > at) throw new Error('The workspace\'s files changed on the witness after they were read');
+        if (!pinHeld || cps.at(-1)!.head.sequence !== at || input.NextUnknown !== true) throw new Error('This workspace\'s files are older than this device or the witness has seen.');
         this.confirmed = true;
-        return { log: 'feed-' + this.active!.vault, sequence: at, hash: 'f' + at };
+        return { log, sequence: at, hash: 'f' + at };
       }
-      case 'treeRestart': return { from: { sequence: this.cursor + 1 }, lost: (input.Checkpoint as { head: unknown }).head };
+      case 'treeRestart': return { from: { log: feedLog(this.active!.vault, this.epoch), sequence: this.cursor - this.epochStart + 1 }, lost: (input.Checkpoint as { head: unknown }).head, epoch: input.Epoch };
       case 'treeVerify': {
-        for (const e of input.Entries as { seq: number; op: Op }[]) {
-          const { op } = e, node = this.tree.get(op.file);
+        for (const e of input.Entries as FeedEntry[]) {
+          this.cursor = e.seq;
+          this.confirmed = false;
+          if (e.restart) { this.epoch = e.restart.epoch; this.epochStart = e.seq - 1; this.epochs.push(this.epoch); continue; }
+          const op = e.op!, node = this.tree.get(op.file);
           if (op.action === 'create') this.tree.set(op.file, { id: op.file, kind: op.kind, parent: op.parent ?? '', state: 'live', latest: 1, sealed: op.name! });
           else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
           else if (op.action === 'trash' && node) node.state = 'trashed';
           else if (op.action === 'restore' && node) node.state = 'live';
           else if (op.action === 'purge') this.tree.delete(op.file);
-          this.cursor = e.seq;
-          this.confirmed = false;
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
@@ -245,13 +262,25 @@ export class FakeVault {
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
       if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
       if (rest === 'feed/receipts') {
-        const length = (this.feed.get(vault) ?? []).length + 1, log = 'feed-' + vault;
+        // Each epoch's links: its anchor, then its entries (a restart is the next epoch's link 2).
+        const epoch = Number(new URL(url, 'http://x').searchParams.get('epoch') ?? 0), log = feedLog(vault, epoch);
+        let current = 0, length = epoch === 0 ? 1 : 0;
+        for (const e of this.feed.get(vault) ?? []) {
+          if (e.restart) { current = e.restart.epoch; if (current === epoch) length = 1; }
+          if (current === epoch) length++;
+        }
+        if (!length) return json({ error: 'Not found' }, 404);
         const receipts = [];
         for (let n = after + 1; n <= length && receipts.length < 32; n++) receipts.push({ log, link: { sequence: n } });
         return json({ log, receipts });
       }
-      // A restart (a manager's acceptance of a restored copy): the witness's next epoch starts at the served head.
-      if (rest === 'feed/restart') { this.restarts.push(text()); this.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: (this.feed.get(vault) ?? []).length + 1, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' }); return json(null, 204); }
+      // A manager's restart is the first entry of its epoch; the old epoch's witness log keeps its head.
+      if (rest === 'feed/restart') {
+        const body = text() as { restart: { epoch: number } }, list = this.feed.get(vault) ?? [];
+        this.restarts.push(body);
+        this.feed.set(vault, [...list, { seq: list.length + 1, restart: body.restart }]);
+        return json(null, 204);
+      }
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
@@ -87,8 +88,21 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	f := uuid.NewString()
 	v.create(vault.FileItem, f, "", "f", 204)
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 1, v.seal([]byte("one")))
-	snapshot := v.count(`SELECT feed_sequence FROM drive_vaults WHERE id=?`, v.head.Vault)
+	// The backup: every vault table's rows, as a capsule holds them.
+	db := testdb.Open(t, v.cfg.Database)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	tables := map[string]string{"drive_vaults": "id", "drive_vault_feed": "vault_id", "drive_vault_versions": "vault_id",
+		"drive_vault_file_states": "vault_id", "drive_vault_nonces": "vault_id", "drive_vault_version_purges": "vault_id"}
+	for table, key := range tables {
+		exec(`CREATE TABLE backup_`+table+` AS SELECT * FROM `+table+` WHERE `+key+`=?`, v.head.Vault)
+	}
 	restoredHead, _ := v.feedHead(v.ed)
+	backupTree := v.tree
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 2, v.seal([]byte("two")))
 	v.create(vault.FolderItem, uuid.NewString(), "", "g", 204)
 
@@ -98,17 +112,19 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	}
 	v.feedReceipts(v.ed, 1, 0, 404) // no restart yet
 
-	// The database goes back to the snapshot under the same publisher key.
-	db := testdb.Open(t, v.cfg.Database)
-	for _, q := range []string{`DELETE FROM drive_vault_feed WHERE vault_id=? AND seq>?`, `UPDATE drive_vaults SET feed_sequence=? WHERE id=?`} {
-		args := []any{v.head.Vault, snapshot}
-		if q[0] == 'U' {
-			args = []any{snapshot, v.head.Vault}
-		}
-		if _, err := db.ExecContext(t.Context(), q, args...); err != nil {
-			t.Fatal(err)
-		}
+	// The capsule restore: the backup's rows come back under the same publisher key, and the
+	// restore reset marks the vault restored.
+	for _, table := range []string{"drive_vault_feed", "drive_vault_versions", "drive_vault_file_states", "drive_vault_nonces", "drive_vault_version_purges"} {
+		exec(`DELETE FROM `+table+` WHERE vault_id=?`, v.head.Vault)
+		exec(`INSERT INTO ` + table + ` SELECT * FROM backup_` + table)
 	}
+	var feedSeq, treeSeq int64
+	var treeHash string
+	if err := db.QueryRowContext(t.Context(), `SELECT feed_sequence,tree_sequence,tree_hash FROM backup_drive_vaults`).Scan(&feedSeq, &treeSeq, &treeHash); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE drive_vaults SET feed_sequence=?,tree_sequence=?,tree_hash=?,restored=? WHERE id=?`, feedSeq, treeSeq, treeHash, time.Now().Add(-time.Second).UnixMilli(), v.head.Vault)
+	v.tree = backupTree
 	head, _ := v.feedHead(v.ed)
 	if head != restoredHead || head.Sequence >= lost.Head.Sequence {
 		t.Fatalf("restored head %+v, witness %+v", head, lost.Head)
@@ -123,7 +139,7 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 			key = v.edKey
 		}
 		r, err := vault.FeedRestart{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: v.head.Vault,
-			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead}.Sign(key)
+			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: 1}.Sign(key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,6 +149,15 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 		t.Helper()
 		v.call(d, "POST", "/api/vaults/"+v.head.Vault+"/feed/restart", vaultJSON(map[string]any{"restart": r, "checkpoint": v.cp, "feed_checkpoint": feed}), want)
 	}
+	// The restored vault takes no write, a restart included, until its membership is replayed.
+	post(v.mgrA, restart("usr_upmgr", head, lost.Head), lost, 409)
+	fresh, err := v.witness.Current(t.Context(), v.receipts[0].Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/replay", vaultJSON(vault.Replay{Checkpoint: fresh}), 200)
+	v.cp = fresh
+	lost = v.forwardFeed(v.ed, 0)
 	post(v.ed, restart("usr_upzed", head, lost.Head), lost, 403) // an editor
 	stale := head
 	stale.Sequence--
@@ -155,12 +180,10 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	v.feedReceipts(v.ed, 2, 0, 404)
 	post(v.mgrA, restart("usr_upmgr", head, lost.Head), lost, 409) // a second restart from the same head
 
-	// The feed goes on in the new epoch, and its receipts extend the witness's head.
-	// (The test took back only the feed rows, so the tree head is the server's own.)
-	v.tree = v.snapshot(v.ed).Tree
-	g := uuid.NewString()
-	v.create(vault.FileItem, g, "", "g2", 204)
-	v.put(v.mgrA, "usr_upmgr", v.mgrKey, g, 1, v.seal([]byte("new")))
+	// The feed goes on in the new epoch from the restored tree: the restored file's second
+	// version again, and a new folder; their receipts extend the witness's head.
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 2, v.seal([]byte("two again")))
+	v.create(vault.FolderItem, uuid.NewString(), "", "g2", 204)
 	next, _ := v.feedHead(v.ed)
 	if cp := v.forwardFeed(v.ed, 1); cp.Head != next || next.Sequence != 4 {
 		t.Fatalf("witness %+v, client %+v", cp.Head, next)

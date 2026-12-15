@@ -85,11 +85,15 @@ func TestVaultFeedLinkFill(t *testing.T) {
 		{"version", `{"number":1,"digest":"d"}`},
 		{"op", `{"action":"purge","revision":1,"nonce":"n2"}`},
 	}
+	// More rows than one fill batch holds, so the head carries across batches.
+	for i := range 1200 {
+		bodies = append(bodies, struct{ kind, body string }{"version", fmt.Sprintf(`{"number":%d,"digest":"d"}`, i+2)})
+	}
 	for _, q := range []struct {
 		query string
 		args  []any
 	}{
-		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace,feed_sequence) VALUES('org-a',?,?,1,'h',?,3)`, []any{v, log, o.teamA.ID}},
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace,feed_sequence) VALUES('org-a',?,?,1,'h',?,1203)`, []any{v, log, o.teamA.ID}},
 		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES('org-a',?,?,1,'h',?)`, []any{empty, emptyLog, o.teamA.ID}},
 	} {
 		if _, err := o.db.Exec(q.query, q.args...); err != nil {
@@ -125,7 +129,7 @@ func TestVaultFeedLinkFill(t *testing.T) {
 		}
 		head.Sequence, head.Hash = want.Sequence, want.Hash()
 	}
-	if head.Sequence != 4 {
+	if head.Sequence != int64(len(bodies))+1 {
 		t.Fatalf("head %+v", head)
 	}
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_feed WHERE vault_id=?`, empty); n != 0 {

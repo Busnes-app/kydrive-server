@@ -127,7 +127,9 @@ witness account.
    KyDrive then serves their receipts again and devices forward them to the witness.
    Then, for each vault whose files changed after the backup, a manager opens it in the web app
    and chooses **Accept the restored copy** (members see "These files are older than before"
-   until then). A vault with no file changes after the backup opens with no restart.
+   until then). A vault with no file changes after the backup opens with no restart. A backup
+   older than an earlier restore works the same way: the restart skips the epochs the witness
+   already holds.
 
 Never copy an older database over a running witness, delete or edit the marker to make it
 start, run `-initialize` to replace a database (it refuses while the marker exists), or back

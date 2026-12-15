@@ -125,11 +125,15 @@ func TestBrowserVaultActions(t *testing.T) {
 	confirm := func() {
 		t.Helper()
 		var feed struct {
-			Head vault.Head `json:"head"`
-			Logs []string   `json:"logs"`
+			Head   vault.Head `json:"head"`
+			Logs   []string   `json:"logs"`
+			Epoch  int64      `json:"epoch"`
+			Epochs []int64    `json:"epochs"`
 		}
 		must(t, "treeFeed", nil, &feed)
-		if len(feed.Logs) != 2 || feed.Logs[0] != feed.Head.Log {
+		var next string
+		must(t, "treeFeedLog", map[string]int64{"Epoch": 1}, &next)
+		if len(feed.Logs) != 2 || feed.Logs[0] != feed.Head.Log || feed.Logs[1] != next || feed.Epoch != 0 || len(feed.Epochs) != 1 || feed.Epochs[0] != 0 {
 			t.Fatalf("treeFeed returned %+v", feed)
 		}
 		ahead := feed.Head

@@ -37,12 +37,14 @@ func FeedGenesis(membership string, epoch int64) Head {
 // FeedRestart is a manager's acknowledgement, after KyDrive was restored from a backup, that
 // the feed entries of From's epoch between From (the head the restored KyDrive serves, which
 // the manager's device verified) and Lost (the newest head of that epoch the witness or the
-// manager's device holds) are gone. It is the first entry of the next epoch. Document.File is
-// the vault's own ID.
+// manager's device holds) are gone, and so is every epoch between From's and Epoch. It is the
+// first entry of epoch Epoch, normally the next one; a later one when the backup predates an
+// earlier restart whose epochs the witness already holds. Document.File is the vault's own ID.
 type FeedRestart struct {
 	Document
 	From      Head   `json:"from"`
 	Lost      Head   `json:"lost"`
+	Epoch     int64  `json:"epoch"`
 	Signature []byte `json:"signature"`
 }
 
@@ -58,10 +60,18 @@ func (r FeedRestart) Sign(key *hybridsig.PrivateKey) (FeedRestart, error) {
 	return r, err
 }
 
-// Valid checks the restart's shape: the vault names itself, and Lost is past From in one log.
+// Valid checks the restart's shape: the vault names itself, Lost is From or past it in one log,
+// and the epoch is a later one. Whether something was lost depends on From's epoch (Restarts).
 func (r FeedRestart) Valid() bool {
 	return r.Document.valid() && r.File == r.Vault && validDigest(r.From.Log) && r.From.Log == r.Lost.Log &&
-		validDigest(r.From.Hash) && validDigest(r.Lost.Hash) && r.From.Sequence >= 1 && r.Lost.Sequence > r.From.Sequence
+		validDigest(r.From.Hash) && validDigest(r.Lost.Hash) && r.From.Sequence >= 1 && r.Lost.Sequence >= r.From.Sequence &&
+		(r.Lost.Sequence > r.From.Sequence || r.Lost.Hash == r.From.Hash) && r.Epoch >= 1
+}
+
+// Restarts reports whether r may follow a feed at epoch epoch: it starts a later epoch, and
+// acknowledges a loss, entries of From's epoch or whole epochs skipped.
+func (r FeedRestart) Restarts(epoch int64) bool {
+	return r.Epoch > epoch && (r.Lost.Sequence > r.From.Sequence || r.Epoch > epoch+1)
 }
 
 func (r FeedRestart) Verify(key *hybridsig.PublicKey) error {
@@ -95,10 +105,10 @@ func (e FeedEntry) Valid() bool {
 }
 
 // FeedLink is the link e adds to a feed whose head is head in epoch epoch, with the epoch it
-// lands in: a restart is link 2 of the next epoch's log, anything else extends head.
+// lands in: a restart is link 2 of its epoch's log, anything else extends head.
 func FeedLink(membership string, epoch int64, head Head, e FeedEntry) (Link, int64) {
 	if e.Restart != nil {
-		epoch++
+		epoch = e.Restart.Epoch
 		head = FeedGenesis(membership, epoch)
 	}
 	return Link{Sequence: head.Sequence + 1, Previous: head.Hash, Record: e.Record()}, epoch
