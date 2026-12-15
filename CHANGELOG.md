@@ -5,10 +5,11 @@ Interface and behaviour changes, newest first.
 ## Unreleased
 
 - **Hosted web Drive links a stale browser again.** When the server no longer knows a hosted
-  browser's linked device (401 `Invalid device credential` or `device_key_required`, for example after a
-  rebuilt server or device expiry), the encrypted drive links the browser again once per page through the
+  browser's linked device or revoked it without a wipe (401 `Invalid device credential`, `device_key_required`
+  or `device_revoked` with `wipe:false`, for example after a rebuilt server, device expiry or sign-out), the
+  encrypted drive links the browser again once per page through the
   PKCE approval with step-up and restores its key from the keyring, instead of stopping on "Invalid device
-  credential". `device_revoked`, `device_wipe_pending` and self-hosted passphrase browsers are unchanged,
+  credential". `device_revoked` with `wipe:true`, `device_wipe_pending` and self-hosted passphrase browsers never relink,
   apart from clearer messages.
 - **Hosted session and device lifetime ceilings, `vault-browser` SSO logout binding, and service token renewal.**
   KyIdentity back-channel logout takes effect for matching browser sessions as soon as

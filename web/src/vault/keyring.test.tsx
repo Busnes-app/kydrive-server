@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FakeVault, RECOVERY } from './fake.test-support';
-import { resetVaultSession } from './client';
+import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
 import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
@@ -333,7 +333,7 @@ describe('hosted EncryptedDrive', () => {
   const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
   // A browser set up on this server, then reloaded after the server stopped knowing its device:
   // refuse answers signed vault requests (not the approval or token routes) until it returns null.
-  async function staleBrowser(refuse: (url: string, relinked: number) => Response | null, setup = () => {}) {
+  async function staleBrowser(refuse: (url: string, relinked: number) => Response | null, setup: () => unknown = () => {}) {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
     const first = vi.fn();
@@ -358,7 +358,7 @@ describe('hosted EncryptedDrive', () => {
       if (refused) { calls.refused++; fake.requests.push({ method: init?.method ?? 'GET', url, headers: {}, body: new Uint8Array() }); return refused; }
       return fake.fetch(input, init);
     });
-    setup();
+    await setup();
     const bound = vi.fn();
     render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
     return { calls, bound, before, relinked: () => token };
@@ -412,9 +412,26 @@ describe('hosted EncryptedDrive', () => {
     expect(bound).not.toHaveBeenCalled();
   });
 
-  it.each(['device_revoked', 'device_wipe_pending'])('never links a %s browser again', async error => {
-    const { calls, bound, before } = await staleBrowser(() => new Response(JSON.stringify({ error, wipe: true }), { status: 401 }));
-    expect(await screen.findByText('The link between this browser and your drive has ended (signing out or removing the browser ends it), so it cannot open encrypted files.')).toBeTruthy();
+  it('links again once after a hosted sign-out and sign-in (device_revoked, wipe:false)', async () => {
+    const revoked = () => new Response(JSON.stringify({ error: 'device_revoked', wipe: false }), { status: 401 });
+    // Sign-out locks the page and forgets the cached key; signing in again lands a key from the keyring.
+    const { calls, bound, before } = await staleBrowser(untilRelinked(revoked), async () => {
+      await lockVaultSession(); await keyring.clearKeyring();
+      keyring.setLanding({ kek: await hostedKek(), error: null });
+    });
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0 });
+    expect(calls.refused).toBeGreaterThan(0);
+    expect(localStorage.getItem('kydrive-vault-key:u1')).not.toBe(before.key);
+    expect(screen.queryByText(/has ended|removed from your account/)).toBeNull();
+  });
+
+  it.each([
+    ['device_revoked with wipe:true', { error: 'device_revoked', wipe: true }],
+    ['device_wipe_pending', { error: 'device_wipe_pending' }],
+  ])('never links a %s browser again', async (_name, answer) => {
+    const { calls, bound, before } = await staleBrowser(() => new Response(JSON.stringify(answer), { status: 401 }));
+    expect(await screen.findByText('This browser was removed from your account, so it cannot open encrypted files.')).toBeTruthy();
     expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0 });
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
     expect(bound).not.toHaveBeenCalled();
