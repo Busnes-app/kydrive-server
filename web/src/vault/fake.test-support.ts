@@ -57,6 +57,10 @@ export class FakeVault {
   private epochs = [0];
   feedChecks: { pin: unknown; first: unknown; next: unknown }[] = [];
   restarts: Record<string, unknown>[] = [];
+  // restored: vaults the restore reset marked; a restart is refused until a replay clears it.
+  restored = new Set<string>();
+  replays: unknown[] = [];
+  refuseReplay = false;
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
   // Public links: the fake keeps each link's name by key (the real one seals it inside).
   linkNames = new Map<string, string>();
@@ -149,7 +153,12 @@ export class FakeVault {
         this.confirmed = true;
         return { log, sequence: at, hash: 'f' + at };
       }
-      case 'treeRestart': return { from: { log: feedLog(this.active!.vault, this.epoch), sequence: this.cursor - this.epochStart + 1 }, lost: (input.Checkpoint as { head: unknown }).head, epoch: input.Epoch };
+      // As the adapter: Lost is the witness's head, or this browser's pin past it when the witness says it lost heads.
+      case 'treeRestart': {
+        const cp = input.Checkpoint as { head: { log: string; sequence: number }; restored_ms?: number }, pin = input.Pin as { log: string; sequence: number } | null;
+        const lost = cp.restored_ms && pin && pin.log === cp.head.log && pin.sequence > cp.head.sequence ? pin : cp.head;
+        return { from: { log: feedLog(this.active!.vault, this.epoch), sequence: this.cursor - this.epochStart + 1 }, lost, epoch: input.Epoch };
+      }
       case 'treeVerify': {
         for (const e of input.Entries as FeedEntry[]) {
           this.cursor = e.seq;
@@ -276,10 +285,17 @@ export class FakeVault {
       }
       // A manager's restart is the first entry of its epoch; the old epoch's witness log keeps its head.
       if (rest === 'feed/restart') {
+        if (this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
         const body = text() as { restart: { epoch: number } }, list = this.feed.get(vault) ?? [];
         this.restarts.push(body);
         this.feed.set(vault, [...list, { seq: list.length + 1, restart: body.restart }]);
         return json(null, 204);
+      }
+      if (rest === 'replay') {
+        this.replays.push(text());
+        if (this.refuseReplay) return json({ error: 'Vault state changed' }, 409);
+        this.restored.delete(vault);
+        return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: false });
       }
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }

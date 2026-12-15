@@ -264,7 +264,10 @@ names its epoch, so a second restore from a backup older than an earlier restart
 epochs the witness already holds; the web vault offers a manager the restored copy in every
 case `SignFeedRestart` supports and passes on errors that are not rollbacks; the schema 52 fill
 works in bounded batches; the tests separate a dropped manifest from a dropped statement and
-restore a consistent snapshot.
+restore a consistent snapshot. Revised after council round 3 (the last): the web vault replays an
+unchanged membership itself before a restart, says when it cannot or when every epoch it may
+skip to is taken, completes a coordinated-restore acceptance in its tests, and the schema 52
+fill is tested through the production upgrade from schema 51.
 
 ### What the gate requires
 
@@ -387,7 +390,11 @@ not replayed. A manager acknowledges them instead:
   device sees in the restart which entries were lost and that a manager said so.
 - KyDrive accepts it (`POST /api/vaults/{id}/feed/restart`) only from a manager at the exact
   current membership head under a fresh membership checkpoint. That needs a writable vault, so a
-  restored vault's membership replay comes first. `From` must equal KyDrive's feed head and
+  restored vault's membership replay comes first. The web vault does that replay itself when the
+  membership did not change since the backup: an empty replay at the witness's head, which
+  KyDrive's replay rules accept only then. When members changed after the backup, a device that
+  holds those records must replay them (`Session.ConfirmReplay`, native clients), and the web
+  vault says so instead of posting a restart. `From` must equal KyDrive's feed head and
   the restart must start a later epoch with a loss, as devices check. A
   fresh witness checkpoint of epoch `k`'s log must name exactly `Lost`, or, when the witness says
   it was itself restored with loss (`restored_ms`), a head before `Lost`. These checks keep a
@@ -428,8 +435,10 @@ epoch `k` past `M`, and the restart's `From` would include it.
   also get the `NextUnknown` answer authenticated.
 - A manager can be talked into accepting a restart. The prompt says to accept only after an
   administrator restored the drive.
-- **Backups.** Any backup can be restored: one from before an earlier restart needs a restart
-  that skips the epochs the witness holds, which the web vault offers. Restore the witness from
+- **Backups.** A backup from before an earlier restart needs a restart that skips the epochs the
+  witness holds, which the web vault offers, up to 64 epochs ahead of the backup's. A backup more
+  than 63 restarts older than the witness's newest epoch cannot be accepted; the web vault says
+  so, and the operator restores a newer backup instead. Restore the witness from
   its own backups as the witness runbook says; it never needs KyDrive's backups.
 - **Baseline.** Existing vaults gain their feed log at schema 52 (`fillVaultFeedLinks` computes
   epoch-0 links for every row, 500 rows of one vault at a time; there were no restarts). Nothing attests what devices saw before
@@ -475,7 +484,9 @@ Until then they are not protected.
     next unknown epoch reopens pinned and fresh devices.
   - `TestFeedRefusalsMatchTheWebVault`: the web vault recognises both refusals.
 - `internal/drive`: schema 52 fills each existing row's link as a client computes it, across
-  more than one batch (`TestVaultFeedLinkFill`). The Postgres upgrade tests apply schemas 50 to 52.
+  more than one batch (`TestVaultFeedLinkFill`), and through the production upgrade from a
+  populated schema 51 (`TestVaultFeedLinksOnSchema52Upgrade`, SQLite). The Postgres upgrade
+  tests apply schemas 50 to 52.
 - `internal/api` (`TestVaultFeedRollbackAndRestart`, real witness):
   - An empty feed's receipts are its anchor, and forwarded receipts give the head a client computes.
   - A consistent snapshot of every vault table, restored and marked restored as the capsule reset
@@ -494,6 +505,10 @@ Until then they are not protected.
     reopens it from its pin.
   - A second restore and a coordinated restore both offer the restored copy, and a second restore
     skips to epoch 2.
+  - A coordinated restore's restart covers this browser's pin and reopens from another session.
+  - An unchanged membership is replayed before the restart, and a refused replay is explained.
+  - With all 64 epochs taken the accept is refused with an explicit message; with the last free,
+    the restart goes into it.
   - A check error that is not a rollback is passed on.
   - The drive shows the prompt and posts only after confirmation.
 

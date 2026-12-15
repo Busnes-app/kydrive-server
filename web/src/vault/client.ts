@@ -58,6 +58,8 @@ export class VaultChanged extends Error { constructor() { super('You switched wo
 
 // The adapter's feed refusals (pkg/vaultclient ErrFeedRolledBack, ErrFeedBehind), by their start.
 const ROLLED_BACK = 'This workspace\'s files are older', BEHIND = 'The workspace\'s files changed on the witness';
+// MAX_EPOCH_SKIP is how far past the feed's epoch a restart may start (pkg/vaultclient maxEpochSkip).
+const MAX_EPOCH_SKIP = 64;
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
 // FeedRolledBack is a workspace whose files are older than this browser or the witness has seen.
@@ -530,20 +532,32 @@ export class VaultSession {
 
   // acceptRestoredCopy, run by a manager after a known restore from a backup, signs a restart that
   // acknowledges the files the witness (or this browser) saw past this copy as lost, into the first
-  // epoch the witness does not know, posts it and confirms the feed.
+  // epoch the witness does not know, posts it and confirms the feed. The restore reset leaves the
+  // vault read-only until its members are replayed: when they did not change since the backup, an
+  // empty replay at the witness's head clears that here; otherwise a device holding the lost
+  // membership records must replay them first.
   async acceptRestoredCopy(): Promise<void> {
     const { vault } = this.need();
     const membership = await this.fresh();
     const feed = this.treeFeed();
     const checkpoint = await this.forwardFeed(feed.epoch, feed.logs[feed.logs.length - 2]);
-    let epoch = feed.epoch + 1;
-    for (; epoch <= feed.epoch + 64; epoch++) {
-      const known = await this.request('GET', this.witnessPath(this.b.call<string>('treeFeedLog', { Epoch: epoch })));
-      if (known.status === 404) break;
+    let epoch = 0;
+    for (let e = feed.epoch + 1; e <= feed.epoch + MAX_EPOCH_SKIP; e++) {
+      const known = await this.request('GET', this.witnessPath(this.b.call<string>('treeFeedLog', { Epoch: e })));
+      if (known.status === 404) { epoch = e; break; }
       await response(known);
     }
+    if (!epoch) throw new Error(`The witness holds the next ${MAX_EPOCH_SKIP} restore epochs of this workspace, so this copy cannot be accepted here. Tell your administrator.`);
     const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault), Epoch: epoch });
-    await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
+    const post = () => this.request('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
+    let r = await post();
+    if (r.status === 409 && String((await r.clone().json().catch(() => null) as { error?: unknown } | null)?.error ?? '').startsWith('Vault restored from a backup')) {
+      const replay = await this.request('POST', `/api/vaults/${vault}/replay`, { records: [], keys: [], checkpoint: membership });
+      const replayed: unknown = replay.ok ? await replay.json().catch(() => null) : null;
+      if (!record(replayed) || replayed.restored !== false) throw new Error('This workspace\'s members changed after the backup. A device that saw those changes must replay them before the restored copy can be accepted. Tell your administrator.');
+      r = await post();
+    }
+    await response(r);
     await this.sync();
   }
 
