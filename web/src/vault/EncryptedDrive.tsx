@@ -432,7 +432,9 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {filesPanel}
   </> : stage;
 
-  return <section className="page drive-page">
+  // data-folder and data-uploads expose the open folder and the upload rows, which nothing shows
+  // outside the ready view, so a reset (a wipe) is checked directly.
+  return <section className="page drive-page" data-folder={parent || undefined} data-uploads={uploads.length || undefined}>
     <header className="ky-page-head drive-head">
       <div>
         <nav className="drive-crumbs" aria-label="Folder path">
@@ -484,7 +486,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
-    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)}
+    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={fail}
       seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
     {stepUpNode}
     {confirmNode}

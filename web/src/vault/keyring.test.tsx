@@ -6,6 +6,7 @@ import { toBase64 } from './bridge';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
 import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
 import type { Workspace } from '../pages/drive/client';
+import type { ReactNode } from 'react';
 
 // The in-memory store stands in for IndexedDB; every other keyring function is the real one.
 const mem = { seeds: new Map<string, SeedRow>(), kek: undefined as CachedKek | undefined };
@@ -554,7 +555,7 @@ describe('hosted EncryptedDrive', () => {
 
   // openDrive opens a hosted vault workspace whose feed holds ops; answer(url, method) may replace
   // the server's answer for any vault request (null passes it through).
-  async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null) {
+  async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
     const bound = vi.fn();
@@ -563,8 +564,8 @@ describe('hosted EncryptedDrive', () => {
     const vault = [...fake.records.keys()][0];
     fake.feed.set(vault, ops.map((o, i) => ({ seq: i + 1, op: { vault, action: 'create', ...o, name: seal(o.name) } })));
     cleanup();
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => (String(input).startsWith('/api/vault') ? answer(String(input), init?.method ?? 'GET') : null) ?? fake.fetch(input, init));
-    render(<EncryptedDrive workspace={{ ...fresh(), name: 'Mine', vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => (String(input).startsWith('/api/vault') ? await answer(String(input), init?.method ?? 'GET') : null) ?? fake.fetch(input, init));
+    render(<EncryptedDrive workspace={{ ...fresh(), name: 'Mine', vault }} user="u1" config={config} settings={settings} onBound={() => {}} onPlaintext={() => {}} />);
     return vault;
   }
   const wiped = () => new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 });
@@ -635,6 +636,87 @@ describe('hosted EncryptedDrive', () => {
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Mine');
     expect(within(screen.getByRole('navigation', { name: 'Folder path' })).queryAllByRole('button')).toEqual([]);
     expect(screen.queryByText('q1.txt')).toBeNull();
+    expectWiped();
+  });
+
+  it.each([false, true])('stays wiped for the page: a remount (after sign-out and in: %s) links nothing and leaves the bridge locked', async signOut => {
+    const { calls } = await staleBrowser(() => wiped(), seedState);
+    expect(await screen.findByText(removed)).toBeTruthy();
+    cleanup();
+    if (signOut) { await lockVaultSession(); await keyring.clearKeyring(); keyring.setLanding({ kek: await hostedKek(), error: null }); }
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0, signIn: 0 });
+    expect(() => fake.bridge.call('sign', {})).toThrow('Link this browser first');
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBeNull();
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('routes a wipe while making a public link to the drive: the dialog and the listing go', async () => {
+    let wipe = false;
+    await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], () => wipe ? wiped() : null);
+    expect(await screen.findByText('report.pdf')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Public link' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Public link to report.pdf' });
+    await waitFor(() => expect((within(dialog).getByRole('button', { name: 'Create link' }) as HTMLButtonElement).disabled).toBe(false));
+    seedState(); wipe = true;
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create link' }));
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('report.pdf')).toBeNull();
+    expectWiped();
+  });
+
+  // gate holds the first vault request after arm() until release(), then answers it with a wipe,
+  // so the view can change (trash, settings) while an upload waits.
+  const gates: (() => void)[] = [];
+  afterEach(() => { for (const release of gates.splice(0)) release(); });
+  function gate() {
+    let armed = false, release = () => {};
+    const held = new Promise<void>(r => { release = r; });
+    gates.push(() => release());
+    return { arm: () => { armed = true; }, release: () => release(), answer: async () => armed ? (await held, wiped()) : null };
+  }
+  const page = () => document.querySelector('section.drive-page')!;
+  const title = () => screen.getByRole('heading', { level: 1 }).textContent;
+
+  it('resets the open folder, the trash view and the upload rows on a wipe during an upload', async () => {
+    const g = gate();
+    await openDrive([
+      { file: 'a', kind: 'folder', parent: '', name: 'Accounts' },
+      { file: 'b', kind: 'folder', parent: 'a', name: 'Budgets' },
+    ], g.answer);
+    fireEvent.click(await screen.findByRole('button', { name: 'Accounts' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Budgets' }));
+    await waitFor(() => expect(page().getAttribute('data-folder')).toBe('b'));
+    seedState(); g.arm();
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['one'], 'one.txt')] } });
+    await waitFor(() => expect(page().getAttribute('data-uploads')).toBe('1'));
+    fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+    expect(title()).toBe('Trash');
+    g.release();
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(title()).toBe('Mine');
+    expect(page().hasAttribute('data-folder')).toBe(false);
+    expect(page().hasAttribute('data-uploads')).toBe(false);
+    expectWiped();
+  });
+
+  it('returns from workspace settings to the files view on a wipe during an upload', async () => {
+    const g = gate();
+    await openDrive([], g.answer, <p>Workspace settings body</p>);
+    await screen.findByRole('button', { name: 'Refresh' }, { timeout: 5000 });
+    seedState(); g.arm();
+    fireEvent.change(await screen.findByLabelText('Choose files to upload'), { target: { files: [new File(['one'], 'one.txt')] } });
+    await waitFor(() => expect(page().getAttribute('data-uploads')).toBe('1'));
+    fireEvent.click(screen.getByRole('tab', { name: 'Workspace settings' }));
+    await waitFor(() => expect(title()).toBe('Workspace settings'));
+    g.release();
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(title()).toBe('Mine');
+    expect(screen.getByRole('tab', { name: 'Files' }).getAttribute('aria-selected')).toBe('true');
     expectWiped();
   });
 

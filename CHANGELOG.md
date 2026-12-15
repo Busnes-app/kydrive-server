@@ -6,8 +6,9 @@ Interface and behaviour changes, newest first.
 
 - **Hosted web Drive wipes a browser revoked with a wipe.** On 401 `device_revoked` with `wipe:true`, a hosted
   (keyring) browser forgets its vault device key, envelope, pending recovery, pins, verified marks, vault heads
-  and archived keys, locks the encryption module, stops any upload batch, resets the folder path and closes open dialogs, then
-  says it was removed. It never relinks;
+  and archived keys, locks the encryption module, stops any upload batch, resets the folder path and closes open dialogs
+  (the public-link dialog included), then says it was removed. The account stays wiped until the page
+  reloads: a remount or a sign-out and sign-in on the same page links nothing. It never relinks;
   a later approved link restores the key from the keyring. `device_wipe_pending` and self-hosted browsers
   keep their local state.
 - **Hosted web Drive links a stale browser again.** When the server no longer knows a hosted
