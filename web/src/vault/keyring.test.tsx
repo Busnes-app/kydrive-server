@@ -372,18 +372,39 @@ describe('hosted EncryptedDrive', () => {
     await waitFor(() => expect(bound).toHaveBeenCalled());
     expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0 });
     expect(calls.refused).toBeGreaterThan(0);
-    // The old device and its sealed key are gone; the new key is sealed under a new keyring-held secret.
-    expect(localStorage.getItem('kydrive-vault-key:u1')).not.toBe(before.key);
-    expect(localStorage.getItem('kydrive-vault-local:u1')).not.toBe(before.local);
+    // The old device and its sealed key are replaced: the new key and its keyring-held secret exist.
+    const key = localStorage.getItem('kydrive-vault-key:u1'), local = localStorage.getItem('kydrive-vault-local:u1');
+    expect(key).toBeTruthy(); expect(local).toBeTruthy();
+    expect(key).not.toBe(before.key); expect(local).not.toBe(before.local);
     expect(screen.queryByText(/Invalid device credential/)).toBeNull();
     noPassphrase();
+    // A fresh page opens the restored drive from what was saved, with no second link.
+    const vault = [...fake.records.keys()].at(-1)!;
+    cleanup(); resetVaultSession(); fake.locked = true;
+    const unlocked: { Sealed: string }[] = [];
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'unlock') unlocked.push(input as { Sealed: string }); return real<T>(action, input); };
+    render(<EncryptedDrive workspace={{ ...fresh(), vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+    expect(unlocked.map(u => u.Sealed)).toEqual([key]);
+    expect(calls.approve).toBe(1);
   });
 
   it('makes a new key when the rebuilt server holds none', async () => {
-    const { calls, bound } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; });
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; });
     await waitFor(() => expect(bound).toHaveBeenCalled());
     expect(calls).toMatchObject({ approve: 1, restore: 0, create: 1 });
     expect(fake.keys.has('u1')).toBe(true);
+    // The old key is never deleted on this path: it is archived, out of use, with its envelope and a timestamp.
+    const archives = Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-archive:u1:'));
+    expect(archives).toHaveLength(1);
+    const archived = JSON.parse(localStorage.getItem(archives[0])!) as { archived_at: string; key: string; local: string };
+    expect(archived).toMatchObject({ key: before.key, local: before.local });
+    expect(Date.parse(archived.archived_at)).toBeGreaterThan(0);
+    // The new key is in use (the fake seals every key alike; its keyring-held secret is new).
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-local:u1')).not.toBe(before.local);
   });
 
   it('links again for a device linked before request signing (device_key_required)', async () => {
@@ -395,9 +416,10 @@ describe('hosted EncryptedDrive', () => {
   it('shows an error, without looping, when the server refuses the new device too', async () => {
     // Every signed vault request is refused, before linking again and, for the vault, after.
     const { calls, bound, relinked } = await staleBrowser((url, again) => !again || url.startsWith('/api/vaults/') ? invalid() : null);
+    // The message is set by the last catch of the whole flow, so once it shows nothing else runs.
     expect(await screen.findByText(/could not be linked to your drive again/)).toBeTruthy();
-    await new Promise(r => setTimeout(r, 50));
-    expect(calls.approve).toBe(1);
+    // One refused open before linking again and one after: no third attempt, no second link.
+    expect(calls).toEqual({ approve: 1, restore: 1, create: 0, refused: 2 });
     expect(relinked()).toBe(1);
     expect(bound).not.toHaveBeenCalled();
   });

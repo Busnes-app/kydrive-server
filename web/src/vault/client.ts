@@ -38,6 +38,9 @@ const damaged = () => new Error('This browser\'s saved encryption state is damag
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
 const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
+// archiveName holds a sealed key replaced while the server held no key for the account (relinkHosted):
+// kept, never read by the app, in case it was the only copy.
+export const archiveName = (user: string, at: number) => `kydrive-vault-archive:${user}:${at}`;
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 const b64url = (bytes: Uint8Array) => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const isMember = (v: unknown): v is Member => record(v) && typeof v.user === 'string' && typeof v.fingerprint === 'string' && typeof v.role === 'string';
@@ -220,13 +223,14 @@ export class VaultSession {
   // relinkHosted replaces a linked device the server no longer knows (a rebuilt server, a removed
   // device): it links this browser again, then restores the account key from the keyring-held
   // recovery copy, or makes a new key when the server holds none. Hosted only. The old local key
-  // is dropped only once the server's copy has opened with the keyring key, so a key whose only
-  // copy is this browser (a registration never acknowledged, a pre-keyring recovery copy) stays.
+  // is never deleted unless the server's copy has opened with the keyring key: on restore it goes
+  // once that copy opened; when the server holds no key it is archived (archiveDevice) first, so
+  // a key whose only copy is this browser is kept either way.
   async relinkHosted(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     this.wrap();
     this.lock();
     if (await this.link(approve) === 'new') {
-      this.forgetDevice();
+      this.archiveDevice();
       // The key this browser pinned for its own account is the one being replaced.
       const p = this.pins(); delete p.keys[this.user]; this.savePins(p);
       await this.createKeyHosted();
@@ -238,6 +242,17 @@ export class VaultSession {
     await this.restoreFrom(copy, recovery, await this.localSecret());
   }
   private forgetDevice() { for (const name of [keyName, localName, pendingName]) localStorage.removeItem(name(this.user)); }
+  // archiveDevice moves the sealed key, its envelope and any pending recovery to a timestamped
+  // archive entry that nothing in the app reads, then forgets them. A failed write (storage full)
+  // throws before anything is removed.
+  private archiveDevice() {
+    const key = localStorage.getItem(keyName(this.user));
+    if (key !== null) {
+      const now = Date.now();
+      localStorage.setItem(archiveName(this.user, now), JSON.stringify({ archived_at: new Date(now).toISOString(), key, local: localStorage.getItem(localName(this.user)), pending: localStorage.getItem(pendingName(this.user)) }));
+    }
+    this.forgetDevice();
+  }
 
   // pins fails closed: damaged pins are never read as none.
   private pins(): Pins {
