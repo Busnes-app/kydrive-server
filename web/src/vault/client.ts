@@ -205,11 +205,39 @@ export class VaultSession {
   // restoreHosted opens the recovery identity from the server's copy with the keyring key alone.
   async restoreHosted(): Promise<void> {
     const copy = await this.api('GET', '/api/vault-recovery');
+    await this.restoreFrom(copy, await this.keyringRecovery(copy), await this.localSecret());
+  }
+  private async keyringRecovery(copy: unknown): Promise<string> {
     const env = record(copy) && typeof copy.keyring_envelope === 'string' ? fromBase64(copy.keyring_envelope) : null;
     if (!env) throw new Error('This account\'s recovery key was not saved under your account key, so it cannot be restored here.');
-    const recovery = new TextDecoder().decode(await this.wrap().open('recovery', env));
+    return new TextDecoder().decode(await this.wrap().open('recovery', env));
+  }
+
+  // relinkOnce allows one relinkHosted per page, so a server that keeps refusing shows its error.
+  private relinked = false;
+  relinkOnce(): boolean { if (this.relinked) return false; this.relinked = true; return true; }
+
+  // relinkHosted replaces a linked device the server no longer knows (a rebuilt server, a removed
+  // device): it links this browser again, then restores the account key from the keyring-held
+  // recovery copy, or makes a new key when the server holds none. Hosted only. The old local key
+  // is dropped only once the server's copy has opened with the keyring key, so a key whose only
+  // copy is this browser (a registration never acknowledged, a pre-keyring recovery copy) stays.
+  async relinkHosted(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
+    this.wrap();
+    this.lock();
+    if (await this.link(approve) === 'new') {
+      this.forgetDevice();
+      // The key this browser pinned for its own account is the one being replaced.
+      const p = this.pins(); delete p.keys[this.user]; this.savePins(p);
+      await this.createKeyHosted();
+      return;
+    }
+    const copy = await this.api('GET', '/api/vault-recovery');
+    const recovery = await this.keyringRecovery(copy);
+    this.forgetDevice();
     await this.restoreFrom(copy, recovery, await this.localSecret());
   }
+  private forgetDevice() { for (const name of [keyName, localName, pendingName]) localStorage.removeItem(name(this.user)); }
 
   // pins fails closed: damaged pins are never read as none.
   private pins(): Pins {

@@ -329,6 +329,113 @@ describe('hosted EncryptedDrive', () => {
     await waitFor(() => expect(mem.kek).toBeUndefined());
   });
 
+  // Each render gets its own workspace: a vault is created for a workspace at most once per page.
+  const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
+  // A browser set up on this server, then reloaded after the server stopped knowing its device:
+  // refuse answers signed vault requests (not the approval or token routes) until it returns null.
+  async function staleBrowser(refuse: (url: string, relinked: number) => Response | null, setup = () => {}) {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const first = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={first} onPlaintext={() => {}} />);
+    await waitFor(() => expect(first).toHaveBeenCalled());
+    cleanup(); resetVaultSession(); fake.locked = true; fake.requests.length = 0;
+    let token = 0;
+    const before = { key: localStorage.getItem('kydrive-vault-key:u1'), local: localStorage.getItem('kydrive-vault-local:u1') };
+    expect(before.key).toBeTruthy(); expect(before.local).toBeTruthy();
+    const calls = { approve: 0, restore: 0, create: 0, refused: 0 };
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => {
+      if (action === 'recoveryRestore') calls.restore++;
+      if (action === 'createKey') calls.create++;
+      return real<T>(action, input);
+    };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/devices/approve') calls.approve++;
+      if (url === '/api/vault-browser/token') { const r = await fake.fetch(input, init); token++; return r; }
+      const refused = /^\/api\/(vaults|vault-keys|vault-recovery|vault-witness)/.test(url) ? refuse(url, token) : null;
+      if (refused) { calls.refused++; fake.requests.push({ method: init?.method ?? 'GET', url, headers: {}, body: new Uint8Array() }); return refused; }
+      return fake.fetch(input, init);
+    });
+    setup();
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    return { calls, bound, before, relinked: () => token };
+  }
+  const invalid = () => new Response(JSON.stringify({ error: 'Invalid device credential' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+  // untilRelinked refuses only the device this browser held before linking again.
+  const untilRelinked = (answer: () => Response) => (_url: string, relinked: number) => relinked ? null : answer();
+
+  it('links again once and restores from the keyring when the server no longer knows this browser', async () => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0 });
+    expect(calls.refused).toBeGreaterThan(0);
+    // The old device and its sealed key are gone; the new key is sealed under a new keyring-held secret.
+    expect(localStorage.getItem('kydrive-vault-key:u1')).not.toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).not.toBe(before.local);
+    expect(screen.queryByText(/Invalid device credential/)).toBeNull();
+    noPassphrase();
+  });
+
+  it('makes a new key when the rebuilt server holds none', async () => {
+    const { calls, bound } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; });
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 0, create: 1 });
+    expect(fake.keys.has('u1')).toBe(true);
+  });
+
+  it('links again for a device linked before request signing (device_key_required)', async () => {
+    const { calls, bound } = await staleBrowser(untilRelinked(() => new Response(JSON.stringify({ error: 'device_key_required' }), { status: 401 })));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 1 });
+  });
+
+  it('shows an error, without looping, when the server refuses the new device too', async () => {
+    // Every signed vault request is refused, before linking again and, for the vault, after.
+    const { calls, bound, relinked } = await staleBrowser((url, again) => !again || url.startsWith('/api/vaults/') ? invalid() : null);
+    expect(await screen.findByText(/could not be linked to your drive again/)).toBeTruthy();
+    await new Promise(r => setTimeout(r, 50));
+    expect(calls.approve).toBe(1);
+    expect(relinked()).toBe(1);
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('keeps the local key when the server copy cannot be opened with the keyring key', async () => {
+    // A recovery copy registered before the keyring has no envelope.
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.recoveryBody = null; });
+    expect(await screen.findByText(/not saved under your account key/)).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 1, restore: 0, create: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it.each(['device_revoked', 'device_wipe_pending'])('never links a %s browser again', async error => {
+    const { calls, bound, before } = await staleBrowser(() => new Response(JSON.stringify({ error, wipe: true }), { status: 401 }));
+    expect(await screen.findByText('The link between this browser and your drive has ended (signing out or removing the browser ends it), so it cannot open encrypted files.')).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('never links a self-hosted (passphrase) browser again, and says what happened', async () => {
+    localStorage.setItem('kydrive-vault-key:u1', 'sealed-under-passphrase');
+    const approve = vi.fn();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/devices/approve') approve();
+      return /^\/api\/vaults\//.test(url) ? invalid() : fake.fetch(input, init);
+    });
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'a long passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/no longer recognises this browser/)).toBeTruthy();
+    expect(approve).not.toHaveBeenCalled();
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe('sealed-under-passphrase');
+  });
+
   it('forgets the cached key at sign-out', async () => {
     mem.kek = await hostedKek();
     await keyring.clearKeyring();
