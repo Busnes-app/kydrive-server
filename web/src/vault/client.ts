@@ -56,6 +56,10 @@ class Stale extends Error { constructor() { super('The encrypted workspace chang
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
 
+// DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
+// held for the account (wipeLocal) and refuses every request after it on this page.
+export class DeviceWiped extends Error { constructor() { super('This browser was removed from your account, so it cannot open encrypted files.'); } }
+
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
 
@@ -82,6 +86,7 @@ export class VaultSession {
 
   // request signs method, path and body with the device key and sends them without cookies.
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<Response> {
+    if (this.wiped) throw new DeviceWiped();
     const binary = ArrayBuffer.isView(body);
     const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
     const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => name.toLowerCase() === 'content-range'));
@@ -93,7 +98,7 @@ export class VaultSession {
     // which may be the only copy, and device_wipe_pending waits for the wipe to be confirmed.
     if (r.status === 401 && this.keys) {
       const v: unknown = await r.clone().json().catch(() => null);
-      if (record(v) && v.error === 'device_revoked' && v.wipe === true) this.wipeLocal();
+      if (record(v) && v.error === 'device_revoked' && v.wipe === true) { this.wipeLocal(); throw new DeviceWiped(); }
     }
     return r;
   }
@@ -101,7 +106,9 @@ export class VaultSession {
   // wipeLocal forgets this account's device key, its envelope, any pending recovery, the pins,
   // the verified marks, the newest heads and every archived key (a wipe removes everything this
   // browser holds for the account), and locks the WebAssembly (the open vault and tree).
+  private wiped = false;
   private wipeLocal() {
+    this.wiped = true;
     this.lock();
     const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user));
     const prefixes = [headName(this.user, ''), archiveName(this.user, 0).replace(/0$/, '')];
@@ -616,7 +623,7 @@ export class VaultSession {
       const chunk = new Uint8Array(await sealed.slice(offset, end).arrayBuffer());
       let r: Response;
       try { r = await this.request('PUT', url, chunk, { 'Content-Range': `bytes ${offset}-${end - 1}/${sealed.size}` }); } catch (e) {
-        if (++failures > 3) throw e;
+        if (e instanceof DeviceWiped || ++failures > 3) throw e;
         await pause(1000 * 2 ** failures);
         const s = await this.api('GET', url).catch(() => null);
         if (record(s) && typeof s.received === 'number') offset = s.received;

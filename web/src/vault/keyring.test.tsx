@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { FakeVault, RECOVERY, sealedFor } from './fake.test-support';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { FakeVault, RECOVERY, seal, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
@@ -516,8 +516,6 @@ describe('hosted EncryptedDrive', () => {
 
   // Everything this browser keeps for u1, beside the key and envelope a set-up leaves, plus another account's.
   const VAULT_STATE = { 'kydrive-vault-pins:u1': '{"vaults":{},"keys":{"u2":"ab"}}', 'kydrive-vault-verified:u1': '{"u2":"ab"}', 'kydrive-vault-head:u1:v1': '{"log":"l","sequence":3,"hash":"h"}', 'kydrive-vault-archive:u1:1765800000000': '{"archived_at":"2025-12-15T12:00:00.000Z","key":"old","local":"old","pending":null}' };
-  // A pending recovery registration is finished at unlock, so it is seeded only once the drive is open.
-  const PENDING = 'kydrive-vault-recovery-pending:u1';
   const OTHER = { 'kydrive-vault-key:u9': 'theirs', 'kydrive-vault-head:u9:v1': '{}', 'kydrive-vault-archive:u9:1765800000000': '{}', 'kydrive-vault-archive:u10:1765800000000': '{}', 'ky_theme': 'system' };
   const seedState = () => { for (const [k, v] of Object.entries({ ...VAULT_STATE, ...OTHER })) localStorage.setItem(k, v); };
   const removed = 'This browser was removed from your account, so it cannot open encrypted files.';
@@ -554,6 +552,92 @@ describe('hosted EncryptedDrive', () => {
     expect(localStorage.getItem('kydrive-vault-key:u9')).toBe('theirs');
   });
 
+  // openDrive opens a hosted vault workspace whose feed holds ops; answer(url, method) may replace
+  // the server's answer for any vault request (null passes it through).
+  async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null) {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    const vault = [...fake.records.keys()][0];
+    fake.feed.set(vault, ops.map((o, i) => ({ seq: i + 1, op: { vault, action: 'create', ...o, name: seal(o.name) } })));
+    cleanup();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => (String(input).startsWith('/api/vault') ? answer(String(input), init?.method ?? 'GET') : null) ?? fake.fetch(input, init));
+    render(<EncryptedDrive workspace={{ ...fresh(), name: 'Mine', vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    return vault;
+  }
+  const wiped = () => new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 });
+  const isStart = (url: string, method: string) => method === 'POST' && /\/files\/[^/]+\/uploads$/.test(url);
+  const expectWiped = () => {
+    for (const k of ['kydrive-vault-key:u1', 'kydrive-vault-local:u1', ...Object.keys(VAULT_STATE)]) expect(localStorage.getItem(k), k).toBeNull();
+    for (const [k, v] of Object.entries(OTHER)) expect(localStorage.getItem(k), k).toBe(v);
+  };
+
+  it.each([
+    ['its first request', () => true],
+    ['an uploaded chunk (no retry backoff)', (url: string, method: string) => method === 'PUT' && url.startsWith('/api/vault-uploads/')],
+  ])('stops the whole upload batch on a wipe at %s, and clears its state', async (_name, at) => {
+    let wipe = false, afterWipe = 0;
+    await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], (url, method) => wipe && at(url, method) ? (afterWipe++, wiped()) : null);
+    expect(await screen.findByText('report.pdf')).toBeTruthy();
+    seedState(); wipe = true;
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['one'], 'one.txt'), new File(['two'], 'two.txt')] } });
+    expect(await screen.findByText(removed)).toBeTruthy();
+    // The first upload's first request met the wipe; nothing else reached the server (the second
+    // file never started), and no row offers a retry.
+    expect(afterWipe).toBe(1);
+    expect(screen.queryByRole('region', { name: 'Uploads' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.queryByText('report.pdf')).toBeNull();
+    expectWiped();
+  });
+
+  it('stops on a wipe when a failed upload is retried, and clears its state', async () => {
+    let wipe = false, starts = 0, afterWipe = 0;
+    await openDrive([], (url, method) => {
+      if (wipe) { afterWipe++; return wiped(); }
+      if (isStart(url, method) && ++starts === 1) return new Response(JSON.stringify({ error: 'Storage is busy' }), { status: 503 });
+      return null;
+    });
+    fireEvent.change(await screen.findByLabelText('Choose files to upload'), { target: { files: [new File(['one'], 'one.txt')] } });
+    expect(await screen.findByText('Storage is busy')).toBeTruthy();
+    seedState(); wipe = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(starts).toBe(1);
+    expect(afterWipe).toBe(1);
+    expect(screen.queryByRole('region', { name: 'Uploads' })).toBeNull();
+    expect(screen.queryByText('Storage is busy')).toBeNull();
+    expectWiped();
+  });
+
+  it('resets the folder path and closes open dialogs on a wipe inside a nested folder', async () => {
+    let wipe = false;
+    await openDrive([
+      { file: 'a', kind: 'folder', parent: '', name: 'Accounts' },
+      { file: 'b', kind: 'folder', parent: 'a', name: 'Budgets' },
+      { file: 'c', kind: 'file', parent: 'b', name: 'q1.txt' },
+    ], () => wipe ? wiped() : null);
+    fireEvent.click(await screen.findByRole('button', { name: 'Accounts' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Budgets' }));
+    expect(await screen.findByText('q1.txt')).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Budgets');
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'New folder' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New folder' });
+    expect(dialog.textContent).toContain('Mine / Accounts / Budgets');
+    seedState(); wipe = true;
+    fireEvent.change(within(dialog).getByLabelText('Folder name'), { target: { value: 'Q2' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Mine');
+    expect(within(screen.getByRole('navigation', { name: 'Folder path' })).queryAllByRole('button')).toEqual([]);
+    expect(screen.queryByText('q1.txt')).toBeNull();
+    expectWiped();
+  });
+
   it('keeps everything on device_wipe_pending, and never links it again', async () => {
     const { calls, bound, before } = await staleBrowser(() => new Response(JSON.stringify({ error: 'device_wipe_pending' }), { status: 401 }), seedState);
     expect(await screen.findByText(removed)).toBeTruthy();
@@ -565,13 +649,13 @@ describe('hosted EncryptedDrive', () => {
   });
 
   it('keeps a self-hosted browser\'s key on wipe:true (it may be the only copy)', async () => {
-    localStorage.setItem('kydrive-vault-key:u1', 'sealed-under-passphrase'); seedState();
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('a long passphrase')); seedState();
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => /^\/api\/vaults\//.test(String(input)) ? new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 }) : fake.fetch(input, init));
     render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'a long passphrase' } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(removed)).toBeTruthy();
-    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe('sealed-under-passphrase');
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(sealedFor('a long passphrase'));
     for (const [k, v] of Object.entries(VAULT_STATE)) expect(localStorage.getItem(k), k).toBe(v);
   });
 
