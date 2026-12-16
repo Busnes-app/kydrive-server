@@ -4,6 +4,7 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed
   receipts to the witness (`GET /api/vaults/{id}/feed/receipts`), pin the newest feed head per
