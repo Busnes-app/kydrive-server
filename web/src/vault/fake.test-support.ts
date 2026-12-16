@@ -9,7 +9,7 @@ export const LINK_KEY = 'AGE-SECRET-KEY-PQ-1FAKELINKKEYMATERIAL0123456789';
 export const LINK_ID = 'AbCdEfGhIjKlMnOpQrStUv';
 const enc = new TextEncoder(), dec = new TextDecoder();
 const xor = (b: Uint8Array) => b.map(x => x ^ 0x5a);
-const seal = (name: string) => toBase64(xor(enc.encode(name)).reverse());
+export const seal = (name: string) => toBase64(xor(enc.encode(name)).reverse());
 const open = (sealed: string) => dec.decode(xor(fromBase64(sealed).reverse()));
 // sealedFor is the fake's sealed key under a passphrase: unlock opens only the matching pair.
 export const sealedFor = (passphrase: string) => toBase64(enc.encode('sealed-under:' + passphrase));
