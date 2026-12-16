@@ -72,6 +72,14 @@ const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device 
 // restore from a backup they may accept the restored copy (acceptRestoredCopy).
 export class FeedRolledBack extends Error { constructor(message: string, readonly canAccept: boolean) { super(message); } }
 
+// DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
+// held for the account (wipeLocal) and refuses every request after it on this page.
+// wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
+// session, sign-out or remount comes after, so nothing links or signs for them again.
+const wipedAccounts = new Set<string>();
+
+export class DeviceWiped extends Error { constructor() { super('This browser was removed from your account, so it cannot open encrypted files.'); } }
+
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
 
@@ -102,18 +110,44 @@ export class VaultSession {
 
   // request signs method, path and body with the device key and sends them without cookies.
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<Response> {
+    if (this.isWiped()) throw new DeviceWiped();
     const binary = ArrayBuffer.isView(body);
     const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
     const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => name.toLowerCase() === 'content-range'));
     const headers = this.b.call<Record<string, string>>('sign', { Origin: this.origin, Method: method, Path: path, Body: toBase64(bytes), Headers: signed });
     if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
-    return fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
+    const r = await fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
+    // A hosted browser revoked with a wipe forgets everything it holds before the caller sees the
+    // refusal. The keyring restores the key on a later approved link. Self-hosted keeps its key,
+    // which may be the only copy, and device_wipe_pending waits for the wipe to be confirmed.
+    if (r.status === 401 && this.keys) {
+      const v: unknown = await r.clone().json().catch(() => null);
+      if (record(v) && v.error === 'device_revoked' && v.wipe === true) { this.wipeLocal(); throw new DeviceWiped(); }
+    }
+    return r;
+  }
+
+  // wipeLocal forgets this account's device key, its envelope, any pending recovery, the pins,
+  // the verified marks, the newest membership and feed heads and every archived key (a wipe removes everything this
+  // browser holds for the account), and locks the WebAssembly (the open vault and tree).
+  isWiped(): boolean { return wipedAccounts.has(this.user); }
+  private wipeLocal() {
+    wipedAccounts.add(this.user);
+    this.lock();
+    const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user));
+    const prefixes = [headName(this.user, ''), feedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, '')];
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k !== null && (exact.includes(k) || prefixes.some(p => k.startsWith(p)))) localStorage.removeItem(k);
+    }
   }
   async api(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<unknown> { return response(await this.request(method, path, body, extra)); }
 
   // link makes this browser a vault device of the signed-in account through the PKCE approval
   // (approve posts /api/devices/approve, with step-up) and reports whether a key is enrolled.
   async link(approve: (request: Record<string, string>) => Promise<unknown>): Promise<'new' | 'existing'> {
+    // A wiped account never links again on this page: no approval, no device key in the WebAssembly.
+    if (this.isWiped()) throw new DeviceWiped();
     const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
     const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
     const state = crypto.randomUUID(), redirect = this.origin + '/';
@@ -737,7 +771,7 @@ export class VaultSession {
       const chunk = new Uint8Array(await sealed.slice(offset, end).arrayBuffer());
       let r: Response;
       try { r = await this.request('PUT', url, chunk, { 'Content-Range': `bytes ${offset}-${end - 1}/${sealed.size}` }); } catch (e) {
-        if (++failures > 3) throw e;
+        if (e instanceof DeviceWiped || ++failures > 3) throw e;
         await pause(1000 * 2 ** failures);
         const s = await this.api('GET', url).catch(() => null);
         if (record(s) && typeof s.received === 'number') offset = s.received;
@@ -786,7 +820,8 @@ export function vaultSession(user: string, config: VaultConfig, load: () => Prom
   return shared.session;
 }
 
-export function resetVaultSession() { shared = undefined; }
+// resetVaultSession is a page reload for tests: it also forgets which accounts were wiped.
+export function resetVaultSession() { shared = undefined; wipedAccounts.clear(); }
 
 // lockVaultSession locks this page's session at sign-out: the WebAssembly forgets the account,
 // device key and identity, so nothing signs or decrypts until the passphrase unlocks it again.

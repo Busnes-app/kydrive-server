@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { FeedRolledBack, PinChanged, VaultChanged, vaultSession } from './client';
+import { DeviceWiped, FeedRolledBack, PinChanged, VaultChanged, vaultSession } from './client';
 import type { Checked } from './client';
 import { sealLink, sharingStatus } from './links';
 import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
@@ -120,6 +120,16 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
     if (e instanceof FeedRolledBack) { setRolled(e); return; }
+    // Every confirmed hosted wipe lands here: VaultSession already forgot the key and the open vault,
+    // so the view drops everything it showed or was doing (files, folder path, uploads, dialogs).
+    if (e instanceof DeviceWiped) {
+      setItems([]); setFolders([]); setPeople([]); setWaiting([]);
+      setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
+      setNewFolder(null); setEdit(null); setSharing(null); setPin(null);
+      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setNotice('');
+      setPhase('loading'); setMessage(e.message);
+      return;
+    }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
   }, []);
 
@@ -278,7 +288,11 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
             if (left()) throw new VaultChanged();
             await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
-          } catch (err) { setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u)); }
+          } catch (err) {
+            // A wipe stops the whole batch: fail drops the queue and the vault.
+            if (err instanceof DeviceWiped) throw err;
+            setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u));
+          }
         };
         setUploads(us => [...us, { key, name, fraction: 0, done: false, error: '', run: work }]);
         await work();
@@ -391,7 +405,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <span title={u.name}>{u.name}</span>
         <progress max={1} value={u.fraction} aria-label={`Upload progress for ${u.name}`} />
         <span>{u.done ? 'Done' : u.error ? '' : `${Math.round(u.fraction * 100)}%`}</span>
-        {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => session && show(session))}>Retry</button></div>}
+        {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => session && show(session), fail)}>Retry</button></div>}
       </li>)}</ul></section>}
     {items.length > 0 ? <div className="drive-table"><table>
       <thead><tr><th>Name</th><th className="num">Size</th><th className="col-actions"><span className="sr-only">Actions</span></th></tr></thead>
@@ -436,7 +450,9 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {filesPanel}
   </> : stage;
 
-  return <section className="page drive-page">
+  // data-folder and data-uploads expose the open folder and the upload rows, which nothing shows
+  // outside the ready view, so a reset (a wipe) is checked directly.
+  return <section className="page drive-page" data-folder={parent || undefined} data-uploads={uploads.length || undefined}>
     <header className="ky-page-head drive-head">
       <div>
         <nav className="drive-crumbs" aria-label="Folder path">
@@ -489,7 +505,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
-    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)}
+    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={fail}
       seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
     {stepUpNode}
     {confirmNode}

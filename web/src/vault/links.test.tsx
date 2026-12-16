@@ -44,7 +44,7 @@ describe('PublicLinkDialog', () => {
     };
     for (const [reason, text] of Object.entries(said)) {
       fake.sharing = { allowed: false, reason, until: reason === 'closed' || reason === 'payment_required' ? undefined : 1800000000, warnings: [] };
-      render(<PublicLinkDialog name="a.txt" seal={sealed} onClose={() => {}} />);
+      render(<PublicLinkDialog name="a.txt" seal={sealed} onClose={() => {}} onWiped={() => {}} />);
       expect(await screen.findByText(text)).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Create link' })).toBeNull();
       cleanup();
@@ -54,7 +54,7 @@ describe('PublicLinkDialog', () => {
 
   it('offers 7 days and 100 downloads, keeps the limits in range and sends the chosen ones', async () => {
     const seal = vi.fn(sealed);
-    render(<PublicLinkDialog name="a.txt" seal={seal} onClose={() => {}} />);
+    render(<PublicLinkDialog name="a.txt" seal={seal} onClose={() => {}} onWiped={() => {}} />);
     const days = await screen.findByLabelText('Expires after (days)') as HTMLInputElement, downloads = screen.getByLabelText('Download limit') as HTMLInputElement;
     expect([days.value, downloads.value, days.max, downloads.max]).toEqual(['7', '100', '30', '100']);
     expect(screen.getByText(/Anyone with the link can download this file, without an account, until it expires/)).toBeTruthy();
@@ -80,7 +80,7 @@ describe('PublicLinkDialog', () => {
 
   it('asks the user to confirm it is them when the server wants a step-up', async () => {
     fake.stepUp = true;
-    render(<PublicLinkDialog name="a.txt" seal={sealed} onClose={() => {}} />);
+    render(<PublicLinkDialog name="a.txt" seal={sealed} onClose={() => {}} onWiped={() => {}} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Create link' }));
     const confirm = await screen.findByRole('dialog', { name: "Confirm it's you" });
     fireEvent.change(within(confirm).getByLabelText('Password'), { target: { value: 'pw' } });

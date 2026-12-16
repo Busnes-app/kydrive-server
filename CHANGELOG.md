@@ -13,6 +13,13 @@ Interface and behaviour changes, newest first.
   then, or until a device shows the witness agrees (`POST /api/vaults/{id}/feed/confirm`). Drive
   schema 52 adds the feed rows' links (filled for existing vaults) and the restore fence. Deploy the server and web bundle together; native clients need the
   same checks before they are protected (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`).
+- **Hosted web Drive wipes a browser revoked with a wipe.** On 401 `device_revoked` with `wipe:true`, a hosted
+  (keyring) browser forgets its vault device key, envelope, pending recovery, pins, verified marks, vault heads
+  and archived keys, locks the encryption module, stops any upload batch, resets the folder path and closes open dialogs
+  (the public-link dialog included), then says it was removed. The account stays wiped until the page
+  reloads: a remount or a sign-out and sign-in on the same page links nothing. It never relinks;
+  a later approved link restores the key from the keyring. `device_wipe_pending` and self-hosted browsers
+  keep their local state.
 - **Hosted web Drive links a stale browser again.** When the server no longer knows a hosted
   browser's linked device or revoked it without a wipe (401 `Invalid device credential`, `device_key_required`
   or `device_revoked` with `wipe:false`, for example after a rebuilt server, device expiry or sign-out), the

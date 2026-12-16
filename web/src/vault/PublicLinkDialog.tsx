@@ -6,6 +6,7 @@ import { Dialog } from '../components/Dialog';
 import { useStepUp } from '../components/StepUp';
 import { When } from '../components/When';
 import { HttpError } from '../pages/drive/client';
+import { DeviceWiped } from './client';
 import { DEFAULT_DAYS, MAX_DAYS, MAX_DOWNLOADS, createLink, linkURL, sharingStatus, uploadLink } from './links';
 import type { SharingStatus } from './links';
 
@@ -24,8 +25,9 @@ export function refusal(reason: string | undefined, until?: number): ReactNode {
 const whole = (v: number, max: number) => Number.isInteger(v) && v >= 1 && v <= max;
 
 // PublicLinkDialog makes a public link to one file: seal (decrypt the vault copy and encrypt
-// it to a fresh link key, in this browser) runs only after the user chooses the limits.
-export function PublicLinkDialog({ name, seal, onClose }: { name: string; seal: () => Promise<{ sealed: Blob; key: string }>; onClose: () => void }) {
+// it to a fresh link key, in this browser) runs only after the user chooses the limits. A wipe
+// while it works goes to onWiped (the drive's wipe handler, which closes this dialog).
+export function PublicLinkDialog({ name, seal, onClose, onWiped }: { name: string; seal: () => Promise<{ sealed: Blob; key: string }>; onClose: () => void; onWiped: (e: DeviceWiped) => void }) {
   const [status, setStatus] = useState<SharingStatus | null>(null);
   const [days, setDays] = useState(DEFAULT_DAYS);
   const [downloads, setDownloads] = useState(MAX_DOWNLOADS);
@@ -53,6 +55,7 @@ export function PublicLinkDialog({ name, seal, onClose }: { name: string; seal: 
       setUrl(linkURL(link.id, key));
       setPhase('done');
     } catch (e) {
+      if (e instanceof DeviceWiped) { onWiped(e); return; }
       setPhase('form');
       if (e instanceof HttpError && e.code === 'public_links_off') { void sharingStatus().then(setStatus, () => {}); return; }
       setError(e instanceof Error ? e.message : 'Could not make the link');
