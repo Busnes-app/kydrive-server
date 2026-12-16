@@ -332,7 +332,11 @@ Because every epoch is a separate log that starts at a fixed anchor, a witness t
 or replaced is brought back by forwarding KyDrive's receipts for each epoch; nothing has to
 be replayed across a restart's gap. Devices forward and check every epoch up to the current
 one, skipped epochs included (only their anchors exist), so a rebuilt witness still knows every
-epoch a restart passed, and a feed served without that restart fails `NextUnknown`.
+epoch a restart passed, and a feed served without that restart fails `NextUnknown`. This costs
+about three witness requests per epoch on each check. Epochs grow only through manager-signed
+restarts (a server cannot add one, nor skip epochs, without a manager's signature), at most 64
+per restart, and restarts follow restores, which are rare. So the walk is not cached; a cache
+of confirmed epochs is a possible later optimization.
 
 ### How a rollback is detected
 
@@ -416,12 +420,23 @@ needs no restart: the witness's head is on the feed.
 with `restored`. While it is set, KyDrive refuses every tree statement and version (409, "Vault
 files restored from a backup") even after the membership replay lifts `restored`. Without the
 fence, writes on the restored branch could pass the witness's sequence on a branch the witness
-refuses, and the restart rules could then no longer express the loss. Two things clear it: a
-manager's restart, or `POST /api/vaults/{id}/feed/confirm` from any member's device with a
-fresh witness checkpoint, issued after the reset, naming exactly the restored feed's head (the
-web vault posts it after its own check passes, when the feed page says `restored`). That is the
-case where nothing the witness saw was lost and no restart is needed. `GET .../feed` reports the
-fence as `restored`.
+refuses, and the restart rules could then no longer express the loss. The upload preflight and
+the tree route check the fence first, so no ciphertext is sealed and stored for a refused write.
+Two things clear it:
+
+- a manager's restart; or
+- `POST /api/vaults/{id}/feed/confirm` from a **manager's** device. It carries a fresh witness
+  checkpoint, issued after the reset, naming exactly the restored feed's head, from a witness not
+  restored with loss since the vault's state (`restored_ms` no newer than `witness_restored`, as
+  the membership replay requires). That is the case where nothing the witness saw was lost and no
+  restart is needed. It is manager-only because the server cannot see whether the witness knows a
+  later epoch; the manager's device checks that (`NextUnknown`) before confirming.
+
+`GET .../feed` reports both marks (`restored` for the feed, `membership_restored`). After its own
+check passes, a manager's web vault finishes a lossless restore by itself: an empty membership
+replay at the witness's head (refused when members changed after the backup, or answered as only
+staged), then the confirm. A non-manager's web vault changes nothing and shows that the workspace
+is read-only until a manager opens it.
 
 ### Coordinated restore and residuals
 

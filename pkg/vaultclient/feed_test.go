@@ -256,7 +256,17 @@ func TestCheckFeedRestartAfterRestore(t *testing.T) {
 	nothingLost := restart
 	nothingLost.Lost = restart.From
 	nothingLost = must(nothingLost.Sign(v.mgr.signing))
-	for name, bad := range map[string]vault.FeedRestart{"editor": edRestart, "stale from": stale, "same epoch": sameEpoch, "nothing lost": nothingLost} {
+	// At most 64 epochs ahead: the signer refuses 65, and a device refuses a restart that does.
+	if _, err := v.mgr.SignFeedRestart(mgrTree, lost, nil, 65); err == nil {
+		t.Fatal("signed a restart 65 epochs ahead")
+	}
+	if _, err := v.mgr.SignFeedRestart(mgrTree, lost, nil, 64); err != nil {
+		t.Fatalf("a restart 64 epochs ahead: %v", err)
+	}
+	tooFar := restart
+	tooFar.Epoch = 65
+	tooFar = must(tooFar.Sign(v.mgr.signing))
+	for name, bad := range map[string]vault.FeedRestart{"editor": edRestart, "stale from": stale, "same epoch": sameEpoch, "nothing lost": nothingLost, "too far": tooFar} {
 		if _, err := v.verify(withEntry(restored, vault.FeedEntry{Restart: &bad})); err == nil {
 			t.Fatalf("%s restart accepted", name)
 		}

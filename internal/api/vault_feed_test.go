@@ -3,6 +3,7 @@ package api_test
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -59,8 +60,11 @@ func (v *uploadVault) forwardFeed(d *signer, epoch int64) vault.Checkpoint {
 }
 
 type fencedFeedPage struct {
-	Restored bool `json:"restored"`
+	Restored   bool `json:"restored"`
+	Membership bool `json:"membership_restored"`
 }
+
+func (v *uploadVault) feedState(d *signer) fencedFeedPage { return v.feedPage(d) }
 
 func (v *uploadVault) feedPage(d *signer) fencedFeedPage {
 	v.t.Helper()
@@ -147,17 +151,20 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 		t.Fatalf("forwarding the restored feed moved the witness: %+v", cp.Head)
 	}
 
-	restart := func(user string, from, lostHead vault.Head) vault.FeedRestart {
+	restartAt := func(user string, from, lostHead vault.Head, epoch int64) vault.FeedRestart {
 		key := v.mgrKey
 		if user != "usr_upmgr" {
 			key = v.edKey
 		}
 		r, err := vault.FeedRestart{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: v.head.Vault,
-			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: 1}.Sign(key)
+			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: epoch}.Sign(key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r
+	}
+	restart := func(user string, from, lostHead vault.Head) vault.FeedRestart {
+		return restartAt(user, from, lostHead, 1)
 	}
 	post := func(d *signer, r vault.FeedRestart, feed vault.Checkpoint, want int) {
 		t.Helper()
@@ -179,14 +186,18 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 		t.Fatal("the feed does not say it is fenced")
 	}
 	// Nor does a checkpoint of the witness's head, which is not the restored feed's, lift it.
-	v.call(v.ed, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": lost}), 409)
+	v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": lost}), 409)
+	if page := v.feedState(v.ed); !page.Restored || page.Membership {
+		t.Fatalf("feed state after the membership replay: %+v", page)
+	}
 	post(v.ed, restart("usr_upzed", head, lost.Head), lost, 403) // an editor
 	stale := head
 	stale.Sequence--
 	post(v.mgrA, restart("usr_upmgr", stale, lost.Head), lost, 409) // From is not the feed's head
 	forged := lost.Head
 	forged.Hash = vault.Digest([]byte("other"))
-	post(v.mgrA, restart("usr_upmgr", head, forged), lost, 409) // Lost is not the witness's head
+	post(v.mgrA, restart("usr_upmgr", head, forged), lost, 409)          // Lost is not the witness's head
+	post(v.mgrA, restartAt("usr_upmgr", head, lost.Head, 65), lost, 409) // past the 64-epoch skip limit
 	post(v.mgrB, restart("usr_upmgr", head, lost.Head), lost, 204)
 	if page := v.feedPage(v.ed); page.Restored {
 		t.Fatal("the restart left the feed fenced")
@@ -233,13 +244,13 @@ func TestVaultFeedConfirmAfterLosslessRestore(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	confirm := func(cp vault.Checkpoint, want int) {
 		t.Helper()
-		v.call(v.ed, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": cp}), want)
+		v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": cp}), want)
 	}
-	// A version is refused at completion while the feed is fenced.
+	// A version is refused when its upload starts, before any byte is sent, while the feed is
+	// fenced; so is a tree statement.
 	body := v.seal([]byte("two"))
-	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, f, 2, vault.Digest(body), int64(len(body))), 201)
-	v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
-	v.complete(v.mgrA, u.ID, 409)
+	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, f, 2, vault.Digest(body), int64(len(body))), 409)
+	v.create(vault.FolderItem, uuid.NewString(), "", "fenced", 409)
 	confirm(stale, 409) // issued before the reset
 	head, _ := v.feedHead(v.ed)
 	wrong := v.forwardFeed(v.ed, 0)
@@ -249,9 +260,23 @@ func TestVaultFeedConfirmAfterLosslessRestore(t *testing.T) {
 	if fresh.Head != head {
 		t.Fatalf("witness %+v, feed %+v", fresh.Head, head)
 	}
+	// Only a manager confirms: the server cannot see whether the witness knows a later epoch.
+	v.call(v.ed, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": fresh}), 403)
+	// A witness restored with loss since the vault's state cannot vouch that nothing was lost:
+	// a replacement witness with the same keys, stamped restored, fed every receipt.
+	stamped := v.witness
+	v.witness = must(vault.InitializeRestoredWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), v.witnessKey, v.publisher.Public()))
+	t.Cleanup(func() { v.witness.Close() })
+	restoredCP := v.forwardFeed(v.ed, 0)
+	if restoredCP.RestoredMS == 0 || restoredCP.Head != head {
+		t.Fatalf("restored witness checkpoint %+v", restoredCP)
+	}
+	confirm(restoredCP, 409)
+	v.witness = stamped
 	confirm(fresh, 204)
 	confirm(fresh, 204) // a clear fence stays clear
-	v.complete(v.mgrA, u.ID, 204)
+	confirm(wrong, 409) // and the checkpoint is still checked
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 2, body)
 	if next, _ := v.feedHead(v.ed); next.Sequence != head.Sequence+1 {
 		t.Fatalf("the version did not extend the feed: %+v", next)
 	}

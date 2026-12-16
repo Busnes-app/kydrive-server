@@ -39,6 +39,8 @@ type uploadVault struct {
 	st                store.Store
 	cfg               *config.Config
 	witness           *vault.Witness
+	witnessKey        *hybridsig.PrivateKey // to start a replacement witness with the same keys
+	publisher         *hybridsig.PrivateKey
 	mgrA, mgrB, ed    *signer
 	mgrKey, edKey     *hybridsig.PrivateKey
 	mgrAge, edAge     *age.HybridIdentity
@@ -56,6 +58,7 @@ func newUploadVault(t *testing.T) *uploadVault {
 	v := &uploadVault{t: t, st: st, cfg: cfg}
 	var err error
 	publisher, witnessKey := mustHybrid(t), mustHybrid(t)
+	v.publisher, v.witnessKey = publisher, witnessKey
 	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public()); err != nil {
 		t.Fatal(err)
 	}

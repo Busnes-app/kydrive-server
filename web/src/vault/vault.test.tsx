@@ -359,6 +359,39 @@ describe('vault client', () => {
     expect(fake.confirms).toHaveLength(1); // nothing to lift
   });
 
+  it('finishes a lossless restore as a manager: replays the unchanged members, then confirms the files', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.restored.add(vault); fake.feedFenced.add(vault); // the restore reset, nothing lost
+    await s.loadTree();
+    expect(fake.replays).toEqual([expect.objectContaining({ records: [], keys: [] })]);
+    expect(fake.confirms).toHaveLength(1);
+    expect(fake.restored.has(vault) || fake.feedFenced.has(vault)).toBe(false);
+    expect(s.restoreNotice()).toBe('');
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {}); // writable again
+  });
+
+  it('refuses to finish a restore whose member replay is only staged', async () => {
+    const { s, vault } = await readyVault();
+    fake.restored.add(vault); fake.feedFenced.add(vault);
+    fake.replayStaged = true;
+    await expect(s.loadTree()).rejects.toThrow('members changed after the backup');
+    expect(fake.confirms).toHaveLength(0);
+  });
+
+  it('tells a non-manager that a manager must finish the restore, and changes nothing', async () => {
+    const { s, vault } = await readyVault();
+    const recs = fake.records.get(vault)!;
+    recs[recs.length - 1].state.members = recs[recs.length - 1].state.members.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    fake.restored.add(vault); fake.feedFenced.add(vault);
+    await s.loadTree();
+    expect(s.restoreNotice()).toContain('until a manager of the workspace opens it');
+    expect(fake.replays).toHaveLength(0);
+    expect(fake.confirms).toHaveLength(0);
+    expect(s.list('')).toEqual([]); // still readable
+  });
+
   it('passes on a check error that is not a rollback', async () => {
     const { s } = await readyVault();
     const call = fake.bridge.call;

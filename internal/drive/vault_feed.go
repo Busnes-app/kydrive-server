@@ -166,6 +166,20 @@ func vaultFeedHead(ctx context.Context, q queryer, org, id string) (vault.Head, 
 	return vault.Head{Log: vault.FeedLog(log, epoch), Sequence: sequence, Hash: link.Hash()}, epoch, log, nil
 }
 
+// vaultFeedOpen refuses a feed write while the restore reset's fence holds. appendVaultFeed is
+// the choke point; the upload preflight and ApplyVaultOp also call it first, so no work is
+// done for a write that would be refused.
+func vaultFeedOpen(ctx context.Context, q queryer, org, id string) error {
+	var fenced int64
+	if err := q.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&fenced); err != nil {
+		return err
+	}
+	if fenced != 0 {
+		return vault.ErrFeedRestored
+	}
+	return nil
+}
+
 // appendVaultFeed adds one tree statement ("op"), version manifest ("version") or restart
 // ("restart") to the feed, linked after the feed log's head. The feed_sequence update orders
 // concurrent appends to one vault.
@@ -185,12 +199,8 @@ func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string
 	// After a restore reset, nothing but a restart extends the restored feed until its recovery
 	// completes: a write on it could pass the witness's head on a branch the witness refuses.
 	if kind != "restart" {
-		var fenced int64
-		if err := tx.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&fenced); err != nil {
+		if err := vaultFeedOpen(ctx, tx, org, id); err != nil {
 			return err
-		}
-		if fenced != 0 {
-			return vault.ErrFeedRestored
 		}
 	}
 	link, epoch := vault.FeedLink(log, epoch, head, e)
@@ -298,24 +308,34 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 	})
 }
 
-// ConfirmVaultFeed lifts a restored vault's feed fence when a member's device shows the witness
+// ConfirmVaultFeed lifts a restored vault's feed fence when a manager's device shows the witness
 // agrees with the restored feed: a fresh checkpoint, issued after the restore reset, naming
-// exactly the feed's head. Nothing was lost, so no restart is needed. A clear fence stays clear.
+// exactly the feed's head, from a witness not restored with loss since the vault's state
+// (Checkpoint.RestoredMS no newer than witness_restored, as ReplayVault requires). Nothing was
+// lost, so no restart is needed. The checkpoint is checked whether or not the fence holds.
+// A manager is required: the server cannot see whether the witness knows a later epoch, which
+// the manager's device checks (vaultclient FeedCheck.NextUnknown) before confirming.
 func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
 		if err != nil {
 			return err
 		}
-		var fenced int64
-		if err := tx.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced); err != nil || fenced == 0 {
+		var fenced, witnessRestored int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,witness_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &witnessRestored); err != nil {
 			return err
 		}
 		head, _, _, err := vaultFeedHead(ctx, tx, record.Org, id)
 		if err != nil {
 			return err
 		}
-		if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil || cp.IssuedMS <= fenced {
+		if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil || cp.RestoredMS > witnessRestored {
+			return vault.ErrConflict
+		}
+		if fenced == 0 {
+			return nil
+		}
+		if cp.IssuedMS <= fenced {
 			return vault.ErrConflict
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=? AND feed_restored=?`, record.Org, id, fenced); err != nil {

@@ -74,6 +74,7 @@ var domainRefusals = [...]error{
 	vault.ErrConflict,
 	vault.ErrMissing,
 	vault.ErrRestored,
+	vault.ErrFeedRestored,
 }
 
 // HasDomainRefusal reports whether err carries a recognized drive or vault refusal.

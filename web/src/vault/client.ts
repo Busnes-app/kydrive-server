@@ -61,6 +61,8 @@ export class VaultChanged extends Error { constructor() { super('You switched wo
 
 // The adapter's feed refusals (pkg/vaultclient ErrFeedRolledBack, ErrFeedBehind), by their start.
 const ROLLED_BACK = 'This workspace\'s files are older', BEHIND = 'The workspace\'s files changed on the witness';
+const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup. A device that saw those changes must replay them before the restore can be finished. Tell your administrator.';
+const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 // MAX_EPOCH_SKIP is how far past the feed's epoch a restart may start (pkg/vaultclient maxEpochSkip).
 const MAX_EPOCH_SKIP = 64;
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
@@ -83,8 +85,10 @@ export class VaultSession {
   private unlocked = false;
   private active?: { vault: string; checkpoint: Checkpoint; state: State };
   private cursor = 0;
-  // fenced: the server's feed is fenced after a restore (GET .../feed restored) until confirmed.
-  private fenced = false;
+  // restore: what the server still holds back after a restore from a backup (GET .../feed): the
+  // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
+  private pending = { feed: false, membership: false };
+  private notice = '';
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -541,7 +545,7 @@ export class VaultSession {
     for (;;) {
       const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${this.cursor}`);
       if (!record(page) || !Array.isArray(page.entries)) throw invalid();
-      this.fenced = page.restored === true;
+      this.pending = { feed: page.restored === true, membership: page.membership_restored === true };
       if (!page.entries.length) break;
       const r = this.b.call<{ cursor?: number }>('treeVerify', { Entries: page.entries });
       this.cursor = typeof r?.cursor === 'number' ? r.cursor : Number(page.next);
@@ -596,12 +600,37 @@ export class VaultSession {
         throw new FeedRolledBack(message.startsWith(BEHIND) ? ROLLED_BACK_MESSAGE : message, this.role() === 'manager' && (behind || next.status !== 404 || witnessRestored));
       }
       localStorage.setItem(feedName(this.user, vault), JSON.stringify(confirmed));
-      // After a restore that lost nothing the witness saw, the server keeps the feed fenced until a
-      // device shows the witness agrees with it: this check just did.
-      if (this.fenced) { await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: last }); this.fenced = false; }
+      await this.finishRestore(last);
       return;
     }
   }
+
+  // finishRestore lifts what a restore that lost nothing the witness saw still holds back, once
+  // this browser's check passed: the membership mark by an empty replay at the witness's head
+  // (refused if members changed since the backup), then the feed fence with the checkpoint that
+  // check used. Only a manager may; anyone else sees that the workspace is read-only until one does.
+  private async finishRestore(feedCheckpoint: Checkpoint) {
+    this.notice = '';
+    if (!this.pending.feed && !this.pending.membership) return;
+    if (this.role() !== 'manager') { this.notice = RESTORE_PENDING; return; }
+    const { vault } = this.need();
+    if (this.pending.membership) await this.replayUnchanged(await this.fresh());
+    if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
+    this.pending = { feed: false, membership: false };
+  }
+
+  // replayUnchanged clears a restored vault's membership mark with an empty replay at the witness's
+  // head; the server takes it only when the members did not change after the backup.
+  private async replayUnchanged(membership: Checkpoint) {
+    const { vault } = this.need();
+    const replay = await this.request('POST', `/api/vaults/${vault}/replay`, { records: [], keys: [], checkpoint: membership });
+    const replayed: unknown = replay.ok ? await replay.json().catch(() => null) : null;
+    if (!record(replayed) || replayed.restored !== false) throw new Error(MEMBERS_CHANGED);
+    this.pending.membership = false;
+  }
+
+  // restoreNotice is shown above the files while a restore waits for a manager ('' when none).
+  restoreNotice(): string { return this.notice; }
 
   private treeFeed() {
     const feed = this.b.call<{ head: Head; logs: string[]; epoch: number; epochs: number[] }>('treeFeed');
@@ -628,15 +657,8 @@ export class VaultSession {
     }
     if (!epoch) throw new Error(`The witness holds the next ${MAX_EPOCH_SKIP} restore epochs of this workspace, so this copy cannot be accepted here. Tell your administrator.`);
     const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault), Epoch: epoch });
-    const post = () => this.request('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
-    let r = await post();
-    if (r.status === 409 && String((await r.clone().json().catch(() => null) as { error?: unknown } | null)?.error ?? '').startsWith('Vault restored from a backup')) {
-      const replay = await this.request('POST', `/api/vaults/${vault}/replay`, { records: [], keys: [], checkpoint: membership });
-      const replayed: unknown = replay.ok ? await replay.json().catch(() => null) : null;
-      if (!record(replayed) || replayed.restored !== false) throw new Error('This workspace\'s members changed after the backup. A device that saw those changes must replay them before the restored copy can be accepted. Tell your administrator.');
-      r = await post();
-    }
-    await response(r);
+    if (this.pending.membership) await this.replayUnchanged(membership);
+    await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
     await this.sync();
   }
 

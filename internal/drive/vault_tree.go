@@ -144,6 +144,9 @@ func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion,
 		if err := d.Verify(signer); err != nil {
 			return err
 		}
+		if err := vaultFeedOpen(ctx, tx, d.Org, d.Vault); err != nil {
+			return err
+		}
 		// Editors trash and restore; only a manager destroys (root AGENTS.md: "explicit manager purge").
 		if d.Action == vault.Purge {
 			if _, _, err := vaultAccess(ctx, tx, user, d.Vault, roleRank[vault.Manager]); err != nil {
@@ -278,23 +281,31 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 	return nil, vault.ErrConflict
 }
 
+// VaultRestore is a vault's state after a restore reset: Feed while its feed is fenced,
+// Membership until its membership replay.
+type VaultRestore struct {
+	Feed       bool `json:"feed"`
+	Membership bool `json:"membership"`
+}
+
 // VaultFeed returns up to limit feed entries after the cursor, the tree head, whether more
-// follow and whether the feed is fenced after a restore (ConfirmVaultFeed). The feed is never pruned, so a new device verifies the whole tree from entry 1.
-func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more, restored bool, err error) {
+// follow and the restore state: the feed fenced (ConfirmVaultFeed, RestartVaultFeed) and the
+// membership awaiting its replay (ReplayVault). The feed is never pruned, so a new device verifies the whole tree from entry 1.
+func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more bool, state VaultRestore, err error) {
 	if after < 0 || limit < 1 {
-		return nil, head, false, false, ErrInvalid
+		return nil, head, false, state, ErrInvalid
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		entries, head, more, restored = []vault.FeedEntry{}, vault.TreeHead{}, false, false
+		entries, head, more, state = []vault.FeedEntry{}, vault.TreeHead{}, false, VaultRestore{}
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
 			return err
 		}
-		var fenced int64
-		if err := tx.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced); err != nil {
+		var fenced, restored int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &restored); err != nil {
 			return err
 		}
-		restored = fenced != 0
+		state = VaultRestore{Feed: fenced != 0, Membership: restored != 0}
 		if head, _, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
 			return err
 		}
@@ -322,7 +333,7 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 		}
 		return rows.Err()
 	})
-	return entries, head, more, restored, err
+	return entries, head, more, state, err
 }
 
 // VaultTree pages a vault's placed, unpurged items by ID after afterID. head and feed are the

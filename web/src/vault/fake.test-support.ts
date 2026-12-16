@@ -71,6 +71,8 @@ export class FakeVault {
   feedFenced = new Set<string>();
   confirms: unknown[] = [];
   refuseReplay = false;
+  // replayStaged answers a replay as staged (restored: true), as for records the server still lacks.
+  replayStaged = false;
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
   // Public links: the fake keeps each link's name by key (the real one seals it inside).
   linkNames = new Map<string, string>();
@@ -314,17 +316,19 @@ export class FakeVault {
       if (rest === 'replay') {
         this.replays.push(text());
         if (this.refuseReplay) return json({ error: 'Vault state changed' }, 409);
+        if (this.replayStaged) return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: true });
         this.restored.delete(vault);
         return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: false });
       }
       if (rest === 'feed/confirm') {
         const cp = (text() as { checkpoint: { head: { log: string; sequence: number } } }).checkpoint;
         this.confirms.push(cp);
+        if (this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
         if (cp.head.log !== 'feed-' + vault || cp.head.sequence !== (this.feed.get(vault) ?? []).length + 1) return json({ error: 'Vault state changed' }, 409);
         this.feedFenced.delete(vault);
         return json(null, 204);
       }
-      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault) }); }
+      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault) }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }
       if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {

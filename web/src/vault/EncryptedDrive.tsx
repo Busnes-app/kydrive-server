@@ -76,6 +76,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [message, setMessage] = useState('');
   const [pin, setPin] = useState<PinChanged | null>(null);
   const [rolled, setRolled] = useState<FeedRolledBack | null>(null);
+  const [notice, setNotice] = useState('');
   const [lockedBy, setLockedBy] = useState<KeyringErrorCode | null>(null);
   const [busy, setBusy] = useState(false);
   const [passphrase, setPassphrase] = useState('');
@@ -150,12 +151,13 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     if (shown.current.vault !== vault) return;
     setWaiting(left); setParent(''); setPath([]); setTrash(false);
     show(s, '', false);
+    setNotice(s.restoreNotice());
     setPhase('ready');
   }, [workspace.kind, onBound, onPlaintext, show]);
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setNotice(''); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -454,6 +456,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     </header>
     <p className="alert alert-warn" role="note" style={{ marginBottom: '1rem' }}>{NOTICE}</p>
     {message && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
+    {notice && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{notice}</p>}
     {settings ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>
       <Tabs.List className="tabs" aria-label="Workspace views">
         <Tabs.Tab value="files" className="tab">Files</Tabs.Tab>

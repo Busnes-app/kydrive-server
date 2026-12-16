@@ -319,7 +319,8 @@ func TestRestoreResetMarksVaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	var open int
-	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM drive_vaults WHERE restored=0`).Scan(&open); err != nil || open != 0 {
+	// Both marks: the membership's (ReplayVault) and the feed's fence (ConfirmVaultFeed).
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM drive_vaults WHERE restored=0 OR feed_restored=0`).Scan(&open); err != nil || open != 0 {
 		t.Fatalf("%d vaults left writable after a restore: %v", open, err)
 	}
 }
