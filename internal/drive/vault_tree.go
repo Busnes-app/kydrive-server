@@ -278,18 +278,23 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 	return nil, vault.ErrConflict
 }
 
-// VaultFeed returns up to limit feed entries after the cursor, the tree head and whether more
-// follow. The feed is never pruned, so a new device verifies the whole tree from entry 1.
-func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more bool, err error) {
+// VaultFeed returns up to limit feed entries after the cursor, the tree head, whether more
+// follow and whether the feed is fenced after a restore (ConfirmVaultFeed). The feed is never pruned, so a new device verifies the whole tree from entry 1.
+func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more, restored bool, err error) {
 	if after < 0 || limit < 1 {
-		return nil, head, false, ErrInvalid
+		return nil, head, false, false, ErrInvalid
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		entries, head, more = []vault.FeedEntry{}, vault.TreeHead{}, false
+		entries, head, more, restored = []vault.FeedEntry{}, vault.TreeHead{}, false, false
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
 			return err
 		}
+		var fenced int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced); err != nil {
+			return err
+		}
+		restored = fenced != 0
 		if head, _, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
 			return err
 		}
@@ -317,7 +322,7 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 		}
 		return rows.Err()
 	})
-	return entries, head, more, err
+	return entries, head, more, restored, err
 }
 
 // VaultTree pages a vault's placed, unpurged items by ID after afterID. head and feed are the

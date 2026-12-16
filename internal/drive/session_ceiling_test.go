@@ -192,6 +192,7 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		// Schema 52 (the feed log) goes too, so the reopen applies 50 to 52.
 		`ALTER TABLE drive_vault_feed DROP COLUMN epoch, DROP COLUMN link_sequence, DROP COLUMN link_previous`,
+		`ALTER TABLE drive_vaults DROP COLUMN feed_restored`,
 		`ALTER TABLE drive_vault_feed DROP CONSTRAINT drive_vault_feed_kind_check, ADD CONSTRAINT drive_vault_feed_kind_check CHECK(kind IN ('op','version'))`,
 		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {

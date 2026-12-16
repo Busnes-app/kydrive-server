@@ -67,6 +67,9 @@ export class FakeVault {
   // restored: vaults the restore reset marked; a restart is refused until a replay clears it.
   restored = new Set<string>();
   replays: unknown[] = [];
+  // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
+  feedFenced = new Set<string>();
+  confirms: unknown[] = [];
   refuseReplay = false;
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
   // Public links: the fake keeps each link's name by key (the real one seals it inside).
@@ -150,7 +153,9 @@ export class FakeVault {
       // The feed log's head: link 1 is each epoch's anchor, a restart its link 2.
       case 'treeFeed': {
         const v = this.active!.vault, at = this.cursor - this.epochStart + 1;
-        return { head: { log: feedLog(v, this.epoch), sequence: at, hash: 'f' + at }, logs: [...this.epochs, this.epoch + 1].map(e => feedLog(v, e)), epoch: this.epoch, epochs: [...this.epochs] };
+        // Every epoch up to the current one, skipped ones included, as the adapter lists them.
+        const epochs = Array.from({ length: this.epoch + 1 }, (_, e) => e);
+        return { head: { log: feedLog(v, this.epoch), sequence: at, hash: 'f' + at }, logs: [...epochs, this.epoch + 1].map(e => feedLog(v, e)), epoch: this.epoch, epochs };
       }
       case 'treeFeedLog': return feedLog(this.active!.vault, Number(input.Epoch));
       case 'treeCheckFeed': {
@@ -158,7 +163,7 @@ export class FakeVault {
         const at = this.cursor - this.epochStart + 1, log = feedLog(v, this.epoch);
         this.feedChecks.push({ pin, first: input.FirstOpen, next: input.NextUnknown });
         if (!pin && input.FirstOpen !== true) throw new Error('Pass the feed head this device saw last, or FirstOpen');
-        if (cps.length !== this.epochs.length || cps.some((cp, i) => cp.head.log !== feedLog(v, this.epochs[i]))) throw new Error('Ask the witness about every epoch of the feed');
+        if (cps.length !== this.epoch + 1 || cps.some((cp, i) => cp.head.log !== feedLog(v, i))) throw new Error('Ask the witness about every epoch of the feed');
         // A pin in an earlier epoch is one a restart acknowledged (the adapter checks Lost exactly).
         const pinHeld = !pin || (pin.log === log ? pin.sequence <= at : this.epochs.length > 1);
         if (cps.at(-1)!.head.sequence > at) throw new Error('The workspace\'s files changed on the witness after they were read');
@@ -286,9 +291,10 @@ export class FakeVault {
       if (rest === 'feed/receipts') {
         // Each epoch's links: its anchor, then its entries (a restart is the next epoch's link 2).
         const epoch = Number(new URL(url, 'http://x').searchParams.get('epoch') ?? 0), log = feedLog(vault, epoch);
+        // A skipped epoch (at or below the feed's) has its anchor only.
         let current = 0, length = epoch === 0 ? 1 : 0;
         for (const e of this.feed.get(vault) ?? []) {
-          if (e.restart) { current = e.restart.epoch; if (current === epoch) length = 1; }
+          if (e.restart) { if (epoch > current && epoch < e.restart.epoch) length = 1; current = e.restart.epoch; if (current === epoch) length = 1; }
           if (current === epoch) length++;
         }
         if (!length) return json({ error: 'Not found' }, 404);
@@ -302,6 +308,7 @@ export class FakeVault {
         const body = text() as { restart: { epoch: number } }, list = this.feed.get(vault) ?? [];
         this.restarts.push(body);
         this.feed.set(vault, [...list, { seq: list.length + 1, restart: body.restart }]);
+        this.feedFenced.delete(vault);
         return json(null, 204);
       }
       if (rest === 'replay') {
@@ -310,7 +317,14 @@ export class FakeVault {
         this.restored.delete(vault);
         return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: false });
       }
-      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false }); }
+      if (rest === 'feed/confirm') {
+        const cp = (text() as { checkpoint: { head: { log: string; sequence: number } } }).checkpoint;
+        this.confirms.push(cp);
+        if (cp.head.log !== 'feed-' + vault || cp.head.sequence !== (this.feed.get(vault) ?? []).length + 1) return json({ error: 'Vault state changed' }, 409);
+        this.feedFenced.delete(vault);
+        return json(null, 204);
+      }
+      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault) }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }
       if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {

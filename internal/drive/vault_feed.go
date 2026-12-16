@@ -22,8 +22,9 @@ const maxFeedEpochSkip = 64
 // vaultFeedLinkVersion is the schema version whose transaction fills existing rows' links.
 const vaultFeedLinkVersion = 52
 
-// vaultFeedLinkSchema is drive schema 52: feed rows keep their link, and a manager's restart
-// is a feed entry kind.
+// vaultFeedLinkSchema is drive schema 52: feed rows keep their link, a manager's restart is a
+// feed entry kind, and drive_vaults.feed_restored fences feed writes after a restore reset (the
+// reset's time in Unix milliseconds, 0 when clear) until ConfirmVaultFeed or RestartVaultFeed.
 func vaultFeedLinkSchema(d dialect) string {
 	if d.pg {
 		return `
@@ -32,6 +33,7 @@ ALTER TABLE drive_vault_feed ADD CONSTRAINT drive_vault_feed_kind_check CHECK(ki
 ALTER TABLE drive_vault_feed ADD COLUMN epoch BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_vault_feed ADD COLUMN link_sequence BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_vault_feed ADD COLUMN link_previous TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_vaults ADD COLUMN feed_restored BIGINT NOT NULL DEFAULT 0;
 `
 	}
 	return `
@@ -45,6 +47,7 @@ CREATE TABLE drive_vault_feed_linked (
 INSERT INTO drive_vault_feed_linked(org_id,vault_id,seq,body,kind) SELECT org_id,vault_id,seq,body,kind FROM drive_vault_feed;
 DROP TABLE drive_vault_feed;
 ALTER TABLE drive_vault_feed_linked RENAME TO drive_vault_feed;
+ALTER TABLE drive_vaults ADD COLUMN feed_restored BIGINT NOT NULL DEFAULT 0;
 `
 }
 
@@ -179,6 +182,17 @@ func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string
 	if err != nil {
 		return err
 	}
+	// After a restore reset, nothing but a restart extends the restored feed until its recovery
+	// completes: a write on it could pass the witness's head on a branch the witness refuses.
+	if kind != "restart" {
+		var fenced int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&fenced); err != nil {
+			return err
+		}
+		if fenced != 0 {
+			return vault.ErrFeedRestored
+		}
+	}
 	link, epoch := vault.FeedLink(log, epoch, head, e)
 	_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
 		org, id, seq, body, kind, epoch, link.Sequence, link.Previous)
@@ -277,6 +291,36 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, "restart", string(body)); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=?`, r.Org, r.Vault); err != nil {
+			return err
+		}
 		return event(WithOrg(ctx, r.Org), tx, user, "vault.feed_restart", r.Vault)
+	})
+}
+
+// ConfirmVaultFeed lifts a restored vault's feed fence when a member's device shows the witness
+// agrees with the restored feed: a fresh checkpoint, issued after the restore reset, naming
+// exactly the feed's head. Nothing was lost, so no restart is needed. A clear fence stays clear.
+func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		if err != nil {
+			return err
+		}
+		var fenced int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced); err != nil || fenced == 0 {
+			return err
+		}
+		head, _, _, err := vaultFeedHead(ctx, tx, record.Org, id)
+		if err != nil {
+			return err
+		}
+		if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil || cp.IssuedMS <= fenced {
+			return vault.ErrConflict
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=? AND feed_restored=?`, record.Org, id, fenced); err != nil {
+			return err
+		}
+		return event(WithOrg(ctx, record.Org), tx, user, "vault.feed_confirmed", id)
 	})
 }

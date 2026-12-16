@@ -292,6 +292,10 @@ describe('vault client', () => {
     await s.acceptRestoredCopy();
     expect(fake.restarts.at(-1)).toMatchObject({ restart: { epoch: 2 } }); // epoch 1 is the witness's already
     expect(s.list('')).toEqual([]);
+    // A rebuilt witness learns the skipped epoch again from this browser's forwarding.
+    fake.checkpoints.clear();
+    await s.loadTree();
+    expect(fake.checkpoints.get(`feed-${vault}-1`)?.head.sequence).toBe(1);
   });
 
   it('accepts the restored copy when the witness was restored too, covering what this browser saw', async () => {
@@ -342,6 +346,17 @@ describe('vault client', () => {
     fake.checkpoints.delete(`feed-${vault}-64`); // the last one free: accepted into it
     await s.acceptRestoredCopy();
     expect(fake.restarts.at(-1)).toMatchObject({ restart: { epoch: 64 } });
+  });
+
+  it('lifts the server\'s restore fence once the witness agrees with the restored files', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.feedFenced.add(vault); // a restore that lost nothing the witness saw
+    await s.loadTree();
+    expect(fake.confirms).toEqual([expect.objectContaining({ head: expect.objectContaining({ log: 'feed-' + vault, sequence: 2 }) })]);
+    expect(fake.feedFenced.has(vault)).toBe(false);
+    await s.loadTree();
+    expect(fake.confirms).toHaveLength(1); // nothing to lift
   });
 
   it('passes on a check error that is not a rollback', async () => {

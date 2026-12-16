@@ -58,6 +58,19 @@ func (v *uploadVault) forwardFeed(d *signer, epoch int64) vault.Checkpoint {
 	return cp
 }
 
+type fencedFeedPage struct {
+	Restored bool `json:"restored"`
+}
+
+func (v *uploadVault) feedPage(d *signer) fencedFeedPage {
+	v.t.Helper()
+	var page fencedFeedPage
+	if err := json.Unmarshal(v.call(d, "GET", "/api/vaults/"+v.head.Vault+"/feed", nil, 200).Body.Bytes(), &page); err != nil {
+		v.t.Fatal(err)
+	}
+	return page
+}
+
 // feedHead computes the feed log's head from the served feed, as a client does.
 func (v *uploadVault) feedHead(d *signer) (vault.Head, int64) {
 	v.t.Helper()
@@ -123,7 +136,8 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	if err := db.QueryRowContext(t.Context(), `SELECT feed_sequence,tree_sequence,tree_hash FROM backup_drive_vaults`).Scan(&feedSeq, &treeSeq, &treeHash); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE drive_vaults SET feed_sequence=?,tree_sequence=?,tree_hash=?,restored=? WHERE id=?`, feedSeq, treeSeq, treeHash, time.Now().Add(-time.Second).UnixMilli(), v.head.Vault)
+	resetAt := time.Now().Add(-time.Second).UnixMilli()
+	exec(`UPDATE drive_vaults SET feed_sequence=?,tree_sequence=?,tree_hash=?,restored=?,feed_restored=? WHERE id=?`, feedSeq, treeSeq, treeHash, resetAt, resetAt, v.head.Vault)
 	v.tree = backupTree
 	head, _ := v.feedHead(v.ed)
 	if head != restoredHead || head.Sequence >= lost.Head.Sequence {
@@ -158,6 +172,14 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/replay", vaultJSON(vault.Replay{Checkpoint: fresh}), 200)
 	v.cp = fresh
 	lost = v.forwardFeed(v.ed, 0)
+	// The membership is writable again, but the feed stays fenced: an editor's statement would
+	// extend the restored branch past what the witness holds.
+	v.post(v.ed, v.op("usr_upzed", v.edKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()), 409)
+	if page := v.feedPage(v.ed); !page.Restored {
+		t.Fatal("the feed does not say it is fenced")
+	}
+	// Nor does a checkpoint of the witness's head, which is not the restored feed's, lift it.
+	v.call(v.ed, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": lost}), 409)
 	post(v.ed, restart("usr_upzed", head, lost.Head), lost, 403) // an editor
 	stale := head
 	stale.Sequence--
@@ -166,6 +188,9 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	forged.Hash = vault.Digest([]byte("other"))
 	post(v.mgrA, restart("usr_upmgr", head, forged), lost, 409) // Lost is not the witness's head
 	post(v.mgrB, restart("usr_upmgr", head, lost.Head), lost, 204)
+	if page := v.feedPage(v.ed); page.Restored {
+		t.Fatal("the restart left the feed fenced")
+	}
 
 	after, epoch := v.feedHead(v.ed)
 	if epoch != 1 || after.Log != vault.FeedLog(v.receipts[0].Log, 1) || after.Sequence != 2 {
@@ -187,5 +212,47 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	next, _ := v.feedHead(v.ed)
 	if cp := v.forwardFeed(v.ed, 1); cp.Head != next || next.Sequence != 4 {
 		t.Fatalf("witness %+v, client %+v", cp.Head, next)
+	}
+}
+
+// TestVaultFeedConfirmAfterLosslessRestore: a restore that lost no feed entry the witness saw
+// needs no restart. The fence holds until a member shows a witness checkpoint, issued after the
+// reset, of exactly the restored feed's head.
+func TestVaultFeedConfirmAfterLosslessRestore(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	f := uuid.NewString()
+	v.create(vault.FileItem, f, "", "f", 204)
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 1, v.seal([]byte("one")))
+	stale := v.forwardFeed(v.ed, 0) // issued before the reset
+	time.Sleep(5 * time.Millisecond)
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET feed_restored=? WHERE id=?`, time.Now().UnixMilli(), v.head.Vault); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	confirm := func(cp vault.Checkpoint, want int) {
+		t.Helper()
+		v.call(v.ed, "POST", "/api/vaults/"+v.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": cp}), want)
+	}
+	// A version is refused at completion while the feed is fenced.
+	body := v.seal([]byte("two"))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, f, 2, vault.Digest(body), int64(len(body))), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
+	v.complete(v.mgrA, u.ID, 409)
+	confirm(stale, 409) // issued before the reset
+	head, _ := v.feedHead(v.ed)
+	wrong := v.forwardFeed(v.ed, 0)
+	wrong.Head.Sequence--
+	confirm(wrong, 409) // another head (its signature no longer verifies either)
+	fresh := v.forwardFeed(v.ed, 0)
+	if fresh.Head != head {
+		t.Fatalf("witness %+v, feed %+v", fresh.Head, head)
+	}
+	confirm(fresh, 204)
+	confirm(fresh, 204) // a clear fence stays clear
+	v.complete(v.mgrA, u.ID, 204)
+	if next, _ := v.feedHead(v.ed); next.Sequence != head.Sequence+1 {
+		t.Fatalf("the version did not extend the feed: %+v", next)
 	}
 }

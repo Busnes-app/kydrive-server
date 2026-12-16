@@ -2,7 +2,6 @@ package vaultclient
 
 import (
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -30,7 +29,7 @@ type FeedCheck struct {
 	Pin       *vault.Head
 	FirstOpen bool
 	// Checkpoints are the witness's fresh checkpoints of every epoch's log (FeedLogs, all but
-	// the last), asked for after forwarding the receipts each lacked.
+	// the last, skipped epochs included), asked for after forwarding the receipts each lacked.
 	Checkpoints []vault.Checkpoint
 	// NextUnknown: the witness answered that it has no log for the next epoch (FeedLogs' last),
 	// so no restart beyond the served feed was ever forwarded.
@@ -45,14 +44,16 @@ func (b *Session) FeedHead(t *Tree) (vault.Head, error) {
 	return t.feed, nil
 }
 
-// FeedLogs lists the log of every epoch the feed holds, oldest first, then the next epoch's,
-// which the witness must not know.
+// FeedLogs lists the log of every epoch up to the current one, oldest first, then the next
+// epoch's, which the witness must not know. Skipped epochs are included: their anchors are
+// forwarded and witnessed too, so a rebuilt witness still knows every epoch a restart passed
+// and a feed served without that restart is refused (NextUnknown).
 func (b *Session) FeedLogs(t *Tree) ([]string, error) {
 	if err := b.initFeed(t); err != nil {
 		return nil, err
 	}
-	logs := make([]string, 0, len(t.epochs)+1)
-	for _, e := range append(t.epochs, t.epoch+1) {
+	logs := make([]string, 0, t.epoch+2)
+	for e := int64(0); e <= t.epoch+1; e++ {
 		logs = append(logs, vault.FeedLog(b.active.head.Log, e))
 	}
 	return logs, nil
@@ -70,8 +71,14 @@ func (b *Session) FeedLog(epoch int64) (string, error) {
 // Epoch is the feed's current epoch: a restart starts one past it, or later (SignFeedRestart).
 func (t *Tree) Epoch() int64 { return t.epoch }
 
-// Epochs are the epochs the feed holds, oldest first, in FeedLogs' order.
-func (t *Tree) Epochs() []int64 { return slices.Clone(t.epochs) }
+// Epochs are every epoch up to the current one, skipped ones included, in FeedLogs' order.
+func (t *Tree) Epochs() []int64 {
+	out := make([]int64, 0, t.epoch+1)
+	for e := int64(0); e <= t.epoch; e++ {
+		out = append(out, e)
+	}
+	return out
+}
 
 // Confirmed reports that CheckFeed accepted the tree and nothing was applied since.
 func (t *Tree) Confirmed() bool { return t.confirmed }

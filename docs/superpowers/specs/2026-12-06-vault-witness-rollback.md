@@ -264,7 +264,9 @@ names its epoch, so a second restore from a backup older than an earlier restart
 epochs the witness already holds; the web vault offers a manager the restored copy in every
 case `SignFeedRestart` supports and passes on errors that are not rollbacks; the schema 52 fill
 works in bounded batches; the tests separate a dropped manifest from a dropped statement and
-restore a consistent snapshot. Revised after council round 3 (the last): the web vault replays an
+restore a consistent snapshot. Revised after the security review: skipped epochs are forwarded
+and witnessed, and a server-side fence keeps feed writes out until recovery completes. Revised
+after council round 3 (the last): the web vault replays an
 unchanged membership itself before a restart, says when it cannot or when every epoch it may
 skip to is taken, completes a coordinated-restore acceptance in its tests, and the schema 52
 fill is tested through the production upgrade from schema 51.
@@ -328,7 +330,9 @@ reopens only when a manager acknowledges what was lost.**
 
 Because every epoch is a separate log that starts at a fixed anchor, a witness that is restored
 or replaced is brought back by forwarding KyDrive's receipts for each epoch; nothing has to
-be replayed across a restart's gap.
+be replayed across a restart's gap. Devices forward and check every epoch up to the current
+one, skipped epochs included (only their anchors exist), so a rebuilt witness still knows every
+epoch a restart passed, and a feed served without that restart fails `NextUnknown`.
 
 ### How a rollback is detected
 
@@ -337,7 +341,8 @@ After a device has read the whole feed (`VerifyFeed`), `Session.CheckFeed` accep
 1. the feed holds the device's pin and the Session's floor: the link at the pin's log and
    sequence has the pin's hash, or the pin lies in a closed epoch between that epoch's restart
    `From` and `Lost` (acknowledged lost), or is `Lost` itself. A nil pin needs `FirstOpen`;
-2. each closed epoch's witness head is one the feed holds or its restart acknowledged lost;
+2. each earlier epoch's witness head is one the feed holds or a restart acknowledged lost (any
+   head of a skipped epoch);
 3. the current epoch's witness checkpoint names exactly the head the device computed. The device
    forwards the receipts the witness lacks first. A checkpoint ahead is `ErrFeedBehind`: the web
    vault reads the feed again, twice at most (another device may just have written), and then
@@ -407,11 +412,16 @@ not replayed. A manager acknowledges them instead:
 A restored KyDrive whose feed the witness never saw past (nothing changed since the snapshot)
 needs no restart: the witness's head is on the feed.
 
-There is no separate server state for "feed restart pending". The restore reset already makes
-the vault read-only until its membership replay. After that, KyDrive accepts feed writes, but
-an honest device cannot write to the vault before a restart: it cannot confirm the tree, and
-the WebAssembly signs nothing on an unconfirmed tree. If a write did land, it would extend
-epoch `k` past `M`, and the restart's `From` would include it.
+**The server's feed fence.** The restore reset sets `drive_vaults.feed_restored` (schema 52)
+with `restored`. While it is set, KyDrive refuses every tree statement and version (409, "Vault
+files restored from a backup") even after the membership replay lifts `restored`. Without the
+fence, writes on the restored branch could pass the witness's sequence on a branch the witness
+refuses, and the restart rules could then no longer express the loss. Two things clear it: a
+manager's restart, or `POST /api/vaults/{id}/feed/confirm` from any member's device with a
+fresh witness checkpoint, issued after the reset, naming exactly the restored feed's head (the
+web vault posts it after its own check passes, when the feed page says `restored`). That is the
+case where nothing the witness saw was lost and no restart is needed. `GET .../feed` reports the
+fence as `restored`.
 
 ### Coordinated restore and residuals
 
@@ -481,7 +491,9 @@ Until then they are not protected.
     manager's pin, and a feed truncated before a known restart is refused.
   - `TestCheckFeedSecondRestoreAcrossRestart`: a second restore from before an earlier restart is
     refused, a restart into the epoch the witness holds is refused, and one that skips to the
-    next unknown epoch reopens pinned and fresh devices.
+    next unknown epoch reopens pinned and fresh devices. After a witness rebuild the skipped
+    epoch is witnessed again and a fresh device served the feed without the second restart is
+    refused.
   - `TestFeedRefusalsMatchTheWebVault`: the web vault recognises both refusals.
 - `internal/drive`: schema 52 fills each existing row's link as a client computes it, across
   more than one batch (`TestVaultFeedLinkFill`), and through the production upgrade from a
@@ -491,10 +503,15 @@ Until then they are not protected.
   - An empty feed's receipts are its anchor, and forwarded receipts give the head a client computes.
   - A consistent snapshot of every vault table, restored and marked restored as the capsule reset
     does, serves a shorter feed than the witness holds.
-  - The restart is refused until the membership replay. After it, the route refuses an editor, a
-    stale `From` and a `Lost` the witness did not sign, and accepts the documented restart.
+  - The restart is refused until the membership replay. After it, an editor's statement is still
+    refused by the feed fence, and a checkpoint of the witness's head does not lift it. The route
+    refuses an editor, a stale `From` and a `Lost` the witness did not sign, and accepts the
+    documented restart, which lifts the fence.
   - The witness then takes the next epoch, and a second restart from the same head is refused.
     The feed goes on from the restored tree: the restored file's next version, and a new folder.
+- `internal/api` (`TestVaultFeedConfirmAfterLosslessRestore`): after a lossless restore a
+  version is refused at completion until a member confirms with a fresh checkpoint of the feed
+  head; a checkpoint from before the reset or of another head is refused.
 - WebAssembly (`cmd/vault-browser`): nothing is listed or signed before `treeCheckFeed`, `treeFeed`
   names the epochs, and a feed behind the witness is refused through the JSON bridge.
 - Web vault (`vault.test.tsx`, a fake that models epochs):
@@ -510,6 +527,7 @@ Until then they are not protected.
   - With all 64 epochs taken the accept is refused with an explicit message; with the last free,
     the restart goes into it.
   - A check error that is not a rollback is passed on.
+  - A fenced feed is confirmed once after the check; a rebuilt witness learns a skipped epoch again.
   - The drive shows the prompt and posts only after confirmation.
 
 ## Tests (each fails with its fix reverted)

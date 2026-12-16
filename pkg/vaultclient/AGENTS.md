@@ -39,7 +39,8 @@ and the WebAssembly adapter.
 - `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
   `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
   `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the
-  Session's feed floor, every closed epoch's witness head is held or acknowledged lost, the
+  Session's feed floor, every earlier epoch's witness head (skipped epochs included; `FeedLogs`
+  and `Tree.Epochs` list every epoch up to the current) is held or acknowledged lost, the
   current epoch's checkpoint names exactly its head (`ErrFeedBehind` when ahead) and the next
   epoch is `NextUnknown`. Callers show and sign nothing while `Tree.Confirmed` is false.
   `SignFeedRestart` (managers) acknowledges the loss up to the witness's head, or up to the

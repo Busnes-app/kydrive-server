@@ -83,6 +83,8 @@ export class VaultSession {
   private unlocked = false;
   private active?: { vault: string; checkpoint: Checkpoint; state: State };
   private cursor = 0;
+  // fenced: the server's feed is fenced after a restore (GET .../feed restored) until confirmed.
+  private fenced = false;
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -539,6 +541,7 @@ export class VaultSession {
     for (;;) {
       const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${this.cursor}`);
       if (!record(page) || !Array.isArray(page.entries)) throw invalid();
+      this.fenced = page.restored === true;
       if (!page.entries.length) break;
       const r = this.b.call<{ cursor?: number }>('treeVerify', { Entries: page.entries });
       this.cursor = typeof r?.cursor === 'number' ? r.cursor : Number(page.next);
@@ -593,6 +596,9 @@ export class VaultSession {
         throw new FeedRolledBack(message.startsWith(BEHIND) ? ROLLED_BACK_MESSAGE : message, this.role() === 'manager' && (behind || next.status !== 404 || witnessRestored));
       }
       localStorage.setItem(feedName(this.user, vault), JSON.stringify(confirmed));
+      // After a restore that lost nothing the witness saw, the server keeps the feed fenced until a
+      // device shows the witness agrees with it: this check just did.
+      if (this.fenced) { await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: last }); this.fenced = false; }
       return;
     }
   }

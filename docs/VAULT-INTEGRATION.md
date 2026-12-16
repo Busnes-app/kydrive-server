@@ -87,7 +87,9 @@ older than that pin or the witness's head (`Session.CheckFeed`), so a restored o
 KyDrive cannot show older files or versions as current. After a KyDrive restore that lost feed
 entries the witness saw, every member's device refuses the vault until a manager accepts the
 restored copy: a signed restart (`POST /api/vaults/{id}/feed/restart`) that names the lost
-range and starts the next epoch. The design, threats and residuals are in the rollback spec
+range and starts the next epoch. Until then, or until a member's device shows the witness agrees
+with the restored feed (`POST /api/vaults/{id}/feed/confirm`, which the web app sends itself),
+KyDrive refuses new files and versions in a restored vault. The design, threats and residuals are in the rollback spec
 ("Tree and file rollback: the feed log").
 
 Keep apart: the witness signing key (offline escrow), the database backups, and the marker

@@ -380,6 +380,7 @@ var noChange = map[string]string{
 	"VaultDeletions":          "read",
 	"VaultFeed":               "read",
 	"VaultFeedLinks":          "read",
+	"ConfirmVaultFeed":        "separate vault catalogue; lifts the restore fence only",
 	"RestartVaultFeed":        "separate vault catalogue; the vault's own signed feed carries it",
 	"VaultTree":               "read",
 	"ApplyVaultRetention":     "separate vault catalogue",

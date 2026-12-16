@@ -156,7 +156,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   item must match the statement's. `GET .../feed/receipts?epoch=&after=` signs publisher
   receipts for at most 32 links of one feed epoch (`{log, receipts}`, the anchor first, 404 for
   an epoch past the feed's) and `POST .../feed/restart` (`{restart, checkpoint,
-  feed_checkpoint}`, 204) takes a manager's restart (rollback spec, "the feed log";
+  feed_checkpoint}`, 204) takes a manager's restart; `POST .../feed/confirm` (`{checkpoint}`, 204)
+  lifts the restore fence (`ErrFeedRestored` answers 409), and `GET .../feed` adds `restored` (rollback spec, "the feed log";
   `TestVaultFeedRollbackAndRestart`).
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.

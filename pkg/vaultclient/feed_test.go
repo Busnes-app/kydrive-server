@@ -67,9 +67,15 @@ func (f *feedWitness) links(entries []vault.FeedEntry) map[int64][]vault.Link {
 
 // forward gives the witness the receipts past its head in every epoch, as a device does; a
 // conflict (the witness holds a newer, different head) is left for CheckFeed to refuse.
-func (f *feedWitness) forward(t *testing.T, entries []vault.FeedEntry) {
+func (f *feedWitness) forward(t *testing.T, entries []vault.FeedEntry, epochs []int64) {
 	t.Helper()
-	for epoch, links := range f.links(entries) {
+	all := f.links(entries)
+	for _, epoch := range epochs {
+		// A skipped epoch has no entries: KyDrive signs only its anchor.
+		links, ok := all[epoch]
+		if !ok {
+			links = []vault.Link{vault.FeedAnchor(f.membership(), epoch)}
+		}
 		log := vault.FeedLog(f.membership(), epoch)
 		var seen int64
 		if cp, err := f.witness.Current(t.Context(), log); err == nil {
@@ -119,7 +125,7 @@ func (f *feedWitness) open(t *testing.T, b *Session, entries []vault.FeedEntry, 
 	if err := b.VerifyFeed(tree, entries); err != nil {
 		return tree, vault.Head{}, err
 	}
-	f.forward(t, entries)
+	f.forward(t, entries, tree.Epochs()) // what the device lists (FeedLogs)
 	head, err := f.check(t, b, tree, pin)
 	return tree, head, err
 }
@@ -261,7 +267,7 @@ func TestCheckFeedRestartAfterRestore(t *testing.T) {
 	// this one keeps its logs.)
 	other := &feedWitness{v: v, key: f.key, publisher: f.publisher}
 	other.replace(t, false)
-	other.forward(t, v.entries)
+	other.forward(t, v.entries, []int64{0})
 	short := restart
 	short.Lost = vault.Head{Log: restart.Lost.Log, Sequence: restart.From.Sequence + 1, Hash: vault.Digest([]byte("short"))}
 	short = must(short.Sign(v.mgr.signing))
@@ -416,6 +422,18 @@ func TestCheckFeedSecondRestoreAcrossRestart(t *testing.T) {
 	}
 	if _, _, err := f.open(t, v.mgr, reopened, nil); err != nil {
 		t.Fatalf("fresh device after the second restart: %v", err)
+	}
+	// The witness is rebuilt and devices forward the reopened feed, the skipped epoch's anchor
+	// included: a fresh device served the feed without the second restart is still refused.
+	f.replace(t, false)
+	if _, _, err := f.open(t, v.mgr, reopened, nil); err != nil {
+		t.Fatalf("fresh device after a witness rebuild: %v", err)
+	}
+	if _, err := f.witness.Current(t.Context(), vault.FeedLog(f.membership(), 1)); err != nil {
+		t.Fatalf("the skipped epoch was not witnessed: %v", err)
+	}
+	if _, _, err := f.open(t, v.mgr, second, nil); err == nil {
+		t.Fatal("a rebuilt witness let a fresh device open the feed without its restart")
 	}
 }
 

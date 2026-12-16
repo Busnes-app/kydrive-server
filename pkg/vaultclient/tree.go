@@ -45,7 +45,6 @@ type Tree struct {
 	names      map[[2]string]string       // live items by parent and tag
 	feed       vault.Head                 // the feed log's head; zero until initFeed
 	epoch      int64                      // the feed's current epoch
-	epochs     []int64                    // the epochs the feed holds, oldest first
 	skipped    map[string]bool            // logs of epochs a restart skipped, acknowledged lost
 	links      map[feedPos]string         // feed link hashes by log and sequence
 	closed     map[string][2]vault.Head   // each closed epoch's log: its restart's From and Lost
@@ -59,7 +58,7 @@ type feedPos struct {
 
 func NewTree(vaultID string) *Tree {
 	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, versions: map[string][]vault.Revision{}, purged: map[string]map[int64]bool{},
-		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}, epochs: []int64{0}, skipped: map[string]bool{}}
+		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}, skipped: map[string]bool{}}
 }
 
 // place adds or removes an item in the indexes: its parent's children, and its live name.
@@ -300,7 +299,6 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 			for skip := t.epoch + 1; skip < epoch; skip++ {
 				t.skipped[vault.FeedLog(membership, skip)] = true
 			}
-			t.epochs = append(t.epochs, epoch)
 			t.epoch, t.feed = epoch, vault.FeedGenesis(membership, epoch)
 			t.links[feedPos{t.feed.Log, 1}] = t.feed.Hash
 		}

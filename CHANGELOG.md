@@ -9,8 +9,9 @@ Interface and behaviour changes, newest first.
   receipts to the witness (`GET /api/vaults/{id}/feed/receipts`), pin the newest feed head per
   vault and refuse an older feed. After a restore from a backup that lost feed entries, members
   see "These files are older than before" until a manager accepts the restored copy
-  (`POST /api/vaults/{id}/feed/restart`). Drive schema 52 adds the feed rows' links (filled
-  for existing vaults). Deploy the server and web bundle together; native clients need the
+  (`POST /api/vaults/{id}/feed/restart`); a restored vault takes no new files or versions until
+  then, or until a device shows the witness agrees (`POST /api/vaults/{id}/feed/confirm`). Drive
+  schema 52 adds the feed rows' links (filled for existing vaults) and the restore fence. Deploy the server and web bundle together; native clients need the
   same checks before they are protected (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`).
 - **Hosted web Drive links a stale browser again.** When the server no longer knows a hosted
   browser's linked device or revoked it without a wipe (401 `Invalid device credential`, `device_key_required`
