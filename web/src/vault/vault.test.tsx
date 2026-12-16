@@ -392,6 +392,28 @@ describe('vault client', () => {
     expect(s.list('')).toEqual([]); // still readable
   });
 
+  it('forwards a long feed to the witness in full on a first open', async () => {
+    const { vault } = await readyVault();
+    // A vault older than the feed log: thousands of entries, none of them witnessed yet.
+    fake.feed.set(vault, Array.from({ length: 4200 }, (_, i) => ({ seq: i + 1, op: { vault, file: `f${i}`, action: 'create', kind: 'file', name: 'ZmlsZQ==' } })));
+    fake.checkpoints.delete('feed-' + vault);
+    fake.receiptPage = 1; // more pages than a fixed page cap would allow
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.unlock(PASSPHRASE);
+    await s.open(vault);
+    await s.loadTree();
+    expect(fake.checkpoints.get('feed-' + vault)?.head.sequence).toBe(4201);
+  });
+
+  it('refuses a receipts page that does not move forward', async () => {
+    const { s, vault } = await readyVault();
+    fake.checkpoints.delete('feed-' + vault);
+    const fetch = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/feed/receipts') ? new Response(JSON.stringify({ log: 'feed-' + vault, receipts: [{ log: 'feed-' + vault, link: { sequence: 0 } }] }), { status: 200 }) : fetch(input, init));
+    await expect(s.loadTree()).rejects.toThrow('Invalid vault response');
+  });
+
   it('passes on a check error that is not a rollback', async () => {
     const { s } = await readyVault();
     const call = fake.bridge.call;
@@ -614,6 +636,25 @@ describe('EncryptedDrive', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Accept the restored copy' }).at(-1)!);
     await waitFor(() => expect(fake.restarts).toHaveLength(1));
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'These files are older than before' })).toBeNull());
+  });
+
+  it('keeps the restored-copy prompt to retry when accepting is refused', async () => {
+    const { vault } = await readyVault();
+    const list = fake.feed.get(vault) ?? [];
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: 'f1', action: 'create', kind: 'file', name: 'ZmlsZQ==' } }]);
+    fake.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: list.length + 5, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+    fake.restored.add(vault); fake.refuseReplay = true; // members changed after the backup
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept the restored copy' }));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept the restored copy' }).at(-1)!);
+    expect(await screen.findByText(/members changed after the backup/)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'These files are older than before' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Accept the restored copy' })).toBeTruthy();
+    expect(fake.restarts).toHaveLength(0);
   });
 
   it('lists the workspace\'s people with their safety numbers and marks one verified after confirmation', async () => {

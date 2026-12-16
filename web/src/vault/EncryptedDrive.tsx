@@ -219,8 +219,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   // acceptRestored is a manager's restart after a known restore from a backup (rollback spec).
   const acceptRestored = async () => {
     if (!session || !await confirm({ title: 'Accept the restored copy?', body: 'Only do this if your administrator told you the drive was restored from a backup. Everyone will see this copy, and files and versions added after the backup are lost.', confirm: 'Accept the restored copy', danger: true })) return;
-    setRolled(null);
-    await run(async () => { await serial(() => session.acceptRestoredCopy()); await open(session); });
+    // The panel, and its button, stay until the restart is accepted, so a refusal can be retried.
+    await run(async () => { await serial(() => session.acceptRestoredCopy()); setRolled(null); await open(session); });
   };
   // act runs a tree change and shows the verified result.
   const act = (action: (s: VaultSession) => Promise<unknown>) => {

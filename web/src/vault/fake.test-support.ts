@@ -73,6 +73,8 @@ export class FakeVault {
   refuseReplay = false;
   // replayStaged answers a replay as staged (restored: true), as for records the server still lacks.
   replayStaged = false;
+  // receiptPage is how many receipts a page of GET .../feed/receipts holds (the server's is 32).
+  receiptPage = 32;
   private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
   // Public links: the fake keeps each link's name by key (the real one seals it inside).
   linkNames = new Map<string, string>();
@@ -301,7 +303,7 @@ export class FakeVault {
         }
         if (!length) return json({ error: 'Not found' }, 404);
         const receipts = [];
-        for (let n = after + 1; n <= length && receipts.length < 32; n++) receipts.push({ log, link: { sequence: n } });
+        for (let n = after + 1; n <= length && receipts.length < this.receiptPage; n++) receipts.push({ log, link: { sequence: n } });
         return json({ log, receipts });
       }
       // A manager's restart is the first entry of its epoch; the old epoch's witness log keeps its head.

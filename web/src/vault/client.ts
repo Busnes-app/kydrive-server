@@ -592,14 +592,18 @@ export class VaultSession {
     const { vault } = this.need();
     const current = await this.request('GET', this.witnessPath(log));
     let after = current.status === 404 ? 0 : (await response(current) as Checkpoint).head.sequence;
-    for (let page = 0; page < 4096; page++) {
+    // Until the receipts run out, however long the feed (a first open after the upgrade forwards
+    // all of it); every page must move past the last, so a server cannot keep this looping.
+    for (;;) {
       const v = await this.api('GET', `/api/vaults/${vault}/feed/receipts?epoch=${epoch}&after=${after}`);
       if (!record(v) || !Array.isArray(v.receipts) || v.log !== log) throw invalid();
       if (!v.receipts.length) break;
+      const next = (v.receipts[v.receipts.length - 1] as Receipt).link?.sequence;
+      if (typeof next !== 'number' || !(next > after)) throw invalid();
       const r = await this.request('POST', this.witnessPath(log), v.receipts);
       if (r.status === 409) break; // the witness holds a different, newer head: the check refuses
       await response(r);
-      after = (v.receipts[v.receipts.length - 1] as Receipt).link.sequence;
+      after = next;
     }
     return this.checkpoint(log);
   }
