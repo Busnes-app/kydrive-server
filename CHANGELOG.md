@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
+  statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed
+  receipts to the witness (`GET /api/vaults/{id}/feed/receipts`), pin the newest feed head per
+  vault and refuse an older feed. After a restore from a backup that lost feed entries, members
+  see "These files are older than before" until a manager accepts the restored copy
+  (`POST /api/vaults/{id}/feed/restart`); a restored vault takes no new files or versions until
+  then, or until a device shows the witness agrees (`POST /api/vaults/{id}/feed/confirm`). Drive
+  schema 52 adds the feed rows' links (filled for existing vaults) and the restore fence. Deploy the server and web bundle together; native clients need the
+  same checks before they are protected (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`).
 - **Hosted web Drive wipes a browser revoked with a wipe.** On 401 `device_revoked` with `wipe:true`, a hosted
   (keyring) browser forgets its vault device key, envelope, pending recovery, pins, verified marks, vault heads
   and archived keys, locks the encryption module, stops any upload batch, resets the folder path and closes open dialogs

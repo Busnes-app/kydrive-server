@@ -144,7 +144,9 @@ it('keeps Settings behind the footer gear, with a tab and an address per section
   const gear = screen.getAllByRole('button', { name: 'Settings' })[0];
   expect(gear.getAttribute('aria-haspopup')).toBe('menu');
   fireEvent.click(gear);
-  const account = within(document.getElementById(gear.getAttribute('aria-controls')!)!).getByRole('menuitem', { name: 'Account' });
+  // The menu opens asynchronously; wait for its item rather than racing the open.
+  const account = await screen.findByRole('menuitem', { name: 'Account' });
+  expect(document.getElementById(gear.getAttribute('aria-controls')!)?.contains(account)).toBe(true);
   expect(account.getAttribute('href')).toBe('#/settings/account');
   location.hash = '/settings/account';
   const tabs = await screen.findByRole('navigation', { name: 'Settings sections' });

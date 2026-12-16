@@ -537,3 +537,12 @@ func TestTicketUploadPeerRefusalNearLookupExpiryDropsTicket(t *testing.T) {
 		t.Fatalf("switch-off upload session count = %d (err %v), want 0", n, err)
 	}
 }
+
+// A feed fence refusal racing a deadline stays the 409 it is, not ErrBusy.
+func TestFeedFenceIsADomainRefusal(t *testing.T) {
+	t.Parallel()
+	joined := errors.Join(vault.ErrFeedRestored, context.DeadlineExceeded)
+	if !drive.HasDomainRefusal(joined) {
+		t.Fatal("ErrFeedRestored is not a domain refusal")
+	}
+}

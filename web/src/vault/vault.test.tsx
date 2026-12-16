@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FakeVault, RECOVERY, SECRET_KEY } from './fake.test-support';
-import { CHUNK, PinChanged, VaultChanged, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { CHUNK, FeedRolledBack, PinChanged, VaultChanged, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import type { Workspace } from '../pages/drive/client';
 
@@ -229,6 +229,203 @@ describe('vault client', () => {
     expect(head().sequence).toBe(first + 1);
   });
 
+  it('keeps the newest feed head and refuses files rolled back behind it or the witness', async () => {
+    const { s, vault } = await readyVault();
+    const feedPin = () => JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`) ?? 'null');
+    expect(feedPin()).toEqual({ log: 'feed-' + vault, sequence: 1, hash: 'f1' }); // the empty feed's anchor
+    expect(fake.feedChecks[0]).toEqual({ pin: null, first: true, next: true });
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    const newest = fake.feed.get(vault)!.length + 1;
+    expect(feedPin().sequence).toBe(newest);
+    expect(fake.checkpoints.get('feed-' + vault)?.head.sequence).toBe(newest); // the witness was told
+
+    fake.feed.get(vault)!.pop(); // the server serves an older feed
+    const refused = await s.loadTree().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FeedRolledBack);
+    expect(() => s.list('')).toThrow();
+    expect(feedPin().sequence).toBe(newest);
+    // A browser that never saw the newer files is refused by the witness, and may accept only as a manager.
+    localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+    const fresh = await s.loadTree().catch((e: unknown) => e);
+    expect(fresh).toBeInstanceOf(FeedRolledBack);
+    expect((fresh as FeedRolledBack).canAccept).toBe(true);
+    expect(feedPin()).toBeNull();
+  });
+
+  it('lets a manager accept a restored copy into a new epoch, after which the files open again', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    await s.acceptRestoredCopy();
+    expect(fake.restarts).toHaveLength(1);
+    expect(fake.restarts[0]).toMatchObject({ restart: { lost: { sequence: 3 }, epoch: 1 } });
+    expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
+    const pin = JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)!);
+    expect(pin).toMatchObject({ log: `feed-${vault}-1`, sequence: 2 });
+    // The old epoch's witness log keeps the head it saw; the new epoch has its own.
+    expect(fake.checkpoints.get('feed-' + vault)?.head.sequence).toBe(3);
+    expect(fake.checkpoints.get(`feed-${vault}-1`)?.head.sequence).toBe(2);
+    // Another browser session of this account opens the restarted feed from its stored pin.
+    const again = new VaultSession('u1', config, fake.bridge);
+    await again.unlock(PASSPHRASE);
+    await again.open(vault);
+    await again.loadTree();
+    expect(again.list('').map(i => i.name)).toEqual(['a.txt']);
+    expect(fake.feedChecks.at(-1)).toMatchObject({ pin: { log: `feed-${vault}-1`, sequence: 2 }, first: false });
+  });
+
+  it('offers a manager the restored copy after a second restore from before an earlier restart', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const older = [...fake.feed.get(vault)!];
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    await s.acceptRestoredCopy(); // epoch 1
+    fake.feed.set(vault, older.slice(0, 0)); // the second backup predates even a.txt and the restart
+    const refused = await s.loadTree().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FeedRolledBack);
+    expect((refused as FeedRolledBack).canAccept).toBe(true); // the witness knows epoch 1
+    await s.acceptRestoredCopy();
+    expect(fake.restarts.at(-1)).toMatchObject({ restart: { epoch: 2 } }); // epoch 1 is the witness's already
+    expect(s.list('')).toEqual([]);
+    // A rebuilt witness learns the skipped epoch again from this browser's forwarding.
+    fake.checkpoints.clear();
+    await s.loadTree();
+    expect(fake.checkpoints.get(`feed-${vault}-1`)?.head.sequence).toBe(1);
+  });
+
+  it('accepts the restored copy when the witness was restored too, covering what this browser saw', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    const pin = JSON.parse(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)!);
+    fake.feed.get(vault)!.pop();
+    // The witness lost the newer files too, and says so: it matches the restored feed.
+    fake.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: 2, hash: 'h' }, issued_ms: Date.now(), restored_ms: Date.now(), signature: 'c2ln' } as never);
+    const refused = await s.loadTree().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(FeedRolledBack); // this browser's pin is past the restored feed
+    expect((refused as FeedRolledBack).canAccept).toBe(true);
+    await s.acceptRestoredCopy();
+    expect(fake.restarts.at(-1)).toMatchObject({ restart: { lost: pin, epoch: 1 } }); // the loss this browser saw
+    const again = new VaultSession('u1', config, fake.bridge);
+    await again.unlock(PASSPHRASE);
+    await again.open(vault);
+    await again.loadTree();
+    expect(again.list('').map(i => i.name)).toEqual(['a.txt']);
+  });
+
+  it('replays an unchanged membership before accepting a restored copy, and says when it cannot', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    fake.restored.add(vault); // the restore reset
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    fake.refuseReplay = true; // members changed after the backup
+    await expect(s.acceptRestoredCopy()).rejects.toThrow('members changed after the backup');
+    expect(fake.restarts).toHaveLength(0);
+    fake.refuseReplay = false;
+    await s.acceptRestoredCopy();
+    expect(fake.replays.at(-1)).toMatchObject({ records: [], keys: [] });
+    expect(fake.restarts).toHaveLength(1);
+    expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
+  });
+
+  it('says so when every epoch a restart may start is already the witness\'s', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    for (let e = 1; e <= 64; e++) fake.checkpoints.set(`feed-${vault}-${e}`, { head: { log: `feed-${vault}-${e}`, sequence: 2, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    await expect(s.acceptRestoredCopy()).rejects.toThrow('holds the next 64 restore epochs');
+    expect(fake.restarts).toHaveLength(0);
+    fake.checkpoints.delete(`feed-${vault}-64`); // the last one free: accepted into it
+    await s.acceptRestoredCopy();
+    expect(fake.restarts.at(-1)).toMatchObject({ restart: { epoch: 64 } });
+  });
+
+  it('lifts the server\'s restore fence once the witness agrees with the restored files', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.feedFenced.add(vault); // a restore that lost nothing the witness saw
+    await s.loadTree();
+    expect(fake.confirms).toEqual([expect.objectContaining({ head: expect.objectContaining({ log: 'feed-' + vault, sequence: 2 }) })]);
+    expect(fake.feedFenced.has(vault)).toBe(false);
+    await s.loadTree();
+    expect(fake.confirms).toHaveLength(1); // nothing to lift
+  });
+
+  it('finishes a lossless restore as a manager: replays the unchanged members, then confirms the files', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.restored.add(vault); fake.feedFenced.add(vault); // the restore reset, nothing lost
+    await s.loadTree();
+    expect(fake.replays).toEqual([expect.objectContaining({ records: [], keys: [] })]);
+    expect(fake.confirms).toHaveLength(1);
+    expect(fake.restored.has(vault) || fake.feedFenced.has(vault)).toBe(false);
+    expect(s.restoreNotice()).toBe('');
+    await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {}); // writable again
+  });
+
+  it('refuses to finish a restore whose member replay is only staged', async () => {
+    const { s, vault } = await readyVault();
+    fake.restored.add(vault); fake.feedFenced.add(vault);
+    fake.replayStaged = true;
+    await expect(s.loadTree()).rejects.toThrow('members changed after the backup');
+    expect(fake.confirms).toHaveLength(0);
+  });
+
+  it('tells a non-manager that a manager must finish the restore, and changes nothing', async () => {
+    const { s, vault } = await readyVault();
+    const recs = fake.records.get(vault)!;
+    recs[recs.length - 1].state.members = recs[recs.length - 1].state.members.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    fake.restored.add(vault); fake.feedFenced.add(vault);
+    await s.loadTree();
+    expect(s.restoreNotice()).toContain('until a manager of the workspace opens it');
+    expect(fake.replays).toHaveLength(0);
+    expect(fake.confirms).toHaveLength(0);
+    expect(s.list('')).toEqual([]); // still readable
+  });
+
+  it('forwards a long feed to the witness in full on a first open', async () => {
+    const { vault } = await readyVault();
+    // A vault older than the feed log: thousands of entries, none of them witnessed yet.
+    fake.feed.set(vault, Array.from({ length: 4200 }, (_, i) => ({ seq: i + 1, op: { vault, file: `f${i}`, action: 'create', kind: 'file', name: 'ZmlsZQ==' } })));
+    fake.checkpoints.delete('feed-' + vault);
+    fake.receiptPage = 1; // more pages than a fixed page cap would allow
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.unlock(PASSPHRASE);
+    await s.open(vault);
+    await s.loadTree();
+    expect(fake.checkpoints.get('feed-' + vault)?.head.sequence).toBe(4201);
+  });
+
+  it('refuses a receipts page that does not move forward', async () => {
+    const { s, vault } = await readyVault();
+    fake.checkpoints.delete('feed-' + vault);
+    const fetch = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/feed/receipts') ? new Response(JSON.stringify({ log: 'feed-' + vault, receipts: [{ log: 'feed-' + vault, link: { sequence: 0 } }] }), { status: 200 }) : fetch(input, init));
+    await expect(s.loadTree()).rejects.toThrow('Invalid vault response');
+  });
+
+  it('passes on a check error that is not a rollback', async () => {
+    const { s } = await readyVault();
+    const call = fake.bridge.call;
+    fake.bridge.call = (<T,>(action: string, input?: unknown): T => {
+      if (action === 'treeCheckFeed') throw new Error('The vault witness checkpoint did not verify');
+      return call<T>(action, input);
+    }) as typeof call;
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(FeedRolledBack);
+    expect((err as Error).message).toBe('The vault witness checkpoint did not verify');
+  });
+
   it('never lowers the head another tab stored while this one was opening', async () => {
     const { s, vault } = await readyVault();
     const key = `kydrive-vault-head:u1:${vault}`, first = fake.records.get(vault)!.length;
@@ -419,6 +616,45 @@ describe('EncryptedDrive', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(/rolled back/)).toBeTruthy();
     expect(screen.queryByText('Opening encrypted files…')).toBeNull();
+  });
+
+  it('shows a manager the restored-copy prompt for files older than before, and accepts only after confirmation', async () => {
+    const { vault } = await readyVault();
+    const list = fake.feed.get(vault) ?? [];
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: 'f1', action: 'create', kind: 'file', name: 'ZmlsZQ==' } }]);
+    fake.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: list.length + 5, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'These files are older than before' })).toBeTruthy();
+    expect(screen.queryByText('Opening encrypted files…')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Accept the restored copy' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('restored from a backup');
+    expect(fake.restarts).toHaveLength(0);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept the restored copy' }).at(-1)!);
+    await waitFor(() => expect(fake.restarts).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'These files are older than before' })).toBeNull());
+  });
+
+  it('keeps the restored-copy prompt to retry when accepting is refused', async () => {
+    const { vault } = await readyVault();
+    const list = fake.feed.get(vault) ?? [];
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: 'f1', action: 'create', kind: 'file', name: 'ZmlsZQ==' } }]);
+    fake.checkpoints.set('feed-' + vault, { head: { log: 'feed-' + vault, sequence: list.length + 5, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+    fake.restored.add(vault); fake.refuseReplay = true; // members changed after the backup
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept the restored copy' }));
+    await screen.findByRole('dialog');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept the restored copy' }).at(-1)!);
+    expect(await screen.findByText(/members changed after the backup/)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'These files are older than before' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Accept the restored copy' })).toBeTruthy();
+    expect(fake.restarts).toHaveLength(0);
   });
 
   it('lists the workspace\'s people with their safety numbers and marks one verified after confirmation', async () => {

@@ -49,7 +49,7 @@ func (s *Server) vaultFeed(w http.ResponseWriter, r *http.Request, user string) 
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	entries, head, more, err := s.store.Drive().VaultFeed(r.Context(), user, r.PathValue("id"), after, limit)
+	entries, head, more, state, err := s.store.Drive().VaultFeed(r.Context(), user, r.PathValue("id"), after, limit)
 	if err != nil {
 		s.vaultError(w, err)
 		return
@@ -58,7 +58,67 @@ func (s *Server) vaultFeed(w http.ResponseWriter, r *http.Request, user string) 
 	if len(entries) > 0 {
 		next = entries[len(entries)-1].Seq
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "tree": head, "next": next, "more": more})
+	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership})
+}
+
+// vaultFeedReceipts signs receipts for one epoch's feed log after a sequence, at most
+// vault.MaxReceipts, for a device to forward to the witness (rollback spec, the feed log).
+func (s *Server) vaultFeedReceipts(w http.ResponseWriter, r *http.Request, user string) {
+	epoch, err := strconv.ParseInt(cmp.Or(r.URL.Query().Get("epoch"), "0"), 10, 64)
+	after, err2 := strconv.ParseInt(cmp.Or(r.URL.Query().Get("after"), "0"), 10, 64)
+	if err != nil || err2 != nil || !vault.ID(r.PathValue("id")) {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	feedLog, links, err := s.store.Drive().VaultFeedLinks(r.Context(), user, r.PathValue("id"), epoch, after)
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	receipts := make([]vault.Receipt, 0, len(links))
+	for _, link := range links {
+		receipt, err := vault.SignReceipt(s.config.Vault.Publisher, feedLog, link)
+		if err != nil {
+			s.vaultError(w, err)
+			return
+		}
+		receipts = append(receipts, receipt)
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"log": feedLog, "receipts": receipts})
+}
+
+// restartVaultFeed takes a manager's acknowledgement of the feed entries a restore lost.
+func (s *Server) restartVaultFeed(w http.ResponseWriter, r *http.Request, user string) {
+	var in struct {
+		Restart        vault.FeedRestart `json:"restart"`
+		Checkpoint     vault.Checkpoint  `json:"checkpoint"`
+		FeedCheckpoint vault.Checkpoint  `json:"feed_checkpoint"`
+	}
+	if vault.Decode(r.Body, &in) != nil || in.Restart.Vault != r.PathValue("id") {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	if err := s.store.Drive().RestartVaultFeed(r.Context(), user, in.Restart, in.Checkpoint, in.FeedCheckpoint, s.config.Vault.Witness, s.now); err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// confirmVaultFeed lifts a restored vault's feed fence with a witness checkpoint of its feed head.
+func (s *Server) confirmVaultFeed(w http.ResponseWriter, r *http.Request, user string) {
+	var in struct {
+		Checkpoint vault.Checkpoint `json:"checkpoint"`
+	}
+	if !vault.ID(r.PathValue("id")) || vault.Decode(r.Body, &in) != nil {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	if err := s.store.Drive().ConfirmVaultFeed(r.Context(), user, r.PathValue("id"), in.Checkpoint, s.config.Vault.Witness, s.now); err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // vaultTree pages the vault's placed items by ID: the snapshot a client checks against the

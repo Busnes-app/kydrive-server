@@ -89,8 +89,8 @@ func vaultTreeHead(ctx context.Context, q queryer, org, id string) (vault.TreeHe
 	return head, feed, err
 }
 
-// appendVaultFeed adds one tree statement ("op") or version manifest ("version") to the feed.
-func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
+// insertVaultFeedRow adds a feed row as schema 38 had it, with no link (schema 52 fills it).
+func insertVaultFeedRow(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
 	var seq int64
 	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, org, id).Scan(&seq); err != nil {
 		return err
@@ -142,6 +142,9 @@ func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion,
 			return err
 		}
 		if err := d.Verify(signer); err != nil {
+			return err
+		}
+		if err := vaultFeedOpen(ctx, tx, d.Org, d.Vault); err != nil {
 			return err
 		}
 		// Editors trash and restore; only a manager destroys (root AGENTS.md: "explicit manager purge").
@@ -278,18 +281,31 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 	return nil, vault.ErrConflict
 }
 
-// VaultFeed returns up to limit feed entries after the cursor, the tree head and whether more
-// follow. The feed is never pruned, so a new device verifies the whole tree from entry 1.
-func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more bool, err error) {
+// VaultRestore is a vault's state after a restore reset: Feed while its feed is fenced,
+// Membership until its membership replay.
+type VaultRestore struct {
+	Feed       bool `json:"feed"`
+	Membership bool `json:"membership"`
+}
+
+// VaultFeed returns up to limit feed entries after the cursor, the tree head, whether more
+// follow and the restore state: the feed fenced (ConfirmVaultFeed, RestartVaultFeed) and the
+// membership awaiting its replay (ReplayVault). The feed is never pruned, so a new device verifies the whole tree from entry 1.
+func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, limit int) (entries []vault.FeedEntry, head vault.TreeHead, more bool, state VaultRestore, err error) {
 	if after < 0 || limit < 1 {
-		return nil, head, false, ErrInvalid
+		return nil, head, false, state, ErrInvalid
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		entries, head, more = []vault.FeedEntry{}, vault.TreeHead{}, false
+		entries, head, more, state = []vault.FeedEntry{}, vault.TreeHead{}, false, VaultRestore{}
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
 			return err
 		}
+		var fenced, restored int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &restored); err != nil {
+			return err
+		}
+		state = VaultRestore{Feed: fenced != 0, Membership: restored != 0}
 		if head, _, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
 			return err
 		}
@@ -303,26 +319,21 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 				more = true
 				break
 			}
-			var e vault.FeedEntry
+			var seq int64
 			var kind, body string
-			if err := rows.Scan(&e.Seq, &kind, &body); err != nil {
+			if err := rows.Scan(&seq, &kind, &body); err != nil {
 				return err
 			}
-			if kind == "op" {
-				e.Op = new(vault.Deletion)
-				err = json.Unmarshal([]byte(body), e.Op)
-			} else {
-				e.Revision = new(vault.Revision)
-				err = json.Unmarshal([]byte(body), e.Revision)
-			}
+			e, err := decodeFeedEntry(kind, body)
 			if err != nil {
 				return err
 			}
+			e.Seq = seq
 			entries = append(entries, e)
 		}
 		return rows.Err()
 	})
-	return entries, head, more, err
+	return entries, head, more, state, err
 }
 
 // VaultTree pages a vault's placed, unpurged items by ID after afterID. head and feed are the
@@ -418,7 +429,7 @@ ORDER BY x.org_id,x.vault_id,x.file_id,x.revision`)
 			cmp.Compare(a.file, b.file), cmp.Compare(a.revision, b.revision))
 	})
 	for _, e := range all {
-		if err := appendVaultFeed(ctx, tx, e.org, e.vault, e.kind, e.body); err != nil {
+		if err := insertVaultFeedRow(ctx, tx, e.org, e.vault, e.kind, e.body); err != nil {
 			return err
 		}
 	}

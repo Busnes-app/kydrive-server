@@ -5,6 +5,10 @@ import "errors"
 // ErrRestored refuses a write to a vault restored from a backup until a member replays it.
 var ErrRestored = errors.New("vault restored from a backup: replay its log first")
 
+// ErrFeedRestored refuses a tree statement or version for a vault restored from a backup until a
+// device shows the witness agrees with the restored feed or a manager restarts it.
+var ErrFeedRestored = errors.New("vault files restored from a backup: confirm or restart the feed first")
+
 // MaxReplay bounds the records one replay carries.
 const MaxReplay = 256
 

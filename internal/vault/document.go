@@ -233,13 +233,15 @@ func (d Deletion) validTree() bool {
 	return false
 }
 
-// FeedEntry is one entry of a vault's change feed: a tree statement or a version's signed
-// revision manifest. Seq is the server's cursor and is not signed; the statement chain and
-// each file's contiguous revision numbers are what a client checks (pkg/vaultclient Tree).
+// FeedEntry is one entry of a vault's change feed: a tree statement, a version's signed
+// revision manifest or a manager's restart after a restore (feed.go). Seq is the server's
+// cursor and is not signed; the feed log (Record, Next), the statement chain and each file's
+// contiguous revision numbers are what a client checks (pkg/vaultclient Tree).
 type FeedEntry struct {
-	Seq      int64     `json:"seq"`
-	Op       *Deletion `json:"op,omitempty"`
-	Revision *Revision `json:"revision,omitempty"`
+	Seq      int64        `json:"seq"`
+	Op       *Deletion    `json:"op,omitempty"`
+	Revision *Revision    `json:"revision,omitempty"`
+	Restart  *FeedRestart `json:"restart,omitempty"`
 }
 
 // TreeHead is the newest tree statement: its Sequence and Hash.

@@ -78,13 +78,20 @@ opens the vault forwards them. The threats, the alternatives and the residual (a
 never saw the newer head cannot detect KyDrive and the witness rolling back together) are in
 [the rollback design](superpowers/specs/2026-12-06-vault-witness-rollback.md).
 
-**Open release gate: tree and file rollback.** The witness and the pins cover the membership
-log only. The encrypted tree (`TreeHead`, "Encrypted tree" below) is checked as a signed chain
-but not pinned or witnessed: a KyDrive that serves an older tree feed, within one membership
-generation, makes every device show older files as current. Pinning the tree head on devices
-alone would lock every device out of every vault after an honest capsule restore, which
-legitimately loses files uploaded after the snapshot and has no tree replay. The proposed
-design is in the rollback spec ("Open release gate: tree rollback"). It is not built.
+**Tree and file rollback (the feed log).** The vault's feed (tree statements, version manifests
+and restarts) is a witnessed hash chain too, one witness log per restart epoch
+(`internal/vault/feed.go`). Devices forward KyDrive's feed receipts
+(`GET /api/vaults/{id}/feed/receipts?epoch=&after=`) to the witness, keep the newest feed head
+they confirmed per vault (the web vault: `kydrive-vault-feed:<user>:<vault>`), and refuse a feed
+older than that pin or the witness's head (`Session.CheckFeed`), so a restored or dishonest
+KyDrive cannot show older files or versions as current. After a KyDrive restore that lost feed
+entries the witness saw, every member's device refuses the vault until a manager accepts the
+restored copy: a signed restart (`POST /api/vaults/{id}/feed/restart`) that names the lost
+range and starts the next epoch. Until then, or until a manager's device shows the witness agrees
+with the restored feed (`POST /api/vaults/{id}/feed/confirm`, which a manager's web app sends
+itself after replaying an unchanged membership), KyDrive refuses new files and versions in a
+restored vault; other members see that it is read-only until a manager opens it. The design, threats and residuals are in the rollback spec
+("Tree and file rollback: the feed log").
 
 Keep apart: the witness signing key (offline escrow), the database backups, and the marker
 (on the witness host, outside the state directory and the backups). Run each step as the
@@ -121,6 +128,13 @@ witness account.
    copies lost exist only on devices: a device that saw them refuses the restored log, and a
    manager's native device that holds them replays and confirms them, past the witness's head;
    KyDrive then serves their receipts again and devices forward them to the witness.
+   Then, for each vault whose files changed after the backup, a manager opens it in the web app
+   and chooses **Accept the restored copy** (members see "These files are older than before"
+   until then). A vault with no file changes after the backup opens with no restart. A backup
+   older than an earlier restore works the same way: the restart skips the epochs the witness
+   already holds (up to 64). If the vault's members did not change after the backup, the web
+   app replays them itself first; if they did, a device that saw the changes must replay them
+   before the restored copy can be accepted.
 
 Never copy an older database over a running witness, delete or edit the marker to make it
 start, run `-initialize` to replace a database (it refuses while the marker exists), or back

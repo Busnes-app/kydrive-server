@@ -70,7 +70,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
-		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "sealBegin", "openBegin":
+		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -248,9 +248,13 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		b.tree = vaultclient.NewTree(in.Vault)
 		return nil, nil
-	case "treeVerify", "treeList", "treeChange":
+	case "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
+		}
+		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
+		if (action == "treeList" || action == "treeChange") && !b.tree.Confirmed() {
+			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
 	case "sealBegin":
@@ -266,7 +270,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		// Only the revision the verified tree records opens: an older, validly signed one
 		// the server sends instead is a rollback.
-		if b.tree == nil {
+		if b.tree == nil || !b.tree.Confirmed() {
 			return nil, errors.New("Reset the vault tree first")
 		}
 		if v, ok := b.tree.Version(in.File, in.Number); !ok || !bytes.Equal(v.Unsigned(), in.Manifest.Unsigned()) {
@@ -357,6 +361,35 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 			return nil, err
 		}
 		return map[string]any{"head": b.tree.Head(), "cursor": b.tree.Cursor()}, nil
+	case "treeFeed":
+		head, err := b.vault.FeedHead(b.tree)
+		if err != nil {
+			return nil, err
+		}
+		logs, err := b.vault.FeedLogs(b.tree)
+		return map[string]any{"head": head, "logs": logs, "epoch": b.tree.Epoch(), "epochs": b.tree.Epochs()}, err
+	case "treeFeedLog":
+		var in struct{ Epoch int64 }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.FeedLog(in.Epoch)
+	case "treeCheckFeed":
+		var in vaultclient.FeedCheck
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.CheckFeed(b.tree, in)
+	case "treeRestart":
+		var in struct {
+			Checkpoint vault.Checkpoint
+			Pin        *vault.Head
+			Epoch      int64
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.SignFeedRestart(b.tree, in.Checkpoint, in.Pin, in.Epoch)
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {

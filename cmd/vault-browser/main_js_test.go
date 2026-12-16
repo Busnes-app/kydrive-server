@@ -110,12 +110,52 @@ func TestBrowserVaultActions(t *testing.T) {
 	history["Pin"] = head
 	must(t, "openVault", history, nil)
 
+	// confirm checks the verified feed against a witness checkpoint of its head, as the web
+	// vault does after reading the feed; nothing is listed or signed on an unconfirmed tree.
+	sign := func(h vault.Head) vault.Checkpoint {
+		c := vault.Checkpoint{Head: h, IssuedMS: time.Now().UnixMilli()}
+		m, _ := json.Marshal(struct {
+			Head     vault.Head `json:"head"`
+			IssuedMS int64      `json:"issued_ms"`
+		}{c.Head, c.IssuedMS})
+		c.Signature, _ = witness.Sign("kydrive-vault-checkpoint-v1", m)
+		return c
+	}
+	var feedPin *vault.Head
+	confirm := func() {
+		t.Helper()
+		var feed struct {
+			Head   vault.Head `json:"head"`
+			Logs   []string   `json:"logs"`
+			Epoch  int64      `json:"epoch"`
+			Epochs []int64    `json:"epochs"`
+		}
+		must(t, "treeFeed", nil, &feed)
+		var next string
+		must(t, "treeFeedLog", map[string]int64{"Epoch": 1}, &next)
+		if len(feed.Logs) != 2 || feed.Logs[0] != feed.Head.Log || feed.Logs[1] != next || feed.Epoch != 0 || len(feed.Epochs) != 1 || feed.Epochs[0] != 0 {
+			t.Fatalf("treeFeed returned %+v", feed)
+		}
+		ahead := feed.Head
+		ahead.Sequence++
+		if e := call(t, "treeCheckFeed", vaultclient.FeedCheck{Pin: feedPin, FirstOpen: feedPin == nil, Checkpoints: []vault.Checkpoint{sign(ahead)}, NextUnknown: true}, nil); e == "" {
+			t.Fatal("a feed behind the witness was confirmed")
+		}
+		var confirmed vault.Head
+		must(t, "treeCheckFeed", vaultclient.FeedCheck{Pin: feedPin, FirstOpen: feedPin == nil, Checkpoints: []vault.Checkpoint{sign(feed.Head)}, NextUnknown: true}, &confirmed)
+		feedPin = &confirmed
+	}
+
 	// Tree: create a file, then a version, and list it with its opened name.
 	file := uuid.NewString()
 	if e := call(t, "treeList", map[string]string{"Parent": ""}, nil); e == "" {
 		t.Fatal("listed a tree before treeReset")
 	}
 	must(t, "treeReset", map[string]string{"Vault": create.Vault}, nil)
+	if e := call(t, "treeChange", vaultclient.TreeChange{Action: vault.Create, Kind: vault.FileItem, Item: file, Name: "notes.txt"}, nil); e == "" {
+		t.Fatal("signed on an unconfirmed tree")
+	}
+	confirm()
 	var op vault.Deletion
 	must(t, "treeChange", vaultclient.TreeChange{Action: vault.Create, Kind: vault.FileItem, Item: file, Name: "notes.txt"}, &op)
 	var verified struct {
@@ -157,6 +197,10 @@ func TestBrowserVaultActions(t *testing.T) {
 	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 2, Revision: &sealed.Manifest}}}, &verified)
 
 	var items []treeEntry
+	if e := call(t, "treeList", map[string]string{"Parent": ""}, &items); e == "" {
+		t.Fatal("listed an unconfirmed tree")
+	}
+	confirm()
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
 	if len(items) != 1 || items[0] != (treeEntry{ID: file, Kind: vault.FileItem, State: "live", Latest: 1, Name: "notes.txt"}) {
 		t.Fatalf("treeList returned %+v", items)
@@ -170,6 +214,7 @@ func TestBrowserVaultActions(t *testing.T) {
 	op.Name[0] ^= 1
 	op, _ = op.Sign(signing)
 	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 3, Op: &op}}}, &verified)
+	confirm()
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
 	if len(items) != 2 || items[0].ID != other || !items[0].NameError || items[0].Name != "" {
 		t.Fatalf("an unopened name was not flagged: %+v", items)

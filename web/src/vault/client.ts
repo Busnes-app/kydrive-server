@@ -20,7 +20,7 @@ type Member = { user: string; fingerprint: string; role: string };
 // Checked is a member with the shared safety number for their key and whether this user verified it.
 export type Checked = Member & { safety: string; verified: boolean };
 type Head = { log: string; sequence: number; hash: string };
-type Checkpoint = { head: Head; issued_ms: number; signature: string };
+type Checkpoint = { head: Head; issued_ms: number; restored_ms?: number; signature: string };
 type VaultRecord = { vault: string; sequence: number; signer: string; state: { members: Member[] } };
 type Receipt = { log: string; link: { sequence: number } };
 type State = { generation: number; members: Member[] };
@@ -34,6 +34,9 @@ const pinName = (user: string) => `kydrive-vault-pins:${user}`;
 // headName holds the newest head this browser verified for one vault; a shorter or forked log is
 // refused. One key per vault, so tabs opening different vaults never overwrite each other's.
 const headName = (user: string, vault: string) => `kydrive-vault-head:${user}:${vault}`;
+// feedName holds the newest feed head this browser confirmed for one vault: a feed (files and
+// versions) older than it, or than the witness's, is refused (rollback spec, the feed log).
+const feedName = (user: string, vault: string) => `kydrive-vault-feed:${user}:${vault}`;
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
@@ -56,6 +59,19 @@ class Stale extends Error { constructor() { super('The encrypted workspace chang
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
 
+// The adapter's feed refusals (pkg/vaultclient ErrFeedRolledBack, ErrFeedBehind), by their start.
+const ROLLED_BACK = 'This workspace\'s files are older', BEHIND = 'The workspace\'s files changed on the witness';
+const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup. A device that saw those changes must replay them before the restore can be finished. Tell your administrator.';
+const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
+// MAX_EPOCH_SKIP is how far past the feed's epoch a restart may start (pkg/vaultclient maxEpochSkip).
+const MAX_EPOCH_SKIP = 64;
+const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
+
+// FeedRolledBack is a workspace whose files are older than this browser or the witness has seen.
+// canAccept: this user manages the vault and the witness holds newer files, so after a known
+// restore from a backup they may accept the restored copy (acceptRestoredCopy).
+export class FeedRolledBack extends Error { constructor(message: string, readonly canAccept: boolean) { super(message); } }
+
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
 // held for the account (wipeLocal) and refuses every request after it on this page.
 // wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
@@ -77,6 +93,10 @@ export class VaultSession {
   private unlocked = false;
   private active?: { vault: string; checkpoint: Checkpoint; state: State };
   private cursor = 0;
+  // restore: what the server still holds back after a restore from a backup (GET .../feed): the
+  // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
+  private pending = { feed: false, membership: false };
+  private notice = '';
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -108,14 +128,14 @@ export class VaultSession {
   }
 
   // wipeLocal forgets this account's device key, its envelope, any pending recovery, the pins,
-  // the verified marks, the newest heads and every archived key (a wipe removes everything this
+  // the verified marks, the newest membership and feed heads and every archived key (a wipe removes everything this
   // browser holds for the account), and locks the WebAssembly (the open vault and tree).
   isWiped(): boolean { return wipedAccounts.has(this.user); }
   private wipeLocal() {
     wipedAccounts.add(this.user);
     this.lock();
     const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user));
-    const prefixes = [headName(this.user, ''), archiveName(this.user, 0).replace(/0$/, '')];
+    const prefixes = [headName(this.user, ''), feedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, '')];
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
       if (k !== null && (exact.includes(k) || prefixes.some(p => k.startsWith(p)))) localStorage.removeItem(k);
@@ -336,6 +356,15 @@ export class VaultSession {
     if (record(v) && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string') return v as Head;
     throw damaged();
   }
+  // feedPin is the newest feed head this browser confirmed for the vault, null before its first open.
+  private feedPin(vault: string): Head | null {
+    const raw = localStorage.getItem(feedName(this.user, vault));
+    if (raw === null) return null;
+    let v: unknown;
+    try { v = JSON.parse(raw); } catch { throw damaged(); }
+    if (record(v) && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string') return v as Head;
+    throw damaged();
+  }
   private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
   private pinKey(user: string, fp: string) {
     const p = this.pins();
@@ -538,20 +567,137 @@ export class VaultSession {
   // witness has not seen (a restored witness), which open forwards, or a newer generation.
   private async reopen(vault: string) { await this.open(vault); await this.loadTree(); }
 
-  // loadTree verifies the whole tree feed from the start.
+  // loadTree verifies the whole tree feed from the start, then checks it against the witness.
   async loadTree() { const { vault } = this.need(); this.b.call('treeReset', { Vault: vault }); this.cursor = 0; await this.sync(); }
 
-  // sync verifies the feed entries after the last one verified.
-  async sync() {
+  // sync verifies the feed entries after the last one verified and checks the result: nothing is
+  // listed or signed on the tree until the feed is confirmed.
+  async sync() { await this.read(); await this.confirmFeed(); }
+
+  private async read() {
     const { vault } = this.need();
     for (;;) {
       const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${this.cursor}`);
       if (!record(page) || !Array.isArray(page.entries)) throw invalid();
+      this.pending = { feed: page.restored === true, membership: page.membership_restored === true };
       if (!page.entries.length) break;
       const r = this.b.call<{ cursor?: number }>('treeVerify', { Entries: page.entries });
       this.cursor = typeof r?.cursor === 'number' ? r.cursor : Number(page.next);
       if (page.more !== true) break;
     }
+  }
+
+  // forwardFeed gives the witness the receipts of one feed epoch it lacks and returns its checkpoint.
+  private async forwardFeed(epoch: number, log: string): Promise<Checkpoint> {
+    const { vault } = this.need();
+    const current = await this.request('GET', this.witnessPath(log));
+    let after = current.status === 404 ? 0 : (await response(current) as Checkpoint).head.sequence;
+    // Until the receipts run out, however long the feed (a first open after the upgrade forwards
+    // all of it); every page must move past the last, so a server cannot keep this looping.
+    for (;;) {
+      const v = await this.api('GET', `/api/vaults/${vault}/feed/receipts?epoch=${epoch}&after=${after}`);
+      if (!record(v) || !Array.isArray(v.receipts) || v.log !== log) throw invalid();
+      if (!v.receipts.length) break;
+      const next = (v.receipts[v.receipts.length - 1] as Receipt).link?.sequence;
+      if (typeof next !== 'number' || !(next > after)) throw invalid();
+      const r = await this.request('POST', this.witnessPath(log), v.receipts);
+      if (r.status === 409) break; // the witness holds a different, newer head: the check refuses
+      await response(r);
+      after = next;
+    }
+    return this.checkpoint(log);
+  }
+
+  // confirmFeed forwards the receipts the witness lacks for every epoch of the feed, asks it for
+  // their heads and has the WebAssembly check the feed against them and this browser's feed pin.
+  // A witness ahead may be another device's write: the feed is read again, twice at most. Only
+  // the check's rollback refusals become FeedRolledBack; any other error (a checkpoint that did
+  // not verify, the witness unavailable) is passed on as it is.
+  private async confirmFeed() {
+    const { vault } = this.need();
+    for (let attempt = 0; ; attempt++) {
+      const feed = this.treeFeed();
+      const checkpoints: Checkpoint[] = [];
+      for (let i = 0; i < feed.epochs.length; i++) checkpoints.push(await this.forwardFeed(feed.epochs[i], feed.logs[i]));
+      const next = await this.request('GET', this.witnessPath(feed.logs[feed.logs.length - 1]));
+      if (next.status !== 404) await response(next);
+      const last = checkpoints[checkpoints.length - 1];
+      const behind = last.head.sequence > feed.head.sequence;
+      if (behind && attempt < 2) { await this.read(); continue; }
+      // From the pin's read to the save nothing awaits, so another tab's newer pin is checked too.
+      const pin = this.feedPin(vault);
+      let confirmed: Head;
+      try {
+        confirmed = this.b.call<Head>('treeCheckFeed', { Pin: pin, FirstOpen: pin === null, Checkpoints: checkpoints, NextUnknown: next.status === 404 });
+      } catch (e) {
+        const message = e instanceof Error ? e.message : '';
+        if (!message.startsWith(ROLLED_BACK) && !message.startsWith(BEHIND)) throw e;
+        // A manager may accept a restored copy when the witness holds newer files of this epoch, a
+        // later epoch, or (the witness itself restored with loss) when this browser saw newer ones.
+        const witnessRestored = (last.restored_ms ?? 0) > 0 && pin !== null && pin.log === feed.head.log && pin.sequence > feed.head.sequence;
+        throw new FeedRolledBack(message.startsWith(BEHIND) ? ROLLED_BACK_MESSAGE : message, this.role() === 'manager' && (behind || next.status !== 404 || witnessRestored));
+      }
+      localStorage.setItem(feedName(this.user, vault), JSON.stringify(confirmed));
+      await this.finishRestore(last);
+      return;
+    }
+  }
+
+  // finishRestore lifts what a restore that lost nothing the witness saw still holds back, once
+  // this browser's check passed: the membership mark by an empty replay at the witness's head
+  // (refused if members changed since the backup), then the feed fence with the checkpoint that
+  // check used. Only a manager may; anyone else sees that the workspace is read-only until one does.
+  private async finishRestore(feedCheckpoint: Checkpoint) {
+    this.notice = '';
+    if (!this.pending.feed && !this.pending.membership) return;
+    if (this.role() !== 'manager') { this.notice = RESTORE_PENDING; return; }
+    const { vault } = this.need();
+    if (this.pending.membership) await this.replayUnchanged(await this.fresh());
+    if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
+    this.pending = { feed: false, membership: false };
+  }
+
+  // replayUnchanged clears a restored vault's membership mark with an empty replay at the witness's
+  // head; the server takes it only when the members did not change after the backup.
+  private async replayUnchanged(membership: Checkpoint) {
+    const { vault } = this.need();
+    const replay = await this.request('POST', `/api/vaults/${vault}/replay`, { records: [], keys: [], checkpoint: membership });
+    const replayed: unknown = replay.ok ? await replay.json().catch(() => null) : null;
+    if (!record(replayed) || replayed.restored !== false) throw new Error(MEMBERS_CHANGED);
+    this.pending.membership = false;
+  }
+
+  // restoreNotice is shown above the files while a restore waits for a manager ('' when none).
+  restoreNotice(): string { return this.notice; }
+
+  private treeFeed() {
+    const feed = this.b.call<{ head: Head; logs: string[]; epoch: number; epochs: number[] }>('treeFeed');
+    if (!record(feed) || !Array.isArray(feed.logs) || !Array.isArray(feed.epochs) || feed.logs.length !== feed.epochs.length + 1 || typeof feed.epoch !== 'number') throw invalid();
+    return feed;
+  }
+
+  // acceptRestoredCopy, run by a manager after a known restore from a backup, signs a restart that
+  // acknowledges the files the witness (or this browser) saw past this copy as lost, into the first
+  // epoch the witness does not know, posts it and confirms the feed. The restore reset leaves the
+  // vault read-only until its members are replayed: when they did not change since the backup, an
+  // empty replay at the witness's head clears that here; otherwise a device holding the lost
+  // membership records must replay them first.
+  async acceptRestoredCopy(): Promise<void> {
+    const { vault } = this.need();
+    const membership = await this.fresh();
+    const feed = this.treeFeed();
+    const checkpoint = await this.forwardFeed(feed.epoch, feed.logs[feed.logs.length - 2]);
+    let epoch = 0;
+    for (let e = feed.epoch + 1; e <= feed.epoch + MAX_EPOCH_SKIP; e++) {
+      const known = await this.request('GET', this.witnessPath(this.b.call<string>('treeFeedLog', { Epoch: e })));
+      if (known.status === 404) { epoch = e; break; }
+      await response(known);
+    }
+    if (!epoch) throw new Error(`The witness holds the next ${MAX_EPOCH_SKIP} restore epochs of this workspace, so this copy cannot be accepted here. Tell your administrator.`);
+    const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault), Epoch: epoch });
+    if (this.pending.membership) await this.replayUnchanged(membership);
+    await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
+    await this.sync();
   }
 
   list(parent: string): Item[] {

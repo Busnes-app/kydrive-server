@@ -97,6 +97,7 @@ type Session struct {
 	signing   *hybridsig.PrivateKey
 	active    *openVault
 	floor     map[string]vault.Head // per vault, the newest head this Session opened
+	feedFloor map[string]vault.Head // per vault, the newest feed head CheckFeed accepted
 }
 
 func NewSession(user, org string, identity *Identity) (*Session, error) {

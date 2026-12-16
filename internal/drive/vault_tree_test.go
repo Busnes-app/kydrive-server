@@ -1,12 +1,16 @@
 package drive_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store/migrations"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -69,5 +73,124 @@ func TestVaultFeedBackfill(t *testing.T) {
 	var feed int
 	if err := o.db.QueryRow(`SELECT feed_sequence FROM drive_vaults WHERE id=?`, v).Scan(&feed); err != nil || !slices.Equal(got, want) || feed != 4 {
 		t.Fatalf("feed %q (cursor %d), want %q", got, feed, want)
+	}
+}
+
+// TestVaultFeedLinkFill: schema 52 gives every existing feed row the link a client computes
+// for it in the witnessed feed log (vault.FeedLink), per vault from epoch 0's anchor, S1
+// purges included; an empty feed keeps its anchor as the head.
+func TestVaultFeedLinkFill(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	v, empty, log, emptyLog := uuid.NewString(), uuid.NewString(), vault.Digest([]byte("log")), vault.Digest([]byte("empty"))
+	bodies := []struct{ kind, body string }{
+		{"op", `{"action":"create","kind":"file","sequence":1,"nonce":"n1"}`},
+		{"version", `{"number":1,"digest":"d"}`},
+		{"op", `{"action":"purge","revision":1,"nonce":"n2"}`},
+	}
+	// More rows than one fill batch holds, so the head carries across batches.
+	for i := range 1200 {
+		bodies = append(bodies, struct{ kind, body string }{"version", fmt.Sprintf(`{"number":%d,"digest":"d"}`, i+2)})
+	}
+	for _, q := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace,feed_sequence) VALUES('org-a',?,?,1,'h',?,1203)`, []any{v, log, o.teamA.ID}},
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES('org-a',?,?,1,'h',?)`, []any{empty, emptyLog, o.teamA.ID}},
+	} {
+		if _, err := o.db.Exec(q.query, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, b := range bodies {
+		if _, err := o.db.Exec(`INSERT INTO drive_vault_feed(org_id,vault_id,seq,kind,body) VALUES('org-a',?,?,?,?)`, v, i+1, b.kind, b.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := drive.FillVaultFeedLinks(o.ctx, o.d); err != nil {
+		t.Fatal(err)
+	}
+	head := vault.FeedGenesis(log, 0)
+	for i, b := range bodies {
+		var e vault.FeedEntry
+		if b.kind == "op" {
+			e.Op = new(vault.Deletion)
+			_ = json.Unmarshal([]byte(b.body), e.Op)
+		} else {
+			e.Revision = new(vault.Revision)
+			_ = json.Unmarshal([]byte(b.body), e.Revision)
+		}
+		want, _ := vault.FeedLink(log, 0, head, e)
+		var epoch, sequence int64
+		var previous string
+		if err := o.db.QueryRow(`SELECT epoch,link_sequence,link_previous FROM drive_vault_feed WHERE vault_id=? AND seq=?`, v, i+1).Scan(&epoch, &sequence, &previous); err != nil {
+			t.Fatal(err)
+		}
+		if epoch != 0 || sequence != want.Sequence || previous != want.Previous {
+			t.Fatalf("row %d: epoch %d link %d %s, want %+v", i+1, epoch, sequence, previous, want)
+		}
+		head.Sequence, head.Hash = want.Sequence, want.Hash()
+	}
+	if head.Sequence != int64(len(bodies))+1 {
+		t.Fatalf("head %+v", head)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_feed WHERE vault_id=?`, empty); n != 0 {
+		t.Fatalf("empty vault got %d rows", n)
+	}
+}
+
+// TestVaultFeedLinksOnSchema52Upgrade: a database at schema 51 with populated feeds reaches the
+// links a client computes through the production migration, across more than one fill batch.
+func TestVaultFeedLinksOnSchema52Upgrade(t *testing.T) {
+	t.Parallel()
+	testdb.SQLiteOnly(t, "upgrades from drive schema 51 to 52")
+	ctx := context.Background()
+	db := testdb.Open(t, testdb.Config(t))
+	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := drive.OpenAt(ctx, db, testdb.Key, 51)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, log := uuid.NewString(), vault.Digest([]byte("upgrade log"))
+	if _, err := db.Exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,feed_sequence) VALUES(?,?,?,1,'h',?)`, drive.DefaultOrg, v, log, 701); err != nil {
+		t.Fatal(err)
+	}
+	var entries []vault.FeedEntry
+	for i := range 701 {
+		kind, body := "version", fmt.Sprintf(`{"number":%d,"digest":"d"}`, i+1)
+		if i%7 == 0 {
+			kind, body = "op", fmt.Sprintf(`{"action":"trash","kind":"file","sequence":%d,"nonce":"n%d"}`, i+1, i)
+		}
+		if _, err := db.Exec(`INSERT INTO drive_vault_feed(org_id,vault_id,seq,kind,body) VALUES(?,?,?,?,?)`, drive.DefaultOrg, v, i+1, kind, body); err != nil {
+			t.Fatal(err)
+		}
+		var e vault.FeedEntry
+		if kind == "op" {
+			e.Op = new(vault.Deletion)
+			_ = json.Unmarshal([]byte(body), e.Op)
+		} else {
+			e.Revision = new(vault.Revision)
+			_ = json.Unmarshal([]byte(body), e.Revision)
+		}
+		entries = append(entries, e)
+	}
+	if err := drive.Migrate(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	head := vault.FeedGenesis(log, 0)
+	for i, e := range entries {
+		want, _ := vault.FeedLink(log, 0, head, e)
+		var sequence int64
+		var previous string
+		if err := db.QueryRow(`SELECT link_sequence,link_previous FROM drive_vault_feed WHERE vault_id=? AND seq=?`, v, i+1).Scan(&sequence, &previous); err != nil {
+			t.Fatal(err)
+		}
+		if sequence != want.Sequence || previous != want.Previous {
+			t.Fatalf("row %d: link %d %s, want %+v", i+1, sequence, previous, want)
+		}
+		head.Sequence, head.Hash = want.Sequence, want.Hash()
 	}
 }
