@@ -12,6 +12,15 @@ Interface and behaviour changes, newest first.
   (`POST /api/vaults/{id}/feed/restart`). Drive schema 52 adds the feed rows' links (filled
   for existing vaults). Deploy the server and web bundle together; native clients need the
   same checks before they are protected (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`).
+- **Hosted web Drive links a stale browser again.** When the server no longer knows a hosted
+  browser's linked device or revoked it without a wipe (401 `Invalid device credential`, `device_key_required`
+  or `device_revoked` with `wipe:false`, for example after a rebuilt server, device expiry or sign-out), the
+  encrypted drive links the browser again once per page through the
+  PKCE approval with step-up and restores its key from the keyring, instead of stopping on "Invalid device
+  credential". When the server holds no key it makes a new one and archives the old local key under
+  `kydrive-vault-archive:<user>:<ms>`; the old key is never deleted unless the server's copy restored and the new key is stored. A revoked
+  or wiped device at unlock shows its message instead of starting a sign-in. `device_revoked` with `wipe:true`, `device_wipe_pending` and self-hosted passphrase browsers never relink,
+  apart from clearer messages.
 - **Hosted session and device lifetime ceilings, `vault-browser` SSO logout binding, and service token renewal.**
   KyIdentity back-channel logout takes effect for matching browser sessions as soon as
   KyDrive records the logout. Session IDs are scoped to the verified organization.

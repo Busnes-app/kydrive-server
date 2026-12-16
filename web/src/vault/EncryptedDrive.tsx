@@ -38,6 +38,24 @@ let queue: Promise<unknown> = Promise.resolve();
 function serial<T>(work: () => Promise<T>): Promise<T> { const next = queue.then(work, work); queue = next.catch(() => {}); return next; }
 const binding = new Map<string, Promise<string>>();
 
+// staleDevice is a refused device a hosted browser links again (internal/api devicePrincipal): an
+// unknown token or bad signature, a device linked before request signing, or one revoked without
+// a wipe (sign-out, back-channel logout, a session ended). A device revoked with a wipe
+// (wipe:true, device_wipe_pending) is never linked again.
+const refused = (e: unknown): e is HttpError => e instanceof HttpError && e.status === 401;
+const revokedDevice = (e: unknown) => refused(e) && (e.message === 'device_revoked' || e.message === 'device_wipe_pending');
+const staleDevice = (e: unknown) => refused(e) && (e.message === 'Invalid device credential' || e.message === 'device_key_required' || (e.message === 'device_revoked' && e.wipe === false));
+
+// deviceMessage says what a refused device means instead of the server's bare code.
+function deviceMessage(e: unknown): string | null {
+  if (!refused(e)) return null;
+  if (keyringScope() && staleDevice(e)) return 'This browser could not be linked to your drive again. Reload the page; if this keeps happening, tell your administrator.';
+  if (e.message === 'device_wipe_pending' || (e.message === 'device_revoked' && e.wipe !== false)) return 'This browser was removed from your account, so it cannot open encrypted files.';
+  if (e.message === 'device_revoked') return 'The link between this browser and your drive has ended (signing out or removing the browser ends it), so it cannot open encrypted files.';
+  if (!staleDevice(e)) return null;
+  return 'The server no longer recognises this browser (it was removed, or the server was restored). Your encryption key is still saved in this browser, so do not clear its site data; tell your administrator.';
+}
+
 const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
 
 export function saveAs(blob: Blob, name: string) {
@@ -101,7 +119,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
     if (e instanceof FeedRolledBack) { setRolled(e); return; }
-    setMessage(e instanceof Error ? e.message : 'Encrypted files are unavailable');
+    setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
   }, []);
 
   const show = useCallback((s: VaultSession, place = parent, inTrash = trash) => {
@@ -150,20 +168,30 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         if (!live) return;
         if (!kek) { setLockedBy(error ?? 'continued_without_key'); setPhase('locked'); return; }
         s.useKeyring(wrapFor(kek));
+        const approve = (body: Record<string, string>) => stepUp(() => change('/api/devices/approve', 'POST', body));
+        // A device the server no longer knows or revoked without a wipe (a rebuilt server, expiry,
+        // sign-out) is linked again once per page; the keyring restores the key, so nothing only
+        // this browser held is lost.
+        const relink = async (e: unknown) => { if (!staleDevice(e) || !s.relinkOnce()) throw e; await s.relinkHosted(approve); };
         if (!s.isUnlocked()) {
           try {
             if (s.needsPassphrase()) { setPhase('unlock'); return; }
             if (s.hasKey()) await s.unlockHosted();
-            else if (await s.link(body => stepUp(() => change('/api/devices/approve', 'POST', body))) === 'new') await s.createKeyHosted();
+            else if (await s.link(approve) === 'new') await s.createKeyHosted();
             else await s.restoreHosted();
           } catch (e) {
+            if (staleDevice(e)) await relink(e);
+            // A revoked or wiped device is told so: signing in again cannot bring it back.
+            else if (revokedDevice(e)) throw e;
             // A refused first write may only mean the 60-second window passed: sign in once more, then stop.
-            if (e instanceof HttpError && restartOnce()) { await unlockWithAccount(); return; }
-            throw e;
+            else if (e instanceof HttpError && restartOnce()) { await unlockWithAccount(); return; }
+            else throw e;
           }
           restartDone();
         }
         if (!live) return;
+        try { await open(s); } catch (e) { await relink(e); if (live) await open(s); }
+        return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
       await open(s);
     }).catch(e => { if (live) fail(e); });
