@@ -20,20 +20,47 @@ var (
 	// (another device may just have written) and check again; if it persists, the feed was
 	// rolled back, and a manager may restart it (SignFeedRestart) only after a known restore.
 	ErrFeedBehind = errors.New("The workspace's files changed on the witness after they were read")
+	// ErrFeedForked: a floor names the same log and sequence as the served feed with another
+	// hash, or two floors do. Neither wins; the vault stays closed. It starts as
+	// ErrFeedRolledBack does, so the web vault shows the same refusal.
+	ErrFeedForked = errors.New("This workspace's files are not the ones this device or your other devices have seen. The server may have been changed. Do not add files; tell your administrator.")
 )
 
 // FeedCheck is what CheckFeed compares the verified feed with.
 type FeedCheck struct {
 	// Pin is the newest feed head this device confirmed for the vault (CheckFeed's result),
-	// kept on the device. A nil Pin needs FirstOpen.
+	// kept on the device. A nil Pin with no Pins and no Record needs FirstOpen.
 	Pin       *vault.Head
 	FirstOpen bool
+	// Pins are further floors (rollback protection §4.3), each checked on its own: held by the
+	// served feed, or covered by a verified restart in it.
+	Pins []vault.Head
+	// Cancelled is this device's cancelled list for the vault (DecodeCancelled), which every
+	// check needs: a feed holding a cancelled head or a listed entry record is refused.
+	Cancelled *Cancelled
+	// Record is the vault's slot in the verified seen-heads record head (VerifySeen), if any.
+	// Its feed head is a floor too, and a non-zero Via must be a restart the served feed holds,
+	// starting the slot's epoch.
+	Record *SeenSlot
 	// Checkpoints are the witness's fresh checkpoints of every epoch's log (FeedLogs, all but
 	// the last, skipped epochs included), asked for after forwarding the receipts each lacked.
 	Checkpoints []vault.Checkpoint
 	// NextUnknown: the witness answered that it has no log for the next epoch (FeedLogs' last),
 	// so no restart beyond the served feed was ever forwarded.
 	NextUnknown bool
+}
+
+// floors are every floor in, the local pin first.
+func (in FeedCheck) floors() []vault.Head {
+	var out []vault.Head
+	if in.Pin != nil {
+		out = append(out, *in.Pin)
+	}
+	out = append(out, in.Pins...)
+	if in.Record != nil {
+		out = append(out, in.Record.Feed)
+	}
+	return out
 }
 
 // FeedHead is the head of the feed's current epoch: its log is the one to forward receipts for.
@@ -85,32 +112,81 @@ func (t *Tree) Confirmed() bool { return t.confirmed }
 
 // holdsFeed reports whether p is a head of the verified feed, of a closed epoch between its
 // restart's From and Lost, or of an epoch a restart skipped: a manager acknowledged both lost.
-func (t *Tree) holdsFeed(p vault.Head) bool {
+func (t *Tree) holdsFeed(p vault.Head) bool { return t.checkFloor(p) == nil }
+
+// checkFloor checks one floor on its own against the served feed: nil when the feed holds it or
+// a verified restart covers it, ErrFeedForked when the feed holds another hash at its log and
+// sequence (a closed epoch's Lost included), and ErrFeedRolledBack otherwise.
+func (t *Tree) checkFloor(p vault.Head) error {
 	if hash, ok := t.links[feedPos{p.Log, p.Sequence}]; ok {
-		return hash == p.Hash
+		if hash == p.Hash {
+			return nil
+		}
+		return ErrFeedForked
 	}
 	if t.skipped[p.Log] {
-		return true
+		// A skipped epoch's anchor is fixed: its genesis head is the log ID itself. Every later
+		// position was lost whole.
+		switch {
+		case p.Sequence < 1:
+			return ErrFeedRolledBack
+		case p.Sequence == 1 && p.Hash != p.Log:
+			return ErrFeedForked
+		}
+		return nil
 	}
-	c, ok := t.closed[p.Log]
-	return ok && (p == c[1] || p.Sequence > c[0].Sequence && p.Sequence < c[1].Sequence)
+	if c, ok := t.closed[p.Log]; ok {
+		switch {
+		case p == c[1] || p.Sequence > c[0].Sequence && p.Sequence < c[1].Sequence:
+			return nil
+		case p.Sequence == c[1].Sequence:
+			return ErrFeedForked
+		}
+	}
+	return ErrFeedRolledBack
 }
 
-// CheckFeed accepts the verified feed only if it holds the device's pin and the Session's floor,
-// every closed epoch's witness head is one it holds or its restart acknowledged lost, the
-// current epoch's checkpoint names exactly its head, and no later epoch exists. It returns the
-// head for the caller to store as the next pin (never lowering a stored one).
+// CheckFeed accepts the verified feed only if every floor (the device's pin, Pins, the record
+// slot and the Session's floor) is, on its own, held or covered by a verified restart, a record
+// slot's Via is a restart the feed holds, every closed epoch's witness head is one it holds or
+// its restart acknowledged lost, the current epoch's checkpoint names exactly its head, and no
+// later epoch exists. It returns the head for the caller to store as the next pin (never
+// lowering a stored one).
 func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	logs, err := b.FeedLogs(t)
 	if err != nil {
 		return vault.Head{}, err
 	}
-	if in.Pin == nil && !in.FirstOpen {
+	floors := in.floors()
+	if len(floors) == 0 && !in.FirstOpen {
 		return vault.Head{}, errors.New("Pass the feed head this device saw last, or FirstOpen")
 	}
-	floor, floored := b.feedFloor[t.vault]
-	if in.Pin != nil && !t.holdsFeed(*in.Pin) || floored && !t.holdsFeed(floor) {
-		return vault.Head{}, ErrFeedRolledBack
+	if err := t.checkCancelled(in.Cancelled); err != nil {
+		return vault.Head{}, err
+	}
+	if floor, floored := b.feedFloor[t.vault]; floored {
+		floors = append(floors, floor)
+	}
+	// A fork anywhere wins over a rollback anywhere: neither floor is chosen. Two floors that
+	// disagree at one position fork even where a restart covers that position.
+	if floorsDisagree(floors) {
+		return vault.Head{}, ErrFeedForked
+	}
+	var refusal error
+	for _, p := range floors {
+		if err := t.checkFloor(p); errors.Is(err, ErrFeedForked) {
+			return vault.Head{}, err
+		} else if err != nil {
+			refusal = err
+		}
+	}
+	if refusal != nil {
+		return vault.Head{}, refusal
+	}
+	if r := in.Record; r != nil && r.Via != "" {
+		if epoch, ok := t.restarts[r.Via]; !ok || epoch != r.Epoch {
+			return vault.Head{}, ErrFeedForked
+		}
 	}
 	if len(in.Checkpoints) != len(logs)-1 {
 		return vault.Head{}, errors.New("Ask the witness about every epoch of the feed")
@@ -137,15 +213,55 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	return t.feed, nil
 }
 
+// floorsDisagree reports two floors at the same log and sequence with different hashes.
+func floorsDisagree(floors []vault.Head) bool {
+	seen := make(map[feedPos]string, len(floors))
+	for _, f := range floors {
+		pos := feedPos{f.Log, f.Sequence}
+		if hash, ok := seen[pos]; ok && hash != f.Hash {
+			return true
+		}
+		seen[pos] = f.Hash
+	}
+	return false
+}
+
+// feedEpoch is the epoch of one of the open vault's feed logs, or -1.
+func (b *Session) feedEpoch(log string) int64 {
+	for e := int64(0); e < vault.MaxFeedEpochs; e++ {
+		if vault.FeedLog(b.active.head.Log, e) == log {
+			return e
+		}
+	}
+	return -1
+}
+
+// RestartInput is what a manager's SignFeedRestart signs a restart from.
+type RestartInput struct {
+	// Checkpoint is the feed witness's fresh checkpoint of the current epoch's log.
+	Checkpoint vault.Checkpoint
+	// Floors are the manager device's floors for the vault: its local pin and its verified
+	// record slot's feed head.
+	Floors []vault.Head
+	// FirstUnknown is the first epoch the witness does not know (FeedLog, then the witness).
+	FirstUnknown int64
+	// Notice is the operator's notice for this restore, or nil for the discard path (a restart
+	// whose Notice is vault.NoNotice). Trust comes from the device's own configuration.
+	Notice *vault.RestoreNotice
+	Trust  vault.NoticeTrust
+}
+
 // SignFeedRestart is a manager's acknowledgement that the current epoch's entries past the
-// verified head were lost in a restore, up to the witness's head in checkpoint (the current
-// epoch's), and that every epoch between the current one and epoch was lost. epoch is the
-// first epoch the witness does not know: the next one, or a later one when the backup predates
-// an earlier restart. When the witness was itself restored with loss (a non-zero RestoredMS),
-// the manager's own pin may name a later head of the current epoch, which the restart then
-// covers too. Post it with the membership checkpoint and this feed checkpoint; afterwards every
-// device whose pin it covers opens the feed.
-func (b *Session) SignFeedRestart(t *Tree, checkpoint vault.Checkpoint, pin *vault.Head, epoch int64) (vault.FeedRestart, error) {
+// verified head were lost in a restore, up to the witness's head in in.Checkpoint (the current
+// epoch's), and that every epoch between the current one and the restart's was lost. The epoch
+// is max(in.FirstUnknown, the highest floor's epoch + 1), at most vault.MaxFeedEpochSkip ahead
+// and below vault.MaxFeedEpochs. When the witness was itself restored with loss (a non-zero
+// RestoredMS), Lost may extend to a floor of the current epoch that the feed does not hold.
+// Every floor must be covered: a floor of the current epoch past Lost, or of a closed epoch the
+// feed does not hold, is refused. With a notice, the restart is exactly the notice's (vault,
+// From, Lost, Epoch) and the notice must verify (vault.VerifyRestoreNotice); otherwise it is
+// refused. Post it with the membership checkpoint and this feed checkpoint.
+func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, error) {
 	head, err := b.FeedHead(t)
 	if err != nil {
 		return vault.FeedRestart{}, err
@@ -157,16 +273,64 @@ func (b *Session) SignFeedRestart(t *Tree, checkpoint vault.Checkpoint, pin *vau
 	if member, _ := b.active.records[len(b.active.records)-1].State.Member(b.user); member.Role != vault.Manager {
 		return vault.FeedRestart{}, errors.New("Only a vault manager can accept a restored copy")
 	}
+	checkpoint := in.Checkpoint
 	if vault.VerifyCheckpoint(b.active.witness, checkpoint, checkpoint.Head, time.Now()) != nil || checkpoint.Head.Log != head.Log {
 		return vault.FeedRestart{}, errors.New("The vault witness checkpoint did not verify")
 	}
-	lost := checkpoint.Head
-	if pin != nil && pin.Log == head.Log && pin.Sequence > lost.Sequence && checkpoint.RestoredMS != 0 && !t.holdsFeed(*pin) {
-		lost = *pin
+	if floorsDisagree(in.Floors) {
+		return vault.FeedRestart{}, ErrFeedForked
 	}
-	r := vault.FeedRestart{Document: doc, From: head, Lost: lost, Epoch: epoch}
-	if lost.Sequence < head.Sequence || !r.Restarts(t.epoch) || epoch > t.epoch+maxEpochSkip || !r.Valid() {
+	notCovered := errors.New("This restored copy does not cover what this device has seen")
+	lost, epoch := checkpoint.Head, in.FirstUnknown
+	for _, f := range in.Floors {
+		fe := b.feedEpoch(f.Log)
+		switch {
+		case fe < 0:
+			return vault.FeedRestart{}, notCovered
+		case fe > t.epoch:
+			epoch = max(epoch, fe+1) // a later epoch than the served feed's: skipped, lost whole
+		case fe < t.epoch:
+			if !t.holdsFeed(f) {
+				return vault.FeedRestart{}, notCovered
+			}
+		case f.Sequence > lost.Sequence && checkpoint.RestoredMS != 0 && t.checkFloor(f) == ErrFeedRolledBack:
+			lost = f
+		}
+	}
+	for _, f := range in.Floors {
+		if f.Log == head.Log && !t.holdsFeed(f) && f != lost && (f.Sequence <= head.Sequence || f.Sequence >= lost.Sequence) {
+			return vault.FeedRestart{}, notCovered
+		}
+	}
+	notice := vault.NoNotice
+	if in.Notice != nil {
+		notice = in.Notice.Digest()
+	}
+	r := vault.FeedRestart{Document: doc, From: head, Lost: lost, Epoch: epoch, Notice: notice}
+	if lost.Sequence < head.Sequence || !r.Restarts(t.epoch) || !r.Valid() {
 		return vault.FeedRestart{}, errors.New("Nothing newer than this copy was seen, so there is nothing to accept")
 	}
+	if !r.WithinCaps(t.epoch) {
+		return vault.FeedRestart{}, errors.New("This workspace has been restored too many times to accept another restored copy")
+	}
+	if in.Notice != nil && vault.VerifyRestoreNotice(*in.Notice, r, in.Trust, b.active.witness, checkpoint, time.Now()) != nil {
+		return vault.FeedRestart{}, errors.New("The restore notice does not match this restored copy")
+	}
 	return r.Sign(b.signing)
+}
+
+// Restarts are the verified restarts in the feed, oldest first.
+func (t *Tree) Restarts() []vault.FeedRestart { return t.restartList }
+
+// CheckRestartNotice checks a restart read from a verified feed against the notice KyDrive
+// serves for it: the notice verifies as issued under trust and binds r exactly. Freshness was
+// checked when the restart was accepted; a later reader checks only the binding.
+func (b *Session) CheckRestartNotice(r vault.FeedRestart, n vault.RestoreNotice, trust vault.NoticeTrust) error {
+	if b.active == nil {
+		return errors.New("Open a verified vault first")
+	}
+	if !r.Noticed() || n.VerifyIssued(trust, b.active.witness) != nil || !n.Binds(r) {
+		return errors.New("The restore notice does not match this restored copy")
+	}
+	return nil
 }

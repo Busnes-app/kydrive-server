@@ -130,6 +130,15 @@ func (f *feedWitness) open(t *testing.T, b *Session, entries []vault.FeedEntry, 
 	return tree, head, err
 }
 
+// restartAt is a restart input with the device's pin as its only floor.
+func restartAt(cp vault.Checkpoint, pin *vault.Head, firstUnknown int64) RestartInput {
+	in := RestartInput{Checkpoint: cp, FirstUnknown: firstUnknown}
+	if pin != nil {
+		in.Floors = []vault.Head{*pin}
+	}
+	return in
+}
+
 func withEntry(entries []vault.FeedEntry, e vault.FeedEntry) []vault.FeedEntry {
 	return renumber(append(append([]vault.FeedEntry{}, entries...), e))
 }
@@ -203,7 +212,7 @@ func TestCheckFeedRefusesOlderTreeAndVersion(t *testing.T) {
 	// A fork at the pin's sequence is refused too.
 	fork := pin
 	fork.Hash = vault.Digest([]byte("other"))
-	if _, _, err := f.open(t, v.ed, v.entries, &fork); !errors.Is(err, ErrFeedRolledBack) {
+	if _, _, err := f.open(t, v.ed, v.entries, &fork); !errors.Is(err, ErrFeedForked) {
 		t.Fatalf("forked pin: %v", err)
 	}
 }
@@ -235,10 +244,10 @@ func TestCheckFeedRestartAfterRestore(t *testing.T) {
 		t.Fatalf("manager before a restart: %v", err)
 	}
 	lost := must(f.witness.Current(t.Context(), pin.Log))
-	if _, err := v.ed.SignFeedRestart(mgrTree, lost, nil, 1); err == nil {
+	if _, err := v.ed.SignFeedRestart(mgrTree, restartAt(lost, nil, 1)); err == nil {
 		t.Fatal("an editor signed a restart")
 	}
-	restart := must(v.mgr.SignFeedRestart(mgrTree, lost, nil, 1))
+	restart := must(v.mgr.SignFeedRestart(mgrTree, restartAt(lost, nil, 1)))
 	if restart.Lost != pin || restart.From != must(v.mgr.FeedHead(mgrTree)) {
 		t.Fatalf("restart %+v", restart)
 	}
@@ -257,10 +266,10 @@ func TestCheckFeedRestartAfterRestore(t *testing.T) {
 	nothingLost.Lost = restart.From
 	nothingLost = must(nothingLost.Sign(v.mgr.signing))
 	// At most 64 epochs ahead: the signer refuses 65, and a device refuses a restart that does.
-	if _, err := v.mgr.SignFeedRestart(mgrTree, lost, nil, 65); err == nil {
+	if _, err := v.mgr.SignFeedRestart(mgrTree, restartAt(lost, nil, 65)); err == nil {
 		t.Fatal("signed a restart 65 epochs ahead")
 	}
-	if _, err := v.mgr.SignFeedRestart(mgrTree, lost, nil, 64); err != nil {
+	if _, err := v.mgr.SignFeedRestart(mgrTree, restartAt(lost, nil, 64)); err != nil {
 		t.Fatalf("a restart 64 epochs ahead: %v", err)
 	}
 	tooFar := restart
@@ -352,10 +361,10 @@ func TestCheckFeedCoordinatedRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	cp := must(f.witness.Current(t.Context(), mgrPin.Log))
-	if _, err := v.mgr.SignFeedRestart(mgrTree, cp, nil, 1); err == nil {
+	if _, err := v.mgr.SignFeedRestart(mgrTree, restartAt(cp, nil, 1)); err == nil {
 		t.Fatal("restart with nothing lost")
 	}
-	restart := must(v.mgr.SignFeedRestart(mgrTree, cp, &mgrPin, 1))
+	restart := must(v.mgr.SignFeedRestart(mgrTree, restartAt(cp, &mgrPin, 1)))
 	if restart.Lost != mgrPin {
 		t.Fatalf("restart lost %+v, want the manager's pin", restart.Lost)
 	}
@@ -396,7 +405,7 @@ func TestCheckFeedSecondRestoreAcrossRestart(t *testing.T) {
 	if !errors.Is(err, ErrFeedBehind) {
 		t.Fatal(err)
 	}
-	first := must(v.mgr.SignFeedRestart(mgrTree, must(f.witness.Current(t.Context(), vault.FeedLog(f.membership(), 0))), nil, 1))
+	first := must(v.mgr.SignFeedRestart(mgrTree, restartAt(must(f.witness.Current(t.Context(), vault.FeedLog(f.membership(), 0))), nil, 1)))
 	epoch1 := withEntry(v.entries[:firstBackup], vault.FeedEntry{Restart: &first})
 	tree1, edPin, err := f.open(t, v.ed, epoch1, nil)
 	if err != nil {
@@ -421,11 +430,11 @@ func TestCheckFeedSecondRestoreAcrossRestart(t *testing.T) {
 	}
 	cp := must(f.witness.Current(t.Context(), vault.FeedLog(f.membership(), 0)))
 	// A restart into epoch 1, which the witness already holds, is refused by devices.
-	clash := must(v.mgr.SignFeedRestart(mgrTree, cp, nil, 1))
+	clash := must(v.mgr.SignFeedRestart(mgrTree, restartAt(cp, nil, 1)))
 	if _, _, err := f.open(t, v.ed, withEntry(second, vault.FeedEntry{Restart: &clash}), &edPin); err == nil {
 		t.Fatal("restart into an epoch the witness already holds accepted")
 	}
-	restart := must(v.mgr.SignFeedRestart(mgrTree, cp, nil, 2))
+	restart := must(v.mgr.SignFeedRestart(mgrTree, restartAt(cp, nil, 2)))
 	reopened := withEntry(second, vault.FeedEntry{Restart: &restart})
 	if _, head, err := f.open(t, v.ed, reopened, &edPin); err != nil || head.Log != vault.FeedLog(f.membership(), 2) {
 		t.Fatalf("pinned device after the second restart: %+v %v", head, err)
