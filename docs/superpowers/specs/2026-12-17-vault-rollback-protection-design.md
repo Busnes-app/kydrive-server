@@ -1,7 +1,7 @@
 # Vault rollback protection: launch closure
 
-Status: design, revision 4 (17 Dec 2026), after council rounds 1–3. Round 4 was approved by
-the owner and is limited to the r3 fixes. Nothing here is built. Council ruling: the cross-device record (§4) blocks the hosted web launch.
+Status: design, revision 5 (17 Dec 2026), after council rounds 1–4. Revision 5 closes the r4
+blockers only. The owner approves it without a further council round. Nothing here is built. Council ruling: the cross-device record (§4) blocks the hosted web launch.
 
 This design covers the launch item "Drive rollback protection". A server that is malicious,
 or restored from a backup, must not silently serve an older encrypted tree or file version to
@@ -15,14 +15,22 @@ a client that has already seen a newer one. Most of this is built:
 This document does not redesign that work. It maps the launch item to the built mechanisms
 (§2), names what is open (§3), and designs the remaining pieces (§4–§8).
 
+## Changes since r4
+
+| r4 blocker | Change | Verification |
+|---|---|---|
+| 1 An intent could be cleared before a delayed commit landed | Each write carries an `intent_id`. KyDrive records each intent's outcome (committed with H, or cancelled) in the same transaction as the commit. A device clears an intent only when H is in the witnessed record, or when KyDrive's cancel answer says `cancelled` and the verified feed does not hold H. A feed showing B no longer clears anything. A cancelled intent can never commit. A late commit that a dishonest KyDrive lets through is caught by the cancelled-heads list (§4.4). | `TestVaultWriteIntentDelayedCommit` (§10) |
+| 2 Tabs could overwrite each other's intent | Each intent is stored under its own key, `kydrive-vault-intent:<user>:<vault>:<intent_id>`. All intent work runs inside a per-vault Web Lock, `kydrive-vault-write:<user>:<vault>`, which the browser releases when a tab crashes. Without Web Locks the vault is read-only. A tab deletes only its own `intent_id`. Two tabs writing at once are defined in §4.4. | `two tabs write the same vault` (§10) |
+| 3 Compacted logs could not verify intermediate floor transitions | Compaction now **refuses while a device could still need the entries**. The rollover link list is removed. KyIdentity deletes a log's sealed entries only when every linked device's record pin is in a later log, or the device has been unlinked. A device whose pin's entries are missing refuses. Every transition a device holds a pin for stays independently verifiable (§4.2). | `TestSeenHeadsCompactionWaitsForPins` and `TestSeenHeadsDropAndRestoreBeforeRollover` (§10) |
+
 ## Changes since r3
 
 Revision 4 makes only the r3 fixes. It adds no new mechanism beyond what they require.
 
 | r3 finding | Change |
 |---|---|
-| 1 The own write had no durable state | Before sending a write, the device stores a **write intent**: the base head, the entry records, and the head H they produce, which is computable in advance. The intent is stored in the same storage as the pins, and it is also the write hold. If that storage fails, the write is not sent. On every open, and before any write, an intent is reconciled against the served feed and the witnessed record. A lost commit response is resolved the same way. A damaged intent closes the vault (§4.4). |
-| 2 Rollover deletion broke old pins | A rollover entry now carries its log's full, padded link list. It is the signed bridge. KyIdentity keeps every rollover entry for the account's lifetime and deletes only the middle entries of older logs. A device with an old pin verifies the pin against that list, the chain of rollovers, and its own stored slots (§4.2). |
+| 1 The own write had no durable state | Before sending a write, the device stores a **write intent**: the base head, the entry records, and the head H they produce, which is computable in advance. The intent is stored in the same storage as the pins, and it is also the write hold. If that storage fails, the write is not sent. On every open, and before any write, an intent is reconciled against the served feed and the witnessed record. A lost commit response is resolved the same way. A damaged intent closes the vault. *The clearing rule and the single-intent key are superseded by r4 rows 1 and 2.* |
+| 2 Rollover deletion broke old pins | A rollover entry now carries its log's full, padded link list. It is the signed bridge. KyIdentity keeps every rollover entry for the account's lifetime and deletes only the middle entries of older logs. A device with an old pin verifies the pin against that list, the chain of rollovers, and its own stored slots. *Superseded by r4 row 3.* |
 | 3 The notice did not enforce its loss and checkpoint | The notice adds a unique `restore_id`. Devices and KyDrive require exact equality of deployment, vault, `From`, `Lost` and `Epoch` with the restart. They verify the notice's embedded checkpoint (signature, head = `Lost`), and require its `restored_ms` to equal the fresh checkpoint's. Otherwise they refuse (§5.1). |
 | 4 Rotation for a device with only the new key (non-blocking) | The new log's first entry, signed by the new key, names the old public key, and the old key's successor entry is sealed to both recipients, so the binding is mutual (§4.1). |
 | 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing 5-minute device-clock freshness check bounds the witness clock (§5.1). |
@@ -142,25 +150,24 @@ gone.
 - **Log.** Entries are `vault.Link`s. The anchor is
   `SHA-256("kydrive-seen-heads-v1" NUL org NUL drive_user NUL key fingerprint NUL log index)`,
   and `Record` is the SHA-256 of the sealed entry.
-- **Rollover (the signed bridge).** When a log reaches 511 entries, the next write is a
-  `rollover` entry, the last entry of log *i*.
-  - It carries the full slots and the list of every link in log *i*, padded to 512 (about
-    40 KB).
-  - Only a device that has verified every entry of log *i*, the floor rule included, writes it.
-    Its signature attests to that check.
-  - Log *i+1* starts with the same slots, citing the rollover's link.
-  - KyIdentity keeps the current and previous logs in full, and **every rollover entry for the
-    account's lifetime**. Only the middle entries of older logs are deleted.
-- **Verifying from a pin in a compacted log *j*.** All of these must pass:
-  1. the pin's link is in log *j*'s rollover link list, and the list is hash-continuous up to
-     the rollover's own link;
-  2. the seen-heads witness's checkpoint for log *j* names that rollover link exactly;
-  3. the rollover's slots keep every slot of the device's pinned entry under the floor rule.
-     The device stores the decrypted slots of its record pin next to the pin for this;
-  4. each later rollover verifies the same way, up to the current log, which is then checked
-     in full.
-
-  A device with no record pin starts at the current log.
+- **Rollover.** When a log reaches 512 entries, the next write is a `rollover` entry, the last
+  entry of log *i*. It is an ordinary entry with the full slots; no link list. Log *i+1*'s
+  first entry repeats those slots and cites the rollover's link. The floor rule applies across
+  the boundary like any other pair of entries.
+- **Compaction refuses while a device could still need it.**
+  - On every GET, KyIdentity records the requesting device's `after` position: its record pin,
+    or the current log's start for a device with no pin. That position is the device's
+    **needed position**.
+  - KyIdentity deletes the sealed entries of log *i* only when, for every device linked to the
+    account, the needed position is in a later log, or the device has been unlinked (including
+    the existing 90-day idle unlink).
+  - An unlinked device that is linked again starts with cleared vault state, so it never holds
+    a pin into a deleted log.
+  - So every entry from any linked device's pin to the head is retained, and the read rule
+    below checks every transition with full sealed entries.
+  - A device that is served a gap (a requested entry missing) **refuses** with "Can't check
+    this workspace against your other devices", like a witness mismatch. It never skips to a
+    later log.
 - **KyIdentity routes.** Both are authenticated like the other `/api/v1/drive/*` routes, by
   token plus device proof-of-possession. They log no body sizes.
   - `GET /api/v1/drive/seen-heads?log=<i>&after=<seq>` returns up to 64 `(link, sealed entry)`
@@ -210,22 +217,59 @@ stays closed.
 predecessor and its record, so the head H a write will produce is known before the write is
 sent.
 
-1. Before sending, the device stores `intent{vault, base head B, entry records, H}` in the same
-   storage as its pins: browser localStorage under `kydrive-vault-intent:<user>:<vault>`, not
-   session state, or one transaction for native clients. The read, the check and the save
-   happen with no await between them. If an intent already exists for the vault, or the save
-   fails, the write is not sent. The intent is the write hold.
-2. The device sends the write. Whether or not a response arrives, it reconciles as below.
-3. **Reconciliation** runs on every open and before every write while an intent exists. The
-   device reads the served feed and runs `CheckFeed` with its floors.
-   - If the verified feed holds H, the device publishes H (step 3 above), then deletes the
-     intent.
-   - If the feed's head is B and the feed witness names B, the write did not commit. The
-     device deletes the intent.
-   - Anything else leaves the intent in place and the vault refuses, as for a rollback.
-4. Until the intent is deleted, the vault shows H with the marker "Not yet recorded for your
-   other devices", and other tabs on the device see the same intent and the same hold. A
-   damaged or unreadable intent closes the vault, as damaged pins do.
+**One writer per vault per device.**
+
+- In the browser, every step below runs inside
+  `navigator.locks.request("kydrive-vault-write:<user>:<vault>", {mode: "exclusive"})`. The
+  browser grants it to one tab at a time and releases it when that tab closes or crashes.
+- If Web Locks is unavailable, the vault is read-only on that browser.
+- Native clients use one database transaction plus a per-vault mutex.
+- Each intent is stored under its own key,
+  `kydrive-vault-intent:<user>:<vault>:<intent_id>`. No tab writes or deletes another intent's
+  key.
+
+**Write.** Holding the lock:
+
+1. Run reconciliation (below) on every stored intent for the vault. If any intent remains, the
+   write is not sent and the vault shows the hold.
+2. Choose a random 128-bit `intent_id`. Store
+   `intent{intent_id, vault, base head B, entry records, H}` in the same persistent storage as
+   the pins (localStorage, not session state). If the save fails, the write is not sent.
+3. Send the write with `intent_id`. KyDrive commits only when the vault's head is B, and records
+   `(vault, intent_id) → committed H` in the same transaction.
+
+**Reconciliation**, holding the lock, on every open and before every write, for each stored
+intent:
+
+- If the verified feed (`CheckFeed` with the device's floors) holds H, publish H (step 3 above).
+  Delete the intent only once a seen-heads checkpoint names an entry that holds H.
+- Otherwise, call `POST /api/vaults/{id}/intents/{intent_id}/cancel`. In one transaction,
+  KyDrive answers `committed H` if the write committed, or records `cancelled` and answers that.
+  A later write carrying a cancelled `intent_id` is refused in its commit transaction. Repeating
+  the call returns the same answer. KyDrive keeps outcomes for 30 days.
+  - On `committed H`: read the feed again and publish H as above.
+  - On `cancelled`, if the verified feed does not hold H: move H to the device's
+    `cancelled-heads` list (kept 30 days), then delete the intent.
+  - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
+    §4.4.
+- Reconciliation never clears an intent merely because the feed's head is still B.
+
+**Late commit after a clear.** On every `CheckFeed`, a served feed that holds a head on the
+device's `cancelled-heads` list means KyDrive committed a cancelled write. Only a KyDrive
+breaking its cancel contract can produce that.
+
+- The device refuses the vault: "A change this device cancelled was saved anyway. Tell your
+  administrator."
+- It does not publish H.
+- This is the R2 refusal path.
+
+**Two tabs writing at once.** Tab 1 holds the lock through step 3 and until the response or a
+timeout. Tab 2 waits for the lock, then reconciles tab 1's intent before step 1. If that
+intent is published or cancelled, tab 2 re-reads the feed and writes on the new head. If it is
+still unresolved, tab 2's write is not sent and the hold is shown. If tab 1 crashes, the lock is
+released and tab 2 reconciles tab 1's stored intent. Every tab shows the hold and the "Not yet
+recorded for your other devices" marker while any intent for the vault exists. A damaged or
+unreadable intent closes the vault, as damaged pins do.
 
 The one residual is a profile cleared while an intent exists. That device is then a new device
 (§4.5), and H is held only by KyDrive and the feed witness until another device publishes it.
@@ -409,7 +453,7 @@ app is in the second row. This item stays open until the owner records that clai
     witness;
   - **record:** a stale or replayed record, an intermediate entry that drops a floor, a fork
     against the local pin, a 412 race, an outage with and without a floor, reduced assurance,
-    a rollover, a pin in a compacted log, a write intent at each crash point;
+    a rollover, a gap in a compacted log, a write intent at each crash point, a cancelled intent;
   - **restore:** a bound notice, notice reuse, a `Lost` or `restored_ms` mismatch, per-device
     acknowledgement.
 - **Real-path tests.** Native hosted rollout (#286 §4.4) requires each client to pass the
@@ -421,11 +465,11 @@ app is in the second row. This item stays open until the owner records that clai
 |---|---|
 | `pkg/vaultclient` | `Pins []Head`; `ErrFeedForked`; `SeenEntry` (encode, pad, seal, sign and verify, the floor rule, rollover); `RestoreNotice`; `FeedRestart` v2 with `Notice`; `SignFeedRestart(floors)`; the epoch cap; `vaulttest` |
 | `internal/vault` | `FeedRestart` v2 domain and field; golden vectors |
-| `internal/drive` | Check `Notice` on a restart; notice storage and route; the exact notice equality checks; the 256-epoch cap; the self-check job and metrics; restart reports to the fleet monitor's event log |
+| `internal/drive` | `intent_id` on writes, the outcome table (committed or cancelled, kept 30 days) and the cancel route; check `Notice` on a restart; notice storage and route; the exact notice equality checks; the 256-epoch cap; the self-check job and metrics; restart reports to the fleet monitor's event log |
 | `cmd/vault-browser` (WebAssembly) | Bridge the new functions |
-| `web/` | Publish before display; the durable write intent (`kydrive-vault-intent:`), its reconciliation and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
+| `web/` | Publish before display; the per-vault Web Lock and per-intent keys, reconciliation, the cancelled-heads list and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
 | `cmd/vault-witness` | None (a second instance) |
-| KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, retention (the current and previous logs in full, every rollover for the account's lifetime), and the publisher key |
+| KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, per-device needed positions, and compaction only past every linked device's needed position, and the publisher key |
 | Ops (private) | The second witness host, the offline restore key, the notice tool, the drill, and alerts |
 | Docs | `VAULT-INTEGRATION.md` runbook step 3 (notices), `ASSURANCE-CASE.md` (§7 rows, residuals, metadata), the rollback design's residuals, `CHANGELOG.md`, and the owning AGENTS files |
 
@@ -440,13 +484,32 @@ app is in the second row. This item stays open until the owner records that clai
   - KyIdentity and the seen-heads witness restored, with no local floor: reduced assurance;
   - after a pinned device re-anchors: normal open;
   - an exact `If-Match`, a lost PUT response, and three 412s.
-- **Write intent:** a crash or lost response at each step (before the save, after the save,
-  after the commit, after the publish), a reload, a second tab, a damaged intent, and another
-  device opening during each step. The vault never shows or writes past an unreconciled
-  intent.
-- **Rollover:** a pin three rollovers old verifies; a floor dropped just before a rollover is
-  refused; a rollover whose link list omits the pin, or that the witness does not name, is
-  refused; a rotation across a rollover is accepted.
+- **Write intent:**
+  - `TestVaultWriteIntentDelayedCommit` (`internal/api`, real witness): the write is held in
+    the server by a test hook and its response dropped, the device reloads, and reconciliation
+    sees head B and keeps the intent. It then covers:
+    - (a) cancel answers `cancelled`, and the released write is refused;
+    - (b) the write commits before the cancel, the cancel answers `committed H`, and H is
+      published before the intent is deleted;
+    - (c) a fake KyDrive commits after `cancelled`, and the device refuses with the
+      late-commit message.
+  - The `web/src/vault/vault.test.tsx` cases cover a crash before the save, after the save,
+    after the commit and after the publish; a damaged intent; Web Locks unavailable (the vault
+    is read-only); and another device opening during each step.
+- **Two tabs:** `two tabs write the same vault` (`web/browser`, Playwright, two pages of one
+  context):
+  - both start a write together; exactly one is sent first;
+  - the second runs after reconciling the first;
+  - neither intent key is overwritten or deleted by the other tab;
+  - a variant closes tab 1 mid-write, and tab 2 reconciles its intent.
+- **Compaction:**
+  - `TestSeenHeadsCompactionWaitsForPins` (KyIdentity): a log is not compacted while one
+    linked device's needed position is in it; it is compacted after that device moves on or is
+    unlinked; a GET into a compacted log returns a gap.
+  - `TestSeenHeadsDropAndRestoreBeforeRollover` (`pkg/vaultclient`): a signed entry lowers a
+    floor and a later one, before and across a rollover, restores it. A device pinned before
+    the drop is refused. A device served a gap is refused.
+  - A rotation across a rollover is accepted.
 - **Publish before display:**
   - a lost PUT, a stalled witness, and A and B opening at once, at each step of §4.4. B never
     shows a head the record does not hold;
