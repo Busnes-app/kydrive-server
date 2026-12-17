@@ -106,7 +106,7 @@ const maxReportBytes = 1 << 53
 
 // orgBytes counts retained versions, vault data and history, space reserved for uploads and
 // unreleased public links. Static and committed byte totals are maintained incrementally in
-// drive_org_usage by triggers (schema 55); only in-flight time-bounded checkpoint reservations
+// drive_org_usage by triggers (schema 56); only in-flight time-bounded checkpoint reservations
 // (checkpoint_digest IS NULL AND checkpoint_until>unixepoch()) are summed from the partial index.
 // The idle reconciliation scan uses the same sum.
 const orgBytes = `SELECT COALESCE((SELECT bytes FROM drive_org_usage WHERE org_id=?1),0)+(SELECT COALESCE(SUM(x.checkpoint_size),0) FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1 AND x.checkpoint_digest IS NULL AND x.checkpoint_until>unixepoch())`
