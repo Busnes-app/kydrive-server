@@ -279,6 +279,8 @@ var noChange = map[string]string{
 	"AdvanceReportSeq":        "storage reports are not items",
 	"PurgeOrgs":               "a deleted org's workspaces and change logs go whole; nobody is served",
 	"EraseMembers":            "the member's My files and its change log go; items handed on write their changes (handOn)",
+	"OrgPurgeStatus":          "reads only",
+	"MemberErasureStatus":     "reads only",
 	"ApplyOrgs":               "the org registry is not items",
 	"ApproveLink":             "device credential bookkeeping",
 	"ApprovePhone":            "device credential bookkeeping",
