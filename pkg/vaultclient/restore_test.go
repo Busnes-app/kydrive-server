@@ -98,6 +98,17 @@ func TestCheckFeedFloorsAndForks(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// Two floors that disagree inside the restart's lost range fork, though the restart covers
+	// that position for each on its own.
+	inside := vault.Head{Log: pin.Log, Sequence: restart.From.Sequence + 1, Hash: vault.Digest([]byte("local"))}
+	other := inside
+	other.Hash = vault.Digest([]byte("cross-device"))
+	if err := check(after, FeedCheck{Pin: &inside, Record: &SeenSlot{Feed: other}}); !errors.Is(err, ErrFeedForked) {
+		t.Fatalf("disagreeing floors inside the lost range: %v", err)
+	}
+	if tree.Confirmed() {
+		t.Fatal("a tree with disagreeing floors reads as confirmed")
+	}
 	if tree.Restarts()[0].Lost != restart.Lost || len(tree.Restarts()) != 1 {
 		t.Fatal("the tree does not list its restart")
 	}
@@ -246,6 +257,14 @@ func TestSignFeedRestartWithNotice(t *testing.T) {
 	wrong.Keys = []*hybridsig.PublicKey{must(hybridsig.Generate()).Public()}
 	if _, err := s.v.mgr.SignFeedRestart(s.mgrTree, RestartInput{Checkpoint: s.current(t), FirstUnknown: 1, Notice: &n, Trust: wrong}); err == nil {
 		t.Error("a notice from an unconfigured key")
+	}
+	// Floors that disagree at one position are a fork, not something to restart past.
+	a := s.pin
+	a.Sequence--
+	b := a
+	b.Hash = vault.Digest([]byte("cross-device"))
+	if _, err := s.v.mgr.SignFeedRestart(s.mgrTree, RestartInput{Checkpoint: s.current(t), Floors: []vault.Head{a, b}, FirstUnknown: 1}); !errors.Is(err, ErrFeedForked) {
+		t.Errorf("a restart over disagreeing floors: %v", err)
 	}
 	// Lost must cover the manager's own floors in that log.
 	beyond := s.pin

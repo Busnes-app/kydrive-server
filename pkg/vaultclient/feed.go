@@ -153,7 +153,11 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	if floor, floored := b.feedFloor[t.vault]; floored {
 		floors = append(floors, floor)
 	}
-	// A fork anywhere wins over a rollback anywhere: neither floor is chosen.
+	// A fork anywhere wins over a rollback anywhere: neither floor is chosen. Two floors that
+	// disagree at one position fork even where a restart covers that position.
+	if floorsDisagree(floors) {
+		return vault.Head{}, ErrFeedForked
+	}
 	var refusal error
 	for _, p := range floors {
 		if err := t.checkFloor(p); errors.Is(err, ErrFeedForked) {
@@ -193,6 +197,19 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	}
 	b.feedFloor[t.vault], t.confirmed = t.feed, true
 	return t.feed, nil
+}
+
+// floorsDisagree reports two floors at the same log and sequence with different hashes.
+func floorsDisagree(floors []vault.Head) bool {
+	seen := make(map[feedPos]string, len(floors))
+	for _, f := range floors {
+		pos := feedPos{f.Log, f.Sequence}
+		if hash, ok := seen[pos]; ok && hash != f.Hash {
+			return true
+		}
+		seen[pos] = f.Hash
+	}
+	return false
 }
 
 // feedEpoch is the epoch of one of the open vault's feed logs, or -1.
@@ -245,6 +262,9 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 	checkpoint := in.Checkpoint
 	if vault.VerifyCheckpoint(b.active.witness, checkpoint, checkpoint.Head, time.Now()) != nil || checkpoint.Head.Log != head.Log {
 		return vault.FeedRestart{}, errors.New("The vault witness checkpoint did not verify")
+	}
+	if floorsDisagree(in.Floors) {
+		return vault.FeedRestart{}, ErrFeedForked
 	}
 	notCovered := errors.New("This restored copy does not cover what this device has seen")
 	lost, epoch := checkpoint.Head, in.FirstUnknown
