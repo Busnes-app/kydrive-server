@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -212,8 +213,6 @@ func TestS3PublishHasADeadline(t *testing.T) {
 		}
 	})
 	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
-	var unresolved []string
-	hosted.SetUnresolved(func(key string) { unresolved = append(unresolved, key) })
 	w, err := hosted.Store(prefix).Create(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -227,9 +226,104 @@ func TestS3PublishHasADeadline(t *testing.T) {
 	if _, err := readForTest(t, root.Store(prefix), "blob"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("a cancelled publish landed:", err)
 	}
-	// Cancelling proves nothing about the service, so the key is reported as unresolved.
-	if len(unresolved) != 1 || unresolved[0] != prefix+"blob" {
-		t.Fatalf("unresolved publishes reported: %v", unresolved)
+}
+
+// fakeJournal is a WriteJournal in memory whose Begin and End can be made to fail.
+type fakeJournal struct {
+	mu                sync.Mutex
+	pending           map[string]time.Time
+	beginErr, endErr  error
+	begins, endsCalls int
+}
+
+func (j *fakeJournal) Begin(_ context.Context, key string, deadline time.Time) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.begins++
+	if j.beginErr != nil {
+		return j.beginErr
+	}
+	j.pending[key] = deadline
+	return nil
+}
+
+func (j *fakeJournal) End(_ context.Context, key string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.endsCalls++
+	if j.endErr != nil {
+		return j.endErr
+	}
+	delete(j.pending, key)
+	return nil
+}
+
+// The write journal fails closed: a publish whose record cannot be written sends nothing; a
+// confirmed publish clears its record; one stored whose record cannot be cleared counts as
+// failed; and one whose request times out stays recorded even when the service commits it
+// after the client gave up, as it does here.
+func TestS3JournalFailsClosed(t *testing.T) {
+	root, hosted, proxy := hostedPair(t)
+	old := PublishLimit
+	t.Cleanup(func() { PublishLimit = old })
+	j := &fakeJournal{pending: map[string]time.Time{}}
+	hosted.SetJournal(j)
+	ctx := context.Background()
+	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+	var puts atomic.Int32
+	var lateCommit atomic.Bool
+	proxy.Before(func(r *http.Request) {
+		if r.Method != http.MethodPut {
+			return
+		}
+		puts.Add(1)
+		if lateCommit.Load() {
+			select { // the client gives up (or 2 s pass, well past its deadline); the service commits anyway
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			w, err := root.Store(prefix).Create(context.Background())
+			if err == nil {
+				w.Write([]byte("late"))
+				w.Publish("late")
+			}
+		}
+	})
+	publish := func(name string) error {
+		w, err := hosted.Store(prefix).Create(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write([]byte(name))
+		return w.Publish(name)
+	}
+
+	j.beginErr = errors.New("database unavailable")
+	if err := publish("refused"); err == nil || puts.Load() != 0 {
+		t.Fatalf("an unjournalled publish was sent: %v, %d PUTs", err, puts.Load())
+	}
+	j.beginErr = nil
+	if err := publish("ok"); err != nil || len(j.pending) != 0 {
+		t.Fatalf("a confirmed publish: %v, pending %v", err, j.pending)
+	}
+	j.endErr = errors.New("database unavailable")
+	if err := publish("unconfirmed"); err == nil || j.pending[prefix+"unconfirmed"].IsZero() {
+		t.Fatalf("a stored publish with its record kept counted as done: %v, pending %v", err, j.pending)
+	}
+	j.endErr = nil
+	PublishLimit = 500 * time.Millisecond
+	lateCommit.Store(true)
+	start := time.Now()
+	if err := publish("late"); err == nil {
+		t.Fatal("a timed-out publish succeeded")
+	}
+	deadline := j.pending[prefix+"late"]
+	if deadline.IsZero() || deadline.Before(start) || deadline.After(start.Add(time.Second)) {
+		t.Fatalf("the timed-out publish is not recorded with its deadline: %v", j.pending)
+	}
+	time.Sleep(3 * time.Second)
+	if _, err := readForTest(t, root.Store(prefix), "late"); err != nil {
+		t.Fatal("the late commit did not land, so this test proves nothing:", err)
 	}
 }
 

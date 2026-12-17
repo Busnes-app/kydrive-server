@@ -233,8 +233,10 @@ marked purged without a storage estimate. Later passes hide the objects again. P
 hidden. It is a conditional estimate, never a deletion receipt or a latest deletion time: it
 holds only while the bucket's 35-day noncurrent-version rule is in force and the provider
 does not commit a write after KyDrive gave up on it. KyDrive cannot prove the second, so it
-records every failed or timed-out S3 publish, hides it before dating its org, and rechecks it
-for 35 days; dated purged orgs' prefixes are rechecked too. An object found current again is
+records every S3 publish in its database before sending it and clears the record only once
+the service confirms it. If the database cannot take the record, the upload is refused and
+sent again by the client. A failed, timed-out or interrupted publish stays recorded, is
+hidden before any date in its org, and is rechecked for 35 days; dated purged orgs' prefixes are rechecked too. An object found current again is
 hidden, its dates are withdrawn and given again later, and the server logs
 `ALERT storage:`, raises the `kydrive_storage_reappeared` counter and writes a
 `platform.storage_reappeared` platform event. Clocks of replicas, the worker and the

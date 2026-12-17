@@ -217,12 +217,28 @@ func TestUnresolvedWritesHoldAndReopenDates(t *testing.T) {
 	_, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
 	erased := clock
+	// A publish begun before the erasure (recorded before it was sent), whose process then
+	// stopped before it could clear the record: a crash, or a timeout the provider may still
+	// commit. Its deadline is within the erasure's fence.
 	key := "cells/e2e-1/orgs/org-a/blobs/late"
-	noErr(t, "record", o.d.RecordUnresolvedWrite(o.ctx, key))
-	noErr(t, "outside an org", o.d.RecordUnresolvedWrite(o.ctx, "versioning-probe/x"))
+	deadline := erased.Add(time.Hour)
+	noErr(t, "record", o.d.RecordPendingWrite(o.ctx, key, deadline))
+	noErr(t, "outside an org", o.d.RecordPendingWrite(o.ctx, "versioning-probe/x", deadline))
 	if o.count(t, `SELECT COUNT(*) FROM drive_unresolved_writes`) != 1 {
 		t.Fatal("want only the org key recorded")
 	}
+	// A publish in flight (its deadline not passed) is never hidden under it, and one that
+	// completes clears its own record.
+	noErr(t, "in flight", o.d.RecordPendingWrite(o.ctx, "cells/e2e-1/orgs/org-a/blobs/live", erased.Add(2*time.Hour)))
+	clock = erased.Add(30 * time.Minute) // neither deadline has passed
+	noErr(t, "reconcile in flight", o.d.ReconcileWrites(o.ctx))
+	for _, k := range hidden {
+		if strings.HasSuffix(k, "/live") {
+			t.Fatal("a publish still in flight was hidden")
+		}
+	}
+	noErr(t, "complete", o.d.ClearPendingWrite(o.ctx, "cells/e2e-1/orgs/org-a/blobs/live"))
+	hidden = nil
 	due := func() *time.Time {
 		t.Helper()
 		st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1")
@@ -241,6 +257,10 @@ func TestUnresolvedWritesHoldAndReopenDates(t *testing.T) {
 	first := due()
 	if first == nil || len(hidden) != 1 || hidden[0] != key {
 		t.Fatalf("after the reconcile: due %v, hidden %v", first, hidden)
+	}
+	// A publish that returns after its key was reconciled cannot clear it: it counts as failed.
+	if err := o.d.ClearPendingWrite(o.ctx, key); !errors.Is(err, drive.ErrConflict) {
+		t.Fatal("cleared a reconciled write:", err)
 	}
 
 	// The provider commits it after all.

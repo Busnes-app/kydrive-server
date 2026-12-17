@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import brand from '../ky-ui/brand.json';
 import type { ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Link2, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { Tabs } from '@base-ui/react/tabs';
@@ -9,6 +8,7 @@ import { FileIcon, FolderIcon } from '../pages/drive/FileIcon';
 import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/upload';
 import type { Entry } from '../pages/drive/upload';
 import { Alert } from '../components/Alert';
+import { useCodeNotice } from '../components/LegalFooter';
 import { names } from '../brand';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
@@ -24,8 +24,8 @@ import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
-// D13 (amended 29 Nov) fixes this wording; the suite name follows the brand catalogue.
-export const NOTICE = `Code not verified: you're trusting ${brand.suite}'s server for this page.`;
+// The "Code not verified" notice shows boxed under the app frame's legal footer (useCodeNotice).
+export { NOTICE } from '../components/LegalFooter';
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; run: () => Promise<void> };
@@ -71,6 +71,7 @@ export function saveAs(blob: Blob, name: string) {
 export function EncryptedDrive({ workspace, user, config, settings, onBound, onPlaintext }: {
   workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; onBound: () => void; onPlaintext: () => void;
 }) {
+  useCodeNotice();
   const [session, setSession] = useState<VaultSession | null>(null);
   const [phase, setPhase] = useState<Phase>('loading');
   const [message, setMessage] = useState('');
@@ -470,7 +471,6 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; upload(tree); } }} />
       </>}
     </header>
-    <p className="alert alert-warn" role="note" style={{ marginBottom: '1rem' }}>{NOTICE}</p>
     {message && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
     {notice && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{notice}</p>}
     {settings ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>

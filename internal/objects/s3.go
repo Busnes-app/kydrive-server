@@ -75,18 +75,28 @@ func ValidAppPrefix(app string) bool {
 // Bucket is one S3-compatible bucket. Its Stores and Trees share one client, each under its own
 // key prefix, and every key, list and purge is under the app prefix ("<app>/").
 type Bucket struct {
-	c          *s3.Client
-	bucket     string
-	app        string // ends in "/"
-	spool      string
-	unresolved func(key string)
+	c       *s3.Client
+	bucket  string
+	app     string // ends in "/"
+	spool   string
+	journal WriteJournal
 }
 
-// SetUnresolved sets fn to hear of every Publish whose upload failed or timed out after it
-// was sent (single, hedged or multipart), by key relative to the app prefix. Cancelling the
-// client's request does not prove the service discarded it, so such a key may still become
-// current later. Call it before any Publish.
-func (b *Bucket) SetUnresolved(fn func(key string)) { b.unresolved = fn }
+// WriteJournal durably records each S3 publish before any request of it is sent, and clears
+// it only once the service has confirmed it. Cancelling a request does not prove the service
+// discarded it, so a publish that failed, timed out or never returned (a crash) stays
+// recorded, for its key to be reconciled.
+type WriteJournal interface {
+	// Begin records key (relative to the app prefix) before its first request. deadline is
+	// when the publish's last request ends. An error refuses the publish: nothing is sent.
+	Begin(ctx context.Context, key string, deadline time.Time) error
+	// End clears key after the service confirmed it. An error fails the publish, so its
+	// caller never references a key that stays recorded.
+	End(ctx context.Context, key string) error
+}
+
+// SetJournal journals every later Publish through j (single, hedged or multipart).
+func (b *Bucket) SetJournal(j WriteJournal) { b.journal = j }
 
 // NewBucket opens cfg's bucket. Drafts are written to files in spool, a private local
 // directory, and uploaded on Publish (in parts when larger than partSize).
@@ -169,19 +179,38 @@ func (w *s3Draft) Publish(name string) (err error) {
 	ctx, cancel := context.WithTimeout(w.ctx, PublishTimeout(size))
 	defer cancel()
 	w.ctx = ctx
+	journal, rel := w.st.b.journal, strings.TrimPrefix(key, w.st.b.app)
+	if journal != nil {
+		deadline, _ := ctx.Deadline()
+		if err := journal.Begin(ctx, rel, deadline); err != nil {
+			return fmt.Errorf("s3 put %s: not sent, the write could not be journalled: %w", key, err)
+		}
+	}
 	started := time.Now()
 	defer func() {
 		if elapsed := time.Since(started); elapsed >= time.Second {
 			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", size > partSize, elapsed, err == nil)
 		}
-		if err != nil && w.st.b.unresolved != nil {
-			w.st.b.unresolved(strings.TrimPrefix(key, w.st.b.app))
+		if err != nil && journal != nil {
+			log.Printf("S3 publish of %s failed; it stays journalled for reconciliation: %v", rel, err)
 		}
 	}()
 	if size > partSize {
-		return wrap("put", key, w.putParts(key, size))
+		err = w.putParts(key, size)
+	} else {
+		err = w.putSingle(key, size)
 	}
-	return wrap("put", key, w.putSingle(key, size))
+	if err != nil {
+		return wrap("put", key, err)
+	}
+	if journal != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := journal.End(ctx, rel); err != nil {
+			return fmt.Errorf("s3 put %s: stored, but its journal entry could not be cleared, so it counts as failed: %w", key, err)
+		}
+	}
+	return nil
 }
 
 // putParts uploads the draft as a multipart upload, and aborts it on any failure so no parts

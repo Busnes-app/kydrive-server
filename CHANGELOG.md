@@ -14,7 +14,7 @@ Interface and behaviour changes, newest first.
   - An S3 publish's deadline now scales with size: 30 minutes plus the size at 4 MiB/s.
   - Upload chunks (file, vault and public-link uploads) are fenced like blobs.
   - A member erasure also removes and confirms the member's upload staging before it is dated.
-  - Failed or timed-out S3 publishes are recorded, hidden before any date in their org and rechecked; an object that reappears withdraws the dates it affects and raises an alert (log, `kydrive_storage_reappeared`, platform event).
+  - Every S3 publish is recorded before it is sent and cleared once confirmed; a database error refuses or fails it. Failed, timed-out or interrupted publishes stay recorded, are hidden before any date in their org and rechecked; an object that reappears withdraws the dates it affects and raises an alert (log, `kydrive_storage_reappeared`, platform event).
   - `erasure-status` adds `storage_erasure_due_basis: "conditional_lifecycle_estimate"` beside every date.
   - `bulk-restore` no longer removes delete markers or writes a name the drive uses. It seals each pinned version again under a fresh name and repoints the opened database, skipping and reporting a blob whose references changed. It uses no conditional write.
   - The restore drill now reads one pinned blob back whole. It still writes nothing.
