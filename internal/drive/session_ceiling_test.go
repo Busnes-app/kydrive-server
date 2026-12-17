@@ -198,6 +198,8 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
 		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,
 		`DROP TABLE drive_erasure_blobs`,
+		`DROP TABLE drive_erasure_staging`,
+		`DROP TABLE drive_unresolved_writes`,
 		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

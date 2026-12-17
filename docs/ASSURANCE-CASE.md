@@ -222,8 +222,10 @@ may not delete object versions (ky-kubernetes `docs/HOSTED-BACKUPS.md`), so the 
 versions stay, sealed under the destroyed key, until the bucket lifecycle expires them 35 days
 later. A storage failure never holds back the rows, the key or `purged=1`: the purge records no
 storage estimate and retries the objects on later passes. Platform staff read
-`GET /api/drive/erasure-status`. Its `storage_erasure_due_at` is a lifecycle estimate, not a
-deletion receipt (`TestHostedOrgPurgeUnderHostedBucketPolicy`, which runs behind a proxy that
+`GET /api/drive/erasure-status`. Its `storage_erasure_due_at` is a conditional lifecycle
+estimate, never a deletion receipt or a latest deletion time: it assumes the bucket lifecycle
+rule and that the provider commits no write after KyDrive gave up on it, which KyDrive
+records, reconciles and rechecks but cannot prove (DEPLOYMENT.md) (`TestHostedOrgPurgeUnderHostedBucketPolicy`, which runs behind a proxy that
 denies version deletes). Provider-managed backup copies remain outside application authority
 and require provider policy.
 

@@ -164,10 +164,11 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 	res := httptest.NewRecorder()
 	m.srv.ServeHTTP(res, req)
 	var status struct {
-		Done bool      `json:"done"`
-		Due  time.Time `json:"storage_erasure_due_at"`
+		Done  bool      `json:"done"`
+		Due   time.Time `json:"storage_erasure_due_at"`
+		Basis string    `json:"storage_erasure_due_basis"`
 	}
-	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &status) != nil || !status.Done {
+	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &status) != nil || !status.Done || status.Basis != "conditional_lifecycle_estimate" {
 		t.Fatalf("status: %d %s", res.Code, res.Body)
 	}
 	if want := fenced.Add(objects.NoncurrentRetention); status.Due.Before(want.Add(-time.Second)) || status.Due.After(want.Add(time.Minute)) {

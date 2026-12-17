@@ -257,6 +257,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
 		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,
 		`DROP TABLE drive_erasure_blobs`,
+		`DROP TABLE drive_erasure_staging`,
+		`DROP TABLE drive_unresolved_writes`,
 		`DELETE FROM drive_schema WHERE version >= 31`,
 		`INSERT INTO drive_workspaces(id,name,quota) VALUES('upgrade-workspace','Upgrade workspace',1024)`,
 		`INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires) VALUES('upgrade-session','owner','upgrade-workspace','','Upload','test','',0,4,unixepoch()+3600)`,

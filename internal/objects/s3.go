@@ -1,6 +1,7 @@
 package objects
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -74,11 +75,18 @@ func ValidAppPrefix(app string) bool {
 // Bucket is one S3-compatible bucket. Its Stores and Trees share one client, each under its own
 // key prefix, and every key, list and purge is under the app prefix ("<app>/").
 type Bucket struct {
-	c      *s3.Client
-	bucket string
-	app    string // ends in "/"
-	spool  string
+	c          *s3.Client
+	bucket     string
+	app        string // ends in "/"
+	spool      string
+	unresolved func(key string)
 }
+
+// SetUnresolved sets fn to hear of every Publish whose upload failed or timed out after it
+// was sent (single, hedged or multipart), by key relative to the app prefix. Cancelling the
+// client's request does not prove the service discarded it, so such a key may still become
+// current later. Call it before any Publish.
+func (b *Bucket) SetUnresolved(fn func(key string)) { b.unresolved = fn }
 
 // NewBucket opens cfg's bucket. Drafts are written to files in spool, a private local
 // directory, and uploaded on Publish (in parts when larger than partSize).
@@ -165,6 +173,9 @@ func (w *s3Draft) Publish(name string) (err error) {
 	defer func() {
 		if elapsed := time.Since(started); elapsed >= time.Second {
 			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", size > partSize, elapsed, err == nil)
+		}
+		if err != nil && w.st.b.unresolved != nil {
+			w.st.b.unresolved(strings.TrimPrefix(key, w.st.b.app))
 		}
 	}()
 	if size > partSize {
@@ -515,6 +526,29 @@ func (b *Bucket) HidePrefix(ctx context.Context, prefix string) error {
 		}
 	}
 	return nil
+}
+
+// HideKey hides one key (relative to the app prefix) with a plain delete, and reports whether
+// it was current; it confirms the key is no longer current after.
+func (b *Bucket) HideKey(ctx context.Context, key string) (wasCurrent bool, err error) {
+	full := b.app + key
+	current := func() (bool, error) {
+		_, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)})
+		if err = wrap("head", full, err); errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	if wasCurrent, err = current(); err != nil || !wasCurrent {
+		return false, err
+	}
+	if _, err := b.c.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)}); err != nil {
+		return true, wrap("hide", full, err)
+	}
+	if still, err := current(); err != nil || still {
+		return true, cmp.Or(err, fmt.Errorf("s3 hide %s: still current", full))
+	}
+	return true, nil
 }
 
 // PrefixEmpty reports whether no current object remains under a prefix, inside the app
