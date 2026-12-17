@@ -390,6 +390,8 @@ var noChange = map[string]string{
 	"VaultFeedLinks":          "read",
 	"ConfirmVaultFeed":        "separate vault catalogue; lifts the restore fence only",
 	"RestartVaultFeed":        "separate vault catalogue; the vault's own signed feed carries it",
+	"CancelVaultIntent":       "separate vault catalogue; records a write intent's outcome only",
+	"PruneVaultIntents":       "write intent bookkeeping",
 	"VaultTree":               "read",
 	"ApplyVaultRetention":     "separate vault catalogue",
 	"CommitVaultRecovery":     "vault identity",
