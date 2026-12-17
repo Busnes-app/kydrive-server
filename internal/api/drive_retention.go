@@ -132,7 +132,7 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err := s.store.Drive().PruneDevices(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			log.Printf("device prune: %v", err)
 		}
-		if err := s.store.Drive().PruneVaultIntents(ctx, time.Now().Add(-drive.VaultIntentRetention)); err != nil && ctx.Err() == nil {
+		if err := s.store.Drive().PruneVaultIntents(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			log.Printf("vault intent prune: %v", err)
 		}
 		select {

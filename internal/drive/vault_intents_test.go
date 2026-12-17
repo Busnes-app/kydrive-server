@@ -19,13 +19,13 @@ func intentRowWorks(t *testing.T, ctx context.Context, exec func(string, ...any)
 	if err := exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,'log',1,'h')`, drive.DefaultOrg, v); err != nil {
 		t.Fatal(err)
 	}
-	if err := exec(`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,at) VALUES(?,?,'0123456789abcdef0123456789abcdef','u','cancelled',1)`, drive.DefaultOrg, v); err != nil {
+	if err := exec(`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES(?,?,'0123456789abcdef0123456789abcdef','u','cancelled',1)`, drive.DefaultOrg, v); err != nil {
 		t.Fatal(err)
 	}
-	if err := exec(`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,at) VALUES(?,?,'0123456789abcdef0123456789abcdef','u','committed',1)`, drive.DefaultOrg, v); err == nil {
+	if err := exec(`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES(?,?,'0123456789abcdef0123456789abcdef','u','committed',1)`, drive.DefaultOrg, v); err == nil {
 		t.Fatal("an intent took a second outcome")
 	}
-	if err := exec(`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,at) VALUES(?,?,'ffffffffffffffffffffffffffffffff','u','pending',1)`, drive.DefaultOrg, v); err == nil {
+	if err := exec(`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES(?,?,'ffffffffffffffffffffffffffffffff','u','pending',1)`, drive.DefaultOrg, v); err == nil {
 		t.Fatal("an unknown outcome state was stored")
 	}
 	// Outcomes go with their vault.

@@ -10,7 +10,7 @@ Interface and behaviour changes, newest first.
   time, and records the head it produced. `POST
   /api/vaults/{id}/intents/{intent}/cancel` answers that head, or records the intent cancelled so
   a delayed write carrying it is refused (409); an unknown intent older than 30 days answers
-  `expired`. Outcomes are kept 30 days, past any write's 24-hour window. Drive schema 54 adds
+  `expired`. Outcomes are kept 30 days (plus a margin) from the intent's time, past any write's 24-hour window. Drive schema 54 adds
   `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
   separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
 - **Hosted org purge completes under the hosted bucket policy (#303).**

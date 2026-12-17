@@ -162,7 +162,7 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_nonces(org_id,vault_id,nonce) VALUES('` + drive.DefaultOrg + `','vault-fixture','nonce')`,
 		`INSERT INTO drive_vault_retired_rooms(room) VALUES('retired-room')`,
 		`INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind) VALUES('` + drive.DefaultOrg + `','vault-fixture',1,'{}','op')`,
-		`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,at) VALUES('` + drive.DefaultOrg + `','vault-fixture','0123456789abcdef0123456789abcdef','owner','cancelled',1)`,
+		`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','0123456789abcdef0123456789abcdef','owner','cancelled',1)`,
 		`INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES('completion','','org',1,1,0)`,
 		`INSERT INTO drive_vault_usage(org_id,items,bytes) VALUES('` + drive.DefaultOrg + `',3,300)`,
 		`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES('` + w.ID + `','` + drive.DefaultOrg + `','vault-fixture')`,

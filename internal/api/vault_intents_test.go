@@ -268,14 +268,14 @@ func TestVaultWriteIntentRules(t *testing.T) {
 		t.Fatalf("unsigned intent change: %d %s", w.Code, w.Body)
 	}
 
-	// Retention: outcomes older than the cutoff go, newer ones stay.
-	if err := v.st.Drive().PruneVaultIntents(t.Context(), time.Now().Add(-drive.VaultIntentRetention)); err != nil {
+	// Retention: outcomes go only once their IDs' time is past the retention.
+	if err := v.st.Drive().PruneVaultIntents(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents`); n != 2 {
 		t.Fatalf("%d intents after pruning nothing old", n)
 	}
-	if err := v.st.Drive().PruneVaultIntents(t.Context(), time.Now().Add(time.Minute)); err != nil {
+	if err := v.st.Drive().PruneVaultIntents(t.Context(), time.Now().Add(drive.VaultIntentRetention+time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents`); n != 0 {
@@ -312,11 +312,11 @@ func TestVaultWriteIntentSurvivesPrune(t *testing.T) {
 	}
 	put(late, 409)
 	db := testdb.Open(t, v.cfg.Database)
-	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_intents SET at=at-? WHERE intent_id=?`,
-		int64((drive.VaultIntentRetention + time.Hour).Seconds()), late.ID); err != nil {
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_intents SET intent_ms=intent_ms-? WHERE intent_id=?`,
+		(drive.VaultIntentRetention + time.Hour).Milliseconds(), late.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.st.Drive().PruneVaultIntents(t.Context(), now.Add(-drive.VaultIntentRetention)); err != nil {
+	if err := v.st.Drive().PruneVaultIntents(t.Context(), now); err != nil {
 		t.Fatal(err)
 	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents WHERE intent_id=?`, late.ID); n != 0 {
@@ -372,4 +372,54 @@ func TestVaultWriteIntentSurvivesPrune(t *testing.T) {
 	}
 	// Its retry, after the window, is still answered from the committed outcome.
 	put(recent, 204)
+}
+
+// TestVaultWriteIntentFutureIDAtTheRetentionBoundary (council round 2): an ID dated up to the
+// clock skew ahead commits, and its committed outcome is never pruned while a cancel would
+// still call the ID young. Past the old commit-time cutoff the cancel still answers committed;
+// once the outcome may go, it answers expired. It never answers cancelled for it.
+func TestVaultWriteIntentFutureIDAtTheRetentionBoundary(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.place(file)
+	base, _ := v.feedHead(v.ed)
+	committedAt := time.Now()
+	intent := intentAt(t, base, committedAt.Add(5*time.Minute-time.Second))
+	body := v.seal([]byte("future"))
+	r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
+	v.call(v.mgrA, "PUT", "/api/vaults/"+r.Vault+"/files/"+file+"/versions/1", body, 204,
+		"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(intent))
+	head, _ := v.feedHead(v.ed)
+
+	d := v.st.Drive()
+	defer d.SetClock(nil)
+	idTime := drive.IntentTime(intent.ID)
+	for _, step := range []struct {
+		name string
+		at   time.Time
+		want string
+	}{
+		{"just past the commit-time cutoff", committedAt.Add(drive.VaultIntentRetention + 2*time.Second), drive.IntentCommitted},
+		{"the last moment the ID is young", idTime.Add(drive.VaultIntentRetention), drive.IntentCommitted},
+		{"the ID just past the retention", idTime.Add(drive.VaultIntentRetention + time.Second), drive.IntentCommitted},
+		{"within the prune margin", idTime.Add(drive.VaultIntentRetention + 9*time.Minute), drive.IntentCommitted},
+		{"after the outcome may go", idTime.Add(drive.VaultIntentRetention + 11*time.Minute), drive.IntentExpired},
+	} {
+		at := step.at
+		d.SetClock(func() time.Time { return at })
+		if err := d.PruneVaultIntents(t.Context(), at); err != nil {
+			t.Fatal(err)
+		}
+		out, err := d.CancelVaultIntent(t.Context(), "usr_upmgr", v.head.Vault, intent.ID)
+		if err != nil || out.State != step.want {
+			t.Fatalf("%s: %+v, %v; want %s", step.name, out, err, step.want)
+		}
+		if out.State == drive.IntentCommitted && *out.Head != head {
+			t.Fatalf("%s: head %+v, want %+v", step.name, *out.Head, head)
+		}
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents WHERE intent_id=?`, intent.ID); n != 0 {
+		t.Fatalf("expired cancel recorded %d rows", n)
+	}
 }

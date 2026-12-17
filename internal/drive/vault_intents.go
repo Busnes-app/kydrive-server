@@ -19,25 +19,29 @@ import (
 // in the same transaction. CancelVaultIntent answers that outcome, or records the intent
 // cancelled, so a delayed write carrying it is refused at commit.
 //
-// Outcomes are kept for VaultIntentRetention, which is longer than the write window. A
-// cancelled row therefore outlives every write that could still carry its intent, and pruning
-// it can never let that write commit: by then the ID's age refuses it. A committed row
-// outlives every cancel that could find it unknown and still young, so an unknown intent
-// younger than the retention was never committed; an older one answers IntentExpired.
+// Retention is measured from the ID's own time, the same quantity a cancel and a write read: an
+// outcome is kept until VaultIntentRetention plus intentPruneMargin after its ID's time. A
+// cancelled row therefore outlives every write that could still carry its intent (the write
+// window is far shorter), and pruning it can never let that write commit: by then the ID's age
+// refuses it. A committed row is kept for as long as a cancel could find its ID younger than
+// the retention, so an unknown intent younger than that was never committed and is answered
+// cancelled; an older one answers IntentExpired. A future-dated ID (within intentSkew) moves
+// its row's prune time by the same amount, so it cannot open a gap between the two.
 
 // vaultIntentSchema is drive schema 54: one outcome per (vault, intent ID). A committed row
 // keeps the feed head the write produced; a cancelled row keeps none. user_id is the account
-// that wrote or cancelled it: only that account reads the outcome back. at is Unix seconds.
+// that wrote or cancelled it: only that account reads the outcome back. intent_ms is the ID's
+// time (IntentTime) in Unix milliseconds, which retention is measured from.
 const vaultIntentSchema = `
 CREATE TABLE drive_vault_intents (
  org_id TEXT NOT NULL, vault_id TEXT NOT NULL, intent_id TEXT NOT NULL, user_id TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('committed','cancelled')),
  head_log TEXT NOT NULL DEFAULT '', head_sequence BIGINT NOT NULL DEFAULT 0, head_hash TEXT NOT NULL DEFAULT '',
- at BIGINT NOT NULL,
+ intent_ms BIGINT NOT NULL,
  PRIMARY KEY(org_id,vault_id,intent_id),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
-CREATE INDEX drive_vault_intents_at ON drive_vault_intents(at);
+CREATE INDEX drive_vault_intents_time ON drive_vault_intents(intent_ms);
 `
 
 const (
@@ -49,6 +53,9 @@ const (
 	// intentSkew is how far in the future an ID's time may be: the device request signature's
 	// clock tolerance.
 	intentSkew = 5 * time.Minute
+	// intentPruneMargin keeps an outcome past the retention a cancel compares against, for
+	// replica clocks that disagree: a cancel finds the row, never a gap, while it says young.
+	intentPruneMargin = 10 * time.Minute
 )
 
 // ErrIntentCancelled refuses a write whose intent was cancelled, or whose intent is older than
@@ -179,8 +186,8 @@ func recordVaultIntent(ctx context.Context, tx *sql.Tx, org, id, user string, in
 	if in.ID == "" {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,head_log,head_sequence,head_hash,at) VALUES(?,?,?,?,?,?,?,?,?)`,
-		org, id, in.ID, user, IntentCommitted, head.Log, head.Sequence, head.Hash, now.Unix())
+	_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,head_log,head_sequence,head_hash,intent_ms) VALUES(?,?,?,?,?,?,?,?,?)`,
+		org, id, in.ID, user, IntentCommitted, head.Log, head.Sequence, head.Hash, IntentTime(in.ID).UnixMilli())
 	if uniqueViolation(err) {
 		return ErrIntentCancelled
 	}
@@ -229,8 +236,8 @@ func (s *Store) CancelVaultIntent(ctx context.Context, user, id, intent string) 
 			out = IntentOutcome{State: IntentExpired}
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,at) VALUES(?,?,?,?,?,?)`,
-			record.Org, id, intent, user, IntentCancelled, now.Unix()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES(?,?,?,?,?,?)`,
+			record.Org, id, intent, user, IntentCancelled, IntentTime(intent).UnixMilli()); err != nil {
 			return err
 		}
 		out = IntentOutcome{State: IntentCancelled}
@@ -239,9 +246,11 @@ func (s *Store) CancelVaultIntent(ctx context.Context, user, id, intent string) 
 	return out, err
 }
 
-// PruneVaultIntents deletes intent outcomes recorded before cutoff (RunRetention passes
-// VaultIntentRetention ago).
-func (s *Store) PruneVaultIntents(ctx context.Context, cutoff time.Time) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_vault_intents WHERE at<?`, cutoff.Unix())
+// PruneVaultIntents deletes, at now, the outcomes whose ID's time is more than
+// VaultIntentRetention plus intentPruneMargin ago: by then every cancel of them answers
+// IntentExpired, and no write can carry them.
+func (s *Store) PruneVaultIntents(ctx context.Context, now time.Time) error {
+	cutoff := now.Add(-VaultIntentRetention - intentPruneMargin)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_vault_intents WHERE intent_ms<?`, cutoff.UnixMilli())
 	return err
 }
