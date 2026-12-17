@@ -3,12 +3,16 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 )
 
 const taggedBuild = true
@@ -150,5 +154,34 @@ func TestHostedBuildInstallerIssuer(t *testing.T) {
 		if err := ApplyInstallerConfiguration(cfg, b); err == nil || !strings.Contains(err.Error(), hostedIssuerRefusal) {
 			t.Errorf("%s: got %v, want the hosted issuer refusal", issuer, err)
 		}
+	}
+}
+
+// The hosted build with vault keys refuses to start without a pinned witness (rollback spec
+// §6.1): the URL alone, or neither, is refused; the URL with pins starts.
+func TestHostedVaultRequiresWitnessPins(t *testing.T) {
+	setMultiEnv(t, "https://id.krotri.app")
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	seeds := make([]byte, hybridsig.SeedBytes+ed25519.SeedSize)
+	rand.Read(seeds)
+	file := filepath.Join(t.TempDir(), "publisher.key")
+	if err := os.WriteFile(file, seeds, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	witness, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
+	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
+	for _, url := range []string{"", "https://witness.example.test"} {
+		t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
+		if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS") {
+			t.Fatalf("witness URL %q without pins: %v", url, err)
+		}
+	}
+	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if cfg, err := LoadFromEnv(); err != nil || len(cfg.Vault.WitnessPins) != 1 {
+		t.Fatalf("pinned witness: %v", err)
 	}
 }

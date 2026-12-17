@@ -166,10 +166,10 @@ func DeliverRestartReportsForTest(s *Server, ctx context.Context) error {
 	return s.deliverRestartReports(ctx)
 }
 
-// VaultSelfCheckPassForTest runs one divergence self-check pass, numbered sweep, after a sweep
-// whose result was previous. Test-only.
-func VaultSelfCheckPassForTest(s *Server, ctx context.Context, sweep uint64, previous drive.VaultSelfCheck) drive.VaultSelfCheck {
-	return s.vaultSelfCheckPass(ctx, sweep, previous)
+// VaultSelfCheckPassForTest runs one divergence self-check pass after a sweep whose result was
+// previous. Test-only.
+func VaultSelfCheckPassForTest(s *Server, ctx context.Context, previous drive.VaultSelfCheck) drive.VaultSelfCheck {
+	return s.vaultSelfCheckPass(ctx, previous)
 }
 
 // SetVaultSelfCheckDeadlineForTest shortens the sweep deadline until the returned undo.

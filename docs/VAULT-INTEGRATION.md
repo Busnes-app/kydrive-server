@@ -47,10 +47,13 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. The divergence
   self-check (every 10 minutes) needs `KYDRIVE_VAULT_WITNESS_URL`; set
   `KYDRIVE_VAULT_WITNESS_PINS` (base64 SHA-256 of the witness TLS leaf's SubjectPublicKeyInfo,
-  comma separated for rotation) on hosted installs, or every pass alerts. Install
+  comma separated for rotation): the hosted build refuses to start without it. The pinned key
+  must survive certificate renewal: renew with the same key (for lego, `renew --reuse-key`), or
+  add the next key's pin before rotating. Install
   `docs/fleet-monitor/kydrive-vault-selfcheck.sql` on the cell's KyDrive database for the fleet
   monitor's collector. Alert on `[VAULT] ALERT self-check:` lines and on a completion time older
-  than 30 minutes; a sweep that times out, fails or cannot poll the witness never moves it. The
+  than 30 minutes; a sweep that is incomplete (it did not probe every fenced vault's future
+  epochs), times out, fails or cannot poll the witness never moves it. The
   check is advisory: the witness signs heads, not absence, so it cannot catch a witness that
   lies about an unknown log, nor a KyDrive that lies to itself. After a restore, `kydrive-server vault restore-notices list -out
   drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the

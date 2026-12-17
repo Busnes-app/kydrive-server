@@ -3,7 +3,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
-	"hash/fnv"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -35,30 +35,25 @@ func serveWitness(t *testing.T, v *uploadVault, intercept func(w http.ResponseWr
 	v.cfg.Vault.WitnessURL = srv.URL
 }
 
-// offWindow is a sweep number whose rotation does not probe this unfenced vault's whole window;
-// onWindow, one that does.
-func offWindow(vaultID string) uint64 { return onWindow(vaultID) + 1 }
-
-func onWindow(vaultID string) uint64 {
-	h := fnv.New64a()
-	h.Write([]byte(drive.DefaultOrg + "\x00" + vaultID))
-	return h.Sum64() % 144
-}
-
-// sweepAt runs one pass numbered sweep and requires it to complete.
-func sweepAt(t *testing.T, v *uploadVault, sweep uint64) drive.VaultSelfCheck {
+// selfCheck runs one pass and requires it to complete.
+func selfCheck(t *testing.T, v *uploadVault) drive.VaultSelfCheck {
 	t.Helper()
-	c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), sweep, drive.VaultSelfCheck{})
+	c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), drive.VaultSelfCheck{})
 	if c.Status != drive.SelfCheckOK || c.CompletedMS == 0 {
 		t.Fatalf("the sweep did not complete: %+v", c)
 	}
 	return c
 }
 
-// selfCheck runs a sweep that does not probe the vault's whole future window unless it is fenced.
-func selfCheck(t *testing.T, v *uploadVault) drive.VaultSelfCheck {
+// execSQL runs statements on the scene's database.
+func execSQL(t *testing.T, v *uploadVault, qs ...string) {
 	t.Helper()
-	return sweepAt(t, v, offWindow(v.head.Vault))
+	db := testdb.Open(t, v.cfg.Database)
+	for _, q := range qs {
+		if _, err := db.ExecContext(t.Context(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
 }
 
 // signCheckpoint is a checkpoint the scene's witness key signs over any head, as a witness that
@@ -133,7 +128,7 @@ func TestVaultSelfCheckWitnessLag(t *testing.T) {
 		t.Fatalf("unforwarded feed: %+v", c)
 	}
 	v.forwardFeed(v.ed, 0)
-	if c := sweepAt(t, v, onWindow(v.head.Vault)); c.Divergent != 0 || c.RestoreMarked != 0 {
+	if c := selfCheck(t, v); c.Divergent != 0 || c.RestoreMarked != 0 {
 		t.Fatalf("forwarded feed, whole window probed: %+v", c)
 	}
 	for name, tc := range map[string]struct {
@@ -164,8 +159,9 @@ func TestVaultSelfCheckWitnessLag(t *testing.T) {
 
 // TestVaultSelfCheckSkippedEpochs (council #314 r1): KyDrive restored to epoch E after the witness
 // saw a restart from E straight to E+2 (E+1 skipped as lost whole), with E's checkpoint unchanged,
-// diverges as soon as the window is probed: every sweep for a fenced vault, and on the rotation
-// for any other. A budget too small for the window defers it and says so.
+// diverges as soon as the vault's whole window is probed: on every sweep while it is fenced, and
+// a day after its last window probe otherwise. The last epoch a restart may name, E+64, is in the
+// window. (The grant across many vaults: drive's TestVaultSelfCheckBroadRestore.)
 func TestVaultSelfCheckSkippedEpochs(t *testing.T) {
 	t.Parallel()
 	v := newUploadVault(t)
@@ -173,33 +169,27 @@ func TestVaultSelfCheckSkippedEpochs(t *testing.T) {
 	v.create(vault.FileItem, f, "", "f", 204)
 	serveWitness(t, v, nil)
 	v.forwardFeed(v.ed, 0)
-	witnessEpoch(t, v, 2)
 	if c := selfCheck(t, v); c.Divergent != 0 {
-		t.Fatalf("E+2 is outside this sweep's probes, E+1 is absent: %+v", c)
+		t.Fatalf("first sweep, whole window, nothing later: %+v", c)
 	}
-	if c := sweepAt(t, v, onWindow(v.head.Vault)); c.Divergent != 1 {
-		t.Fatalf("rotation sweep, witness knows E+2: %+v", c)
+	witnessEpoch(t, v, 2)
+	if c := selfCheck(t, v); c.Divergent != 0 || c.WindowsDeferred {
+		t.Fatalf("window probed this day, E+1 absent: %+v", c)
 	}
-	d := v.st.Drive()
-	c, err := d.CheckVaultFeeds(t.Context(), drive.VaultSelfCheckInput{Fetch: vault.WitnessGetter(v.cfg.Vault.WitnessURL, nil, 5*time.Second),
-		Witness: v.cfg.Vault.Witness, Sweep: onWindow(v.head.Vault), WindowBudget: 10})
-	if err != nil || c.Divergent != 0 || !c.WindowsDeferred {
-		t.Fatalf("a budget below the window defers it: %+v %v", c, err)
+	execSQL(t, v, `UPDATE drive_vault_window_probes SET probed_ms=1`)
+	if c := selfCheck(t, v); c.Divergent != 1 {
+		t.Fatalf("window due again, witness knows E+2: %+v", c)
 	}
 	// A restore reset fences the feed: its window is probed on every sweep.
-	db := testdb.Open(t, v.cfg.Database)
-	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET feed_restored=? WHERE id=?`, time.Now().UnixMilli(), v.head.Vault); err != nil {
-		t.Fatal(err)
-	}
+	execSQL(t, v, fmt.Sprintf(`UPDATE drive_vaults SET feed_restored=%d`, time.Now().UnixMilli()))
 	if c := selfCheck(t, v); c.Divergent != 1 {
-		t.Fatalf("fenced vault, any sweep: %+v", c)
+		t.Fatalf("fenced vault, window probed again: %+v", c)
 	}
-	// The last epoch a restart from E may name, E+64, is inside the window; E+65 is not.
 	w := newUploadVault(t)
 	w.create(vault.FileItem, uuid.NewString(), "", "f", 204)
 	serveWitness(t, w, nil)
 	witnessEpoch(t, w, vault.MaxFeedEpochSkip)
-	if c := sweepAt(t, w, onWindow(w.head.Vault)); c.Divergent != 1 {
+	if c := selfCheck(t, w); c.Divergent != 1 {
 		t.Fatalf("witness knows E+64: %+v", c)
 	}
 }
@@ -218,7 +208,7 @@ func TestVaultSelfCheckPollFailure(t *testing.T) {
 		t.Fatalf("poll failure: %+v", first)
 	}
 	v.cfg.Vault.WitnessURL = "http://127.0.0.1:1"
-	if c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), 0, first); c.Status != drive.SelfCheckOK || c.CheckErrors != 1 {
+	if c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), first); c.Status != drive.SelfCheckOK || c.CheckErrors != 1 {
 		t.Fatalf("unreachable witness: %+v", c)
 	}
 }
@@ -245,7 +235,7 @@ func TestVaultSelfCheckRestore(t *testing.T) {
 	n := s.notice(nil)
 	s.load(n)
 	s.post(s.restart(s.lost.Head, 1, n.Digest()), s.fresh(), 204)
-	if c := sweepAt(t, v, onWindow(s.head0())); c.Divergent != 0 || c.CheckErrors != 0 || c.EpochsHigh {
+	if c := selfCheck(t, v); c.Divergent != 0 || c.CheckErrors != 0 || c.EpochsHigh {
 		t.Fatalf("after the restart: %+v", c)
 	}
 
@@ -263,15 +253,7 @@ func TestVaultSelfCheckRestore(t *testing.T) {
 	}
 
 	// A feed fenced for over a day, and a vault at the epoch alert.
-	db := testdb.Open(t, v.cfg.Database)
-	for _, q := range []string{
-		`UPDATE drive_vault_feed SET epoch=32 WHERE kind='restart'`,
-		`UPDATE drive_vaults SET feed_restored=1`,
-	} {
-		if _, err := db.ExecContext(t.Context(), q); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
+	execSQL(t, v, `UPDATE drive_vault_feed SET epoch=32 WHERE kind='restart'`, `UPDATE drive_vaults SET feed_restored=1`)
 	if c := selfCheck(t, v); !c.EpochsHigh || !c.FencedStale {
 		t.Fatalf("operator signals: %+v", c)
 	}
@@ -324,7 +306,7 @@ func TestVaultSelfCheckRecorded(t *testing.T) {
 
 	url := v.cfg.Vault.WitnessURL
 	v.cfg.Vault.WitnessURL = ""
-	if c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), 0, first); c.Status != drive.SelfCheckNotChecked || c.Divergent != 0 {
+	if c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), first); c.Status != drive.SelfCheckNotChecked || c.Divergent != 0 {
 		t.Fatalf("no witness URL: %+v", c)
 	}
 	if status, got, _ := selfCheckRow(t, v); status != drive.SelfCheckNotChecked || got != completed {
@@ -335,7 +317,7 @@ func TestVaultSelfCheckRecorded(t *testing.T) {
 	undo := api.SetVaultSelfCheckDeadlineForTest(300 * time.Millisecond)
 	defer undo()
 	start := time.Now()
-	c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), 0, first)
+	c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), first)
 	if c.Status != drive.SelfCheckTimeout || c.Duration < 300*time.Millisecond || time.Since(start) > 10*time.Second {
 		t.Fatalf("held witness: %+v after %s", c, time.Since(start))
 	}
@@ -359,9 +341,9 @@ func TestVaultSelfCheckExportsOnlyTotals(t *testing.T) {
 	first := selfCheck(t, v)
 	url := v.cfg.Vault.WitnessURL
 	v.cfg.Vault.WitnessURL = "http://127.0.0.1:1"
-	api.VaultSelfCheckPassForTest(v.srv, t.Context(), 0, drive.VaultSelfCheck{CheckErrors: 1})
+	api.VaultSelfCheckPassForTest(v.srv, t.Context(), drive.VaultSelfCheck{CheckErrors: 1})
 	v.cfg.Vault.WitnessURL = ""
-	api.VaultSelfCheckPassForTest(v.srv, t.Context(), 0, drive.VaultSelfCheck{})
+	api.VaultSelfCheckPassForTest(v.srv, t.Context(), drive.VaultSelfCheck{})
 	log.SetOutput(os.Stderr)
 	if first.Divergent != 1 {
 		t.Fatalf("the scene did not diverge: %+v", first)
@@ -374,7 +356,7 @@ func TestVaultSelfCheckExportsOnlyTotals(t *testing.T) {
 			t.Errorf("log lacks %q:\n%s", want, logged)
 		}
 	}
-	summary := regexp.MustCompile(`^\[VAULT\] self-check: ok in [0-9.]+[µnm]?s: divergent=\d+ restore_marked=\d+ check_errors=\d+$`)
+	summary := regexp.MustCompile(`^\[VAULT\] self-check: (ok|incomplete) in [0-9.]+[µnm]?s: divergent=\d+ restore_marked=\d+ check_errors=\d+$`)
 	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
 		line = regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d `).ReplaceAllString(line, "")
 		switch {

@@ -82,6 +82,12 @@ func TestVaultSelfCheckScrapeRole(t *testing.T) {
 	if n, _, _, _, _ := read(); n != 0 {
 		t.Fatalf("%d rows before any sweep", n)
 	}
+	if err := d.RecordVaultSelfCheck(ctx, drive.VaultSelfCheck{Status: drive.SelfCheckNotChecked}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _, completed := read(); n != 1 || completed != 0 {
+		t.Fatalf("never completed: %d rows, completed %d", n, completed)
+	}
 	at := time.Now().UnixMilli()
 	if err := d.RecordVaultSelfCheck(ctx, drive.VaultSelfCheck{Status: drive.SelfCheckOK, Divergent: 2, RestoreMarked: 1, CheckErrors: 3, CompletedMS: at}); err != nil {
 		t.Fatal(err)
@@ -89,11 +95,17 @@ func TestVaultSelfCheckScrapeRole(t *testing.T) {
 	if n, div, marked, errs, completed := read(); n != 1 || div != 2 || marked != 1 || errs != 3 || completed != at/1000 {
 		t.Fatalf("scraped %d rows: %d %d %d %d", n, div, marked, errs, completed)
 	}
+	if err := d.RecordVaultSelfCheck(ctx, drive.VaultSelfCheck{Status: drive.SelfCheckIncomplete, Divergent: 4, CheckErrors: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if n, div, _, _, completed := read(); n != 1 || div != 4 || completed != at/1000 {
+		t.Fatalf("an incomplete sweep: divergent %d, completed %d", div, completed)
+	}
 	for _, status := range []string{drive.SelfCheckTimeout, drive.SelfCheckNotChecked, drive.SelfCheckFailed} {
 		if err := d.RecordVaultSelfCheck(ctx, drive.VaultSelfCheck{Status: status, CheckErrors: 9}); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, errs, completed := read(); errs != 3 || completed != at/1000 {
+		if _, div, _, errs, completed := read(); div != 4 || errs != 3 || completed != at/1000 {
 			t.Fatalf("%s moved the completed sweep: errors %d, completed %d", status, errs, completed)
 		}
 	}
@@ -120,7 +132,7 @@ func TestPostgresVaultSelfCheckSchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range []string{`DROP TABLE drive_vault_selfcheck`, `DROP INDEX drive_vaults_feed_fenced`, `DELETE FROM drive_schema WHERE version >= 56`} {
+	for _, q := range []string{`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`, `DROP INDEX drive_vaults_feed_fenced`, `DELETE FROM drive_schema WHERE version >= 56`} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}

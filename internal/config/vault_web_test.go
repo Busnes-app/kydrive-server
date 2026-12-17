@@ -29,6 +29,7 @@ func vaultKeys(t *testing.T) {
 	}
 	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
 	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
+	config.HostedWitness(t)
 }
 
 // TestVaultWitnessURL: the web vault's witness is an HTTPS origin (loopback HTTP only in
@@ -78,6 +79,7 @@ func TestVaultWitnessPins(t *testing.T) {
 	t.Setenv("KY_SCIM_ENABLED", "false")
 	vaultKeys(t)
 	pin := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "")
 	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", pin(1))
 	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires KYDRIVE_VAULT_WITNESS_URL") {
 		t.Fatalf("pins without a witness URL: %v", err)

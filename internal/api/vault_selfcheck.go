@@ -39,8 +39,8 @@ func (s *Server) RunVaultSelfCheck(ctx context.Context) {
 	tick := time.NewTicker(vaultSelfCheckTick)
 	defer tick.Stop()
 	var previous drive.VaultSelfCheck
-	for sweep := uint64(0); ; sweep++ {
-		previous = s.vaultSelfCheckPass(ctx, sweep, previous)
+	for {
+		previous = s.vaultSelfCheckPass(ctx, previous)
 		select {
 		case <-ctx.Done():
 			return
@@ -51,7 +51,7 @@ func (s *Server) RunVaultSelfCheck(ctx context.Context) {
 
 // vaultSelfCheckPass runs one sweep under the deadline, records it and logs it. Check errors
 // alert when the previous sweep had them too.
-func (s *Server) vaultSelfCheckPass(ctx context.Context, sweep uint64, previous drive.VaultSelfCheck) drive.VaultSelfCheck {
+func (s *Server) vaultSelfCheckPass(ctx context.Context, previous drive.VaultSelfCheck) drive.VaultSelfCheck {
 	d := s.store.Drive()
 	var c drive.VaultSelfCheck
 	if s.config.Vault.WitnessURL == "" {
@@ -63,7 +63,6 @@ func (s *Server) vaultSelfCheckPass(ctx context.Context, sweep uint64, previous 
 		c, err = d.CheckVaultFeeds(run, drive.VaultSelfCheckInput{
 			Fetch:   vault.WitnessGetter(s.config.Vault.WitnessURL, s.config.Vault.WitnessPins, vaultWitnessTimeout),
 			Witness: s.config.Vault.Witness,
-			Sweep:   sweep,
 		})
 		cancel()
 		switch {
@@ -72,8 +71,8 @@ func (s *Server) vaultSelfCheckPass(ctx context.Context, sweep uint64, previous 
 		case err != nil:
 			log.Printf("[VAULT] ALERT self-check: sweep %s after %s", c.Status, c.Duration.Round(time.Millisecond))
 		default:
-			log.Printf("[VAULT] self-check: ok in %s: divergent=%d restore_marked=%d check_errors=%d",
-				c.Duration.Round(time.Millisecond), c.Divergent, c.RestoreMarked, c.CheckErrors)
+			log.Printf("[VAULT] self-check: %s in %s: divergent=%d restore_marked=%d check_errors=%d",
+				c.Status, c.Duration.Round(time.Millisecond), c.Divergent, c.RestoreMarked, c.CheckErrors)
 		}
 		if len(s.config.Vault.WitnessPins) == 0 && s.config.Database.Tenancy == "multi" {
 			log.Print("[VAULT] ALERT self-check: the witness TLS key is not pinned (KYDRIVE_VAULT_WITNESS_PINS)")
@@ -92,6 +91,7 @@ func (s *Server) vaultSelfCheckPass(ctx context.Context, sweep uint64, previous 
 	alert(c.CheckErrors > 0 && previous.CheckErrors > 0, "vault checks failed on two sweeps running")
 	alert(c.FencedStale, "a restored vault feed has been fenced for over 24 hours")
 	alert(c.EpochsHigh, "a vault has reached 32 feed epochs")
-	alert(c.WindowsDeferred, "future-epoch probes deferred: the probe budget ran out")
+	alert(c.Status == drive.SelfCheckIncomplete, "sweep incomplete: not every fenced vault's future epochs were probed")
+	alert(c.WindowsDeferred, "future-epoch probes of unfenced vaults deferred to a later sweep")
 	return c
 }

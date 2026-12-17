@@ -4,10 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"hash/fnv"
-	"math/rand/v2"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -24,10 +21,13 @@ import (
 //
 // A restart may skip up to vault.MaxFeedEpochSkip epochs, so a KyDrive restored to epoch E after
 // the witness moved to E+k (k ≤ 64) shows a matching E and a missing E+1. The witness cannot list
-// a vault's epochs, so the check probes the whole window E+1..E+64: every sweep for a fenced vault
-// (a restore reset fences them all, and they are where a rollback is likeliest), and for every
-// other vault once per vaultWindowRotation sweeps (a day at the job's 10-minute tick), within a
-// probe budget per sweep. E+1 is probed every sweep for every vault.
+// a vault's epochs, so the check probes the whole window E+1..E+64. E+1 is probed for every vault
+// on every sweep. The rest of the window is granted per sweep to at most WindowsPerSweep vaults,
+// oldest probe first (drive_vault_window_probes), fenced vaults before the others: a restore reset
+// fences every vault, and that is where a rollback is likeliest. An unfenced vault is due again a
+// day after its last window probe. Every fenced vault therefore gets its whole window within
+// ceil(fenced/WindowsPerSweep) sweeps, and a sweep that did not probe every fenced vault's window
+// records SelfCheckIncomplete, never a completion.
 //
 // The witness is read before KyDrive's state is read again. KyDrive commits a link before any
 // device forwards its receipt, so a witness head past KyDrive's is never a race; a vault whose
@@ -44,10 +44,11 @@ const (
 	// confirmation) before it is alert-worthy.
 	VaultFencedAlert = 24 * time.Hour
 
-	// VaultWindowBudget is how many future-epoch probes (beyond E+1) one sweep may make.
-	VaultWindowBudget = 16384
-	// vaultWindowRotation is how many sweeps an unfenced vault waits between window probes.
-	vaultWindowRotation = 144
+	// VaultWindowsPerSweep is how many vaults' whole future window (up to 63 probes each beyond
+	// E+1) one sweep may probe: at most about 32,000 requests, well inside the sweep deadline.
+	VaultWindowsPerSweep = 512
+	// vaultWindowEvery is how long an unfenced vault waits between window probes.
+	vaultWindowEvery = 24 * time.Hour
 
 	selfCheckPage        = 200
 	selfCheckParallelism = 8
@@ -55,7 +56,8 @@ const (
 
 // Self-check sweep states, as drive_vault_selfcheck.status records them.
 const (
-	SelfCheckOK         = "ok"          // the sweep completed
+	SelfCheckOK         = "ok"          // the sweep completed, every fenced vault's window included
+	SelfCheckIncomplete = "incomplete"  // every vault was checked, but not every fenced vault's window
 	SelfCheckNotChecked = "not_checked" // no witness URL: the witness was not polled
 	SelfCheckTimeout    = "timeout"     // the sweep passed its deadline
 	SelfCheckFailed     = "failed"      // a database read failed
@@ -69,10 +71,9 @@ type WitnessFetch func(ctx context.Context, log string) (vault.Checkpoint, error
 type VaultSelfCheckInput struct {
 	Fetch   WitnessFetch
 	Witness *hybridsig.PublicKey
-	// Sweep numbers the sweep, which picks the unfenced vaults whose window it probes.
-	Sweep uint64
-	// WindowBudget caps future-epoch probes (VaultWindowBudget when 0).
-	WindowBudget int64
+	// WindowsPerSweep caps the vaults whose whole window this sweep probes
+	// (VaultWindowsPerSweep when 0).
+	WindowsPerSweep int
 }
 
 // VaultSelfCheck is one sweep's result. Nothing in it names a vault.
@@ -82,18 +83,21 @@ type VaultSelfCheck struct {
 	RestoreMarked int64 // a checkpoint carries a restored_ms newer than the vault recorded
 	CheckErrors   int64 // a poll failed, a checkpoint did not verify, or a read failed
 	CompletedMS   int64 // when the sweep completed (Unix ms); 0 unless Status is ok
+	Probes        int64 // witness requests the sweep sent
 	Duration      time.Duration
 
 	// Boolean operator signals, logged as count-free ALERT lines and never stored or exported.
 	FencedStale     bool // a restored feed has stayed fenced for over VaultFencedAlert
 	EpochsHigh      bool // a vault has reached VaultEpochAlert epochs
-	WindowsDeferred bool // the probe budget ran out before every due window was probed
+	WindowsDeferred bool // an unfenced vault's due window waits for a later sweep
 }
 
 // vaultSelfCheckSchema is drive schema 56: the last sweep, one row the job alone writes (the
-// elected worker), read by the fleet monitor's scrape role. completed_ms and the three counts are
-// the last completed sweep's; status, checked_ms and duration_ms the last attempt's. The partial
-// index serves the fenced-feed alert.
+// elected worker), read by the fleet monitor's scrape role. The three counts are the last sweep's
+// that checked every vault (complete or incomplete), completed_ms the last complete one's; status,
+// checked_ms and duration_ms the last attempt's. drive_vault_window_probes keeps when each vault's
+// whole window was last probed, for the oldest-first grant; it goes with its vault. The partial
+// index serves the fenced-feed alert and the grant.
 const vaultSelfCheckSchema = `
 CREATE TABLE drive_vault_selfcheck (
  id BIGINT PRIMARY KEY CHECK(id=1),
@@ -101,6 +105,12 @@ CREATE TABLE drive_vault_selfcheck (
  completed_ms BIGINT NOT NULL DEFAULT 0, divergent BIGINT NOT NULL DEFAULT 0,
  restore_marked BIGINT NOT NULL DEFAULT 0, check_errors BIGINT NOT NULL DEFAULT 0
 );
+CREATE TABLE drive_vault_window_probes (
+ org_id TEXT NOT NULL, vault_id TEXT NOT NULL, probed_ms BIGINT NOT NULL,
+ PRIMARY KEY(org_id,vault_id),
+ FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
+);
+CREATE INDEX drive_vault_window_probes_time ON drive_vault_window_probes(probed_ms);
 CREATE INDEX drive_vaults_feed_fenced ON drive_vaults(feed_restored) WHERE feed_restored<>0;
 `
 
@@ -113,31 +123,33 @@ func (s *Store) CheckVaultFeeds(ctx context.Context, in VaultSelfCheckInput) (ou
 	if err := s.vaultSelfCheckSignals(ctx, &out); err != nil {
 		return s.cutShort(ctx, out, err)
 	}
-	budget := in.WindowBudget
-	if budget <= 0 {
-		budget = VaultWindowBudget
+	plan, err := s.planWindows(ctx, in.WindowsPerSweep)
+	if err != nil {
+		return s.cutShort(ctx, out, err)
 	}
-	var left atomic.Int64
-	left.Store(budget)
+	out.WindowsDeferred = plan.deferred
 	var mu sync.Mutex
+	coveredFenced := 0
 	var afterOrg, afterID string
 	for {
 		page, err := s.vaultPage(ctx, afterOrg, afterID)
 		if err != nil {
 			return s.cutShort(ctx, out, err)
 		}
-		// A random order each sweep, so a budget that runs out defers different vaults each time.
-		order := rand.Perm(len(page))
 		sem := make(chan struct{}, selfCheckParallelism)
 		var wg sync.WaitGroup
-		for _, i := range order {
-			v := page[i]
+		for _, v := range page {
 			sem <- struct{}{}
 			wg.Go(func() {
 				defer func() { <-sem }()
-				r, err := s.checkVaultFeed(ctx, v[0], v[1], in, &left)
+				fenced, granted := plan.grants[v]
+				r, err := s.checkVaultFeed(ctx, v[0], v[1], in, granted)
+				if err == nil && granted && r.covered {
+					err = s.recordWindowProbe(ctx, v[0], v[1])
+				}
 				mu.Lock()
 				defer mu.Unlock()
+				out.Probes += r.probes
 				switch {
 				case err != nil:
 					out.CheckErrors++
@@ -145,9 +157,11 @@ func (s *Store) CheckVaultFeeds(ctx context.Context, in VaultSelfCheckInput) (ou
 				case r.skipped:
 					return
 				}
+				if fenced && r.covered {
+					coveredFenced++
+				}
 				out.Divergent += b2i(r.divergent)
 				out.RestoreMarked += b2i(r.marked)
-				out.WindowsDeferred = out.WindowsDeferred || r.deferred
 			})
 		}
 		wg.Wait()
@@ -159,8 +173,61 @@ func (s *Store) CheckVaultFeeds(ctx context.Context, in VaultSelfCheckInput) (ou
 		}
 		afterOrg, afterID = page[len(page)-1][0], page[len(page)-1][1]
 	}
+	if coveredFenced < plan.fenced {
+		out.Status = SelfCheckIncomplete
+		return out, nil
+	}
 	out.Status, out.CompletedMS = SelfCheckOK, s.nowTime().UnixMilli()
 	return out, nil
+}
+
+// windowPlan is one sweep's window grants: each granted vault, with whether it is fenced; how
+// many vaults are fenced; and whether a due unfenced vault was left for a later sweep.
+type windowPlan struct {
+	grants   map[[2]string]bool
+	fenced   int
+	deferred bool
+}
+
+// planWindows grants up to n whole windows, fenced vaults first, then unfenced vaults due (a
+// day since their last window probe), each oldest probe first.
+func (s *Store) planWindows(ctx context.Context, n int) (windowPlan, error) {
+	if n <= 0 {
+		n = VaultWindowsPerSweep
+	}
+	plan := windowPlan{grants: map[[2]string]bool{}}
+	due := s.nowTime().Add(-vaultWindowEvery).UnixMilli()
+	var candidates int
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN v.feed_restored<>0 THEN 1 ELSE 0 END),0),COUNT(*)
+FROM drive_vaults v LEFT JOIN drive_vault_window_probes p ON p.org_id=v.org_id AND p.vault_id=v.id
+WHERE v.feed_restored<>0 OR COALESCE(p.probed_ms,0)<?`, due).Scan(&plan.fenced, &candidates); err != nil {
+		return plan, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT v.org_id,v.id,CASE WHEN v.feed_restored<>0 THEN 1 ELSE 0 END
+FROM drive_vaults v LEFT JOIN drive_vault_window_probes p ON p.org_id=v.org_id AND p.vault_id=v.id
+WHERE v.feed_restored<>0 OR COALESCE(p.probed_ms,0)<?
+ORDER BY CASE WHEN v.feed_restored<>0 THEN 0 ELSE 1 END,COALESCE(p.probed_ms,0),v.org_id,v.id LIMIT ?`, due, n)
+	if err != nil {
+		return plan, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v [2]string
+		var fenced int
+		if err := rows.Scan(&v[0], &v[1], &fenced); err != nil {
+			return plan, err
+		}
+		plan.grants[v] = fenced == 1
+	}
+	plan.deferred = candidates > len(plan.grants) && plan.fenced < candidates
+	return plan, rows.Err()
+}
+
+// recordWindowProbe notes that a vault's whole window was probed now.
+func (s *Store) recordWindowProbe(ctx context.Context, org, id string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO drive_vault_window_probes(org_id,vault_id,probed_ms) VALUES(?,?,?)
+ON CONFLICT(org_id,vault_id) DO UPDATE SET probed_ms=excluded.probed_ms`, org, id, s.nowTime().UnixMilli())
+	return err
 }
 
 func (s *Store) cutShort(ctx context.Context, out VaultSelfCheck, err error) (VaultSelfCheck, error) {
@@ -187,15 +254,19 @@ func (s *Store) vaultSelfCheckSignals(ctx context.Context, out *VaultSelfCheck) 
 		VaultEpochAlert).Scan(&out.EpochsHigh)
 }
 
-// RecordVaultSelfCheck stores a sweep's outcome for the fleet monitor. Only a completed sweep
-// moves completed_ms and the counts; any other keeps the last completed one's, so the monitor's
-// stale-sweep alert fires while sweeps fail, time out or cannot poll the witness.
+// RecordVaultSelfCheck stores a sweep's outcome for the fleet monitor. A sweep that checked every
+// vault (ok or incomplete) moves the counts, so divergence it found pages; only a complete one
+// moves completed_ms, so the monitor's stale-sweep alert fires while sweeps are incomplete, fail,
+// time out or cannot poll the witness.
 func (s *Store) RecordVaultSelfCheck(ctx context.Context, c VaultSelfCheck) error {
 	now := s.nowTime().UnixMilli()
-	if c.Status == SelfCheckOK {
+	if c.Status == SelfCheckOK || c.Status == SelfCheckIncomplete {
+		if c.Status == SelfCheckIncomplete {
+			c.CompletedMS = 0
+		}
 		_, err := s.db.ExecContext(ctx, `INSERT INTO drive_vault_selfcheck(id,status,checked_ms,duration_ms,completed_ms,divergent,restore_marked,check_errors)
 VALUES(1,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,checked_ms=excluded.checked_ms,duration_ms=excluded.duration_ms,
-completed_ms=excluded.completed_ms,divergent=excluded.divergent,restore_marked=excluded.restore_marked,check_errors=excluded.check_errors`,
+completed_ms=CASE WHEN excluded.completed_ms>0 THEN excluded.completed_ms ELSE drive_vault_selfcheck.completed_ms END,divergent=excluded.divergent,restore_marked=excluded.restore_marked,check_errors=excluded.check_errors`,
 			c.Status, now, c.Duration.Milliseconds(), c.CompletedMS, c.Divergent, c.RestoreMarked, c.CheckErrors)
 		return err
 	}
@@ -230,7 +301,6 @@ type feedState struct {
 	epoch           int64
 	head            vault.Head
 	witnessRestored int64
-	fenced          bool
 	restarts        map[string]vault.FeedRestart // by From's log: the epoch each restart left
 }
 
@@ -242,11 +312,9 @@ func (s *Store) vaultFeedState(ctx context.Context, org, id string) (feedState, 
 		if st.head, st.epoch, st.membership, err = vaultFeedHead(ctx, tx, org, id); err != nil {
 			return err
 		}
-		var fenced int64
-		if err := tx.QueryRowContext(ctx, `SELECT witness_restored,feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&st.witnessRestored, &fenced); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT witness_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&st.witnessRestored); err != nil {
 			return err
 		}
-		st.fenced = fenced != 0
 		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_feed WHERE org_id=? AND vault_id=? AND kind='restart'`, org, id)
 		if err != nil {
 			return err
@@ -268,30 +336,25 @@ func (s *Store) vaultFeedState(ctx context.Context, org, id string) (feedState, 
 	return st, err
 }
 
-type feedVerdict struct{ divergent, marked, skipped, deferred bool }
+type feedVerdict struct {
+	divergent, marked, skipped bool
+	covered                    bool  // the whole future window was probed (or E+1 found a later epoch)
+	probes                     int64 // witness requests sent
+}
 
 // errCheckpoint is a checkpoint that did not verify under the witness key, or names another log.
 var errCheckpoint = errors.New("witness checkpoint did not verify")
 
-// windowDue reports whether this sweep probes the vault's whole future window.
-func windowDue(org, id string, fenced bool, sweep uint64) bool {
-	if fenced {
-		return true
-	}
-	h := fnv.New64a()
-	h.Write([]byte(org + "\x00" + id))
-	return h.Sum64()%vaultWindowRotation == sweep%vaultWindowRotation
-}
-
 // checkVaultFeed compares one vault's feed with the witness (spec §6.2).
-func (s *Store) checkVaultFeed(ctx context.Context, org, id string, in VaultSelfCheckInput, budget *atomic.Int64) (feedVerdict, error) {
+// With window, it probes the epochs after KyDrive's through the restart cap, not only E+1.
+func (s *Store) checkVaultFeed(ctx context.Context, org, id string, in VaultSelfCheckInput, window bool) (v feedVerdict, err error) {
 	before, err := s.vaultFeedState(ctx, org, id)
 	if err != nil {
 		return feedVerdict{}, err
 	}
-	var v feedVerdict
 	seen := map[string]*vault.Checkpoint{} // nil: the witness does not know the log
 	ask := func(log string) (*vault.Checkpoint, error) {
+		v.probes++
 		cp, err := in.Fetch(ctx, log)
 		if errors.Is(err, vault.ErrMissing) {
 			seen[log] = nil
@@ -310,35 +373,32 @@ func (s *Store) checkVaultFeed(ctx context.Context, org, id string, in VaultSelf
 	for log := range before.restarts {
 		logs = append(logs, log)
 	}
+	fail := func(err error) (feedVerdict, error) { return feedVerdict{probes: v.probes}, err }
 	for _, log := range logs {
 		if _, err := ask(log); err != nil {
-			return feedVerdict{}, err
+			return fail(err)
 		}
 	}
-	// The epochs after KyDrive's: E+1 always, the rest of the restart cap's window when due.
+	// The epochs after KyDrive's: E+1 always, through the restart cap when the window is granted.
 	last := min(before.epoch+1, vault.MaxFeedEpochs-1)
-	if windowDue(org, id, before.fenced, in.Sweep) {
-		want := min(before.epoch+vault.MaxFeedEpochSkip, vault.MaxFeedEpochs-1) - last
-		if want > 0 && budget.Add(-want) >= 0 {
-			last += want
-		} else if want > 0 {
-			v.deferred = true
-		}
+	if window {
+		last = min(before.epoch+vault.MaxFeedEpochSkip, vault.MaxFeedEpochs-1)
 	}
 	later := false
 	for e := before.epoch + 1; e <= last && !later; e++ {
 		cp, err := ask(vault.FeedLog(before.membership, e))
 		if err != nil {
-			return feedVerdict{}, err
+			return fail(err)
 		}
 		later = cp != nil
 	}
+	v.covered = window || later
 	st, err := s.vaultFeedState(ctx, org, id)
 	if err != nil {
-		return feedVerdict{}, err
+		return fail(err)
 	}
 	if st.epoch != before.epoch || len(st.restarts) != len(before.restarts) {
-		return feedVerdict{skipped: true}, nil
+		return feedVerdict{skipped: true, probes: v.probes}, nil
 	}
 	for _, cp := range seen {
 		if cp != nil && cp.RestoredMS > st.witnessRestored {
