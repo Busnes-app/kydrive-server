@@ -64,6 +64,7 @@ func (s *Server) vaultRoutes() {
 }
 
 type vaultDeviceContextKey struct{}
+type vaultOrgContextKey struct{}
 
 // VaultBudget is the vault routes' requests per minute: per client address on each replica,
 // then per signed device and per org across replicas. A device's budget covers a full sync or
@@ -130,21 +131,18 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		if browser {
 			r = r.WithContext(drive.WithVaultBrowserDevice(r.Context()))
 		}
-		user, device, ok := s.devicePrincipal(w, r, token)
+		p, ok := s.deviceAuth(w, r, token)
 		if !ok {
 			return
 		}
-		org, err := s.store.Drive().UserOrg(r.Context(), user.ID)
-		if err != nil {
-			s.vaultError(w, err)
-			return
-		}
-		if !s.allowAttempt("vault-device:"+org+":"+user.ID+":"+device, s.vaultBudget.Device, time.Minute) ||
-			!s.allowAttempt("vault-org:"+org, s.vaultBudget.Org, time.Minute) {
+		if !s.allowLocal("vault-device:"+p.OrgID+":"+p.UserID+":"+p.DeviceID, s.vaultBudget.Device, time.Minute) ||
+			!s.allowLocal("vault-org:"+p.OrgID, s.vaultBudget.Org, time.Minute) {
 			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
 			return
 		}
-		handle(w, r.WithContext(context.WithValue(r.Context(), vaultDeviceContextKey{}, device)), user.ID)
+		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
+		ctx = context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID)
+		handle(w, r.WithContext(ctx), p.UserID)
 	}
 }
 
@@ -178,10 +176,14 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 // vaultAccount lets native clients learn the vault scope of their signed device,
 // including single-tenant servers whose ordinary sync account omits the org.
 func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user string) {
-	org, err := s.store.Drive().UserOrg(r.Context(), user)
-	if err != nil || org == "" {
-		s.vaultError(w, errors.Join(vault.ErrDenied, err))
-		return
+	org, _ := r.Context().Value(vaultOrgContextKey{}).(string)
+	if org == "" {
+		var err error
+		org, err = s.store.Drive().UserOrg(r.Context(), user)
+		if err != nil || org == "" {
+			s.vaultError(w, errors.Join(vault.ErrDenied, err))
+			return
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"user_id": user, "org_id": org})
 }

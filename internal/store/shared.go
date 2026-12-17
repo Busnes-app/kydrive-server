@@ -94,18 +94,24 @@ func (s *Shared) Reset(ctx context.Context, key string) error {
 
 // Spend records id of kind as used until until, and reports whether this call was the first
 // to use it: of two replicas spending one key at once, exactly one gets true.
+// It runs as a single autocommit statement (1 RTT instead of BEGIN+EXEC+COMMIT); qmark's
+// ExecContext retries any serialization conflict if two replicas race on the same replay ID.
 func (s *Shared) Spend(ctx context.Context, kind, id string, until time.Time) (bool, error) {
 	if kind == "" || id == "" {
 		return false, errors.New("invalid one-time key")
 	}
-	n, err := s.exec(ctx, `INSERT INTO shared_spent (kind, id, expires_at) VALUES ($1, $2, $3)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO shared_spent (kind, id, expires_at) VALUES ($1, $2, $3)
 ON CONFLICT (kind, id) DO UPDATE SET expires_at = EXCLUDED.expires_at WHERE shared_spent.expires_at <= `+dbMillis, kind, id, until.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
 	return err == nil && n == 1, err
 }
 
 // Unspend releases a key Spend recorded, so a retry of work that failed is accepted.
 func (s *Shared) Unspend(ctx context.Context, kind, id string) error {
-	_, err := s.exec(ctx, `DELETE FROM shared_spent WHERE kind = $1 AND id = $2`, kind, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM shared_spent WHERE kind = $1 AND id = $2`, kind, id)
 	return err
 }
 
