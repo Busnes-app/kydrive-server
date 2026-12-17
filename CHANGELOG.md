@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback protection, client protocol** (`docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`
+  §4–§5): `pkg/vaultclient` checks several floors per vault (`FeedCheck.Pins`, the seen-heads
+  record slot, `HistoryInput.Pins`) and refuses a fork (`ErrFeedForked`); adds the seen-heads
+  record entry, its read rule and writer; and signs restarts as `FeedRestart` v2 with a restore
+  notice digest (or none, the discard path), with the epoch chosen above every floor and capped
+  at 64 per restart and 256 per vault; keeps a per-device cancelled list of writes KyDrive
+  cancelled (`SettleIntent`, `FeedCheck.Cancelled`) and refuses a feed that saved one anyway.
+  `internal/vault` adds `RestoreNotice` (bound to org and vault) and its checks.
+  The web vault keeps its current flow (`treeRestart` passes the pin as the only floor); the
+  server-side notice checks, KyIdentity storage and the web flow follow in separate changes.
 - **Vault writes can carry a write intent.** Tree statements, versions and upload completions
   take an optional signed `KyDrive-Vault-Intent` header (`{id, base}`, the ID starting with its
   creation time): KyDrive commits the write only on that feed head, within 24 hours of the ID's

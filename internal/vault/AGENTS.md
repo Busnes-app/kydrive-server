@@ -43,8 +43,21 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   cursor; a `FeedRestart` (its own domain, `File` is the vault) is link 2 of the epoch it
   names, later than From's, and must acknowledge a loss (`Restarts`: `Lost` past `From` or an
   epoch skipped).
-  The golden vectors in `feed_test.go` are a wire contract: change them only with a protocol
-  version.
+  A v2 restart (`kydrive-vault-feed-restart-v2`) carries `Notice`, a `RestoreNotice` digest or
+  `NoNotice`; a restart without `Notice` keeps v1's domain and bytes. `WithinCaps` is the
+  64-per-restart and 256-per-vault epoch limit (`MaxFeedEpochSkip`, `MaxFeedEpochs`).
+  The golden vectors in `feed_test.go` and `notice_test.go` are a wire contract: change them
+  only with a protocol version.
+- Restore notices (`notice.go`, domain `kydrive-restore-notice-v1`): the operator's offline
+  key signs a notice naming deployment, org, vault, `From`, `Lost`, `Epoch`, the feed witness
+  checkpoint `Lost` was read from and `expires_ms` (at most 7 days after it). Trust (deployment,
+  at most two keys) comes from the verifier's configuration. `VerifyRestoreNotice` is the
+  acceptance check for devices and KyDrive: issued (`VerifyIssued`, with the embedded
+  checkpoint checked by `VerifyHistoricalCheckpoint`, no age), exact equality with the restart
+  (`Binds`), and a fresh checkpoint naming `Lost` with the same `restored_ms`, issued no
+  earlier than the embedded one and before expiry, with the verification time before expiry too
+  (`VerifyFresh`). Use
+  `VerifyHistoricalCheckpoint` only for records of the past; currency needs `VerifyCheckpoint`.
 - Recovery records (`recovery.go`) chain per account. Each is signed under separate domains by
   its account key and recovery key, and after registration by the previous recovery key. A
   `rekey` membership record changes only its target's pin and rotates the generation.

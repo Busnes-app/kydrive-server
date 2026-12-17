@@ -3,6 +3,7 @@ package vault
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 )
@@ -16,9 +17,18 @@ import (
 // forwarded again from KyDrive's receipts after the witness itself is restored or replaced.
 
 const (
-	feedDomain        = "kydrive-vault-feed-v1"
-	feedRestartDomain = "kydrive-vault-feed-restart-v1"
+	feedDomain          = "kydrive-vault-feed-v1"
+	feedRestartDomain   = "kydrive-vault-feed-restart-v1"
+	feedRestartV2Domain = "kydrive-vault-feed-restart-v2"
+	// MaxFeedEpochSkip bounds the epochs one restart may move the feed ahead.
+	MaxFeedEpochSkip = 64
+	// MaxFeedEpochs bounds a vault's epochs over its lifetime: no restart names epoch 256 or
+	// later, which bounds every walk over a feed's epochs (rollback protection §5.3).
+	MaxFeedEpochs = 256
 )
+
+// NoNotice is a v2 restart's Notice when no operator notice backs it: the discard path.
+var NoNotice = strings.Repeat("0", 64)
 
 // FeedAnchor is link 1 of a feed epoch's log: it names the membership log and the epoch.
 func FeedAnchor(membership string, epoch int64) Link {
@@ -40,12 +50,34 @@ func FeedGenesis(membership string, epoch int64) Head {
 // manager's device holds) are gone, and so is every epoch between From's and Epoch. It is the
 // first entry of epoch Epoch, normally the next one; a later one when the backup predates an
 // earlier restart whose epochs the witness already holds. Document.File is the vault's own ID.
+//
+// A v2 restart (domain kydrive-vault-feed-restart-v2) carries Notice: the digest of the
+// operator's RestoreNotice it was accepted under, or NoNotice. A v1 restart has no Notice
+// (omitted, so its signed bytes are unchanged) and reads as NoNotice; only feeds written
+// before v2 hold one, and new restarts are always v2.
 type FeedRestart struct {
 	Document
 	From      Head   `json:"from"`
 	Lost      Head   `json:"lost"`
 	Epoch     int64  `json:"epoch"`
+	Notice    string `json:"notice,omitempty"`
 	Signature []byte `json:"signature"`
+}
+
+func (r FeedRestart) domain() string {
+	if r.Notice == "" {
+		return feedRestartDomain
+	}
+	return feedRestartV2Domain
+}
+
+// Noticed reports whether an operator notice backs the restart.
+func (r FeedRestart) Noticed() bool { return r.Notice != "" && r.Notice != NoNotice }
+
+// WithinCaps reports whether r may follow a feed at epoch epoch under the epoch limits: at
+// most MaxFeedEpochSkip ahead, and below MaxFeedEpochs.
+func (r FeedRestart) WithinCaps(epoch int64) bool {
+	return r.Epoch <= epoch+MaxFeedEpochSkip && r.Epoch < MaxFeedEpochs
 }
 
 func (r FeedRestart) unsigned() []byte {
@@ -56,16 +88,21 @@ func (r FeedRestart) unsigned() []byte {
 
 func (r FeedRestart) Sign(key *hybridsig.PrivateKey) (FeedRestart, error) {
 	var err error
-	r.Signature, err = key.Sign(feedRestartDomain, r.unsigned())
+	r.Signature, err = key.Sign(r.domain(), r.unsigned())
 	return r, err
 }
 
 // Valid checks the restart's shape: the vault names itself, Lost is From or past it in one log,
 // and the epoch is a later one. Whether something was lost depends on From's epoch (Restarts).
 func (r FeedRestart) Valid() bool {
-	return r.Document.valid() && r.File == r.Vault && validDigest(r.From.Log) && r.From.Log == r.Lost.Log &&
-		validDigest(r.From.Hash) && validDigest(r.Lost.Hash) && r.From.Sequence >= 1 && r.Lost.Sequence >= r.From.Sequence &&
-		(r.Lost.Sequence > r.From.Sequence || r.Lost.Hash == r.From.Hash) && r.Epoch >= 1
+	return r.Document.valid() && r.File == r.Vault && validLoss(r.From, r.Lost, r.Epoch) &&
+		(r.Notice == "" || validDigest(r.Notice))
+}
+
+// validLoss: Lost is From or past it in one log, and the epoch is a later one than epoch 0.
+func validLoss(from, lost Head, epoch int64) bool {
+	return validDigest(from.Log) && from.Log == lost.Log && validDigest(from.Hash) && validDigest(lost.Hash) &&
+		from.Sequence >= 1 && lost.Sequence >= from.Sequence && (lost.Sequence > from.Sequence || lost.Hash == from.Hash) && epoch >= 1
 }
 
 // Restarts reports whether r may follow a feed at epoch epoch: it starts a later epoch, and
@@ -75,7 +112,7 @@ func (r FeedRestart) Restarts(epoch int64) bool {
 }
 
 func (r FeedRestart) Verify(key *hybridsig.PublicKey) error {
-	if !r.Valid() || key == nil || key.Verify(feedRestartDomain, r.unsigned(), r.Signature) != nil {
+	if !r.Valid() || key == nil || key.Verify(r.domain(), r.unsigned(), r.Signature) != nil {
 		return ErrInvalid
 	}
 	return nil

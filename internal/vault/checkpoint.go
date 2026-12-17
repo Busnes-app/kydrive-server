@@ -119,8 +119,18 @@ func (c Checkpoint) message() []byte {
 // VerifyCheckpoint binds the independent witness to the exact expected head and age.
 func VerifyCheckpoint(key *hybridsig.PublicKey, c Checkpoint, want Head, now time.Time) error {
 	age := now.Sub(time.UnixMilli(c.IssuedMS))
+	if age < 0 || age >= MaxCheckpointAge {
+		return ErrInvalid
+	}
+	return VerifyHistoricalCheckpoint(key, c, want)
+}
+
+// VerifyHistoricalCheckpoint checks a checkpoint's signature and exact head without its age:
+// it proves only that the witness once named want, for a record of the past such as a restore
+// notice. Anything that decides what is current uses VerifyCheckpoint.
+func VerifyHistoricalCheckpoint(key *hybridsig.PublicKey, c Checkpoint, want Head) error {
 	if key == nil || c.Head != want || !validDigest(want.Log) || !validDigest(want.Hash) ||
-		want.Sequence < 1 || c.IssuedMS <= 0 || c.RestoredMS < 0 || age < 0 || age >= MaxCheckpointAge ||
+		want.Sequence < 1 || c.IssuedMS <= 0 || c.RestoredMS < 0 ||
 		key.Verify(checkpointDomain, c.message(), c.Signature) != nil {
 		return ErrInvalid
 	}
