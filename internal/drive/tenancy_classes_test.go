@@ -17,7 +17,7 @@ var (
 	NullableOrgID = map[string]bool{"audit_records": true, "drive_events": true}
 	DerivedTables = map[string]string{
 		"drive_suite_subjects": "drive_suite_feed",
-		"drive_search_index":   "drive_orgs", "drive_search_queue": "drive_orgs",
+		"drive_search_index":   "drive_orgs", "drive_search_queue": "drive_orgs", "drive_org_usage": "drive_orgs",
 		"drive_vault_versions": "drive_vaults", "drive_vault_bindings": "drive_vaults",
 		"drive_vault_rooms": "drive_vault_bindings", "drive_vault_editor_blobs": "drive_vault_bindings",
 		"drive_vault_recovery": "drive_vault_user_keys",

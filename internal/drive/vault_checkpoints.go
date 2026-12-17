@@ -13,9 +13,6 @@ import (
 )
 
 const liveCheckpointCharge = `(checkpoint_digest IS NOT NULL OR checkpoint_until>unixepoch())`
-const vaultCheckpointBytes = `SELECT COALESCE(SUM(x.checkpoint_size),0)
-FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
-WHERE b.org_id=?1 AND ` + liveCheckpointCharge
 
 // VaultRelayGrant is the scope of a MAC-verified grant. Only the relay API supplies one.
 type VaultRelayGrant struct {

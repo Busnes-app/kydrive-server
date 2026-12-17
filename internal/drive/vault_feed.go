@@ -225,7 +225,7 @@ func (s *Store) VaultFeedLinks(ctx context.Context, user, id string, epoch, afte
 	}
 	var log string
 	var links []vault.Link
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		log, links = "", nil
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
@@ -243,7 +243,7 @@ func (s *Store) VaultFeedLinks(ctx context.Context, user, id string, epoch, afte
 			links = append(links, vault.FeedAnchor(membership, epoch))
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT link_sequence,link_previous,kind,body FROM drive_vault_feed
-WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY seq LIMIT ?`, record.Org, id, epoch, after, vault.MaxReceipts-len(links))
+WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY link_sequence LIMIT ?`, record.Org, id, epoch, after, vault.MaxReceipts-len(links))
 		if err != nil {
 			return err
 		}

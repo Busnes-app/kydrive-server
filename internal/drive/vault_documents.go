@@ -57,28 +57,54 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	return state, head, nil
 }
 
+// verifiedVaultRevision records cryptographic proofs already verified for an immutable
+// (revision, checkpoint, witness) tuple during preflight so publishVaultRow only re-checks
+// live DB state, head equality, checkpoint freshness, and signer key fingerprint.
+type verifiedVaultRevision struct {
+	signerFingerprint  string
+	checkpointVerified bool
+}
+
 func vaultDocumentSigner(ctx context.Context, q queryer, user string, doc vault.Document, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) (*hybridsig.PublicKey, error) {
+	signer, _, err := vaultDocumentSignerChecked(ctx, q, user, doc, cp, witness, clock, nil)
+	return signer, err
+}
+
+func vaultDocumentSignerChecked(ctx context.Context, q queryer, user string, doc vault.Document, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, pre *verifiedVaultRevision) (*hybridsig.PublicKey, string, error) {
 	record, head, err := vaultDocumentScope(ctx, q, user, doc.Vault, true)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if doc.Signer != user || doc.Org != record.Org {
-		return nil, vault.ErrDenied
+		return nil, "", vault.ErrDenied
 	}
-	if doc.Generation != record.State.Generation || doc.Head != head || vault.VerifyCheckpoint(witness, cp, head, clock()) != nil {
-		return nil, vault.ErrConflict
+	if doc.Generation != record.State.Generation || doc.Head != head {
+		return nil, "", vault.ErrConflict
+	}
+	if pre != nil && pre.checkpointVerified {
+		age := clock().Sub(time.UnixMilli(cp.IssuedMS))
+		if witness == nil || cp.Head != head || age < 0 || age >= vault.MaxCheckpointAge {
+			return nil, "", vault.ErrConflict
+		}
+	} else if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil {
+		return nil, "", vault.ErrConflict
 	}
 	if err := noteWitnessRestore(ctx, q, record.Org, doc.Vault, cp); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	key, err := vaultUserKey(ctx, q, record.Org, user)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if member, _ := record.State.Member(user); member.Fingerprint != key.Fingerprint() {
-		return nil, vault.ErrConflict // replaced key: wait for a rekey record
+	fp := key.Fingerprint()
+	if member, _ := record.State.Member(user); member.Fingerprint != fp {
+		return nil, "", vault.ErrConflict // replaced key: wait for a rekey record
 	}
-	return hybridsig.ParsePublicKey(key.Signing)
+	if pre != nil && pre.signerFingerprint != "" && pre.signerFingerprint == fp {
+		return nil, fp, nil
+	}
+	signer, err := hybridsig.ParsePublicKey(key.Signing)
+	return signer, fp, err
 }
 
 func vaultLatest(ctx context.Context, q queryer, org, id, file string) (int64, error) {
@@ -117,13 +143,20 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 }
 
 // verifyVaultRevision checks the signer's edit role, the exact current head and generation,
-// a fresh witness checkpoint naming that head, and the revision signature.
-func verifyVaultRevision(ctx context.Context, q queryer, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
-	signer, err := vaultDocumentSigner(ctx, q, user, r.Document, cp, witness, clock)
+// a fresh witness checkpoint naming that head, and the revision signature. When pre carries
+// already-verified cryptographic proofs for the same immutable revision and checkpoint, it
+// re-verifies all live DB state, freshness and key fingerprint without repeating PQC Verify.
+func verifyVaultRevision(ctx context.Context, q queryer, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, pre *verifiedVaultRevision) (verifiedVaultRevision, error) {
+	signer, fp, err := vaultDocumentSignerChecked(ctx, q, user, r.Document, cp, witness, clock, pre)
 	if err != nil {
-		return err
+		return verifiedVaultRevision{}, err
 	}
-	return r.Verify(signer)
+	if signer != nil {
+		if err := r.Verify(signer); err != nil {
+			return verifiedVaultRevision{}, err
+		}
+	}
+	return verifiedVaultRevision{signerFingerprint: fp, checkpointVerified: true}, nil
 }
 
 // vaultCommitted reports whether r is already stored; a different revision at its number conflicts.
@@ -150,16 +183,17 @@ func vaultCommitted(ctx context.Context, q queryer, r vault.Revision) (bool, err
 // preflightVaultRevision checks a signed revision before any byte is stored: rights, freshness,
 // order, max (the file size limit) and quota. then, when set, runs in the same transaction.
 // stored reports a retry of the committed revision, which needs nothing more.
-func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, then func(*sql.Tx) error) (stored bool, err error) {
+func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, then func(*sql.Tx) error) (stored bool, verified verifiedVaultRevision, err error) {
 	if r.Size > max {
-		return false, ErrQuota
+		return false, verifiedVaultRevision{}, ErrQuota
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		stored = false
-		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
+		verified = verifiedVaultRevision{}
+		var err error
+		if verified, err = verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, nil); err != nil {
 			return err
 		}
-		var err error
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
 			return err
 		}
@@ -182,14 +216,14 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 		}
 		return nil
 	})
-	return stored, err
+	return stored, verified, err
 }
 
 // WriteVaultVersion stores one single-request ciphertext version of at most
 // vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	stored, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, func(tx *sql.Tx) error {
+	stored, verified, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, func(tx *sql.Tx) error {
 		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
 	})
 	if err != nil {
@@ -198,14 +232,14 @@ func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user st
 	if stored {
 		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in, clock())
 	}
-	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, body, clock, nil)
+	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, &verified, body, clock, nil)
 }
 
 // publishVaultVersion streams age ciphertext into the normal sealed blob store and commits it
 // only when its streamed SHA-256 and size match the signed revision and the signed state still
 // holds. consume runs first in the commit, so an upload session's own reservation leaves the
 // quota sum it is checked against, and a session commits at most once.
-func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
+func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
@@ -236,7 +270,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	var refused bool
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		refused = false
-		err := publishVaultRow(ctx, tx, user, r, in, cp, witness, clock, consume, blob, string(manifest))
+		err := publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
 		refused = err != nil
 		return err
 	})
@@ -246,13 +280,13 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	return err
 }
 
-func publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
+func publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
 	if consume != nil {
 		if err := consume(tx); err != nil {
 			return err
 		}
 	}
-	if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
+	if _, err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, pre); err != nil {
 		return err
 	}
 	if err := vaultRevisionReady(ctx, tx, r); err != nil {
@@ -351,7 +385,7 @@ func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id
 	var r vault.Revision
 	var blob string
 	var size int64
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		r, blob, size = vault.Revision{}, "", 0
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
@@ -459,7 +493,7 @@ func (s *Store) BindVaultEditor(ctx context.Context, user string, b vault.Bindin
 
 func (s *Store) VaultEditorBinding(ctx context.Context, user, id, file string) (vault.Binding, error) {
 	var binding vault.Binding
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		binding = vault.Binding{}
 		record, head, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {

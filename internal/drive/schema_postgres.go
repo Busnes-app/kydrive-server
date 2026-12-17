@@ -10,7 +10,7 @@ import (
 // new (SQLite moves over by migrate-postgres), so it starts at the latest version; an entry
 // appended to schema needs its PostgreSQL form here too, and TestPostgresSchemaIsCurrent fails
 // until it has one.
-const postgresVersion = 54
+const postgresVersion = 55
 
 // postgresTables is every drive table at postgresVersion without org_id, which
 // tenancySchema adds as on SQLite. SQLite's INTEGER is 64-bit, so it is BIGINT here.
@@ -307,6 +307,17 @@ func (s *Store) createPostgres(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(54)`); err != nil {
 			return err
 		}
+		fallthrough
+	case 54:
+		if _, err := tx.ExecContext(ctx, orgUsageSchema(dialect{pg: true})); err != nil {
+			return err
+		}
+		if err := fillOrgUsage(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(55)`); err != nil {
+			return err
+		}
 		return tx.Commit()
 	case 0:
 		if _, err := tx.ExecContext(ctx, postgresSchema()); err != nil {
@@ -324,7 +335,7 @@ func (s *Store) createPostgres(ctx context.Context) error {
 // postgresSchema is the drive schema at postgresVersion.
 func postgresSchema() string {
 	pg := dialect{pg: true}
-	return postgresTables + nameFreeSchema(pg) + tenancySchema(pg, orgOwned, orgNullable) + staffAdminSchema(pg) + erasuresSchema(pg) + poolSchema(pg) + cellsSearchSchema(pg) + vaultSchema(pg) + vaultDocumentsSchema + vaultEditorBlobsSchema + vaultCheckpointsSchema + vaultRecoverySchema + vaultStorageSchema + vaultTreeSchema + vaultHistorySchema + vaultRecoveryErasSchema + completionsSchema + vaultMeterSchema + vaultRestoredSchema + suiteFeedSchema + fileReservationSchema + workspaceVaultsSchema(pg) + publicLinksSchema(pg) + vaultWitnessRestoredSchema + vaultRecoveryEnvelopeSchema + deviceSessionLifetimeSchema + deviceLogoutIndexSchema + vaultFeedLinkSchema(pg) + storageErasureSchema + vaultIntentSchema
+	return postgresTables + nameFreeSchema(pg) + tenancySchema(pg, orgOwned, orgNullable) + staffAdminSchema(pg) + erasuresSchema(pg) + poolSchema(pg) + cellsSearchSchema(pg) + vaultSchema(pg) + vaultDocumentsSchema + vaultEditorBlobsSchema + vaultCheckpointsSchema + vaultRecoverySchema + vaultStorageSchema + vaultTreeSchema + vaultHistorySchema + vaultRecoveryErasSchema + completionsSchema + vaultMeterSchema + vaultRestoredSchema + suiteFeedSchema + fileReservationSchema + workspaceVaultsSchema(pg) + publicLinksSchema(pg) + vaultWitnessRestoredSchema + vaultRecoveryEnvelopeSchema + deviceSessionLifetimeSchema + deviceLogoutIndexSchema + vaultFeedLinkSchema(pg) + storageErasureSchema + vaultIntentSchema + orgUsageSchema(pg)
 }
 
 // dialect spells what the two backends write differently: triggers and IS NOT between values.
@@ -346,4 +357,27 @@ func (d dialect) trigger(name, event, table, cond, msg string) string {
 		return fmt.Sprintf("CREATE TRIGGER %s BEFORE %s ON %s WHEN %s\nBEGIN SELECT RAISE(ABORT,'%s'); END;\n", name, event, table, cond, msg)
 	}
 	return fmt.Sprintf("CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN IF %[4]s THEN RAISE EXCEPTION '%[5]s'; END IF; RETURN NEW; END$t$;\nCREATE TRIGGER %[1]s BEFORE %[2]s ON %[3]s FOR EACH ROW EXECUTE FUNCTION %[1]s();\n", name, event, table, cond, msg)
+}
+
+// afterTrigger executes body after event on table when cond holds (or unconditionally when cond is "").
+func (d dialect) afterTrigger(name, event, table, cond, body string) string {
+	if !d.pg {
+		when := ""
+		if cond != "" {
+			when = " WHEN " + cond
+		}
+		return fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s%s\nBEGIN\n%s\nEND;\n", name, event, table, when, body)
+	}
+	if cond != "" {
+		return fmt.Sprintf("CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN IF %[4]s THEN %[5]s END IF; RETURN NULL; END$t$;\nCREATE TRIGGER %[1]s AFTER %[2]s ON %[3]s FOR EACH ROW EXECUTE FUNCTION %[1]s();\n", name, event, table, cond, body)
+	}
+	return fmt.Sprintf("CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN %[4]s RETURN NULL; END$t$;\nCREATE TRIGGER %[1]s AFTER %[2]s ON %[3]s FOR EACH ROW EXECUTE FUNCTION %[1]s();\n", name, event, table, body)
+}
+
+// beforeDeleteTrigger executes body before a row delete on table and lets the delete proceed.
+func (d dialect) beforeDeleteTrigger(name, table, body string) string {
+	if !d.pg {
+		return fmt.Sprintf("CREATE TRIGGER %s BEFORE DELETE ON %s\nBEGIN\n%s\nEND;\n", name, table, body)
+	}
+	return fmt.Sprintf("CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN %[3]s RETURN OLD; END$t$;\nCREATE TRIGGER %[1]s BEFORE DELETE ON %[2]s FOR EACH ROW EXECUTE FUNCTION %[1]s();\n", name, table, body)
 }

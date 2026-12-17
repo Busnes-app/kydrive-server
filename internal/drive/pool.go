@@ -105,9 +105,11 @@ const reportWant = 1 << 30
 const maxReportBytes = 1 << 53
 
 // orgBytes counts retained versions, vault data and history, space reserved for uploads and
-// unreleased public links.
+// unreleased public links. Static and committed byte totals are maintained incrementally in
+// drive_org_usage by triggers (schema 55); only in-flight time-bounded checkpoint reservations
+// (checkpoint_digest IS NULL AND checkpoint_until>unixepoch()) are summed from the partial index.
 // The idle reconciliation scan uses the same sum.
-const orgBytes = `SELECT (SELECT COALESCE(SUM(v.size),0) FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id=?1)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_versions WHERE org_id=?1)+(` + vaultCheckpointBytes + `)+(SELECT COALESCE(SUM(size),0) FROM drive_vault_uploads WHERE org_id=?1)+(SELECT COALESCE(SUM(r.history_bytes+r.history_pending),0) FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1)+(SELECT COALESCE(SUM(u.size),0) FROM drive_upload_sessions u JOIN drive_workspaces w ON w.id=u.workspace WHERE w.org_id=?1 AND u.reserved=true)+(SELECT COALESCE(SUM(size),0) FROM drive_public_links WHERE org_id=?1 AND released=0)`
+const orgBytes = `SELECT COALESCE((SELECT bytes FROM drive_org_usage WHERE org_id=?1),0)+(SELECT COALESCE(SUM(x.checkpoint_size),0) FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1 AND x.checkpoint_digest IS NULL AND x.checkpoint_until>unixepoch())`
 
 var orgUsageForReport = strings.ReplaceAll(orgBytes, "?1", "o.id")
 

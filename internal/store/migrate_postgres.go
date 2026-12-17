@@ -48,6 +48,7 @@ var migrationTables = []string{
 	"drive_vault_usage", "drive_vault_rates",
 	"drive_suite_feed", "drive_suite_subjects", "drive_suite_foreign_orgs",
 	"drive_public_links", "drive_public_link_segments", "drive_public_link_usage", "drive_public_strikes",
+	"drive_org_usage",
 }
 
 // multiTables exist on a multi-tenant database only, created at each open. They are copied
@@ -288,6 +289,13 @@ func copyAll(ctx context.Context, src, db *sql.DB, multi bool, report *Migration
 		}
 		if err := sameColumns(ctx, src, table, columns); err != nil {
 			return err
+		}
+		if table == "drive_org_usage" {
+			// Single-mode copies keep row triggers enabled while earlier byte-bearing tables are
+			// inserted; clear trigger-accumulated rows before copying SQLite's exact snapshot.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_org_usage`); err != nil {
+				return err
+			}
 		}
 		n, sent, err := copyTable(ctx, src, tx, table, columns)
 		if err != nil {

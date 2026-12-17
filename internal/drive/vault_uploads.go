@@ -40,7 +40,7 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, r vau
 		return u, vault.ErrDenied
 	}
 	manifest, _ := json.Marshal(r)
-	stored, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, func(tx *sql.Tx) error {
+	stored, _, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, func(tx *sql.Tx) error {
 		var open int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_uploads WHERE owner=? AND expires>?`, user, time.Now().Unix()).Scan(&open); err != nil {
 			return err
@@ -156,15 +156,17 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	}
 	// Refuse a stale checkpoint before re-sealing the whole file; a stored revision ends the session.
 	var stored bool
+	var verified verifiedVaultRevision
 	if err := s.transaction(ctx, func(tx *sql.Tx) error {
 		stored = false
-		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
+		verified = verifiedVaultRevision{}
+		var err error
+		if verified, err = verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, nil); err != nil {
 			return err
 		}
 		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock()); err != nil {
 			return err
 		}
-		var err error
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
 			return err
 		}
@@ -182,7 +184,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	}
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(s.readSegments(ctx, vaultUploads, pw, staging, keys, id)) }()
-	err = s.publishVaultVersion(ctx, blobs, user, r, in, cp, witness, pr, clock, func(tx *sql.Tx) error {
+	err = s.publishVaultVersion(ctx, blobs, user, r, in, cp, witness, &verified, pr, clock, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_upload_segments WHERE session=?`, id); err != nil {
 			return err
 		}
