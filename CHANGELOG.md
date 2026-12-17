@@ -12,10 +12,14 @@ Interface and behaviour changes, newest first.
   - An org purge is dated only once a hide after the write fence finds no current object under its prefix; until then every pass hides it again.
   - On multi-tenant deployments, blob writes now refuse (408) once their request is more than 2 hours old, and must finish 30 minutes after that at the latest. Single-tenant installs keep unlimited single-request uploads.
   - An S3 publish's deadline now scales with size: 30 minutes plus the size at 4 MiB/s.
+  - Upload chunks (file, vault and public-link uploads) are fenced like blobs.
+  - A member erasure also removes and confirms the member's upload staging before it is dated.
+  - Failed or timed-out S3 publishes are recorded, hidden before any date in their org and rechecked; an object that reappears withdraws the dates it affects and raises an alert (log, `kydrive_storage_reappeared`, platform event).
+  - `erasure-status` adds `storage_erasure_due_basis: "conditional_lifecycle_estimate"` beside every date.
   - `bulk-restore` no longer removes delete markers or writes a name the drive uses. It seals each pinned version again under a fresh name and repoints the opened database, skipping and reporting a blob whose references changed. It uses no conditional write.
   - The restore drill now reads one pinned blob back whole. It still writes nothing.
   - The deposit's versioning check now probes with one object, because the hosted key may not read the bucket's versioning setting.
-  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `purged_at` to `drive_orgs`, `erased_at` to `drive_erasures`, and the table `drive_erasure_blobs`.
+  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `purged_at` to `drive_orgs`, `erased_at` to `drive_erasures`, and the tables `drive_erasure_blobs`, `drive_erasure_staging` and `drive_unresolved_writes`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

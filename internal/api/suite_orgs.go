@@ -93,8 +93,13 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 	}
 	// Every pass, so a failed removal is retried; each erasure is dated once all its blobs are
 	// confirmed gone.
-	if err := d.HideErasureBlobs(ctx, s.blobRoot()); err != nil && ctx.Err() == nil {
+	if err := d.HideErasureBlobs(ctx, s.blobRoot(), s.stagingRoot()); err != nil && ctx.Err() == nil {
 		log.Printf("member erasure blob cleanup: %v", err)
+	}
+	// Publishes whose outcome is unknown: hidden once settled, rechecked, and an alert raised
+	// if one turns current. Dates in their org wait for them.
+	if err := d.ReconcileWrites(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("unresolved publish reconcile: %v", err)
 	}
 }
 

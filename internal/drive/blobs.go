@@ -65,6 +65,25 @@ func writeBlob(ctx context.Context, st objects.Store, k Keys, r io.Reader, limit
 	return v, nil
 }
 
+// fenceWrite bounds an object write in a fenced (multi-tenant) request: the returned context
+// ends at the request's start + MaxWriteAge + objects.PublishLimit, which caps the size-scaled
+// publish deadline, and inTime, run right before Publish, refuses once the request is older
+// than MaxWriteAge. Every object write in a request goes through it (blobs and upload
+// segments), so no request from before a purge or an erasure publishes after WriteFence.
+func fenceWrite(ctx context.Context) (_ context.Context, cancel context.CancelFunc, inTime func() error) {
+	start, fenced := ctx.Value(requestStartKey{}).(time.Time)
+	if !fenced {
+		return ctx, func() {}, func() error { return nil }
+	}
+	ctx, cancel = context.WithDeadline(ctx, start.Add(MaxWriteAge+objects.PublishLimit))
+	return ctx, cancel, func() error {
+		if time.Since(start) > MaxWriteAge {
+			return ErrWriteTooLate
+		}
+		return nil
+	}
+}
+
 // writeObject seals r under k and bind as st's object name.
 func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind string, r io.Reader, limit int64) (Version, error) {
 	var v Version
@@ -72,14 +91,8 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 		return v, ErrInvalid
 	}
 	st = objects.Scope(st, k.org)
-	start, fenced := ctx.Value(requestStartKey{}).(time.Time)
-	if fenced {
-		// The publish deadline scales with size (objects.PublishTimeout), but a fenced write
-		// still ends inside WriteFence.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, start.Add(MaxWriteAge+objects.PublishLimit))
-		defer cancel()
-	}
+	ctx, cancel, inTime := fenceWrite(ctx)
+	defer cancel()
 	w, err := st.Create(ctx)
 	if err != nil {
 		return v, err
@@ -96,8 +109,8 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	if err := ctx.Err(); err != nil {
 		return v, err
 	}
-	if fenced && time.Since(start) > MaxWriteAge {
-		return v, ErrWriteTooLate
+	if err := inTime(); err != nil {
+		return v, err
 	}
 	if err = w.Publish(name); err != nil {
 		return v, err

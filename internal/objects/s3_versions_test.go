@@ -212,6 +212,8 @@ func TestS3PublishHasADeadline(t *testing.T) {
 		}
 	})
 	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+	var unresolved []string
+	hosted.SetUnresolved(func(key string) { unresolved = append(unresolved, key) })
 	w, err := hosted.Store(prefix).Create(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +226,38 @@ func TestS3PublishHasADeadline(t *testing.T) {
 	time.Sleep(time.Second)
 	if _, err := readForTest(t, root.Store(prefix), "blob"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("a cancelled publish landed:", err)
+	}
+	// Cancelling proves nothing about the service, so the key is reported as unresolved.
+	if len(unresolved) != 1 || unresolved[0] != prefix+"blob" {
+		t.Fatalf("unresolved publishes reported: %v", unresolved)
+	}
+}
+
+// HideKey hides one current key under the hosted policy, reporting it was current, and
+// confirms it is not; a key not current is reported so and left alone.
+func TestS3HideKeyUnderHostedPolicy(t *testing.T) {
+	root, hosted, proxy := hostedPair(t)
+	ctx := context.Background()
+	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+	w, err := hosted.Store(prefix).Create(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte("late"))
+	if err := w.Publish("late"); err != nil {
+		t.Fatal(err)
+	}
+	if was, err := hosted.HideKey(ctx, prefix+"late"); err != nil || !was {
+		t.Fatal("hide a current key:", was, err)
+	}
+	if _, err := readForTest(t, root.Store(prefix), "late"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("still current after HideKey:", err)
+	}
+	if was, err := hosted.HideKey(ctx, prefix+"late"); err != nil || was {
+		t.Fatal("hide a key no longer current:", was, err)
+	}
+	if proxy.Denied() != 0 {
+		t.Fatal("HideKey made a request the hosted policy denies")
 	}
 }
 
