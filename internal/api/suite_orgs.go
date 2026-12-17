@@ -75,7 +75,6 @@ var errNoSuite = errors.New("KySignOn is not configured")
 // act on what the registry already holds. PurgeOrgs retries a purged org's object cleanup.
 func (s *Server) purgeLifecycle(ctx context.Context) {
 	d := s.store.Drive()
-	passStart := time.Now()
 	for _, p := range []struct {
 		what  string
 		purge func(context.Context) ([]drive.OrgBlob, error)
@@ -85,14 +84,17 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("%s: %v", what, err)
 		}
-		if err := drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
-			// The orphan sweep removes them later and dates the erasures then (RunRetention).
-			log.Printf("%s blob cleanup: %v", what, err)
-		} else if what == "member erasure" {
-			if err := d.ErasureStorageHidden(ctx, passStart, time.Now().Add(time.Hour)); err != nil && ctx.Err() == nil {
-				log.Printf("member erasure storage date: %v", err)
-			}
+		if what == "member erasure" {
+			continue // recorded; HideErasureBlobs removes them below
 		}
+		if err := drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			log.Printf("%s blob cleanup: %v", what, err)
+		}
+	}
+	// Every pass, so a failed removal is retried; each erasure is dated once all its blobs are
+	// confirmed gone.
+	if err := d.HideErasureBlobs(ctx, s.blobRoot()); err != nil && ctx.Err() == nil {
+		log.Printf("member erasure blob cleanup: %v", err)
 	}
 }
 

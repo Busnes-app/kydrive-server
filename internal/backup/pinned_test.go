@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -102,11 +104,6 @@ func newPinnedFixture(t *testing.T) *pinnedFixture {
 	return f
 }
 
-// pinSize is the stored size of the one blob m pins.
-func pinSize(m backup.BulkManifest) int64 {
-	return drive.OrgSealedSize(m.Files[0].Org, m.Files[0].Size)
-}
-
 func (f *pinnedFixture) versioning(t *testing.T, status types.BucketVersioningStatus) {
 	t.Helper()
 	if _, err := f.raw.PutBucketVersioning(context.Background(), &s3.PutBucketVersioningInput{Bucket: aws.String(f.cfg.ObjectStorage.Bucket),
@@ -155,8 +152,8 @@ func (f *pinnedFixture) read(t *testing.T, v drive.Version) (string, error) {
 }
 
 // Finding 5: with one file in a multi-tenant drive, a deposit pinned nothing and failed. Now
-// its capsule pins the blob's S3 version, a drill restores a copy to a scratch name without
-// touching the blob, and a restore brings back a blob deleted after the deposit. Deposit,
+// its capsule pins the blob's S3 version, a drill reads it back without writing, and a
+// restore brings back a blob deleted after the deposit. Deposit,
 // drill and restore run under the hosted bucket policy (s3test.HostedPolicy, #303).
 func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 	f := newPinnedFixture(t)
@@ -181,45 +178,23 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		t.Fatalf("manifest %s: %v", raw, err)
 	}
 
-	// While the blob is current, the drill restores a copy of it to a scratch name and hides
-	// that again, leaving the blob as it was.
-	scratch := aws.String(objects.DefaultAppPrefix + "/" + strings.TrimSuffix(f.prefix, "blobs/") + "restore-drill/")
-	drilled := func() (versions, markers int) {
-		t.Helper()
-		out, err := f.raw.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(f.cfg.ObjectStorage.Bucket), Prefix: scratch})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, v := range out.Versions {
-			if aws.ToInt64(v.Size) != pinSize(m) {
-				t.Fatal("a drill copy differs in size")
-			}
-		}
-		return len(out.Versions), len(out.DeleteMarkers)
-	}
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), true); err != nil {
-		t.Fatal("drill:", err)
-	}
-	if got, err := f.read(t, v); err != nil || got != "the plan" {
-		t.Fatal("a drill changed the blob:", got, err)
-	}
-	if n, mk := drilled(); n != 1 || mk != 1 {
-		t.Fatalf("the drill did not restore and hide one copy: %d versions, %d markers", n, mk)
-	}
-
-	// Purged after the deposit: the drill still finds the pinned version but copies nothing,
-	// so no erased bytes gain another copy, and the blob stays deleted.
+	// Purged after the deposit: a drill reads the pinned version back and writes nothing, so
+	// the blob stays deleted and no erased bytes gain a copy.
 	if err = f.blobs.Remove(ctx, v.Blob); err != nil {
 		t.Fatal(err)
 	}
+	var writes atomic.Int32
+	proxy.Before(func(r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writes.Add(1)
+		}
+	})
 	if err = backup.RestorePinned(ctx, opened, hosted.S3(), true); err != nil {
-		t.Fatal("drill check:", err)
+		t.Fatal("drill:", err)
 	}
-	if _, err = f.read(t, v); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a drill restored the blob itself:", err)
-	}
-	if n, mk := drilled(); n != 1 || mk != 1 {
-		t.Fatalf("a drill copied a deleted blob: %d versions, %d markers", n, mk)
+	proxy.Before(nil)
+	if _, err = f.read(t, v); !errors.Is(err, os.ErrNotExist) || writes.Load() != 0 {
+		t.Fatalf("a drill wrote (%d requests) or restored the blob: %v", writes.Load(), err)
 	}
 	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil {
 		t.Fatal("restore under the hosted policy:", err)

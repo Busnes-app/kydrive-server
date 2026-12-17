@@ -222,120 +222,151 @@ func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
 	}
 }
 
-// Under the hosted policy, a blob deleted after its pin comes back by copy, once; a drill
-// restores a copy to a scratch name and hides it, leaving the blob as it was. Above the
-// single-copy limit the copy goes in parts.
+// Under the hosted policy, a blob deleted after its pin comes back by copy, once. Above the
+// single-copy limit the copy goes in parts. An object current under the name is never
+// overwritten.
 func TestS3RestorePinUnderHostedPolicy(t *testing.T) {
-	eachCopyPath(t, func(t *testing.T) {
-		{
-			root, hosted, proxy := hostedPair(t)
-			ctx := context.Background()
-			org := "cells/e2e-1/orgs/" + uuid.NewString() + "/"
-			prefix, scratch := org+"blobs/", org+"restore-drill/"
-			st := hosted.Store(prefix)
-			pin := pinned(t, hosted, prefix)
-
-			if err := hosted.DrillPin(ctx, prefix, scratch, pin); err != nil {
-				t.Fatal("drill:", err)
-			}
-			if got, err := readForTest(t, st, "blob"); err != nil || got != "pinned bytes" {
-				t.Fatal("a drill changed the blob:", got, err)
-			}
-			if _, err := readForTest(t, hosted.Store(scratch), "blob"); !errors.Is(err, fs.ErrNotExist) {
-				t.Fatal("a drill left its copy current:", err)
-			}
-			if v, m := root.versionsForTest(t, scratch); v != 1 || m != 1 {
-				t.Fatalf("want one hidden drill copy, have %d versions and %d markers", v, m)
-			}
-			// Deleted after the backup: the drill never copies it; a restore brings it back.
-			if err := st.Remove(ctx, "blob"); err != nil {
-				t.Fatal(err)
-			}
-			if err := hosted.DrillPin(ctx, prefix, org+"restore-drill-2/", pin); !errors.Is(err, ErrPinNotCurrent) {
-				t.Fatal("drill of a deleted blob:", err)
-			}
-			if v, m := root.versionsForTest(t, org+"restore-drill-2/"); v+m != 0 {
-				t.Fatal("a drill copied a deleted blob")
-			}
-
-			if err := hosted.RestorePin(ctx, prefix, pin); err != nil {
-				t.Fatal("restore under the hosted policy:", err)
-			}
-			if got, err := readForTest(t, st, "blob"); err != nil || got != "pinned bytes" {
-				t.Fatalf("restored %q, %v", got, err)
-			}
-			versions, _ := root.versionsForTest(t, prefix)
-			if err := hosted.RestorePin(ctx, prefix, pin); err != nil {
-				t.Fatal("restore rerun:", err)
-			}
-			if again, _ := root.versionsForTest(t, prefix); again != versions {
-				t.Fatal("a rerun copied again")
-			}
-			// Another object under the name is never overwritten.
-			publishForTest(t, st, "blob", "newer")
-			if err := hosted.RestorePin(ctx, prefix, pin); !errors.Is(err, fs.ErrExist) {
-				t.Fatal("restore over a newer object:", err)
-			}
-			if proxy.Denied() != 0 {
-				t.Fatal("restore or drill made a request the hosted policy denies")
-			}
-		}
-	})
-}
-
-// A write that takes the name between the restore's check and its copy is never replaced: the
-// copy is create-only.
-func TestS3RestorePinNeverReplacesAConcurrentWrite(t *testing.T) {
 	eachCopyPath(t, func(t *testing.T) {
 		root, hosted, proxy := hostedPair(t)
 		ctx := context.Background()
 		prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+		st := hosted.Store(prefix)
 		pin := pinnedDeleted(t, hosted, prefix)
-		var raced atomic.Bool
-		proxy.Before(func(r *http.Request) {
-			if r.Header.Get("X-Amz-Copy-Source") != "" && raced.CompareAndSwap(false, true) {
-				publishForTest(t, root.Store(prefix), "blob", "newer upload")
-			}
-		})
-		if err := hosted.RestorePin(ctx, prefix, pin); !errors.Is(err, fs.ErrExist) || !raced.Load() {
-			t.Fatalf("restore across a concurrent write: %v (raced %t)", err, raced.Load())
+		if err := hosted.RestorePin(ctx, prefix, pin); err != nil {
+			t.Fatal("restore under the hosted policy:", err)
 		}
-		if got, err := readForTest(t, hosted.Store(prefix), "blob"); err != nil || got != "newer upload" {
-			t.Fatalf("the concurrent write was replaced: %q %v", got, err)
+		if got, err := readForTest(t, st, "blob"); err != nil || got != "pinned bytes" {
+			t.Fatalf("restored %q, %v", got, err)
+		}
+		versions, _ := root.versionsForTest(t, prefix)
+		if err := hosted.RestorePin(ctx, prefix, pin); err != nil {
+			t.Fatal("restore rerun:", err)
+		}
+		if again, _ := root.versionsForTest(t, prefix); again != versions {
+			t.Fatal("a rerun copied again")
+		}
+		publishForTest(t, st, "blob", "newer")
+		if err := hosted.RestorePin(ctx, prefix, pin); !errors.Is(err, fs.ErrExist) {
+			t.Fatal("restore over a newer object:", err)
+		}
+		if got, _ := readForTest(t, st, "blob"); got != "newer" {
+			t.Fatal("a restore overwrote a newer object")
+		}
+		if proxy.Denied() != 0 {
+			t.Fatal("restore made a request the hosted policy denies")
 		}
 	})
 }
 
-// A drill cancelled after the service committed its copy still hides the copy.
-func TestS3CancelledDrillHidesItsCopy(t *testing.T) {
-	eachCopyPath(t, func(t *testing.T) {
-		root, hosted, proxy := hostedPair(t)
-		org := "cells/e2e-1/orgs/" + uuid.NewString() + "/"
-		prefix, scratch := org+"blobs/", org+"restore-drill/"
-		pin := pinned(t, hosted, prefix)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		proxy.After(func(r *http.Request) {
-			// The copy (or its completion) is committed: cancel the drill before it hears so.
-			if strings.Contains(r.URL.Path, "/restore-drill/") && (r.Header.Get("X-Amz-Copy-Source") != "" && r.URL.Query().Get("uploadId") == "" || r.Method == http.MethodPost && r.URL.Query().Has("uploadId")) {
-				cancel()
-				select {
-				case <-r.Context().Done():
-				case <-time.After(5 * time.Second):
+// A write that takes the name while a restore runs is never lost, with no conditional write:
+// one landing under the restore's copy is put back on top; one landing after it stays. Either
+// way the restore reports fs.ErrExist.
+func TestS3RestorePinNeverReplacesAConcurrentWrite(t *testing.T) {
+	for _, when := range []string{"before the copy", "after the copy"} {
+		t.Run(when, func(t *testing.T) {
+			eachCopyPath(t, func(t *testing.T) {
+				root, hosted, proxy := hostedPair(t)
+				ctx := context.Background()
+				prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+				pin := pinnedDeleted(t, hosted, prefix)
+				var raced atomic.Bool
+				write := func() {
+					if raced.CompareAndSwap(false, true) {
+						publishForTest(t, root.Store(prefix), "blob", "newer upload")
+					}
 				}
-			}
+				if when == "before the copy" {
+					// Just before the restore's first copy request goes upstream.
+					proxy.Before(func(r *http.Request) {
+						if r.Header.Get("X-Amz-Copy-Source") != "" {
+							write()
+						}
+					})
+				} else {
+					// Once the copy has committed (CopyObject, or the multipart completion),
+					// before the restore hears so.
+					proxy.After(func(r *http.Request) {
+						q := r.URL.Query()
+						if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" && !q.Has("uploadId") || r.Method == http.MethodPost && q.Has("uploadId") {
+							write()
+						}
+					})
+				}
+				if err := hosted.RestorePin(ctx, prefix, pin); !errors.Is(err, fs.ErrExist) || !raced.Load() {
+					t.Fatalf("restore across a concurrent write: %v (raced %t)", err, raced.Load())
+				}
+				if got, err := readForTest(t, hosted.Store(prefix), "blob"); err != nil || got != "newer upload" {
+					t.Fatalf("the concurrent write was replaced: %q %v", got, err)
+				}
+				if proxy.Denied() != 0 {
+					t.Fatal("restore made a request the hosted policy denies")
+				}
+			})
 		})
-		if err := hosted.DrillPin(ctx, prefix, scratch, pin); err == nil {
-			t.Fatal("a cancelled drill reported success")
+	}
+}
+
+// A drill reads the pinned version back whole and writes nothing, deleted blob or not; a
+// multipart object (no MD5 ETag) reads back too. A wrong size fails it.
+func TestS3ReadPinWritesNothing(t *testing.T) {
+	_, hosted, proxy := hostedPair(t)
+	ctx := context.Background()
+	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+	pin := pinnedDeleted(t, hosted, prefix)
+	old := partSize
+	partSize = 5 << 20
+	t.Cleanup(func() { partSize = old })
+	publishForTest(t, hosted.Store(prefix), "big", strings.Repeat("x", 6<<20)) // multipart: ETag "…-2"
+	var big Pin
+	if err := hosted.Pins(ctx, prefix, func(p Pin) error {
+		if p.Name == "big" {
+			big = p
 		}
-		var current int
-		if err := root.list(context.Background(), root.app+scratch, false, func(string, time.Time) error { current++; return nil }); err != nil || current != 0 {
-			t.Fatalf("a cancelled drill left %d copies current: %v", current, err)
-		}
-		if v, _ := root.versionsForTest(t, scratch); v != 1 {
-			t.Fatalf("want the committed copy behind a marker, have %d versions", v)
+		return nil
+	}); err != nil || big.Version == "" {
+		t.Fatal("pin:", err)
+	}
+	var writes atomic.Int32
+	proxy.Before(func(r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writes.Add(1)
 		}
 	})
+	for _, p := range []Pin{pin, big} {
+		if err := hosted.ReadPin(ctx, prefix, p); err != nil {
+			t.Fatal("drill read:", p.Name, err)
+		}
+	}
+	short := pin
+	short.Size--
+	if err := hosted.ReadPin(ctx, prefix, short); err == nil {
+		t.Fatal("a wrong size passed")
+	}
+	if writes.Load() != 0 || proxy.Denied() != 0 {
+		t.Fatalf("a drill wrote %d times, denied %d", writes.Load(), proxy.Denied())
+	}
+}
+
+// A multipart restore copy that fails is aborted at once (the hosted key may abort), not left
+// to the bucket lifecycle.
+func TestS3FailedMultipartRestoreAborts(t *testing.T) {
+	old := copyLimit
+	copyLimit = 0
+	t.Cleanup(func() { copyLimit = old })
+	root, hosted, proxy := hostedPair(t)
+	ctx := context.Background()
+	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+	pin := pinnedDeleted(t, hosted, prefix)
+	proxy.Refuse(func(r *http.Request) bool { return r.Method == http.MethodPost && r.URL.Query().Has("uploadId") })
+	if err := hosted.RestorePin(ctx, prefix, pin); err == nil {
+		t.Fatal("a failed completion reported success")
+	}
+	if n, err := PendingUploadsForTest(ctx, root, root.app+prefix); err != nil || n != 0 {
+		t.Fatalf("%d unfinished uploads left: %v", n, err)
+	}
+	if proxy.Denied() != 0 {
+		t.Fatal("the abort was denied")
+	}
 }
 
 // The hosted key may not read the versioning setting; Versioned probes instead, and a bucket

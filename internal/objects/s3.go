@@ -432,8 +432,6 @@ func wrap(op, key string, err error) error {
 		switch ae.ErrorCode() {
 		case "NotFound", "NoSuchKey", "NoSuchVersion":
 			return fmt.Errorf("s3 %s %s: %w", op, key, fs.ErrNotExist)
-		case "PreconditionFailed", "ConditionalRequestConflict": // a create-only write found the name taken
-			return fmt.Errorf("s3 %s %s: %w", op, key, fs.ErrExist)
 		}
 		return fmt.Errorf("s3 %s %s: %s", op, key, ae.ErrorCode())
 	}

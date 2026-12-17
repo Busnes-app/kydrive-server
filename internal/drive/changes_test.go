@@ -281,7 +281,7 @@ var noChange = map[string]string{
 	"EraseMembers":            "the member's My files and its change log go; items handed on write their changes (handOn)",
 	"OrgPurgeStatus":          "reads only",
 	"MemberErasureStatus":     "reads only",
-	"ErasureStorageHidden":    "dates erased members' storage; no item changes",
+	"HideErasureBlobs":        "hides erased members' blobs and dates the erasure; no item changes",
 	"ApplyOrgs":               "the org registry is not items",
 	"ApproveLink":             "device credential bookkeeping",
 	"ApprovePhone":            "device credential bookkeeping",

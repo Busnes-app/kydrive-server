@@ -21,7 +21,12 @@ type Proxy struct {
 	denied atomic.Int64
 	before atomic.Pointer[func(*http.Request)]
 	after  atomic.Pointer[func(*http.Request)]
+	refuse atomic.Pointer[func(*http.Request) bool]
 }
+
+// Refuse makes each allowed request for which fn reports true fail with 500 InternalError
+// instead of going upstream, as a provider fault would (nil stops it).
+func (p *Proxy) Refuse(fn func(*http.Request) bool) { p.refuse.Store(&fn) }
 
 // Denied is how many requests the policy refused.
 func (p *Proxy) Denied() int64 { return p.denied.Load() }
@@ -44,12 +49,13 @@ func run(fn *func(*http.Request), r *http.Request) {
 // evaluates it for the requests an S3 client sends:
 //   - Allowed on keys under "<app>/": GetObject and GetObjectVersion (GET, HEAD, and a copy's
 //     source), PutObject (PUT, a part, a copy, starting or completing a multipart upload),
-//     and DeleteObject (a plain DELETE, or a multi-object delete naming no VersionId).
+//     DeleteObject (a plain DELETE, or a multi-object delete naming no VersionId),
+//     AbortMultipartUpload (DELETE ?uploadId) and ListMultipartUploadParts (GET ?uploadId).
 //   - Allowed on the bucket: ListBucket and ListBucketVersions with a prefix under "<app>/".
 //   - Everything else gets 403 AccessDenied. That includes DeleteObjectVersion (a version or a
-//     marker, alone or in a multi-object delete), AbortMultipartUpload, ListMultipartUploads,
-//     ListParts, any bucket configuration read or write, other buckets and keys outside the
-//     app prefix.
+//     marker, alone or in a multi-object delete), ListMultipartUploads (the bucket's upload
+//     list), any bucket configuration read or write, other buckets and keys outside the app
+//     prefix.
 //
 // The proxy keeps the request's Host, so the S3 signature still verifies.
 func HostedPolicy(t testing.TB, upstream, bucket, app string) *Proxy {
@@ -75,6 +81,12 @@ func HostedPolicy(t testing.TB, upstream, bucket, app string) *Proxy {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+			return
+		}
+		if fn := p.refuse.Load(); fn != nil && *fn != nil && (*fn)(r) {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>refused by the test</Message></Error>`)
 			return
 		}
 		run(p.before.Load(), r)
@@ -138,13 +150,13 @@ func allowed(r *http.Request, bucket, app string) (bool, error) {
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		return only(q, "versionId", "partNumber"), nil
+		return only(q, "versionId", "partNumber") || r.Method == http.MethodGet && q.Has("uploadId") && only(q, "uploadId", "max-parts", "part-number-marker"), nil
 	case http.MethodPut:
 		return len(q) == 0 || (q.Has("partNumber") && q.Has("uploadId") && only(q, "partNumber", "uploadId")), nil
 	case http.MethodPost:
 		return (q.Has("uploads") && only(q, "uploads")) || (q.Has("uploadId") && only(q, "uploadId")), nil
 	case http.MethodDelete:
-		return len(q) == 0, nil // versionId: DeleteObjectVersion; uploadId: AbortMultipartUpload
+		return len(q) == 0 || q.Has("uploadId") && only(q, "uploadId"), nil // versionId: DeleteObjectVersion
 	}
 	return false, nil
 }

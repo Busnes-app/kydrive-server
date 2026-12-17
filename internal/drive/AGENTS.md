@@ -77,9 +77,9 @@ Own drive schema and domain operations over the application's database and blob 
   - A storage failure is reported and never holds back the rows, the key or `purged=1`.
   - On success the final transaction sets `drive_orgs.storage_erasure_due` (schema 53, Unix seconds) to the time `p` finished plus `retention`. With no purger it is the purge time. A failure leaves it NULL.
   - Each `PurgeOrgs` pass retries the objects of purged orgs whose due date is NULL, in served cells, and records the date.
-  - `erase` records `drive_erasures.erased_at` (Unix ms) and leaves `storage_erasure_due` NULL. `ErasureStorageHidden(from, before)` sets the due date (now + `retention`) on undated erasures committed in that window. Call it only after a removal that covers them has succeeded (`TestErasureStorageDateWaitsForTheHide`).
-  - `api.purgeLifecycle` calls it after removing a pass's erasure blobs, from the start of the pass.
-  - `RunRetention` calls it after a successful orphan sweep of the blob store, for erasures committed before the sweep's one-hour grace. That covers a removal that failed right after the erasure.
+  - `erase` records `drive_erasures.erased_at` (Unix ms), leaves `storage_erasure_due` NULL, and records each blob it leaves in `drive_erasure_blobs(subject, blob)` (a platform table: opaque IDs).
+  - `HideErasureBlobs(st)` runs on every `api.purgeLifecycle` pass. For each recorded blob it removes the blob within the erasure's org, then confirms with `Open` that no current object remains. Only then does it forget the blob. A failure, or a blob a late write made current again, stays recorded for the next pass.
+  - An erasure with no recorded blobs left gets its date: now + `retention`. Nothing else dates an erasure (`TestErasureStorageDateWaitsForTheHide`: files, and S3 behind `s3test.HostedPolicy`). An org purge drops its members' recorded blobs, since `HidePrefix` covers the prefix.
   - `OrgPurgeStatus` and `MemberErasureStatus` report it (`ErasureStatus`) to `GET /api/drive/erasure-status`. The date is an estimate, never a deletion receipt.
   - Tests: `TestOrgPurgeCompletesWhenObjectStorageFails` (SQLite and PostgreSQL) and `internal/api` `TestHostedOrgPurgeUnderHostedBucketPolicy`.
 - Key destruction and org row removal commit together.

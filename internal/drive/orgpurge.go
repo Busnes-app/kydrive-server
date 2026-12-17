@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/google/uuid"
 )
 
@@ -84,6 +86,8 @@ var orgRows = []step{
 	{"", `DELETE FROM group_members WHERE group_id IN (SELECT id FROM groups WHERE org_id=?)`},
 	{"groups", `DELETE FROM groups WHERE org_id=?`},
 	{"users", `DELETE FROM users WHERE org_id=?`},
+	// An erased member's blobs still to hide: the org prefix is hidden whole instead.
+	{"", `DELETE FROM drive_erasure_blobs WHERE subject IN (SELECT subject FROM drive_erasures WHERE org_id=?)`},
 }
 
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
@@ -147,14 +151,61 @@ func (s *Store) purgeOrgObjects(ctx context.Context, org string) (int64, error) 
 	return s.now().Add(s.retention).Unix(), nil
 }
 
-// ErasureStorageHidden records, for each member erasure that committed in [from, before) and
-// has no storage date yet, that its objects were hidden now: they leave storage after the
-// bucket lifecycle (SetOrgPurger's retention). Call it only once a removal that covers them
-// succeeded: right after removing the blobs an EraseMembers pass returned (from = the pass's
-// start), or after an orphan sweep whose grace is older than before.
-func (s *Store) ErasureStorageHidden(ctx context.Context, from, before time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE storage_erasure_due IS NULL AND erased_at>=? AND erased_at<?`,
-		s.now().Add(s.retention).Unix(), from.UnixMilli(), before.UnixMilli())
+// HideErasureBlobs removes, from st, every blob a member erasure left
+// (drive_erasure_blobs), within the erasure's org. It then checks that no current object
+// remains under that name, and only then forgets it. An erasure whose blobs are all
+// confirmed hidden gets its storage date: now plus the bucket lifecycle (SetOrgPurger's
+// retention). A blob that fails either step stays recorded, so the next pass (every org
+// poll) retries it; the date is never set while any of them might still be current.
+func (s *Store) HideErasureBlobs(ctx context.Context, st objects.Store) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT x.subject,e.org_id,x.blob FROM drive_erasure_blobs x JOIN drive_erasures e ON e.subject=x.subject ORDER BY x.subject,x.blob`)
+	if err != nil {
+		return err
+	}
+	var todo [][3]string
+	for rows.Next() {
+		var r [3]string
+		if err := rows.Scan(&r[0], &r[1], &r[2]); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, r := range todo {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		if err := hidden(ctx, objects.Scope(st, r[1]), r[2]); err != nil {
+			errs = append(errs, fmt.Errorf("erasure blob %s: %w", r[2], err))
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_erasure_blobs WHERE subject=? AND blob=?`, r[0], r[2]); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE storage_erasure_due IS NULL AND erased_at IS NOT NULL
+AND NOT EXISTS(SELECT 1 FROM drive_erasure_blobs x WHERE x.subject=drive_erasures.subject)`, s.now().Add(s.retention).Unix())
+	return errors.Join(append(errs, err)...)
+}
+
+// hidden removes name from st and confirms no current object remains under it.
+func hidden(ctx context.Context, st objects.Store, name string) error {
+	if err := st.Remove(ctx, name); err != nil {
+		return err
+	}
+	o, err := st.Open(ctx, name)
+	if err == nil {
+		o.Close()
+		return errors.New("still current after removal")
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	return err
 }
 
@@ -405,11 +456,16 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org); err != nil {
 		return nil, err
 	}
-	// Its blobs are removed after commit; ErasureStorageHidden dates them once that succeeds.
+	blobs = append(blobs, vaultBlobs...)
+	// HideErasureBlobs removes these after commit, and dates the erasure once each is gone.
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_erasures SET erased_at=?,storage_erasure_due=NULL WHERE subject=? AND org_id=?`, s.now().UnixMilli(), subject, org); err != nil {
 		return nil, err
 	}
-	blobs = append(blobs, vaultBlobs...)
+	for _, b := range blobs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_erasure_blobs(subject,blob) VALUES(?,?) ON CONFLICT DO NOTHING`, subject, b); err != nil {
+			return nil, err
+		}
+	}
 	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", fmt.Sprintf("%s handed_on=%d%s%s", user, moved, purged, counts))
 }
 

@@ -98,20 +98,10 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("public link blob cleanup: %v", err)
 		}
-		swept := time.Now()
-		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil {
-			if ctx.Err() == nil {
-				log.Printf("orphan sweep: %v", err)
-			}
-		} else {
-			if n > 0 {
-				log.Printf("orphan sweep: removed %d files", n)
-			}
-			// Every blob of an erasure committed before the grace is now removed, including
-			// one whose removal right after the erasure failed.
-			if err := s.store.Drive().ErasureStorageHidden(ctx, time.Time{}, swept.Add(-time.Hour)); err != nil && ctx.Err() == nil {
-				log.Printf("member erasure storage date: %v", err)
-			}
+		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil && ctx.Err() == nil {
+			log.Printf("orphan sweep: %v", err)
+		} else if n > 0 {
+			log.Printf("orphan sweep: removed %d files", n)
 		}
 		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); err != nil && ctx.Err() == nil {

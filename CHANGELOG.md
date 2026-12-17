@@ -9,11 +9,11 @@ Interface and behaviour changes, newest first.
   - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.
   - New `GET /api/drive/erasure-status?org=` or `?subject=` (platform staff) reports `done` and `storage_erasure_due_at`, a lifecycle estimate.
   - `bulk-restore` now restores a blob by copying its pinned version over the name, instead of removing delete markers.
-  - The restore drill now restores one blob to a scratch name, instead of only checking pins.
-  - A member erasure gets its storage date only once its blobs are hidden. If that removal fails, the next successful orphan sweep sets it.
-  - A restore never replaces an object written under the name meanwhile: its copy is create-only. A cancelled drill still hides its scratch copy.
+  - The restore drill now reads one pinned blob back whole, instead of only checking sizes. It still writes nothing.
+  - A member erasure gets its storage date only once each of its blobs is removed and confirmed no longer current. Failed removals are retried on every pass.
+  - A restore never loses an object written under the name meanwhile: it lists versions before and after its copy and puts such a write back on top. It uses no conditional write.
   - The deposit's versioning check now probes with one object, because the hosted key may not read the bucket's versioning setting.
-  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, and `erased_at` to `drive_erasures`.
+  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, and `erased_at` to `drive_erasures`, and the table `drive_erasure_blobs`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

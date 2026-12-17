@@ -38,7 +38,7 @@ var (
 	PlatformTables  = []string{
 		"schema_migrations", "server_settings", "session_logouts", "sso_logout_tokens", "sso_logouts", "sso_subject_logouts",
 		"drive_schema", "drive_key", "drive_name_scrub", "drive_blob_retire", "drive_blob_kyb1",
-		"drive_orgs", "drive_erasures", "drive_cells", "drive_vault_retired_rooms",
+		"drive_orgs", "drive_erasures", "drive_erasure_blobs", "drive_cells", "drive_vault_retired_rooms",
 		"drive_completions", "drive_suite_foreign_orgs", // admission and routing state: org IDs, no content
 	}
 	// MultiTenantTables exist on a multi-tenant database only (orgKeysDDL), each reaching an

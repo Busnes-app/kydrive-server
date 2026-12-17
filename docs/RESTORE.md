@@ -74,16 +74,13 @@ Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `K
 `KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database. It then copies each pinned
 version over its name (`CopyObject` from the version), so the pinned bytes are current again
 as a new version. That takes only `s3:GetObjectVersion` and `s3:PutObject`, so it works with
-the hosted key, which may not remove delete markers. The copy is create-only, so an upload
-that takes the name while the restore runs is kept and that blob is refused. A rerun finds the copy and writes
-nothing. It refuses a pinned version that is gone, or a name that holds another object, and
-leaves that blob as it was. The drill checks that every pinned version exists at its size.
-It then restores the smallest blob that is still current the same way to a scratch name,
-`cells/<home>/orgs/<org>/restore-drill/<random>/`, and hides that copy again, even when the
-drill is cancelled. It never copies a blob deleted since the backup, so an erased member's
-bytes get no new copy. It never
-writes a name the drive uses and does not decrypt blobs. The copy's bytes stay until the
-lifecycle expires them. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
+the hosted key, which may not remove delete markers. It uses no conditional write. It
+lists the blob's versions before and after the copy. If another write took the name
+meanwhile, that write is put back on top and the blob is refused, so newer data is never lost.
+A rerun finds the copy and writes nothing. It refuses a pinned version that is gone, or a name
+that holds another object, and leaves that blob as it was. The drill writes nothing. It
+checks that every pinned version exists at its size, then reads the smallest one back whole
+and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
 `migrate-postgres` (DEPLOYMENT.md, "Moving to PostgreSQL"), run from the opened directory's
 settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`. It creates the

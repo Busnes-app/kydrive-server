@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
@@ -385,36 +389,101 @@ func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
 	}
 }
 
-// A member erasure has no storage date until its objects are hidden: not at commit, only once
-// the removal that covers them succeeds, and only for erasures that removal covers.
+// refusingStore fails every removal, as a storage outage does.
+type refusingStore struct{ objects.Store }
+
+func (refusingStore) Remove(context.Context, ...string) error {
+	return errors.New("s3 remove: InternalError")
+}
+
+// A member erasure has no storage date until each of its blobs is removed and confirmed no
+// longer current: not at commit, not after a failed removal, and not while a late write keeps
+// a blob current. Then a pass dates it, and later passes change nothing. With KY_TEST_S3_*
+// set it also runs on a versioned bucket behind the hosted policy, where the late write
+// re-creates a blob right after its delete.
 func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
 	t.Parallel()
-	o, _, _, _, _ := eraseFixture(t)
-	clock := time.Unix(1_800_000_000, 0)
-	o.d.SetClock(func() time.Time { return clock })
-	o.d.SetOrgPurger(func(context.Context, string) error { return nil }, 35*24*time.Hour)
-	_, err := o.d.EraseMembers(o.ctx)
-	noErr(t, "erase", err)
-	if st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1"); err != nil || !st.Done || st.StorageDue != nil {
-		t.Fatalf("a storage date before any removal: %+v %v", st, err)
+	backends := map[string]func(t *testing.T, o *orgs) erasureBackend{
+		"files": func(t *testing.T, o *orgs) erasureBackend {
+			var on atomic.Bool
+			return erasureBackend{lateStore{objects.Dir(o.root), &on, o.root}, on.Store}
+		},
 	}
-	// A removal covering only later erasures (a failed removal's pass, then a sweep whose
-	// grace does not reach it) dates nothing.
-	noErr(t, "later pass", o.d.ErasureStorageHidden(o.ctx, clock.Add(time.Second), clock.Add(time.Hour)))
-	noErr(t, "short sweep", o.d.ErasureStorageHidden(o.ctx, time.Time{}, clock))
-	if st, _ := o.d.MemberErasureStatus(o.ctx, "sub-a1"); st.StorageDue != nil {
-		t.Fatal("dated by a removal that did not cover it")
+	if os.Getenv("KY_TEST_S3_ENDPOINT") != "" {
+		backends["s3"] = s3ErasureBackend
 	}
-	clock = clock.Add(2 * time.Hour)
-	noErr(t, "covering sweep", o.d.ErasureStorageHidden(o.ctx, time.Time{}, clock.Add(-time.Hour)))
-	want := clock.Add(35 * 24 * time.Hour)
-	if st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1"); err != nil || st.StorageDue == nil || !st.StorageDue.Equal(want) {
-		t.Fatalf("after the hide: %+v %v, want %s", st, err, want)
+	for name, mk := range backends {
+		t.Run(name, func(t *testing.T) {
+			o, _, _, _, _ := eraseFixture(t)
+			clock := time.Unix(1_800_000_000, 0)
+			o.d.SetClock(func() time.Time { return clock })
+			o.d.SetOrgPurger(func(context.Context, string) error { return nil }, 35*24*time.Hour)
+			b := mk(t, o)
+			_, err := o.d.EraseMembers(o.ctx)
+			noErr(t, "erase", err)
+			blobs := strs(t, o.db, `SELECT blob FROM drive_erasure_blobs WHERE subject='sub-a1'`)
+			due := func() *time.Time {
+				t.Helper()
+				st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1")
+				if err != nil || !st.Done {
+					t.Fatalf("erasure status %+v %v", st, err)
+				}
+				return st.StorageDue
+			}
+			pending := func() int { return o.count(t, `SELECT COUNT(*) FROM drive_erasure_blobs WHERE subject='sub-a1'`) }
+			if due() != nil || len(blobs) == 0 {
+				t.Fatalf("at commit: due %v, %d blobs recorded", due(), pending())
+			}
+			if err := o.d.HideErasureBlobs(o.ctx, refusingStore{b.st}); err == nil || due() != nil {
+				t.Fatal("dated after a failed removal:", err)
+			}
+			b.late(true)
+			if err := o.d.HideErasureBlobs(o.ctx, b.st); err == nil || !strings.Contains(err.Error(), "still current") || due() != nil {
+				t.Fatal("dated while a late write kept a blob current:", err)
+			}
+			b.late(false)
+			clock = clock.Add(time.Hour)
+			noErr(t, "hide", o.d.HideErasureBlobs(o.ctx, b.st))
+			if want := clock.Add(35 * 24 * time.Hour); due() == nil || !due().Equal(want) || pending() != 0 {
+				t.Fatalf("after the hide: due %v, want %s; %d blobs left", due(), want, pending())
+			}
+			for _, blob := range blobs {
+				if _, err := b.st.Open(o.ctx, blob); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("blob %s still current: %v", blob, err)
+				}
+			}
+			first := *due()
+			clock = clock.Add(time.Hour)
+			noErr(t, "again", o.d.HideErasureBlobs(o.ctx, b.st))
+			if !due().Equal(first) {
+				t.Fatal("a later pass moved the date")
+			}
+		})
 	}
-	// A later hide never moves the date.
-	clock = clock.Add(time.Hour)
-	noErr(t, "again", o.d.ErasureStorageHidden(o.ctx, time.Time{}, clock))
-	if st, _ := o.d.MemberErasureStatus(o.ctx, "sub-a1"); !st.StorageDue.Equal(want) {
-		t.Fatal("a later hide moved the date")
+}
+
+// erasureBackend is a blob store and a switch: while on, each removed blob is written again
+// at once.
+type erasureBackend struct {
+	st   objects.Store
+	late func(on bool)
+}
+
+// lateStore is a directory store in which, while on, a removed blob is written again at once.
+type lateStore struct {
+	objects.Store
+	on   *atomic.Bool
+	root string
+}
+
+func (s lateStore) Remove(ctx context.Context, names ...string) error {
+	if !s.on.Load() {
+		return s.Store.Remove(ctx, names...)
 	}
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(s.root, n), []byte("late"), 0600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
