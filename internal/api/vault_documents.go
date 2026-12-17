@@ -39,14 +39,15 @@ func (s *Server) writeVaultVersion(w http.ResponseWriter, r *http.Request, user 
 	var rev vault.Revision
 	var cp vault.Checkpoint
 	number, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)
-	if err != nil || decodeVaultHeader(r, vaultManifestHeader, &rev) != nil ||
+	in, ierr := vaultIntentOf(r)
+	if err != nil || ierr != nil || decodeVaultHeader(r, vaultManifestHeader, &rev) != nil ||
 		decodeVaultHeader(r, vaultCheckpointHeader, &cp) != nil || rev.Vault != r.PathValue("id") ||
 		rev.File != r.PathValue("file") || rev.Number != number || rev.Size != r.ContentLength ||
 		rev.Digest != r.Header.Get("KyDrive-Content-SHA256") {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	err = s.store.Drive().WriteVaultVersion(r.Context(), s.blobRoot(), user, rev, cp, s.config.Vault.Witness, r.Body, s.now)
+	err = s.store.Drive().WriteVaultVersion(r.Context(), s.blobRoot(), user, rev, in, cp, s.config.Vault.Witness, r.Body, s.now)
 	if err != nil {
 		s.vaultError(w, err)
 		return

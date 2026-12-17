@@ -40,6 +40,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultDevice(s.vaultFeedReceipts))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/restart", s.vaultDevice(s.restartVaultFeed))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/confirm", s.vaultDevice(s.confirmVaultFeed))
+	s.mux.HandleFunc("POST /api/vaults/{id}/intents/{intent}/cancel", s.vaultDevice(s.cancelVaultIntent))
 	s.mux.HandleFunc("GET /api/vaults/{id}/tree", s.vaultDevice(s.vaultTree))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.bindVaultEditor))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.readVaultEditor))
@@ -161,6 +162,8 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusConflict, "Vault restored from a backup; replay its log")
 	case errors.Is(err, vault.ErrFeedRestored):
 		s.writeError(w, http.StatusConflict, "Vault files restored from a backup; open the workspace to check them")
+	case errors.Is(err, drive.ErrIntentCancelled):
+		s.writeError(w, http.StatusConflict, "Vault write cancelled")
 	case errors.Is(err, vault.ErrConflict), errors.Is(err, drive.ErrConflict):
 		s.writeError(w, http.StatusConflict, "Vault state changed")
 	case errors.Is(err, drive.ErrBusy):

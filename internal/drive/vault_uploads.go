@@ -124,10 +124,12 @@ func (s *Store) AppendVaultUpload(ctx context.Context, staging objects.Tree, use
 // CompleteVaultUpload streams the staged ciphertext through publishVaultVersion, which commits
 // it only if its SHA-256 and size match the signed revision and the caller, their edit role and
 // the head named by a fresh checkpoint cp all still hold. The session is consumed in that
-// commit. Bytes that cannot match, and a quota refusal, drop the session and its reservation;
-// any other refusal keeps it for a retry with a fresh checkpoint. Like CompleteUpload it waits
-// for a completion lease, then ignores cancellation until its budget ends.
-func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, device, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+// commit. Bytes that cannot match, a quota refusal and an intent cancelled during the commit
+// drop the session and its reservation; any other refusal keeps it for a retry with a fresh
+// checkpoint. With a write intent the version commits only on the intent's base feed head
+// (vault_intents.go). Like CompleteUpload it waits for a completion lease, then ignores
+// cancellation until its budget ends.
+func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, device, id string, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
 	lookup, stopLookup := s.admissionLookup(ctx)
 	defer stopLookup()
 	u, r, err := vaultUpload(lookup, s.db, user, device, id, true)
@@ -159,6 +161,9 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
 			return err
 		}
+		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock()); err != nil {
+			return err
+		}
 		var err error
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
 			return err
@@ -177,7 +182,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	}
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(s.readSegments(ctx, vaultUploads, pw, staging, keys, id)) }()
-	err = s.publishVaultVersion(ctx, blobs, user, r, cp, witness, pr, clock, func(tx *sql.Tx) error {
+	err = s.publishVaultVersion(ctx, blobs, user, r, in, cp, witness, pr, clock, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_upload_segments WHERE session=?`, id); err != nil {
 			return err
 		}
@@ -198,7 +203,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	case ctx.Err() != nil:
 		// A timeout must leave the staged ciphertext retryable, not consume it.
 		return ctx.Err()
-	case errors.Is(err, ErrQuota), errors.Is(err, vault.ErrInvalid):
+	case errors.Is(err, ErrQuota), errors.Is(err, vault.ErrInvalid), errors.Is(err, ErrIntentCancelled):
 		return errors.Join(err, drop())
 	default:
 		return err
