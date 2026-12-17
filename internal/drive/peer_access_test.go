@@ -39,7 +39,7 @@ var (
 		"ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed", "ApplyVaultRetention",
-		"VaultNotices", "LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport",
+		"VaultNotices", "LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport", "VaultRestartReportBacklog",
 		"ObjectPrefix", "OrgHomeRegion", "SetOrgPurger", "StorageOrgs",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
