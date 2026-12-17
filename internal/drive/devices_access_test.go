@@ -39,7 +39,7 @@ var (
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
 		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
-		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StorageOrgs", "FenceWrites", "RecordUnresolvedWrite", "ReconcileWrites",
+		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StorageOrgs", "FenceWrites", "RecordPendingWrite", "ClearPendingWrite", "ReconcileWrites",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceUser", "Devices", "PendingWipes", "ExpireUploads", "GuestFile", "GuestUpload",
 		"GuestView", "PruneChanges", "PruneDevices", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "RedeemLink", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeSessionGrants", "RevokeUserCredentials", "SealLegacyBlobs", "UpgradeBlobs",
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",

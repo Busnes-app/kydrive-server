@@ -33,12 +33,15 @@ func (s *Store) SetObjectStorage(o ObjectStorage, retention time.Duration) {
 
 // The storage dates (storage_erasure_due) are lifecycle estimates conditional on two things
 // KyDrive cannot observe: the bucket's noncurrent-version rule, and the provider not
-// committing a write after the client gave up on it. A cancelled or failed S3 publish is
-// therefore recorded (drive_unresolved_writes), reconciled before any date in its org, and
-// rechecked until the lifecycle would have expired it. A current object found where none
-// should be is re-hidden, reopens the dates it affects and raises an alert.
+// committing a write after the client gave up on it. Every S3 publish is therefore recorded
+// before it is sent (drive_unresolved_writes, at = its deadline) and cleared only after the
+// service confirmed it, so one that failed, timed out or was cut short by a crash stays
+// recorded; a database that cannot take the record refuses the publish. Each record holds the
+// dates in its org until it is reconciled, and is rechecked until the lifecycle would have
+// expired it. A current object found where none should be is re-hidden, reopens the dates it
+// affects and raises an alert.
 
-// unresolvedSettle is how long after a failed publish its key is first checked.
+// unresolvedSettle is how long after a publish's deadline its key is first checked.
 const unresolvedSettle = 5 * time.Minute
 
 // storageReappeared counts objects found current under a purged org's prefix after its
@@ -48,15 +51,31 @@ var storageReappeared = expvar.NewInt("kydrive_storage_reappeared")
 // StorageReappeared is how many objects reappeared after their hide (an alert counter).
 func StorageReappeared() int64 { return storageReappeared.Value() }
 
-// RecordUnresolvedWrite records that a publish of key failed or timed out, so the service may
-// still commit it. Keys outside an org prefix are ignored.
-func (s *Store) RecordUnresolvedWrite(ctx context.Context, key string) error {
+// RecordPendingWrite records, before any request of it is sent, an S3 publish of key whose
+// last request ends by deadline (objects.WriteJournal.Begin). Until ClearPendingWrite it is
+// unresolved: a failure, a timeout or a crash leaves it recorded, and the dates in its org
+// wait for ReconcileWrites. Keys outside an org prefix are not recorded.
+func (s *Store) RecordPendingWrite(ctx context.Context, key string, deadline time.Time) error {
 	org := keyOrg(key)
 	if org == "" {
 		return nil
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES(?,?,?,0)
-ON CONFLICT(key) DO UPDATE SET at=excluded.at,hidden=0`, key, org, s.now().UnixMilli())
+ON CONFLICT(key) DO UPDATE SET at=excluded.at,hidden=0`, key, org, deadline.UnixMilli())
+	return err
+}
+
+// ClearPendingWrite clears key once the service confirmed its publish
+// (objects.WriteJournal.End). It fails if ReconcileWrites has already hidden the key, so the
+// publish counts as failed and nothing references a hidden key.
+func (s *Store) ClearPendingWrite(ctx context.Context, key string) error {
+	if keyOrg(key) == "" {
+		return nil
+	}
+	n, err := rowsAffected(s.db.ExecContext(ctx, `DELETE FROM drive_unresolved_writes WHERE key=? AND hidden=0`, key))
+	if err == nil && n != 1 {
+		err = fmt.Errorf("%w: the write of %s was already reconciled", ErrConflict, key)
+	}
 	return err
 }
 
@@ -113,6 +132,7 @@ func (s *Store) ReconcileWrites(ctx context.Context) error {
 			}
 			continue
 		}
+		// at is the publish's deadline: past it no request of it is in flight here.
 		was, err := s.storage.HideKey(ctx, w.key)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("unresolved write %s: %w", w.key, err))

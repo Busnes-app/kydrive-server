@@ -3,10 +3,10 @@ package api
 import (
 	"context"
 	"errors"
-	"log"
 	"path/filepath"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 )
 
@@ -22,13 +22,7 @@ func (s *Server) openObjects() {
 	if s.storageErr == nil {
 		d := s.store.Drive()
 		d.SetObjectStorage(orgStorage{s}, objects.NoncurrentRetention)
-		s.bucket.SetUnresolved(func(key string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := d.RecordUnresolvedWrite(ctx, key); err != nil {
-				log.Printf("ALERT storage: could not record an unresolved publish: %v", err)
-			}
-		})
+		s.bucket.SetJournal(writeJournal{d})
 	}
 }
 func (s *Server) StorageConfigurationError() error { return s.storageErr }
@@ -89,6 +83,19 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 		}
 		return trees, nil
 	}}
+}
+
+// writeJournal records every S3 publish in drive_unresolved_writes before it is sent, and
+// clears it once confirmed (objects.WriteJournal). A database error refuses or fails the
+// publish: an unrecorded write is never sent, and a recorded one is never referenced.
+type writeJournal struct{ d *drive.Store }
+
+func (j writeJournal) Begin(ctx context.Context, key string, deadline time.Time) error {
+	return j.d.RecordPendingWrite(ctx, key, deadline)
+}
+
+func (j writeJournal) End(ctx context.Context, key string) error {
+	return j.d.ClearPendingWrite(ctx, key)
 }
 
 // orgStorage is drive.ObjectStorage over the bucket. It hides objects under delete markers

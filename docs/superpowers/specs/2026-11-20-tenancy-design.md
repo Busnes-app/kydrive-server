@@ -859,7 +859,9 @@ longer current only after the write fence: no multi-tenant blob write may finish
 2 hours plus 30 minutes after its request began. The erasure is dated once every blob is
 confirmed, the member's upload staging (recorded in `drive_erasure_staging`) is confirmed
 empty, no publish in its org from before the fence is unresolved, and an orphan sweep has
-covered the fence. Upload chunks are fenced like blobs. Failed or timed-out S3 publishes are
+covered the fence. Upload chunks are fenced like blobs. Every S3 publish is recorded before it
+is sent and cleared once confirmed (a database error refuses or fails it), so failed,
+timed-out or interrupted S3 publishes are
 recorded (`drive_unresolved_writes`), hidden before any date in their org and rechecked for
 the lifecycle period; dated purged orgs' prefixes are rechecked too. A reappearing object
 withdraws the dates it may affect and raises an alert, so every date is a conditional
