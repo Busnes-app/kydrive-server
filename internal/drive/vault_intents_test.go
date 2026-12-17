@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -36,43 +37,53 @@ func intentRowWorks(t *testing.T, ctx context.Context, exec func(string, ...any)
 	}
 }
 
-// TestVaultIntentsOnSchema53Upgrade: a SQLite drive at schema 52 reaches the intent table
-// through the production migration.
-func TestVaultIntentsOnSchema53Upgrade(t *testing.T) {
+// TestVaultIntentsOnSchema54Upgrade: SQLite drives at schema 52 and 53 reach the intent table
+// (and, from 52, schema 53's storage erasure columns) through the production migration.
+func TestVaultIntentsOnSchema54Upgrade(t *testing.T) {
 	t.Parallel()
-	testdb.SQLiteOnly(t, "upgrades from drive schema 52 to 53")
-	ctx := context.Background()
-	db := testdb.Open(t, testdb.Config(t))
-	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
-		t.Fatal(err)
+	testdb.SQLiteOnly(t, "upgrades from drive schemas 52 and 53 to 54")
+	for _, from := range []int{52, 53} {
+		t.Run(fmt.Sprint(from), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			db := testdb.Open(t, testdb.Config(t))
+			if err := migrations.Run(ctx, db, "sqlite"); err != nil {
+				t.Fatal(err)
+			}
+			d, err := drive.OpenAt(ctx, db, testdb.Key, from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `SELECT COUNT(*) FROM drive_vault_intents`); err == nil {
+				t.Fatalf("schema %d already has drive_vault_intents", from)
+			}
+			if err := drive.Migrate(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+			var version int
+			if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM drive_schema`).Scan(&version); err != nil || version != drive.PostgresVersion {
+				t.Fatalf("drive_schema at %d (%v), want %d", version, err, drive.PostgresVersion)
+			}
+			if _, err := db.ExecContext(ctx, `SELECT storage_erasure_due,purged_at FROM drive_orgs LIMIT 1`); err != nil {
+				t.Fatalf("schema 53 columns: %v", err)
+			}
+			exec := func(q string, args ...any) error { _, err := db.ExecContext(ctx, q, args...); return err }
+			count := func(q string, args ...any) int {
+				var n int
+				if err := db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			intentRowWorks(t, ctx, exec, count)
+		})
 	}
-	d, err := drive.OpenAt(ctx, db, testdb.Key, 52)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `SELECT COUNT(*) FROM drive_vault_intents`); err == nil {
-		t.Fatal("schema 52 already has drive_vault_intents")
-	}
-	if err := drive.Migrate(ctx, d); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
-		t.Fatal(err)
-	}
-	exec := func(q string, args ...any) error { _, err := db.ExecContext(ctx, q, args...); return err }
-	count := func(q string, args ...any) int {
-		var n int
-		if err := db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	intentRowWorks(t, ctx, exec, count)
 }
 
-// TestPostgresVaultIntentsOnSchema53Upgrade: a PostgreSQL drive recorded at 52 creates the
-// intent table on its next open, and opens again cleanly.
-func TestPostgresVaultIntentsOnSchema53Upgrade(t *testing.T) {
+// TestPostgresVaultIntentsOnSchema54Upgrade: a PostgreSQL drive recorded at 53 creates the
+// intent table on its next open, and opens again cleanly. TestPostgresLegacyVaultBrowser…
+// covers 50 through 53 to 54.
+func TestPostgresVaultIntentsOnSchema54Upgrade(t *testing.T) {
 	t.Parallel()
 	if !testdb.Postgres() {
 		t.Skip("PostgreSQL upgrade path")
@@ -87,7 +98,7 @@ func TestPostgresVaultIntentsOnSchema53Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range []string{`DROP TABLE drive_vault_intents`, `DELETE FROM drive_schema WHERE version >= 53`} {
+	for _, q := range []string{`DROP TABLE drive_vault_intents`, `DELETE FROM drive_schema WHERE version >= 54`} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -95,7 +106,7 @@ func TestPostgresVaultIntentsOnSchema53Upgrade(t *testing.T) {
 	for range 2 {
 		up, err := store.Open(ctx, cfg, testdb.Key)
 		if err != nil {
-			t.Fatalf("reopen at 52: %v", err)
+			t.Fatalf("reopen at 53: %v", err)
 		}
 		if err := up.Close(); err != nil {
 			t.Fatal(err)

@@ -25,7 +25,7 @@ import (
 // outlives every cancel that could find it unknown and still young, so an unknown intent
 // younger than the retention was never committed; an older one answers IntentExpired.
 
-// vaultIntentSchema is drive schema 53: one outcome per (vault, intent ID). A committed row
+// vaultIntentSchema is drive schema 54: one outcome per (vault, intent ID). A committed row
 // keeps the feed head the write produced; a cancelled row keeps none. user_id is the account
 // that wrote or cancelled it: only that account reads the outcome back. at is Unix seconds.
 const vaultIntentSchema = `

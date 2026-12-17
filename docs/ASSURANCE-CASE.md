@@ -216,9 +216,18 @@ org, object UUID and pointer version, so moving or replaying ciphertext at a dif
 committed version fails authentication. Queue generations and a serving-state check are in
 the pointer CAS transaction. Readers own separate in-memory SQLite connections; host disk
 contains sealed drafts/ciphertext only. The queue and pointer contain opaque IDs, not terms.
-Erasure fences publishers, removes their rows and destroys the key; repeated recursive
-prefix cleanup catches late writes and failed deletions. Accessible object versions and delete markers are erased through S3 version APIs;
-provider-managed backup copies remain outside application authority and require provider policy.
+Erasure fences publishers, removes their rows and destroys the key. It then hides every
+current object under the org prefix with plain deletes (delete markers). The hosted app key
+may not delete object versions (ky-kubernetes `docs/HOSTED-BACKUPS.md`), so the hidden
+versions stay, sealed under the destroyed key, until the bucket lifecycle expires them 35 days
+later. A storage failure never holds back the rows, the key or `purged=1`: the purge records no
+storage estimate and retries the objects on later passes. Platform staff read
+`GET /api/drive/erasure-status`. Its `storage_erasure_due_at` is a conditional lifecycle
+estimate, never a deletion receipt or a latest deletion time: it assumes the bucket lifecycle
+rule and that the provider commits no write after KyDrive gave up on it, which KyDrive
+records, reconciles and rechecks but cannot prove (DEPLOYMENT.md) (`TestHostedOrgPurgeUnderHostedBucketPolicy`, which runs behind a proxy that
+denies version deletes). Provider-managed backup copies remain outside application authority
+and require provider policy.
 
 `TestHosted*` uses CI's signature-checking S3 fixture and PostgreSQL for replica reads,
 cell/org separation, queue/CAS races, replay refusal, failed publishes and erasure. These

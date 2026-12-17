@@ -1,7 +1,12 @@
 package drive_test
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -10,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
@@ -318,4 +324,353 @@ func TestFailingOrgPurgeDoesNotBlockTheNext(t *testing.T) {
 	if o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-b'`) != 1 || o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-a'`) != 0 {
 		t.Fatal("org-b waited behind org-a's failure")
 	}
+}
+
+// Object storage never holds an org purge back: when removing the org's objects fails (as
+// version deletes do under the hosted bucket policy), the rows, the users and the org key go
+// and the org is purged, with no storage estimate claimed. A later pass removes the objects
+// and records when the bucket lifecycle takes them out of storage.
+func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	clock := time.Unix(1_800_000_000, 0)
+	o.d.SetClock(func() time.Time { return clock })
+	var calls atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	o.d.SetObjectStorage(fakeStorage{hide: func(_ context.Context, org string) (bool, error) {
+		if org != "org-b" {
+			t.Errorf("purged objects of %s", org)
+		}
+		calls.Add(1)
+		if fail.Load() {
+			return false, errors.New("s3 hide: AccessDenied")
+		}
+		return true, nil
+	}}, 35*24*time.Hour)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted',home_region='e2e-1' WHERE id='org-b'`)
+	if _, err := o.d.OrgPurgeStatus(o.ctx, "org-a"); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatal("status of an org not deleted:", err)
+	}
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || st.Done || st.StorageDue != nil {
+		t.Fatalf("before the purge: %+v %v", st, err)
+	}
+
+	_, err := o.d.PurgeOrgs(o.ctx)
+	if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("the storage failure was not reported: %v", err)
+	}
+	if left := o.orgLeft(t, "org-b"); len(left) > 0 {
+		t.Fatalf("org-b left %v", left)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_org_keys WHERE org_id='org-b'`) != 0 ||
+		o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND purged=1 AND storage_erasure_due IS NULL`) != 1 ||
+		o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='platform.org_purged'`) != 1 {
+		t.Fatal("a storage failure held back the key, the purge or its event")
+	}
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || !st.Done || st.StorageDue != nil {
+		t.Fatalf("status claims storage it has not removed: %+v %v", st, err)
+	}
+
+	fail.Store(false)
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal("retry:", err)
+	}
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || st.StorageDue != nil {
+		t.Fatalf("dated before the write fence: %+v %v", st, err)
+	}
+	clock = clock.Add(drive.WriteFence())
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal("after the fence:", err)
+	}
+	want := clock.Add(35 * 24 * time.Hour)
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || !st.Done || st.StorageDue == nil || !st.StorageDue.Equal(want) {
+		t.Fatalf("after the objects were hidden: %+v %v, want due %s", st, err, want)
+	}
+	n := calls.Load()
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil || calls.Load() != n {
+		t.Fatalf("a finished org was purged again: %v, %d calls", err, calls.Load()-n)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='platform.org_purged'`) != 1 {
+		t.Fatal("the retry purged rows again")
+	}
+}
+
+// An upload in flight at an org purge may publish under the org's prefix after the first
+// hide. The purge leaves no storage date: every pass hides the prefix again, and only a hide
+// that begins after the write fence (no request from before the purge can still publish) and
+// finds the prefix empty dates it. Later passes change nothing.
+func TestOrgStorageDateWaitsForAHideAfterTheFence(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	clock := time.Unix(1_800_000_000, 0)
+	o.d.SetClock(func() time.Time { return clock })
+	var mu sync.Mutex
+	current := map[string]bool{"blob-1": true, "blob-2": true} // org-b's current objects
+	var land []string                                          // publishes that land right after the next hide
+	var hides int
+	o.d.SetObjectStorage(fakeStorage{hide: func(_ context.Context, org string) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		hides++
+		clear(current)
+		for _, name := range land {
+			current[name] = true
+		}
+		land = nil
+		return len(current) == 0, nil
+	}}, 35*24*time.Hour)
+	due := func() *time.Time {
+		t.Helper()
+		st, err := o.d.OrgPurgeStatus(o.ctx, "org-b")
+		if err != nil || !st.Done {
+			t.Fatalf("purge status %+v %v", st, err)
+		}
+		return st.StorageDue
+	}
+	landing := func(name string) { mu.Lock(); land = append(land, name); mu.Unlock() }
+
+	o.exec(t, `UPDATE drive_orgs SET status='deleted',home_region='e2e-1' WHERE id='org-b'`)
+	purged := clock
+	landing("in-flight-1") // crosses the first hide
+	_, err := o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	if due() != nil || !current["in-flight-1"] {
+		t.Fatalf("after the first hide: due %v, current %v", due(), current)
+	}
+	// Before the fence a pass hides again but dates nothing, even when the prefix is empty:
+	// another request from before the purge may still publish.
+	clock = purged.Add(time.Hour)
+	noErr(t, "pass before the fence", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	if due() != nil || len(current) != 0 {
+		t.Fatalf("before the fence: due %v, current %v", due(), current)
+	}
+	landing("in-flight-2")
+	clock = purged.Add(drive.WriteFence() - time.Second)
+	noErr(t, "pass just before the fence", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	if due() != nil {
+		t.Fatal("dated before the fence")
+	}
+	// After the fence a hide that still leaves an object current dates nothing.
+	clock = purged.Add(drive.WriteFence())
+	landing("stuck")
+	if _, err := o.d.PurgeOrgs(o.ctx); err == nil || !strings.Contains(err.Error(), "still current") || due() != nil {
+		t.Fatal("dated while an object stayed current:", err)
+	}
+	clock = clock.Add(time.Minute)
+	noErr(t, "pass after the fence", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	want := clock.Add(35 * 24 * time.Hour)
+	if d := due(); d == nil || !d.Equal(want) || len(current) != 0 {
+		t.Fatalf("after a confirming hide: due %v, want %s; current %v", d, want, current)
+	}
+	n := hides
+	clock = clock.Add(time.Hour)
+	noErr(t, "later pass", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	if hides != n || !due().Equal(want) {
+		t.Fatalf("a dated org was hidden again (%d) or redated (%v)", hides-n, due())
+	}
+}
+
+// refusingStore fails every removal, as a storage outage does.
+type refusingStore struct{ objects.Store }
+
+func (refusingStore) Remove(context.Context, ...string) error {
+	return errors.New("s3 remove: InternalError")
+}
+
+// A member erasure has no storage date until each of its blobs is removed and confirmed no
+// longer current after the write fence, and an orphan sweep has covered the fence: not at
+// commit, not before the fence (a write can follow the read-back), not after a failed removal,
+// not while a late write keeps a blob current. Then it is dated, and later passes change
+// nothing. With KY_TEST_S3_*
+// set it also runs on a versioned bucket behind the hosted policy, where the late write
+// re-creates a blob right after its delete.
+func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
+	t.Parallel()
+	backends := map[string]func(t *testing.T, o *orgs) erasureBackend{
+		"files": func(t *testing.T, o *orgs) erasureBackend {
+			var on atomic.Bool
+			return erasureBackend{lateStore{objects.Dir(o.root), &on, o.root}, on.Store}
+		},
+	}
+	if os.Getenv("KY_TEST_S3_ENDPOINT") != "" {
+		backends["s3"] = s3ErasureBackend
+	}
+	for name, mk := range backends {
+		t.Run(name, func(t *testing.T) {
+			o, _, _, _, _ := eraseFixture(t)
+			clock := time.Unix(1_800_000_000, 0)
+			o.d.SetClock(func() time.Time { return clock })
+			o.d.SetObjectStorage(fakeStorage{}, 35*24*time.Hour)
+			b := mk(t, o)
+			_, err := o.d.EraseMembers(o.ctx)
+			noErr(t, "erase", err)
+			blobs := strs(t, o.db, `SELECT blob FROM drive_erasure_blobs WHERE subject='sub-a1'`)
+			due := func() *time.Time {
+				t.Helper()
+				st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1")
+				if err != nil || !st.Done {
+					t.Fatalf("erasure status %+v %v", st, err)
+				}
+				return st.StorageDue
+			}
+			pending := func() int { return o.count(t, `SELECT COUNT(*) FROM drive_erasure_blobs WHERE subject='sub-a1'`) }
+			if due() != nil || len(blobs) == 0 {
+				t.Fatalf("at commit: due %v, %d blobs recorded", due(), pending())
+			}
+			erased := clock
+			fence := erased.Add(drive.WriteFence())
+			// Before the write fence a pass hides the blobs but confirms none, even though each
+			// is gone: a request from before the erasure may still write one, right after a
+			// read-back would have found it missing. After the fence no such write can land.
+			clock = erased.Add(time.Hour)
+			noErr(t, "hide before the fence", o.d.HideErasureBlobs(o.ctx, b.st, objects.DirTree(t.TempDir())))
+			for _, blob := range blobs {
+				if _, err := b.st.Open(o.ctx, blob); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("blob %s not hidden before the fence: %v", blob, err)
+				}
+			}
+			if due() != nil || pending() != len(blobs) {
+				t.Fatalf("before the fence: due %v, %d of %d blobs left", due(), pending(), len(blobs))
+			}
+			// After the fence: a failed removal, or a blob still current, keeps the records.
+			clock = fence
+			if err := o.d.HideErasureBlobs(o.ctx, refusingStore{b.st}, objects.DirTree(t.TempDir())); err == nil || due() != nil || pending() != len(blobs) {
+				t.Fatal("a failed removal ended the records:", err)
+			}
+			b.late(true)
+			if err := o.d.HideErasureBlobs(o.ctx, b.st, objects.DirTree(t.TempDir())); err == nil || !strings.Contains(err.Error(), "still current") || due() != nil {
+				t.Fatal("dated while a late write kept a blob current:", err)
+			}
+			b.late(false)
+			// Every name confirmed: still no date until an orphan sweep covers the fence, for a
+			// blob an in-flight upload published under a name nobody recorded.
+			noErr(t, "hide", o.d.HideErasureBlobs(o.ctx, b.st, objects.DirTree(t.TempDir())))
+			if due() != nil || pending() != 0 {
+				t.Fatalf("after the hide: due %v, %d blobs left", due(), pending())
+			}
+			noErr(t, "sweep short of the fence", o.d.RecordOrphanSweep(o.ctx, fence, time.Hour))
+			if due() != nil {
+				t.Fatal("dated by a sweep that does not cover the fence")
+			}
+			clock = fence.Add(90 * time.Minute)
+			noErr(t, "covering sweep", o.d.RecordOrphanSweep(o.ctx, fence.Add(time.Hour), time.Hour))
+			if want := clock.Add(35 * 24 * time.Hour); due() == nil || !due().Equal(want) {
+				t.Fatalf("after a covering sweep: due %v, want %s", due(), want)
+			}
+			for _, blob := range blobs {
+				if _, err := b.st.Open(o.ctx, blob); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("blob %s still current: %v", blob, err)
+				}
+			}
+			first := *due()
+			clock = clock.Add(time.Hour)
+			noErr(t, "again", o.d.HideErasureBlobs(o.ctx, b.st, objects.DirTree(t.TempDir())))
+			noErr(t, "sweep again", o.d.RecordOrphanSweep(o.ctx, clock, time.Hour))
+			if !due().Equal(first) {
+				t.Fatal("a later pass moved the date")
+			}
+		})
+	}
+}
+
+// erasureBackend is a blob store and a switch: while on, each removed blob is written again
+// at once.
+type erasureBackend struct {
+	st   objects.Store
+	late func(on bool)
+}
+
+// lateStore is a directory store in which, while on, a removed blob is written again at once.
+type lateStore struct {
+	objects.Store
+	on   *atomic.Bool
+	root string
+}
+
+func (s lateStore) Remove(ctx context.Context, names ...string) error {
+	if !s.on.Load() {
+		return s.Store.Remove(ctx, names...)
+	}
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(s.root, n), []byte("late"), 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The write fence holds on a multi-tenant store only: there a blob write in a request older
+// than MaxWriteAge is refused before any object is published, and every write's context ends
+// by MaxWriteAge plus objects.PublishLimit after its request began, so no request from before
+// a purge or an erasure can write after WriteFence. A single-tenant store has no org purge or
+// member erasure, so its requests upload for as long as they need, with no deadline added.
+func TestBlobWriteFenceIsMultiTenantOnly(t *testing.T) {
+	t.Parallel()
+	single, _, _ := managerFixture(t)
+	for name, d := range map[string]*drive.Store{"multi": poolOrgs(t).d, "single": single} {
+		t.Run(name, func(t *testing.T) {
+			multi := name == "multi"
+			root := t.TempDir()
+			start := time.Now().Add(-drive.MaxWriteAge - time.Minute)
+			stale := d.FenceWrites(context.Background(), start)
+			_, err := drive.WriteBlobContext(stale, objects.Dir(root), drive.Deployment(testKey), strings.NewReader("late"), 1024)
+			if multi != errors.Is(err, drive.ErrWriteTooLate) || !multi && err != nil {
+				t.Fatalf("a request started %s ago: %v", drive.MaxWriteAge+time.Minute, err)
+			}
+			if left, _ := os.ReadDir(root); multi && len(left) != 0 {
+				t.Fatalf("a refused write left %d files", len(left))
+			}
+			fresh := time.Now()
+			st := &deadlineStore{Store: objects.Dir(root)}
+			if _, err := drive.WriteBlobContext(d.FenceWrites(context.Background(), fresh), st, drive.Deployment(testKey), strings.NewReader("now"), 1024); err != nil {
+				t.Fatal("a fresh request was refused:", err)
+			}
+			limit := fresh.Add(drive.MaxWriteAge + objects.PublishLimit)
+			if multi && (!st.has || st.deadline.After(limit)) || !multi && st.has {
+				t.Fatalf("write deadline %v (set %t), want by %v only when multi-tenant", st.deadline, st.has, limit)
+			}
+		})
+	}
+}
+
+// deadlineStore records the deadline of the context a draft is created with.
+type deadlineStore struct {
+	objects.Store
+	deadline time.Time
+	has      bool
+}
+
+func (s *deadlineStore) Create(ctx context.Context) (objects.Draft, error) {
+	s.deadline, s.has = ctx.Deadline()
+	return s.Store.Create(ctx)
+}
+
+// fakeStorage is drive.ObjectStorage over functions; a nil one reports an empty prefix and a
+// key that was not current.
+type fakeStorage struct {
+	hide  func(ctx context.Context, org string) (bool, error)
+	empty func(ctx context.Context, org string) (bool, error)
+	key   func(ctx context.Context, key string) (bool, error)
+}
+
+func (f fakeStorage) HideOrg(ctx context.Context, org string) (bool, error) {
+	if f.hide == nil {
+		return true, nil
+	}
+	return f.hide(ctx, org)
+}
+
+func (f fakeStorage) OrgEmpty(ctx context.Context, org string) (bool, error) {
+	if f.empty == nil {
+		return true, nil
+	}
+	return f.empty(ctx, org)
+}
+
+func (f fakeStorage) HideKey(ctx context.Context, key string) (bool, error) {
+	if f.key == nil {
+		return false, nil
+	}
+	return f.key(ctx, key)
 }

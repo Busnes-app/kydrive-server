@@ -10,9 +10,22 @@ Interface and behaviour changes, newest first.
   time, and records the head it produced. `POST
   /api/vaults/{id}/intents/{intent}/cancel` answers that head, or records the intent cancelled so
   a delayed write carrying it is refused (409); an unknown intent older than 30 days answers
-  `expired`. Outcomes are kept 30 days, past any write's 24-hour window. Drive schema 53 adds
+  `expired`. Outcomes are kept 30 days, past any write's 24-hour window. Drive schema 54 adds
   `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
   separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
+- **Hosted org purge completes under the hosted bucket policy (#303).**
+  - The hosted app key may not delete object versions. An org purge now hides the org's objects with delete markers, and the bucket's 35-day lifecycle erases them.
+  - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.
+  - New `GET /api/drive/erasure-status?org=` or `?subject=` (platform staff) reports `done` and `storage_erasure_due_at`, a lifecycle estimate.
+  - A member erasure records its blobs and is dated only once each is confirmed hidden after the write fence, and an orphan sweep has covered the fence.
+  - An org purge is dated only once a hide after the write fence finds no current object under its prefix; until then every pass hides it again.
+  - On multi-tenant deployments, blob writes now refuse (408) once their request is more than 2 hours old, and must finish 30 minutes after that at the latest. Single-tenant installs keep unlimited single-request uploads.
+  - An S3 publish's deadline now scales with size: 30 minutes plus the size at 4 MiB/s.
+  - Upload chunks (file, vault and public-link uploads) are fenced like blobs.
+  - A member erasure also removes and confirms the member's upload staging before it is dated.
+  - Every S3 publish is recorded before it is sent and cleared once confirmed; a database error refuses or fails it. Failed, timed-out or interrupted publishes stay recorded, are hidden before any date in their org and rechecked; an object that reappears withdraws the dates it affects and raises an alert (log, `kydrive_storage_reappeared`, platform event).
+  - `erasure-status` adds `storage_erasure_due_basis: "conditional_lifecycle_estimate"` beside every date.
+  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `purged_at` to `drive_orgs`, `erased_at` to `drive_erasures`, and the tables `drive_erasure_blobs`, `drive_erasure_staging` and `drive_unresolved_writes`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

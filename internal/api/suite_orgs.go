@@ -72,20 +72,9 @@ var errNoSuite = errors.New("KySignOn is not configured")
 
 // purgeLifecycle purges the orgs recorded deleted and carries out recorded erasures, then
 // removes the blobs they left. It runs after every org poll, failed ones included, since both
-// act on what the registry already holds.
+// act on what the registry already holds. PurgeOrgs retries a purged org's object cleanup.
 func (s *Server) purgeLifecycle(ctx context.Context) {
 	d := s.store.Drive()
-	if s.bucket != nil {
-		orgs, err := d.StorageOrgs(ctx, true)
-		if err != nil {
-			log.Printf("org object cleanup: %v", err)
-		}
-		for _, org := range orgs {
-			if err := s.purgeOrgObjects(ctx, org); err != nil {
-				log.Printf("org %s object cleanup: %v", org, err)
-			}
-		}
-	}
 	for _, p := range []struct {
 		what  string
 		purge func(context.Context) ([]drive.OrgBlob, error)
@@ -95,9 +84,22 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Printf("%s: %v", what, err)
 		}
+		if what == "member erasure" {
+			continue // recorded; HideErasureBlobs removes them below
+		}
 		if err := drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("%s blob cleanup: %v", what, err)
 		}
+	}
+	// Every pass, so a failed removal is retried; each erasure is dated once all its blobs are
+	// confirmed gone.
+	if err := d.HideErasureBlobs(ctx, s.blobRoot(), s.stagingRoot()); err != nil && ctx.Err() == nil {
+		log.Printf("member erasure blob cleanup: %v", err)
+	}
+	// Publishes whose outcome is unknown: hidden once settled, rechecked, and an alert raised
+	// if one turns current. Dates in their org wait for them.
+	if err := d.ReconcileWrites(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("unresolved publish reconcile: %v", err)
 	}
 }
 
