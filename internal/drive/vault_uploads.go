@@ -40,7 +40,12 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, r vau
 		return u, vault.ErrDenied
 	}
 	manifest, _ := json.Marshal(r)
-	stored, _, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, func(tx *sql.Tx) error {
+	stored, _, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, true, func(tx *sql.Tx, readCommitted bool) error {
+		if readCommitted {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kydrive vault uploads '||?,0))`, user); err != nil {
+				return err
+			}
+		}
 		var open int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_uploads WHERE owner=? AND expires>?`, user, time.Now().Unix()).Scan(&open); err != nil {
 			return err
@@ -157,7 +162,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	// Refuse a stale checkpoint before re-sealing the whole file; a stored revision ends the session.
 	var stored bool
 	var verified verifiedVaultRevision
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+	if err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		stored = false
 		verified = verifiedVaultRevision{}
 		var err error

@@ -202,8 +202,12 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		`DROP TABLE drive_unresolved_writes`,
 		// Schema 54 (write intents) goes too.
 		`DROP TABLE drive_vault_intents`,
-		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	for _, stmt := range append(append([]string{}, dropSchema55Postgres...), `DELETE FROM drive_schema WHERE version >= 50`) {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}

@@ -191,6 +191,46 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
+// dropSchema55Postgres reverts PostgreSQL schema 55 objects so older-schema upgrade tests
+// can reopen and replay through schema 55 cleanly.
+var dropSchema55Postgres = []string{
+	`DROP VIEW IF EXISTS drive_org_usage`,
+	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
+	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
+	`DROP INDEX IF EXISTS drive_vault_feed_epoch_link, drive_public_links_blob, drive_unresolved_writes_org, drive_completions_org, drive_vault_editor_blobs_pending`,
+	`DROP TRIGGER IF EXISTS drive_versions_usage_ins ON drive_versions`,
+	`DROP TRIGGER IF EXISTS drive_versions_usage_del ON drive_versions`,
+	`DROP TRIGGER IF EXISTS drive_versions_usage_upd ON drive_versions`,
+	`DROP TRIGGER IF EXISTS drive_vault_versions_usage_ins ON drive_vault_versions`,
+	`DROP TRIGGER IF EXISTS drive_vault_versions_usage_del ON drive_vault_versions`,
+	`DROP TRIGGER IF EXISTS drive_vault_versions_usage_upd ON drive_vault_versions`,
+	`DROP TRIGGER IF EXISTS drive_vault_uploads_usage_ins ON drive_vault_uploads`,
+	`DROP TRIGGER IF EXISTS drive_vault_uploads_usage_del ON drive_vault_uploads`,
+	`DROP TRIGGER IF EXISTS drive_vault_uploads_usage_upd ON drive_vault_uploads`,
+	`DROP TRIGGER IF EXISTS drive_vault_rooms_usage_ins ON drive_vault_rooms`,
+	`DROP TRIGGER IF EXISTS drive_vault_rooms_usage_del ON drive_vault_rooms`,
+	`DROP TRIGGER IF EXISTS drive_vault_rooms_usage_upd ON drive_vault_rooms`,
+	`DROP TRIGGER IF EXISTS drive_vault_editor_blobs_usage_ins ON drive_vault_editor_blobs`,
+	`DROP TRIGGER IF EXISTS drive_vault_editor_blobs_usage_del ON drive_vault_editor_blobs`,
+	`DROP TRIGGER IF EXISTS drive_vault_editor_blobs_usage_upd ON drive_vault_editor_blobs`,
+	`DROP TRIGGER IF EXISTS drive_upload_sessions_usage_ins ON drive_upload_sessions`,
+	`DROP TRIGGER IF EXISTS drive_upload_sessions_usage_del ON drive_upload_sessions`,
+	`DROP TRIGGER IF EXISTS drive_upload_sessions_usage_upd ON drive_upload_sessions`,
+	`DROP TRIGGER IF EXISTS drive_public_links_usage_ins ON drive_public_links`,
+	`DROP TRIGGER IF EXISTS drive_public_links_usage_del ON drive_public_links`,
+	`DROP TRIGGER IF EXISTS drive_public_links_usage_upd ON drive_public_links`,
+	`DROP TRIGGER IF EXISTS drive_vault_bindings_usage_del ON drive_vault_bindings`,
+	`DROP TRIGGER IF EXISTS drive_vaults_usage_del ON drive_vaults`,
+	`DROP FUNCTION IF EXISTS drive_versions_usage_ins(), drive_versions_usage_del(), drive_versions_usage_upd(),
+		drive_vault_versions_usage_ins(), drive_vault_versions_usage_del(), drive_vault_versions_usage_upd(),
+		drive_vault_uploads_usage_ins(), drive_vault_uploads_usage_del(), drive_vault_uploads_usage_upd(),
+		drive_vault_rooms_usage_ins(), drive_vault_rooms_usage_del(), drive_vault_rooms_usage_upd(),
+		drive_vault_editor_blobs_usage_ins(), drive_vault_editor_blobs_usage_del(), drive_vault_editor_blobs_usage_upd(),
+		drive_upload_sessions_usage_ins(), drive_upload_sessions_usage_del(), drive_upload_sessions_usage_upd(),
+		drive_public_links_usage_ins(), drive_public_links_usage_del(), drive_public_links_usage_upd(),
+		drive_vault_bindings_usage_del(), drive_vaults_usage_del()`,
+}
+
 // Reopening an existing PostgreSQL database recorded at version 30 must apply the remaining migrations
 // so drive_cells, search tables, and drive_orgs.home_region persist across subsequent opens.
 func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
@@ -260,7 +300,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_erasure_blobs`,
 		`DROP TABLE drive_erasure_staging`,
 		`DROP TABLE drive_unresolved_writes`,
-		`DROP TABLE drive_org_usage`,
+		`DROP VIEW IF EXISTS drive_org_usage`,
+		`DROP TABLE drive_org_usage_buckets`,
 		`DROP TRIGGER IF EXISTS drive_versions_usage_ins ON drive_versions`,
 		`DROP TRIGGER IF EXISTS drive_versions_usage_del ON drive_versions`,
 		`DROP TRIGGER IF EXISTS drive_versions_usage_upd ON drive_versions`,

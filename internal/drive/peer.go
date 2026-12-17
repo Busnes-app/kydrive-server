@@ -98,7 +98,7 @@ func (s *Store) IssueTicket(ctx context.Context, user, name string, size, maxSiz
 		if err = peerSwitch(ctx, tx, user); err != nil {
 			return err
 		}
-		if err = fits(ctx, tx, ws, size); err != nil {
+		if err = s.fits(ctx, tx, ws, size); err != nil {
 			return err
 		}
 		var live int

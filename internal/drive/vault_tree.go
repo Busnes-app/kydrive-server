@@ -190,7 +190,7 @@ WHERE org_id=? AND id=? AND sequence=? AND hash=? AND tree_sequence=? AND tree_h
 			}
 			return err
 		}
-		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), in, clock()); err != nil {
+		if err := s.appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), &vault.FeedEntry{Op: &d}, in, clock()); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, d.Org), tx, user, "vault."+d.Kind+"_"+d.Action, d.File)

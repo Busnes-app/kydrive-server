@@ -89,7 +89,7 @@ var orgRows = []step{
 	{"users", `DELETE FROM users WHERE org_id=?`},
 	// An erased member's blobs still to hide: the org prefix is hidden whole instead.
 	{"", `DELETE FROM drive_erasure_blobs WHERE subject IN (SELECT subject FROM drive_erasures WHERE org_id=?)`},
-	{"", `DELETE FROM drive_org_usage WHERE org_id=?`},
+	{"", `DELETE FROM drive_org_usage_buckets WHERE org_id=?`},
 }
 
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own

@@ -399,7 +399,10 @@ func (s *Store) migrateTo(ctx context.Context, version int) error {
 				}
 			}
 			if i+1 == orgUsageVersion {
-				if err := fillOrgUsage(ctx, tx); err != nil {
+				if err := fillOrgUsage(ctx, tx, sqlite); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+				if err := fillVaultFeedHeads(ctx, tx); err != nil {
 					return fmt.Errorf("drive schema %d: %w", i+1, err)
 				}
 			}

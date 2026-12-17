@@ -1,19 +1,31 @@
 package drive_test
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
 )
 
@@ -166,6 +178,20 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 	if _, err := d54.Publish(ctx, "u1", drive.File{Workspace: ws, Name: "pre-upgrade.bin"}, blob(t, root, strings.Repeat("z", 777)), 0); err != nil {
 		t.Fatal(err)
 	}
+	// Seed a vault with a feed row at schema 54 to verify schema 55 backfills cached feed heads.
+	vID, vLog := uuid.NewString(), vault.Digest([]byte("pre55-log"))
+	opBody := `{"action":"create","kind":"file","sequence":1,"nonce":"n1"}`
+	var preOp vault.Deletion
+	_ = json.Unmarshal([]byte(opBody), &preOp)
+	genesis := vault.FeedGenesis(vLog, 0)
+	wantLink, wantEpoch := vault.FeedLink(vLog, 0, genesis, vault.FeedEntry{Op: &preOp})
+	if _, err := db.ExecContext(ctx, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,feed_sequence) VALUES(?,?,?,1,'h',1)`, drive.DefaultOrg, vID, vLog); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,1,?,'op',?,?,?)`,
+		drive.DefaultOrg, vID, opBody, wantEpoch, wantLink.Sequence, wantLink.Previous); err != nil {
+		t.Fatal(err)
+	}
 	// Now upgrade to latest (schema 55).
 	if _, err := drive.New(ctx, db, testdb.Key); err != nil {
 		t.Fatalf("upgrade to 55: %v", err)
@@ -176,6 +202,14 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 	}
 	if bytes != 777 {
 		t.Fatalf("backfilled bytes = %d, want 777", bytes)
+	}
+	var gotEpoch, gotLinkSeq int64
+	var gotHash string
+	if err := db.QueryRowContext(ctx, `SELECT feed_epoch,feed_link_seq,feed_head_hash FROM drive_vaults WHERE org_id=? AND id=?`, drive.DefaultOrg, vID).Scan(&gotEpoch, &gotLinkSeq, &gotHash); err != nil {
+		t.Fatalf("read backfilled cached feed head: %v", err)
+	}
+	if gotEpoch != wantEpoch || gotLinkSeq != wantLink.Sequence || gotHash != wantLink.Hash() {
+		t.Fatalf("backfilled feed head = (%d,%d,%s), want (%d,%d,%s)", gotEpoch, gotLinkSeq, gotHash, wantEpoch, wantLink.Sequence, wantLink.Hash())
 	}
 	// Verify all 5 new schema 55 indexes exist.
 	for _, want := range []string{
@@ -409,4 +443,484 @@ func TestSweepOrphansBatchedAcrossAllFourSources(t *testing.T) {
 			t.Fatalf("unreferenced/expired blob %s still exists: %v", gone, err)
 		}
 	}
+}
+
+func TestOrgUsageBucketsShardAcrossMultipleBuckets(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	ctx := o.ctx
+
+	const numFiles = 32
+	for i := range numFiles {
+		name := fmt.Sprintf("shard-%02d.bin", i)
+		if _, err := o.d.Publish(ctx, "a1", drive.File{Workspace: o.teamA.ID, Name: name}, o.blob(t, o.teamA.ID, strings.Repeat("s", 100+i)), 0); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	var buckets int
+	if err := o.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_org_usage_buckets WHERE org_id='org-a' AND bytes>0`).Scan(&buckets); err != nil {
+		t.Fatal(err)
+	}
+	if buckets < 12 {
+		t.Fatalf("expected 32 files to spread across >=12 buckets, got %d", buckets)
+	}
+	var want, got int64
+	if err := o.db.QueryRowContext(ctx, bruteForceOrgBytes, "org-a").Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.db.QueryRowContext(ctx, incrementalOrgBytes, "org-a").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("sharded view orgBytes = %d, brute-force = %d", got, want)
+	}
+}
+
+type testVaultHandle struct {
+	id       string
+	head     vault.Head
+	cp       vault.Checkpoint
+	sess     *vaultclient.Session
+	identity *vaultclient.Identity
+}
+
+// setupTestVaults creates count vaults in org owned by user with a shared witness and returns
+// handles ready to sign and publish real ciphertext revisions.
+func setupTestVaults(t testing.TB, ctx context.Context, d *drive.Store, org, user string, count int) ([]testVaultHandle, *hybridsig.PublicKey) {
+	t.Helper()
+	identity, err := vaultclient.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnrollVaultKey(ctx, user, drive.VaultKey(identity.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	pubKey, err := hybridsig.ParsePublicKey(identity.PublicKey().Signing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witnessKey, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDir := filepath.Join(t.TempDir(), "witness")
+	if err := os.Mkdir(wDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	witness, err := vault.InitializeWitness(ctx, filepath.Join(wDir, "witness.db"), filepath.Join(wDir, "marker"), witnessKey, pubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = witness.Close() })
+
+	_, ml, ed := identity.Secrets()
+	signingKey, err := hybridsig.FromSeeds(ml, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]testVaultHandle, count)
+	for i := range count {
+		sess, err := vaultclient.NewSession(user, org, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := sess.CreateVault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := d.CommitVaultRecord(ctx, user, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := vault.SignReceipt(signingKey, head.Log, rec.Link())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err := witness.Advance(ctx, head.Log, []vault.Receipt{receipt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[i] = testVaultHandle{id: rec.Vault, head: head, cp: cp, sess: sess, identity: identity}
+	}
+	return out, witnessKey.Public()
+}
+
+func signTestVaultRevision(t testing.TB, h testVaultHandle, org, user, fileID string, number int64, payload []byte) (vault.Revision, []byte) {
+	t.Helper()
+	_, ml, ed := h.identity.Secrets()
+	signingKey, err := hybridsig.FromSeeds(ml, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := append([]byte("age-encryption.org/v1\n"), payload...)
+	sum := sha256.Sum256(body)
+	rev := vault.Revision{
+		Document: vault.Document{
+			Org:        org,
+			Vault:      h.id,
+			File:       fileID,
+			Generation: 1,
+			Head:       h.head,
+			Signer:     user,
+		},
+		Number: number,
+		Digest: hex.EncodeToString(sum[:]),
+		Size:   int64(len(body)),
+		TimeMS: time.Now().UnixMilli(),
+	}
+	signed, err := rev.Sign(signingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed, body
+}
+
+// verifyCachedFeedHead checks that drive_vaults.(feed_epoch, feed_link_seq, feed_head_hash)
+// matches the exact link hash recomputed from the latest drive_vault_feed row.
+func verifyCachedFeedHead(t *testing.T, ctx context.Context, db *sql.DB, org, vaultID string) {
+	t.Helper()
+	var cachedEpoch, cachedSeq int64
+	var cachedHash, logID string
+	if err := db.QueryRowContext(ctx, `SELECT log_id,feed_epoch,feed_link_seq,feed_head_hash FROM drive_vaults WHERE org_id=? AND id=?`, org, vaultID).
+		Scan(&logID, &cachedEpoch, &cachedSeq, &cachedHash); err != nil {
+		t.Fatalf("read drive_vaults %s: %v", vaultID, err)
+	}
+	var epoch, linkSeq int64
+	var prev, kind, body string
+	err := db.QueryRowContext(ctx, `SELECT epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`, org, vaultID).
+		Scan(&epoch, &linkSeq, &prev, &kind, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		if cachedEpoch != 0 || cachedSeq != 0 || cachedHash != "" {
+			t.Fatalf("empty vault %s cached head = (%d,%d,%q), want (0,0,'')", vaultID, cachedEpoch, cachedSeq, cachedHash)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("read latest feed %s: %v", vaultID, err)
+	}
+	var e vault.FeedEntry
+	switch kind {
+	case "op":
+		e.Op = new(vault.Deletion)
+		if err := json.Unmarshal([]byte(body), e.Op); err != nil {
+			t.Fatal(err)
+		}
+	case "version":
+		e.Revision = new(vault.Revision)
+		if err := json.Unmarshal([]byte(body), e.Revision); err != nil {
+			t.Fatal(err)
+		}
+	case "restart":
+		e.Restart = new(vault.FeedRestart)
+		if err := json.Unmarshal([]byte(body), e.Restart); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown feed kind %q", kind)
+	}
+	link := vault.Link{Sequence: linkSeq, Previous: prev, Record: e.Record()}
+	if cachedEpoch != epoch || cachedSeq != linkSeq || cachedHash != link.Hash() {
+		t.Fatalf("vault %s cached head = (%d,%d,%s), feed tail = (%d,%d,%s)", vaultID, cachedEpoch, cachedSeq, cachedHash, epoch, linkSeq, link.Hash())
+	}
+}
+
+// setupMultiOrgForVaults adds a canonical UUID org and active user to a multi-tenant store
+// (vault records require canonical UUID org IDs).
+func setupMultiOrgForVaults(t testing.TB, ctx context.Context, d *drive.Store, db *sql.DB, rev int64, ceiling int64) (orgID, userID string) {
+	t.Helper()
+	orgID = uuid.NewString()
+	userID = "vu-" + orgID[:8]
+	if _, err := d.ApplyOrgs(ctx, []suitedir.Org{{ID: orgID, Status: suitedir.OrgActive, Revision: rev, Enabled: true}}, rev); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=?,grant_expires=unixepoch()+3600,report_inflight=0,report_due=0 WHERE id=?`, ceiling, orgID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO users(id,username,role,status,sso_provider,sso_subject,org_id,created_at,updated_at) VALUES(?,?,'user','active','kysignon',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+		userID, userID, userID, orgID); err != nil {
+		t.Fatal(err)
+	}
+	return orgID, userID
+}
+
+func TestVaultFeedHeadCachedParity(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	ctx := o.ctx
+	orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 1<<30)
+	vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, 1)
+	vh := vaults[0]
+
+	verifyCachedFeedHead(t, ctx, o.db, orgID, vh.id)
+
+	blobs := objects.Dir(o.root)
+	fileID := uuid.NewString()
+	for revNum := int64(1); revNum <= 5; revNum++ {
+		rev, body := signTestVaultRevision(t, vh, orgID, userID, fileID, revNum, []byte(fmt.Sprintf("revision-%d-ciphertext", revNum)))
+		if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body), time.Now); err != nil {
+			t.Fatalf("write rev %d: %v", revNum, err)
+		}
+		verifyCachedFeedHead(t, ctx, o.db, orgID, vh.id)
+	}
+	// Verify VaultFeedLinks reads the cached epoch cleanly and returns all 6 links (anchor + 5 versions).
+	_, links, err := o.d.VaultFeedLinks(ctx, userID, vh.id, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(links) != 6 {
+		t.Fatalf("VaultFeedLinks returned %d links, want 6", len(links))
+	}
+}
+
+func TestPostgresSchema55BackfillsBucketsAndFeedHead(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL schema 54 -> 55 backfill test")
+	}
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db := testdb.Open(t, cfg)
+	for _, q := range append(append([]string{}, dropSchema55Postgres...), `DELETE FROM drive_schema WHERE version >= 55`) {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// Seed pre-schema-55 workspace file + vault feed row.
+	vID, vLog := uuid.NewString(), vault.Digest([]byte("pg-pre55-log"))
+	opBody := `{"action":"create","kind":"file","sequence":1,"nonce":"pg-n1"}`
+	var preOp vault.Deletion
+	_ = json.Unmarshal([]byte(opBody), &preOp)
+	wantLink, wantEpoch := vault.FeedLink(vLog, 0, vault.FeedGenesis(vLog, 0), vault.FeedEntry{Op: &preOp})
+	for _, q := range []string{
+		`INSERT INTO drive_workspaces(id,name,quota) VALUES('ws-pre55','Pre55',1048576)`,
+		`INSERT INTO drive_files(id,workspace,parent,name,name_hmac,revision) VALUES('f-pre55','ws-pre55','','n','hm',1)`,
+		`INSERT INTO drive_versions(file_id,revision,blob,digest,size,created) VALUES('f-pre55',1,'b1','d1',512,'now')`,
+		fmt.Sprintf(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,feed_sequence) VALUES('%s','%s','%s',1,'h',1)`, drive.DefaultOrg, vID, vLog),
+		fmt.Sprintf(`INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES('%s','%s',1,'%s','op',%d,%d,'%s')`,
+			drive.DefaultOrg, vID, opBody, wantEpoch, wantLink.Sequence, wantLink.Previous),
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	up, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatalf("upgrade 54->55: %v", err)
+	}
+	defer up.Close()
+
+	var used int64
+	if err := db.QueryRowContext(ctx, `SELECT bytes FROM drive_org_usage WHERE org_id=?`, drive.DefaultOrg).Scan(&used); err != nil || used != 512 {
+		t.Fatalf("backfilled PG org usage = %d (%v), want 512", used, err)
+	}
+	verifyCachedFeedHead(t, ctx, db, drive.DefaultOrg, vID)
+}
+
+func TestConcurrentSameOrgVaultWritesNoRetryStorm(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	ctx := o.ctx
+	orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 1<<30) // 1 GiB headroom (>> 16 MiB fast-path threshold)
+
+	const (
+		numVaults = 24
+		revsEach  = 5
+	)
+	vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, numVaults)
+	blobs := objects.Dir(o.root)
+
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		latencies = make([]time.Duration, 0, numVaults*revsEach)
+		errs      = make(chan error, numVaults*revsEach)
+	)
+	// Concurrently freeze reports mid-burst to verify FOR SHARE / FOR UPDATE fencing.
+	doneWriting := make(chan struct{})
+	var reportWg sync.WaitGroup
+	reportWg.Go(func() {
+		for {
+			select {
+			case <-doneWriting:
+				return
+			default:
+			}
+			// Keep grant refreshed so writes stay within headroom while testing lock interaction.
+			reps, err := o.d.BeginReports(ctx, false, "")
+			if err == nil && len(reps) > 0 {
+				var ans []suitedir.StorageResult
+				for _, r := range reps {
+					ans = append(ans, okAnswer(r, 1<<30))
+				}
+				_, _ = o.d.ApplyReports(ctx, ans)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	for i := range numVaults {
+		vh := vaults[i]
+		fileID := uuid.NewString()
+		wg.Go(func() {
+			for revNum := int64(1); revNum <= revsEach; revNum++ {
+				rev, body := signTestVaultRevision(t, vh, orgID, userID, fileID, revNum, []byte(fmt.Sprintf("vault-%02d-rev-%02d-%s", i, revNum, strings.Repeat("x", 1024))))
+				start := time.Now()
+				err := drive.RetryPool(ctx, func() error {
+					return o.d.WriteVaultVersion(ctx, blobs, userID, rev, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body), time.Now)
+				})
+				d := time.Since(start)
+				mu.Lock()
+				latencies = append(latencies, d)
+				mu.Unlock()
+				if err != nil {
+					errs <- fmt.Errorf("vault %d rev %d: %w", i, revNum, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(doneWriting)
+	reportWg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatal(err)
+	}
+	slices.Sort(latencies)
+	p50 := latencies[len(latencies)/2]
+	p95 := latencies[(len(latencies)*95)/100]
+	p99 := latencies[(len(latencies)*99)/100]
+	t.Logf("same-org %d vaults x %d revs (%d writes): p50=%v p95=%v p99=%v max=%v",
+		numVaults, revsEach, len(latencies), p50, p95, p99, latencies[len(latencies)-1])
+
+	// Verify exact org usage parity and cached feed head parity across all 24 vaults.
+	var want, got int64
+	if err := o.db.QueryRowContext(ctx, bruteForceOrgBytes, orgID).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.db.QueryRowContext(ctx, incrementalOrgBytes, orgID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("after concurrent vault writes: incremental orgBytes=%d, brute-force=%d", got, want)
+	}
+	for _, vh := range vaults {
+		verifyCachedFeedHead(t, ctx, o.db, orgID, vh.id)
+	}
+}
+
+// TestConcurrentSameOrgVaultWritesNearQuotaCeiling proves that when remaining org headroom
+// is below the 16 MiB READ COMMITTED safety margin, concurrent vault saves across different
+// vaults escalate to SERIALIZABLE and never overshoot the ceiling.
+func TestConcurrentSameOrgVaultWritesNearQuotaCeiling(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	ctx := o.ctx
+
+	// Exact body size = len("age-encryption.org/v1\n") + 100 = 122 bytes.
+	// Ceiling = 150 admits at most 1 of the 8 concurrent saves.
+	orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 150)
+
+	const numVaults = 8
+	vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, numVaults)
+	blobs := objects.Dir(o.root)
+	payload := bytes.Repeat([]byte("q"), 100)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, numVaults)
+	for i := range numVaults {
+		vh := vaults[i]
+		fileID := uuid.NewString()
+		rev, body := signTestVaultRevision(t, vh, orgID, userID, fileID, 1, payload)
+		wg.Go(func() {
+			errs <- o.d.WriteVaultVersion(ctx, blobs, userID, rev, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body), time.Now)
+		})
+	}
+	wg.Wait()
+	close(errs)
+
+	landed := 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			landed++
+		case !errors.Is(err, drive.ErrQuota):
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if landed != 1 {
+		t.Fatalf("%d of %d concurrent vault writes landed with room for 1", landed, numVaults)
+	}
+	var want, got int64
+	if err := o.db.QueryRowContext(ctx, bruteForceOrgBytes, orgID).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.db.QueryRowContext(ctx, incrementalOrgBytes, orgID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want || want != 122 {
+		t.Fatalf("org usage = %d (brute-force %d), want 122", got, want)
+	}
+}
+
+func BenchmarkConcurrentSameOrgVaultWrites(b *testing.B) {
+	ctx := context.Background()
+	cfg := testdb.Config(b)
+	cfg.Tenancy = drive.TenancyMulti
+	cfg.StaffOrg = drive.TestStaffOrg
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { st.Close() })
+	db := testdb.Open(b, cfg)
+	d := st.Drive()
+	orgID, userID := setupMultiOrgForVaults(b, ctx, d, db, 1, int64(10)<<30)
+
+	const numVaults = 16
+	vaults, witnessPub := setupTestVaults(b, ctx, d, orgID, userID, numVaults)
+	blobs := objects.Dir(b.TempDir())
+	payload := bytes.Repeat([]byte("b"), 4096)
+
+	type worker struct {
+		vh     testVaultHandle
+		fileID string
+		rev    int64
+		mu     sync.Mutex
+	}
+	workers := make([]*worker, numVaults)
+	for i := range numVaults {
+		workers[i] = &worker{vh: vaults[i], fileID: uuid.NewString()}
+	}
+	ch := make(chan *worker, numVaults)
+	for _, w := range workers {
+		ch <- w
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			w := <-ch
+			w.mu.Lock()
+			w.rev++
+			revNum := w.rev
+			w.mu.Unlock()
+			rev, body := signTestVaultRevision(b, w.vh, orgID, userID, w.fileID, revNum, payload)
+			err := d.WriteVaultVersion(ctx, blobs, userID, rev, drive.VaultIntent{}, w.vh.cp, witnessPub, bytes.NewReader(body), time.Now)
+			ch <- w
+			if err != nil {
+				b.Errorf("WriteVaultVersion: %v", err)
+				return
+			}
+		}
+	})
+	b.StopTimer()
 }

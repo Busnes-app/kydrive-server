@@ -1,8 +1,10 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -36,8 +38,10 @@ func (s *Store) RecordVaultHistory(ctx context.Context, at int64, rooms []VaultR
 			return vault.ErrInvalid
 		}
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		for _, r := range rooms {
+	ordered := slices.Clone(rooms)
+	slices.SortFunc(ordered, func(a, b VaultRoomHistory) int { return cmp.Compare(a.Room, b.Room) })
+	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+		for _, r := range ordered {
 			// SET reads the row's old values on both engines.
 			if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_rooms SET history_bytes=?,
 history_pending=CASE WHEN history_pending>?-history_bytes THEN history_pending-(?-history_bytes) ELSE 0 END
@@ -59,8 +63,8 @@ func (s *Store) ReserveVaultHistory(ctx context.Context, grant VaultRelayGrant, 
 	if bytes < 0 || bytes > 1<<20 || !vault.ValidRoom(room) {
 		return vault.ErrInvalid
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if err := vaultFits(ctx, tx, grant.Org, grant.Vault, bytes); err != nil || len(room) != 32 {
+	return s.quotaTransaction(ctx, func(tx *sql.Tx, readCommitted bool) error {
+		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, bytes, readCommitted); err != nil || len(room) != 32 {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE drive_vault_rooms SET history_pending=history_pending+?,history_pending_at=unixepoch()

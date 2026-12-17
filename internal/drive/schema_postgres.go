@@ -312,7 +312,10 @@ func (s *Store) createPostgres(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, orgUsageSchema(dialect{pg: true})); err != nil {
 			return err
 		}
-		if err := fillOrgUsage(ctx, tx); err != nil {
+		if err := fillOrgUsage(ctx, tx, dialect{pg: true}); err != nil {
+			return err
+		}
+		if err := fillVaultFeedHeads(ctx, tx); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(55)`); err != nil {
