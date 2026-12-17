@@ -159,7 +159,13 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   feed_checkpoint}`, 204) takes a manager's restart; `POST .../feed/confirm` (`{checkpoint}`, 204)
   lifts the restore fence (manager only; `ErrFeedRestored` answers 409), and `GET .../feed`
   adds `restored` and `membership_restored` (rollback spec, "the feed log";
-  `TestVaultFeedRollbackAndRestart`).
+  `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust
+  (`VaultConfig.NoticeTrust`); `GET /api/vaults/{id}/notices` serves a vault's operator restore
+  notices to members (`{notices}`; `TestVaultRestartNotice`).
+- `vault_restart_report.go`: `RunVaultRestartReports` (a scheduled job) posts queued restart
+  reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each minute,
+  oldest first, stopping at the first failure, which stays queued and is logged; without a URL
+  it does nothing (`TestVaultRestartReportDelivery`).
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 

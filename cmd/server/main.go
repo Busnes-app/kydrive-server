@@ -157,6 +157,12 @@ func main() {
 		case "restore-reset":
 			runRestoreReset(os.Args[2:])
 			return
+		case "vault":
+			if err := runVaultCommand(context.Background(), os.Args[2:], os.Stdin, os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "migrate-postgres":
 			if err := migratePostgres(context.Background(), os.Args[2:], os.Stdout); err != nil {
 				log.Fatal("migrate-postgres: ", err)
@@ -237,9 +243,9 @@ func runServer() {
 	srv.StartKyPost(ctx)
 	jobsDone := startJobs(ctx, st, srv.RunRetention, srv.RunSuiteGroups,
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
-		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool)
+		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool, srv.RunVaultRestartReports)
 	retentionDone, suiteGroupsDone, suiteOrgsDone, sealingDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
-	cleanupDone, backupDone, storagePoolDone := jobsDone[4], jobsDone[5], jobsDone[6]
+	cleanupDone, backupDone, storagePoolDone, restartReportsDone := jobsDone[4], jobsDone[5], jobsDone[6], jobsDone[7]
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpServer := &http.Server{
@@ -316,6 +322,11 @@ func runServer() {
 	case <-storagePoolDone:
 	case <-waitCtx.Done():
 		log.Print("Storage pool shutdown timed out")
+	}
+	select {
+	case <-restartReportsDone:
+	case <-waitCtx.Done():
+		log.Print("Vault restart report shutdown timed out")
 	}
 	select {
 	case <-sealingDone:

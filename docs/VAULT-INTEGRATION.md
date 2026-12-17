@@ -32,6 +32,17 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `KY_VAULT_SANDBOX_ORIGIN`, separate from `KY_APP_URL`; loopback HTTP in development only). When
   set, KyDrive adds only those two exact origins to `frame-src` and `connect-src` in its app CSP
   (leaving guest/public pages, the whiteboard and unconfigured installs unchanged; no wildcards).
+- Set `KYDRIVE_VAULT_DEPLOYMENT` (the deployment ID clients are configured with) and
+  `KYDRIVE_VAULT_RESTORE_KEYS` (the operator restore public keys, standard base64, at most two)
+  together to accept restore notices. Create a restore key on the offline signer with
+  `vault-witness -generate-key -key-file <file>`; it is separate from the witness key. Without
+  them a manager can only discard newer changes. `KYDRIVE_VAULT_RESTART_REPORT_URL` (https) and
+  `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` send each accepted restart to the fleet monitor's
+  event log. After a restore, `kydrive-server vault restore-notices list -out drafts.json`
+  drafts a notice for each fenced vault the witness is ahead of; sign it offline with
+  `kydrive-server vault restore-notices sign -key-file <key> -in drafts.json -out signed.json`
+  (record the printed batch digest), then load it with `kydrive-server vault restore-notices
+  load -in signed.json`.
 - Leave `KYDRIVE_KEY_STEWARD` unset or `off`. Any other value refuses startup: the Enterprise
   Key Steward is not built.
 - Run the witness once with `-initialize -state-dir /private/state -marker-file

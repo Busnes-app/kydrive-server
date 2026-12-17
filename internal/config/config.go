@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -60,6 +61,22 @@ type VaultConfig struct {
 	// connect-src in the app CSP.
 	CryptPadOrigin        string
 	CryptPadSandboxOrigin string
+	// Deployment (KYDRIVE_VAULT_DEPLOYMENT) and RestoreKeys (KYDRIVE_VAULT_RESTORE_KEYS, comma
+	// separated std base64 hybridsig public keys, at most two for rotation) are the operator
+	// restore notice trust: the deployment ID every notice must name, and the offline keys that
+	// sign notices. Both set or both empty; empty accepts no notice, only the discard restart.
+	Deployment  string
+	RestoreKeys []*hybridsig.PublicKey
+	// RestartReportURL (KYDRIVE_VAULT_RESTART_REPORT_URL, https) is the fleet monitor's event
+	// log, which receives each accepted feed restart; RestartReportToken
+	// (KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE) is its bearer token. Empty keeps reports queued.
+	RestartReportURL   string
+	RestartReportToken string
+}
+
+// NoticeTrust is the restore notice trust from this configuration.
+func (v VaultConfig) NoticeTrust() vault.NoticeTrust {
+	return vault.NoticeTrust{Deployment: v.Deployment, Keys: v.RestoreKeys}
 }
 
 // DriveConfig bounds resumable uploads, in bytes.
@@ -549,6 +566,9 @@ func load(existing bool) (*Config, error) {
 			return nil, fmt.Errorf("KYDRIVE_VAULT_WITNESS_URL: %w", err)
 		}
 	}
+	if err := loadRestoreTrust(cfg, env == "development"); err != nil {
+		return nil, err
+	}
 	if cpMain, cpSandbox := getEnv("KYDRIVE_CRYPTPAD_ORIGIN", ""), getEnv("KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN", ""); cpMain != "" || cpSandbox != "" {
 		if cfg.Vault.Publisher == nil || cfg.Vault.Witness == nil {
 			return nil, errors.New("KYDRIVE_CRYPTPAD_ORIGIN and KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN require vault publisher and witness keys")
@@ -960,4 +980,57 @@ func testIssuer(issuer string) error {
 		return fmt.Errorf("this end-to-end test build serves only an https KY_KYSIGNON_ISSUER under .test, got %q", issuer)
 	}
 	return nil
+}
+
+// loadRestoreTrust reads the restore notice trust and the restart report target.
+func loadRestoreTrust(cfg *Config, development bool) error {
+	deployment, keys := getEnv("KYDRIVE_VAULT_DEPLOYMENT", ""), getEnv("KYDRIVE_VAULT_RESTORE_KEYS", "")
+	if deployment != "" || keys != "" {
+		if cfg.Vault.Publisher == nil || cfg.Vault.Witness == nil {
+			return errors.New("KYDRIVE_VAULT_DEPLOYMENT and KYDRIVE_VAULT_RESTORE_KEYS require vault publisher and witness keys")
+		}
+		if !vault.ValidDeployment(deployment) || keys == "" {
+			return errors.New("KYDRIVE_VAULT_DEPLOYMENT (letters, digits, '.', ':', '_', '-', at most 128) and KYDRIVE_VAULT_RESTORE_KEYS are set together")
+		}
+		parts := strings.Split(keys, ",")
+		if len(parts) > vault.MaxNoticeKeys {
+			return fmt.Errorf("KYDRIVE_VAULT_RESTORE_KEYS lists at most %d keys", vault.MaxNoticeKeys)
+		}
+		for _, part := range parts {
+			key, err := vault.ParsePublicKey(part)
+			if err != nil {
+				return fmt.Errorf("KYDRIVE_VAULT_RESTORE_KEYS: %w", err)
+			}
+			if string(key.Bytes()) == string(cfg.Vault.Witness.Bytes()) || string(key.Bytes()) == string(cfg.Vault.Publisher.Public().Bytes()) {
+				return errors.New("KYDRIVE_VAULT_RESTORE_KEYS must differ from the vault publisher and witness keys")
+			}
+			cfg.Vault.RestoreKeys = append(cfg.Vault.RestoreKeys, key)
+		}
+		cfg.Vault.Deployment = deployment
+	}
+	if raw := getEnv("KYDRIVE_VAULT_RESTART_REPORT_URL", ""); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || u.User != nil || u.Host == "" || u.Fragment != "" || !(u.Scheme == "https" || development && u.Scheme == "http" && loopbackHost(u.Hostname())) {
+			return errors.New("KYDRIVE_VAULT_RESTART_REPORT_URL must be an https URL without credentials")
+		}
+		cfg.Vault.RestartReportURL = u.String()
+		if file := getEnv("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE", ""); file != "" {
+			token, err := applysetup.Secret(file)
+			if err != nil {
+				return fmt.Errorf("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE: %w", err)
+			}
+			cfg.Vault.RestartReportToken = strings.TrimSpace(string(token))
+		}
+	} else if getEnv("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE", "") != "" {
+		return errors.New("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE requires KYDRIVE_VAULT_RESTART_REPORT_URL")
+	}
+	return nil
+}
+
+func loopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

@@ -16,9 +16,6 @@ import (
 // link's sequence and previous hash; its record is the entry's (vault.FeedEntry.Record). The
 // head is the last row's link, or epoch 0's anchor for an empty feed.
 
-// maxFeedEpochSkip bounds the epochs one restart may skip, as pkg/vaultclient does.
-const maxFeedEpochSkip = 64
-
 // vaultFeedLinkVersion is the schema version whose transaction fills existing rows' links.
 const vaultFeedLinkVersion = 52
 
@@ -262,11 +259,16 @@ WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY seq LIMIT
 // RestartVaultFeed appends a manager's restart after a restore from a backup. The signer must
 // be the caller, a manager at the exact current membership head under a fresh checkpoint (so a
 // restored vault's membership replay comes first); From must be the feed's head and Epoch a
-// later one that acknowledges a loss (vault.FeedRestart.Restarts); and the
+// later one that acknowledges a loss (vault.FeedRestart.Restarts) within the epoch caps
+// (vault.FeedRestart.WithinCaps: 64 per restart, 256 per vault); and the
 // witness's fresh checkpoint of that epoch's log must name Lost, or, when the witness says it
-// was itself restored with loss, a head before Lost. Devices check the restart again; these
-// checks keep a mistaken one out of the feed.
-func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedRestart, cp, feed vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+// was itself restored with loss, a head before Lost. The restart is v2: a non-zero Notice must
+// name a stored operator notice that passes vault.VerifyRestoreNotice against that fresh
+// checkpoint (exact vault, From, Lost and Epoch; the embedded checkpoint verified as a record of
+// the past; the same restored_ms; before expiry). The accepted restart is queued for the fleet
+// monitor's event log. Devices check the restart again; these checks keep a mistaken one out of
+// the feed.
+func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedRestart, cp, feed vault.Checkpoint, witness *hybridsig.PublicKey, trust vault.NoticeTrust, clock func() time.Time) error {
 	if !r.Valid() {
 		return vault.ErrInvalid
 	}
@@ -286,7 +288,7 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err != nil {
 			return err
 		}
-		if r.From != head || !r.Restarts(epoch) || r.Epoch > epoch+maxFeedEpochSkip {
+		if r.From != head || !r.Restarts(epoch) || !r.WithinCaps(epoch) {
 			return vault.ErrConflict
 		}
 		if vault.VerifyCheckpoint(witness, feed, feed.Head, clock()) != nil || feed.Head.Log != head.Log {
@@ -295,6 +297,9 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if feed.Head != r.Lost && (feed.RestoredMS == 0 || feed.Head.Sequence >= r.Lost.Sequence) {
 			return vault.ErrConflict
 		}
+		if err := checkRestartNotice(ctx, tx, r, trust, witness, feed, clock()); err != nil {
+			return err
+		}
 		if err := s.chargeVault(ctx, tx, r.Org, r.Vault, user, vaultTransition, 1, int64(len(body))); err != nil {
 			return err
 		}
@@ -302,6 +307,14 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=?`, r.Org, r.Vault); err != nil {
+			return err
+		}
+		link, _, _, err := vaultFeedHead(ctx, tx, r.Org, r.Vault)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_restart_reports(org_id,vault_id,link,notice,time_ms) VALUES(?,?,?,?,?)`,
+			r.Org, r.Vault, link.Hash, r.Notice, clock().UnixMilli()); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, r.Org), tx, user, "vault.feed_restart", r.Vault)

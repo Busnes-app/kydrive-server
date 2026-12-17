@@ -39,6 +39,13 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
 - Vault control-plane settings are both present or both absent. An absolute owner-only
   `KYDRIVE_VAULT_PUBLISHER_KEY_FILE` holds raw hybrid signing seeds.
   `KYDRIVE_VAULT_WITNESS_KEY` pins the independent witness public key in standard base64.
+- `KYDRIVE_VAULT_DEPLOYMENT` (`vault.ValidDeployment`) and `KYDRIVE_VAULT_RESTORE_KEYS` (comma
+  separated standard base64 hybridsig public keys, at most two, distinct from the publisher and
+  witness keys) are set together and need the vault keys: the restore notice trust
+  (`VaultConfig.NoticeTrust`). `KYDRIVE_VAULT_RESTART_REPORT_URL` (https; loopback HTTP in
+  development) and its optional `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` (read through
+  `applysetup.Secret`) name the fleet monitor's event log. Replica checks fingerprint each only
+  when set (`TestVaultRestoreTrust`).
 - `KYDRIVE_VAULT_GATEWAY_KEY` (standard base64 Ed25519 public key, needs the vault keys) is the
   vault gateway's relay admin key. It verifies the gateway's history reports; without it every
   vault edit relay check is refused. Replica checks do not fingerprint it yet.

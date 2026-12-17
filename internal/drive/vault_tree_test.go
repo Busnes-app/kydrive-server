@@ -194,3 +194,47 @@ func TestVaultFeedLinksOnSchema52Upgrade(t *testing.T) {
 		head.Sequence, head.Hash = want.Sequence, want.Hash()
 	}
 }
+
+// TestVaultNoticesOnSchema53Upgrade: a database at schema 52 with a vault gains the notice and
+// restart report tables, both removed with their vault.
+func TestVaultNoticesOnSchema53Upgrade(t *testing.T) {
+	t.Parallel()
+	testdb.SQLiteOnly(t, "upgrades from drive schema 52 to 53")
+	ctx := context.Background()
+	db := testdb.Open(t, testdb.Config(t))
+	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := drive.OpenAt(ctx, db, testdb.Key, 52)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := uuid.NewString()
+	if _, err := db.Exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'h')`, drive.DefaultOrg, v, vault.Digest([]byte("log"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`SELECT 1 FROM drive_vault_notices`); err == nil {
+		t.Fatal("notice table before schema 53")
+	}
+	if err := drive.Migrate(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms) VALUES(?,?,'r','d',1,'{}',1)`,
+		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,link,notice,time_ms) VALUES(?,?,'l','n',1)`,
+	} {
+		if _, err := db.Exec(q, drive.DefaultOrg, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM drive_vaults WHERE id=?`, v); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM drive_vault_notices)+(SELECT COUNT(*) FROM drive_vault_restart_reports)`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows outlived their vault: %v", n, err)
+	}
+}

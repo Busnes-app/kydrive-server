@@ -161,6 +161,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	deviceLogoutIndexSchema,
 	// The witnessed feed log (vault_feed.go); fillVaultFeedLinks fills existing rows.
 	vaultFeedLinkSchema(sqlite),
+	// Operator restore notices and the restart report outbox (vault_notice.go).
+	vaultNoticeSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
