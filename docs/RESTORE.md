@@ -63,20 +63,29 @@ drill are as above.
 Its blobs are not copied through Restic. They stay in the cell's bucket, under each org's
 `cells/<home>/orgs/<org>/blobs/` prefix, and the capsule's `data/drive-bulk.json` (version 3)
 pins the S3 version of every blob the database references. The deposit refuses a bucket
-without versioning, and a referenced blob that has no current version or the wrong size.
+without versioning (it probes with one object under `<app>/versioning-probe/`, since the hosted
+key may not read the bucket's versioning setting), and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
 An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 35
 days later. The purge also destroys the org key, and the next poll that reports the org
 deleted purges a restored copy again.
 
 Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
-`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database, then removes the delete
-markers above each pinned version so it is current again. On a hosted cell the app key may
-not delete a marker (`s3:DeleteObjectVersion`), nor read the bucket's versioning setting, so
-`bulk-restore` and a pinned deposit fail there until the restore rework lands. It refuses a pinned version that is
-gone, or a name that holds another version, and that blob is left as it was. The drill checks
-only that every pinned version exists at its size: it never writes to the bucket and does not
-decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
+`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database. It never writes a
+name the drive already uses. For each blob it decrypts the pinned version under the org key
+in the opened database and seals it again under a fresh name; a sealed blob opens only under
+the name it was written for. It checks the plaintext's digest and size against the manifest.
+Then, in one transaction, it repoints the opened database from the old name to the new one,
+but only if the database still references the old name as often as before the copy.
+Otherwise it hides the new object and reports the blob as skipped; the command fails, listing
+the skipped blobs. Whatever happened to an old name meanwhile (a new write, a delete) is left
+alone. It needs only `s3:GetObjectVersion`, `s3:PutObject` and `s3:DeleteObject`, so it works
+with the hosted key. `data/drive-bulk-restore.json` in the opened directory records each
+finished blob, so a rerun after a failure skips it. Run it before `migrate-postgres` imports
+the opened database below. An interrupted run can leave an unreferenced new object, which the
+orphan sweep removes. It refuses a pinned version that is gone. The drill writes nothing. It
+checks that every pinned version exists at its size, then reads the smallest one back whole
+and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
 `migrate-postgres` (DEPLOYMENT.md, "Moving to PostgreSQL"), run from the opened directory's
 settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`. It creates the

@@ -2,15 +2,20 @@ package backup
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
@@ -127,9 +132,23 @@ func readManifest(openedDir string) (BulkManifest, error) {
 	return m, err
 }
 
-// RestorePinned makes every blob a verified capsule pins current again in the bucket. With
-// check it only confirms each pinned version is there at its size, and changes nothing: a
-// drill must never write to the live bucket. Blobs are not decrypted here.
+// RestorePinned brings back every blob a verified capsule pins. With check (a drill) it writes
+// nothing: it confirms each pinned version is there at its size and reads the smallest one
+// back whole. Without check (bulk-restore) it never writes a name the drive already uses, so
+// it cannot replace, revive or hide anything a live writer did meanwhile. For each pinned blob
+// it:
+//   - decrypts the pinned version under the org key the capsule's database holds, and seals the
+//     plaintext again under a fresh blob name (a sealed blob opens only under the name it was
+//     written for);
+//   - checks the plaintext's digest and size against the manifest;
+//   - in one transaction, repoints every reference in the opened capsule's database from the
+//     old name to the new one, only if that database still references the old name exactly as
+//     often as it did before the copy (compare and swap); otherwise it keeps the database as it
+//     is, hides the new object, and reports the blob as skipped.
+//
+// The opened database is then what migrate-postgres imports (RESTORE.md). A journal beside it
+// (restoreJournalPath) records each finished blob, so a rerun skips it. A failure leaves at most
+// an unreferenced new object, which the orphan sweep removes.
 func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, check bool) error {
 	m, err := readManifest(openedDir)
 	if err != nil {
@@ -137,6 +156,10 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	}
 	if m.Version != pinnedManifest || m.Snapshot != "" || m.Root != "" || len(m.Files) == 0 {
 		return errors.New("invalid bulk manifest")
+	}
+	journal, err := readRestoreJournal(openedDir)
+	if err != nil {
+		return err
 	}
 	dbBytes, err := os.ReadFile(filepath.Join(openedDir, dbPath))
 	if err != nil {
@@ -146,15 +169,29 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	if err != nil {
 		return err
 	}
-	if len(refs) != len(m.Files) {
-		return errors.New("bulk manifest differs from database")
+	// The database must still match the manifest, read through the journal: a blob a previous
+	// run restored is referenced under its new name.
+	restored := map[string]string{} // new name to old
+	for old, nu := range journal {
+		restored[nu] = old
 	}
-	for i, f := range m.Files {
+	want := map[string]BulkFile{}
+	for _, f := range m.Files {
 		if f.Version == "" {
 			return errors.New("invalid bulk file reference")
 		}
-		refs[i].Version = f.Version
-		if f != refs[i] {
+		want[f.Blob] = f
+	}
+	if len(refs) != len(m.Files) {
+		return errors.New("bulk manifest differs from database")
+	}
+	for _, r := range refs {
+		if old, ok := restored[r.Blob]; ok {
+			r.Blob = old
+		}
+		f, ok := want[r.Blob]
+		r.Version = f.Version
+		if !ok || f != r {
 			return errors.New("bulk manifest differs from database")
 		}
 	}
@@ -165,14 +202,155 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 		return err
 	}
 	for _, f := range m.Files {
-		if check {
-			err = bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f))
-		} else {
-			err = bucket.RestorePin(ctx, prefixes[f.Org], pinOf(f))
-		}
-		if err != nil {
+		if err := bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f)); err != nil {
 			return err
 		}
 	}
+	if check {
+		// The drill proves one blob, the smallest, restorable without writing: it reads the
+		// whole pinned version back (Bucket.ReadPin). Only bulk-restore writes.
+		smallest := slices.MinFunc(m.Files, func(a, b BulkFile) int { return cmp.Compare(a.Size, b.Size) })
+		return bucket.ReadPin(ctx, prefixes[smallest.Org], pinOf(smallest))
+	}
+	keyHex, err := os.ReadFile(filepath.Join(openedDir, encryptionKeyPath))
+	if err != nil {
+		return err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(string(keyHex)))
+	if err != nil || len(key) != 32 {
+		return errors.New("bulk restore: the capsule's encryption key is invalid")
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(openedDir, dbPath)}).String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var skipped []string
+	for _, f := range m.Files {
+		if _, done := journal[f.Blob]; done {
+			continue
+		}
+		nu, err := resealPin(ctx, db, bucket, key, prefixes[f.Org], f)
+		if errors.Is(err, errReferenceChanged) {
+			skipped = append(skipped, f.Blob)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("bulk restore %s: %w", f.Blob, err)
+		}
+		journal[f.Blob] = nu
+		if err := writeRestoreJournal(openedDir, journal); err != nil {
+			return err
+		}
+	}
+	if len(skipped) > 0 {
+		return fmt.Errorf("bulk restore: %d blobs skipped, their database references changed: %s", len(skipped), strings.Join(skipped, " "))
+	}
 	return nil
+}
+
+// errReferenceChanged skips a blob whose references in the opened database changed while it
+// was copied.
+var errReferenceChanged = errors.New("database references changed")
+
+// pinnedRefs are the opened database's references to a pinned blob, by table and column.
+var pinnedRefs = [][2]string{{"drive_versions", "blob"}, {"drive_vault_versions", "blob"}, {"drive_vault_editor_blobs", "checkpoint_object"}}
+
+func countRefs(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, blob string) (int64, error) {
+	var total int64
+	for _, r := range pinnedRefs {
+		var n int64
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+r[0]+` WHERE `+r[1]+`=?`, blob).Scan(&n); err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// resealPin copies f's pinned version to a fresh name, sealed again under its org key, and
+// repoints the opened database to it. It returns the new name.
+func resealPin(ctx context.Context, db *sql.DB, bucket *objects.Bucket, deploymentKey []byte, prefix string, f BulkFile) (string, error) {
+	before, err := countRefs(ctx, db, f.Blob)
+	if err != nil {
+		return "", err
+	}
+	if before == 0 {
+		return "", errReferenceChanged
+	}
+	keys, err := drive.OrgKeysIn(ctx, db, deploymentKey, f.Org)
+	if err != nil {
+		return "", err
+	}
+	src, err := drive.OpenBlob(bucket.PinStore(prefix, map[string]string{f.Blob: f.Version}), f.Blob, keys, true, f.Size)
+	if err != nil {
+		return "", err
+	}
+	dst := bucket.Store(prefix)
+	v, err := drive.WriteBlobContext(ctx, dst, keys, src, max(f.Size, 1))
+	src.Close()
+	if err != nil {
+		return "", err
+	}
+	hide := func() { _ = dst.Remove(context.WithoutCancel(ctx), v.Blob) } // unreferenced: never current for long
+	if v.Digest != f.Digest || v.Size != f.Size {
+		hide()
+		return "", errors.New("restored content differs from the manifest")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		hide()
+		return "", err
+	}
+	defer tx.Rollback()
+	now, err := countRefs(ctx, tx, f.Blob)
+	if err == nil && now != before {
+		err = errReferenceChanged
+	}
+	for _, r := range pinnedRefs {
+		if err != nil {
+			break
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE `+r[0]+` SET `+r[1]+`=? WHERE `+r[1]+`=?`, v.Blob, f.Blob)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		hide()
+		return "", err
+	}
+	return v.Blob, nil
+}
+
+// restoreJournalPath records, in the opened directory, each blob bulk-restore finished: its
+// old name and the new one the database now references.
+const restoreJournalPath = "data/drive-bulk-restore.json"
+
+func readRestoreJournal(openedDir string) (map[string]string, error) {
+	j := map[string]string{}
+	raw, err := os.ReadFile(filepath.Join(openedDir, restoreJournalPath))
+	if errors.Is(err, fs.ErrNotExist) {
+		return j, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return j, json.Unmarshal(raw, &j)
+}
+
+func writeRestoreJournal(openedDir string, j map[string]string) error {
+	raw, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(openedDir, restoreJournalPath)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

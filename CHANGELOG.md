@@ -10,6 +10,9 @@ Interface and behaviour changes, newest first.
   - New `GET /api/drive/erasure-status?org=` or `?subject=` (platform staff) reports `done` and `storage_erasure_due_at`, a lifecycle estimate.
   - A member erasure records its blobs and is dated only once each is confirmed hidden after the write fence, and an orphan sweep has covered the fence.
   - Blob writes now refuse (408) once their request is more than 2 hours old, and an S3 publish is cut off after 30 minutes.
+  - `bulk-restore` no longer removes delete markers or writes a name the drive uses. It seals each pinned version again under a fresh name and repoints the opened database, skipping and reporting a blob whose references changed. It uses no conditional write.
+  - The restore drill now reads one pinned blob back whole. It still writes nothing.
+  - The deposit's versioning check now probes with one object, because the hosted key may not read the bucket's versioning setting.
   - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `erased_at` to `drive_erasures`, and the table `drive_erasure_blobs`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree

@@ -230,12 +230,13 @@ const readAhead = 4 << 20
 // context; Close cancels a read still in flight. It keeps the last two windows, so the
 // sealed reader's check of the final chunk does not evict the start it streams next.
 type s3Object struct {
-	st     s3Store
-	key    string
-	etag   string
-	size   int64
-	ctx    context.Context
-	cancel context.CancelFunc
+	st      s3Store
+	key     string
+	version string // a pinned version (PinStore); "" reads the current one
+	etag    string
+	size    int64
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	mu        sync.Mutex
 	off, poff int64
@@ -245,16 +246,23 @@ type s3Object struct {
 func (o *s3Object) Size() int64  { return o.size }
 func (o *s3Object) Close() error { o.cancel(); return nil }
 
+func (o *s3Object) versionID() *string {
+	if o.version == "" {
+		return nil
+	}
+	return aws.String(o.version)
+}
+
 // first fetches the first window. Its response carries the size and the ETag later windows
 // are pinned to, so no HEAD precedes it.
 func (o *s3Object) first() error {
 	out, err := o.st.b.c.GetObject(o.ctx, &s3.GetObjectInput{
-		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), Range: aws.String(fmt.Sprintf("bytes=0-%d", readAhead-1)),
+		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), Range: aws.String(fmt.Sprintf("bytes=0-%d", readAhead-1)), VersionId: o.versionID(),
 	})
 	var ae smithy.APIError
 	if errors.As(err, &ae) && ae.ErrorCode() == "InvalidRange" {
 		// Only an empty object has no byte 0.
-		h, err := o.st.b.c.HeadObject(o.ctx, &s3.HeadObjectInput{Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key)})
+		h, err := o.st.b.c.HeadObject(o.ctx, &s3.HeadObjectInput{Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), VersionId: o.versionID()})
 		if err != nil {
 			return err
 		}
@@ -327,7 +335,7 @@ func (o *s3Object) fill(off, want int64) error {
 	end := min(off+max(want, readAhead), o.size) - 1
 	out, err := o.st.b.c.GetObject(o.ctx, &s3.GetObjectInput{
 		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key),
-		Range: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)), IfMatch: aws.String(o.etag),
+		Range: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)), IfMatch: aws.String(o.etag), VersionId: o.versionID(),
 	})
 	if err != nil {
 		return wrap("read", o.key, err)
