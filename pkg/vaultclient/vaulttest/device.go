@@ -100,7 +100,7 @@ type Reference struct {
 	cfg     Config
 	storage Storage
 	// Mutations for the suite's own sensitivity test: each drops one check.
-	skipCancelled, skipRecord, skipPin, skipPublish, skipAck bool
+	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -510,6 +510,9 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 				outcome, err = o.session.SettleIntent(o.tree, intent, answer, &o.cancelled)
 			}
 		}
+		if errors.Is(err, vaultclient.ErrFeedCancelledSaved) && r.skipCancelRecheck {
+			err = nil
+		}
 		if err != nil {
 			res.Code = Code(err)
 		}
@@ -527,6 +530,19 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 			res.Intents[intent.ID] = IntentCancelled
 		default:
 			res.Intents[intent.ID] = IntentKeep
+		}
+	}
+	// A cancellation recorded just now may name entries this very feed holds (SettleIntent
+	// reports it as ErrFeedCancelledSaved); nothing from it is shown or published. Check the feed
+	// against the updated list once more as well.
+	if res.Code == CancelledSaved {
+		return Result{Code: CancelledSaved}, nil
+	}
+	if !r.skipCancelRecheck && !r.skipCancelled {
+		if _, refusal, err := r.checkFeed(o, t); err != nil {
+			return Result{}, err
+		} else if refusal != nil {
+			return refused(refusal)
 		}
 	}
 	remaining := func() bool {

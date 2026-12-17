@@ -647,6 +647,10 @@ func (g *generator) intents() error {
 			// Other writes on B still open.
 			{Action: ActionOpen, Served: served(g.legit, ""), Want: g.shows(afterCancel, legit).with(func(w *Want) { w.Appends = 1 })},
 		}})
+	// The cancel answer arrives while the served feed already holds the write after another
+	// entry, so H is not its head: the write is recorded as cancelled, and this feed is refused.
+	g.add(Scenario{Name: "intent/cancelled-write-in-the-same-feed", Spec: "§4.4 a cancelled entry record at any position is never shown, in the open that cancels it",
+		Stored: held, Steps: g.open(served(g.moved, vaultclient.CancelCancelled), refusal(CancelledSaved, &b).with(func(w *Want) { w.Stored = &afterCancel }))})
 	g.add(Scenario{Name: "intent/committed-before-cancel", Spec: "§10 TestVaultWriteIntentDelayedCommit (b): H is published before the intent is deleted",
 		Stored: held, Steps: g.open(served(g.full, vaultclient.CancelCommitted), published)})
 	g.add(Scenario{Name: "intent/committed-not-yet-served", Spec: "§4.4 a committed answer with a feed still at B keeps the intent",

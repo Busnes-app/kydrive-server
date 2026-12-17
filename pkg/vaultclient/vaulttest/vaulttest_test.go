@@ -74,7 +74,7 @@ func TestScenarioCoverage(t *testing.T) {
 		"restore/valid-notice", "restore/notice-reused-after-its-restart", "restore/notice-with-another-lost", "restore/notice-expired",
 		"caps/64-epochs-ahead", "caps/65-epochs-ahead", "caps/lifetime-epoch-255", "caps/lifetime-epoch-256",
 		"intent/delayed-commit", "intent/committed-before-cancel", "intent/expired-not-held", "intent/crash-before-save",
-		"intent/crash-after-commit", "intent/crash-after-publish", "intent/own-write-not-yet-recorded", "intent/id-format",
+		"intent/crash-after-commit", "intent/crash-after-publish", "intent/cancelled-write-in-the-same-feed", "intent/own-write-not-yet-recorded", "intent/id-format",
 		"cancelled/kept-for-the-vault-lifetime", "cancelled/record-at-another-position", "cancelled/257th-keeps-the-vault-held",
 		"cancelled/damaged-zero-bytes",
 	} {
@@ -143,11 +143,12 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		device  func(Config) Device
 		mustHit string
 	}{
-		"cancelled list":  {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
-		"seen record":     {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
-		"local pin":       {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
-		"publish":         {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
-		"acknowledgement": {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"cancelled list":                {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
+		"seen record":                   {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
+		"local pin":                     {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
+		"publish":                       {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
+		"cancellation in the same open": {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
+		"acknowledgement":               {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
 		"restart signature": {wrap(mutant{restore: func(r Result) Result {
 			if r.Restart != nil {
 				r.Restart.Signature = slices.Clone(r.Restart.Signature)

@@ -72,7 +72,10 @@ and the WebAssembly adapter.
   list closes the vault (`ErrCancelledDamaged`): `DecodeCancelled` takes the
   recorded count the device stores with the pins (`Cancelled.Recorded`), so a zero-byte, absent
   or shortened list after a cancellation is damaged; only a device that never cancelled may have
-  no list. `DecodeIntent` reads an intent stored under its own key; anything else is
+  no list. A cancel answer for a write whose entries the settled feed already holds at another
+  position still records the write, and returns `ErrFeedCancelledSaved` with the tree
+  unconfirmed: store the list, delete the intent, show nothing. `DecodeIntent` reads an intent
+  stored under its own key (at most `MaxIntentBytes`, checked before parsing); anything else is
   `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
   a restart only covers (the acknowledgement check, §5.2).
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding

@@ -11,7 +11,9 @@ Interface and behaviour changes, newest first.
   notices with signed restarts, epoch caps, the write-intent lifecycle and the cancelled list.
   Clients plug in their storage and request layer; `pkg/vaultclient` passes through an
   in-memory adapter. `cmd/vault-conformance` exports the fixtures as JSON.
-  `pkg/vaultclient` adds `Tree.Holds`, `DecodeIntent`, `WriteIntent.Encode` and the sentinel errors
+  `SettleIntent` now refuses a feed that already holds a write it is recording as cancelled
+  (`ErrFeedCancelledSaved`). `pkg/vaultclient` adds `Tree.Holds`, `DecodeIntent` (bounded by
+  `MaxIntentBytes`), `WriteIntent.Encode` and the sentinel errors
   `ErrIntentDamaged`, `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`
   (same messages as before); `internal/vault` exports `SignCheckpoint`.
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
