@@ -344,7 +344,15 @@ func TestFeedEpochLifetimeCap(t *testing.T) {
 		}
 		head = must(v.ed.FeedHead(tree))
 	}
-	if _, err := v.verify(withEntry(entries, restart(head, 256))); err == nil {
+	// Epoch 256 is the next epoch and acknowledges a loss (Lost past From), so the lifetime cap
+	// is the only reason to refuse it.
+	doc := must(v.mgr.currentDocument(v.records[0].Vault, true))
+	lost := vault.Head{Log: head.Log, Sequence: head.Sequence + 1, Hash: vault.Digest([]byte("lost"))}
+	past := must(vault.FeedRestart{Document: doc, From: head, Lost: lost, Epoch: 256, Notice: vault.NoNotice}.Sign(v.mgr.signing))
+	if !past.Restarts(255) || !past.Valid() {
+		t.Fatal("fixture: the epoch-256 restart must be valid apart from the cap")
+	}
+	if _, err := v.verify(withEntry(entries, vault.FeedEntry{Restart: &past})); err == nil {
 		t.Fatal("restart to epoch 256 accepted")
 	}
 }
