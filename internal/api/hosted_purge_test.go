@@ -63,8 +63,8 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}}); err != nil {
 		t.Fatal(err)
 	}
-	var denied *s3test.Denied
-	cfg.Endpoint, denied = s3test.DenyVersionDeletes(t, endpoint)
+	proxy := s3test.HostedPolicy(t, endpoint, cfg.Bucket, cfg.Prefix)
+	cfg.Endpoint = proxy.URL
 
 	m := setupEmptyMultiServer(t, cell)
 	m.cfg.ObjectStorage = cfg
@@ -129,8 +129,8 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 	purgedAt := time.Now()
 	api.PurgeLifecycleForTest(m.srv, ctx)
 
-	if denied.Count() != 0 {
-		t.Fatal("the purge asked for a version delete")
+	if proxy.Denied() != 0 {
+		t.Fatal("the purge made a request the hosted policy denies")
 	}
 	count := func(q string) int { return m.count(t, q, org) }
 	if count(`SELECT COUNT(*) FROM drive_orgs WHERE id=? AND purged=1 AND storage_erasure_due IS NOT NULL`) != 1 ||

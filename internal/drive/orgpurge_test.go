@@ -384,3 +384,37 @@ func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
 		t.Fatal("the retry purged rows again")
 	}
 }
+
+// A member erasure has no storage date until its objects are hidden: not at commit, only once
+// the removal that covers them succeeds, and only for erasures that removal covers.
+func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
+	t.Parallel()
+	o, _, _, _, _ := eraseFixture(t)
+	clock := time.Unix(1_800_000_000, 0)
+	o.d.SetClock(func() time.Time { return clock })
+	o.d.SetOrgPurger(func(context.Context, string) error { return nil }, 35*24*time.Hour)
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1"); err != nil || !st.Done || st.StorageDue != nil {
+		t.Fatalf("a storage date before any removal: %+v %v", st, err)
+	}
+	// A removal covering only later erasures (a failed removal's pass, then a sweep whose
+	// grace does not reach it) dates nothing.
+	noErr(t, "later pass", o.d.ErasureStorageHidden(o.ctx, clock.Add(time.Second), clock.Add(time.Hour)))
+	noErr(t, "short sweep", o.d.ErasureStorageHidden(o.ctx, time.Time{}, clock))
+	if st, _ := o.d.MemberErasureStatus(o.ctx, "sub-a1"); st.StorageDue != nil {
+		t.Fatal("dated by a removal that did not cover it")
+	}
+	clock = clock.Add(2 * time.Hour)
+	noErr(t, "covering sweep", o.d.ErasureStorageHidden(o.ctx, time.Time{}, clock.Add(-time.Hour)))
+	want := clock.Add(35 * 24 * time.Hour)
+	if st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1"); err != nil || st.StorageDue == nil || !st.StorageDue.Equal(want) {
+		t.Fatalf("after the hide: %+v %v, want %s", st, err, want)
+	}
+	// A later hide never moves the date.
+	clock = clock.Add(time.Hour)
+	noErr(t, "again", o.d.ErasureStorageHidden(o.ctx, time.Time{}, clock))
+	if st, _ := o.d.MemberErasureStatus(o.ctx, "sub-a1"); !st.StorageDue.Equal(want) {
+		t.Fatal("a later hide moved the date")
+	}
+}

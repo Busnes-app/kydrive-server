@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,8 +77,8 @@ func TestS3PurgeErasesVersionsAndDeleteMarkers(t *testing.T) {
 }
 
 // hostedPair is a fresh versioned bucket reached two ways: root, with every right, and
-// hosted, through a proxy that enforces the hosted app key's policy (no version deletes).
-func hostedPair(t *testing.T) (root, hosted *Bucket, denied *s3test.Denied) {
+// hosted, through a proxy that enforces the hosted app key's policy (s3test.HostedPolicy).
+func hostedPair(t *testing.T) (root, hosted *Bucket, proxy *s3test.Proxy) {
 	t.Helper()
 	if os.Getenv("KY_TEST_S3_ENDPOINT") == "" {
 		t.Skip("requires KY_TEST_S3_*")
@@ -91,8 +93,10 @@ func hostedPair(t *testing.T) (root, hosted *Bucket, denied *s3test.Denied) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := root.PurgePrefix(ctx, "cells/"); err != nil {
-			t.Error(err)
+		for _, prefix := range []string{"cells/", "versioning-probe/"} {
+			if err := root.PurgePrefix(ctx, prefix); err != nil {
+				t.Error(err)
+			}
 		}
 		if _, err := root.c.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(cfg.Bucket)}); err != nil {
 			t.Error(err)
@@ -101,11 +105,59 @@ func hostedPair(t *testing.T) (root, hosted *Bucket, denied *s3test.Denied) {
 	if _, err := root.c.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: aws.String(cfg.Bucket), VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}}); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Endpoint, denied = s3test.DenyVersionDeletes(t, cfg.Endpoint)
+	proxy = s3test.HostedPolicy(t, cfg.Endpoint, cfg.Bucket, cfg.Prefix)
+	cfg.Endpoint = proxy.URL
 	if hosted, err = NewBucket(cfg, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	return root, hosted, denied
+	return root, hosted, proxy
+}
+
+// publishForTest writes body under name in st.
+func publishForTest(t *testing.T, st Store, name, body string) {
+	t.Helper()
+	w, err := st.Create(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(body))
+	if err := w.Publish(name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pinned publishes "blob" under prefix and pins it, as a backup does.
+func pinned(t *testing.T, hosted *Bucket, prefix string) Pin {
+	t.Helper()
+	publishForTest(t, hosted.Store(prefix), "blob", "pinned bytes")
+	var pin Pin
+	if err := hosted.Pins(context.Background(), prefix, func(p Pin) error { pin = p; return nil }); err != nil || pin.Version == "" {
+		t.Fatal("pin:", pin, err)
+	}
+	return pin
+}
+
+// pinnedDeleted is pinned, then deletes the blob, as a blob deleted after a backup.
+func pinnedDeleted(t *testing.T, hosted *Bucket, prefix string) Pin {
+	t.Helper()
+	pin := pinned(t, hosted, prefix)
+	if err := hosted.Store(prefix).Remove(context.Background(), "blob"); err != nil {
+		t.Fatal(err)
+	}
+	return pin
+}
+
+func eachCopyPath(t *testing.T, fn func(t *testing.T)) {
+	for _, multipart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "copy", true: "multipart"}[multipart], func(t *testing.T) {
+			if multipart {
+				old := copyLimit
+				copyLimit = 0
+				t.Cleanup(func() { copyLimit = old })
+			}
+			fn(t)
+		})
+	}
 }
 
 func (b *Bucket) versionsForTest(t *testing.T, prefix string) (versions, markers int) {
@@ -132,7 +184,7 @@ func readForTest(t *testing.T, st Store, name string) (string, error) {
 // Under the hosted policy an org's objects are hidden with markers, never erased by version:
 // the versions stay for the bucket lifecycle, and no request names a version to delete.
 func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
-	root, hosted, denied := hostedPair(t)
+	root, hosted, proxy := hostedPair(t)
 	ctx := context.Background()
 	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/"
 	for _, kind := range []string{"blobs/", "search/", "staging/session/"} {
@@ -145,14 +197,14 @@ func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := hosted.PurgePrefix(ctx, prefix); err == nil || denied.Count() == 0 {
+	if err := hosted.PurgePrefix(ctx, prefix); err == nil || proxy.Denied() == 0 {
 		t.Fatal("the proxy let a version delete through:", err)
 	}
-	before := denied.Count()
+	before := proxy.Denied()
 	if err := hosted.HidePrefix(ctx, prefix); err != nil {
 		t.Fatal("hide under the hosted policy:", err)
 	}
-	if denied.Count() != before {
+	if proxy.Denied() != before {
 		t.Fatal("hiding asked for a version delete")
 	}
 	var current int
@@ -174,42 +226,36 @@ func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
 // restores a copy to a scratch name and hides it, leaving the blob as it was. Above the
 // single-copy limit the copy goes in parts.
 func TestS3RestorePinUnderHostedPolicy(t *testing.T) {
-	for _, multipart := range []bool{false, true} {
-		t.Run(map[bool]string{false: "copy", true: "multipart"}[multipart], func(t *testing.T) {
-			if multipart {
-				old := copyLimit
-				copyLimit = 0
-				t.Cleanup(func() { copyLimit = old })
-			}
-			root, hosted, denied := hostedPair(t)
+	eachCopyPath(t, func(t *testing.T) {
+		{
+			root, hosted, proxy := hostedPair(t)
 			ctx := context.Background()
 			org := "cells/e2e-1/orgs/" + uuid.NewString() + "/"
 			prefix, scratch := org+"blobs/", org+"restore-drill/"
 			st := hosted.Store(prefix)
-			w, err := st.Create(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w.Write([]byte("pinned bytes"))
-			if err := w.Publish("blob"); err != nil {
-				t.Fatal(err)
-			}
-			var pin Pin
-			if err := hosted.Pins(ctx, prefix, func(p Pin) error { pin = p; return nil }); err != nil || pin.Version == "" {
-				t.Fatal("pin:", pin, err)
-			}
-			if err := st.Remove(ctx, "blob"); err != nil {
-				t.Fatal(err)
-			}
+			pin := pinned(t, hosted, prefix)
 
 			if err := hosted.DrillPin(ctx, prefix, scratch, pin); err != nil {
 				t.Fatal("drill:", err)
 			}
-			if _, err := readForTest(t, st, "blob"); !errors.Is(err, fs.ErrNotExist) {
-				t.Fatal("a drill restored the blob itself:", err)
+			if got, err := readForTest(t, st, "blob"); err != nil || got != "pinned bytes" {
+				t.Fatal("a drill changed the blob:", got, err)
 			}
 			if _, err := readForTest(t, hosted.Store(scratch), "blob"); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatal("a drill left its copy current:", err)
+			}
+			if v, m := root.versionsForTest(t, scratch); v != 1 || m != 1 {
+				t.Fatalf("want one hidden drill copy, have %d versions and %d markers", v, m)
+			}
+			// Deleted after the backup: the drill never copies it; a restore brings it back.
+			if err := st.Remove(ctx, "blob"); err != nil {
+				t.Fatal(err)
+			}
+			if err := hosted.DrillPin(ctx, prefix, org+"restore-drill-2/", pin); !errors.Is(err, ErrPinNotCurrent) {
+				t.Fatal("drill of a deleted blob:", err)
+			}
+			if v, m := root.versionsForTest(t, org+"restore-drill-2/"); v+m != 0 {
+				t.Fatal("a drill copied a deleted blob")
 			}
 
 			if err := hosted.RestorePin(ctx, prefix, pin); err != nil {
@@ -226,17 +272,100 @@ func TestS3RestorePinUnderHostedPolicy(t *testing.T) {
 				t.Fatal("a rerun copied again")
 			}
 			// Another object under the name is never overwritten.
-			w, _ = st.Create(ctx)
-			w.Write([]byte("newer"))
-			if err := w.Publish("blob"); err != nil {
-				t.Fatal(err)
-			}
+			publishForTest(t, st, "blob", "newer")
 			if err := hosted.RestorePin(ctx, prefix, pin); !errors.Is(err, fs.ErrExist) {
 				t.Fatal("restore over a newer object:", err)
 			}
-			if denied.Count() != 0 {
-				t.Fatal("restore or drill asked for a version delete")
+			if proxy.Denied() != 0 {
+				t.Fatal("restore or drill made a request the hosted policy denies")
+			}
+		}
+	})
+}
+
+// A write that takes the name between the restore's check and its copy is never replaced: the
+// copy is create-only.
+func TestS3RestorePinNeverReplacesAConcurrentWrite(t *testing.T) {
+	eachCopyPath(t, func(t *testing.T) {
+		root, hosted, proxy := hostedPair(t)
+		ctx := context.Background()
+		prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
+		pin := pinnedDeleted(t, hosted, prefix)
+		var raced atomic.Bool
+		proxy.Before(func(r *http.Request) {
+			if r.Header.Get("X-Amz-Copy-Source") != "" && raced.CompareAndSwap(false, true) {
+				publishForTest(t, root.Store(prefix), "blob", "newer upload")
 			}
 		})
+		if err := hosted.RestorePin(ctx, prefix, pin); !errors.Is(err, fs.ErrExist) || !raced.Load() {
+			t.Fatalf("restore across a concurrent write: %v (raced %t)", err, raced.Load())
+		}
+		if got, err := readForTest(t, hosted.Store(prefix), "blob"); err != nil || got != "newer upload" {
+			t.Fatalf("the concurrent write was replaced: %q %v", got, err)
+		}
+	})
+}
+
+// A drill cancelled after the service committed its copy still hides the copy.
+func TestS3CancelledDrillHidesItsCopy(t *testing.T) {
+	eachCopyPath(t, func(t *testing.T) {
+		root, hosted, proxy := hostedPair(t)
+		org := "cells/e2e-1/orgs/" + uuid.NewString() + "/"
+		prefix, scratch := org+"blobs/", org+"restore-drill/"
+		pin := pinned(t, hosted, prefix)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		proxy.After(func(r *http.Request) {
+			// The copy (or its completion) is committed: cancel the drill before it hears so.
+			if strings.Contains(r.URL.Path, "/restore-drill/") && (r.Header.Get("X-Amz-Copy-Source") != "" && r.URL.Query().Get("uploadId") == "" || r.Method == http.MethodPost && r.URL.Query().Has("uploadId")) {
+				cancel()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
+		if err := hosted.DrillPin(ctx, prefix, scratch, pin); err == nil {
+			t.Fatal("a cancelled drill reported success")
+		}
+		var current int
+		if err := root.list(context.Background(), root.app+scratch, false, func(string, time.Time) error { current++; return nil }); err != nil || current != 0 {
+			t.Fatalf("a cancelled drill left %d copies current: %v", current, err)
+		}
+		if v, _ := root.versionsForTest(t, scratch); v != 1 {
+			t.Fatalf("want the committed copy behind a marker, have %d versions", v)
+		}
+	})
+}
+
+// The hosted key may not read the versioning setting; Versioned probes instead, and a bucket
+// that keeps no versions fails the probe. (A never-versioned bucket: SeaweedFS never removes
+// the null delete marker a probe leaves under suspended versioning.)
+func TestS3VersionedProbesUnderHostedPolicy(t *testing.T) {
+	root, hosted, proxy := hostedPair(t)
+	ctx := context.Background()
+	if err := hosted.Versioned(ctx); err != nil {
+		t.Fatal("versioned bucket:", err)
+	}
+	cfg := S3Config{Endpoint: os.Getenv("KY_TEST_S3_ENDPOINT"), Bucket: "drive-unversioned-" + uuid.NewString(), Region: "us-east-1", AccessKey: os.Getenv("KY_TEST_S3_ACCESS_KEY"), SecretKey: os.Getenv("KY_TEST_S3_SECRET_KEY"), PathStyle: true, Prefix: DefaultAppPrefix}
+	if _, err := root.c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(cfg.Bucket)}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := root.c.DeleteBucket(context.Background(), &s3.DeleteBucketInput{Bucket: aws.String(cfg.Bucket)}); err != nil {
+			t.Error(err)
+		}
+	})
+	plainProxy := s3test.HostedPolicy(t, cfg.Endpoint, cfg.Bucket, cfg.Prefix)
+	cfg.Endpoint = plainProxy.URL
+	plain, err := NewBucket(cfg, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.Versioned(ctx); !errors.Is(err, ErrNotVersioned) {
+		t.Fatal("unversioned bucket:", err)
+	}
+	if proxy.Denied()+plainProxy.Denied() != 0 {
+		t.Fatal("the probe made a request the hosted policy denies")
 	}
 }

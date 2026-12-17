@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -130,8 +132,9 @@ func readManifest(openedDir string) (BulkManifest, error) {
 
 // RestorePinned makes every blob a verified capsule pins current again in the bucket, by
 // copying each pinned version over its name. With check (a drill) it confirms each pinned
-// version is there at its size and restores one to a scratch name, which it hides again: a
-// drill never writes a name the drive uses. Blobs are not decrypted here.
+// version is there at its size and restores one still-current blob to a scratch name, which
+// it hides again: a drill never writes a name the drive uses, and never copies a deleted
+// blob. Blobs are not decrypted here.
 func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, check bool) error {
 	m, err := readManifest(openedDir)
 	if err != nil {
@@ -166,7 +169,6 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	if err != nil {
 		return err
 	}
-	smallest := m.Files[0]
 	for _, f := range m.Files {
 		if check {
 			err = bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f))
@@ -176,16 +178,21 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 		if err != nil {
 			return err
 		}
-		if f.Size < smallest.Size {
-			smallest = f
-		}
 	}
 	if !check {
 		return nil
 	}
-	// The drill restores one blob, the smallest, as a restore restores a blob deleted after
-	// the backup: copied from its pinned version to a fresh name beside the org's blobs, which
-	// it hides again.
-	scratch := strings.TrimSuffix(prefixes[smallest.Org], "blobs/") + "restore-drill/" + uuid.NewString() + "/"
-	return bucket.DrillPin(ctx, prefixes[smallest.Org], scratch, pinOf(smallest))
+	// The drill restores one blob, the smallest whose pinned version is still current, as a
+	// restore does: copied from its pinned version to a fresh name beside the org's blobs,
+	// then hidden. A blob deleted since the backup is never copied (DrillPin); with none
+	// current, the drill only checks.
+	files := slices.Clone(m.Files)
+	slices.SortStableFunc(files, func(a, b BulkFile) int { return cmp.Compare(a.Size, b.Size) })
+	for _, f := range files {
+		scratch := strings.TrimSuffix(prefixes[f.Org], "blobs/") + "restore-drill/" + uuid.NewString() + "/"
+		if err := bucket.DrillPin(ctx, prefixes[f.Org], scratch, pinOf(f)); !errors.Is(err, objects.ErrPinNotCurrent) {
+			return err
+		}
+	}
+	return nil
 }

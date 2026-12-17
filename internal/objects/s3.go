@@ -432,6 +432,8 @@ func wrap(op, key string, err error) error {
 		switch ae.ErrorCode() {
 		case "NotFound", "NoSuchKey", "NoSuchVersion":
 			return fmt.Errorf("s3 %s %s: %w", op, key, fs.ErrNotExist)
+		case "PreconditionFailed", "ConditionalRequestConflict": // a create-only write found the name taken
+			return fmt.Errorf("s3 %s %s: %w", op, key, fs.ErrExist)
 		}
 		return fmt.Errorf("s3 %s %s: %s", op, key, ae.ErrorCode())
 	}
@@ -506,6 +508,7 @@ func (b *Bucket) PurgePrefix(ctx context.Context, prefix string) error {
 		return fs.ErrInvalid
 	}
 	prefix = b.app + prefix
+	var last string // the first entry of the previous page: the same again means no progress
 	for {
 		page, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1000)})
 		if err != nil {
@@ -521,6 +524,11 @@ func (b *Bucket) PurgePrefix(ctx context.Context, prefix string) error {
 		if len(remove) == 0 {
 			return nil
 		}
+		first := aws.ToString(remove[0].Key) + "?" + aws.ToString(remove[0].VersionId)
+		if first == last {
+			return fmt.Errorf("s3 purge versions %s: %s survives deletion", prefix, first)
+		}
+		last = first
 		result, err := b.c.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(b.bucket), Delete: &types.Delete{Objects: remove, Quiet: aws.Bool(true)}})
 		if err != nil {
 			return wrap("purge versions", prefix, err)

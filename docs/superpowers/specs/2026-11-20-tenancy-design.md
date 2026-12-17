@@ -851,7 +851,9 @@ Object storage (amended 2026-12-16, #303). Before step 5's transaction, the purg
 current object under the org prefix with plain deletes (delete markers). The hosted app key
 may not delete versions, so the bucket lifecycle erases the hidden versions after 35 days.
 `drive_orgs.storage_erasure_due` records that date (Unix seconds) when the objects are hidden,
-and `drive_erasures.storage_erasure_due` records it for a member erasure. A storage failure
+and `drive_erasures.storage_erasure_due` records it for a member erasure once its blobs'
+removal succeeds. If that removal fails, it is recorded after the orphan sweep that removes
+them (`drive_erasures.erased_at`). A storage failure
 never holds back steps 5 and 6: the column stays NULL, and later passes retry the objects.
 Platform staff read both through `GET /api/drive/erasure-status`.
 

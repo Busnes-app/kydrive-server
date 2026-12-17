@@ -63,7 +63,8 @@ drill are as above.
 Its blobs are not copied through Restic. They stay in the cell's bucket, under each org's
 `cells/<home>/orgs/<org>/blobs/` prefix, and the capsule's `data/drive-bulk.json` (version 3)
 pins the S3 version of every blob the database references. The deposit refuses a bucket
-without versioning, and a referenced blob that has no current version or the wrong size.
+without versioning (it probes with one object under `<app>/versioning-probe/`, since the hosted
+key may not read the bucket's versioning setting), and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
 An org purge hides that org's blobs, and the lifecycle expires them 35 days later. The
 purge also destroys the org key, so a capsule from before the purge cannot bring the blobs
@@ -73,11 +74,14 @@ Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `K
 `KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database. It then copies each pinned
 version over its name (`CopyObject` from the version), so the pinned bytes are current again
 as a new version. That takes only `s3:GetObjectVersion` and `s3:PutObject`, so it works with
-the hosted key, which may not remove delete markers. A rerun finds the copy and writes
+the hosted key, which may not remove delete markers. The copy is create-only, so an upload
+that takes the name while the restore runs is kept and that blob is refused. A rerun finds the copy and writes
 nothing. It refuses a pinned version that is gone, or a name that holds another object, and
 leaves that blob as it was. The drill checks that every pinned version exists at its size.
-It then restores the smallest blob the same way to a scratch name,
-`cells/<home>/orgs/<org>/restore-drill/<random>/`, and hides that copy again. It never
+It then restores the smallest blob that is still current the same way to a scratch name,
+`cells/<home>/orgs/<org>/restore-drill/<random>/`, and hides that copy again, even when the
+drill is cancelled. It never copies a blob deleted since the backup, so an erased member's
+bytes get no new copy. It never
 writes a name the drive uses and does not decrypt blobs. The copy's bytes stay until the
 lifecycle expires them. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with

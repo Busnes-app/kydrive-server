@@ -147,12 +147,15 @@ func (s *Store) purgeOrgObjects(ctx context.Context, org string) (int64, error) 
 	return s.now().Add(s.retention).Unix(), nil
 }
 
-// storageDue is when (Unix seconds) objects a member erasure removes now leave storage.
-func (s *Store) storageDue() int64 {
-	if s.orgPurger == nil {
-		return s.now().Unix()
-	}
-	return s.now().Add(s.retention).Unix()
+// ErasureStorageHidden records, for each member erasure that committed in [from, before) and
+// has no storage date yet, that its objects were hidden now: they leave storage after the
+// bucket lifecycle (SetOrgPurger's retention). Call it only once a removal that covers them
+// succeeded: right after removing the blobs an EraseMembers pass returned (from = the pass's
+// start), or after an orphan sweep whose grace is older than before.
+func (s *Store) ErasureStorageHidden(ctx context.Context, from, before time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE storage_erasure_due IS NULL AND erased_at>=? AND erased_at<?`,
+		s.now().Add(s.retention).Unix(), from.UnixMilli(), before.UnixMilli())
+	return err
 }
 
 func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
@@ -402,8 +405,8 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org); err != nil {
 		return nil, err
 	}
-	// Its blobs are removed right after commit; hidden objects stay until the lifecycle.
-	if _, err := tx.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE subject=? AND org_id=?`, s.storageDue(), subject, org); err != nil {
+	// Its blobs are removed after commit; ErasureStorageHidden dates them once that succeeds.
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_erasures SET erased_at=?,storage_erasure_due=NULL WHERE subject=? AND org_id=?`, s.now().UnixMilli(), subject, org); err != nil {
 		return nil, err
 	}
 	blobs = append(blobs, vaultBlobs...)

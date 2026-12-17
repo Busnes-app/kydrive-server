@@ -201,10 +201,12 @@ UPDATE drive_devices SET revoked_at=unixepoch(),wipe=0 WHERE platform='vault-bro
 `
 
 // storageErasureSchema is drive schema 53: when a purged org's (drive_orgs) or an erased
-// member's (drive_erasures) objects leave storage, as Unix seconds; NULL while not yet known.
+// member's (drive_erasures) objects leave storage, as Unix seconds, NULL until they are
+// hidden; and when a member erasure committed (Unix milliseconds).
 const storageErasureSchema = `
 ALTER TABLE drive_orgs ADD COLUMN storage_erasure_due BIGINT;
 ALTER TABLE drive_erasures ADD COLUMN storage_erasure_due BIGINT;
+ALTER TABLE drive_erasures ADD COLUMN erased_at BIGINT;
 `
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),

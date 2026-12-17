@@ -207,7 +207,8 @@ bytes against the estimate during cell qualification.
 An org purge hides every current object under the org prefix with plain deletes, which leave
 delete markers. KyDrive never deletes an object version or a marker, so its key needs
 `s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
-hosted policy. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+hosted policy. It does not need `s3:GetBucketVersioning` either: the deposit checks versioning
+with a probe object. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
 the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
 Member erasure and file purges also use plain deletes.
 
