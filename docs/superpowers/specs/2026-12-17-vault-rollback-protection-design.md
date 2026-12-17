@@ -25,6 +25,17 @@ This document does not redesign that work. It maps the launch item to the built 
     of it, so no write can outlive the 30-day outcome retention.
   - A cancel of an unknown intent older than 30 days answers `expired`.
   - The wire contract is in §4.4. Test: `TestVaultWriteIntentSurvivesPrune`.
+- **17 Dec, second Security review clarification:** the device no longer depends on KyDrive
+  honouring its window.
+  - The device keeps its cancellation evidence for the **vault's lifetime**: the cancelled head
+    H and the digest of every entry record the cancelled write carried.
+  - It refuses any feed that contains one of those records, at any position.
+  - The list is capped at 256 records per vault per device. On overflow the vault closes and
+    the manager reseeds it.
+  - There is no device-side 24-hour check, because `intent_id` travels in a request header and
+    is not part of the signed entries.
+  - Tests: `TestVaultWriteIntentSurvivesPrune` (server) and `TestCancelledRecordsOutlivePrune`
+    (`pkg/vaultclient`, row 2).
 
 ## Changes since r4
 
@@ -269,17 +280,32 @@ intent:
   A later write carrying a cancelled `intent_id` is refused in its commit transaction. Repeating
   the call returns the same answer. Outcomes are kept 30 days (wire contract above).
   - On `committed H`: read the feed again and publish H as above.
-  - On `cancelled`, if the verified feed does not hold H: move H to the device's
-    `cancelled-heads` list, then delete the intent. The list may drop entries after 30 days,
-    because by then the write window guarantees KyDrive can no longer commit them.
+  - On `cancelled`, if the verified feed does not hold H: add the intent's evidence to the
+    device's **cancelled list**, then delete the intent. The evidence is H and the digests of
+    the entry records the write carried (`FeedEntry.Record`, which is position-independent).
   - On `expired`: treat it as unknown and decide from the verified feed. If the feed holds H,
     publish H as above. If not, the write window has long passed, so treat it as `cancelled`.
   - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
     §4.4.
 - Reconciliation never clears an intent merely because the feed's head is still B.
 
-**Late commit after a clear.** On every `CheckFeed`, a served feed that holds a head on the
-device's `cancelled-heads` list means KyDrive committed a cancelled write. Only a KyDrive
+**Cancelled list.**
+
+- It is stored with the pins: `kydrive-vault-cancelled:<user>:<vault>` in the browser, or the
+  same transaction as the pins for native clients.
+- It is written under the per-vault lock, before the intent is deleted.
+- It is kept for the **vault's lifetime** and never pruned. KyDrive's 30-day outcome retention
+  does not bound it, because a malicious KyDrive can ignore its own 24-hour window.
+- The cap is 256 cancelled records per vault per device; cancellations are rare.
+  - A cancellation that would exceed the cap is not recorded and the intent is kept, so the
+    vault stays held.
+  - The device shows "This workspace has too many cancelled changes on this device. Ask a
+    manager to move it to a new workspace" and the manager reseeds it (§5.3).
+- A damaged or unreadable list closes the vault, as damaged pins do.
+- A cleared profile loses the list; that is the same residual as a cleared intent (below).
+
+**Late commit after a clear.** On every `CheckFeed`, a served feed is refused if it holds a head
+on the cancelled list, or an entry whose record digest is on it, at any position. Only a KyDrive
 breaking its cancel contract can produce that.
 
 - The device refuses the vault: "A change this device cancelled was saved anyway. Tell your
@@ -490,7 +516,7 @@ app is in the second row (owner decision, 17 Dec; §11).
 | `internal/vault` | `FeedRestart` v2 domain and field; golden vectors |
 | `internal/drive` | `intent_id` on writes, the outcome table (committed or cancelled, kept 30 days) and the cancel route; check `Notice` on a restart; notice storage and route; the exact notice equality checks; the 256-epoch cap; the self-check job and metrics; restart reports to the fleet monitor's event log |
 | `cmd/vault-browser` (WebAssembly) | Bridge the new functions |
-| `web/` | Publish before display; the per-vault Web Lock and per-intent keys, reconciliation, the cancelled-heads list and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
+| `web/` | Publish before display; the per-vault Web Lock and per-intent keys, reconciliation, the lifetime cancelled list (H and record digests, cap 256) and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
 | `cmd/vault-witness` | None (a second instance) |
 | KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, per-device needed positions, and compaction only past every linked device's needed position, and the publisher key |
 | Ops (private) | The second witness host, the offline restore key, the notice tool, the drill, and alerts |
@@ -519,6 +545,10 @@ app is in the second row (owner decision, 17 Dec; §11).
   - `TestVaultWriteIntentSurvivesPrune` (`internal/api`): after the outcome is pruned, the
     delayed write is still refused by its ID's age; a cancel of an unknown intent older than
     30 days answers `expired` and records nothing; an ID more than 5 minutes ahead gets 400.
+  - `TestCancelledRecordsOutlivePrune` (`pkg/vaultclient`): a server that prunes the outcome
+    and then commits the cancelled write is refused, whether the records sit at the original
+    position or after other entries (a different H). The list survives a reload. The 257th
+    cancellation keeps the vault held, and a damaged list closes it.
   - The `web/src/vault/vault.test.tsx` cases cover a crash before the save, after the save,
     after the commit and after the publish; a damaged intent; Web Locks unavailable (the vault
     is read-only); and another device opening during each step.
