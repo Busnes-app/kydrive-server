@@ -72,8 +72,12 @@ deleted purges a restored copy again.
 
 Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
 `KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings, and `KY_RESTORE_LEDGER_DSN` naming the
-cell's live KyDrive PostgreSQL database (read only); it needs no local deployment. It refuses
-without that database: it is the erasure ledger. Before it writes anything, bulk-restore
+cell's live KyDrive PostgreSQL primary (read only; a standby is refused, since it can lag);
+it needs no local deployment. It refuses without that database, which is the erasure ledger,
+and refuses one that does not know every org of the capsule. It reads the ledger again
+before each copy and just before each repoint commits, so an erasure that lands while it runs
+is applied at once: nothing erased is written after that, and a copy already made for erased
+data is hidden before the command finishes. Before it writes anything, bulk-restore
 applies the ledger to the opened database, so a capsule taken before an erasure never brings
 the erased data back. An org the ledger reports deleted is marked deleted and none of its
 blobs is restored. Each member erased since the capsule is erased in the opened database as
@@ -92,7 +96,8 @@ alone. It needs only `s3:GetObjectVersion`, `s3:PutObject` and `s3:DeleteObject`
 with the hosted key. `data/drive-bulk-restore.json` in the opened directory records each
 finished blob, so a rerun after a failure skips it. Run it before `migrate-postgres` imports
 the opened database below. Every object it writes is recorded in the opened database before it
-is sent and cleared only once the service confirms it; a copy that failed, timed out or is not
+is sent and cleared only in the transaction that repoints the database to it, so even a crash
+between the write and the repoint leaves it recorded for the next run to hide; a copy that failed, timed out or is not
 wanted stays recorded, and the restore hides it and confirms it is no longer current before it
 reports success. If it cannot, the command fails: rerun it before importing. The records go
 with the import, and the cell rechecks them for 35 days. It refuses a pinned version that is gone. The drill writes nothing. It

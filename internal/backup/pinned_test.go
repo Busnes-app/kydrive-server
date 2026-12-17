@@ -136,13 +136,10 @@ func (f *pinnedFixture) publish(t *testing.T, content string) drive.Version {
 }
 
 // ledger reads the erasure ledger from the live database, as bulk-restore does.
-func (f *pinnedFixture) ledger(t *testing.T) *backup.Ledger {
+func (f *pinnedFixture) ledger(t *testing.T) backup.LedgerReader {
 	t.Helper()
-	l, err := backup.ReadLedger(context.Background(), testdb.Open(t, f.cfg.Database))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return l
+	live := testdb.Open(t, f.cfg.Database)
+	return func(ctx context.Context) (*backup.Ledger, error) { return backup.ReadLedger(ctx, live) }
 }
 
 func (f *pinnedFixture) read(t *testing.T, v drive.Version) (string, error) {

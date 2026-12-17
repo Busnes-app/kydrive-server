@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/google/uuid"
 )
 
 // restoreEnv is a pinned fixture with one deposited blob, the hosted proxy in front of the
@@ -27,10 +28,11 @@ type restoreEnv struct {
 	proxy   *s3test.Proxy
 	payload recoveryclient.Payload
 	blob    string
+	extra   []string
 	live    *sql.DB
 }
 
-func newRestoreEnv(t *testing.T, subject string) *restoreEnv {
+func newRestoreEnv(t *testing.T, subject string, extra ...string) *restoreEnv {
 	t.Helper()
 	f := newPinnedFixture(t)
 	e := &restoreEnv{pinnedFixture: f, live: testdb.Open(t, f.cfg.Database)}
@@ -38,6 +40,9 @@ func newRestoreEnv(t *testing.T, subject string) *restoreEnv {
 		e.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject=? WHERE id='u1'`, subject)
 	}
 	e.blob = f.publish(t, "the plan").Blob
+	for _, content := range extra {
+		e.extra = append(e.extra, f.publish(t, content).Blob)
+	}
 	e.hosted = f.cfg.ObjectStorage
 	e.proxy = s3test.HostedPolicy(t, e.hosted.Endpoint, e.hosted.Bucket, e.hosted.Prefix)
 	e.hosted.Endpoint = e.proxy.URL
@@ -232,5 +237,104 @@ func TestPinnedRestoreRepointIsExact(t *testing.T) {
 	e.proxy.After(nil)
 	if openedCount(t, opened, `SELECT COUNT(*) FROM drive_versions WHERE blob=?`, e.blob) != 1 || e.current(t) != 0 {
 		t.Fatalf("the replaced row was repointed or the copy stayed current (%d)", e.current(t))
+	}
+}
+
+// An erasure that lands while the restore runs is applied before anything more is written or
+// referenced: the copy in flight is not repointed and is hidden, and the member's other blob
+// is never written.
+func TestPinnedRestoreAppliesAnErasureMidRestore(t *testing.T) {
+	e := newRestoreEnv(t, "sub-u1", "the budget")
+	ctx := context.Background()
+	for _, b := range append([]string{e.blob}, e.extra...) {
+		if err := e.blobs.Remove(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var writes atomic.Int32
+	e.proxy.After(func(r *http.Request) {
+		if isNewBlobWrite(r) && writes.Add(1) == 1 {
+			// Erased on the live cell while the first copy is being written.
+			if _, err := e.live.Exec(`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-u1',?,1)`, e.org); err != nil {
+				t.Error(err)
+			}
+			if _, err := e.st.Drive().EraseMembers(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	opened := openCapsule(t, e.payload)
+	if err := e.restore(t, opened); err != nil {
+		t.Fatal("restore with an erasure mid-way:", err)
+	}
+	if writes.Load() != 1 || e.current(t) != 0 {
+		t.Fatalf("erased data was written or left current: %d writes, %d current", writes.Load(), e.current(t))
+	}
+	if openedCount(t, opened, `SELECT COUNT(*) FROM users WHERE id='u1'`) != 0 || openedCount(t, opened, `SELECT COUNT(*) FROM drive_unresolved_writes WHERE hidden<>0`) != 1 {
+		t.Fatal("the member survives in the opened database, or the in-flight copy is not recorded hidden")
+	}
+}
+
+// A restore that stops between a confirmed copy and its repoint (a crash) leaves the copy
+// recorded: the rerun hides it before it writes anything, then restores the blob again.
+func TestPinnedRestoreCrashBeforeRepoint(t *testing.T) {
+	e := newRestoreEnv(t, "")
+	ctx := context.Background()
+	if err := e.blobs.Remove(ctx, e.blob); err != nil {
+		t.Fatal(err)
+	}
+	backup.SetRepointHook(t, func() { panic("crash") })
+	opened := openCapsule(t, e.payload)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the restore did not stop at the hook")
+			}
+		}()
+		e.restore(t, opened)
+	}()
+	if e.current(t) != 1 || openedCount(t, opened, `SELECT COUNT(*) FROM drive_unresolved_writes WHERE hidden=0`) != 1 {
+		t.Fatal("the copy made before the crash is not current and recorded")
+	}
+	db, err := sql.Open("sqlite", "file:"+opened+"/data/ky_server.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crashed string
+	if err := db.QueryRow(`SELECT key FROM drive_unresolved_writes`).Scan(&crashed); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	backup.SetRepointHook(t, nil)
+	if err := e.restore(t, opened); err != nil {
+		t.Fatal("rerun after the crash:", err)
+	}
+	if _, err := e.raw.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(e.hosted.Bucket), Key: aws.String(objects.DefaultAppPrefix + "/" + crashed)}); err == nil {
+		t.Fatal("the copy made before the crash is still current")
+	}
+	if e.current(t) != 1 || openedCount(t, opened, `SELECT COUNT(*) FROM drive_versions WHERE blob=?`, e.blob) != 0 {
+		t.Fatal("the rerun did not restore the blob")
+	}
+}
+
+// The ledger must come from this cell's primary: a database that does not know the capsule's
+// orgs, or that is not PostgreSQL, is refused before anything is written.
+func TestPinnedRestoreRefusesAForeignLedger(t *testing.T) {
+	e := newRestoreEnv(t, "")
+	ctx := context.Background()
+	opened := openCapsule(t, e.payload)
+	foreign := func(context.Context) (*backup.Ledger, error) {
+		return &backup.Ledger{Orgs: []string{uuid.NewString()}}, nil
+	}
+	if err := backup.RestorePinned(ctx, opened, e.hosted.S3(), foreign, false); err == nil || !strings.Contains(err.Error(), "not this capsule's cell") {
+		t.Fatal("a ledger from another cell was accepted:", err)
+	}
+	lite, err := sql.Open("sqlite", "file:"+t.TempDir()+"/x.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lite.Close()
+	if _, err := backup.ReadLedger(ctx, lite); err == nil {
+		t.Fatal("a ledger from a database that cannot prove it is a primary was read")
 	}
 }

@@ -47,3 +47,9 @@ func SetDBPartBytes(t testing.TB, n int) {
 
 // SizeWarningFor is the capsule size warning for n bytes of members.
 func SizeWarningFor(n int64) string { return sizeWarning(n) }
+
+// SetRepointHook runs fn between each confirmed restore copy and its repoint.
+func SetRepointHook(t testing.TB, fn func()) {
+	repointHook = fn
+	t.Cleanup(func() { repointHook = nil })
+}
