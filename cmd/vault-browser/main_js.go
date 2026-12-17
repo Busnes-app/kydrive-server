@@ -477,7 +477,7 @@ func validAccount(a account) bool {
 }
 
 // signedHeaders mirrors internal/api devicesig.go: the headers a handler acts on, in signing order.
-var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
+var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "kydrive-vault-intent", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
 
 // headerDigest is the hex SHA-256 of "name:value\n" for each signed header sent, in order.
 func headerDigest(headers map[string]string) (string, error) {

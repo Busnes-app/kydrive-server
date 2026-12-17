@@ -182,8 +182,10 @@ func vaultFeedOpen(ctx context.Context, q queryer, org, id string) error {
 
 // appendVaultFeed adds one tree statement ("op"), version manifest ("version") or restart
 // ("restart") to the feed, linked after the feed log's head. The feed_sequence update orders
-// concurrent appends to one vault.
-func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string) error {
+// concurrent appends to one vault, and a write intent's cancellation with them: a write with
+// an intent extends only the intent's base head and records the head it produced
+// (vault_intents.go).
+func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, user, kind, body string, in VaultIntent, now time.Time) error {
 	var seq int64
 	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, org, id).Scan(&seq); err != nil {
 		return err
@@ -203,10 +205,15 @@ func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, kind, body string
 			return err
 		}
 	}
+	if err := checkVaultIntent(ctx, tx, org, id, in, head, now); err != nil {
+		return err
+	}
 	link, epoch := vault.FeedLink(log, epoch, head, e)
-	_, err = tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
-		org, id, seq, body, kind, epoch, link.Sequence, link.Previous)
-	return err
+	if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
+		org, id, seq, body, kind, epoch, link.Sequence, link.Previous); err != nil {
+		return err
+	}
+	return recordVaultIntent(ctx, tx, org, id, user, in, vault.Head{Log: vault.FeedLog(log, epoch), Sequence: link.Sequence, Hash: link.Hash()}, now)
 }
 
 // VaultFeedLinks returns, for a member, up to vault.MaxReceipts links of one epoch's feed log
@@ -298,7 +305,7 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err := s.chargeVault(ctx, tx, r.Org, r.Vault, user, vaultTransition, 1, int64(len(body))); err != nil {
 			return err
 		}
-		if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, "restart", string(body)); err != nil {
+		if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "restart", string(body), VaultIntent{}, clock()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=?`, r.Org, r.Vault); err != nil {

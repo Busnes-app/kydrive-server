@@ -300,7 +300,7 @@ func TestVaultUploadBoundToDevice(t *testing.T) {
 	}
 	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
 	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
-	if err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upother", device, u.ID, v.cp, v.cfg.Vault.Witness, time.Now); err != vault.ErrMissing {
+	if err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upother", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); err != vault.ErrMissing {
 		t.Fatalf("cross-org completion: %v", err)
 	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
@@ -834,7 +834,7 @@ func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
 	}
 	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
 	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
-	err := v.st.Drive().CompleteVaultUpload(t.Context(), timeoutStage{staging}, blobs, "usr_upmgr", device, u.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), timeoutStage{staging}, blobs, "usr_upmgr", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("staging timeout: %v", err)
 	}
@@ -866,7 +866,7 @@ func TestVaultCompletionJoinedCleanupDeadlinePreservesRefusal(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), `UPDATE drive_workspaces SET quota=? WHERE id=(SELECT workspace FROM drive_vaults)`, size-1); err != nil {
 		t.Fatal(err)
 	}
-	err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uQuota.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uQuota.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
 	if !errors.Is(err, drive.ErrQuota) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("quota + cleanup deadline = %v, want joined ErrQuota and DeadlineExceeded", err)
 	}
@@ -887,7 +887,7 @@ func TestVaultCompletionJoinedCleanupDeadlinePreservesRefusal(t *testing.T) {
 	}
 	uBad := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(good), int64(len(good))), 201)
 	v.chunk(v.mgrA, uBad.ID, 0, bad, int64(len(bad)), 204)
-	err = v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uBad.ID, v.cp, v.cfg.Vault.Witness, time.Now)
+	err = v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uBad.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
 	if !errors.Is(err, vault.ErrInvalid) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("invalid + cleanup deadline = %v, want joined vault.ErrInvalid and DeadlineExceeded", err)
 	}

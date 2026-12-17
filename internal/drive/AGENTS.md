@@ -224,6 +224,28 @@ Own drive schema and domain operations over the application's database and blob 
   feed head with `RestoredMS` no newer than `witness_restored`) clears it; `vaultFeedOpen` also
   runs first in the upload preflight and `ApplyVaultOp`; `VaultFeed` reports it with the
   membership mark (`VaultRestore`). `TestVaultFeedLinkFill`.
+- Schema 54 (`vault_intents.go`, rollback spec 2026-12-17 §4.4): `drive_vault_intents(org_id,
+  vault_id, intent_id, user_id, state committed|cancelled, head_log/head_sequence/head_hash, intent_ms)`,
+  one outcome per intent, cascaded with its vault. An intent ID is 32 hex: 12 of creation time in
+  Unix ms (`IntentTime`), 20 random. A `VaultIntent{ID, Base feed head}` on
+  `ApplyVaultOp`, `WriteVaultVersion` or `CompleteVaultUpload` reaches `appendVaultFeed`, which,
+  after its `feed_sequence` row lock, refuses a cancelled intent (`ErrIntentCancelled`, a
+  `vault.ErrConflict`), a settled one or a feed head other than `Base` (`ErrConflict`), and
+  records `committed` with the produced head in the same transaction. `vaultIntentOpen` refuses
+  a cancelled intent earlier too, before a write's idempotent-retry answer. `CancelVaultIntent`
+  (any member; only the account that settled it reads it back, else `ErrMissing`) takes the same
+  row lock, then answers the outcome or records `cancelled`, idempotently. A zero intent commits
+  as before. Without a recorded outcome, an ID older than `VaultIntentWriteWindow` (24 h) is
+  refused as cancelled and one dated over 5 min ahead is `vault.ErrInvalid`, at preflight and
+  under the lock. Retention runs from the ID's time (`intent_ms`), not the commit:
+  `PruneVaultIntents(now)` (from `RunRetention`) deletes outcomes whose ID time is more than
+  `VaultIntentRetention` (30 days) plus a 10-minute margin ago, and a cancel of an unknown
+  intent whose ID time is more than 30 days ago answers `IntentExpired` and records nothing. So
+  a committed row outlives every cancel that would call its ID young (a future-dated ID moves
+  both together), and a pruned tombstone's intent is long past the write window. Tests: `TestVaultWriteIntentSurvivesPrune`,
+  `TestVaultWriteIntentFutureIDAtTheRetentionBoundary`,
+  `TestVaultIntentsOnSchema54Upgrade`,
+  `TestPostgresVaultIntentsOnSchema54Upgrade`, `internal/api` `TestVaultWriteIntentDelayedCommit`.
 
 ## Verification
 - `go test -race ./internal/drive` covers concurrent saves, offboarding, quotas and atomic memberships; `schema_test.go` (migrations, legacy upgrade), `trash_test.go`, `move_test.go`, `purge_test.go` and `retention_test.go` cover the file-management contracts; `sealed_test.go` (round trip at chunk boundaries and 16 MiB, every seek offset and HTTP Range in both formats, tampering, truncation and reorder in both formats, ID binding, the KYB1 fixture from the last KYB1 release), `upgrade_test.go` (in-place rewrite, idempotence, a crash at every step, purge/copy races, damaged blobs, throttling) and `seal_legacy_test.go` (swap, crash rerun, purge/copy races) cover blob encryption; `credentials_test.go` covers the live-login check, credential revocation on password change and reset, the orphan sweep, the quota index and drive-wide trash retention; `changes_test.go` covers the change row of every mutator, rollback, seq order, pruning, current-state dedupe, 410 cursors and snapshot-then-changes completeness; `devices_test.go` (`TestDeviceLink`, `TestDeviceToken`) covers every redirect, code and token refusal, the 20-device cap, revocation with wipe, pruning and the device context's refusals; `peer_access_test.go` and `peer_test.go` cover the KyPost peer context's refusals and tickets (issue refusals, unknown, spent and expired tickets, chunks, exact size, name collisions, folder rename and recreation, quota at completion); `quota_race_test.go` covers concurrent uploads with room for one; `catalogue_test.go` reads either backend's catalogue and compares them; `changes_test.go` (`TestChangeRowsCommitInSeqOrder`, `TestTransactionsAreSerializable`) and `credential_race_test.go` (a password change committing mid-creation) cover the PostgreSQL ordering and isolation; every test runs on PostgreSQL too unless it calls `testdb.SQLiteOnly`; `names_test.go` covers the populated-database name migration (raw file and WAL hold no plaintext), conflicts on every name write, bytewise order, wrong and missing keys.
