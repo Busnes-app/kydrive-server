@@ -1,12 +1,17 @@
--- The KyDrive divergence self-check's four series for the fleet monitor's node collector
--- (ky-cells monitoring/node/collect.py), the same pattern as ky-cells monitoring/node/seats.sql.
+-- The KyDrive vault divergence self-check's four series for the fleet monitor's node collector.
+-- One script, kept byte-identical in kydrive-server (docs/fleet-monitor/kydrive-vault-selfcheck.sql)
+-- and ky-cells (monitoring/node/kydrive-vault-selfcheck.sql), the same pattern as ky-cells seats.sql.
 -- Run once as a superuser on the Patroni leader, connected to the cell's KyDrive database:
 --   psql -X -v ON_ERROR_STOP=1 -d <kydrive database> -f kydrive-vault-selfcheck.sql
 -- fleet_kydrive can call one function that returns the self-check's four series: the three counts
 -- of the last sweep that checked every vault, and when a sweep last completed (every fenced
--- vault's future epochs probed; 0 if never). It cannot read any table, and it has no password: only local peer auth
--- from the OS user fleet_kydrive, through a Patroni pg_hba line
--- `local <kydrive database> fleet_kydrive peer`.
+-- vault's future epochs probed; 0 if never). It cannot read any table. It has no password, so it
+-- logs in only through peer auth from the OS user fleet_kydrive, and only to this database. That
+-- needs these two Patroni pg_hba lines, in this order, above every broader rule:
+--   local <kydrive database> fleet_kydrive peer
+--   local all fleet_kydrive reject
+-- and no host line for it. PostgreSQL has no per-role CONNECT denial: other databases grant
+-- CONNECT to PUBLIC, so the reject line is what keeps the role out of them.
 -- Undo: DROP SCHEMA fleet_monitor CASCADE; DROP OWNED BY fleet_kydrive; DROP ROLE fleet_kydrive;
 BEGIN;
 

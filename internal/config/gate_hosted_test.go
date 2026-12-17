@@ -158,7 +158,7 @@ func TestHostedBuildInstallerIssuer(t *testing.T) {
 }
 
 // The hosted build with vault keys refuses to start without a pinned witness (rollback spec
-// §6.1): the URL alone, or neither, is refused; the URL with pins starts.
+// §6.1), in any KY_ENV: the URL alone, or neither, is refused; the URL with pins starts.
 func TestHostedVaultRequiresWitnessPins(t *testing.T) {
 	setMultiEnv(t, "https://id.krotri.app")
 	t.Setenv("KY_DATA_DIR", t.TempDir())
@@ -174,12 +174,18 @@ func TestHostedVaultRequiresWitnessPins(t *testing.T) {
 	}
 	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
 	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
-	for _, url := range []string{"", "https://witness.example.test"} {
-		t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
-		if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS") {
-			t.Fatalf("witness URL %q without pins: %v", url, err)
+	// KY_ENV never lifts it: development, the default, is refused the same way (council #314 r3).
+	for _, env := range []string{"production", "development", ""} {
+		t.Setenv("KY_ENV", env)
+		for _, url := range []string{"", "https://witness.example.test"} {
+			t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
+			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS") {
+				t.Fatalf("KY_ENV=%q, witness URL %q without pins: %v", env, url, err)
+			}
 		}
 	}
+	t.Setenv("KY_ENV", "production")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
 	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if cfg, err := LoadFromEnv(); err != nil || len(cfg.Vault.WitnessPins) != 1 {
 		t.Fatalf("pinned witness: %v", err)

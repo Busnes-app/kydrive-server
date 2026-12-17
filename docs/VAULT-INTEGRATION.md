@@ -51,7 +51,9 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   must survive certificate renewal: renew with the same key (for lego, `renew --reuse-key`), or
   add the next key's pin before rotating. Install
   `docs/fleet-monitor/kydrive-vault-selfcheck.sql` on the cell's KyDrive database for the fleet
-  monitor's collector. Alert on `[VAULT] ALERT self-check:` lines and on a completion time older
+  monitor's collector, with the two pg_hba lines its header names (the role's peer allow for
+  this database, then its reject for all others), and check on each DB node that the role
+  cannot log in to another database or over TCP. Alert on `[VAULT] ALERT self-check:` lines and on a completion time older
   than 30 minutes; a sweep that is incomplete (it did not probe every fenced vault's future
   epochs), times out, fails or cannot poll the witness never moves it. The
   check is advisory: the witness signs heads, not absence, so it cannot catch a witness that

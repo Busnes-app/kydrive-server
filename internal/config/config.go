@@ -589,8 +589,8 @@ func load(existing bool) (*Config, error) {
 	}
 	// Hosted: the server's own witness reads (the self-check, the notice tool) need pinned TLS
 	// 1.3 (rollback spec §6.1), so the hosted build with vault keys does not start without the
-	// witness URL and its pins. The e2e build and development (loopback HTTP) are exempt.
-	if hostedBuild && multi && env != "development" && cfg.Vault.Publisher != nil && cfg.Vault.Witness != nil && len(cfg.Vault.WitnessPins) == 0 {
+	// witness URL and its pins, whatever KY_ENV says. Only the non-hosted builds are exempt.
+	if hostedBuild && cfg.Vault.Publisher != nil && cfg.Vault.Witness != nil && len(cfg.Vault.WitnessPins) == 0 {
 		return nil, errors.New("a multi-tenant install with vault keys requires KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS")
 	}
 	if err := loadRestoreTrust(cfg, env == "development"); err != nil {

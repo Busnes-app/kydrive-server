@@ -19,7 +19,7 @@ Interface and behaviour changes, newest first.
   `[VAULT] ALERT self-check:` lines. Without `KYDRIVE_VAULT_WITNESS_URL` each pass records
   `not_checked` and alerts. New `KYDRIVE_VAULT_WITNESS_PINS` pins the witness TLS key for the
   server's own witness reads, which now require TLS 1.3; **the hosted build with vault keys
-  refuses to start without it**.
+  refuses to start without it, whatever `KY_ENV` says**.
 
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`

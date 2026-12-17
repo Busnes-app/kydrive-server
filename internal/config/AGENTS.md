@@ -65,8 +65,8 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
 - `KYDRIVE_VAULT_WITNESS_PINS` (needs the witness URL) lists base64 SHA-256 digests of the witness
   TLS leaf's SubjectPublicKeyInfo for the server's own witness reads (`vault.WitnessGetter`: the
   self-check and the notice tool; `TestVaultWitnessPins`). The hosted build (`kyhosted`) with
-  vault keys refuses to start without the URL and pins (`TestHostedVaultRequiresWitnessPins`);
-  the e2e build and development are exempt. Not in the replica fingerprint: only the elected
+  vault keys refuses to start without the URL and pins in any `KY_ENV`
+  (`TestHostedVaultRequiresWitnessPins`); only the non-hosted builds (release, e2e) are exempt. Not in the replica fingerprint: only the elected
   worker and the operator CLI read the witness, and pins roll per replica. Pin the witness's
   TLS key, which its certificate renewal must reuse (or list the next key before rotating).
 - `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (needs both vault keys, and both
