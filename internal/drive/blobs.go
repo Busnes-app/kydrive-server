@@ -16,15 +16,18 @@ import (
 	"github.com/google/uuid"
 )
 
-// MaxWriteAge is how long after its request began a blob may still be published. A request
-// older than that (an upload streaming for hours) gets ErrWriteTooLate instead, so every blob a
-// request writes lands within MaxWriteAge plus objects.PublishLimit of its start. Every
-// multi-tenant blob write runs in a request (api.Server.ServeHTTP stamps its start).
+// MaxWriteAge is how long after its request began a multi-tenant blob may still be published.
+// A request older than that (an upload streaming for hours) gets ErrWriteTooLate instead, and
+// its publish must end by MaxWriteAge plus objects.PublishLimit after its start, so every blob
+// it writes lands by then. Every multi-tenant blob write runs in a request
+// (api.Server.ServeHTTP stamps its start). Single-tenant installs are not fenced: org purge and
+// member erasure are multi-tenant only, so a single request there may upload for as long as
+// it needs.
 const MaxWriteAge = 2 * time.Hour
 
-// WriteFence is how long after a moment every blob a request that began before it could write
-// has landed: MaxWriteAge, objects.PublishLimit, and five minutes for a write the service was
-// still committing when its client gave up.
+// WriteFence is how long after a moment every blob a multi-tenant request that began before it
+// could write has landed: MaxWriteAge, objects.PublishLimit, and five minutes for a write the
+// service was still committing when its client gave up.
 func WriteFence() time.Duration { return MaxWriteAge + objects.PublishLimit + 5*time.Minute }
 
 // ErrWriteTooLate refuses a blob write whose request began more than MaxWriteAge ago.
@@ -32,9 +35,12 @@ var ErrWriteTooLate = errors.New("drive: the request is too old to write a blob;
 
 type requestStartKey struct{}
 
-// WithRequestStart records when the request ctx serves began; blob writes in it are fenced
-// by MaxWriteAge.
-func WithRequestStart(ctx context.Context, start time.Time) context.Context {
+// FenceWrites records, on a multi-tenant store, when the request ctx serves began: blob writes
+// in it are then fenced by MaxWriteAge and WriteFence. A single-tenant store returns ctx as is.
+func (s *Store) FenceWrites(ctx context.Context, start time.Time) context.Context {
+	if !s.Multi() {
+		return ctx
+	}
 	return context.WithValue(ctx, requestStartKey{}, start)
 }
 
@@ -66,6 +72,14 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 		return v, ErrInvalid
 	}
 	st = objects.Scope(st, k.org)
+	start, fenced := ctx.Value(requestStartKey{}).(time.Time)
+	if fenced {
+		// The publish deadline scales with size (objects.PublishTimeout), but a fenced write
+		// still ends inside WriteFence.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, start.Add(MaxWriteAge+objects.PublishLimit))
+		defer cancel()
+	}
 	w, err := st.Create(ctx)
 	if err != nil {
 		return v, err
@@ -82,7 +96,7 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	if err := ctx.Err(); err != nil {
 		return v, err
 	}
-	if start, ok := ctx.Value(requestStartKey{}).(time.Time); ok && time.Since(start) > MaxWriteAge {
+	if fenced && time.Since(start) > MaxWriteAge {
 		return v, ErrWriteTooLate
 	}
 	if err = w.Publish(name); err != nil {

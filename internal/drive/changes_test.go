@@ -252,6 +252,7 @@ var noChange = map[string]string{
 	"ObjectPrefix":            "read; internal storage routing",
 	"OrgHomeRegion":           "read",
 	"SetOrgPurger":            "process-local cleanup adapter",
+	"FenceWrites":             "request context only; writes nothing",
 	"StorageOrgs":             "read; internal maintenance registry",
 	"ExportPrincipal":         "read",
 	"PersonalExport":          "read; never creates a workspace",

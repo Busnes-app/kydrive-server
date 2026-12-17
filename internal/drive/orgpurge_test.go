@@ -338,15 +338,15 @@ func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
 	var calls atomic.Int32
 	var fail atomic.Bool
 	fail.Store(true)
-	o.d.SetOrgPurger(func(_ context.Context, org string) error {
+	o.d.SetOrgPurger(func(_ context.Context, org string) (bool, error) {
 		if org != "org-b" {
 			t.Errorf("purged objects of %s", org)
 		}
 		calls.Add(1)
 		if fail.Load() {
-			return errors.New("s3 hide: AccessDenied")
+			return false, errors.New("s3 hide: AccessDenied")
 		}
-		return nil
+		return true, nil
 	}, 35*24*time.Hour)
 	o.exec(t, `UPDATE drive_orgs SET status='deleted',home_region='e2e-1' WHERE id='org-b'`)
 	if _, err := o.d.OrgPurgeStatus(o.ctx, "org-a"); !errors.Is(err, drive.ErrNotFound) {
@@ -376,6 +376,13 @@ func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
 	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
 		t.Fatal("retry:", err)
 	}
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || st.StorageDue != nil {
+		t.Fatalf("dated before the write fence: %+v %v", st, err)
+	}
+	clock = clock.Add(drive.WriteFence())
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal("after the fence:", err)
+	}
 	want := clock.Add(35 * 24 * time.Hour)
 	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || !st.Done || st.StorageDue == nil || !st.StorageDue.Equal(want) {
 		t.Fatalf("after the objects were hidden: %+v %v, want due %s", st, err, want)
@@ -386,6 +393,81 @@ func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
 	}
 	if o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='platform.org_purged'`) != 1 {
 		t.Fatal("the retry purged rows again")
+	}
+}
+
+// An upload in flight at an org purge may publish under the org's prefix after the first
+// hide. The purge leaves no storage date: every pass hides the prefix again, and only a hide
+// that begins after the write fence (no request from before the purge can still publish) and
+// finds the prefix empty dates it. Later passes change nothing.
+func TestOrgStorageDateWaitsForAHideAfterTheFence(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	clock := time.Unix(1_800_000_000, 0)
+	o.d.SetClock(func() time.Time { return clock })
+	var mu sync.Mutex
+	current := map[string]bool{"blob-1": true, "blob-2": true} // org-b's current objects
+	var land []string                                          // publishes that land right after the next hide
+	var hides int
+	o.d.SetOrgPurger(func(_ context.Context, org string) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		hides++
+		clear(current)
+		for _, name := range land {
+			current[name] = true
+		}
+		land = nil
+		return len(current) == 0, nil
+	}, 35*24*time.Hour)
+	due := func() *time.Time {
+		t.Helper()
+		st, err := o.d.OrgPurgeStatus(o.ctx, "org-b")
+		if err != nil || !st.Done {
+			t.Fatalf("purge status %+v %v", st, err)
+		}
+		return st.StorageDue
+	}
+	landing := func(name string) { mu.Lock(); land = append(land, name); mu.Unlock() }
+
+	o.exec(t, `UPDATE drive_orgs SET status='deleted',home_region='e2e-1' WHERE id='org-b'`)
+	purged := clock
+	landing("in-flight-1") // crosses the first hide
+	_, err := o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	if due() != nil || !current["in-flight-1"] {
+		t.Fatalf("after the first hide: due %v, current %v", due(), current)
+	}
+	// Before the fence a pass hides again but dates nothing, even when the prefix is empty:
+	// another request from before the purge may still publish.
+	clock = purged.Add(time.Hour)
+	noErr(t, "pass before the fence", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	if due() != nil || len(current) != 0 {
+		t.Fatalf("before the fence: due %v, current %v", due(), current)
+	}
+	landing("in-flight-2")
+	clock = purged.Add(drive.WriteFence() - time.Second)
+	noErr(t, "pass just before the fence", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	if due() != nil {
+		t.Fatal("dated before the fence")
+	}
+	// After the fence a hide that still leaves an object current dates nothing.
+	clock = purged.Add(drive.WriteFence())
+	landing("stuck")
+	if _, err := o.d.PurgeOrgs(o.ctx); err == nil || !strings.Contains(err.Error(), "still current") || due() != nil {
+		t.Fatal("dated while an object stayed current:", err)
+	}
+	clock = clock.Add(time.Minute)
+	noErr(t, "pass after the fence", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	want := clock.Add(35 * 24 * time.Hour)
+	if d := due(); d == nil || !d.Equal(want) || len(current) != 0 {
+		t.Fatalf("after a confirming hide: due %v, want %s; current %v", d, want, current)
+	}
+	n := hides
+	clock = clock.Add(time.Hour)
+	noErr(t, "later pass", func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }())
+	if hides != n || !due().Equal(want) {
+		t.Fatalf("a dated org was hidden again (%d) or redated (%v)", hides-n, due())
 	}
 }
 
@@ -419,7 +501,7 @@ func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
 			o, _, _, _, _ := eraseFixture(t)
 			clock := time.Unix(1_800_000_000, 0)
 			o.d.SetClock(func() time.Time { return clock })
-			o.d.SetOrgPurger(func(context.Context, string) error { return nil }, 35*24*time.Hour)
+			o.d.SetOrgPurger(func(context.Context, string) (bool, error) { return true, nil }, 35*24*time.Hour)
 			b := mk(t, o)
 			_, err := o.d.EraseMembers(o.ctx)
 			noErr(t, "erase", err)
@@ -518,20 +600,48 @@ func (s lateStore) Remove(ctx context.Context, names ...string) error {
 	return nil
 }
 
-// The write fence: a blob write in a request older than MaxWriteAge is refused before any
-// object is published, so no request from before an erasure can write after WriteFence.
-func TestBlobWriteRefusedForAStaleRequest(t *testing.T) {
+// The write fence holds on a multi-tenant store only: there a blob write in a request older
+// than MaxWriteAge is refused before any object is published, and every write's context ends
+// by MaxWriteAge plus objects.PublishLimit after its request began, so no request from before
+// a purge or an erasure can write after WriteFence. A single-tenant store has no org purge or
+// member erasure, so its requests upload for as long as they need, with no deadline added.
+func TestBlobWriteFenceIsMultiTenantOnly(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	stale := drive.WithRequestStart(context.Background(), time.Now().Add(-drive.MaxWriteAge-time.Minute))
-	if _, err := drive.WriteBlobContext(stale, objects.Dir(root), drive.Deployment(testKey), strings.NewReader("late"), 1024); !errors.Is(err, drive.ErrWriteTooLate) {
-		t.Fatal("a stale request wrote a blob:", err)
+	single, _, _ := managerFixture(t)
+	for name, d := range map[string]*drive.Store{"multi": poolOrgs(t).d, "single": single} {
+		t.Run(name, func(t *testing.T) {
+			multi := name == "multi"
+			root := t.TempDir()
+			start := time.Now().Add(-drive.MaxWriteAge - time.Minute)
+			stale := d.FenceWrites(context.Background(), start)
+			_, err := drive.WriteBlobContext(stale, objects.Dir(root), drive.Deployment(testKey), strings.NewReader("late"), 1024)
+			if multi != errors.Is(err, drive.ErrWriteTooLate) || !multi && err != nil {
+				t.Fatalf("a request started %s ago: %v", drive.MaxWriteAge+time.Minute, err)
+			}
+			if left, _ := os.ReadDir(root); multi && len(left) != 0 {
+				t.Fatalf("a refused write left %d files", len(left))
+			}
+			fresh := time.Now()
+			st := &deadlineStore{Store: objects.Dir(root)}
+			if _, err := drive.WriteBlobContext(d.FenceWrites(context.Background(), fresh), st, drive.Deployment(testKey), strings.NewReader("now"), 1024); err != nil {
+				t.Fatal("a fresh request was refused:", err)
+			}
+			limit := fresh.Add(drive.MaxWriteAge + objects.PublishLimit)
+			if multi && (!st.has || st.deadline.After(limit)) || !multi && st.has {
+				t.Fatalf("write deadline %v (set %t), want by %v only when multi-tenant", st.deadline, st.has, limit)
+			}
+		})
 	}
-	if left, _ := os.ReadDir(root); len(left) != 0 {
-		t.Fatalf("a refused write left %d files", len(left))
-	}
-	fresh := drive.WithRequestStart(context.Background(), time.Now())
-	if _, err := drive.WriteBlobContext(fresh, objects.Dir(root), drive.Deployment(testKey), strings.NewReader("now"), 1024); err != nil {
-		t.Fatal("a fresh request was refused:", err)
-	}
+}
+
+// deadlineStore records the deadline of the context a draft is created with.
+type deadlineStore struct {
+	objects.Store
+	deadline time.Time
+	has      bool
+}
+
+func (s *deadlineStore) Create(ctx context.Context) (objects.Draft, error) {
+	s.deadline, s.has = ctx.Deadline()
+	return s.Store.Create(ctx)
 }

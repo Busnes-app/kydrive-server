@@ -106,9 +106,10 @@ func (s *Store) StorageOrgs(ctx context.Context) ([]string, error) {
 	return column(ctx, s.db, `SELECT id FROM drive_orgs WHERE home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
 }
 
-// SetOrgPurger sets how an org purge removes the org's objects from object storage, and how
-// long what it removes stays in storage after (the bucket's noncurrent-version lifecycle).
-func (s *Store) SetOrgPurger(p func(context.Context, string) error, retention time.Duration) {
+// SetOrgPurger sets how an org purge hides the org's objects in object storage, and how long
+// what it hides stays in storage after (the bucket's noncurrent-version lifecycle). p reports
+// whether a listing after its hide found no current object under the org's prefix.
+func (s *Store) SetOrgPurger(p func(context.Context, string) (bool, error), retention time.Duration) {
 	s.orgPurger, s.retention = p, retention
 }
 

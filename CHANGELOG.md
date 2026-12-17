@@ -9,8 +9,10 @@ Interface and behaviour changes, newest first.
   - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.
   - New `GET /api/drive/erasure-status?org=` or `?subject=` (platform staff) reports `done` and `storage_erasure_due_at`, a lifecycle estimate.
   - A member erasure records its blobs and is dated only once each is confirmed hidden after the write fence, and an orphan sweep has covered the fence.
-  - Blob writes now refuse (408) once their request is more than 2 hours old, and an S3 publish is cut off after 30 minutes.
-  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `erased_at` to `drive_erasures`, and the table `drive_erasure_blobs`.
+  - An org purge is dated only once a hide after the write fence finds no current object under its prefix; until then every pass hides it again.
+  - On multi-tenant deployments, blob writes now refuse (408) once their request is more than 2 hours old, and must finish 30 minutes after that at the latest. Single-tenant installs keep unlimited single-request uploads.
+  - An S3 publish's deadline now scales with size: 30 minutes plus the size at 4 MiB/s.
+  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `purged_at` to `drive_orgs`, `erased_at` to `drive_erasures`, and the table `drive_erasure_blobs`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

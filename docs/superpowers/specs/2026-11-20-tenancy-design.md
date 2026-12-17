@@ -850,11 +850,13 @@ crash halfway repeats safely.
 Object storage (amended 2026-12-16, #303). Before step 5's transaction, the purge hides every
 current object under the org prefix with plain deletes (delete markers). The hosted app key
 may not delete versions, so the bucket lifecycle erases the hidden versions after 35 days.
-`drive_orgs.storage_erasure_due` records that date (Unix seconds) when the objects are hidden,
-and `drive_erasures.storage_erasure_due` records it for a member erasure. The erasure's
+`drive_orgs.storage_erasure_due` records that date (Unix seconds) once a hide that began after
+the org's write fence (`purged_at` plus the fence below) finds no current object under the
+prefix; every pass until then hides the prefix again. `drive_erasures.storage_erasure_due`
+records it for a member erasure. The erasure's
 blobs are recorded (`drive_erasure_blobs`) and removed on every pass. Each is confirmed no
-longer current only after the write fence: no blob write may finish more than 2 hours plus the
-30-minute S3 publish limit after its request began. The erasure is dated once every blob is
+longer current only after the write fence: no multi-tenant blob write may finish more than
+2 hours plus 30 minutes after its request began. The erasure is dated once every blob is
 confirmed and an orphan sweep has covered the fence. A storage failure
 never holds back steps 5 and 6: the column stays NULL, and later passes retry the objects.
 Platform staff read both through `GET /api/drive/erasure-status`.

@@ -661,7 +661,7 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	r = r.WithContext(drive.WithRequestStart(r.Context(), time.Now())) // blob writes are fenced by it
+	r = r.WithContext(s.store.Drive().FenceWrites(r.Context(), time.Now())) // multi-tenant blob writes are fenced by it
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/scim/") {
 		w.Header().Set("Cache-Control", "no-store")
 	}

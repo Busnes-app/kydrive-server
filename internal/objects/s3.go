@@ -30,10 +30,22 @@ var partSize int64 = 64 << 20
 // partDone runs after each uploaded part (tests only).
 var partDone = func(int32) {}
 
-// PublishLimit bounds one S3 Publish, hedged and multipart uploads included: past it the
-// upload is cancelled, so no write of that draft can land later. Erasure dating relies on it
-// (drive.WriteFence).
+// PublishLimit is the floor of one S3 Publish's deadline, hedged and multipart uploads
+// included (PublishTimeout): past its deadline the upload is cancelled, so no write of that
+// draft can land later. A multi-tenant write's context also ends PublishLimit after its
+// request may last publish, which keeps every hosted write inside drive.WriteFence.
 var PublishLimit = 30 * time.Minute
+
+// PublishRate is the slowest sustained upload rate, in bytes per second, a Publish is given
+// time for beyond PublishLimit.
+const PublishRate = 4 << 20
+
+// PublishTimeout is the deadline of a Publish of size bytes: PublishLimit plus the size at
+// PublishRate. KYDRIVE_MAX_FILE_SIZE's 10 GiB default gets about 73 minutes; S3's 5 TiB
+// object limit about 15 days. A context with an earlier deadline ends it sooner.
+func PublishTimeout(size int64) time.Duration {
+	return PublishLimit + time.Duration(max(size, 0)/PublishRate)*time.Second
+}
 
 // S3Config names a bucket on an S3-compatible service. The secret is never logged or put in an
 // error.
@@ -138,9 +150,6 @@ type s3Draft struct {
 
 func (w *s3Draft) Publish(name string) (err error) {
 	defer w.Discard()
-	ctx, cancel := context.WithTimeout(w.ctx, PublishLimit)
-	defer cancel()
-	w.ctx = ctx
 	key, err := w.st.key(name)
 	if err != nil {
 		return err
@@ -149,6 +158,9 @@ func (w *s3Draft) Publish(name string) (err error) {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(w.ctx, PublishTimeout(size))
+	defer cancel()
+	w.ctx = ctx
 	started := time.Now()
 	defer func() {
 		if elapsed := time.Since(started); elapsed >= time.Second {
@@ -503,6 +515,20 @@ func (b *Bucket) HidePrefix(ctx context.Context, prefix string) error {
 		}
 	}
 	return nil
+}
+
+// PrefixEmpty reports whether no current object remains under a prefix, inside the app
+// prefix. Hidden versions and delete markers do not count.
+func (b *Bucket) PrefixEmpty(ctx context.Context, prefix string) (bool, error) {
+	if prefix == "" || !strings.HasSuffix(prefix, "/") {
+		return false, fs.ErrInvalid
+	}
+	prefix = b.app + prefix
+	page, err := b.c.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1)})
+	if err != nil {
+		return false, wrap("list", prefix, err)
+	}
+	return len(page.Contents) == 0, nil
 }
 
 // PurgePrefix erases every version and delete marker under a prefix, inside the app prefix.

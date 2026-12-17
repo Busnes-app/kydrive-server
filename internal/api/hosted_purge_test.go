@@ -126,16 +126,23 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 	if _, err := d.ApplyOrgs(ctx, []suitedir.Org{{ID: org, HomeRegion: cell, Status: suitedir.OrgDeleted, Revision: 2, Enabled: false}}, 2); err != nil {
 		t.Fatal(err)
 	}
-	purgedAt := time.Now()
 	api.PurgeLifecycleForTest(m.srv, ctx)
 
 	if proxy.Denied() != 0 {
 		t.Fatal("the purge made a request the hosted policy denies")
 	}
 	count := func(q string) int { return m.count(t, q, org) }
-	if count(`SELECT COUNT(*) FROM drive_orgs WHERE id=? AND purged=1 AND storage_erasure_due IS NOT NULL`) != 1 ||
+	if count(`SELECT COUNT(*) FROM drive_orgs WHERE id=? AND purged=1 AND storage_erasure_due IS NULL`) != 1 ||
 		count(`SELECT COUNT(*) FROM drive_org_keys WHERE org_id=?`) != 0 || count(`SELECT COUNT(*) FROM users WHERE org_id=?`) != 0 {
-		t.Fatal("the org purge did not complete")
+		t.Fatal("the org purge did not complete, or was dated before its write fence")
+	}
+	// A pass after the write fence hides the prefix again, finds it empty and dates it.
+	fenced := time.Now().Add(drive.WriteFence())
+	d.SetClock(func() time.Time { return fenced })
+	t.Cleanup(func() { d.SetClock(nil) })
+	api.PurgeLifecycleForTest(m.srv, ctx)
+	if count(`SELECT COUNT(*) FROM drive_orgs WHERE id=? AND storage_erasure_due IS NOT NULL`) != 1 || proxy.Denied() != 0 {
+		t.Fatal("a hide after the fence did not date the purge")
 	}
 	current, err := admin.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &cfg.Bucket, Prefix: aws.String(objects.DefaultAppPrefix + "/" + prefix)})
 	if err != nil || len(current.Contents) != 0 {
@@ -163,7 +170,7 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &status) != nil || !status.Done {
 		t.Fatalf("status: %d %s", res.Code, res.Body)
 	}
-	if want := purgedAt.Add(objects.NoncurrentRetention); status.Due.Before(want.Add(-time.Second)) || status.Due.After(want.Add(time.Minute)) {
+	if want := fenced.Add(objects.NoncurrentRetention); status.Due.Before(want.Add(-time.Second)) || status.Due.After(want.Add(time.Minute)) {
 		t.Fatalf("storage due %s, want about %s", status.Due, want)
 	}
 }

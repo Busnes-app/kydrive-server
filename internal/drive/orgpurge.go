@@ -92,10 +92,12 @@ var orgRows = []step{
 }
 
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
-// transaction, then its objects from object storage, then every other row, the org key and
-// purged=1 in one. The tombstone row stays, so the ID is never reused. Object storage never
-// holds the rest back: a purged org whose objects were not removed is retried on every pass,
-// in a served cell, until they are. It returns the blobs left unreferenced.
+// transaction, then hides its objects in object storage, then every other row, the org key and
+// purged=1 (with purged_at) in one. The tombstone row stays, so the ID is never reused. Object
+// storage never holds the rest back: every pass, in a served cell, hides a purged org's prefix
+// again until a hide that began after its write fence (purged_at plus WriteFence) confirms no
+// current object remains; only then is storage_erasure_due set. It returns the blobs left
+// unreferenced.
 func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
@@ -118,38 +120,52 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if s.orgPurger == nil || ctx.Err() != nil {
 		return blobs, errors.Join(errs...)
 	}
-	pending, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
+	type purged struct {
+		org string
+		at  int64 // purged_at, Unix ms; 0 for an org purged before it was recorded
+	}
+	var pending []purged
+	rows, err := s.db.QueryContext(ctx, `SELECT id,COALESCE(purged_at,0) FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
 AND storage_erasure_due IS NULL AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
 	if err != nil {
 		return blobs, errors.Join(append(errs, err)...)
 	}
-	for _, org := range pending {
+	for rows.Next() {
+		var p purged
+		if err := rows.Scan(&p.org, &p.at); err != nil {
+			rows.Close()
+			return blobs, errors.Join(append(errs, err)...)
+		}
+		pending = append(pending, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return blobs, errors.Join(append(errs, err)...)
+	}
+	for _, p := range pending {
 		if ctx.Err() != nil {
 			break
 		}
-		if slices.Contains(orgs, org) {
-			continue // just tried by purgeOrg; the next pass retries it
+		if slices.Contains(orgs, p.org) {
+			continue // just hidden by purgeOrg; the next pass hides it again
 		}
-		if due, err := s.purgeOrgObjects(ctx, org); err != nil {
-			errs = append(errs, fmt.Errorf("org %s object storage: %w", org, err))
-		} else if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET storage_erasure_due=? WHERE id=? AND storage_erasure_due IS NULL`, due, org); err != nil {
-			errs = append(errs, err)
+		// Read before the hide: only a hide that starts after the fence can confirm the prefix.
+		fenced := !s.now().Before(time.UnixMilli(p.at).Add(WriteFence()))
+		empty, err := s.orgPurger(ctx, p.org)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("org %s object storage: %w", p.org, err))
+		case !fenced:
+			// Hidden again; a request from before the purge may still publish until the fence.
+		case !empty:
+			errs = append(errs, fmt.Errorf("org %s object storage: objects still current after the hide", p.org))
+		default:
+			if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET storage_erasure_due=? WHERE id=? AND storage_erasure_due IS NULL`, s.now().Add(s.retention).Unix(), p.org); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return blobs, errors.Join(errs...)
-}
-
-// purgeOrgObjects removes org's objects from object storage, and returns when (Unix seconds)
-// their bytes leave it: at once without object storage, else when the bucket lifecycle
-// expires what the removal hid.
-func (s *Store) purgeOrgObjects(ctx context.Context, org string) (int64, error) {
-	if s.orgPurger == nil {
-		return s.now().Unix(), nil
-	}
-	if err := s.orgPurger(ctx, org); err != nil {
-		return 0, err
-	}
-	return s.now().Add(s.retention).Unix(), nil
 }
 
 // HideErasureBlobs removes, from st, every blob a member erasure left
@@ -272,14 +288,16 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 		}
 		blobs = append(blobs, b...)
 	}
-	// A storage failure is reported, and retried by later passes, but never holds back the
-	// rows and the key: destroying the key makes every object left unreadable at once.
-	var due any // NULL: not yet removed from object storage
+	// The first hide. A storage failure is reported, and retried by later passes, but never
+	// holds back the rows and the key: destroying the key makes every object left unreadable
+	// at once. The storage date waits for a hide after the write fence (PurgeOrgs), since a
+	// request from before the purge may still publish under the prefix until then.
+	var due any // NULL: not yet confirmed gone from object storage
 	var storageErr error
-	if d, err := s.purgeOrgObjects(ctx, org); err != nil {
+	if s.orgPurger == nil {
+		due = s.now().Unix()
+	} else if _, err := s.orgPurger(ctx, org); err != nil {
 		storageErr = fmt.Errorf("object storage: %w", err)
-	} else {
-		due = d
 	}
 	var vaultBlobs []string
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
@@ -311,7 +329,7 @@ SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_org_keys WHERE org_id=?`, org); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET purged=1,grant_ceiling=NULL,grant_expires=0,report_inflight=0,storage_erasure_due=? WHERE id=?`, due, org); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET purged=1,grant_ceiling=NULL,grant_expires=0,report_inflight=0,storage_erasure_due=?,purged_at=? WHERE id=?`, due, s.now().UnixMilli(), org); err != nil {
 			return err
 		}
 		return platformEvent(ctx, tx, "platform.org_purged", fmt.Sprintf("org:%s workspaces=%d%s", org, len(workspaces), counts))
