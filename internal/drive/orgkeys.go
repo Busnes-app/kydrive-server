@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
@@ -61,8 +60,8 @@ const orgKeysDDL = `CREATE TABLE IF NOT EXISTS drive_org_keys(org_id TEXT PRIMAR
 // applied on another replica reaches this one within it (a poll's interval).
 const orgKeyLife = time.Minute
 
-// orgKeyCap bounds the cache; past it, the cache starts over.
-const orgKeyCap = 4096
+// orgKeyCap bounds the LRU cache of unwrapped per-org data keys.
+const orgKeyCap = 16384
 
 type dataKey struct {
 	keys  Keys
@@ -70,36 +69,29 @@ type dataKey struct {
 	until time.Time
 }
 
-// orgKeys is a replica's cache of unwrapped keys, holding active orgs' only.
+// orgKeys is a replica's bounded LRU cache of unwrapped keys, holding active orgs' only.
 type orgKeys struct {
-	mu sync.Mutex
-	m  map[string]dataKey
+	cache lruCache[string, dataKey]
 }
 
 func (c *orgKeys) get(org string) (dataKey, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k, ok := c.m[org]
-	if ok && time.Now().After(k.until) {
-		delete(c.m, org)
-		ok = false
-	}
-	return k, ok
+	now := time.Now()
+	return c.cache.getValid(org, func(k dataKey) bool { return !now.After(k.until) })
 }
 
 func (c *orgKeys) put(org string, k dataKey) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil || len(c.m) >= orgKeyCap {
-		c.m = map[string]dataKey{}
-	}
-	c.m[org] = k
+	c.cache.put(org, k, orgKeyCap)
 }
 
 func (c *orgKeys) evict(org string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.m, org)
+	c.cache.delete(org)
+}
+
+func (c *orgKeys) expireAll() {
+	c.cache.forEachMut(func(k dataKey) dataKey {
+		k.until = time.Time{}
+		return k
+	})
 }
 
 func (s *Store) kek() ([]byte, error) {

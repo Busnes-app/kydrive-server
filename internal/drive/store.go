@@ -31,7 +31,8 @@ type Store struct {
 	key       []byte
 	names     names // the deployment key's: single-tenant names
 	tenancy   Tenancy
-	orgKeys   orgKeys
+	orgKeys    orgKeys
+	deviceKeys lruCache[deviceKeyCacheKey, *DeviceKey]
 	storage   ObjectStorage // org purge and member erasure object storage (SetObjectStorage)
 	retention time.Duration // how long hidden objects stay in storage (SetObjectStorage)
 	admission Admission
@@ -287,6 +288,25 @@ func (s *Store) attempt(ctx context.Context, tx *sql.Tx, f func() error) error {
 
 func (s *Store) transactionOnce(ctx context.Context, f func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = f(tx); err != nil {
+		return asDenied(err)
+	}
+	return tx.Commit()
+}
+
+// readTransaction runs a pure read-only snapshot transaction. On PostgreSQL it uses
+// REPEATABLE READ READ ONLY so readers see one consistent snapshot without taking
+// SERIALIZABLE SIREAD predicate locks or aborting against concurrent writers.
+func (s *Store) readTransaction(ctx context.Context, f func(*sql.Tx) error) error {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.pg {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}

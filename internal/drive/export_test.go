@@ -343,12 +343,7 @@ func OrgKeys(ctx context.Context, s *Store, org string) (Keys, error) {
 
 // ExpireOrgKeys ages out every key s has cached, as orgKeyLife does.
 func ExpireOrgKeys(s *Store) {
-	s.orgKeys.mu.Lock()
-	defer s.orgKeys.mu.Unlock()
-	for o, k := range s.orgKeys.m {
-		k.until = time.Time{}
-		s.orgKeys.m[o] = k
-	}
+	s.orgKeys.expireAll()
 }
 
 // BackfillVaultFeed runs schema 38's feed backfill again on a migrated database.
