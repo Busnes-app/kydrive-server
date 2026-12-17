@@ -71,19 +71,31 @@ days later. The purge also destroys the org key, and the next poll that reports 
 deleted purges a restored copy again.
 
 Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
-`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database. It never writes a
+`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings, and `KY_RESTORE_LEDGER_DSN` naming the
+cell's live KyDrive PostgreSQL database (read only); it needs no local deployment. It refuses
+without that database: it is the erasure ledger. Before it writes anything, bulk-restore
+applies the ledger to the opened database, so a capsule taken before an erasure never brings
+the erased data back. An org the ledger reports deleted is marked deleted and none of its
+blobs is restored. Each member erased since the capsule is erased in the opened database as
+on the live cell; if one cannot be (their org is not active there), the restore is refused.
+Only one bulk-restore runs per opened directory at a time. It checks every pin it still
+needs against the database before it writes. It never writes a
 name the drive already uses. For each blob it decrypts the pinned version under the org key
 in the opened database and seals it again under a fresh name; a sealed blob opens only under
 the name it was written for. It checks the plaintext's digest and size against the manifest.
-Then, in one transaction, it repoints the opened database from the old name to the new one,
-but only if the database still references the old name as often as before the copy.
+Then, in one write-locked transaction, it repoints exactly the database rows that referenced
+the old name before the copy, all in the blob's org, but only if that set of rows is
+unchanged.
 Otherwise it hides the new object and reports the blob as skipped; the command fails, listing
 the skipped blobs. Whatever happened to an old name meanwhile (a new write, a delete) is left
 alone. It needs only `s3:GetObjectVersion`, `s3:PutObject` and `s3:DeleteObject`, so it works
 with the hosted key. `data/drive-bulk-restore.json` in the opened directory records each
 finished blob, so a rerun after a failure skips it. Run it before `migrate-postgres` imports
-the opened database below. An interrupted run can leave an unreferenced new object, which the
-orphan sweep removes. It refuses a pinned version that is gone. The drill writes nothing. It
+the opened database below. Every object it writes is recorded in the opened database before it
+is sent and cleared only once the service confirms it; a copy that failed, timed out or is not
+wanted stays recorded, and the restore hides it and confirms it is no longer current before it
+reports success. If it cannot, the command fails: rerun it before importing. The records go
+with the import, and the cell rechecks them for 35 days. It refuses a pinned version that is gone. The drill writes nothing. It
 checks that every pinned version exists at its size, then reads the smallest one back whole
 and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with

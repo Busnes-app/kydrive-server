@@ -67,8 +67,12 @@ func main() {
 			// names, not into a directory. A fresh recovery host has no deployment to load.
 			if pinned, err := backup.Pinned(*opened); *opened != "" && err == nil && pinned {
 				s3, err := config.HostedObjectStorage()
+				var ledger *backup.Ledger
 				if err == nil {
-					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), false)
+					ledger, err = restoreLedger(context.Background())
+				}
+				if err == nil {
+					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), ledger, false)
 				}
 				if err != nil {
 					log.Fatal(err)

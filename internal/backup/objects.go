@@ -16,9 +16,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -132,24 +135,87 @@ func readManifest(openedDir string) (BulkManifest, error) {
 	return m, err
 }
 
+// Ledger is the cell's authoritative erasure state, read from its live database
+// (ReadLedger): every member erasure KyIdentity reported, and every org it reports deleted.
+// bulk-restore applies it to the opened capsule before it writes anything, so a capsule taken
+// before an erasure or an org purge never brings the erased data back.
+type Ledger struct {
+	Erasures    []LedgerErasure
+	DeletedOrgs []string
+}
+
+// LedgerErasure is one recorded Delete everything.
+type LedgerErasure struct {
+	Subject, Org string
+	Revision     int64
+}
+
+// ReadLedger reads the erasure ledger from the cell's live KyDrive database.
+func ReadLedger(ctx context.Context, live *sql.DB) (*Ledger, error) {
+	l := &Ledger{}
+	rows, err := live.QueryContext(ctx, `SELECT subject,org_id,revision FROM drive_erasures ORDER BY subject`)
+	if err != nil {
+		return nil, fmt.Errorf("erasure ledger: %w", err)
+	}
+	for rows.Next() {
+		var e LedgerErasure
+		if err := rows.Scan(&e.Subject, &e.Org, &e.Revision); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		l.Erasures = append(l.Erasures, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if l.DeletedOrgs, err = column(ctx, live, `SELECT id FROM drive_orgs WHERE status='deleted' ORDER BY id`); err != nil {
+		return nil, fmt.Errorf("erasure ledger: %w", err)
+	}
+	return l, nil
+}
+
+func column(ctx context.Context, db *sql.DB, q string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 // RestorePinned brings back every blob a verified capsule pins. With check (a drill) it writes
 // nothing: it confirms each pinned version is there at its size and reads the smallest one
-// back whole. Without check (bulk-restore) it never writes a name the drive already uses, so
-// it cannot replace, revive or hide anything a live writer did meanwhile. For each pinned blob
-// it:
-//   - decrypts the pinned version under the org key the capsule's database holds, and seals the
-//     plaintext again under a fresh blob name (a sealed blob opens only under the name it was
-//     written for);
-//   - checks the plaintext's digest and size against the manifest;
-//   - in one transaction, repoints every reference in the opened capsule's database from the
-//     old name to the new one, only if that database still references the old name exactly as
-//     often as it did before the copy (compare and swap); otherwise it keeps the database as it
-//     is, hides the new object, and reports the blob as skipped.
+// back whole; ledger may be nil. Without check (bulk-restore) it needs the cell's ledger:
+//   - Under an exclusive lock on the opened directory, it first applies the ledger to the
+//     opened database: an org the ledger reports deleted is marked deleted and none of its
+//     blobs is restored; each erased member is erased there as on the live cell (their
+//     shared items handed on, the rest removed). A member the ledger erased whose account the
+//     opened database still holds afterwards refuses the restore.
+//   - It never writes a name the drive already uses, so it cannot replace, revive or hide
+//     anything a live writer did meanwhile. For each blob still referenced it decrypts the
+//     pinned version under the org key the capsule's database holds, seals the plaintext
+//     again under a fresh name, and checks its digest and size against the manifest.
+//   - In one immediate (write-locked) transaction it repoints exactly the rows that
+//     referenced the old name before the copy, all in the blob's org, only if that set is
+//     unchanged (compare and swap); otherwise the blob is skipped and reported.
+//   - Every S3 write is journalled in the opened database's drive_unresolved_writes before it
+//     is sent (#305's write journal); a copy that is not referenced (failed, uncertain,
+//     unwanted) stays recorded, and the restore hides each one, confirming it is no longer
+//     current, before it reports success. The records stay for the cell's ReconcileWrites to
+//     recheck once the database is imported.
 //
 // The opened database is then what migrate-postgres imports (RESTORE.md). A journal beside it
-// (restoreJournalPath) records each finished blob, so a rerun skips it. A failure leaves at most
-// an unreferenced new object, which the orphan sweep removes.
-func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, check bool) error {
+// (restoreJournalPath) records each finished blob, so a rerun skips it.
+func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, ledger *Ledger, check bool) error {
 	m, err := readManifest(openedDir)
 	if err != nil {
 		return err
@@ -157,23 +223,19 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	if m.Version != pinnedManifest || m.Snapshot != "" || m.Root != "" || len(m.Files) == 0 {
 		return errors.New("invalid bulk manifest")
 	}
+	if !check && ledger == nil {
+		return errors.New("bulk restore needs the cell's erasure ledger (KY_RESTORE_LEDGER_DSN): without it a restore could bring back erased data")
+	}
+	if !check {
+		unlock, err := lockOpened(openedDir)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	journal, err := readRestoreJournal(openedDir)
 	if err != nil {
 		return err
-	}
-	dbBytes, err := os.ReadFile(filepath.Join(openedDir, dbPath))
-	if err != nil {
-		return err
-	}
-	refs, prefixes, err := pinnedFiles(ctx, dbBytes, openedDir)
-	if err != nil {
-		return err
-	}
-	// The database must still match the manifest, read through the journal: a blob a previous
-	// run restored is referenced under its new name.
-	restored := map[string]string{} // new name to old
-	for old, nu := range journal {
-		restored[nu] = old
 	}
 	want := map[string]BulkFile{}
 	for _, f := range m.Files {
@@ -182,31 +244,29 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 		}
 		want[f.Blob] = f
 	}
-	if len(refs) != len(m.Files) {
-		return errors.New("bulk manifest differs from database")
-	}
-	for _, r := range refs {
-		if old, ok := restored[r.Blob]; ok {
-			r.Blob = old
-		}
-		f, ok := want[r.Blob]
-		r.Version = f.Version
-		if !ok || f != r {
-			return errors.New("bulk manifest differs from database")
-		}
-	}
 	spool := filepath.Join(openedDir, "object-spool")
 	defer os.RemoveAll(spool)
 	bucket, err := objects.NewBucket(s3, spool)
 	if err != nil {
 		return err
 	}
-	for _, f := range m.Files {
-		if err := bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f)); err != nil {
+	if check {
+		dbBytes, err := os.ReadFile(filepath.Join(openedDir, dbPath))
+		if err != nil {
 			return err
 		}
-	}
-	if check {
+		refs, prefixes, err := pinnedFiles(ctx, dbBytes, openedDir)
+		if err != nil {
+			return err
+		}
+		if err := matchManifest(refs, want, journal.Done, true); err != nil {
+			return err
+		}
+		for _, f := range m.Files {
+			if err := bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f)); err != nil {
+				return err
+			}
+		}
 		// The drill proves one blob, the smallest, restorable without writing: it reads the
 		// whole pinned version back (Bucket.ReadPin). Only bulk-restore writes.
 		smallest := slices.MinFunc(m.Files, func(a, b BulkFile) int { return cmp.Compare(a.Size, b.Size) })
@@ -220,29 +280,75 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	if err != nil || len(key) != 32 {
 		return errors.New("bulk restore: the capsule's encryption key is invalid")
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(openedDir, dbPath)}).String())
+	// Immediate transactions take the write lock when they begin, so the repoint's check and
+	// update see no other writer in between.
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(openedDir, dbPath), RawQuery: "_txlock=immediate"}).String())
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	var skipped []string
-	for _, f := range m.Files {
-		if _, done := journal[f.Blob]; done {
+	d, err := openedDrive(ctx, db, key)
+	if err != nil {
+		return err
+	}
+	rj := &restoreWrites{d: d, db: db, dir: openedDir, journal: journal}
+	bucket.SetJournal(rj)
+	// Copies an earlier run left unreferenced are hidden before anything new is written.
+	if err := rj.settle(ctx, bucket); err != nil {
+		return err
+	}
+	deleted, err := applyLedger(ctx, db, d, ledger)
+	if err != nil {
+		return err
+	}
+	dbBytes, err := snapshotOpened(ctx, db, openedDir)
+	if err != nil {
+		return err
+	}
+	refs, prefixes, err := pinnedFiles(ctx, dbBytes, openedDir)
+	if err != nil {
+		return err
+	}
+	if err := matchManifest(refs, want, journal.Done, false); err != nil {
+		return err
+	}
+	// Every pin the restore still needs is checked before anything is written.
+	var todo []BulkFile
+	restored := reverse(journal.Done)
+	for _, r := range refs {
+		f := want[cmp.Or(restored[r.Blob], r.Blob)]
+		if deleted[f.Org] {
 			continue
 		}
-		nu, err := resealPin(ctx, db, bucket, key, prefixes[f.Org], f)
-		if errors.Is(err, errReferenceChanged) {
-			skipped = append(skipped, f.Blob)
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("bulk restore %s: %w", f.Blob, err)
-		}
-		journal[f.Blob] = nu
-		if err := writeRestoreJournal(openedDir, journal); err != nil {
+		if err := bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f)); err != nil {
 			return err
 		}
+		if _, done := journal.Done[f.Blob]; !done {
+			todo = append(todo, f)
+		}
+	}
+	var skipped []string
+	restoreErr := func() error {
+		for _, f := range todo {
+			nu, err := resealPin(ctx, db, d, bucket, key, prefixes[f.Org], f)
+			if errors.Is(err, errReferenceChanged) {
+				skipped = append(skipped, f.Blob)
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("bulk restore %s: %w", f.Blob, err)
+			}
+			journal.Done[f.Blob] = nu
+			if err := writeRestoreJournal(openedDir, journal); err != nil {
+				return err
+			}
+		}
+		return nil
+	}()
+	// Whatever happened, no copy of this run stays current unreferenced.
+	if err := errors.Join(restoreErr, rj.settle(ctx, bucket)); err != nil {
+		return err
 	}
 	if len(skipped) > 0 {
 		return fmt.Errorf("bulk restore: %d blobs skipped, their database references changed: %s", len(skipped), strings.Join(skipped, " "))
@@ -250,35 +356,155 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	return nil
 }
 
+func reverse(m map[string]string) map[string]string {
+	r := make(map[string]string, len(m))
+	for k, v := range m {
+		r[v] = k
+	}
+	return r
+}
+
+// matchManifest checks the opened database's references against the manifest, read through
+// the journal (a blob a previous run restored is referenced under its new name). A drill wants
+// them equal; a restore, after the ledger removed erased data, a subset.
+func matchManifest(refs []BulkFile, want map[string]BulkFile, done map[string]string, equal bool) error {
+	if equal && len(refs) != len(want) || len(refs) > len(want) {
+		return errors.New("bulk manifest differs from database")
+	}
+	restored := reverse(done)
+	for _, r := range refs {
+		if old, ok := restored[r.Blob]; ok {
+			r.Blob = old
+		}
+		f, ok := want[r.Blob]
+		r.Version = f.Version
+		if !ok || f != r {
+			return errors.New("bulk manifest differs from database")
+		}
+	}
+	return nil
+}
+
+// lockOpened takes an exclusive lock on the opened directory for one bulk-restore at a time.
+func lockOpened(openedDir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(openedDir, "data", ".bulk-restore.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("bulk restore: another bulk-restore holds this opened directory")
+	}
+	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
+// openedDrive opens the opened capsule's database as a drive store, in the tenancy it records.
+func openedDrive(ctx context.Context, db *sql.DB, key []byte) (*drive.Store, error) {
+	t, err := store.RecordedTenancy(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if t.Mode != drive.TenancyMulti {
+		return nil, errors.New("bulk restore: the capsule is not multi-tenant")
+	}
+	return drive.Open(ctx, db, key, t)
+}
+
+// applyLedger applies the cell's erasure ledger to the opened database and returns the orgs it
+// reports deleted. It refuses if an erased member's account survives.
+func applyLedger(ctx context.Context, db *sql.DB, d *drive.Store, l *Ledger) (map[string]bool, error) {
+	deleted := map[string]bool{}
+	for _, org := range l.DeletedOrgs {
+		deleted[org] = true
+		if _, err := db.ExecContext(ctx, `UPDATE drive_orgs SET status='deleted' WHERE id=? AND status<>'deleted'`, org); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range l.Erasures {
+		if _, err := db.ExecContext(ctx, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES(?,?,?) ON CONFLICT(subject) DO NOTHING`, e.Subject, e.Org, e.Revision); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := d.EraseMembers(ctx); err != nil {
+		return nil, fmt.Errorf("bulk restore: applying the erasure ledger: %w", err)
+	}
+	var left int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users u JOIN drive_erasures e ON u.sso_subject=e.subject AND u.org_id=e.org_id
+JOIN drive_orgs o ON o.id=u.org_id WHERE u.sso_provider='kysignon' AND o.status<>'deleted'`).Scan(&left); err != nil {
+		return nil, err
+	}
+	if left > 0 {
+		return nil, fmt.Errorf("bulk restore: %d erased members could not be erased in the opened database (org not active?); refusing to restore their data", left)
+	}
+	return deleted, nil
+}
+
+// snapshotOpened is the opened database's bytes after the ledger, as pinnedFiles reads them.
+func snapshotOpened(ctx context.Context, db *sql.DB, openedDir string) ([]byte, error) {
+	dir, err := os.MkdirTemp(openedDir, "bulk-ledger-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "applied.db")
+	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
 // errReferenceChanged skips a blob whose references in the opened database changed while it
 // was copied.
 var errReferenceChanged = errors.New("database references changed")
 
-// pinnedRefs are the opened database's references to a pinned blob, by table and column.
-var pinnedRefs = [][2]string{{"drive_versions", "blob"}, {"drive_vault_versions", "blob"}, {"drive_vault_editor_blobs", "checkpoint_object"}}
+// ref is one opened-database row that references a pinned blob, with the org it is in.
+type ref struct {
+	table string
+	row   int64
+	org   string
+}
 
-func countRefs(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, blob string) (int64, error) {
-	var total int64
-	for _, r := range pinnedRefs {
-		var n int64
-		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+r[0]+` WHERE `+r[1]+`=?`, blob).Scan(&n); err != nil {
-			return 0, err
+// pinnedRefs are the opened database's references to a pinned blob, by table and column, with
+// the query that names each row and its org.
+var pinnedRefs = []struct{ table, column, rows string }{
+	{"drive_versions", "blob", `SELECT v.rowid,COALESCE(w.org_id,'') FROM drive_versions v LEFT JOIN drive_files f ON f.id=v.file_id LEFT JOIN drive_workspaces w ON w.id=f.workspace WHERE v.blob=? ORDER BY v.rowid`},
+	{"drive_vault_versions", "blob", `SELECT rowid,org_id FROM drive_vault_versions WHERE blob=? ORDER BY rowid`},
+	{"drive_vault_editor_blobs", "checkpoint_object", `SELECT x.rowid,COALESCE(b.org_id,'') FROM drive_vault_editor_blobs x LEFT JOIN drive_vault_bindings b ON b.binding_id=x.binding_id WHERE x.checkpoint_object=? ORDER BY x.rowid`},
+}
+
+func refsOf(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, blob string) ([]ref, error) {
+	var out []ref
+	for _, p := range pinnedRefs {
+		rows, err := q.QueryContext(ctx, p.rows, blob)
+		if err != nil {
+			return nil, err
 		}
-		total += n
+		for rows.Next() {
+			r := ref{table: p.table}
+			if err := rows.Scan(&r.row, &r.org); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return total, nil
+	return out, nil
 }
 
 // resealPin copies f's pinned version to a fresh name, sealed again under its org key, and
 // repoints the opened database to it. It returns the new name.
-func resealPin(ctx context.Context, db *sql.DB, bucket *objects.Bucket, deploymentKey []byte, prefix string, f BulkFile) (string, error) {
-	before, err := countRefs(ctx, db, f.Blob)
+func resealPin(ctx context.Context, db *sql.DB, d *drive.Store, bucket *objects.Bucket, deploymentKey []byte, prefix string, f BulkFile) (string, error) {
+	before, err := refsOf(ctx, db, f.Blob)
 	if err != nil {
 		return "", err
 	}
-	if before == 0 {
+	if len(before) == 0 || slices.ContainsFunc(before, func(r ref) bool { return r.org != f.Org }) {
 		return "", errReferenceChanged
 	}
 	keys, err := drive.OrgKeysIn(ctx, db, deploymentKey, f.Org)
@@ -293,45 +519,126 @@ func resealPin(ctx context.Context, db *sql.DB, bucket *objects.Bucket, deployme
 	v, err := drive.WriteBlobContext(ctx, dst, keys, src, max(f.Size, 1))
 	src.Close()
 	if err != nil {
-		return "", err
+		return "", err // a failed or uncertain write stays journalled; settle hides it
 	}
-	hide := func() { _ = dst.Remove(context.WithoutCancel(ctx), v.Blob) } // unreferenced: never current for long
+	// A copy written but not wanted goes back into the journal, for settle to hide and confirm.
+	unwanted := func(err error) (string, error) {
+		return "", errors.Join(err, d.RecordPendingWrite(context.WithoutCancel(ctx), prefix+v.Blob, time.Now()))
+	}
 	if v.Digest != f.Digest || v.Size != f.Size {
-		hide()
-		return "", errors.New("restored content differs from the manifest")
+		return unwanted(errors.New("restored content differs from the manifest"))
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		hide()
-		return "", err
+		return unwanted(err)
 	}
 	defer tx.Rollback()
-	now, err := countRefs(ctx, tx, f.Blob)
-	if err == nil && now != before {
+	now, err := refsOf(ctx, tx, f.Blob)
+	if err == nil && !slices.Equal(now, before) {
 		err = errReferenceChanged
 	}
-	for _, r := range pinnedRefs {
+	for _, r := range before {
 		if err != nil {
 			break
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE `+r[0]+` SET `+r[1]+`=? WHERE `+r[1]+`=?`, v.Blob, f.Blob)
+		col := ""
+		for _, p := range pinnedRefs {
+			if p.table == r.table {
+				col = p.column
+			}
+		}
+		var n int64
+		if n, err = rowsAffected(tx.ExecContext(ctx, `UPDATE `+r.table+` SET `+col+`=? WHERE rowid=? AND `+col+`=?`, v.Blob, r.row, f.Blob)); err == nil && n != 1 {
+			err = errReferenceChanged
+		}
 	}
 	if err == nil {
 		err = tx.Commit()
 	}
 	if err != nil {
-		hide()
-		return "", err
+		tx.Rollback() // before the journal write: the database has one connection
+		return unwanted(err)
 	}
 	return v.Blob, nil
 }
 
-// restoreJournalPath records, in the opened directory, each blob bulk-restore finished: its
-// old name and the new one the database now references.
+func rowsAffected(res sql.Result, err error) (int64, error) {
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// restoreWrites journals bulk-restore's S3 writes (objects.WriteJournal) in the opened
+// database's drive_unresolved_writes, through #305's RecordPendingWrite and ClearPendingWrite,
+// and lists each key it began in the restore journal first, so settle finds this run's
+// records and no others.
+type restoreWrites struct {
+	d       *drive.Store
+	db      *sql.DB // the opened database d is over
+	dir     string
+	journal *restoreJournal
+}
+
+func (w *restoreWrites) Begin(ctx context.Context, key string, deadline time.Time) error {
+	if !slices.Contains(w.journal.Own, key) {
+		w.journal.Own = append(w.journal.Own, key)
+		if err := writeRestoreJournal(w.dir, w.journal); err != nil {
+			return err
+		}
+	}
+	return w.d.RecordPendingWrite(ctx, key, deadline)
+}
+
+func (w *restoreWrites) End(ctx context.Context, key string) error {
+	return w.d.ClearPendingWrite(ctx, key)
+}
+
+// settle hides every write this restore began whose record is still unresolved (failed,
+// uncertain or unwanted), confirming each is no longer current, with bounded retries. Its
+// record stays, marked hidden, for the cell's ReconcileWrites to recheck after import. It
+// fails while any stays unresolved, so a restore never reports success over a current copy.
+func (w *restoreWrites) settle(ctx context.Context, bucket *objects.Bucket) error {
+	var left []string
+	for _, key := range w.journal.Own {
+		var hidden int64
+		err := w.db.QueryRowContext(ctx, `SELECT hidden FROM drive_unresolved_writes WHERE key=?`, key).Scan(&hidden)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && hidden != 0 {
+			continue // confirmed and referenced, or already hidden
+		}
+		if err != nil {
+			return err
+		}
+		for attempt := range 3 {
+			if _, err = bucket.HideKey(ctx, key); err == nil {
+				break
+			}
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
+		if err == nil {
+			_, err = w.db.ExecContext(ctx, `UPDATE drive_unresolved_writes SET hidden=? WHERE key=? AND hidden=0`, time.Now().UnixMilli(), key)
+		}
+		if err != nil {
+			left = append(left, key)
+		}
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("bulk restore: %d copies are not confirmed hidden; rerun bulk-restore before importing: %s", len(left), strings.Join(left, " "))
+	}
+	return nil
+}
+
+// restoreJournalPath records, in the opened directory, each blob bulk-restore finished (its
+// old name and the new one the database now references) and every key it began writing.
 const restoreJournalPath = "data/drive-bulk-restore.json"
 
-func readRestoreJournal(openedDir string) (map[string]string, error) {
-	j := map[string]string{}
+type restoreJournal struct {
+	Done map[string]string `json:"done"`
+	Own  []string          `json:"own"`
+}
+
+func readRestoreJournal(openedDir string) (*restoreJournal, error) {
+	j := &restoreJournal{Done: map[string]string{}}
 	raw, err := os.ReadFile(filepath.Join(openedDir, restoreJournalPath))
 	if errors.Is(err, fs.ErrNotExist) {
 		return j, nil
@@ -339,17 +646,33 @@ func readRestoreJournal(openedDir string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return j, json.Unmarshal(raw, &j)
+	if err := json.Unmarshal(raw, j); err != nil {
+		return nil, err
+	}
+	if j.Done == nil {
+		j.Done = map[string]string{}
+	}
+	return j, nil
 }
 
-func writeRestoreJournal(openedDir string, j map[string]string) error {
+func writeRestoreJournal(openedDir string, j *restoreJournal) error {
 	raw, err := json.Marshal(j)
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(openedDir, restoreJournalPath)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

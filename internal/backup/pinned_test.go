@@ -135,6 +135,16 @@ func (f *pinnedFixture) publish(t *testing.T, content string) drive.Version {
 	return v
 }
 
+// ledger reads the erasure ledger from the live database, as bulk-restore does.
+func (f *pinnedFixture) ledger(t *testing.T) *backup.Ledger {
+	t.Helper()
+	l, err := backup.ReadLedger(context.Background(), testdb.Open(t, f.cfg.Database))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
 func (f *pinnedFixture) read(t *testing.T, v drive.Version) (string, error) {
 	t.Helper()
 	ctx := context.Background()
@@ -190,7 +200,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 			writes.Add(1)
 		}
 	})
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), true); err != nil {
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), nil, true); err != nil {
 		t.Fatal("drill:", err)
 	}
 	proxy.Before(nil)
@@ -243,7 +253,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 
 	// A failed write leaves the database and the old name as they were: nothing stale current.
 	proxy.Refuse(newWrite)
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err == nil {
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), f.ledger(t), false); err == nil {
 		t.Fatal("a restore whose write failed reported success")
 	}
 	proxy.Refuse(nil)
@@ -263,7 +273,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 			}
 		}
 	})
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil {
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), f.ledger(t), false); err != nil {
 		t.Fatal("restore under the hosted policy:", err)
 	}
 	proxy.After(nil)
@@ -282,7 +292,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 	}
 	// Idempotent: the journal skips what is done, and nothing is written.
 	restoreWrites.Store(0)
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil || restoreWrites.Load() != 0 {
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), f.ledger(t), false); err != nil || restoreWrites.Load() != 0 {
 		t.Fatalf("restore rerun: %v, %d writes", err, restoreWrites.Load())
 	}
 
@@ -298,7 +308,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		}
 	})
 	before, _ := f.raw.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: bucket, Prefix: aws.String(objects.DefaultAppPrefix + "/" + f.prefix)})
-	if err = backup.RestorePinned(ctx, changed, hosted.S3(), false); err == nil || !strings.Contains(err.Error(), "skipped") {
+	if err = backup.RestorePinned(ctx, changed, hosted.S3(), f.ledger(t), false); err == nil || !strings.Contains(err.Error(), "skipped") {
 		t.Fatal("a changed reference was not reported:", err)
 	}
 	proxy.After(nil)
@@ -317,7 +327,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 	if err = os.WriteFile(tampered+"/"+backup.BulkManifestPath, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = backup.RestorePinned(ctx, tampered, f.cfg.ObjectStorage.S3(), true); err == nil {
+	if err = backup.RestorePinned(ctx, tampered, f.cfg.ObjectStorage.S3(), nil, true); err == nil {
 		t.Fatal("a manifest that differs from the database passed")
 	}
 
@@ -326,7 +336,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, check := range []bool{true, false} {
-		if err = backup.RestorePinned(ctx, opened, hosted.S3(), check); err == nil {
+		if err = backup.RestorePinned(ctx, opened, hosted.S3(), f.ledger(t), check); err == nil {
 			t.Fatal("a destroyed pinned version passed, check:", check)
 		}
 	}
