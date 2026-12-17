@@ -3,10 +3,12 @@ package vault
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -516,6 +518,357 @@ func TestWitnessCurrentCacheInvalidatesOnAdvanceAndExpiry(t *testing.T) {
 	}
 	if cp4.Head.Sequence != 2 || cp4.Head.Hash != l2.Hash() {
 		t.Fatalf("Current returned stale cached head after Advance: %+v", cp4.Head)
+	}
+}
+
+// Concurrent Advance calls targeting the same log (including contiguous counters arriving
+// while a batch is active) must never commit a later head before signing an earlier one:
+// at most one request per log enters each group-commit batch, and every checkpoint is signed
+// while its head is the exact live committed head and marker >= counter.
+func TestWitnessSameLogConcurrentAdvancesNeverSignSupersededHead(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	const chainLen = 16
+	links := make([]Link, chainLen)
+	links[0] = Link{Sequence: 1, Record: Digest([]byte("same-log-genesis"))}
+	logID := links[0].Hash()
+	for i := 1; i < chainLen; i++ {
+		links[i] = Link{
+			Sequence: int64(i + 1),
+			Previous: links[i-1].Hash(),
+			Record:   Digest([]byte(fmt.Sprintf("same-log-step-%d", i+1))),
+		}
+	}
+	receipts := make([]Receipt, chainLen)
+	for i, l := range links {
+		receipts[i], err = SignReceipt(publisher, logID, l)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed genesis so every subsequent step extends an existing log.
+	if _, err := w.Advance(ctx, logID, receipts[:1]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build distinct-log receipts to mix into the same concurrent waves.
+	const otherLogs = 12
+	otherReceipts := make([]Receipt, otherLogs)
+	for i := range otherLogs {
+		l := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("other-log-%d", i)))}
+		otherReceipts[i], err = SignReceipt(publisher, l.Hash(), l)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var checkMu sync.Mutex
+	var maxSignedSeq int64 = 1
+	var violations []string
+	var signedCount int
+	w.onSign = func(head Head) {
+		// Pause briefly to let concurrent same-log advances accumulate in batchPending.
+		time.Sleep(300 * time.Microsecond)
+		var dbSeq int64
+		var dbHash string
+		err := w.db.QueryRow(`SELECT sequence, hash FROM witness_heads WHERE log=?`, head.Log).Scan(&dbSeq, &dbHash)
+		live, liveOK := w.heads[head.Log]
+		markedCounter := w.marked.counter
+		dbCounter := w.dbState.counter
+
+		checkMu.Lock()
+		defer checkMu.Unlock()
+		signedCount++
+		if err != nil {
+			violations = append(violations, fmt.Sprintf("db read failed for %+v: %v", head, err))
+			return
+		}
+		if !liveOK || live != head {
+			violations = append(violations, fmt.Sprintf("signed superseded in-memory head %+v while live is %+v", head, live))
+		}
+		if dbSeq != head.Sequence || dbHash != head.Hash {
+			violations = append(violations, fmt.Sprintf("signed superseded DB head %+v while DB holds (%d,%s)", head, dbSeq, dbHash))
+		}
+		if markedCounter < dbCounter {
+			violations = append(violations, fmt.Sprintf("marker %d behind db counter %d when signing %+v", markedCounter, dbCounter, head))
+		}
+		if head.Log == logID {
+			if head.Sequence < maxSignedSeq {
+				violations = append(violations, fmt.Sprintf("signed non-monotonic seq %d after %d", head.Sequence, maxSignedSeq))
+			}
+			if head.Sequence > maxSignedSeq {
+				maxSignedSeq = head.Sequence
+			}
+		}
+	}
+
+	// Enqueue overlapping contiguous prefixes (seq 1..2, 1..3, ..., 1..chainLen) plus
+	// exact retries and distinct-log advances simultaneously.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	type outcome struct {
+		cp  Checkpoint
+		err error
+	}
+	resCh := make(chan outcome, (chainLen-1)*2+otherLogs)
+	for k := 2; k <= chainLen; k++ {
+		prefix := receipts[:k]
+		wg.Go(func() {
+			<-start
+			cp, err := w.Advance(ctx, logID, prefix)
+			resCh <- outcome{cp: cp, err: err}
+		})
+		// Duplicate contiguous request to exercise exact-retry / conflict isolation on the same log.
+		wg.Go(func() {
+			<-start
+			cp, err := w.Advance(ctx, logID, prefix)
+			resCh <- outcome{cp: cp, err: err}
+		})
+	}
+	for i := range otherLogs {
+		r := otherReceipts[i]
+		wg.Go(func() {
+			<-start
+			cp, err := w.Advance(ctx, r.Log, []Receipt{r})
+			resCh <- outcome{cp: cp, err: err}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(resCh)
+
+	now := time.Now()
+	sameLogOK := 0
+	otherOK := 0
+	for res := range resCh {
+		switch {
+		case res.err == nil:
+			if err := VerifyCheckpoint(signing.Public(), res.cp, res.cp.Head, now); err != nil {
+				t.Fatalf("invalid checkpoint %+v: %v", res.cp.Head, err)
+			}
+			if res.cp.Head.Log == logID {
+				sameLogOK++
+			} else {
+				otherOK++
+			}
+		case errors.Is(res.err, ErrConflict):
+			// Shorter prefix arriving after a longer prefix committed is an expected ErrConflict.
+		default:
+			t.Fatalf("unexpected Advance error: %v", res.err)
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("signing invariant violations:\n%s", strings.Join(violations, "\n"))
+	}
+	if sameLogOK == 0 || otherOK != otherLogs || signedCount == 0 {
+		t.Fatalf("unexpected counts: sameLogOK=%d otherOK=%d signedCount=%d", sameLogOK, otherOK, signedCount)
+	}
+	cur, err := w.Current(ctx, logID)
+	if err != nil || cur.Head.Sequence != chainLen || cur.Head.Hash != links[chainLen-1].Hash() {
+		t.Fatalf("final head = %+v, err=%v; want seq %d", cur.Head, err, chainLen)
+	}
+	m, err := readMarker(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := w.counterState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.counter < state.counter || state.counter < 1+otherLogs+1 {
+		t.Fatalf("marker=%d dbCounter=%d", m.counter, state.counter)
+	}
+}
+
+// Interleaving Current() and Advance() on the same log must never sign or return a checkpoint
+// for a head that was already superseded before signing.
+func TestWitnessCurrentAdvanceInterleavingNeverSignsSupersededHead(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	var clockMS atomic.Int64
+	clockMS.Store(time.Now().UnixMilli())
+	// Advance time by 1ms on every now() call so Current() never short-circuits on the cache.
+	w.now = func() time.Time { return time.UnixMilli(clockMS.Add(1)) }
+
+	const steps = 24
+	links := make([]Link, steps)
+	links[0] = Link{Sequence: 1, Record: Digest([]byte("interleave-genesis"))}
+	logID := links[0].Hash()
+	for i := 1; i < steps; i++ {
+		links[i] = Link{
+			Sequence: int64(i + 1),
+			Previous: links[i-1].Hash(),
+			Record:   Digest([]byte(fmt.Sprintf("interleave-%d", i+1))),
+		}
+	}
+	receipts := make([]Receipt, steps)
+	for i, l := range links {
+		receipts[i], err = SignReceipt(publisher, logID, l)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Advance(ctx, logID, receipts[:1]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deterministic interlock: block inside Current()'s signing of seq 1 while an Advance to
+	// seq 2 tries to commit. Advance must wait until Current finishes signing seq 1.
+	inSign := make(chan struct{})
+	releaseSign := make(chan struct{})
+	var blockedOnce atomic.Bool
+	w.onSign = func(head Head) {
+		if head.Sequence == 1 && blockedOnce.CompareAndSwap(false, true) {
+			close(inSign)
+			<-releaseSign
+		}
+	}
+
+	type cpRes struct {
+		cp  Checkpoint
+		err error
+	}
+	curDone := make(chan cpRes, 1)
+	go func() {
+		cp, err := w.Current(ctx, logID)
+		curDone <- cpRes{cp: cp, err: err}
+	}()
+	<-inSign
+
+	advDone := make(chan cpRes, 1)
+	go func() {
+		cp, err := w.Advance(ctx, logID, receipts[1:2])
+		advDone <- cpRes{cp: cp, err: err}
+	}()
+
+	select {
+	case r := <-advDone:
+		t.Fatalf("Advance committed seq 2 while Current was still signing seq 1: %+v (%v)", r.cp.Head, r.err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(releaseSign)
+
+	curRes := <-curDone
+	advRes := <-advDone
+	if curRes.err != nil || curRes.cp.Head.Sequence != 1 {
+		t.Fatalf("interlocked Current = %+v (%v), want seq 1", curRes.cp.Head, curRes.err)
+	}
+	if advRes.err != nil || advRes.cp.Head.Sequence != 2 {
+		t.Fatalf("interlocked Advance = %+v (%v), want seq 2", advRes.cp.Head, advRes.err)
+	}
+	if curRes.cp.IssuedMS > advRes.cp.IssuedMS {
+		t.Fatalf("Current IssuedMS %d > Advance IssuedMS %d", curRes.cp.IssuedMS, advRes.cp.IssuedMS)
+	}
+
+	// Continuous interleaving stress: 8 concurrent Current() readers vs sequential Advance()
+	// through seq 3..steps, verifying every signed head matches live committed state.
+	var checkMu sync.Mutex
+	var maxSignedSeq int64 = 2
+	var violations []string
+	var totalSigned int
+	w.onSign = func(head Head) {
+		live, ok := w.heads[head.Log]
+		markedCounter := w.marked.counter
+		dbCounter := w.dbState.counter
+		checkMu.Lock()
+		defer checkMu.Unlock()
+		totalSigned++
+		if !ok || live != head {
+			violations = append(violations, fmt.Sprintf("signed superseded head %+v while live is %+v", head, live))
+		}
+		if markedCounter < dbCounter {
+			violations = append(violations, fmt.Sprintf("marker %d < db counter %d", markedCounter, dbCounter))
+		}
+		if head.Sequence < maxSignedSeq {
+			violations = append(violations, fmt.Sprintf("signed seq %d after seq %d", head.Sequence, maxSignedSeq))
+		}
+		if head.Sequence > maxSignedSeq {
+			maxSignedSeq = head.Sequence
+		}
+	}
+
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	readerErrs := make(chan error, 8)
+	for range 8 {
+		readerWG.Go(func() {
+			var lastSeq int64
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				cp, err := w.Current(ctx, logID)
+				if err != nil {
+					readerErrs <- err
+					return
+				}
+				if cp.Head.Sequence < lastSeq {
+					readerErrs <- fmt.Errorf("Current went backwards: %d after %d", cp.Head.Sequence, lastSeq)
+					return
+				}
+				lastSeq = cp.Head.Sequence
+				if err := VerifyCheckpoint(signing.Public(), cp, cp.Head, time.UnixMilli(cp.IssuedMS)); err != nil {
+					readerErrs <- fmt.Errorf("invalid Current checkpoint: %w", err)
+					return
+				}
+			}
+		})
+	}
+
+	for i := 2; i < steps; i++ {
+		cp, err := w.Advance(ctx, logID, receipts[i:i+1])
+		if err != nil {
+			t.Fatalf("Advance step %d: %v", i+1, err)
+		}
+		if cp.Head.Sequence != int64(i+1) || cp.Head.Hash != links[i].Hash() {
+			t.Fatalf("Advance step %d head = %+v", i+1, cp.Head)
+		}
+		if err := VerifyCheckpoint(signing.Public(), cp, cp.Head, time.UnixMilli(cp.IssuedMS)); err != nil {
+			t.Fatalf("Advance step %d invalid checkpoint: %v", i+1, err)
+		}
+	}
+	close(stopReaders)
+	readerWG.Wait()
+	close(readerErrs)
+
+	for err := range readerErrs {
+		t.Fatal(err)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("interleaving signing invariant violations:\n%s", strings.Join(violations, "\n"))
+	}
+	if totalSigned < steps-2 {
+		t.Fatalf("expected >= %d signed checkpoints, got %d", steps-2, totalSigned)
 	}
 }
 

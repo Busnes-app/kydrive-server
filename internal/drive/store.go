@@ -314,21 +314,6 @@ func (s *Store) readCommittedTransaction(ctx context.Context, f func(*sql.Tx) er
 	return qmark.Retry(ctx, func() error { return s.beginTxOnce(ctx, opts, f) })
 }
 
-// quotaTransaction runs f in READ COMMITTED on PostgreSQL when there is ample quota headroom,
-// automatically escalating to a full SERIALIZABLE transaction if f returns errNeedSerializable
-// (within quotaSafetyMargin of the ceiling or while a storage-pool report is in flight).
-// On SQLite it runs directly in s.transaction.
-func (s *Store) quotaTransaction(ctx context.Context, f func(tx *sql.Tx, readCommitted bool) error) error {
-	if !s.pg {
-		return s.transaction(ctx, func(tx *sql.Tx) error { return f(tx, false) })
-	}
-	err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error { return f(tx, true) })
-	if errors.Is(err, errNeedSerializable) {
-		return s.transaction(ctx, func(tx *sql.Tx) error { return f(tx, false) })
-	}
-	return err
-}
-
 // readTransaction runs a pure read-only snapshot transaction. On PostgreSQL it uses
 // REPEATABLE READ READ ONLY so readers see one consistent snapshot without taking
 // SERIALIZABLE SIREAD predicate locks or aborting against concurrent writers.
@@ -700,6 +685,13 @@ func (s *Store) publish(ctx context.Context, user string, f File, v Version, exp
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		if session != "" {
+			if s.pg && v.Size > 0 {
+				// Acquire the quota advisory lock before deleting the upload reservation so
+				// trigger updates to drive_org_usage_buckets always follow the quota lock.
+				if err := lockWorkspaceQuotaScope(ctx, tx, f.Workspace); err != nil {
+					return err
+				}
+			}
 			// Replace the reservation with retained bytes atomically. The normal authorization
 			// and grant checks still run; any refusal rolls the session and its segments back.
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, session); err != nil {
@@ -917,7 +909,7 @@ func (s *Store) fits(ctx context.Context, q execQueryer, workspace string, extra
 	if err := plaintextOK(ctx, q, workspace); err != nil {
 		return err
 	}
-	return quotaFits(ctx, q, workspace, extra, true, s.pg, false)
+	return quotaFits(ctx, q, workspace, extra, true, s.pg, false, true)
 }
 
 // moveFits checks bytes moving into workspace from another workspace of the same org: its
@@ -926,7 +918,7 @@ func (s *Store) moveFits(ctx context.Context, q execQueryer, workspace string, e
 	if err := plaintextOK(ctx, q, workspace); err != nil {
 		return err
 	}
-	return quotaFits(ctx, q, workspace, extra, false, s.pg, false)
+	return quotaFits(ctx, q, workspace, extra, false, s.pg, false, true)
 }
 
 func uniqueViolation(err error) bool {

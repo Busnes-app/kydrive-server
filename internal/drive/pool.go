@@ -131,40 +131,85 @@ func poolSchema(d dialect) string {
 CREATE INDEX drive_view_copies_org ON drive_view_copies(org_id);`
 }
 
-// quotaSafetyMargin is the minimum remaining quota or storage-pool headroom required for
-// READ COMMITTED write fast paths on PostgreSQL. Below this margin (or while a storage-pool
-// report is in flight), writers escalate to SERIALIZABLE via errNeedSerializable so exact
-// ceilings stay strictly race-free against all concurrent writers.
-const quotaSafetyMargin = 16 << 20 // 16 MiB
+// lockOrgQuota serializes quota admission and storage-report freezes for org on PostgreSQL
+// via a transaction-scoped advisory lock. Different orgs run concurrently with zero cross-org
+// contention, and READ COMMITTED callers see every previously committed write immediately
+// after the lock returns.
+func lockOrgQuota(ctx context.Context, q execQueryer, org string) error {
+	_, err := q.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kydrive quota org '||?,0))`, org)
+	return err
+}
 
-var errNeedSerializable = errors.New("drive: escalate to serializable transaction")
+// lockWorkspaceQuota serializes single-tenant workspace quota admission on PostgreSQL via a
+// transaction-scoped advisory lock.
+func lockWorkspaceQuota(ctx context.Context, q execQueryer, workspace string) error {
+	_, err := q.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kydrive quota ws '||?,0))`, workspace)
+	return err
+}
+
+// lockWorkspaceQuotaScope acquires the PostgreSQL quota advisory lock for workspace before a
+// transaction deletes an upload reservation whose trigger touches drive_org_usage_buckets.
+// An unknown workspace takes no lock so the caller's normal authorization error applies.
+func lockWorkspaceQuotaScope(ctx context.Context, q execQueryer, workspace string) error {
+	var multi bool
+	var org string
+	err := q.QueryRowContext(ctx, `SELECT `+multiTenantSQL+`,org_id FROM drive_workspaces WHERE id=?`, workspace).Scan(&multi, &org)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if multi {
+		return lockOrgQuota(ctx, q, org)
+	}
+	return lockWorkspaceQuota(ctx, q, workspace)
+}
 
 // quotaFits returns ErrQuota unless workspace can take extra more bytes. Single-tenant: the
 // workspace quota. Multi-tenant: the org pool, only when adds (a move or handover inside one
 // org adds nothing to it) and extra > 0; the per-workspace quota is not enforced there.
-func quotaFits(ctx context.Context, q execQueryer, workspace string, extra int64, adds, pg, readCommitted bool) error {
+//
+// When commit is true on PostgreSQL and extra > 0, admission takes a transaction-scoped
+// advisory lock for the quota scope before reading usage so READ COMMITTED writers see every
+// previously committed write with zero overshoot. READ COMMITTED commits also perform an
+// in-place HOT fence update on the scope row so any concurrent SERIALIZABLE writer that began
+// earlier observes SQLSTATE 40001 on its FOR SHARE read and retries with a fresh snapshot.
+func quotaFits(ctx context.Context, q execQueryer, workspace string, extra int64, adds, pg, readCommitted, commit bool) error {
 	var multi bool
 	var org string
 	if err := q.QueryRowContext(ctx, `SELECT `+multiTenantSQL+`,org_id FROM drive_workspaces WHERE id=?`, workspace).Scan(&multi, &org); err != nil {
 		return err
 	}
 	if !multi {
+		lock := pg && commit && extra > 0
+		if lock {
+			if err := lockWorkspaceQuota(ctx, q, workspace); err != nil {
+				return err
+			}
+		}
+		forShare := ""
+		if lock {
+			forShare = " FOR SHARE"
+		}
 		var used, quota int64
-		if err := q.QueryRowContext(ctx, `SELECT quota,COALESCE((`+usedBytes+`),0) FROM drive_workspaces WHERE id=?`, workspace, workspace).Scan(&quota, &used); err != nil {
+		if err := q.QueryRowContext(ctx, `SELECT quota,COALESCE((`+usedBytes+`),0) FROM drive_workspaces WHERE id=?`+forShare, workspace, workspace).Scan(&quota, &used); err != nil {
 			return err
 		}
 		if used > quota || extra > quota-used {
 			return ErrQuota
 		}
-		if readCommitted && quota-used-extra < quotaSafetyMargin {
-			return errNeedSerializable
+		if lock && readCommitted {
+			if _, err := q.ExecContext(ctx, `UPDATE drive_workspaces SET quota=quota WHERE id=?`, workspace); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
 	if !adds || extra <= 0 {
 		return nil
 	}
-	return poolFits(ctx, q, org, extra, pg, readCommitted)
+	return poolFits(ctx, q, org, extra, pg, readCommitted, commit)
 }
 
 type execQueryer interface {
@@ -175,17 +220,28 @@ type execQueryer interface {
 // poolFits admits extra > 0 more bytes for org only within an unexpired grant. While a report
 // is unanswered its frozen snapshot is the limit, so the grant that answer replaces is never
 // spent twice. A missing or expired grant can be retried while its report is unanswered.
-// On PostgreSQL, FOR SHARE on drive_orgs allows unlimited concurrent same-org writers while
-// strictly fencing against freezeReport (FOR UPDATE). Under readCommitted, writes within
-// quotaSafetyMargin of the budget or during an in-flight report return errNeedSerializable so
-// the caller retries in SERIALIZABLE for exact ceiling enforcement.
-// A write past half the grant marks the org due, committing with the write.
-func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, readCommitted bool) error {
+//
+// When commit is true on PostgreSQL, poolFits acquires the org's transaction-scoped quota
+// advisory lock before reading drive_orgs (FOR SHARE) and orgBytes. In READ COMMITTED, the
+// post-lock query sees every previously committed write for exact admission with zero
+// cross-org contention. A write past half the grant marks report_due=1; other READ COMMITTED
+// commits touch report_due in place (HOT update) so any concurrent SERIALIZABLE writer that
+// started earlier aborts on FOR SHARE and retries with a fresh snapshot.
+func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, readCommitted, commit bool) error {
+	if extra <= 0 {
+		return nil
+	}
+	lock := pg && commit
+	if lock {
+		if err := lockOrgQuota(ctx, q, org); err != nil {
+			return err
+		}
+	}
 	var seeded, inflight, due bool
 	var ceiling sql.NullInt64
 	var expires, reported, now int64
 	forShare := ""
-	if pg {
+	if lock {
 		forShare = " FOR SHARE"
 	}
 	err := q.QueryRowContext(ctx, `SELECT seeded=1,grant_ceiling,grant_expires,report_inflight=1,report_used,report_due=1,unixepoch() FROM drive_orgs WHERE id=?`+forShare, org).Scan(&seeded, &ceiling, &expires, &inflight, &reported, &due, &now)
@@ -218,11 +274,13 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, r
 		}
 		return ErrGrantExhausted
 	}
-	if readCommitted && (inflight || budget-used-extra < quotaSafetyMargin) {
-		return errNeedSerializable
+	if !commit {
+		return nil
 	}
 	if grant := ceiling.Int64 - reported; !due && used+extra-reported >= (grant+1)/2 {
 		_, err = q.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=? AND report_due=0`, org)
+	} else if lock && readCommitted {
+		_, err = q.ExecContext(ctx, `UPDATE drive_orgs SET report_due=report_due WHERE id=?`, org)
 	}
 	return err
 }
@@ -285,9 +343,9 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 }
 
 // freezeReport returns org's unanswered report, or freezes a new one when it needs one.
-// On PostgreSQL it runs READ COMMITTED with FOR UPDATE on drive_orgs, which waits for any
-// in-flight poolFits (FOR SHARE) writers to commit before reading orgBytes, guaranteeing an
-// exact snapshot without SERIALIZABLE 40001 aborts.
+// On PostgreSQL it runs READ COMMITTED, acquiring the org's quota advisory lock before
+// locking drive_orgs FOR UPDATE (matching poolFits's lock order) so it waits for any
+// in-flight quota writer to commit before reading orgBytes.
 func (s *Store) freezeReport(ctx context.Context, org string) (r PoolReport, ok bool, err error) {
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		r, ok = PoolReport{}, false
@@ -296,6 +354,9 @@ func (s *Store) freezeReport(ctx context.Context, org string) (r PoolReport, ok 
 		r.OrgID = org
 		forUpdate := ""
 		if s.pg {
+			if err := lockOrgQuota(ctx, tx, org); err != nil {
+				return err
+			}
 			forUpdate = " FOR UPDATE"
 		}
 		err := tx.QueryRowContext(ctx, `SELECT report_seq,report_used,report_want,report_sent,report_inflight=1,report_due=1,grant_ceiling IS NULL,grant_expires-unixepoch(),unixepoch() FROM drive_orgs WHERE id=? AND seeded=0 AND status<>'deleted' AND report_stale=0`+forUpdate, org).

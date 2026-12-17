@@ -55,7 +55,7 @@ WHERE blob=? AND checkpoint_object=? AND checkpoint_digest IS NULL`, blob, objec
 			}
 		}
 	}()
-	if err := s.quotaTransaction(ctx, func(tx *sql.Tx, readCommitted bool) error {
+	if err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		if err := grant.checkCheckpoint(ctx, tx, blob, true, clock); err != nil {
 			return err
 		}
@@ -70,7 +70,7 @@ WHERE blob=? AND checkpoint_object=? AND checkpoint_digest IS NULL`, blob, objec
 		if taken {
 			return vault.ErrConflict
 		}
-		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, size, readCommitted); err != nil {
+		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, size, s.pg, true); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE drive_vault_editor_blobs

@@ -818,8 +818,8 @@ func TestConcurrentSameOrgVaultWritesNoRetryStorm(t *testing.T) {
 }
 
 // TestConcurrentSameOrgVaultWritesNearQuotaCeiling proves that when remaining org headroom
-// is below the 16 MiB READ COMMITTED safety margin, concurrent vault saves across different
-// vaults escalate to SERIALIZABLE and never overshoot the ceiling.
+// is tight, concurrent vault saves across different vaults strictly respect the ceiling with
+// zero overshoot.
 func TestConcurrentSameOrgVaultWritesNearQuotaCeiling(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
@@ -868,6 +868,185 @@ func TestConcurrentSameOrgVaultWritesNearQuotaCeiling(t *testing.T) {
 	}
 	if got != want || want != 122 {
 		t.Fatalf("org usage = %d (brute-force %d), want 122", got, want)
+	}
+}
+
+// TestConcurrentOrgQuotaOutsideMarginNoOvershoot proves exact org-pool quota admission when
+// starting well outside 16 MiB headroom (32 MiB budget) with 40 concurrent 1 MiB writes across
+// 40 independent vaults in the same org (40 MiB combined > 32 MiB budget): at most 32 succeed
+// and final authoritative org usage never exceeds the budget by even 1 byte.
+func TestConcurrentOrgQuotaOutsideMarginNoOvershoot(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	ctx := o.ctx
+
+	const (
+		writeSize = int64(1 << 20) // 1 MiB exact body size
+		budget    = 32 * writeSize // 32 MiB headroom
+		numWrites = 40             // 40 MiB combined > 32 MiB budget
+	)
+	orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, budget)
+	vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, numWrites)
+	blobs := objects.Dir(o.root)
+
+	payload := bytes.Repeat([]byte("m"), int(writeSize)-len("age-encryption.org/v1\n"))
+	type writeJob struct {
+		vh   testVaultHandle
+		rev  vault.Revision
+		body []byte
+	}
+	jobs := make([]writeJob, numWrites)
+	for i := range numWrites {
+		rev, body := signTestVaultRevision(t, vaults[i], orgID, userID, uuid.NewString(), 1, payload)
+		if int64(len(body)) != writeSize {
+			t.Fatalf("body size = %d, want %d", len(body), writeSize)
+		}
+		jobs[i] = writeJob{vh: vaults[i], rev: rev, body: body}
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, numWrites)
+	for i := range numWrites {
+		job := jobs[i]
+		wg.Go(func() {
+			<-start
+			errs <- o.d.WriteVaultVersion(ctx, blobs, userID, job.rev, drive.VaultIntent{}, job.vh.cp, witnessPub, bytes.NewReader(job.body), time.Now)
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	landed := 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			landed++
+		case !errors.Is(err, drive.ErrQuota):
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if landed != 32 {
+		t.Fatalf("%d of %d concurrent 1 MiB vault writes landed with 32 MiB budget, want 32", landed, numWrites)
+	}
+	var want, got int64
+	if err := o.db.QueryRowContext(ctx, bruteForceOrgBytes, orgID).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.db.QueryRowContext(ctx, incrementalOrgBytes, orgID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want || want > budget || want != 32*writeSize {
+		t.Fatalf("org usage = %d (brute-force %d), budget = %d, want %d", got, want, budget, 32*writeSize)
+	}
+}
+
+// TestConcurrentSingleTenantWorkspaceQuotaOutsideMarginNoOvershoot proves exact single-tenant
+// workspace quota admission (quotaFits) when starting with 32 MiB headroom and launching 40
+// concurrent 1 MiB writes (36 independent vaults on READ COMMITTED plus 4 plaintext Publish
+// calls on SERIALIZABLE charging the same workspace): exactly 32 succeed with 0-byte overshoot.
+func TestConcurrentSingleTenantWorkspaceQuotaOutsideMarginNoOvershoot(t *testing.T) {
+	t.Parallel()
+	st, _, root := fixture(t)
+	ctx := t.Context()
+	d := st.Drive()
+
+	const (
+		writeSize    = int64(1 << 20) // 1 MiB
+		budget       = 32 * writeSize // 32 MiB quota
+		numVaults    = 36
+		numPlaintext = 4
+		numWrites    = numVaults + numPlaintext
+	)
+	ws, err := d.EnsurePersonalWorkspace(ctx, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Quota(ctx, "admin", ws, budget); err != nil {
+		t.Fatal(err)
+	}
+
+	vaults, witnessPub := setupTestVaults(t, ctx, d, drive.DefaultOrg, "worker", numVaults)
+	blobs := objects.Dir(root)
+
+	payload := bytes.Repeat([]byte("s"), int(writeSize)-len("age-encryption.org/v1\n"))
+	type writeJob struct {
+		vh   testVaultHandle
+		rev  vault.Revision
+		body []byte
+	}
+	jobs := make([]writeJob, numVaults)
+	for i := range numVaults {
+		rev, body := signTestVaultRevision(t, vaults[i], drive.DefaultOrg, "worker", uuid.NewString(), 1, payload)
+		if int64(len(body)) != writeSize {
+			t.Fatalf("body size = %d, want %d", len(body), writeSize)
+		}
+		jobs[i] = writeJob{vh: vaults[i], rev: rev, body: body}
+	}
+	plainVersions := make([]drive.Version, numPlaintext)
+	plainData := strings.Repeat("p", int(writeSize))
+	for i := range numPlaintext {
+		v, err := drive.WriteBlob(blobs, drive.Deployment(testKey), strings.NewReader(plainData), writeSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plainVersions[i] = v
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, numWrites)
+	for i := range numVaults {
+		job := jobs[i]
+		wg.Go(func() {
+			<-start
+			errs <- d.WriteVaultVersion(ctx, blobs, "worker", job.rev, drive.VaultIntent{}, job.vh.cp, witnessPub, bytes.NewReader(job.body), time.Now)
+		})
+	}
+	for i := range numPlaintext {
+		v := plainVersions[i]
+		name := fmt.Sprintf("plain-%d.bin", i)
+		wg.Go(func() {
+			<-start
+			_, err := d.Publish(ctx, "worker", drive.File{Workspace: ws, Name: name}, v, 0)
+			errs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	landed := 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			landed++
+		case !errors.Is(err, drive.ErrQuota):
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if landed != 32 {
+		t.Fatalf("%d of %d concurrent 1 MiB single-tenant writes landed with 32 MiB quota, want 32", landed, numWrites)
+	}
+	workspaces, err := d.Workspaces(ctx, "worker", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var used int64
+	found := false
+	for _, w := range workspaces {
+		if w.ID == ws {
+			used = w.Used
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("workspace %s not found", ws)
+	}
+	if used > budget || used != 32*writeSize {
+		t.Fatalf("single-tenant workspace used = %d, quota = %d, want %d", used, budget, 32*writeSize)
 	}
 }
 

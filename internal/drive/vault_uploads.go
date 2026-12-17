@@ -40,8 +40,8 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, r vau
 		return u, vault.ErrDenied
 	}
 	manifest, _ := json.Marshal(r)
-	stored, _, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, true, func(tx *sql.Tx, readCommitted bool) error {
-		if readCommitted {
+	stored, _, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, true, func(tx *sql.Tx) error {
+		if s.pg {
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kydrive vault uploads '||?,0))`, user); err != nil {
 				return err
 			}

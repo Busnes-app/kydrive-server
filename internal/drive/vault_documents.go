@@ -182,15 +182,14 @@ func vaultCommitted(ctx context.Context, q queryer, r vault.Revision) (bool, err
 
 // preflightVaultRevision checks a signed revision before any byte is stored: rights, freshness,
 // order, max (the file size limit) and quota. then, when set, runs in the same transaction.
-// When addsBytes is false (single-request write preflight), it runs READ COMMITTED on PostgreSQL
-// without escalating to SERIALIZABLE; when addsBytes is true (StartVaultUpload reserving bytes),
-// it uses quotaTransaction so tight-headroom reservations escalate to SERIALIZABLE.
-// stored reports a retry of the committed revision, which needs nothing more.
-func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, addsBytes bool, then func(*sql.Tx, bool) error) (stored bool, verified verifiedVaultRevision, err error) {
+// When addsBytes is true (StartVaultUpload reserving bytes), vaultFits acquires the quota
+// serialization lock for exact admission; when false (single-request preflight), it checks
+// quota without locking. stored reports a retry of the committed revision.
+func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, addsBytes bool, then func(*sql.Tx) error) (stored bool, verified verifiedVaultRevision, err error) {
 	if r.Size > max {
 		return false, verifiedVaultRevision{}, ErrQuota
 	}
-	run := func(tx *sql.Tx, readCommitted bool) error {
+	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		stored = false
 		verified = verifiedVaultRevision{}
 		var err error
@@ -211,19 +210,14 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
 		}
-		if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, addsBytes && readCommitted); err != nil {
+		if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, addsBytes); err != nil {
 			return err
 		}
 		if then != nil {
-			return then(tx, readCommitted)
+			return then(tx)
 		}
 		return nil
-	}
-	if addsBytes {
-		err = s.quotaTransaction(ctx, run)
-	} else {
-		err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error { return run(tx, s.pg) })
-	}
+	})
 	return stored, verified, err
 }
 
@@ -231,7 +225,7 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 // vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	stored, verified, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx, _ bool) error {
+	stored, verified, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
 		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
 	})
 	if err != nil {
@@ -276,10 +270,10 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	// refused means the last attempt returned before COMMIT, so the rollback is certain and no
 	// row names the blob. A failed COMMIT is ambiguous: keep the bytes for the orphan sweep.
 	var refused bool
-	err = s.quotaTransaction(ctx, func(tx *sql.Tx, readCommitted bool) error {
+	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		refused = false
-		err := s.publishVaultRow(ctx, tx, readCommitted, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
-		refused = err != nil && !errors.Is(err, errNeedSerializable)
+		err := s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+		refused = err != nil
 		return err
 	})
 	if err != nil && refused {
@@ -288,7 +282,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	return err
 }
 
-func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, readCommitted bool, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
+func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
 	if s.pg {
 		principal, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
@@ -306,6 +300,13 @@ func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, readCommitted b
 		}
 	}
 	if consume != nil {
+		if s.pg && r.Size > 0 {
+			// Acquire the quota advisory lock before consuming the upload session so trigger
+			// updates to drive_org_usage_buckets always follow the quota lock.
+			if err := s.lockVaultQuota(ctx, tx, r.Org, r.Vault); err != nil {
+				return err
+			}
+		}
 		if err := consume(tx); err != nil {
 			return err
 		}
@@ -330,7 +331,7 @@ func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, readCommitted b
 			return vault.ErrConflict
 		}
 	}
-	if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, readCommitted); err != nil {
+	if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, true); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest)
@@ -387,9 +388,29 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	return ws.String, err
 }
 
+// lockVaultQuota acquires the PostgreSQL quota advisory lock for a vault's quota scope
+// (org pool in multi-tenant, owning workspace in single-tenant).
+func (s *Store) lockVaultQuota(ctx context.Context, tx *sql.Tx, org, id string) error {
+	var multi bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+multiTenantSQL).Scan(&multi); err != nil {
+		return err
+	}
+	if multi {
+		return lockOrgQuota(ctx, tx, org)
+	}
+	ws, err := vaultWorkspace(ctx, tx, org, id)
+	if errors.Is(err, vault.ErrMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return lockWorkspaceQuota(ctx, tx, ws)
+}
+
 // vaultFits charges extra ciphertext bytes to the vault's workspace quota (single-tenant) or
 // its org's storage pool (multi-tenant), exactly as an ordinary file version.
-func (s *Store) vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64, readCommitted bool) error {
+func (s *Store) vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64, readCommitted, commit bool) error {
 	var multi bool
 	if err := tx.QueryRowContext(ctx, `SELECT `+multiTenantSQL).Scan(&multi); err != nil {
 		return err
@@ -398,13 +419,13 @@ func (s *Store) vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra
 		if extra <= 0 {
 			return nil
 		}
-		return poolFits(ctx, tx, org, extra, s.pg, readCommitted)
+		return poolFits(ctx, tx, org, extra, s.pg, readCommitted, commit)
 	}
 	ws, err := vaultWorkspace(ctx, tx, org, id)
 	if err != nil {
 		return err
 	}
-	return quotaFits(ctx, tx, ws, extra, true, s.pg, readCommitted) // ciphertext: a bound workspace takes it
+	return quotaFits(ctx, tx, ws, extra, true, s.pg, readCommitted, commit) // ciphertext: a bound workspace takes it
 }
 
 func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id, file string, number int64) (io.ReadSeekCloser, vault.Revision, error) {

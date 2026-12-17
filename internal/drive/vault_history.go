@@ -63,8 +63,8 @@ func (s *Store) ReserveVaultHistory(ctx context.Context, grant VaultRelayGrant, 
 	if bytes < 0 || bytes > 1<<20 || !vault.ValidRoom(room) {
 		return vault.ErrInvalid
 	}
-	return s.quotaTransaction(ctx, func(tx *sql.Tx, readCommitted bool) error {
-		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, bytes, readCommitted); err != nil || len(room) != 32 {
+	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, bytes, s.pg, true); err != nil || len(room) != 32 {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE drive_vault_rooms SET history_pending=history_pending+?,history_pending_at=unixepoch()
