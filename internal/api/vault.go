@@ -167,8 +167,6 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusConflict, "Vault write cancelled")
 	case errors.Is(err, vault.ErrConflict), errors.Is(err, drive.ErrConflict):
 		s.writeError(w, http.StatusConflict, "Vault state changed")
-	case errors.Is(err, drive.ErrReportUnavailable):
-		s.writeError(w, http.StatusServiceUnavailable, "The restart could not be recorded in the event log. Try again shortly.")
 	case errors.Is(err, drive.ErrBusy):
 		s.writeError(w, http.StatusServiceUnavailable, completionsBusy(w))
 	case errors.Is(err, drive.ErrPoolRefreshing):

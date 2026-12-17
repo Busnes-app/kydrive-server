@@ -244,10 +244,10 @@ func TestVaultRestartWithoutNoticeTrust(t *testing.T) {
 	}
 }
 
-// With an event log configured, a restart is accepted only once its report is delivered: a
-// refused delivery refuses the restart and leaves the feed fenced. A later restore that removes
-// the restart cannot remove its report, which the event log already holds. A report whose row
-// a restore lost, or whose delivery it forgot, while the restart stays, is sent again.
+// The event log is advisory: a restart is accepted with its report queued in the same
+// transaction, whether or not the log answers. A failed delivery keeps the row, counts the
+// attempt and is retried on the next pass; the backlog shows it until then. A report whose row a
+// restore lost, or whose delivery it forgot, while the restart stays, is sent again.
 func TestVaultRestartReportDelivery(t *testing.T) {
 	t.Parallel()
 	s := newNoticeScene(t)
@@ -273,18 +273,36 @@ func TestVaultRestartReportDelivery(t *testing.T) {
 		return slices.Clone(got)
 	}
 	s.cfg.Vault.RestartReportURL, s.cfg.Vault.RestartReportToken = events.URL, "report-token"
-	restart := s.restart(s.lost.Head, 1, vault.NoNotice)
-	s.post(restart, s.fresh(), 503)
-	if page := s.feedPage(s.ed); !page.Restored || len(reports()) != 0 {
-		t.Fatalf("a restart accepted without its report: fenced %v, %d reports", page.Restored, len(reports()))
+	s.post(s.restart(s.lost.Head, 1, vault.NoNotice), s.fresh(), 204) // accepted though the log is down
+	if page := s.feedPage(s.ed); page.Restored {
+		t.Fatal("the restart left the feed fenced")
+	}
+	db := testdb.Open(t, s.cfg.Database)
+	attempts := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(t.Context(), `SELECT attempts FROM drive_vault_restart_reports WHERE vault_id=?`, s.head0()).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for pass := 1; pass <= 2; pass++ {
+		if err := api.DeliverRestartReportsForTest(s.srv, t.Context()); err == nil {
+			t.Fatalf("pass %d: a refused delivery reported success", pass)
+		}
+		if n, _, err := s.st.Drive().VaultRestartReportBacklog(t.Context()); err != nil || n != 1 || attempts() != pass {
+			t.Fatalf("pass %d: backlog %d, attempts %d, %v", pass, n, attempts(), err)
+		}
 	}
 	mu.Lock()
 	fail = false
 	mu.Unlock()
-	s.post(restart, s.fresh(), 204)
+	if err := api.DeliverRestartReportsForTest(s.srv, t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	first := reports()
 	if len(first) != 1 || first[0]["kind"] != "kydrive.vault.feed_restart" {
-		t.Fatalf("reports at acceptance: %+v", first)
+		t.Fatalf("reports after the retry: %+v", first)
 	}
 	report, _ := first[0]["report"].(map[string]any)
 	after, _ := s.feedHead(s.ed)
@@ -292,12 +310,11 @@ func TestVaultRestartReportDelivery(t *testing.T) {
 		t.Fatalf("report %+v (restart link %s)", report, after.Hash)
 	}
 	if n, _, err := s.st.Drive().VaultRestartReportBacklog(t.Context()); err != nil || n != 0 {
-		t.Fatalf("backlog after delivery at acceptance: %d %v", n, err)
+		t.Fatalf("backlog after delivery: %d %v", n, err)
 	}
 
 	// The restart stays but a restore lost its report row, or forgot its delivery: each pass
 	// reconciles with the feed and sends it again.
-	db := testdb.Open(t, s.cfg.Database)
 	for i, q := range []string{
 		`DELETE FROM drive_vault_restart_reports WHERE vault_id=?`,
 		`UPDATE drive_vault_restart_reports SET delivered_ms=0 WHERE vault_id=?`,
@@ -314,22 +331,15 @@ func TestVaultRestartReportDelivery(t *testing.T) {
 			t.Fatalf("%s: %d reports, last %+v", q, len(all), last)
 		}
 	}
+}
 
-	// A restore from before the restart removes it and its report row: the event log still
-	// holds the report it took at acceptance.
-	for _, q := range []string{
-		`DELETE FROM drive_vault_feed WHERE vault_id=? AND kind='restart'`,
-		`DELETE FROM drive_vault_restart_reports WHERE vault_id=?`,
-	} {
-		if _, err := db.ExecContext(t.Context(), q, s.head0()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := api.DeliverRestartReportsForTest(s.srv, t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if all := reports(); len(all) != 3 || all[0]["report"].(map[string]any)["restart_link"] != after.Hash {
-		t.Fatalf("the event log after the restore: %+v", all)
+// Without a report URL the restart is accepted and its report stays queued.
+func TestVaultRestartReportQueuedWithoutURL(t *testing.T) {
+	t.Parallel()
+	s := newNoticeScene(t)
+	s.post(s.restart(s.lost.Head, 1, vault.NoNotice), s.fresh(), 204)
+	if n, _, err := s.st.Drive().VaultRestartReportBacklog(t.Context()); err != nil || n != 1 {
+		t.Fatalf("backlog %d %v", n, err)
 	}
 }
 

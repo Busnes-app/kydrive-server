@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -277,11 +276,10 @@ WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY seq LIMIT
 // monitor's event log. Devices check the restart again; these checks keep a mistaken one out of
 // the feed.
 //
-// With report set (a configured event log), the report is delivered inside the transaction,
-// before the restart commits: a restart is accepted only once the fleet monitor's event log,
-// outside KyDrive's restore set, holds it, so a later restore that removes the restart cannot
-// remove its report. A failed delivery refuses the restart (ErrReportUnavailable).
-func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedRestart, cp, feed vault.Checkpoint, witness *hybridsig.PublicKey, trust vault.NoticeTrust, report func(context.Context, VaultRestartReport) error, clock func() time.Time) error {
+// The restart's report for the fleet monitor's event log is queued in the same transaction and
+// delivered later (PendingVaultRestartReports); the log is an advisory trail, never a condition
+// of acceptance.
+func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedRestart, cp, feed vault.Checkpoint, witness *hybridsig.PublicKey, trust vault.NoticeTrust, clock func() time.Time) error {
 	if !r.Valid() {
 		return vault.ErrInvalid
 	}
@@ -326,18 +324,9 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err != nil {
 			return err
 		}
-		rep := VaultRestartReport{Org: r.Org, Vault: r.Vault, Epoch: r.Epoch, Link: link.Hash, Notice: r.Notice, TimeMS: clock().UnixMilli()}
-		if err := insertRestartReport(ctx, tx, rep); err != nil {
+		if err := insertRestartReport(ctx, tx, VaultRestartReport{Org: r.Org, Vault: r.Vault, Epoch: r.Epoch, Link: link.Hash,
+			Notice: r.Notice, TimeMS: clock().UnixMilli()}); err != nil {
 			return err
-		}
-		if report != nil {
-			if err := report(ctx, rep); err != nil {
-				return fmt.Errorf("%w: %v", ErrReportUnavailable, err)
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_restart_reports SET delivered_ms=? WHERE org_id=? AND vault_id=? AND epoch=?`,
-				clock().UnixMilli(), r.Org, r.Vault, r.Epoch); err != nil {
-				return err
-			}
 		}
 		return event(WithOrg(ctx, r.Org), tx, user, "vault.feed_restart", r.Vault)
 	})

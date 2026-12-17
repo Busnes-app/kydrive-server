@@ -8,8 +8,6 @@ func HostedBase(t *testing.T) {
 	t.Helper()
 	if hostedBuild {
 		setMultiEnv(t, "https://id.krotri.app")
-		// A hosted vault must report restarts (TestHostedVaultRequiresRestartReportURL).
-		t.Setenv("KYDRIVE_VAULT_RESTART_REPORT_URL", "https://events.krotri.test/v1/kydrive")
 	}
 }
 

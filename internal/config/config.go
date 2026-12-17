@@ -1023,8 +1023,6 @@ func loadRestoreTrust(cfg *Config, development bool) error {
 		}
 	} else if getEnv("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE", "") != "" {
 		return errors.New("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE requires KYDRIVE_VAULT_RESTART_REPORT_URL")
-	} else if cfg.Database.Tenancy == "multi" && cfg.Vault.Publisher != nil {
-		return errors.New("a hosted (multi-tenant) vault requires KYDRIVE_VAULT_RESTART_REPORT_URL: vault restarts must reach the fleet monitor's event log")
 	}
 	return nil
 }

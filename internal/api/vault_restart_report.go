@@ -32,23 +32,21 @@ var restartReportClient = &http.Client{
 // backlog, which the fleet monitor alerts on.
 const restartReportAlert = 15 * time.Minute
 
-// RunVaultRestartReports delivers restart reports while ctx lives. Without a configured URL
-// (allowed only on a single-tenant install) it says once that reports are kept undelivered.
+// RunVaultRestartReports delivers restart reports while ctx lives, on an install with vault
+// keys. Without KYDRIVE_VAULT_RESTART_REPORT_URL it warns at start and keeps reports queued;
+// either way every pass logs an ALERT while a report is undelivered for over 15 minutes.
 func (s *Server) RunVaultRestartReports(ctx context.Context) {
-	if s.config.Vault.RestartReportURL == "" {
-		if s.config.Vault.Publisher != nil {
-			log.Print("[VAULT] KYDRIVE_VAULT_RESTART_REPORT_URL is not set: vault restart reports are kept, not delivered")
-		}
+	if s.config.Vault.Publisher == nil {
 		return
+	}
+	if s.config.Vault.RestartReportURL == "" {
+		log.Print("[VAULT] WARNING: KYDRIVE_VAULT_RESTART_REPORT_URL is not set: vault restart reports are kept, not delivered")
 	}
 	tick := time.NewTicker(restartReportTick)
 	defer tick.Stop()
 	for {
-		if err := s.deliverRestartReports(ctx); err != nil && ctx.Err() == nil {
+		if err := s.restartReportPass(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[VAULT] restart report not delivered: %v", err)
-		}
-		if n, oldest, err := s.store.Drive().VaultRestartReportBacklog(ctx); err == nil && n > 0 && time.Since(time.UnixMilli(oldest)) > restartReportAlert {
-			log.Printf("[VAULT] ALERT %d vault restart reports undelivered, oldest %s", n, time.Since(time.UnixMilli(oldest)).Round(time.Second))
 		}
 		select {
 		case <-ctx.Done():
@@ -58,8 +56,21 @@ func (s *Server) RunVaultRestartReports(ctx context.Context) {
 	}
 }
 
+// restartReportPass delivers what it can, then logs the backlog when its oldest report has
+// waited past restartReportAlert.
+func (s *Server) restartReportPass(ctx context.Context) error {
+	var err error
+	if s.config.Vault.RestartReportURL != "" {
+		err = s.deliverRestartReports(ctx)
+	}
+	if n, oldest, berr := s.store.Drive().VaultRestartReportBacklog(ctx); berr == nil && n > 0 && time.Since(time.UnixMilli(oldest)) > restartReportAlert {
+		log.Printf("[VAULT] ALERT %d vault restart reports undelivered, oldest %s", n, time.Since(time.UnixMilli(oldest)).Round(time.Second))
+	}
+	return err
+}
+
 // deliverRestartReports sends the pending reports oldest first and stops at the first failure,
-// which is counted and retried on the next tick.
+// which keeps its row, is counted and is retried on the next pass.
 func (s *Server) deliverRestartReports(ctx context.Context) error {
 	d := s.store.Drive()
 	pending, err := d.PendingVaultRestartReports(ctx, restartReportBatch)
@@ -77,22 +88,6 @@ func (s *Server) deliverRestartReports(ctx context.Context) error {
 	}
 	return nil
 }
-
-// restartReporter delivers a restart's report during its acceptance (drive.RestartVaultFeed),
-// or is nil when no event log is configured (single-tenant only).
-func (s *Server) restartReporter() func(context.Context, drive.VaultRestartReport) error {
-	if s.config.Vault.RestartReportURL == "" {
-		return nil
-	}
-	return func(ctx context.Context, r drive.VaultRestartReport) error {
-		ctx, cancel := context.WithTimeout(ctx, restartReportAcceptTimeout)
-		defer cancel()
-		return s.sendRestartReport(ctx, r)
-	}
-}
-
-// restartReportAcceptTimeout bounds a delivery made while a restart's transaction is open.
-const restartReportAcceptTimeout = 5 * time.Second
 
 func (s *Server) sendRestartReport(ctx context.Context, r drive.VaultRestartReport) error {
 	// The spec's four fields only: the org stays an outbox key.

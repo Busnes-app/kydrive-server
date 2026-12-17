@@ -259,10 +259,10 @@ Own drive schema and domain operations over the application's database and blob 
   conflict. `RestartVaultFeed` takes only v2 restarts, within `vault.FeedRestart.WithinCaps`
   (64 per restart, 256 per vault); a noticed one needs its stored notice to pass
   `vault.VerifyRestoreNotice` against the restart's fresh feed checkpoint (`NoNotice` is the
-  discard path), and every accepted restart adds its report in the same transaction; with an
-  event log configured, that transaction first delivers the report and refuses the restart
-  (`ErrReportUnavailable`) if delivery fails, so a later restore cannot remove a report the log
-  never got.
+  discard path), and every accepted restart queues its report in the same transaction; the
+  event log is advisory and never a condition of acceptance. Residual: a restore that removes
+  both a restart and its undelivered report loses that advisory event; `restore-notices list`
+  still names the lost epochs.
   `FencedVaultFeeds` lists fenced vaults for the operator tool. Tests: `TestVaultNoticesSchemaUpgrade`,
   `TestPostgresVaultNoticesSchemaUpgrade`; the PostgreSQL downgrade tests of earlier schemas drop
   the notice tables and the restart index.

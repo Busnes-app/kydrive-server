@@ -124,8 +124,9 @@ func TestE2EBuildOpensMultiTenantAndRequiresTestIssuer(t *testing.T) {
 	})
 }
 
-// A hosted (multi-tenant) vault must name the fleet monitor's event log for restart reports.
-func TestHostedVaultRequiresRestartReportURL(t *testing.T) {
+// The event log is advisory: a hosted (multi-tenant) vault starts without a restart report URL
+// (the report job warns and keeps reports queued), and takes one when set.
+func TestHostedVaultStartsWithoutRestartReportURL(t *testing.T) {
 	setMultiEnv(t, "https://id.e2e.test")
 	seeds := make([]byte, hybridsig.SeedBytes+ed25519.SeedSize)
 	rand.Read(seeds)
@@ -139,7 +140,7 @@ func TestHostedVaultRequiresRestartReportURL(t *testing.T) {
 	}
 	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
 	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
-	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KYDRIVE_VAULT_RESTART_REPORT_URL") {
+	if cfg, err := LoadFromEnv(); err != nil || cfg.Vault.RestartReportURL != "" {
 		t.Fatalf("hosted vault without a report URL: %v", err)
 	}
 	t.Setenv("KYDRIVE_VAULT_RESTART_REPORT_URL", "https://events.e2e.test/v1/kydrive")

@@ -44,10 +44,6 @@ CREATE TABLE drive_vault_restart_reports (
 // per epoch, so fewer than vault.MaxFeedEpochs) so devices can check them later.
 const MaxPendingVaultNotices = 32
 
-// ErrReportUnavailable: the fleet monitor's event log did not take a restart's report, so the
-// restart was not accepted. The manager tries again.
-var ErrReportUnavailable = errors.New("the fleet event log did not take the restart report")
-
 // ErrNoticeTrust: no operator restore key is configured, so no notice is accepted.
 var ErrNoticeTrust = errors.New("no operator restore key is configured")
 

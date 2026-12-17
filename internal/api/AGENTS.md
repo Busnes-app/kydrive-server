@@ -163,14 +163,14 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust
   (`VaultConfig.NoticeTrust`); `GET /api/vaults/{id}/notices` serves a vault's operator restore
   notices to members (`{notices}`; `TestVaultRestartNotice`).
-- `vault_restart_report.go`: with `KYDRIVE_VAULT_RESTART_REPORT_URL` set, the restart route
-  delivers the report before the restart commits (`restartReporter`, 5 s; a failure is 503 and
-  no restart). `RunVaultRestartReports` (a scheduled job) posts undelivered
+- `vault_restart_report.go`: the event log is advisory; the restart route never waits for it.
+  `RunVaultRestartReports` (a scheduled job, on an install with vault keys) posts undelivered
   restart reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each
-  minute, oldest first, stopping at the first failure, which stays undelivered; a backlog older
-  than 15 minutes logs `[VAULT] ALERT` each pass. The outbound report is only `vault`,
-  `restart_link`, `notice` and `time_ms`. Without a URL (single-tenant only) it logs once and
-  sends nothing (`TestVaultRestartReportDelivery`).
+  minute, oldest first, stopping at the first failure, whose row stays and counts the attempt;
+  a backlog older than 15 minutes logs `[VAULT] ALERT` each pass, with or without a URL. The
+  outbound report is only `vault`, `restart_link`, `notice` and `time_ms`. Without a URL it
+  warns at start and keeps reports queued (`TestVaultRestartReportDelivery`,
+  `TestVaultRestartReportQueuedWithoutURL`).
 - `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions
   and upload completions take an optional `KyDrive-Vault-Intent` header (base64url JSON
   `{id, base}`; `id` is 12 hex digits of creation time in Unix ms then 80 random bits;
