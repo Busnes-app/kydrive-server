@@ -579,6 +579,11 @@ func load(existing bool) (*Config, error) {
 		if cfg.Vault.WitnessURL == "" {
 			return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS requires KYDRIVE_VAULT_WITNESS_URL")
 		}
+		// A pin is checked only in the TLS handshake: over plain HTTP (development's loopback
+		// witness) it would check nothing, so pins need an https witness in every build.
+		if !strings.HasPrefix(cfg.Vault.WitnessURL, "https://") {
+			return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS requires an https KYDRIVE_VAULT_WITNESS_URL")
+		}
 		for _, field := range strings.Split(raw, ",") {
 			pin, err := base64.StdEncoding.DecodeString(strings.TrimSpace(field))
 			if err != nil || len(pin) != sha256.Size {
@@ -588,10 +593,10 @@ func load(existing bool) (*Config, error) {
 		}
 	}
 	// Hosted: the server's own witness reads (the self-check, the notice tool) need pinned TLS
-	// 1.3 (rollback spec §6.1), so the hosted build with vault keys does not start without the
-	// witness URL and its pins, whatever KY_ENV says. Only the non-hosted builds are exempt.
+	// 1.3 (rollback spec §6.1), so the hosted build with vault keys does not start without an
+	// https witness URL and its pins, whatever KY_ENV says. Only the non-hosted builds are exempt.
 	if hostedBuild && cfg.Vault.Publisher != nil && cfg.Vault.Witness != nil && len(cfg.Vault.WitnessPins) == 0 {
-		return nil, errors.New("a multi-tenant install with vault keys requires KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS")
+		return nil, errors.New("a multi-tenant install with vault keys requires an https KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS")
 	}
 	if err := loadRestoreTrust(cfg, env == "development"); err != nil {
 		return nil, err

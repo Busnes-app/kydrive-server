@@ -179,14 +179,25 @@ func TestHostedVaultRequiresWitnessPins(t *testing.T) {
 		t.Setenv("KY_ENV", env)
 		for _, url := range []string{"", "https://witness.example.test"} {
 			t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
-			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS") {
+			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires an https KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS") {
 				t.Fatalf("KY_ENV=%q, witness URL %q without pins: %v", env, url, err)
+			}
+		}
+	}
+	// Valid pins never admit a plain HTTP witness, which would skip the TLS pin check: not even
+	// development's loopback HTTP (council #314 r3, Security).
+	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	for _, env := range []string{"development", ""} {
+		t.Setenv("KY_ENV", env)
+		for _, url := range []string{"http://localhost:18970", "http://127.0.0.1:18970"} {
+			t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
+			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires an https KYDRIVE_VAULT_WITNESS_URL") {
+				t.Fatalf("KY_ENV=%q, pinned witness %q: %v", env, url, err)
 			}
 		}
 	}
 	t.Setenv("KY_ENV", "production")
 	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
-	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if cfg, err := LoadFromEnv(); err != nil || len(cfg.Vault.WitnessPins) != 1 {
 		t.Fatalf("pinned witness: %v", err)
 	}
