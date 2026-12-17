@@ -431,7 +431,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	}
 	intent := WriteIntent{ID: id, Vault: v.records[0].Vault, Base: pin, Records: []string{write.Record()}, Head: must(v.ed.FeedHead(lateTree))}
 
-	c := must(DecodeCancelled(intent.Vault, nil))
+	c := must(DecodeCancelled(intent.Vault, nil, 0))
 	if out, err := v.ed.SettleIntent(tree, intent, CancelCommitted, &c); err != nil || out != IntentKeep {
 		t.Fatalf("committed but not in the feed: %v %v", out, err)
 	}
@@ -470,7 +470,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	byHead := Cancelled{Vault: intent.Vault, Writes: []CancelledWrite{{Head: intent.Head, Records: []string{vault.Digest([]byte("unrelated"))}}}}
 	check("by head alone", late, &byHead)
 	// After a reload of the stored list.
-	reloaded, err := DecodeCancelled(intent.Vault, stored)
+	reloaded, err := DecodeCancelled(intent.Vault, stored, c.Recorded())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	if out, err := v.ed.SettleIntent(tree, next, CancelCancelled, &full); !errors.Is(err, ErrTooManyCancelled) || out != IntentKeep || len(full.Writes) != MaxCancelled {
 		t.Fatalf("the 257th cancellation: %v %v, %d listed", out, err, len(full.Writes))
 	}
-	if _, err := DecodeCancelled(intent.Vault, full.Encode()); err != nil {
+	if _, err := DecodeCancelled(intent.Vault, full.Encode(), full.Recorded()); err != nil {
 		t.Fatalf("a full list: %v", err)
 	}
 
@@ -501,9 +501,29 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 		"too long":      tooLong.Encode(),
 		"bad digest":    []byte(strings.Replace(string(stored), c.Writes[0].Records[0], "x", 1)),
 	} {
-		if _, err := DecodeCancelled(intent.Vault, data); !errors.Is(err, ErrCancelledDamaged) {
+		if _, err := DecodeCancelled(intent.Vault, data, 1); !errors.Is(err, ErrCancelledDamaged) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	// Erased or cut short after a cancellation: a zero-byte value, an absent list, or one with
+	// fewer writes than were recorded. An absent list is empty only while nothing was recorded.
+	for name, in := range map[string]struct {
+		data     []byte
+		recorded int
+	}{
+		"zero bytes":          {[]byte{}, 1},
+		"zero bytes, never":   {[]byte{}, 0},
+		"absent":              {nil, 1},
+		"fewer than recorded": {Cancelled{Vault: intent.Vault}.Encode(), 1},
+		"more than recorded":  {stored, 0},
+		"negative count":      {nil, -1},
+	} {
+		if _, err := DecodeCancelled(intent.Vault, in.data, in.recorded); !errors.Is(err, ErrCancelledDamaged) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if empty, err := DecodeCancelled(intent.Vault, nil, 0); err != nil || empty.Recorded() != 0 {
+		t.Fatalf("no list on a device that never cancelled: %v", err)
 	}
 	damaged := Cancelled{Vault: uuid.NewString()}
 	tr := NewTree(v.records[0].Vault)

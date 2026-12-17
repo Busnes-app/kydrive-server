@@ -78,22 +78,36 @@ func (c Cancelled) check(vaultID string) error {
 	return nil
 }
 
-// DecodeCancelled reads a vault's stored list; no stored list is an empty one. Anything that
-// does not parse exactly, names another vault or holds an invalid write is ErrCancelledDamaged.
-func DecodeCancelled(vaultID string, data []byte) (Cancelled, error) {
-	if len(data) == 0 {
+// DecodeCancelled reads a vault's stored list. data is nil only when no list is stored, and
+// recorded is how many cancelled writes this device has recorded for the vault, kept with the
+// pins in the same write as the list (Cancelled.Recorded). Absent data is an empty list only
+// while recorded is 0. Present data, a zero-byte value included, must parse exactly, name this
+// vault, hold valid writes and hold exactly recorded writes, as the list is never pruned.
+// Anything else is ErrCancelledDamaged and the vault stays closed, so a list that was erased or
+// cut short cannot hide a cancellation.
+func DecodeCancelled(vaultID string, data []byte, recorded int) (Cancelled, error) {
+	if recorded < 0 || recorded > MaxCancelled {
+		return Cancelled{}, ErrCancelledDamaged
+	}
+	if data == nil {
+		if recorded != 0 {
+			return Cancelled{}, ErrCancelledDamaged
+		}
 		return Cancelled{Vault: vaultID}, nil
 	}
 	var c Cancelled
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&c) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || c.check(vaultID) != nil {
+	if dec.Decode(&c) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || c.check(vaultID) != nil || len(c.Writes) != recorded {
 		return Cancelled{}, ErrCancelledDamaged
 	}
 	return c, nil
 }
 
-// Encode is what the device stores with the pins.
+// Recorded is the count the device stores with the pins, in the same write as Encode's bytes.
+func (c Cancelled) Recorded() int { return len(c.Writes) }
+
+// Encode is what the device stores with the pins, beside Recorded.
 func (c Cancelled) Encode() []byte {
 	data, _ := json.Marshal(c)
 	return data

@@ -68,7 +68,10 @@ and the WebAssembly adapter.
   lifetime, never pruned); a full list (`MaxCancelled`, 256) keeps the intent
   (`ErrTooManyCancelled`, reseed). `FeedCheck.Cancelled` makes `CheckFeed` refuse a feed holding
   a listed head or any listed entry record at any position (`ErrFeedCancelledSaved`); a damaged
-  list (`DecodeCancelled`) closes the vault (`ErrCancelledDamaged`).
+  list closes the vault (`ErrCancelledDamaged`): `DecodeCancelled` takes the
+  recorded count the device stores with the pins (`Cancelled.Recorded`), so a zero-byte, absent
+  or shortened list after a cancellation is damaged; only a device that never cancelled may have
+  no list.
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
   (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
