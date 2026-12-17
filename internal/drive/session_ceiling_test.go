@@ -202,6 +202,9 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		`DROP TABLE drive_unresolved_writes`,
 		// Schema 54 (write intents) goes too.
 		`DROP TABLE drive_vault_intents`,
+		// The restore notices (the next schema version) go too.
+		`DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
+		`DROP INDEX IF EXISTS drive_vault_feed_restarts`, // dropping the epoch column above already removed it
 		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

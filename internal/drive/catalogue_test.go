@@ -232,6 +232,7 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_version_purges`,
 		`DROP TABLE drive_vault_nonces`,
 		`DROP TABLE drive_vault_intents`,
+		`DROP TABLE drive_vault_notices, drive_vault_restart_reports`,
 		`DROP TABLE drive_vault_feed`,
 		`DROP TABLE drive_vault_retired_rooms`,
 		`DROP TABLE drive_vault_recovery`,

@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
+  operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
+  now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
+  noticed restart only when its stored notice matches exactly (`vault.VerifyRestoreNotice`).
+  `GET /api/vaults/{id}/notices` serves notices to members. Restart reports go to the fleet
+  monitor's event log at least once, as an advisory trail (startup warns without its URL), with
+  a keyed org tag instead of the org ID (`KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE`, optional). New `kydrive-server vault
+  restore-notices list|sign|load` operator command; new settings `KYDRIVE_VAULT_DEPLOYMENT`,
+  `KYDRIVE_VAULT_RESTORE_KEYS`, `KYDRIVE_VAULT_RESTART_REPORT_URL` and
+  `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` (`docs/VAULT-INTEGRATION.md`).
 - **Vault rollback protection, client protocol** (`docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`
   §4–§5): `pkg/vaultclient` checks several floors per vault (`FeedCheck.Pins`, the seen-heads
   record slot, `HistoryInput.Pins`) and refuses a fork (`ErrFeedForked`); adds the seen-heads
