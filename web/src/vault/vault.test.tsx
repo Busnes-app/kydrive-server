@@ -4,10 +4,19 @@ import { FakeVault, RECOVERY, SECRET_KEY } from './fake.test-support';
 import { CHUNK, FeedRolledBack, PinChanged, VaultChanged, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import type { Workspace } from '../pages/drive/client';
+import { useState } from 'react';
+import type { ReactNode } from 'react';
+import { CodeNoticeContext, LegalFooter } from '../components/LegalFooter';
 
 let fake: FakeVault;
 vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
 const { EncryptedDrive, NOTICE } = await import('./EncryptedDrive');
+
+// EncryptedDrive turns the notice on under the app frame's legal footer; frame it the same way here.
+function Framed({ children }: { children: ReactNode }) {
+  const [notice, setNotice] = useState(false);
+  return <CodeNoticeContext.Provider value={setNotice}>{children}<LegalFooter notice={notice} /></CodeNoticeContext.Provider>;
+}
 
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin };
 const enc = new TextEncoder();
@@ -546,8 +555,8 @@ const ws = (over: Partial<Workspace> = {}): Workspace => ({ id: 'w1', name: 'My 
 describe('EncryptedDrive', () => {
   it('sets up a key, shows the recovery key once with its warning, then creates and binds the vault', async () => {
     const bound = vi.fn();
-    render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
-    expect(screen.getByText(NOTICE)).toBeTruthy();
+    render(<Framed><EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} /></Framed>);
+    expect(screen.getByText(NOTICE).closest('footer.ky-legal-footer')).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
     const [pass, again] = await screen.findAllByLabelText(/Passphrase/);
     fireEvent.change(pass, { target: { value: 'short' } });
@@ -567,7 +576,7 @@ describe('EncryptedDrive', () => {
   });
 
   it('tells a non-manager that a manager must open the workspace first', async () => {
-    render(<EncryptedDrive workspace={ws({ kind: 'shared', role: 'editor', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<Framed><EncryptedDrive workspace={ws({ kind: 'shared', role: 'editor', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
     expect(await screen.findByText(/A manager of this workspace must open it once/)).toBeTruthy();
     expect(screen.getByText(NOTICE)).toBeTruthy();
     expect(fake.requests).toEqual([]);
@@ -591,7 +600,7 @@ describe('EncryptedDrive', () => {
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Plans' });
     await s.upload(vault, '', new File(['x'], 'notes.txt'), 'notes.txt', () => {});
     resetVaultSession();
-    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<Framed><EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByRole('button', { name: 'notes.txt' })).toBeTruthy();
