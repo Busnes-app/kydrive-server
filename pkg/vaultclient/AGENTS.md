@@ -43,10 +43,32 @@ and the WebAssembly adapter.
   and `Tree.Epochs` list every epoch up to the current) is held or acknowledged lost, the
   current epoch's checkpoint names exactly its head (`ErrFeedBehind` when ahead) and the next
   epoch is `NextUnknown`. Callers show and sign nothing while `Tree.Confirmed` is false.
-  `SignFeedRestart` (managers) acknowledges the loss up to the witness's head, or up to the
-  manager's pin when the checkpoint carries `restored_ms`, into the epoch the caller names (the
-  first the witness does not know, via `FeedLog`; at most 64 ahead, skipped epochs lost whole). A restart verifies only from a
-  manager at a verified membership head, with `From` equal to the computed head.
+  Floors (rollback protection spec §4.3, `docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`):
+  `FeedCheck.Pin`, `Pins`, the seen-heads `Record` slot and the Session's floor are each checked
+  on their own (`Tree.checkFloor`): held, or covered by a verified restart. The same log and
+  sequence with another hash is `ErrFeedForked`, which outranks a rollback; a non-zero
+  `Record.Via` must be a served restart starting the slot's epoch. `HistoryInput.Pins` does the
+  same for the membership log.
+  `SignFeedRestart(t, RestartInput)` (managers) acknowledges the loss up to the witness's head,
+  or up to a floor of the current epoch when the checkpoint carries `restored_ms`, into
+  `max(FirstUnknown, highest floor epoch + 1)` (at most `vault.MaxFeedEpochSkip` ahead and below
+  `vault.MaxFeedEpochs`; skipped epochs lost whole). It refuses when any floor stays uncovered.
+  With a `RestoreNotice` it signs exactly the notice's restart after `vault.VerifyRestoreNotice`;
+  without one it signs the discard restart (`vault.NoNotice`). A restart verifies only from a
+  manager at a verified membership head, with `From` equal to the computed head, within the
+  epoch caps. `CheckRestartNotice` is a reader's check of a feed restart against its notice
+  (issued and bound; freshness was the acceptance check).
+- `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
+  (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
+  under `kydrive-seen-heads-v1` and sealed with age to the account recipient (a successor to
+  both keys). Each entry signs its own log index, sequence and previous hash. `VerifySeen`
+  checks every entry from the pin (or the current log's start) to the head: digest, chain,
+  decryption, signature, position, `CheckSeenFloors` against the entry before, rollover after
+  exactly `SeenLogEntries` entries, successor and first entry naming each other's key, a head
+  that is a normal entry, and a fresh seen-heads witness checkpoint naming exactly the head
+  (`ErrSeenBehind` when ahead). A gap is `ErrSeenRefused`. Keys come only from the device's own
+  identities. `StartSeen`, `SeenRecord.Append` (rollover included) and `Rotate` write entries;
+  `SeenRecord.Reduced` is §4.5. KyIdentity storage and the web flow are separate PRs.
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
   `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is

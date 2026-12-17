@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback protection, client protocol** (`docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`
+  §4–§5): `pkg/vaultclient` checks several floors per vault (`FeedCheck.Pins`, the seen-heads
+  record slot, `HistoryInput.Pins`) and refuses a fork (`ErrFeedForked`); adds the seen-heads
+  record entry, its read rule and writer; and signs restarts as `FeedRestart` v2 with a restore
+  notice digest (or none, the discard path), with the epoch chosen above every floor and capped
+  at 64 per restart and 256 per vault. `internal/vault` adds `RestoreNotice` and its checks.
+  The web vault keeps its current flow (`treeRestart` passes the pin as the only floor); the
+  server-side notice checks, KyIdentity storage and the web flow follow in separate changes.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

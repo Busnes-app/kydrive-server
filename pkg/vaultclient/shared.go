@@ -45,6 +45,10 @@ type HistoryInput struct {
 	// a device that has never opened the vault cannot tell an old head from the newest.
 	Pin       *vault.Head
 	FirstOpen bool
+	// Pins are further floors for the membership log, such as the vault's slot in the verified
+	// seen-heads record (SeenSlot.Membership). Each must, on its own, be held by the history;
+	// a pin at a held sequence with another hash is a fork.
+	Pins []vault.Head
 }
 
 // key returns the user's key, current or from their recovery chain, with this fingerprint.
@@ -160,12 +164,20 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	current := in.Records[len(in.Records)-1]
 	head := vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}
 	verified := verifiedHistory{head, in.Records, pinned, proofs}
-	if in.Pin == nil && !in.FirstOpen {
+	if in.Pin == nil && len(in.Pins) == 0 && !in.FirstOpen {
 		return verifiedHistory{}, errors.New("Pass the vault head this device saw last, or FirstOpen if it never opened the vault")
 	}
-	floor, seen := b.floor[in.Invite.Vault]
-	if in.Pin != nil && !verified.holds(*in.Pin) || seen && !verified.holds(floor) {
-		return verifiedHistory{}, errors.New("The vault log is older than one this device has seen: it was rolled back or forked")
+	floors := slices.Clone(in.Pins)
+	if in.Pin != nil {
+		floors = append(floors, *in.Pin)
+	}
+	if floor, seen := b.floor[in.Invite.Vault]; seen {
+		floors = append(floors, floor)
+	}
+	for _, p := range floors {
+		if !verified.holds(p) {
+			return verifiedHistory{}, errors.New("The vault log is older than one this device has seen: it was rolled back or forked")
+		}
 	}
 	return verified, nil
 }

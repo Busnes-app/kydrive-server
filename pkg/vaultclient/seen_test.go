@@ -1,0 +1,601 @@
+//go:build !js
+
+package vaultclient
+
+import (
+	"errors"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// seenServer plays KyIdentity's seen-heads store (append only at the exact head) and forwards
+// each append's receipt to a real seen-heads witness, as a device does.
+type seenServer struct {
+	t           *testing.T
+	org, user   string
+	device      string
+	keys        []MemberKey
+	logs        map[int64][]SeenLink
+	ids         map[int64]string
+	last        int64
+	witnessKey  *hybridsig.PrivateKey
+	publisher   *hybridsig.PrivateKey
+	witness     *vault.Witness
+	restoredWit bool
+}
+
+func newSeenServer(t *testing.T, ids ...*Identity) *seenServer {
+	t.Helper()
+	s := &seenServer{t: t, org: uuid.NewString(), user: "usr_a", device: uuid.NewString(), logs: map[int64][]SeenLink{}, ids: map[int64]string{},
+		witnessKey: must(hybridsig.Generate()), publisher: must(hybridsig.Generate())}
+	for _, id := range ids {
+		s.keys = append(s.keys, id.PublicKey())
+	}
+	s.newWitness(false)
+	return s
+}
+
+func (s *seenServer) newWitness(restored bool) {
+	s.t.Helper()
+	init := vault.InitializeWitness
+	if restored {
+		init = vault.InitializeRestoredWitness
+	}
+	w := must(init(s.t.Context(), filepath.Join(s.t.TempDir(), "seen.db"), markerPath(s.t), s.witnessKey, s.publisher.Public()))
+	s.t.Cleanup(func() { w.Close() })
+	s.witness = w
+}
+
+// put appends writes in order, each only at its log's exact head (If-Match), and forwards.
+func (s *seenServer) put(writes ...SeenWrite) {
+	s.t.Helper()
+	for _, w := range writes {
+		links := s.logs[w.Log]
+		if len(links) == 0 {
+			s.ids[w.Log] = w.Link.Link.Previous
+			if w.Link.Link.Sequence != 2 {
+				s.t.Fatal("a log must start at sequence 2")
+			}
+		} else if prev := links[len(links)-1].Link; w.Link.Link.Previous != prev.Hash() || w.Link.Link.Sequence != prev.Sequence+1 {
+			s.t.Fatalf("412: write %+v after %+v", w.Link.Link, prev)
+		}
+		s.logs[w.Log] = append(links, w.Link)
+		s.last = max(s.last, w.Log)
+		s.forward(w.Log)
+	}
+}
+
+// anchor finds a log's anchor among the account's keys.
+func (s *seenServer) anchor(index int64) vault.Link {
+	for _, k := range s.keys {
+		if a := SeenAnchor(s.org, s.user, k.Fingerprint(), index); a.Hash() == s.ids[index] {
+			return a
+		}
+	}
+	s.t.Fatal("no anchor")
+	return vault.Link{}
+}
+
+func (s *seenServer) forward(index int64) {
+	s.t.Helper()
+	log := s.ids[index]
+	var seen int64
+	if cp, err := s.witness.Current(s.t.Context(), log); err == nil {
+		seen = cp.Head.Sequence
+	}
+	all := append([]vault.Link{s.anchor(index)}, func() (out []vault.Link) {
+		for _, l := range s.logs[index] {
+			out = append(out, l.Link)
+		}
+		return
+	}()...)
+	var receipts []vault.Receipt
+	for _, l := range all {
+		if l.Sequence > seen {
+			receipts = append(receipts, must(vault.SignReceipt(s.publisher, log, l)))
+		}
+	}
+	for len(receipts) > 0 {
+		n := min(len(receipts), vault.MaxReceipts)
+		if _, err := s.witness.Advance(s.t.Context(), log, receipts[:n]); err != nil {
+			s.t.Fatal(err)
+		}
+		receipts = receipts[n:]
+	}
+}
+
+// serve is what GET returns from the pin (or the last log's start) to the head.
+func (s *seenServer) serve(pin *SeenPin) []SeenLogLinks {
+	from, after := s.last, int64(1)
+	if pin != nil {
+		from, after = pin.Log, pin.Head.Sequence-1
+	}
+	var out []SeenLogLinks
+	for i := from; i <= s.last; i++ {
+		var links []SeenLink
+		for _, l := range s.logs[i] {
+			if i != from || l.Link.Sequence > after {
+				links = append(links, l)
+			}
+		}
+		out = append(out, SeenLogLinks{Index: i, Links: links})
+	}
+	return out
+}
+
+func (s *seenServer) read(ids []*Identity, pin *SeenPin) (SeenRecord, error) {
+	return s.readLogs(ids, pin, s.serve(pin))
+}
+
+func (s *seenServer) readLogs(ids []*Identity, pin *SeenPin, logs []SeenLogLinks) (SeenRecord, error) {
+	s.t.Helper()
+	cp, err := s.witness.Current(s.t.Context(), s.ids[logs[len(logs)-1].Index])
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return VerifySeen(SeenRead{Org: s.org, User: s.user, Identities: ids, Pin: pin, Logs: logs, Witness: s.witnessKey.Public(), Checkpoint: cp}, time.Now())
+}
+
+// head is the record head as the server holds it, verified by a device with ids.
+func (s *seenServer) head(ids ...*Identity) SeenRecord {
+	s.t.Helper()
+	r, err := s.read(ids, nil)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return r
+}
+
+// forge writes a raw entry after the head of log index, bypassing Append's floor check, as a
+// buggy or hostile writer holding the account key could.
+func (s *seenServer) forge(id *Identity, index int64, kind SeenKind, slots []SeenSlot, edit func(*SeenEntry)) SeenWrite {
+	s.t.Helper()
+	links := s.logs[index]
+	e := SeenEntry{Org: s.org, User: s.user, Device: s.device, Kind: kind, Log: index, Slots: sortSlots(slots)}
+	if len(links) == 0 {
+		e.Sequence, e.Previous = 2, SeenLog(s.org, s.user, id.PublicKey().Fingerprint(), index)
+	} else {
+		last := links[len(links)-1].Link
+		e.Sequence, e.Previous = last.Sequence+1, last.Hash()
+	}
+	if edit != nil {
+		edit(&e)
+	}
+	l, err := sealSeen(id, e)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return SeenWrite{Log: index, Link: l}
+}
+
+// slot is a vault's floors with a membership head and a feed head in an epoch.
+func slot(vaultID string, membership, feed, epoch int64, via string) SeenSlot {
+	m := vault.Digest([]byte("membership " + vaultID))
+	return SeenSlot{Vault: vaultID, Membership: vault.Head{Log: m, Sequence: membership, Hash: vault.Digest([]byte{byte(membership)})},
+		Feed: vault.Head{Log: vault.FeedLog(m, epoch), Sequence: feed, Hash: vault.Digest([]byte{byte(feed), byte(epoch)})}, Epoch: epoch, Via: via}
+}
+
+func ids(i ...*Identity) []*Identity { return i }
+
+// The record: an honest chain verifies from a pin and from the current log's start; a stale
+// read is ahead of by the witness; a bad digest, signature, account, vault or position is
+// refused, never ignored; entry sizes depend only on the bucket.
+func TestSeenHeadsRecord(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	s := newSeenServer(t, id)
+	a, b := uuid.NewString(), uuid.NewString()
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	r := s.head(id)
+	if r.Reduced(a) || !r.Reduced(b) || r.Log != 0 || r.Head.Sequence != 2 {
+		t.Fatalf("record %+v", r)
+	}
+	pin := r.Pin()
+	writes := must(r.Append(id, s.device, []SeenSlot{slot(a, 2, 3, 0, ""), slot(b, 1, 2, 0, "")}, 0))
+	if len(writes) != 1 || writes[0].Link.Link.Previous != r.Head.Hash {
+		t.Fatalf("append %+v does not follow the head (If-Match)", writes)
+	}
+	s.put(writes...)
+	stale := s.serve(nil)
+	stale[0].Links = stale[0].Links[:1]
+	if _, err := s.readLogs(ids(id), nil, stale); !errors.Is(err, ErrSeenBehind) {
+		t.Fatalf("stale record: %v", err)
+	}
+	r2, err := s.read(ids(id), &pin)
+	if err != nil {
+		t.Fatalf("pinned read: %v", err)
+	}
+	if got, _ := r2.Slot(b); got != slot(b, 1, 2, 0, "") || r2.Reduced(b) {
+		t.Fatalf("slot %+v", got)
+	}
+	// Older heads are refused by Append itself.
+	if _, err := r2.Append(id, s.device, []SeenSlot{slot(a, 2, 2, 0, "")}, 0); err == nil {
+		t.Fatal("append dropped a floor")
+	}
+	// A fork against the local pin.
+	fork := pin
+	fork.Head.Hash = vault.Digest([]byte("fork"))
+	if _, err := s.read(ids(id), &fork); err == nil {
+		t.Fatal("forked pin accepted")
+	}
+
+	// Tampered served entries.
+	other := must(GenerateIdentity())
+	mixed := &Identity{member: id.member, signing: other.signing} // sealed to the account, signed by another key
+	tamper := map[string]func() []SeenLogLinks{
+		"digest": func() []SeenLogLinks {
+			l := s.serve(nil)
+			l[0].Links[1].Sealed = append([]byte{}, l[0].Links[1].Sealed...)
+			l[0].Links[1].Sealed[len(l[0].Links[1].Sealed)-1] ^= 1
+			return l
+		},
+		"signature": func() []SeenLogLinks { return s.withForged(id, mixed, nil) },
+		"account": func() []SeenLogLinks {
+			return s.withForged(id, id, func(e *SeenEntry) { e.User = "usr_b" })
+		},
+		"org": func() []SeenLogLinks {
+			return s.withForged(id, id, func(e *SeenEntry) { e.Org = uuid.NewString() })
+		},
+		"replayed entry": func() []SeenLogLinks {
+			// KyIdentity re-appends an older sealed entry as a new link (and could forward it).
+			l := s.serve(nil)
+			old := l[0].Links[0]
+			last := l[0].Links[len(l[0].Links)-1].Link
+			l[0].Links = append(l[0].Links, SeenLink{Link: vault.Link{Sequence: last.Sequence + 1, Previous: last.Hash(), Record: old.Link.Record}, Sealed: old.Sealed})
+			return l
+		},
+	}
+	for name, served := range tamper {
+		if _, err := s.readLogs(ids(id), nil, served()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// A slot naming no valid vault cannot be encoded, and raw bytes for one are refused.
+	bad := r2.Entry
+	bad.Slots = []SeenSlot{slot(a, 2, 3, 0, "")}
+	bad.Slots[0].Vault = uuid.Nil.String()
+	if _, err := bad.encode(); err == nil {
+		t.Error("an invalid vault encoded")
+	}
+	good := r2.Entry
+	encoded := must(good.encode())
+	at := seenHeaderBytes
+	copy(encoded[at:at+16], make([]byte, 16))
+	if _, err := decodeSeen(encoded); err == nil {
+		t.Error("an invalid vault decoded")
+	}
+
+	// Sizes depend on the bucket alone.
+	size := func(n int) int {
+		var slots []SeenSlot
+		for range n {
+			slots = append(slots, slot(uuid.NewString(), 1, 2, 0, ""))
+		}
+		return len(must(StartSeen(id, s.org, s.user, s.device, slots, 0, false)).Link.Sealed)
+	}
+	if size(1) != size(16) || size(16) >= size(17) || size(17) != size(64) {
+		t.Errorf("sizes %d %d %d %d", size(1), size(16), size(17), size(64))
+	}
+	if _, err := StartSeen(id, s.org, s.user, s.device, make([]SeenSlot, MaxSeenVaults+1), 0, false); err == nil {
+		t.Error("an entry above the vault limit")
+	}
+}
+
+// withForged serves the record with one more raw entry by signer, edited by edit.
+func (s *seenServer) withForged(reader, signer *Identity, edit func(*SeenEntry)) []SeenLogLinks {
+	s.t.Helper()
+	head := s.head(reader)
+	w := s.forge(signer, head.Log, SeenNormal, head.Entry.Slots, edit)
+	l := s.serve(nil)
+	l[len(l)-1].Links = append(l[len(l)-1].Links, w.Link)
+	return l
+}
+
+// An intermediate entry that drops a floor, and a later one that restores it, are refused by
+// pinned and fresh devices alike: every transition is checked.
+func TestSeenHeadsIntermediateDrop(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	s := newSeenServer(t, id)
+	a := uuid.NewString()
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 5, 0, "")}, 0, false)))
+	pin := s.head(id).Pin()
+	s.put(s.forge(id, 0, SeenNormal, []SeenSlot{slot(a, 1, 3, 0, "")}, nil)) // drops the feed floor
+	s.put(s.forge(id, 0, SeenNormal, []SeenSlot{slot(a, 1, 6, 0, "")}, nil)) // and restores it
+	if _, err := s.read(ids(id), &pin); err == nil {
+		t.Fatal("pinned device accepted a dropped floor")
+	}
+	if _, err := s.read(ids(id), nil); err == nil {
+		t.Fatal("fresh device accepted a dropped floor")
+	}
+}
+
+// fillLog appends honest entries until log index holds n entries.
+func (s *seenServer) fillLog(id *Identity, index int64, n int, slots []SeenSlot) {
+	s.t.Helper()
+	for int64(len(s.logs[index])) < int64(n) {
+		s.put(s.forge(id, index, SeenNormal, slots, nil))
+	}
+}
+
+// TestSeenHeadsDropAndRestoreBeforeRollover (§10): a signed entry lowers a floor and a later
+// one, before and across a rollover, restores it. A device pinned before the drop is refused;
+// a device served a gap is refused; the honest rollover is accepted, a forged one refused.
+func TestSeenHeadsDropAndRestoreBeforeRollover(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	a := uuid.NewString()
+	high, low := []SeenSlot{slot(a, 1, 5, 0, "")}, []SeenSlot{slot(a, 1, 3, 0, "")}
+
+	// Honest: a full log rolls over through Append, and every device reads across it.
+	s := newSeenServer(t, id)
+	s.put(must(StartSeen(id, s.org, s.user, s.device, high, 0, false)))
+	early := s.head(id).Pin()
+	s.fillLog(id, 0, SeenLogEntries, high)
+	r := s.head(id)
+	writes := must(r.Append(id, s.device, high, 0))
+	if len(writes) != 2 || writes[0].Log != 0 || writes[1].Log != 1 {
+		t.Fatalf("append at a full log: %+v", writes)
+	}
+	s.put(writes...)
+	across, err := s.read(ids(id), &early)
+	if err != nil || across.Log != 1 {
+		t.Fatalf("pinned read across the rollover: %+v %v", across, err)
+	}
+	if _, err := s.read(ids(id), nil); err != nil {
+		t.Fatalf("fresh read of the new log: %v", err)
+	}
+	// Gaps: a missing entry in the middle, the next log withheld, the pin's log compacted.
+	gap := s.serve(&early)
+	gap[0].Links = slices.Delete(slices.Clone(gap[0].Links), 100, 101)
+	if _, err := s.readLogs(ids(id), &early, gap); err == nil {
+		t.Error("a gap in the log accepted")
+	}
+	if _, err := s.readLogs(ids(id), &early, s.serve(&early)[:1]); err == nil {
+		t.Error("a log ending in its rollover accepted as the head")
+	}
+	if _, err := s.readLogs(ids(id), &early, s.serve(&early)[1:]); err == nil {
+		t.Error("a pin into a compacted log accepted")
+	}
+
+	// Forged rollovers: early, at a normal position, and one whose next log changes its slots.
+	for name, build := range map[string]func(s *seenServer){
+		"early rollover": func(s *seenServer) {
+			s.put(s.forge(id, 0, SeenRollover, high, nil))
+			s.put(s.forge(id, 1, SeenNormal, high, func(e *SeenEntry) { e.Cites = s.logs[0][len(s.logs[0])-1].Link.Hash() }))
+		},
+		"normal entry past the log": func(s *seenServer) {
+			s.fillLog(id, 0, SeenLogEntries+1, high)
+		},
+		"next log changes slots": func(s *seenServer) {
+			s.fillLog(id, 0, SeenLogEntries, high)
+			s.put(s.forge(id, 0, SeenRollover, high, nil))
+			s.put(s.forge(id, 1, SeenNormal, []SeenSlot{slot(a, 1, 6, 0, "")}, func(e *SeenEntry) { e.Cites = s.logs[0][len(s.logs[0])-1].Link.Hash() }))
+		},
+		"next log cites another link": func(s *seenServer) {
+			s.fillLog(id, 0, SeenLogEntries, high)
+			s.put(s.forge(id, 0, SeenRollover, high, nil))
+			s.put(s.forge(id, 1, SeenNormal, high, func(e *SeenEntry) { e.Cites = vault.Digest([]byte("x")) }))
+		},
+	} {
+		s := newSeenServer(t, id)
+		s.put(must(StartSeen(id, s.org, s.user, s.device, high, 0, false)))
+		pin := s.head(id).Pin()
+		build(s)
+		if _, err := s.read(ids(id), &pin); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+
+	// Drops: before the rollover, in the rollover itself, and across it in the next log.
+	for name, build := range map[string]func(s *seenServer){
+		"before the rollover": func(s *seenServer) {
+			s.fillLog(id, 0, SeenLogEntries-2, high)
+			s.put(s.forge(id, 0, SeenNormal, low, nil))
+			s.put(s.forge(id, 0, SeenNormal, high, nil))
+			s.put(s.forge(id, 0, SeenRollover, high, nil))
+			s.put(s.forge(id, 1, SeenNormal, high, func(e *SeenEntry) { e.Cites = s.logs[0][len(s.logs[0])-1].Link.Hash() }))
+		},
+		"across the rollover": func(s *seenServer) {
+			s.fillLog(id, 0, SeenLogEntries, high)
+			s.put(s.forge(id, 0, SeenRollover, low, nil))
+			s.put(s.forge(id, 1, SeenNormal, low, func(e *SeenEntry) { e.Cites = s.logs[0][len(s.logs[0])-1].Link.Hash() }))
+			s.put(s.forge(id, 1, SeenNormal, high, nil))
+		},
+	} {
+		s := newSeenServer(t, id)
+		s.put(must(StartSeen(id, s.org, s.user, s.device, high, 0, false)))
+		pin := s.head(id).Pin()
+		build(s)
+		if _, err := s.read(ids(id), &pin); err == nil {
+			t.Errorf("%s: a device pinned before the drop accepted", name)
+		}
+	}
+}
+
+// A key rotation, then a rollover of the new key's log, verifies for a device holding both
+// keys from a pin before the rotation, and for one holding only the new key from the current
+// log's start. A successor and first entry that do not name each other's key are refused.
+func TestSeenHeadsRotationAcrossRollover(t *testing.T) {
+	t.Parallel()
+	old, replacement := must(GenerateIdentity()), must(GenerateIdentity())
+	a := uuid.NewString()
+	slots := []SeenSlot{slot(a, 1, 2, 0, "")}
+	s := newSeenServer(t, old, replacement)
+	s.put(must(StartSeen(old, s.org, s.user, s.device, slots, 0, false)))
+	pin := s.head(old).Pin()
+	s.put(s.forge(old, 0, SeenNormal, slots, nil))
+	s.put(must(s.head(old).Rotate(old, replacement, s.device))...)
+	r, err := s.read(ids(old, replacement), &pin)
+	if err != nil || r.Key.Fingerprint() != replacement.PublicKey().Fingerprint() {
+		t.Fatalf("read across the rotation: %+v %v", r.Key, err)
+	}
+	if _, err := s.read(ids(old), &pin); err == nil {
+		t.Fatal("a device with only the old key read the new key's log")
+	}
+	s.fillLog(replacement, 1, SeenLogEntries, slots)
+	s.put(must(s.head(replacement).Append(replacement, s.device, slots, 0))...)
+	if r, err := s.read(ids(old, replacement), &pin); err != nil || r.Log != 2 {
+		t.Fatalf("pinned read across rotation and rollover: %+v %v", r, err)
+	}
+	if _, err := s.read(ids(replacement), nil); err != nil {
+		t.Fatalf("new-key device from the current log: %v", err)
+	}
+	logs := s.serve(&SeenPin{Log: 1, Head: vault.Head{Log: s.ids[1], Sequence: 2, Hash: s.logs[1][0].Link.Hash()}})
+	if _, err := s.readLogs(ids(replacement), nil, logs); err != nil {
+		t.Fatalf("new-key device from the new key's first log: %v", err)
+	}
+
+	// A successor naming a third key: the next log's first entry names the old key, but the
+	// successor does not name the key that log is signed with.
+	third := must(GenerateIdentity())
+	s2 := newSeenServer(t, old, replacement, third)
+	s2.put(must(StartSeen(old, s2.org, s2.user, s2.device, slots, 0, false)))
+	pin2 := s2.head(old).Pin()
+	oldKey, thirdKey := old.PublicKey(), third.PublicKey()
+	succ := s2.forge(old, 0, SeenSuccessor, slots, func(e *SeenEntry) { e.Key = &thirdKey })
+	s2.put(succ)
+	s2.put(s2.forge(replacement, 1, SeenNormal, slots, func(e *SeenEntry) { e.Cites = succ.Link.Link.Hash(); e.Key = &oldKey }))
+	if _, err := s2.read(ids(old, replacement), &pin2); err == nil {
+		t.Fatal("a rotation whose entries do not name each other accepted")
+	}
+}
+
+// Reduced assurance (§4.5): no slot, a log without continuity, or a seen-heads witness restored
+// after the head's writer checked it; a pinned device re-anchors with the new stamp.
+func TestSeenHeadsReducedAssurance(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	s := newSeenServer(t, id)
+	a := uuid.NewString()
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, true)))
+	r := s.head(id)
+	if !r.Reduced(a) || !r.Pin().NoContinuity {
+		t.Fatal("a log without continuity is not reduced")
+	}
+	s2 := newSeenServer(t, id)
+	s2.put(must(StartSeen(id, s2.org, s2.user, s2.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	pin := s2.head(id).Pin()
+	if s2.head(id).Reduced(a) {
+		t.Fatal("an anchored record is reduced")
+	}
+	// KyIdentity and the seen-heads witness are restored: the witness stamps restored_ms.
+	s2.newWitness(true)
+	s2.forward(0)
+	restored := s2.head(id)
+	if !restored.Reduced(a) || restored.WitnessRestoredMS == 0 {
+		t.Fatal("a restored witness is not reduced assurance")
+	}
+	// A pinned device checks the chain against its pin and re-anchors.
+	anchored, err := s2.read(ids(id), &pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.put(must(anchored.Append(id, s2.device, anchored.Entry.Slots, anchored.WitnessRestoredMS))...)
+	if s2.head(id).Reduced(a) {
+		t.Fatal("still reduced after a pinned device re-anchored")
+	}
+}
+
+// The floor rule on its own, for each way a slot can move.
+func TestCheckSeenFloors(t *testing.T) {
+	a, b := uuid.NewString(), uuid.NewString()
+	via := vault.Digest([]byte("restart"))
+	entry := func(restored int64, slots ...SeenSlot) SeenEntry {
+		return SeenEntry{SeenRestoredMS: restored, Slots: sortSlots(slots)}
+	}
+	prev := entry(5, slot(a, 2, 4, 0, ""))
+	for name, c := range map[string]struct {
+		next SeenEntry
+		ok   bool
+	}{
+		"same":                   {entry(5, slot(a, 2, 4, 0, "")), true},
+		"later":                  {entry(6, slot(a, 3, 5, 0, ""), slot(b, 1, 2, 0, "")), true},
+		"through a restart":      {entry(5, slot(a, 2, 2, 1, via)), true},
+		"slot dropped":           {entry(5, slot(b, 1, 2, 0, "")), false},
+		"membership lower":       {entry(5, slot(a, 1, 4, 0, "")), false},
+		"feed lower":             {entry(5, slot(a, 2, 3, 0, "")), false},
+		"same sequence, fork":    {entry(5, func() SeenSlot { s := slot(a, 2, 4, 0, ""); s.Feed.Hash = via; return s }()), false},
+		"new epoch without via":  {entry(5, slot(a, 2, 2, 1, "")), false},
+		"via changed in epoch":   {entry(5, slot(a, 2, 4, 0, via)), false},
+		"witness stamp backward": {entry(4, slot(a, 2, 4, 0, "")), false},
+	} {
+		if err := CheckSeenFloors(prev, c.next); (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	moved := entry(5, slot(a, 2, 2, 1, via))
+	if CheckSeenFloors(moved, entry(5, slot(a, 2, 9, 0, ""))) == nil {
+		t.Error("a floor moved back to an earlier epoch")
+	}
+}
+
+// SeenAnchor is a wire contract for KyIdentity, the seen-heads witness and native clients; the
+// value was computed independently in Python.
+func TestSeenAnchorVector(t *testing.T) {
+	got := SeenLog("8f2c1a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b", "usr_a", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", 3)
+	if got != "bc0f097018ef4d249fb0d301d11889690c711dc2c4c9e15135aa7a7fa3aa09d6" {
+		t.Fatalf("seen log = %s", got)
+	}
+}
+
+// KyIdentity re-appends the head's own sealed entry at a new position and forwards its
+// receipt, so the witness agrees and the floor rule holds: the entry's signed position refuses
+// it.
+func TestSeenHeadsReplayedEntry(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	s := newSeenServer(t, id)
+	a := uuid.NewString()
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	pin := s.head(id).Pin()
+	s.put(must(s.head(id).Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, 0))...)
+	last := s.logs[0][len(s.logs[0])-1]
+	s.put(SeenWrite{Log: 0, Link: SeenLink{Link: vault.Link{Sequence: last.Link.Sequence + 1, Previous: last.Link.Hash(), Record: last.Link.Record}, Sealed: last.Sealed}})
+	if _, err := s.read(ids(id), &pin); err == nil {
+		t.Fatal("a replayed entry at a new position accepted")
+	}
+}
+
+// The seen-heads witness must name exactly the served head: a head KyIdentity holds but never
+// forwarded, a checkpoint of another log, or one signed by another key is refused.
+func TestSeenHeadsWitnessMismatch(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	s := newSeenServer(t, id)
+	a := uuid.NewString()
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	r := s.head(id)
+	pin := r.Pin()
+	unforwarded := must(r.Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, 0))[0]
+	logs := s.serve(&pin)
+	logs[0].Links = append(logs[0].Links, unforwarded.Link)
+	if _, err := s.readLogs(ids(id), &pin, logs); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("a head the witness never saw: %v", err)
+	}
+	read := func(cp vault.Checkpoint, witness *hybridsig.PublicKey) error {
+		_, err := VerifySeen(SeenRead{Org: s.org, User: s.user, Identities: ids(id), Pin: &pin, Logs: s.serve(&pin), Witness: witness, Checkpoint: cp}, time.Now())
+		return err
+	}
+	cp := must(s.witness.Current(t.Context(), s.ids[0]))
+	if err := read(cp, s.witnessKey.Public()); err != nil {
+		t.Fatal(err)
+	}
+	if err := read(cp, must(hybridsig.Generate()).Public()); err == nil {
+		t.Fatal("a checkpoint from another witness key")
+	}
+	other := newSeenServer(t, id)
+	other.witnessKey, other.publisher = s.witnessKey, s.publisher
+	other.newWitness(false)
+	other.org, other.user = s.org, "usr_b"
+	other.put(must(StartSeen(id, other.org, other.user, other.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	if err := read(must(other.witness.Current(t.Context(), other.ids[0])), s.witnessKey.Public()); err == nil {
+		t.Fatal("a checkpoint of another account's log")
+	}
+}
