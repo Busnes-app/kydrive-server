@@ -46,7 +46,9 @@ and the WebAssembly adapter.
   Floors (rollback protection spec §4.3, `docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`):
   `FeedCheck.Pin`, `Pins`, the seen-heads `Record` slot and the Session's floor are each checked
   on their own (`Tree.checkFloor`): held, or covered by a verified restart. The same log and
-  sequence with another hash is `ErrFeedForked`, which outranks a rollback; a non-zero
+  sequence with another hash, or two floors that disagree at one position (even one a restart
+  covers), is `ErrFeedForked`, which outranks a rollback; `SignFeedRestart` refuses such floors
+  too; a non-zero
   `Record.Via` must be a served restart starting the slot's epoch. `HistoryInput.Pins` does the
   same for the membership log.
   `SignFeedRestart(t, RestartInput)` (managers) acknowledges the loss up to the witness's head,
