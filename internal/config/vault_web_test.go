@@ -68,6 +68,50 @@ func TestVaultWitnessURL(t *testing.T) {
 	}
 }
 
+// TestVaultSeenWitness: the seen-heads witness is a key and an HTTPS origin set together, with
+// the web vault's witness, and is neither the feed witness's key nor its host.
+func TestVaultSeenWitness(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	vaultKeys(t)
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
+	other, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := base64.StdEncoding.EncodeToString(other.Public().Bytes())
+	for _, c := range []struct{ key, url, want string }{
+		{key, "https://Seen.Example.test:443", "https://seen.example.test"},
+		{key, "", ""},
+		{"", "https://seen.example.test", ""},
+		{key, "http://seen.example.test", ""},
+		{key, "https://witness.example.test", ""},
+		{os.Getenv("KYDRIVE_VAULT_WITNESS_KEY"), "https://seen.example.test", ""},
+		{"not-a-key", "https://seen.example.test", ""},
+	} {
+		t.Setenv("KYDRIVE_VAULT_SEEN_WITNESS_KEY", c.key)
+		t.Setenv("KYDRIVE_VAULT_SEEN_WITNESS_URL", c.url)
+		cfg, err := config.LoadFromEnv()
+		switch {
+		case c.want == "" && err == nil:
+			t.Errorf("%q %q accepted", c.key, c.url)
+		case c.want != "" && (err != nil || cfg.Vault.SeenWitnessURL != c.want || cfg.Vault.SeenWitness == nil):
+			t.Errorf("%q: %v", c.url, err)
+		}
+	}
+	t.Setenv("KYDRIVE_VAULT_SEEN_WITNESS_KEY", "")
+	t.Setenv("KYDRIVE_VAULT_SEEN_WITNESS_URL", "")
+	if cfg, err := config.LoadFromEnv(); err != nil || cfg.Vault.SeenWitness != nil || cfg.Vault.SeenWitnessURL != "" {
+		t.Fatalf("unset: %v", err)
+	}
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "")
+	t.Setenv("KYDRIVE_VAULT_SEEN_WITNESS_KEY", key)
+	t.Setenv("KYDRIVE_VAULT_SEEN_WITNESS_URL", "https://seen.example.test")
+	if _, err := config.LoadFromEnv(); err == nil {
+		t.Fatal("a seen-heads witness without the web vault's witness")
+	}
+}
+
 // TestKeyStewardRefusesToStart: the Enterprise Key Steward is not built, so a configuration
 // that asks for it refuses to start with a readable reason instead of running without it.
 func TestKeyStewardRefusesToStart(t *testing.T) {
