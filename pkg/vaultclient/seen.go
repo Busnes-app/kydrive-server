@@ -72,8 +72,10 @@ type SeenSlot struct {
 type SeenEntry struct {
 	Org, User, Device string
 	Kind              SeenKind
-	// NoContinuity marks a log's first entry that continues no earlier log: a recovery that lost
-	// the old key. Devices with no local floor are then in reduced assurance (§4.5).
+	// NoContinuity marks a chain that continues no earlier record: a recovery that lost the old
+	// key. The chain's first entry sets it and every later entry carries it unchanged, across
+	// rollovers and rotations, so a device reading only the current log still sees it. Devices
+	// with no local floor are then in reduced assurance (§4.5).
 	NoContinuity bool
 	Log          int64
 	Sequence     int64
@@ -339,7 +341,11 @@ type SeenLink struct {
 	Sealed []byte     `json:"sealed"`
 }
 
-// sealSeen signs e with id and seals it to id and any extra recipients.
+// seenRecipients is how many age recipient stanzas every sealed entry carries.
+const seenRecipients = 2
+
+// sealSeen signs e with id and seals it to id and any extra recipients, padded to
+// seenRecipients stanzas.
 func sealSeen(id *Identity, e SeenEntry, extra ...MemberKey) (SeenLink, error) {
 	encoded, err := e.encode()
 	if err != nil {
@@ -349,6 +355,9 @@ func sealSeen(id *Identity, e SeenEntry, extra ...MemberKey) (SeenLink, error) {
 	if err != nil {
 		return SeenLink{}, err
 	}
+	if len(extra) > seenRecipients-1 {
+		return SeenLink{}, errSeenEncoding
+	}
 	recipients := []age.Recipient{id.member.Recipient()}
 	for _, k := range extra {
 		r, err := age.ParseHybridRecipient(k.Recipient)
@@ -356,6 +365,16 @@ func sealSeen(id *Identity, e SeenEntry, extra ...MemberKey) (SeenLink, error) {
 			return SeenLink{}, errSeenEncoding
 		}
 		recipients = append(recipients, r)
+	}
+	// Every entry has seenRecipients stanzas, so a successor (sealed to the old and new keys)
+	// is as long as any other entry of its bucket. The padding recipient is a fresh key whose
+	// identity is discarded: it opens nothing.
+	for len(recipients) < seenRecipients {
+		pad, err := age.GenerateHybridIdentity()
+		if err != nil {
+			return SeenLink{}, err
+		}
+		recipients = append(recipients, pad.Recipient())
 	}
 	var out bytes.Buffer
 	w, err := age.Encrypt(&out, recipients...)
@@ -440,12 +459,10 @@ type SeenLogLinks struct {
 	Links []SeenLink `json:"links"`
 }
 
-// SeenPin is a device's record pin: the newest record head it verified, with its log's index
-// and whether that log started without continuity.
+// SeenPin is a device's record pin: the newest record head it verified, with its log's index.
 type SeenPin struct {
-	Log          int64      `json:"log"`
-	Head         vault.Head `json:"head"`
-	NoContinuity bool       `json:"no_continuity,omitempty"`
+	Log  int64      `json:"log"`
+	Head vault.Head `json:"head"`
 }
 
 // SeenRead is what VerifySeen checks.
@@ -472,14 +489,15 @@ type SeenRecord struct {
 	Head      vault.Head
 	Entry     SeenEntry
 	// Key is the account key the head's log is signed with.
-	Key               MemberKey
+	Key MemberKey
+	// NoContinuity is the head entry's chain flag (SeenEntry.NoContinuity).
 	NoContinuity      bool
 	WitnessRestoredMS int64
 }
 
 // Pin is what the device stores after a verified read or its own append.
 func (r SeenRecord) Pin() SeenPin {
-	return SeenPin{Log: r.Log, Head: r.Head, NoContinuity: r.NoContinuity}
+	return SeenPin{Log: r.Log, Head: r.Head}
 }
 
 // Slot is the head entry's slot for a vault.
@@ -492,7 +510,7 @@ func (r SeenRecord) Slot(vaultID string) (SeenSlot, bool) {
 }
 
 // Reduced reports reduced assurance (§4.5) for a device with no local floor for the vault: the
-// record has no slot for it, the log started without continuity, or the seen-heads witness was
+// record has no slot for it, the chain continues no earlier record, or the seen-heads witness was
 // restored after the head entry's writer last checked it.
 func (r SeenRecord) Reduced(vaultID string) bool {
 	_, ok := r.Slot(vaultID)
@@ -545,7 +563,6 @@ func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
 
 	var prev *SeenEntry
 	var prevLink vault.Link
-	noContinuity := in.Pin != nil && in.Pin.NoContinuity
 	var head vault.Head
 	for i, l := range in.Logs {
 		for j, sl := range l.Links {
@@ -576,9 +593,6 @@ func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
 			if err := checkSeenPosition(e, prev, prevLink, keys, i); err != nil {
 				return SeenRecord{}, err
 			}
-			if e.Sequence == 2 {
-				noContinuity = e.NoContinuity
-			}
 			if j == len(l.Links)-1 && i < len(in.Logs)-1 && e.Kind == SeenNormal {
 				return SeenRecord{}, ErrSeenRefused // a log continued past a normal entry
 			}
@@ -599,7 +613,7 @@ func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
 	}
 	last := len(in.Logs) - 1
 	return SeenRecord{Org: in.Org, User: in.User, Log: in.Logs[last].Index, Head: head, Entry: *prev, Key: keys[last].key,
-		NoContinuity: noContinuity, WitnessRestoredMS: cp.RestoredMS}, nil
+		NoContinuity: prev.NoContinuity, WitnessRestoredMS: cp.RestoredMS}, nil
 }
 
 // seenKeys finds each log's signing key, last log first: the last log's must be one of the
@@ -656,8 +670,11 @@ func checkSeenPosition(e SeenEntry, prev *SeenEntry, prevLink vault.Link, keys [
 	default:
 		return ErrSeenRefused
 	}
+	if prev != nil && e.NoContinuity != prev.NoContinuity {
+		return ErrSeenRefused // the chain flag never changes
+	}
 	if n > 1 {
-		if e.Cites != "" || e.NoContinuity || e.Kind != SeenSuccessor && e.Key != nil {
+		if e.Cites != "" || e.Kind != SeenSuccessor && e.Key != nil {
 			return ErrSeenRefused
 		}
 		if prev != nil {
@@ -671,13 +688,10 @@ func checkSeenPosition(e SeenEntry, prev *SeenEntry, prevLink vault.Link, keys [
 	}
 	if prev == nil {
 		// The first entry read, from the current log's start: an earlier log, if any, was
-		// not read, so its citation cannot be checked; a fresh start has neither.
-		if e.NoContinuity && (e.Cites != "" || e.Key != nil) {
-			return ErrSeenRefused
-		}
+		// not read, so its citation cannot be checked; its chain flag is read as signed.
 		return nil
 	}
-	if e.NoContinuity || e.Cites != prevLink.Hash() || !slices.Equal(e.Slots, prev.Slots) {
+	if e.Cites != prevLink.Hash() || !slices.Equal(e.Slots, prev.Slots) {
 		return ErrSeenRefused
 	}
 	switch prev.Kind {
@@ -725,7 +739,7 @@ func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, restor
 	if id.PublicKey().Fingerprint() != r.Key.Fingerprint() {
 		return nil, errors.New("Append with the key the record is signed with")
 	}
-	next := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, Log: r.Log, Sequence: r.Head.Sequence + 1,
+	next := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, NoContinuity: r.Entry.NoContinuity, Log: r.Log, Sequence: r.Head.Sequence + 1,
 		Previous: r.Head.Hash, SeenRestoredMS: max(restoredMS, r.Entry.SeenRestoredMS), Slots: sortSlots(slots)}
 	if CheckSeenFloors(r.Entry, next) != nil {
 		return nil, errors.New("These heads are older than the record's")
@@ -739,7 +753,7 @@ func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, restor
 	if err != nil {
 		return nil, err
 	}
-	first := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, Log: r.Log + 1, Sequence: 2,
+	first := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, NoContinuity: next.NoContinuity, Log: r.Log + 1, Sequence: 2,
 		Previous: SeenLog(r.Org, r.User, r.Key.Fingerprint(), r.Log+1), SeenRestoredMS: next.SeenRestoredMS,
 		Cites: rollover.Link.Hash(), Slots: next.Slots}
 	l, err := sealSeen(id, first)
@@ -753,7 +767,7 @@ func (r SeenRecord) Rotate(old, replacement *Identity, device string) ([]SeenWri
 	if oldKey.Fingerprint() != r.Key.Fingerprint() || newKey.Fingerprint() == oldKey.Fingerprint() {
 		return nil, errors.New("Rotate from the key the record is signed with")
 	}
-	successor := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenSuccessor, Log: r.Log, Sequence: r.Head.Sequence + 1,
+	successor := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenSuccessor, NoContinuity: r.Entry.NoContinuity, Log: r.Log, Sequence: r.Head.Sequence + 1,
 		Previous: r.Head.Hash, SeenRestoredMS: r.Entry.SeenRestoredMS, Key: &newKey, Slots: r.Entry.Slots}
 	if successor.Sequence-1 > SeenLogEntries+1 {
 		return nil, errors.New("Append to the record before rotating its key")
@@ -762,7 +776,7 @@ func (r SeenRecord) Rotate(old, replacement *Identity, device string) ([]SeenWri
 	if err != nil {
 		return nil, err
 	}
-	first := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, Log: r.Log + 1, Sequence: 2,
+	first := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, NoContinuity: r.Entry.NoContinuity, Log: r.Log + 1, Sequence: 2,
 		Previous: SeenLog(r.Org, r.User, newKey.Fingerprint(), r.Log+1), SeenRestoredMS: r.Entry.SeenRestoredMS,
 		Cites: s.Link.Hash(), Key: &oldKey, Slots: r.Entry.Slots}
 	l, err := sealSeen(replacement, first)

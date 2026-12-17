@@ -17,17 +17,19 @@ import (
 // seenServer plays KyIdentity's seen-heads store (append only at the exact head) and forwards
 // each append's receipt to a real seen-heads witness, as a device does.
 type seenServer struct {
-	t           *testing.T
-	org, user   string
-	device      string
-	keys        []MemberKey
-	logs        map[int64][]SeenLink
-	ids         map[int64]string
-	last        int64
-	witnessKey  *hybridsig.PrivateKey
-	publisher   *hybridsig.PrivateKey
-	witness     *vault.Witness
-	restoredWit bool
+	t         *testing.T
+	org, user string
+	device    string
+	keys      []MemberKey
+	logs      map[int64][]SeenLink
+	ids       map[int64]string
+	last      int64
+	// noContinuity is the chain flag forge writes, as a recovered chain carries it.
+	noContinuity bool
+	witnessKey   *hybridsig.PrivateKey
+	publisher    *hybridsig.PrivateKey
+	witness      *vault.Witness
+	restoredWit  bool
 }
 
 func newSeenServer(t *testing.T, ids ...*Identity) *seenServer {
@@ -157,7 +159,7 @@ func (s *seenServer) head(ids ...*Identity) SeenRecord {
 func (s *seenServer) forge(id *Identity, index int64, kind SeenKind, slots []SeenSlot, edit func(*SeenEntry)) SeenWrite {
 	s.t.Helper()
 	links := s.logs[index]
-	e := SeenEntry{Org: s.org, User: s.user, Device: s.device, Kind: kind, Log: index, Slots: sortSlots(slots)}
+	e := SeenEntry{Org: s.org, User: s.user, Device: s.device, Kind: kind, NoContinuity: s.noContinuity, Log: index, Slots: sortSlots(slots)}
 	if len(links) == 0 {
 		e.Sequence, e.Previous = 2, SeenLog(s.org, s.user, id.PublicKey().Fingerprint(), index)
 	} else {
@@ -476,7 +478,7 @@ func TestSeenHeadsReducedAssurance(t *testing.T) {
 	a := uuid.NewString()
 	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, true)))
 	r := s.head(id)
-	if !r.Reduced(a) || !r.Pin().NoContinuity {
+	if !r.Reduced(a) || !r.NoContinuity {
 		t.Fatal("a log without continuity is not reduced")
 	}
 	s2 := newSeenServer(t, id)
@@ -609,5 +611,72 @@ func TestSeenDecodeRefusesOversizedCount(t *testing.T) {
 	copy(encoded[at:], []byte{0, 0, 0x13, 0x88}) // bucket 0, count 5000
 	if _, err := decodeSeen(encoded); err == nil {
 		t.Fatal("an oversized count decoded")
+	}
+}
+
+// A chain started without continuity (a recovery that lost the old key) keeps the flag across
+// rollovers: a fresh device reading only the current log, after one rollover and after two, is
+// in reduced assurance. An entry that drops the flag, in a log or at a rollover, is refused.
+func TestSeenHeadsContinuityAcrossRollover(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	a := uuid.NewString()
+	slots := []SeenSlot{slot(a, 1, 2, 0, "")}
+	s := newSeenServer(t, id)
+	s.noContinuity = true
+	s.put(must(StartSeen(id, s.org, s.user, s.device, slots, 0, true)))
+	pin := s.head(id).Pin()
+	for log := int64(0); log < 2; log++ {
+		s.fillLog(id, log, SeenLogEntries, slots)
+		s.put(must(s.head(id).Append(id, s.device, slots, 0))...)
+		fresh := s.head(id)
+		if fresh.Log != log+1 || !fresh.NoContinuity || !fresh.Reduced(a) {
+			t.Fatalf("after rollover %d: log %d, no continuity %v, reduced %v", log+1, fresh.Log, fresh.NoContinuity, fresh.Reduced(a))
+		}
+	}
+	if r, err := s.read(ids(id), &pin); err != nil || !r.Reduced(a) {
+		t.Fatalf("pinned read across two rollovers: %v", err)
+	}
+	// Dropping the flag is refused: in a log, and on a log's first entry after a rollover.
+	dropped := s.serve(&pin)
+	last := len(dropped) - 1
+	w := s.forge(id, s.last, SeenNormal, slots, func(e *SeenEntry) { e.NoContinuity = false })
+	dropped[last].Links = append(dropped[last].Links, w.Link)
+	if _, err := s.readLogs(ids(id), &pin, dropped); err == nil {
+		t.Fatal("an entry that drops the chain flag accepted")
+	}
+	r := newSeenServer(t, id)
+	r.noContinuity = true
+	r.put(must(StartSeen(id, r.org, r.user, r.device, slots, 0, true)))
+	rpin := r.head(id).Pin()
+	r.fillLog(id, 0, SeenLogEntries, slots)
+	r.put(r.forge(id, 0, SeenRollover, slots, nil))
+	r.put(r.forge(id, 1, SeenNormal, slots, func(e *SeenEntry) {
+		e.NoContinuity, e.Cites = false, r.logs[0][len(r.logs[0])-1].Link.Hash()
+	}))
+	if _, err := r.read(ids(id), &rpin); err == nil {
+		t.Fatal("a rollover that drops the chain flag accepted")
+	}
+}
+
+// Every sealed entry of a bucket has the same length: a normal entry, a rollover and a
+// successor (sealed to two keys) alike, so KyIdentity cannot tell a rotation by its size.
+func TestSeenSealedSizeIndependentOfKind(t *testing.T) {
+	t.Parallel()
+	old, replacement := must(GenerateIdentity()), must(GenerateIdentity())
+	slots := []SeenSlot{slot(uuid.NewString(), 1, 2, 0, "")}
+	s := newSeenServer(t, old, replacement)
+	start := must(StartSeen(old, s.org, s.user, s.device, slots, 0, false))
+	s.put(start)
+	s.fillLog(old, 0, SeenLogEntries, slots)
+	roll := must(s.head(old).Append(old, s.device, slots, 0))
+	s.put(roll...)
+	rot := must(s.head(old).Rotate(old, replacement, s.device))
+	want := len(start.Link.Sealed)
+	for name, l := range map[string]SeenLink{"rollover": roll[0].Link, "next log": roll[1].Link, "successor": rot[0].Link, "rotated first": rot[1].Link,
+		"normal": s.logs[0][5]} {
+		if len(l.Sealed) != want {
+			t.Errorf("%s: %d bytes, a normal entry %d", name, len(l.Sealed), want)
+		}
 	}
 }
