@@ -16,7 +16,7 @@ func TestRestartV2AndNoticeVectors(t *testing.T) {
 	log := FeedLog(membership, 0)
 	from := Head{Log: log, Sequence: 3, Hash: strings.Repeat("03", 32)}
 	lost := Head{Log: log, Sequence: 5, Hash: strings.Repeat("04", 32)}
-	n := RestoreNotice{RestoreID: strings.Repeat("0f", 16), Deployment: "krotri-staging", Vault: id, From: from, Lost: lost, Epoch: 1,
+	n := RestoreNotice{RestoreID: strings.Repeat("0f", 16), Deployment: "krotri-staging", Org: org, Vault: id, From: from, Lost: lost, Epoch: 1,
 		Checkpoint: Checkpoint{Head: lost, IssuedMS: 1765000000000, RestoredMS: 1764000000000, Signature: []byte{7, 8}},
 		ExpiresMS:  1765000000000 + MaxNoticeLifetime.Milliseconds(), Signature: []byte{9}}
 	r := FeedRestart{Document: Document{Org: org, Vault: id, File: id, Generation: 1,
@@ -25,8 +25,8 @@ func TestRestartV2AndNoticeVectors(t *testing.T) {
 	discard := r
 	discard.Notice = NoNotice
 	for name, c := range map[string]struct{ got, want string }{
-		"notice digest":     {n.Digest(), "a0c02e2eb54fb2b7d8328556081dd14d76c94ffb945462c2b871ea8c1364fe9c"},
-		"v2 restart record": {FeedEntry{Restart: &r}.Record(), "b0a92f778b806824dbae8f90cd5fb2ccb2d6f9e759ac3a4c99f01f23cbff0f5b"},
+		"notice digest":     {n.Digest(), "f092155c8cb5503c3211844f19fb4fe67a6aab127d7db59075455cdf9109d08f"},
+		"v2 restart record": {FeedEntry{Restart: &r}.Record(), "d0109643fda53bd31e7f3766de90b9cf651c00906030ebe406307ec5b39d597c"},
 		"v2 discard record": {FeedEntry{Restart: &discard}.Record(), "5ceb940d907d73ad5c530c2c8eb52ec89131f0dc23ac8ac01a3278edf425884e"},
 	} {
 		if c.got != c.want {
@@ -103,7 +103,7 @@ func newNoticeFixture(t *testing.T) noticeFixture {
 	from := Head{Log: log, Sequence: 3, Hash: strings.Repeat("03", 32)}
 	lost := Head{Log: log, Sequence: 5, Hash: strings.Repeat("04", 32)}
 	embedded := signCheckpoint(f.witness, lost, f.now.Add(-48*time.Hour), 0)
-	f.notice = must(RestoreNotice{RestoreID: strings.Repeat("1e", 16), Deployment: "krotri-staging", Vault: id, From: from, Lost: lost, Epoch: 1,
+	f.notice = must(RestoreNotice{RestoreID: strings.Repeat("1e", 16), Deployment: "krotri-staging", Org: "8f2c1a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b", Vault: id, From: from, Lost: lost, Epoch: 1,
 		Checkpoint: embedded, ExpiresMS: embedded.IssuedMS + MaxNoticeLifetime.Milliseconds()}.Sign(f.operator))
 	f.restart = FeedRestart{Document: Document{Org: "8f2c1a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b", Vault: id, File: id, Generation: 1,
 		Head: Head{Log: membership, Sequence: 1, Hash: membership}, Signer: "usr_a"}, From: from, Lost: lost, Epoch: 1, Notice: f.notice.Digest()}
@@ -130,6 +130,7 @@ func TestRestoreNoticeChecks(t *testing.T) {
 		"restart from":    func(f *noticeFixture) { f.restart.From.Sequence = 4; f.restart.From.Hash = other },
 		"restart lost":    func(f *noticeFixture) { f.restart.Lost.Sequence = 6 },
 		"restart epoch":   func(f *noticeFixture) { f.restart.Epoch = 2 },
+		"restart org":     func(f *noticeFixture) { f.restart.Org = "9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b" },
 		"no digest":       func(f *noticeFixture) { f.restart.Notice = NoNotice },
 		"another notice":  func(f *noticeFixture) { f.restart.Notice = other },
 		"deployment":      func(f *noticeFixture) { f.trust.Deployment = "krotri-production" },
@@ -173,8 +174,20 @@ func TestRestoreNoticeChecks(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	// A reader of the feed later checks only what was issued, not freshness.
+	// A checkpoint issued before expiry is still fresh for minutes after it: the notice expires
+	// by the verification time too.
 	f := newNoticeFixture(t)
+	f.notice.ExpiresMS = f.fresh.IssuedMS + 1
+	f.notice = must(f.notice.Sign(f.operator))
+	f.restart.Notice = f.notice.Digest()
+	if f.now.UnixMilli() < f.notice.ExpiresMS || f.fresh.IssuedMS >= f.notice.ExpiresMS {
+		t.Fatal("fixture: the fresh checkpoint must predate expiry and now follow it")
+	}
+	if f.verify() == nil {
+		t.Error("an expired notice accepted with a checkpoint issued before expiry")
+	}
+	// A reader of the feed later checks only what was issued, not freshness.
+	f = newNoticeFixture(t)
 	if f.notice.VerifyIssued(f.trust, f.witness.Public()) != nil {
 		t.Fatal("issued notice refused")
 	}

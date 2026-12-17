@@ -18,7 +18,9 @@ Interface and behaviour changes, newest first.
   record slot, `HistoryInput.Pins`) and refuses a fork (`ErrFeedForked`); adds the seen-heads
   record entry, its read rule and writer; and signs restarts as `FeedRestart` v2 with a restore
   notice digest (or none, the discard path), with the epoch chosen above every floor and capped
-  at 64 per restart and 256 per vault. `internal/vault` adds `RestoreNotice` and its checks.
+  at 64 per restart and 256 per vault; keeps a per-device cancelled list of writes KyDrive
+  cancelled (`SettleIntent`, `FeedCheck.Cancelled`) and refuses a feed that saved one anyway.
+  `internal/vault` adds `RestoreNotice` (bound to org and vault) and its checks.
   The web vault keeps its current flow (`treeRestart` passes the pin as the only floor); the
   server-side notice checks, KyIdentity storage and the web flow follow in separate changes.
 - **Hosted org purge completes under the hosted bucket policy (#303).**

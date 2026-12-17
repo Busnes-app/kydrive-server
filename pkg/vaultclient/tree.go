@@ -49,6 +49,7 @@ type Tree struct {
 	links       map[feedPos]string         // feed link hashes by log and sequence
 	closed      map[string][2]vault.Head   // each closed epoch's log: its restart's From and Lost
 	restarts    map[string]int64           // each verified restart's link hash: the epoch it starts
+	records     map[string]bool            // the record digest of every verified feed entry
 	restartList []vault.FeedRestart        // the verified restarts, oldest first
 	confirmed   bool                       // CheckFeed accepted the feed as it stands
 }
@@ -60,7 +61,7 @@ type feedPos struct {
 
 func NewTree(vaultID string) *Tree {
 	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, versions: map[string][]vault.Revision{}, purged: map[string]map[int64]bool{},
-		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}, skipped: map[string]bool{}, restarts: map[string]int64{}}
+		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}, skipped: map[string]bool{}, restarts: map[string]int64{}, records: map[string]bool{}}
 }
 
 // place adds or removes an item in the indexes: its parent's children, and its live name.
@@ -305,6 +306,7 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		}
 		t.feed.Sequence, t.feed.Hash = link.Sequence, link.Hash()
 		t.links[feedPos{t.feed.Log, t.feed.Sequence}] = t.feed.Hash
+		t.records[link.Record] = true
 		t.cursor, t.confirmed = e.Seq, false
 	}
 	return nil

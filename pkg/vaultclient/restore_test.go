@@ -4,6 +4,7 @@ package vaultclient
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,7 +179,7 @@ func (s *restoreScene) current(t *testing.T) vault.Checkpoint {
 func (s *restoreScene) notice(t *testing.T, change func(*vault.RestoreNotice)) vault.RestoreNotice {
 	t.Helper()
 	cp := s.current(t)
-	n := vault.RestoreNotice{RestoreID: strings.Repeat("2b", 16), Deployment: "krotri-staging", Vault: s.v.records[0].Vault,
+	n := vault.RestoreNotice{RestoreID: strings.Repeat("2b", 16), Deployment: "krotri-staging", Org: s.v.org, Vault: s.v.records[0].Vault,
 		From: must(s.v.mgr.FeedHead(s.mgrTree)), Lost: cp.Head, Epoch: 1, Checkpoint: cp, ExpiresMS: cp.IssuedMS + vault.MaxNoticeLifetime.Milliseconds()}
 	if change != nil {
 		change(&n)
@@ -233,6 +234,7 @@ func TestSignFeedRestartWithNotice(t *testing.T) {
 	otherVault := uuid.NewString()
 	for name, change := range map[string]func(*vault.RestoreNotice){
 		"another vault":        func(n *vault.RestoreNotice) { n.Vault = otherVault },
+		"another org":          func(n *vault.RestoreNotice) { n.Org = uuid.NewString() },
 		"another restored":     func(n *vault.RestoreNotice) { n.From.Sequence--; n.From.Hash = vault.Digest([]byte("x")) },
 		"another loss":         func(n *vault.RestoreNotice) { n.Lost.Sequence--; n.Checkpoint.Head = n.Lost },
 		"another epoch":        func(n *vault.RestoreNotice) { n.Epoch = 2 },
@@ -387,5 +389,162 @@ func TestCheckFeedSkippedEpochGenesis(t *testing.T) {
 	forged.Hash = vault.Digest([]byte("forged genesis"))
 	if err := check(forged); !errors.Is(err, ErrFeedForked) {
 		t.Fatalf("a forged skipped-epoch genesis: %v", err)
+	}
+}
+
+// TestCancelledRecordsOutlivePrune (§4.4 cancelled list): a write KyDrive cancelled is recorded
+// with its head and every entry record, and every later check refuses a feed that saved it
+// anyway, at its original position and replayed after other entries, also after a reload. The
+// list never prunes: the 257th cancellation is not recorded and keeps the vault held, and a
+// damaged list closes the vault. An expired answer is settled from the verified feed.
+func TestCancelledRecordsOutlivePrune(t *testing.T) {
+	t.Parallel()
+	v := newTreeVault(t)
+	f := newFeedWitness(t, v)
+	file := uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "plan.txt"})
+	v.version(file, 1)
+	honest := slices.Clone(v.entries)
+	tree, pin, err := f.open(t, v.ed, honest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The cancelled write: version 2, signed and never committed.
+	sealed := must(v.mgr.SealRevision(RevisionInput{File: file, Number: 2, Body: []byte("cancelled")}))
+	write := vault.FeedEntry{Revision: &sealed.Manifest}
+	late := withEntry(honest, write)
+	lateTree, err := v.verify(late)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := must(NewIntentID(time.Now()))
+	if !ValidIntentID(id) || len(id) != 32 {
+		t.Fatalf("intent ID %q", id)
+	}
+	intent := WriteIntent{ID: id, Vault: v.records[0].Vault, Base: pin, Records: []string{write.Record()}, Head: must(v.ed.FeedHead(lateTree))}
+
+	c := must(DecodeCancelled(intent.Vault, nil))
+	if out, err := v.ed.SettleIntent(tree, intent, CancelCommitted, &c); err != nil || out != IntentKeep {
+		t.Fatalf("committed but not in the feed: %v %v", out, err)
+	}
+	if out, err := v.ed.SettleIntent(tree, intent, CancelCancelled, &c); err != nil || out != IntentCancelled || len(c.Writes) != 1 {
+		t.Fatalf("cancelled: %v %v", out, err)
+	}
+	stored := c.Encode()
+
+	check := func(name string, entries []vault.FeedEntry, list *Cancelled) {
+		t.Helper()
+		v.ed.feedFloor = nil
+		tr := NewTree(v.records[0].Vault)
+		if err := v.ed.VerifyFeed(tr, entries); err != nil {
+			t.Fatalf("%s: the served feed itself verifies: %v", name, err)
+		}
+		f.forward(t, entries, tr.Epochs())
+		in := FeedCheck{Pin: &pin, Cancelled: list}
+		logs := must(v.ed.FeedLogs(tr))
+		for _, log := range logs[:len(logs)-1] {
+			in.Checkpoints = append(in.Checkpoints, must(f.witness.Current(t.Context(), log)))
+		}
+		_, err := f.witness.Current(t.Context(), logs[len(logs)-1])
+		in.NextUnknown = errors.Is(err, vault.ErrMissing)
+		if _, err := v.ed.CheckFeed(tr, in); !errors.Is(err, ErrFeedCancelledSaved) || tr.Confirmed() {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// Saved anyway at its original position.
+	check("original position", late, &c)
+	// Replayed after other entries: another link, the same entry record.
+	other := v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "Later"})
+	replayed := withEntry(withEntry(honest, vault.FeedEntry{Op: &other}), write)
+	check("after other entries", replayed, &c)
+	// By the head alone: a listed head the served feed holds is refused even when no listed
+	// record matches.
+	byHead := Cancelled{Vault: intent.Vault, Writes: []CancelledWrite{{Head: intent.Head, Records: []string{vault.Digest([]byte("unrelated"))}}}}
+	check("by head alone", late, &byHead)
+	// After a reload of the stored list.
+	reloaded, err := DecodeCancelled(intent.Vault, stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after a reload", late, &reloaded)
+
+	// The list never prunes and is capped: the 257th cancellation keeps the intent.
+	full := reloaded
+	for i := len(full.Writes); i < MaxCancelled; i++ {
+		h := vault.Head{Log: pin.Log, Sequence: int64(1000 + i), Hash: vault.Digest([]byte{byte(i), byte(i >> 8)})}
+		full.Writes = append(full.Writes, CancelledWrite{Head: h, Records: []string{vault.Digest([]byte{byte(i), byte(i >> 8), 1})}})
+	}
+	next := intent
+	next.ID, next.Records = must(NewIntentID(time.Now())), []string{vault.Digest([]byte("another write"))}
+	next.Head.Hash = vault.Digest([]byte("another head"))
+	if out, err := v.ed.SettleIntent(tree, next, CancelCancelled, &full); !errors.Is(err, ErrTooManyCancelled) || out != IntentKeep || len(full.Writes) != MaxCancelled {
+		t.Fatalf("the 257th cancellation: %v %v, %d listed", out, err, len(full.Writes))
+	}
+	if _, err := DecodeCancelled(intent.Vault, full.Encode()); err != nil {
+		t.Fatalf("a full list: %v", err)
+	}
+
+	// A damaged list closes the vault: it does not parse, names another vault, or is too long.
+	tooLong := full
+	tooLong.Writes = append(slices.Clone(full.Writes), full.Writes[0])
+	for name, data := range map[string][]byte{
+		"truncated":     stored[:len(stored)/2],
+		"another vault": Cancelled{Vault: uuid.NewString(), Writes: c.Writes}.Encode(),
+		"too long":      tooLong.Encode(),
+		"bad digest":    []byte(strings.Replace(string(stored), c.Writes[0].Records[0], "x", 1)),
+	} {
+		if _, err := DecodeCancelled(intent.Vault, data); !errors.Is(err, ErrCancelledDamaged) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	damaged := Cancelled{Vault: uuid.NewString()}
+	tr := NewTree(v.records[0].Vault)
+	if err := v.ed.VerifyFeed(tr, honest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.ed.CheckFeed(tr, FeedCheck{Pin: &pin, Cancelled: &damaged}); !errors.Is(err, ErrCancelledDamaged) {
+		t.Fatalf("a damaged list in CheckFeed: %v", err)
+	}
+}
+
+// An expired cancel answer is settled from the verified feed: published when the feed holds H,
+// recorded as cancelled when it does not.
+func TestSettleIntentExpired(t *testing.T) {
+	t.Parallel()
+	v := newTreeVault(t)
+	f := newFeedWitness(t, v)
+	file := uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "plan.txt"})
+	base := slices.Clone(v.entries)
+	_, pin, err := f.open(t, v.ed, base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := v.version(file, 1)
+	write := vault.FeedEntry{Revision: &manifest}
+	committed, head, err := f.open(t, v.ed, v.entries, &pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := WriteIntent{ID: must(NewIntentID(time.Now())), Vault: v.records[0].Vault, Base: pin, Records: []string{write.Record()}, Head: head}
+	c := Cancelled{Vault: intent.Vault}
+	if out, err := v.ed.SettleIntent(committed, intent, CancelExpired, &c); err != nil || out != IntentPublish || len(c.Writes) != 0 {
+		t.Fatalf("expired, feed holds H: %v %v", out, err)
+	}
+	other := newTreeVault(t)
+	g := newFeedWitness(t, other)
+	other.change(other.mgr, other.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "plan.txt"})
+	tree, otherPin, err := g.open(t, other.ed, other.entries, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := WriteIntent{ID: must(NewIntentID(time.Now())), Vault: other.records[0].Vault, Base: otherPin, Records: []string{write.Record()},
+		Head: vault.Head{Log: otherPin.Log, Sequence: otherPin.Sequence + 1, Hash: vault.Digest([]byte("never written"))}}
+	oc := Cancelled{Vault: missing.Vault}
+	if out, err := other.ed.SettleIntent(tree, missing, CancelExpired, &oc); err != nil || out != IntentCancelled || len(oc.Writes) != 1 {
+		t.Fatalf("expired, feed lacks H: %v %v", out, err)
+	}
+	if out, err := other.ed.SettleIntent(NewTree(other.records[0].Vault), missing, CancelExpired, &oc); err == nil || out != IntentKeep {
+		t.Fatal("settled against an unchecked feed")
 	}
 }

@@ -35,6 +35,9 @@ type FeedCheck struct {
 	// Pins are further floors (rollback protection §4.3), each checked on its own: held by the
 	// served feed, or covered by a verified restart in it.
 	Pins []vault.Head
+	// Cancelled is this device's cancelled list for the vault (DecodeCancelled), which every
+	// check needs: a feed holding a cancelled head or a listed entry record is refused.
+	Cancelled *Cancelled
 	// Record is the vault's slot in the verified seen-heads record head (VerifySeen), if any.
 	// Its feed head is a floor too, and a non-zero Via must be a restart the served feed holds,
 	// starting the slot's epoch.
@@ -157,6 +160,9 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	floors := in.floors()
 	if len(floors) == 0 && !in.FirstOpen {
 		return vault.Head{}, errors.New("Pass the feed head this device saw last, or FirstOpen")
+	}
+	if err := t.checkCancelled(in.Cancelled); err != nil {
+		return vault.Head{}, err
 	}
 	if floor, floored := b.feedFloor[t.vault]; floored {
 		floors = append(floors, floor)
