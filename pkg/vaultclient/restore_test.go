@@ -346,3 +346,46 @@ func TestFeedEpochLifetimeCap(t *testing.T) {
 		t.Fatal("restart to epoch 256 accepted")
 	}
 }
+
+// A skipped epoch's genesis is fixed by its anchor: a single floor there with another hash is a
+// fork; the real genesis and later positions are covered (lost whole).
+func TestCheckFeedSkippedEpochGenesis(t *testing.T) {
+	t.Parallel()
+	s := newRestoreScene(t)
+	r, err := s.sign(t, nil, 3) // skips epochs 1 and 2
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := withEntry(s.restored, vault.FeedEntry{Restart: &r})
+	check := func(floor vault.Head) error {
+		t.Helper()
+		s.v.ed.feedFloor = nil
+		tree := NewTree(s.v.records[0].Vault)
+		if err := s.v.ed.VerifyFeed(tree, entries); err != nil {
+			return err
+		}
+		s.f.forward(t, entries, tree.Epochs())
+		in := FeedCheck{Pin: &s.pin, Pins: []vault.Head{floor}}
+		logs := must(s.v.ed.FeedLogs(tree))
+		for _, log := range logs[:len(logs)-1] {
+			in.Checkpoints = append(in.Checkpoints, must(s.f.witness.Current(t.Context(), log)))
+		}
+		_, err := s.f.witness.Current(t.Context(), logs[len(logs)-1])
+		in.NextUnknown = errors.Is(err, vault.ErrMissing)
+		_, err = s.v.ed.CheckFeed(tree, in)
+		return err
+	}
+	genesis := vault.FeedGenesis(s.f.membership(), 1)
+	if err := check(genesis); err != nil {
+		t.Fatalf("the skipped epoch's genesis: %v", err)
+	}
+	later := vault.Head{Log: genesis.Log, Sequence: 7, Hash: vault.Digest([]byte("lost"))}
+	if err := check(later); err != nil {
+		t.Fatalf("a later position of a skipped epoch: %v", err)
+	}
+	forged := genesis
+	forged.Hash = vault.Digest([]byte("forged genesis"))
+	if err := check(forged); !errors.Is(err, ErrFeedForked) {
+		t.Fatalf("a forged skipped-epoch genesis: %v", err)
+	}
+}

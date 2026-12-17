@@ -47,7 +47,8 @@ and the WebAssembly adapter.
   `FeedCheck.Pin`, `Pins`, the seen-heads `Record` slot and the Session's floor are each checked
   on their own (`Tree.checkFloor`): held, or covered by a verified restart. The same log and
   sequence with another hash, or two floors that disagree at one position (even one a restart
-  covers), is `ErrFeedForked`, which outranks a rollback; `SignFeedRestart` refuses such floors
+  covers), is `ErrFeedForked`, which outranks a rollback (a skipped epoch's sequence 1 must be its
+  anchor's genesis); `SignFeedRestart` refuses such floors
   too; a non-zero
   `Record.Via` must be a served restart starting the slot's epoch. `HistoryInput.Pins` does the
   same for the membership log.
@@ -62,8 +63,11 @@ and the WebAssembly adapter.
   (issued and bound; freshness was the acceptance check).
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
   (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
-  under `kydrive-seen-heads-v1` and sealed with age to the account recipient (a successor to
-  both keys). Each entry signs its own log index, sequence and previous hash. `VerifySeen`
+  under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
+  recipient stanzas (a successor's second is the new key, any other entry's a discarded padding
+  key), so the sealed size depends on the bucket alone. `NoContinuity` is a chain flag: the
+  chain's first entry sets it and every later entry carries it unchanged, rollovers and
+  rotations included. Each entry signs its own log index, sequence and previous hash. `VerifySeen`
   checks every entry from the pin (or the current log's start) to the head: digest, chain,
   decryption, signature, position, `CheckSeenFloors` against the entry before, rollover after
   exactly `SeenLogEntries` entries, successor and first entry naming each other's key, a head

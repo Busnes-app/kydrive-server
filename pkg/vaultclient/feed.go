@@ -122,6 +122,14 @@ func (t *Tree) checkFloor(p vault.Head) error {
 		return ErrFeedForked
 	}
 	if t.skipped[p.Log] {
+		// A skipped epoch's anchor is fixed: its genesis head is the log ID itself. Every later
+		// position was lost whole.
+		switch {
+		case p.Sequence < 1:
+			return ErrFeedRolledBack
+		case p.Sequence == 1 && p.Hash != p.Log:
+			return ErrFeedForked
+		}
 		return nil
 	}
 	if c, ok := t.closed[p.Log]; ok {
