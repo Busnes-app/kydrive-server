@@ -118,9 +118,12 @@ type Config struct {
 	Identity Secrets                          `json:"identity"`
 	Invite   vaultclient.Invitation           `json:"invite"`
 	Keys     map[string]vaultclient.MemberKey `json:"keys"`
+	// Recovery are members' public recovery chains (HistoryInput.Recovery).
+	Recovery map[string][]vaultclient.RecoveryRecord `json:"recovery,omitempty"`
 	// WitnessKey is the feed witness's public key, base64 (as HistoryInput.WitnessKey).
 	WitnessKey string `json:"witness_key"`
-	// SeenWitnessKey is the seen-heads witness's public key, base64.
+	// SeenWitnessKey is the seen-heads witness's public key, base64. Empty is a deployment
+	// without the record: a device that holds a record pin refuses it.
 	SeenWitnessKey string `json:"seen_witness_key"`
 	// Deployment and NoticeKeys (base64) are the restore-notice trust (vault.NoticeTrust).
 	Deployment string   `json:"deployment"`

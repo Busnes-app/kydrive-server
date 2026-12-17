@@ -25,6 +25,10 @@ type Result struct {
 	Ack         string             `json:"ack,omitempty"`
 	Restart     *vault.FeedRestart `json:"restart,omitempty"`
 	IntentID    string             `json:"intent_id,omitempty"`
+	// Session and Tree are what an open showed: the membership and the feed every floor
+	// confirmed. A client lists and writes from exactly these.
+	Session *vaultclient.Session `json:"-"`
+	Tree    *vaultclient.Tree    `json:"-"`
 }
 
 // Device is the client under test. Each call is a new start of the app over the same storage.
@@ -109,6 +113,10 @@ func NewReference(cfg Config, storage Storage) *Reference {
 }
 
 func (r *Reference) vault() string { return r.cfg.Invite.Vault }
+
+// recordless is a deployment without a seen-heads record (no SeenWitnessKey): the feed's own
+// floors and witness apply, nothing is published, and a device that holds a record pin refuses.
+func (r *Reference) recordless() bool { return r.cfg.SeenWitnessKey == "" }
 
 func (r *Reference) key(kind string) string {
 	return "kydrive-vault-" + kind + ":" + r.cfg.User + ":" + r.vault()
@@ -318,7 +326,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	in := vaultclient.HistoryInput{Invite: r.cfg.Invite, Records: records, Keys: r.cfg.Keys, Checkpoint: cp,
+	in := vaultclient.HistoryInput{Invite: r.cfg.Invite, Records: records, Keys: r.cfg.Keys, Recovery: r.cfg.Recovery, Checkpoint: cp,
 		WitnessKey: r.cfg.WitnessKey, Pin: st.MembershipPin, FirstOpen: st.MembershipPin == nil}
 	if slot := o.slot(r.vault()); slot != nil {
 		in.Pins = []vault.Head{slot.Membership}
@@ -341,6 +349,14 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 // twice while its witness is ahead. available is false when KyIdentity or the witness does not
 // answer; a nil record that is available is an account with no record yet.
 func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultclient.SeenRecord, bool, error) {
+	if r.recordless() {
+		if pin != nil {
+			// This device recorded heads before: a deployment that stops offering the record
+			// is refused, never read as one without it.
+			return nil, true, vaultclient.ErrSeenRefused
+		}
+		return nil, true, nil
+	}
 	id, err := r.cfg.Identity.Identity()
 	if err != nil {
 		return nil, false, err
@@ -497,7 +513,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 
 	// Reconcile every stored intent (§4.4).
 	res := Result{Code: OK, Intents: map[string]string{},
-		Reduced: o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
+		Reduced: !r.recordless() && o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
 	var publish []vaultclient.WriteIntent
 	for _, intent := range o.intents {
 		outcome, err := o.session.SettleIntent(o.tree, intent, "", &o.cancelled)
@@ -572,7 +588,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 		default:
 			return Result{Code: Unrecorded}, nil
 		}
-		res.Shown, res.Held = &head, remaining()
+		res.Shown, res.Held, res.Session, res.Tree = &head, remaining(), o.session, o.tree
 		return res, nil
 	}
 	set := map[string][]byte{}
@@ -596,7 +612,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	if err := r.storage.Update(set, remove); err != nil {
 		return Result{}, err
 	}
-	res.Shown, res.Held = &head, remaining()
+	res.Shown, res.Held, res.Session, res.Tree = &head, remaining(), o.session, o.tree
 	return res, nil
 }
 
@@ -615,7 +631,7 @@ func recordHolds(rec *vaultclient.SeenRecord, slot vaultclient.SeenSlot) bool {
 // again, three times at most. It returns the record that holds slot, or errUnrecorded.
 func (r *Reference) publish(t Transport, o *opened, slot vaultclient.SeenSlot) (*vaultclient.SeenRecord, error) {
 	rec := o.record
-	if r.skipPublish {
+	if r.skipPublish || r.recordless() {
 		return rec, nil
 	}
 	if !o.available {

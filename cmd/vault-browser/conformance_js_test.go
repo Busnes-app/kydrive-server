@@ -1,0 +1,188 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"syscall/js"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient/vaulttest"
+)
+
+// webDevice is the web client as the conformance suite's Device: every open and restore goes
+// through the kyDriveVaultAsync global with a JavaScript transport, and everything it stores
+// goes to the page's real localStorage under the browser key names.
+type webDevice struct {
+	b   *browser
+	cfg vaulttest.Config
+}
+
+func newWebDevice(t *testing.T, cfg vaulttest.Config) *webDevice {
+	t.Helper()
+	id, err := cfg.Identity.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := vaultclient.NewSession(cfg.User, cfg.Org, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &browser{account: account{Token: "kyd_conformance", User: cfg.User, Org: cfg.Org}, identity: id, vault: session}
+	register(b)
+	return &webDevice{b: b, cfg: cfg}
+}
+
+func (d *webDevice) storage() vaulttest.Device {
+	s, err := newBrowserStorage()
+	if err != nil {
+		panic(err)
+	}
+	return vaulttest.NewReference(d.cfg, s)
+}
+
+func (d *webDevice) Seed(s vaulttest.State) error { return d.storage().Seed(s) }
+func (d *webDevice) Snapshot() (vaulttest.State, error) {
+	return d.storage().(*vaulttest.Reference).Snapshot()
+}
+func (d *webDevice) NewIntentID(now time.Time) (string, error) { return vaultclient.NewIntentID(now) }
+
+// served is t as the page's transport object: each method takes a JSON string and returns a
+// promise of one.
+func served(t vaulttest.Transport) (js.Value, func()) {
+	obj := js.Global().Get("Object").New()
+	var funcs []js.Func
+	method := func(name string, f func(arg json.RawMessage) (any, error)) {
+		fn := js.FuncOf(func(_ js.Value, args []js.Value) any {
+			out, err := f(json.RawMessage(args[0].String()))
+			if err != nil {
+				return js.Global().Get("Promise").Call("reject", js.Global().Get("Error").New(err.Error()))
+			}
+			data, _ := json.Marshal(out)
+			return js.Global().Get("Promise").Call("resolve", string(data))
+		})
+		funcs = append(funcs, fn)
+		obj.Set(name, fn)
+	}
+	method("membership", func(json.RawMessage) (any, error) {
+		records, cp, err := t.Membership()
+		return map[string]any{"records": records, "checkpoint": cp}, err
+	})
+	method("feed", func(json.RawMessage) (any, error) {
+		entries, err := t.Feed()
+		return map[string]any{"entries": entries}, err
+	})
+	method("checkpoint", func(arg json.RawMessage) (any, error) {
+		var log string
+		_ = json.Unmarshal(arg, &log)
+		cp, ok, err := t.Checkpoint(log)
+		if !ok {
+			return map[string]any{}, err
+		}
+		return map[string]any{"checkpoint": cp}, err
+	})
+	method("cancel", func(arg json.RawMessage) (any, error) {
+		var id string
+		_ = json.Unmarshal(arg, &id)
+		answer, ok, err := t.Cancel(id)
+		if !ok {
+			return map[string]any{}, err
+		}
+		return map[string]any{"state": answer}, err
+	})
+	method("seenHeads", func(arg json.RawMessage) (any, error) {
+		var pin *vaultclient.SeenPin
+		if err := json.Unmarshal(arg, &pin); err != nil {
+			return nil, err
+		}
+		logs, available, err := t.SeenHeads(pin)
+		return map[string]any{"available": available, "logs": logs}, err
+	})
+	method("seenCheckpoint", func(arg json.RawMessage) (any, error) {
+		var log string
+		_ = json.Unmarshal(arg, &log)
+		cp, known, available, err := t.SeenCheckpoint(log)
+		if !known {
+			return map[string]any{"available": available}, err
+		}
+		return map[string]any{"available": available, "checkpoint": cp}, err
+	})
+	method("putSeen", func(arg json.RawMessage) (any, error) {
+		var w vaultclient.SeenWrite
+		if err := json.Unmarshal(arg, &w); err != nil {
+			return nil, err
+		}
+		answer, err := t.PutSeen(w)
+		return map[string]any{"answer": answer}, err
+	})
+	method("notice", func(json.RawMessage) (any, error) {
+		n, err := t.Notice()
+		return map[string]any{"notice": n}, err
+	})
+	return obj, func() {
+		for _, f := range funcs {
+			f.Release()
+		}
+	}
+}
+
+// async calls kyDriveVaultAsync as the page does and waits for its answer.
+func (d *webDevice) async(action string, t vaulttest.Transport, ack bool) (vaulttest.Result, error) {
+	obj, release := served(t)
+	defer release()
+	input, _ := json.Marshal(rollbackConfig{Config: d.cfg, Acknowledge: ack})
+	v, err := await(js.Global().Call("kyDriveVaultAsync", action, string(input), obj))
+	if err != nil {
+		return vaulttest.Result{}, err
+	}
+	var out struct {
+		Value vaulttest.Result `json:"value"`
+		Error string           `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(v.String()), &out); err != nil {
+		return vaulttest.Result{}, err
+	}
+	if out.Error != "" {
+		return vaulttest.Result{}, errors.New(out.Error)
+	}
+	return out.Value, nil
+}
+
+func (d *webDevice) Open(t vaulttest.Transport, ack bool) (vaulttest.Result, error) {
+	return d.async("rollbackOpen", t, ack)
+}
+
+func (d *webDevice) Restore(t vaulttest.Transport) (vaulttest.Result, error) {
+	return d.async("rollbackRestore", t, false)
+}
+
+// The web client passes the rollback-protection conformance suite through the WebAssembly
+// adapter and the browser's own localStorage, one scenario at a time on an empty storage.
+// Node has no localStorage without --localstorage-file, so CI runs it in Chromium
+// (web/browser/vault-conformance.spec.mjs); KYDRIVE_REQUIRE_BROWSER_STORAGE makes a missing
+// storage a failure there.
+func TestWebConformance(t *testing.T) {
+	ls := js.Global().Get("localStorage")
+	if ls.IsUndefined() || ls.IsNull() {
+		if os.Getenv("KYDRIVE_REQUIRE_BROWSER_STORAGE") != "" {
+			t.Fatal("no localStorage")
+		}
+		t.Skip("needs browser storage")
+	}
+	f, err := vaulttest.Generate(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range f.Scenarios {
+		ls.Call("clear")
+		if err := vaulttest.Play(sc, newWebDevice(t, sc.Config)); err != nil {
+			t.Errorf("%s (%s): %v", sc.Name, sc.Spec, err)
+		}
+	}
+	if len(f.Scenarios) < 40 {
+		t.Fatalf("only %d scenarios", len(f.Scenarios))
+	}
+	ls.Call("clear")
+}

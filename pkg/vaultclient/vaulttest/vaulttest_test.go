@@ -252,3 +252,51 @@ func TestIntentIDFormat(t *testing.T) {
 		}
 	}
 }
+
+// A deployment without a seen-heads record (no seen-heads witness key) opens what the feed's own
+// floors confirm and publishes nothing; a device that has recorded before refuses it, so a
+// configuration that drops the record never quietly downgrades a device.
+func TestRecordlessDeployment(t *testing.T) {
+	opened, refused := 0, 0
+	for _, sc := range exported(t) {
+		step := sc.Steps[0]
+		if step.Action != ActionOpen || step.Want.Code != OK {
+			continue
+		}
+		cfg := sc.Config
+		cfg.SeenWitnessKey = ""
+		d := NewReference(cfg, NewMemoryStorage())
+		if err := d.Seed(sc.Stored); err != nil {
+			t.Fatal(err)
+		}
+		tr, err := NewServedTransport(step.Served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.Open(tr, step.Acknowledge)
+		if err != nil {
+			t.Fatalf("%s: %v", sc.Name, err)
+		}
+		after, err := d.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case tr.Appended != 0 || tr.put != 0:
+			t.Errorf("%s: a recordless device wrote to the record", sc.Name)
+		case sc.Stored.SeenPin != nil:
+			refused++
+			if got.Code != SeenRefused || got.Shown != nil || sameState(sc.Stored, after) != nil {
+				t.Errorf("%s: a device with a record pin opened without the record: %+v", sc.Name, got)
+			}
+		default:
+			opened++
+			if got.Code != OK || !sameHead(got.Shown, step.Want.Shown) || got.Reduced || got.Tree == nil || after.SeenPin != nil {
+				t.Errorf("%s: recordless open %+v, want %v shown", sc.Name, got, step.Want.Shown)
+			}
+		}
+	}
+	if opened == 0 || refused == 0 {
+		t.Fatalf("opened %d, refused %d: the fixtures no longer cover both", opened, refused)
+	}
+}
