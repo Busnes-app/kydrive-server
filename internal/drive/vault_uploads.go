@@ -161,7 +161,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 		if err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock); err != nil {
 			return err
 		}
-		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in); err != nil {
+		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock()); err != nil {
 			return err
 		}
 		var err error

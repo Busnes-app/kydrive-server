@@ -209,7 +209,8 @@ Own drive schema and domain operations over the application's database and blob 
   membership mark (`VaultRestore`). `TestVaultFeedLinkFill`.
 - Schema 53 (`vault_intents.go`, rollback spec 2026-12-17 §4.4): `drive_vault_intents(org_id,
   vault_id, intent_id, user_id, state committed|cancelled, head_log/head_sequence/head_hash, at)`,
-  one outcome per intent, cascaded with its vault. A `VaultIntent{ID 32 hex, Base feed head}` on
+  one outcome per intent, cascaded with its vault. An intent ID is 32 hex: 12 of creation time in
+  Unix ms (`IntentTime`), 20 random. A `VaultIntent{ID, Base feed head}` on
   `ApplyVaultOp`, `WriteVaultVersion` or `CompleteVaultUpload` reaches `appendVaultFeed`, which,
   after its `feed_sequence` row lock, refuses a cancelled intent (`ErrIntentCancelled`, a
   `vault.ErrConflict`), a settled one or a feed head other than `Base` (`ErrConflict`), and
@@ -217,8 +218,12 @@ Own drive schema and domain operations over the application's database and blob 
   a cancelled intent earlier too, before a write's idempotent-retry answer. `CancelVaultIntent`
   (any member; only the account that settled it reads it back, else `ErrMissing`) takes the same
   row lock, then answers the outcome or records `cancelled`, idempotently. A zero intent commits
-  as before. `PruneVaultIntents` (from `RunRetention`) deletes outcomes older than
-  `VaultIntentRetention` (30 days). Tests: `TestVaultIntentsOnSchema53Upgrade`,
+  as before. Without a recorded outcome, an ID older than `VaultIntentWriteWindow` (24 h) is
+  refused as cancelled and one dated over 5 min ahead is `vault.ErrInvalid`, at preflight and
+  under the lock. `PruneVaultIntents` (from `RunRetention`) deletes outcomes older than
+  `VaultIntentRetention` (30 days), which must outlive the window: a pruned tombstone's intent
+  is already too old to commit. A cancel of an unknown intent older than the retention answers
+  `IntentExpired` and records nothing. Tests: `TestVaultWriteIntentSurvivesPrune`, `TestVaultIntentsOnSchema53Upgrade`,
   `TestPostgresVaultIntentsOnSchema53Upgrade`, `internal/api` `TestVaultWriteIntentDelayedCommit`.
 
 ## Verification

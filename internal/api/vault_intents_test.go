@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"strconv"
@@ -11,14 +13,29 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
 func newIntent(t *testing.T, base vault.Head) drive.VaultIntent {
 	t.Helper()
-	id := uuid.New()
-	return drive.VaultIntent{ID: hex.EncodeToString(id[:]), Base: base}
+	return intentAt(t, base, time.Now())
+}
+
+// intentAt makes an intent as a device does: its creation time in Unix milliseconds as 12 hex
+// digits, then 80 random bits.
+func intentAt(t *testing.T, base vault.Head, at time.Time) drive.VaultIntent {
+	t.Helper()
+	random := make([]byte, 10)
+	if _, err := rand.Read(random); err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprintf("%012x", at.UnixMilli()) + hex.EncodeToString(random)
+	if !drive.ValidIntentID(id) || !drive.IntentTime(id).Equal(time.UnixMilli(at.UnixMilli())) {
+		t.Fatalf("intent ID %s", id)
+	}
+	return drive.VaultIntent{ID: id, Base: base}
 }
 
 // cancelIntent calls the cancel route and returns its answer.
@@ -264,4 +281,95 @@ func TestVaultWriteIntentRules(t *testing.T) {
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents`); n != 0 {
 		t.Fatalf("%d intents after pruning all", n)
 	}
+}
+
+// TestVaultWriteIntentSurvivesPrune (council round 1): pruning an outcome never lets the write
+// it settled commit. A write's intent must be younger than the write window, which the
+// outcome retention outlasts, so a pruned tombstone's intent is already too old to commit. A
+// cancel of an unknown intent older than the retention answers expired and records nothing.
+func TestVaultWriteIntentSurvivesPrune(t *testing.T) {
+	t.Parallel()
+	if drive.VaultIntentRetention <= drive.VaultIntentWriteWindow+10*time.Minute {
+		t.Fatalf("retention %v must outlive the write window %v", drive.VaultIntentRetention, drive.VaultIntentWriteWindow)
+	}
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.place(file)
+	base, _ := v.feedHead(v.ed)
+	body := v.seal([]byte("late"))
+	put := func(in drive.VaultIntent, want int) {
+		t.Helper()
+		r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
+		v.call(v.mgrA, "PUT", "/api/vaults/"+r.Vault+"/files/"+file+"/versions/1", body, want,
+			"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(in))
+	}
+	now := time.Now()
+	// An intent past the write window, cancelled: refused while its tombstone is kept, and
+	// still refused after the tombstone is pruned, with the feed still at its base.
+	late := intentAt(t, base, now.Add(-drive.VaultIntentWriteWindow-time.Hour))
+	if out := v.cancelIntent(v.mgrA, late.ID, 200); out.State != drive.IntentCancelled {
+		t.Fatalf("cancel: %+v", out)
+	}
+	put(late, 409)
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_intents SET at=at-? WHERE intent_id=?`,
+		int64((drive.VaultIntentRetention + time.Hour).Seconds()), late.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.st.Drive().PruneVaultIntents(t.Context(), now.Add(-drive.VaultIntentRetention)); err != nil {
+		t.Fatal(err)
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents WHERE intent_id=?`, late.ID); n != 0 {
+		t.Fatalf("tombstone not pruned: %d", n)
+	}
+	if head, _ := v.feedHead(v.ed); head != base {
+		t.Fatalf("feed moved: %+v", head)
+	}
+	put(late, 409)
+	for _, path := range []string{"items", "upload"} {
+		switch path {
+		case "items":
+			op := v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString())
+			v.call(v.mgrA, "POST", "/api/vaults/"+op.Vault+"/items/"+op.File, vaultJSON(map[string]any{"op": op, "checkpoint": v.cp}), 409,
+				"KyDrive-Vault-Intent", header(late))
+		case "upload":
+			r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
+			u := v.open(v.mgrA, r, 201)
+			v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
+			v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 409,
+				"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(late))
+			v.call(v.mgrA, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
+		}
+	}
+	// Its cancel is still answered truthfully: younger than the retention, it never committed.
+	if out := v.cancelIntent(v.mgrA, late.ID, 200); out.State != drive.IntentCancelled {
+		t.Fatalf("cancel after prune: %+v", out)
+	}
+
+	// An unknown intent older than the retention: expired, nothing recorded, write refused.
+	old := intentAt(t, base, now.Add(-drive.VaultIntentRetention-time.Hour))
+	for range 2 {
+		if out := v.cancelIntent(v.mgrA, old.ID, 200); out.State != drive.IntentExpired || out.Head != nil {
+			t.Fatalf("cancel of an expired intent: %+v", out)
+		}
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_intents WHERE intent_id=?`, old.ID); n != 0 {
+		t.Fatalf("expired intent recorded: %d", n)
+	}
+	put(old, 409)
+
+	// An intent dated past the clock skew is invalid for writes and cancels.
+	future := intentAt(t, base, now.Add(10*time.Minute))
+	put(future, 400)
+	v.cancelIntent(v.mgrA, future.ID, 400)
+
+	// Inside the window, on its base, it commits.
+	recent := intentAt(t, base, now.Add(-drive.VaultIntentWriteWindow+time.Hour))
+	put(recent, 204)
+	head, _ := v.feedHead(v.ed)
+	if out := v.cancelIntent(v.mgrA, recent.ID, 200); out.State != drive.IntentCommitted || *out.Head != head {
+		t.Fatalf("recent intent: %+v, head %+v", out, head)
+	}
+	// Its retry, after the window, is still answered from the committed outcome.
+	put(recent, 204)
 }

@@ -190,13 +190,13 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
 	stored, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, func(tx *sql.Tx) error {
-		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in)
+		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
 	})
 	if err != nil {
 		return err
 	}
 	if stored {
-		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in)
+		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in, clock())
 	}
 	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, body, clock, nil)
 }
@@ -281,7 +281,7 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	if err != nil {
 		return err
 	}
-	if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "version", manifest, in); err != nil {
+	if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "version", manifest, in, clock()); err != nil {
 		return err
 	}
 	return event(WithOrg(ctx, r.Org), tx, user, "vault.version_published", r.File)

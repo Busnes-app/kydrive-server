@@ -162,12 +162,15 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestVaultFeedRollbackAndRestart`).
 - `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions
   and upload completions take an optional `KyDrive-Vault-Intent` header (base64url JSON
-  `{id, base}`; malformed is 400), which is in `signedHeaders`, so a held request cannot lose it.
+  `{id, base}`; `id` is 12 hex digits of creation time in Unix ms then 80 random bits;
+  malformed or dated over 5 min ahead is 400), which is in `signedHeaders`, so a held request
+  cannot lose it. An intent more than 24 h old commits nothing (409).
   `POST /api/vaults/{id}/intents/{intent}/cancel` (any member, 200) answers
-  `{"state":"committed","head":H}` or `{"state":"cancelled"}`, the same on every call; a write
+  `{"state":"committed","head":H}` or `{"state":"cancelled"}`, the same on every call, or
+  `{"state":"expired"}` for an unknown intent older than 30 days (nothing recorded); a write
   under a cancelled intent is 409 `Vault write cancelled`. `RunRetention` prunes outcomes after
   30 days. `TestVaultWriteIntentDelayedCommit` (cases a and b; c is the web client's),
-  `TestVaultWriteIntentRules`.
+  `TestVaultWriteIntentRules`, `TestVaultWriteIntentSurvivesPrune`.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 

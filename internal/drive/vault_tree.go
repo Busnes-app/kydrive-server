@@ -148,7 +148,7 @@ func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion,
 		if err := vaultFeedOpen(ctx, tx, d.Org, d.Vault); err != nil {
 			return err
 		}
-		if err := vaultIntentOpen(ctx, tx, d.Org, d.Vault, in); err != nil {
+		if err := vaultIntentOpen(ctx, tx, d.Org, d.Vault, in, clock()); err != nil {
 			return err
 		}
 		// Editors trash and restore; only a manager destroys (root AGENTS.md: "explicit manager purge").
@@ -190,7 +190,7 @@ WHERE org_id=? AND id=? AND sequence=? AND hash=? AND tree_sequence=? AND tree_h
 			}
 			return err
 		}
-		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), in); err != nil {
+		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), in, clock()); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, d.Org), tx, user, "vault."+d.Kind+"_"+d.Action, d.File)
