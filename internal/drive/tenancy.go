@@ -406,16 +406,27 @@ func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) 
 	if !s.Multi() {
 		return false, ErrNotFound
 	}
+	// While a bulk restore holds the fence, an org deletion is left with KyIdentity: the cursor
+	// stays, so the next poll (or the restored cell's) applies it (restorefence.go). On
+	// PostgreSQL (hosted) the fence is read inside the transaction, after its lock; SQLite reads
+	// it first, so its transaction still begins with a write.
+	var fencedBefore bool
+	if !s.pg {
+		if fencedBefore, err = s.restoreFenced(ctx, s.db); err != nil {
+			return false, err
+		}
+	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		staffNotActive = false
-		// While a bulk restore holds the fence, an org deletion is left with KyIdentity: the
-		// cursor stays, so the next poll (or the restored cell's) applies it (restorefence.go).
-		if err := lockForRecord(ctx, tx, s.pg, "drive_orgs"); err != nil {
-			return err
-		}
-		fenced, err := s.restoreFenced(ctx, tx)
-		if err != nil {
-			return err
+		fenced := fencedBefore
+		if s.pg {
+			if err := lockForRecord(ctx, tx, true, "drive_orgs"); err != nil {
+				return err
+			}
+			var err error
+			if fenced, err = s.restoreFenced(ctx, tx); err != nil {
+				return err
+			}
 		}
 		holdCursor := false
 		for _, o := range orgs {
