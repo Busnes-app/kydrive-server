@@ -44,8 +44,9 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   witness keys) are set together and need the vault keys: the restore notice trust
   (`VaultConfig.NoticeTrust`). `KYDRIVE_VAULT_RESTART_REPORT_URL` (https; loopback HTTP in
   development) and its optional `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` (read through
-  `applysetup.Secret`) name the fleet monitor's event log. Replica checks fingerprint each only
-  when set (`TestVaultRestoreTrust`).
+  `applysetup.Secret`) name the fleet monitor's event log; a multi-tenant install with vault keys
+  requires the URL (`TestHostedVaultRequiresRestartReportURL`, kye2e). Replica checks
+  fingerprint each only when set (`TestVaultRestoreTrust`).
 - `KYDRIVE_VAULT_GATEWAY_KEY` (standard base64 Ed25519 public key, needs the vault keys) is the
   vault gateway's relay admin key. It verifies the gateway's history reports; without it every
   vault edit relay check is refused. Replica checks do not fingerprint it yet.

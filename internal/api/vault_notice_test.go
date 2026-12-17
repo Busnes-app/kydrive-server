@@ -278,8 +278,73 @@ func TestVaultRestartReportDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	defer mu.Unlock()
 	if pending, _ := s.st.Drive().PendingVaultRestartReports(t.Context(), 10); len(pending) != 0 || len(got) != 1 || got[0]["kind"] != "kydrive.vault.feed_restart" {
 		t.Fatalf("pending %d, delivered %+v", len(pending), got)
+	}
+	// The outbound report carries the four specified fields, not the org.
+	report, _ := got[0]["report"].(map[string]any)
+	if len(report) != 4 || report["vault"] != s.head0() || report["notice"] != vault.NoNotice || report["restart_link"] == nil || report["time_ms"] == nil {
+		t.Fatalf("report %+v", report)
+	}
+	mu.Unlock()
+
+	// A restore taken after the restart but before its delivery: the report row is gone, or
+	// back to undelivered. Each pass reconciles with the feed's restarts and reports it again.
+	db := testdb.Open(t, s.cfg.Database)
+	for name, q := range map[string]string{
+		"row lost":           `DELETE FROM drive_vault_restart_reports WHERE vault_id=?`,
+		"delivery forgotten": `UPDATE drive_vault_restart_reports SET delivered_ms=0 WHERE vault_id=?`,
+	} {
+		if _, err := db.ExecContext(t.Context(), q, s.head0()); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := s.st.Drive().VaultRestartReportBacklog(t.Context()); name == "delivery forgotten" && (err != nil || n != 1) {
+			t.Fatalf("%s: backlog %d %v", name, n, err)
+		}
+		if err := api.DeliverRestartReportsForTest(s.srv, t.Context()); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		mu.Lock()
+		last, _ := got[len(got)-1]["report"].(map[string]any)
+		mu.Unlock()
+		if last["restart_link"] != report["restart_link"] {
+			t.Fatalf("%s: re-reported %+v, first %+v", name, last, report)
+		}
+		if n, _, _ := s.st.Drive().VaultRestartReportBacklog(t.Context()); n != 0 {
+			t.Fatalf("%s: %d still undelivered", name, n)
+		}
+	}
+}
+
+// Notices are bounded by the unused, unexpired ones only: expired unused notices are dropped
+// when a batch loads, so a vault takes notices well past the 32-epoch alert over its life; a
+// used notice is kept for devices that check its restart later.
+func TestVaultNoticesPastThePendingBound(t *testing.T) {
+	t.Parallel()
+	s := newNoticeScene(t)
+	used := s.notice(nil)
+	s.load(used)
+	s.post(s.restart(s.lost.Head, 1, used.Digest()), s.fresh(), 204)
+	for i := range 40 {
+		s.load(s.notice(func(n *vault.RestoreNotice) { n.Epoch = int64(2 + i); n.ExpiresMS = n.Checkpoint.IssuedMS + 1 })) // already expired
+	}
+	for i := range drive.MaxPendingVaultNotices {
+		s.load(s.notice(func(n *vault.RestoreNotice) { n.Epoch = int64(2 + i) }))
+	}
+	if _, err := s.st.Drive().LoadVaultNotices(t.Context(), []vault.RestoreNotice{s.notice(func(n *vault.RestoreNotice) { n.Epoch = 40 })}, s.cfg.Vault.NoticeTrust(), s.cfg.Vault.Witness); err == nil {
+		t.Fatal("a notice past the pending bound loaded")
+	}
+	var page struct {
+		Notices []vault.RestoreNotice `json:"notices"`
+	}
+	if err := json.Unmarshal(s.call(s.ed, "GET", "/api/vaults/"+s.head0()+"/notices", nil, 200).Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	usedServed := false
+	for _, n := range page.Notices {
+		usedServed = usedServed || n.Digest() == used.Digest()
+	}
+	if len(page.Notices) != drive.MaxPendingVaultNotices+1 || !usedServed {
+		t.Fatalf("%d notices served, the used one %v", len(page.Notices), usedServed)
 	}
 }

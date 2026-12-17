@@ -162,10 +162,12 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust
   (`VaultConfig.NoticeTrust`); `GET /api/vaults/{id}/notices` serves a vault's operator restore
   notices to members (`{notices}`; `TestVaultRestartNotice`).
-- `vault_restart_report.go`: `RunVaultRestartReports` (a scheduled job) posts queued restart
-  reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each minute,
-  oldest first, stopping at the first failure, which stays queued and is logged; without a URL
-  it does nothing (`TestVaultRestartReportDelivery`).
+- `vault_restart_report.go`: `RunVaultRestartReports` (a scheduled job) posts undelivered
+  restart reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each
+  minute, oldest first, stopping at the first failure, which stays undelivered; a backlog older
+  than 15 minutes logs `[VAULT] ALERT` each pass. The outbound report is only `vault`,
+  `restart_link`, `notice` and `time_ms`. Without a URL (single-tenant only) it logs once and
+  sends nothing (`TestVaultRestartReportDelivery`).
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 

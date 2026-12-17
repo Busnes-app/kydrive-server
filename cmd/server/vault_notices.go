@@ -147,9 +147,11 @@ func witnessGetter(origin string) witnessLookup {
 	}
 }
 
-// draftNotices drafts a notice for each fenced vault whose current epoch the witness holds a
-// later head of, at the first epoch the witness does not know. Vaults the witness agrees with
-// need no notice (a member confirms them); others are reported and skipped.
+// draftNotices drafts a notice for each fenced vault that lost something the feed witness
+// holds: later heads of its current epoch, or whole later epochs (a backup from before a
+// restart), or both. The notice's epoch is the first the witness does not know. A witness head
+// at the same sequence with another hash, or behind KyDrive's, is a divergence: it is reported
+// and gets no notice. A vault the witness agrees with in full needs none (a member confirms it).
 func draftNotices(ctx context.Context, cfg *config.Config, fenced []drive.FencedVaultFeed, witness witnessLookup, clock func() time.Time, out io.Writer) ([]vault.RestoreNotice, error) {
 	if cfg.Vault.Witness == nil || cfg.Vault.Deployment == "" {
 		return nil, errors.New("vault keys, KYDRIVE_VAULT_DEPLOYMENT and KYDRIVE_VAULT_RESTORE_KEYS are required")
@@ -163,10 +165,16 @@ func draftNotices(ctx context.Context, cfg *config.Config, fenced []drive.Fenced
 		if vault.VerifyCheckpoint(cfg.Vault.Witness, cp, cp.Head, clock()) != nil || cp.Head.Log != f.Head.Log {
 			return nil, fmt.Errorf("vault %s: the witness checkpoint did not verify", f.Vault)
 		}
-		if cp.Head.Sequence <= f.Head.Sequence {
-			fmt.Fprintf(out, "%s: the witness is not ahead (sequence %d, KyDrive %d); no notice.\n", f.Vault, cp.Head.Sequence, f.Head.Sequence)
+		switch {
+		case cp.Head.Sequence < f.Head.Sequence:
+			fmt.Fprintf(out, "%s: DIVERGED: the witness is behind KyDrive (sequence %d, KyDrive %d); no notice. Investigate before any restart.\n", f.Vault, cp.Head.Sequence, f.Head.Sequence)
+			continue
+		case cp.Head.Sequence == f.Head.Sequence && cp.Head.Hash != f.Head.Hash:
+			fmt.Fprintf(out, "%s: DIVERGED: the witness holds another head at sequence %d; no notice. Investigate before any restart.\n", f.Vault, cp.Head.Sequence)
 			continue
 		}
+		// The first epoch the witness does not know; a known later epoch means whole epochs
+		// were lost even when the current one matches.
 		epoch := int64(-1)
 		for e := f.Epoch + 1; e <= f.Epoch+vault.MaxFeedEpochSkip && e < vault.MaxFeedEpochs; e++ {
 			if _, err := witness(ctx, vault.FeedLog(f.Membership, e)); errors.Is(err, vault.ErrMissing) {
@@ -175,6 +183,11 @@ func draftNotices(ctx context.Context, cfg *config.Config, fenced []drive.Fenced
 			} else if err != nil {
 				return nil, fmt.Errorf("vault %s: witness: %w", f.Vault, err)
 			}
+		}
+		lostEpochs := epoch > f.Epoch+1
+		if cp.Head == f.Head && !lostEpochs {
+			fmt.Fprintf(out, "%s: the witness agrees with KyDrive (sequence %d) and knows no later epoch; no notice. A manager confirms the restored copy.\n", f.Vault, f.Head.Sequence)
+			continue
 		}
 		if epoch < 0 {
 			fmt.Fprintf(out, "%s: no epoch is free within the limits; reseed it as a new vault.\n", f.Vault)
@@ -189,7 +202,14 @@ func draftNotices(ctx context.Context, cfg *config.Config, fenced []drive.Fenced
 		if !n.Valid() {
 			return nil, fmt.Errorf("vault %s: the drafted notice is not valid", f.Vault)
 		}
-		fmt.Fprintf(out, "%s: lost sequences %d-%d of epoch %d; restart into epoch %d; notice %s.\n", f.Vault, f.Head.Sequence+1, cp.Head.Sequence, f.Epoch, epoch, n.RestoreID)
+		lost := fmt.Sprintf("sequences %d-%d of epoch %d", f.Head.Sequence+1, cp.Head.Sequence, f.Epoch)
+		if cp.Head == f.Head {
+			lost = fmt.Sprintf("nothing of epoch %d", f.Epoch)
+		}
+		if lostEpochs {
+			lost += fmt.Sprintf(" and epochs %d-%d whole (a restart after the backup)", f.Epoch+1, epoch-1)
+		}
+		fmt.Fprintf(out, "%s: lost %s; restart into epoch %d; notice %s.\n", f.Vault, lost, epoch, n.RestoreID)
 		drafts = append(drafts, n)
 	}
 	return drafts, nil

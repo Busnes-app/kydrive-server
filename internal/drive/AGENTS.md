@@ -207,16 +207,20 @@ Own drive schema and domain operations over the application's database and blob 
   feed head with `RestoredMS` no newer than `witness_restored`) clears it; `vaultFeedOpen` also
   runs first in the upload preflight and `ApplyVaultOp`; `VaultFeed` reports it with the
   membership mark (`VaultRestore`). `TestVaultFeedLinkFill`.
-- Schema 53 (`vault_notice.go`, rollback protection spec §5): `drive_vault_notices` holds
-  operator restore notices (at most `MaxVaultNotices` per vault) and
-  `drive_vault_restart_reports` the outbox for the fleet monitor's event log; both cascade with
-  their vault. `LoadVaultNotices` stores a batch in one transaction only if every notice
+- The schema entry after the feed log (`vault_notice.go`, rollback protection spec §5; 53 on
+  master until #305 and #310 land): `drive_vault_notices` holds operator restore notices and
+  `drive_vault_restart_reports` one report per restart (`(org, vault, epoch)`, with
+  `delivered_ms`); both cascade with their vault. A batch load first drops the vault's expired
+  notices no restart used; at most `MaxPendingVaultNotices` unused ones may remain, and used ones
+  (marked by `RestartVaultFeed`) are kept for later device checks. `PendingVaultRestartReports`
+  first adds a report for every restart in the feed that has none, so a report a restore lost is
+  sent again (at least once). `LoadVaultNotices` stores a batch in one transaction only if every notice
   verifies as issued under the configured trust (`vault.RestoreNotice.VerifyIssued`) and names
   an existing vault; same bytes again are no change, other bytes under a stored `restore_id`
   conflict. `RestartVaultFeed` takes only v2 restarts, within `vault.FeedRestart.WithinCaps`
   (64 per restart, 256 per vault); a noticed one needs its stored notice to pass
   `vault.VerifyRestoreNotice` against the restart's fresh feed checkpoint (`NoNotice` is the
-  discard path), and every accepted restart queues a report in the same transaction.
+  discard path), and every accepted restart adds its report in the same transaction.
   `FencedVaultFeeds` lists fenced vaults for the operator tool.
 
 ## Verification

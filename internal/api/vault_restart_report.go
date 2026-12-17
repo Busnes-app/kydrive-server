@@ -28,10 +28,17 @@ var restartReportClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// RunVaultRestartReports delivers queued restart reports while ctx lives. Without a configured
-// URL it does nothing and reports stay queued.
+// restartReportAlert is how long a report may stay undelivered before every pass logs the
+// backlog, which the fleet monitor alerts on.
+const restartReportAlert = 15 * time.Minute
+
+// RunVaultRestartReports delivers restart reports while ctx lives. Without a configured URL
+// (allowed only on a single-tenant install) it says once that reports are kept undelivered.
 func (s *Server) RunVaultRestartReports(ctx context.Context) {
 	if s.config.Vault.RestartReportURL == "" {
+		if s.config.Vault.Publisher != nil {
+			log.Print("[VAULT] KYDRIVE_VAULT_RESTART_REPORT_URL is not set: vault restart reports are kept, not delivered")
+		}
 		return
 	}
 	tick := time.NewTicker(restartReportTick)
@@ -39,6 +46,9 @@ func (s *Server) RunVaultRestartReports(ctx context.Context) {
 	for {
 		if err := s.deliverRestartReports(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[VAULT] restart report not delivered: %v", err)
+		}
+		if n, oldest, err := s.store.Drive().VaultRestartReportBacklog(ctx); err == nil && n > 0 && time.Since(time.UnixMilli(oldest)) > restartReportAlert {
+			log.Printf("[VAULT] ALERT %d vault restart reports undelivered, oldest %s", n, time.Since(time.UnixMilli(oldest)).Round(time.Second))
 		}
 		select {
 		case <-ctx.Done():
@@ -69,7 +79,9 @@ func (s *Server) deliverRestartReports(ctx context.Context) error {
 }
 
 func (s *Server) sendRestartReport(ctx context.Context, r drive.VaultRestartReport) error {
-	body, _ := json.Marshal(map[string]any{"kind": "kydrive.vault.feed_restart", "report": r})
+	// The spec's four fields only: the org stays an outbox key.
+	body, _ := json.Marshal(map[string]any{"kind": "kydrive.vault.feed_restart", "report": map[string]any{
+		"vault": r.Vault, "restart_link": r.Link, "notice": r.Notice, "time_ms": r.TimeMS}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.config.Vault.RestartReportURL, bytes.NewReader(body))
 	if err != nil {
 		return err

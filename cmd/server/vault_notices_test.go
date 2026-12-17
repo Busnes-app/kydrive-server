@@ -51,24 +51,42 @@ func TestRestoreNoticeDrafts(t *testing.T) {
 	epoch0 := chain(vault.FeedAnchor(membership, 0), 4)
 	chain(vault.FeedAnchor(membership, 1), 0) // an earlier restart's epoch the witness knows
 	level := chain(vault.FeedAnchor(other, 0), 3)
+	// A backup from before a restart: the current epoch matches the witness, which also knows
+	// epoch 1, lost whole.
+	before := vault.Digest([]byte("backup before restart"))
+	beforeHeads := chain(vault.FeedAnchor(before, 0), 3)
+	chain(vault.FeedAnchor(before, 1), 1)
+	// A witness head at KyDrive's sequence with another hash.
+	forked := vault.Digest([]byte("forked"))
+	forkedHeads := chain(vault.FeedAnchor(forked, 0), 3)
+	forkedHead := forkedHeads[4]
+	forkedHead.Hash = vault.Digest([]byte("another head"))
 	from, lost := epoch0[3], epoch0[5]
 	lookup := func(ctx context.Context, log string) (vault.Checkpoint, error) { return w.Current(ctx, log) }
 	cfg := &config.Config{Vault: config.VaultConfig{Witness: witnessKey.Public(), Deployment: "krotri-staging", RestoreKeys: []*hybridsig.PublicKey{operator.Public()}}}
-	aheadID, levelID := uuid.NewString(), uuid.NewString()
+	aheadID, levelID, beforeID, forkedID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	fenced := []drive.FencedVaultFeed{
 		{Vault: aheadID, Membership: membership, Head: from, Epoch: 0},
 		{Vault: levelID, Membership: other, Head: level[4], Epoch: 0},
+		{Vault: beforeID, Membership: before, Head: beforeHeads[4], Epoch: 0},
+		{Vault: forkedID, Membership: forked, Head: forkedHead, Epoch: 0},
 	}
 	var out bytes.Buffer
 	drafts, err := draftNotices(t.Context(), cfg, fenced, lookup, time.Now, &out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(drafts) != 1 || drafts[0].Vault != aheadID || drafts[0].From != from || drafts[0].Lost != lost || drafts[0].Epoch != 2 || len(drafts[0].Signature) != 0 {
+	if len(drafts) != 2 || drafts[0].Vault != aheadID || drafts[0].From != from || drafts[0].Lost != lost || drafts[0].Epoch != 2 || len(drafts[0].Signature) != 0 {
 		t.Fatalf("drafts %+v", drafts)
 	}
-	if !strings.Contains(out.String(), levelID+": the witness is not ahead") {
-		t.Fatalf("summary %q", out.String())
+	// The lost later epoch: nothing of epoch 0 lost (Lost is From), restart into epoch 2.
+	if d := drafts[1]; d.Vault != beforeID || d.From != beforeHeads[4] || d.Lost != beforeHeads[4] || d.Epoch != 2 || !d.Valid() {
+		t.Fatalf("backup before a restart: %+v", d)
+	}
+	for _, want := range []string{levelID + ": the witness agrees", beforeID + ": lost nothing of epoch 0 and epochs 1-1 whole", forkedID + ": DIVERGED"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("summary lacks %q:\n%s", want, out.String())
+		}
 	}
 	dir := t.TempDir()
 	if err := writeBatch(filepath.Join(dir, "drafts.json"), drafts); err != nil {

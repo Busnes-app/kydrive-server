@@ -313,8 +313,8 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_restart_reports(org_id,vault_id,link,notice,time_ms) VALUES(?,?,?,?,?)`,
-			r.Org, r.Vault, link.Hash, r.Notice, clock().UnixMilli()); err != nil {
+		if err := insertRestartReport(ctx, tx, VaultRestartReport{Org: r.Org, Vault: r.Vault, Epoch: r.Epoch, Link: link.Hash,
+			Notice: r.Notice, TimeMS: clock().UnixMilli()}); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, r.Org), tx, user, "vault.feed_restart", r.Vault)

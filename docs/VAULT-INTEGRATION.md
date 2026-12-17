@@ -36,10 +36,13 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `KYDRIVE_VAULT_RESTORE_KEYS` (the operator restore public keys, standard base64, at most two)
   together to accept restore notices. Create a restore key on the offline signer with
   `vault-witness -generate-key -key-file <file>`; it is separate from the witness key. Without
-  them a manager can only discard newer changes. `KYDRIVE_VAULT_RESTART_REPORT_URL` (https) and
-  `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` send each accepted restart to the fleet monitor's
-  event log. After a restore, `kydrive-server vault restore-notices list -out drafts.json`
-  drafts a notice for each fenced vault the witness is ahead of; sign it offline with
+  them a manager can only discard newer changes. `KYDRIVE_VAULT_RESTART_REPORT_URL` (https,
+  required on a multi-tenant install) and `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` send each
+  restart in the feed to the fleet monitor's event log, at least once; alert on
+  `[VAULT] ALERT` log lines. After a restore, `kydrive-server vault restore-notices list -out
+  drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the
+  witness holds, and marks a vault whose witness head diverges (`DIVERGED`) for investigation
+  instead; sign it offline with
   `kydrive-server vault restore-notices sign -key-file <key> -in drafts.json -out signed.json`
   (record the printed batch digest), then load it with `kydrive-server vault restore-notices
   load -in signed.json`.

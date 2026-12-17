@@ -195,17 +195,18 @@ func TestVaultFeedLinksOnSchema52Upgrade(t *testing.T) {
 	}
 }
 
-// TestVaultNoticesOnSchema53Upgrade: a database at schema 52 with a vault gains the notice and
-// restart report tables, both removed with their vault.
-func TestVaultNoticesOnSchema53Upgrade(t *testing.T) {
+// TestVaultNoticesSchemaUpgrade: a database one schema version before the notices gains the
+// notice and restart report tables, both removed with their vault. The notices are the newest
+// schema entry, so the test follows its number when other migrations land first.
+func TestVaultNoticesSchemaUpgrade(t *testing.T) {
 	t.Parallel()
-	testdb.SQLiteOnly(t, "upgrades from drive schema 52 to 53")
+	testdb.SQLiteOnly(t, "upgrades to the restore notice schema")
 	ctx := context.Background()
 	db := testdb.Open(t, testdb.Config(t))
 	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
 		t.Fatal(err)
 	}
-	d, err := drive.OpenAt(ctx, db, testdb.Key, 52)
+	d, err := drive.OpenAt(ctx, db, testdb.Key, drive.SchemaVersion-1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,14 +215,14 @@ func TestVaultNoticesOnSchema53Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`SELECT 1 FROM drive_vault_notices`); err == nil {
-		t.Fatal("notice table before schema 53")
+		t.Fatal("notice table before its schema version")
 	}
 	if err := drive.Migrate(ctx, d); err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
-		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms) VALUES(?,?,'r','d',1,'{}',1)`,
-		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,link,notice,time_ms) VALUES(?,?,'l','n',1)`,
+		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms,expires_ms) VALUES(?,?,'r','d',1,'{}',1,2)`,
+		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,epoch,link,notice,time_ms) VALUES(?,?,1,'l','n',1)`,
 	} {
 		if _, err := db.Exec(q, drive.DefaultOrg, v); err != nil {
 			t.Fatal(err)

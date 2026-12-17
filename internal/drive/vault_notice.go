@@ -15,29 +15,33 @@ import (
 // offline signer (`kydrive-server vault restore-notices`) and loads it here. KyDrive serves a
 // vault's notices to its members and requires the one a noticed restart names, which it checks
 // exactly as devices do (vault.VerifyRestoreNotice). KyDrive can withhold a notice, leaving no
-// routine acceptance, but cannot forge, widen or replay one. Each accepted restart also waits in
-// an outbox for the fleet monitor's event log, which sits outside KyDrive's restore set; the
-// report is an operator trail, never an authority.
+// routine acceptance, but cannot forge, widen or replay one. Each restart in the feed is reported
+// to the fleet monitor's event log, which sits outside KyDrive's restore set; the report is an
+// operator trail, never an authority. Delivery is at least once: every pass first reconciles the
+// reports against the restarts the feed holds, so a restart whose report row a restore lost is
+// reported again.
 
-// vaultNoticeSchema is drive schema 53.
+// vaultNoticeSchema is the drive schema version after the feed log (vault_feed.go).
 const vaultNoticeSchema = `
 CREATE TABLE drive_vault_notices (
  org_id TEXT NOT NULL, vault_id TEXT NOT NULL, restore_id TEXT NOT NULL, digest TEXT NOT NULL,
- epoch BIGINT NOT NULL, body TEXT NOT NULL, loaded_ms BIGINT NOT NULL,
+ epoch BIGINT NOT NULL, body TEXT NOT NULL, loaded_ms BIGINT NOT NULL, expires_ms BIGINT NOT NULL,
+ consumed BIGINT NOT NULL DEFAULT 0,
  PRIMARY KEY(org_id,vault_id,restore_id), UNIQUE(org_id,vault_id,digest),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
 CREATE TABLE drive_vault_restart_reports (
- org_id TEXT NOT NULL, vault_id TEXT NOT NULL, link TEXT NOT NULL, notice TEXT NOT NULL,
- time_ms BIGINT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0,
- PRIMARY KEY(org_id,vault_id,link),
+ org_id TEXT NOT NULL, vault_id TEXT NOT NULL, epoch BIGINT NOT NULL, link TEXT NOT NULL, notice TEXT NOT NULL,
+ time_ms BIGINT NOT NULL, delivered_ms BIGINT NOT NULL DEFAULT 0, attempts BIGINT NOT NULL DEFAULT 0,
+ PRIMARY KEY(org_id,vault_id,epoch),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
 `
 
-// MaxVaultNotices bounds the notices a vault keeps and serves: re-issues after expiry, one per
-// restore. Loading one more is refused.
-const MaxVaultNotices = 32
+// MaxPendingVaultNotices bounds a vault's unused, unexpired notices. Loading a batch first drops
+// the vault's expired notices that no restart used; notices a restart cites stay (at most one
+// per epoch, so fewer than vault.MaxFeedEpochs) so devices can check them later.
+const MaxPendingVaultNotices = 32
 
 // ErrNoticeTrust: no operator restore key is configured, so no notice is accepted.
 var ErrNoticeTrust = errors.New("no operator restore key is configured")
@@ -78,15 +82,19 @@ func (s *Store) LoadVaultNotices(ctx context.Context, notices []vault.RestoreNot
 			if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			var count int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_notices WHERE org_id=? AND vault_id=?`, org, n.Vault).Scan(&count); err != nil {
+			now := time.Now().UnixMilli()
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_notices WHERE org_id=? AND vault_id=? AND consumed=0 AND expires_ms<=?`, org, n.Vault, now); err != nil {
 				return err
 			}
-			if count >= MaxVaultNotices {
+			var pending int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_notices WHERE org_id=? AND vault_id=? AND consumed=0`, org, n.Vault).Scan(&pending); err != nil {
+				return err
+			}
+			if pending >= MaxPendingVaultNotices {
 				return vault.ErrConflict
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms) VALUES(?,?,?,?,?,?,?)`,
-				org, n.Vault, n.RestoreID, n.Digest(), n.Epoch, string(body), time.Now().UnixMilli()); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms,expires_ms) VALUES(?,?,?,?,?,?,?,?)`,
+				org, n.Vault, n.RestoreID, n.Digest(), n.Epoch, string(body), now, n.ExpiresMS); err != nil {
 				return err
 			}
 			if err := event(WithOrg(ctx, org), tx, "operator", "vault.notice_loaded", n.Vault+" "+n.RestoreID); err != nil {
@@ -109,7 +117,7 @@ func (s *Store) VaultNotices(ctx context.Context, user, id string) ([]vault.Rest
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_notices WHERE org_id=? AND vault_id=? ORDER BY epoch DESC,loaded_ms DESC LIMIT ?`,
-			record.Org, id, MaxVaultNotices)
+			record.Org, id, vault.MaxFeedEpochs+MaxPendingVaultNotices)
 		if err != nil {
 			return err
 		}
@@ -132,7 +140,8 @@ func (s *Store) VaultNotices(ctx context.Context, user, id string) ([]vault.Rest
 
 // checkRestartNotice is RestartVaultFeed's notice check: a restart without a notice
 // (vault.NoNotice) is the discard path; a noticed one needs its stored notice to pass the same
-// acceptance check devices run, against the restart's fresh feed checkpoint.
+// acceptance check devices run, against the restart's fresh feed checkpoint. The notice is then
+// marked used, so it is kept for devices that check the restart later.
 func checkRestartNotice(ctx context.Context, tx *sql.Tx, r vault.FeedRestart, trust vault.NoticeTrust, witness *hybridsig.PublicKey, feed vault.Checkpoint, now time.Time) error {
 	if r.Notice == "" {
 		return vault.ErrInvalid // a v1 restart: devices sign v2 now
@@ -152,43 +161,107 @@ func checkRestartNotice(ctx context.Context, tx *sql.Tx, r vault.FeedRestart, tr
 	if json.Unmarshal([]byte(body), &n) != nil || vault.VerifyRestoreNotice(n, r, trust, witness, feed, now) != nil {
 		return vault.ErrConflict
 	}
+	_, err = tx.ExecContext(ctx, `UPDATE drive_vault_notices SET consumed=1 WHERE org_id=? AND vault_id=? AND digest=?`, r.Org, r.Vault, r.Notice)
+	return err
+}
+
+// VaultRestartReport is one restart for the fleet monitor's event log. Org and Epoch are the
+// outbox key only; the outbound report is Vault, Link, Notice and TimeMS.
+type VaultRestartReport struct {
+	Org    string
+	Vault  string
+	Epoch  int64
+	Link   string
+	Notice string
+	TimeMS int64
+}
+
+// reconcileVaultRestartReports adds a report for every restart the feed holds that has none,
+// such as one whose report row a restore lost. Its time is when it was found.
+func reconcileVaultRestartReports(ctx context.Context, tx *sql.Tx, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT f.org_id,f.vault_id,f.epoch,f.link_sequence,f.link_previous,f.body FROM drive_vault_feed f
+WHERE f.kind='restart' AND NOT EXISTS(SELECT 1 FROM drive_vault_restart_reports r WHERE r.org_id=f.org_id AND r.vault_id=f.vault_id AND r.epoch=f.epoch)`)
+	if err != nil {
+		return err
+	}
+	var missing []VaultRestartReport
+	for rows.Next() {
+		var r VaultRestartReport
+		var l vault.Link
+		var body string
+		if err := rows.Scan(&r.Org, &r.Vault, &r.Epoch, &l.Sequence, &l.Previous, &body); err != nil {
+			rows.Close()
+			return err
+		}
+		e, err := decodeFeedEntry("restart", body)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		l.Record = e.Record()
+		r.Link, r.Notice, r.TimeMS = l.Hash(), e.Restart.Notice, now
+		if r.Notice == "" {
+			r.Notice = vault.NoNotice
+		}
+		missing = append(missing, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range missing {
+		if err := insertRestartReport(ctx, tx, r); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// VaultRestartReport is one accepted restart for the fleet monitor's event log.
-type VaultRestartReport struct {
-	Org    string `json:"org"`
-	Vault  string `json:"vault"`
-	Link   string `json:"restart_link"`
-	Notice string `json:"notice"`
-	TimeMS int64  `json:"time_ms"`
+func insertRestartReport(ctx context.Context, tx *sql.Tx, r VaultRestartReport) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_restart_reports(org_id,vault_id,epoch,link,notice,time_ms) VALUES(?,?,?,?,?,?)
+ON CONFLICT(org_id,vault_id,epoch) DO NOTHING`, r.Org, r.Vault, r.Epoch, r.Link, r.Notice, r.TimeMS)
+	return err
 }
 
-// PendingVaultRestartReports returns up to limit reports not yet delivered, oldest first.
+// PendingVaultRestartReports reconciles the reports with the feed's restarts and returns up to
+// limit undelivered ones, oldest first.
 func (s *Store) PendingVaultRestartReports(ctx context.Context, limit int) ([]VaultRestartReport, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT org_id,vault_id,link,notice,time_ms FROM drive_vault_restart_reports ORDER BY time_ms,link LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []VaultRestartReport
-	for rows.Next() {
-		var r VaultRestartReport
-		if err := rows.Scan(&r.Org, &r.Vault, &r.Link, &r.Notice, &r.TimeMS); err != nil {
-			return nil, err
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		out = nil
+		if err := reconcileVaultRestartReports(ctx, tx, time.Now().UnixMilli()); err != nil {
+			return err
 		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+		rows, err := tx.QueryContext(ctx, `SELECT org_id,vault_id,epoch,link,notice,time_ms FROM drive_vault_restart_reports WHERE delivered_ms=0 ORDER BY time_ms,org_id,vault_id,epoch LIMIT ?`, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r VaultRestartReport
+			if err := rows.Scan(&r.Org, &r.Vault, &r.Epoch, &r.Link, &r.Notice, &r.TimeMS); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
-// SettleVaultRestartReport removes a delivered report, or counts a failed attempt.
+// VaultRestartReportBacklog is how many reports are undelivered and the oldest one's time.
+func (s *Store) VaultRestartReportBacklog(ctx context.Context) (count int, oldestMS int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(time_ms),0) FROM drive_vault_restart_reports WHERE delivered_ms=0`).Scan(&count, &oldestMS)
+	return count, oldestMS, err
+}
+
+// SettleVaultRestartReport marks a report delivered, or counts a failed attempt.
 func (s *Store) SettleVaultRestartReport(ctx context.Context, r VaultRestartReport, delivered bool) error {
-	q := `UPDATE drive_vault_restart_reports SET attempts=attempts+1 WHERE org_id=? AND vault_id=? AND link=?`
+	q, args := `UPDATE drive_vault_restart_reports SET attempts=attempts+1 WHERE org_id=? AND vault_id=? AND epoch=?`, []any{r.Org, r.Vault, r.Epoch}
 	if delivered {
-		q = `DELETE FROM drive_vault_restart_reports WHERE org_id=? AND vault_id=? AND link=?`
+		q, args = `UPDATE drive_vault_restart_reports SET delivered_ms=? WHERE org_id=? AND vault_id=? AND epoch=?`, []any{time.Now().UnixMilli(), r.Org, r.Vault, r.Epoch}
 	}
-	_, err := s.db.ExecContext(ctx, q, r.Org, r.Vault, r.Link)
+	_, err := s.db.ExecContext(ctx, q, args...)
 	return err
 }
 
