@@ -37,6 +37,8 @@ var (
 	ErrTooManyCancelled = errors.New("This device has too many cancelled changes for this workspace. Ask a manager to move it to a new workspace.")
 	// ErrCancelledDamaged: the stored list does not parse or verify; the vault stays closed.
 	ErrCancelledDamaged = errors.New("This device's record of cancelled changes for this workspace is damaged. The workspace stays closed; tell your administrator.")
+	// ErrIntentDamaged: a stored write intent does not parse or verify; the vault stays closed.
+	ErrIntentDamaged = errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
 )
 
 // CancelledWrite is one cancelled write: the head it would have produced and the record digest
@@ -157,6 +159,24 @@ func (in WriteIntent) valid() bool {
 	return true
 }
 
+// Encode is what the device stores under the intent's own key.
+func (in WriteIntent) Encode() []byte {
+	data, _ := json.Marshal(in)
+	return data
+}
+
+// DecodeIntent reads an intent stored under its own key for vaultID and id. Anything that does
+// not parse exactly, verify, name this vault or carry this ID is ErrIntentDamaged.
+func DecodeIntent(vaultID, id string, data []byte) (WriteIntent, error) {
+	var in WriteIntent
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&in) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || !in.valid() || in.Vault != vaultID || in.ID != id {
+		return WriteIntent{}, ErrIntentDamaged
+	}
+	return in, nil
+}
+
 // IntentOutcome is what reconciliation does with an intent.
 type IntentOutcome int
 
@@ -194,7 +214,7 @@ func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancel
 		return IntentKeep, errors.New("Check the vault feed before settling its writes")
 	}
 	if !in.valid() || in.Vault != t.vault {
-		return IntentKeep, errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
+		return IntentKeep, ErrIntentDamaged
 	}
 	if c == nil || c.check(t.vault) != nil {
 		return IntentKeep, ErrCancelledDamaged

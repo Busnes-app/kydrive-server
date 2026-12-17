@@ -60,7 +60,8 @@ and the WebAssembly adapter.
   without one it signs the discard restart (`vault.NoNotice`). A restart verifies only from a
   manager at a verified membership head, with `From` equal to the computed head, within the
   epoch caps. `CheckRestartNotice` is a reader's check of a feed restart against its notice
-  (issued and bound; freshness was the acceptance check).
+  (issued and bound; freshness was the acceptance check). Restart refusals are the sentinels
+  `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`.
 - `cancelled.go` (§4.4 cancelled list): `SettleIntent` settles a stored `WriteIntent` (ID: 12
   hex digits of Unix-ms time, then 80 random bits) against a feed `CheckFeed` accepted and the
   cancel answer: the feed holding H publishes; `cancelled` or `expired` without H adds H and
@@ -94,10 +95,22 @@ and the WebAssembly adapter.
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
   rotates the key as `vault.VerifyRecord` requires.
+- `vaulttest/` is the rollback-protection conformance suite (spec §8). `Generate` builds the
+  scenarios from this package's own signing API with checkpoints signed at that moment
+  (`vault.SignCheckpoint`); each scenario is the device's stored `State`, what the servers
+  serve per step (`Served`) and the outcome (`Want`). `Run`/`Play` drive a `Device` (the client
+  under test, a new app start per step) over a `Transport` (`ServedTransport` answers from the
+  fixture); `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the
+  browser key names. A client passes when it reaches every `Want` through its real storage and
+  request layer. `cmd/vault-conformance` exports the fixtures as JSON for clients outside Go;
+  they expire with the checkpoints (5 minutes). Add a scenario for every new refusal or floor;
+  `TestSuiteCatchesMissingChecks` must fail when a check is dropped. Out of scope here: the
+  seen-heads publish and its 412 race, per-device acknowledgements, and entries that drop a
+  floor (the writer refuses to sign them; `seen_test.go` covers them).
 - Keep crypto portable between native Go and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 
 ## Verification
 
-- `go test -race -count=1 ./pkg/vaultclient`
-- CI runs the same tests through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.
+- `go test -race -count=1 ./pkg/vaultclient/... ./cmd/vault-conformance`
+- CI runs `./pkg/vaultclient/...` through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.

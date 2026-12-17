@@ -116,6 +116,16 @@ func (c Checkpoint) message() []byte {
 	return data
 }
 
+// SignCheckpoint is a witness's signature of head at issued, with its restored stamp (0 if never
+// restored). The witness signs only heads it advanced to; conformance fixtures
+// (pkg/vaultclient/vaulttest) sign the heads a scenario's witness holds.
+func SignCheckpoint(key *hybridsig.PrivateKey, head Head, issued time.Time, restoredMS int64) (Checkpoint, error) {
+	c := Checkpoint{Head: head, IssuedMS: issued.UnixMilli(), RestoredMS: restoredMS}
+	var err error
+	c.Signature, err = key.Sign(checkpointDomain, c.message())
+	return c, err
+}
+
 // VerifyCheckpoint binds the independent witness to the exact expected head and age.
 func VerifyCheckpoint(key *hybridsig.PublicKey, c Checkpoint, want Head, now time.Time) error {
 	age := now.Sub(time.UnixMilli(c.IssuedMS))
