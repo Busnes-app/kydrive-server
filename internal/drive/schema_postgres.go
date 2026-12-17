@@ -10,7 +10,7 @@ import (
 // new (SQLite moves over by migrate-postgres), so it starts at the latest version; an entry
 // appended to schema needs its PostgreSQL form here too, and TestPostgresSchemaIsCurrent fails
 // until it has one.
-const postgresVersion = 52
+const postgresVersion = 53
 
 // postgresTables is every drive table at postgresVersion without org_id, which
 // tenancySchema adds as on SQLite. SQLite's INTEGER is 64-bit, so it is BIGINT here.
@@ -291,6 +291,14 @@ func (s *Store) createPostgres(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(52)`); err != nil {
 			return err
 		}
+		fallthrough
+	case 52:
+		if _, err := tx.ExecContext(ctx, storageErasureSchema); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(53)`); err != nil {
+			return err
+		}
 		return tx.Commit()
 	case 0:
 		if _, err := tx.ExecContext(ctx, postgresSchema()); err != nil {
@@ -308,7 +316,7 @@ func (s *Store) createPostgres(ctx context.Context) error {
 // postgresSchema is the drive schema at postgresVersion.
 func postgresSchema() string {
 	pg := dialect{pg: true}
-	return postgresTables + nameFreeSchema(pg) + tenancySchema(pg, orgOwned, orgNullable) + staffAdminSchema(pg) + erasuresSchema(pg) + poolSchema(pg) + cellsSearchSchema(pg) + vaultSchema(pg) + vaultDocumentsSchema + vaultEditorBlobsSchema + vaultCheckpointsSchema + vaultRecoverySchema + vaultStorageSchema + vaultTreeSchema + vaultHistorySchema + vaultRecoveryErasSchema + completionsSchema + vaultMeterSchema + vaultRestoredSchema + suiteFeedSchema + fileReservationSchema + workspaceVaultsSchema(pg) + publicLinksSchema(pg) + vaultWitnessRestoredSchema + vaultRecoveryEnvelopeSchema + deviceSessionLifetimeSchema + deviceLogoutIndexSchema + vaultFeedLinkSchema(pg)
+	return postgresTables + nameFreeSchema(pg) + tenancySchema(pg, orgOwned, orgNullable) + staffAdminSchema(pg) + erasuresSchema(pg) + poolSchema(pg) + cellsSearchSchema(pg) + vaultSchema(pg) + vaultDocumentsSchema + vaultEditorBlobsSchema + vaultCheckpointsSchema + vaultRecoverySchema + vaultStorageSchema + vaultTreeSchema + vaultHistorySchema + vaultRecoveryErasSchema + completionsSchema + vaultMeterSchema + vaultRestoredSchema + suiteFeedSchema + fileReservationSchema + workspaceVaultsSchema(pg) + publicLinksSchema(pg) + vaultWitnessRestoredSchema + vaultRecoveryEnvelopeSchema + deviceSessionLifetimeSchema + deviceLogoutIndexSchema + vaultFeedLinkSchema(pg) + storageErasureSchema
 }
 
 // dialect spells what the two backends write differently: triggers and IS NOT between values.

@@ -161,6 +161,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	deviceLogoutIndexSchema,
 	// The witnessed feed log (vault_feed.go); fillVaultFeedLinks fills existing rows.
 	vaultFeedLinkSchema(sqlite),
+	// When a purged org's and an erased member's objects leave storage (orgpurge.go).
+	storageErasureSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
@@ -196,6 +198,21 @@ CREATE INDEX drive_devices_session ON drive_devices(session_hash) WHERE revoked_
 UPDATE drive_service_tokens SET expires=unixepoch()+7776000 WHERE revoked=false AND (expires<=0 OR expires>unixepoch()+7776000);
 DELETE FROM drive_device_codes WHERE platform='vault-browser' AND session_hash='';
 UPDATE drive_devices SET revoked_at=unixepoch(),wipe=0 WHERE platform='vault-browser' AND revoked_at=0 AND session_hash='';
+`
+
+// storageErasureSchema is drive schema 53: when a purged org's (drive_orgs) or an erased
+// member's (drive_erasures) objects leave storage, as Unix seconds, NULL until they are
+// confirmed hidden; when an org purge and a member erasure committed (Unix milliseconds, the
+// start of their write fence); the blobs and upload staging subtrees an erasure still has to
+// hide (HideErasureBlobs); and the S3 publishes whose outcome is unknown (ReconcileWrites).
+const storageErasureSchema = `
+ALTER TABLE drive_orgs ADD COLUMN storage_erasure_due BIGINT;
+ALTER TABLE drive_orgs ADD COLUMN purged_at BIGINT;
+ALTER TABLE drive_erasures ADD COLUMN storage_erasure_due BIGINT;
+ALTER TABLE drive_erasures ADD COLUMN erased_at BIGINT;
+CREATE TABLE drive_erasure_blobs(subject TEXT NOT NULL,blob TEXT NOT NULL,PRIMARY KEY(subject,blob));
+CREATE TABLE drive_erasure_staging(subject TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(subject,session));
+CREATE TABLE drive_unresolved_writes(key TEXT PRIMARY KEY,org TEXT NOT NULL,at BIGINT NOT NULL,hidden BIGINT NOT NULL DEFAULT 0);
 `
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),
