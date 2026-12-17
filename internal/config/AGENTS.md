@@ -62,6 +62,10 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   relay: HTTPS, loopback HTTP only in development, no path, query or credentials
   (`httpsOrigin`, shared with the browser origin; `TestVaultWitnessURL`). It joins the replica
   fingerprint only when set, so existing records stay unchanged.
+- `KYDRIVE_VAULT_WITNESS_PINS` (needs the witness URL) lists base64 SHA-256 digests of the witness
+  TLS leaf's SubjectPublicKeyInfo for the server's own witness reads (`vault.WitnessGetter`: the
+  self-check and the notice tool; `TestVaultWitnessPins`). Not in the replica fingerprint: only
+  the elected worker and the operator CLI read the witness, and pins roll per replica.
 - `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (needs both vault keys, and both
   must be set together) name CryptPad's exact main and sandbox origins (`ValidOrigin` /
   `CryptPadOrigins`: canonical HTTPS or loopback HTTP in development, host normalized to compressed

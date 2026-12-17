@@ -196,9 +196,8 @@ func TestVaultFeedLinksOnSchema52Upgrade(t *testing.T) {
 	}
 }
 
-// TestVaultNoticesSchemaUpgrade: a database one schema version before the notices gains the
-// notice and restart report tables, both removed with their vault. The notices are the newest
-// schema entry, so the test follows its number when other migrations land first.
+// TestVaultNoticesSchemaUpgrade: a database one schema version before the notices (schema 55)
+// gains the notice and restart report tables, both removed with their vault.
 func TestVaultNoticesSchemaUpgrade(t *testing.T) {
 	t.Parallel()
 	testdb.SQLiteOnly(t, "upgrades to the restore notice schema")
@@ -207,7 +206,7 @@ func TestVaultNoticesSchemaUpgrade(t *testing.T) {
 	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
 		t.Fatal(err)
 	}
-	d, err := drive.OpenAt(ctx, db, testdb.Key, drive.SchemaVersion-1)
+	d, err := drive.OpenAt(ctx, db, testdb.Key, 54)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,8 +257,8 @@ func TestPostgresVaultNoticesSchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range []string{`DROP TABLE drive_vault_restart_reports, drive_vault_notices`, `DROP INDEX drive_vault_feed_restarts`,
-		fmt.Sprintf(`DELETE FROM drive_schema WHERE version >= %d`, drive.SchemaVersion)} {
+	for _, q := range []string{`DROP TABLE drive_vault_selfcheck`, `DROP INDEX drive_vaults_feed_fenced`, `DROP TABLE drive_vault_restart_reports, drive_vault_notices`, `DROP INDEX drive_vault_feed_restarts`,
+		`DELETE FROM drive_schema WHERE version >= 55`} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}

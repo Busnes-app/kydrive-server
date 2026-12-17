@@ -4,16 +4,19 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **Vault divergence self-check** (rollback protection spec §6.2): a job every 10 minutes
-  compares each vault's feed with the feed witness, using public data only (no member keys):
-  a witness head past KyDrive's or forked from it, a past epoch's checkpoint the witness lost,
-  or a witness that knows the epoch after KyDrive's counts as divergent. It exports only
-  unlabelled totals as expvar gauges (`kydrive_vault_witness_divergent`, `_restore_marked`,
-  `_check_errors`, `_sweep_completed_timestamp`, `kydrive_vault_feeds_fenced`,
-  `kydrive_vault_notices_unused`, `kydrive_vault_restart_reports_stuck`,
-  `kydrive_vault_intents_cancelled`, `kydrive_vault_epochs_high`) and a
-  `[VAULT] self-check:` summary line; alert-worthy totals log `[VAULT] ALERT self-check:`.
-  It needs `KYDRIVE_VAULT_WITNESS_URL` to poll the witness (startup warns without it).
+- **Vault divergence self-check** (rollback protection spec §6.2): drive schema 56. A job every
+  10 minutes compares each vault's feed with the feed witness, using public data only (no member
+  keys). A witness head past KyDrive's or forked from it, a past epoch's checkpoint the witness
+  lost, or a witness that knows any epoch in the restart cap's window after KyDrive's counts as
+  divergent. The whole window (E+1 to E+64) is probed every sweep for fenced vaults and daily
+  for the rest, within a probe budget. Each sweep has an 8-minute deadline and 5-second witness
+  requests. Only the four approved series are kept (divergent, restore marked, check errors,
+  completion time), in `drive_vault_selfcheck`, which the fleet monitor reads through the
+  scrape role in `docs/fleet-monitor/kydrive-vault-selfcheck.sql`. The log carries the same four
+  values with the sweep's duration, and count-free `[VAULT] ALERT self-check:` lines. Without
+  `KYDRIVE_VAULT_WITNESS_URL` each pass records `not_checked` and alerts; the completion time
+  stops. New `KYDRIVE_VAULT_WITNESS_PINS` pins the witness TLS key for the server's own witness
+  reads, which now require TLS 1.3.
 
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`

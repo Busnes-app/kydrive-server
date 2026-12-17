@@ -45,10 +45,14 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   advisory trail: restarts are accepted without it, reports wait in KyDrive and are
   retried, and reports a restore lost while the restart stayed are sent again. Set it on hosted
   installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. The divergence
-  self-check (every 10 minutes, with `KYDRIVE_VAULT_WITNESS_URL`) logs a `[VAULT] self-check:`
-  line of totals each sweep and `[VAULT] ALERT self-check:` for divergence, an unacknowledged
-  witness restore, check errors on two sweeps running, a feed fenced over 24 hours, or a vault
-  at 32 epochs; alert too when no summary line has appeared for 30 minutes. After a restore, `kydrive-server vault restore-notices list -out
+  self-check (every 10 minutes) needs `KYDRIVE_VAULT_WITNESS_URL`; set
+  `KYDRIVE_VAULT_WITNESS_PINS` (base64 SHA-256 of the witness TLS leaf's SubjectPublicKeyInfo,
+  comma separated for rotation) on hosted installs, or every pass alerts. Install
+  `docs/fleet-monitor/kydrive-vault-selfcheck.sql` on the cell's KyDrive database for the fleet
+  monitor's collector. Alert on `[VAULT] ALERT self-check:` lines and on a completion time older
+  than 30 minutes; a sweep that times out, fails or cannot poll the witness never moves it. The
+  check is advisory: the witness signs heads, not absence, so it cannot catch a witness that
+  lies about an unknown log, nor a KyDrive that lies to itself. After a restore, `kydrive-server vault restore-notices list -out
   drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the
   witness holds, and marks a vault whose witness head diverges (`DIVERGED`) for investigation
   instead; sign it offline with

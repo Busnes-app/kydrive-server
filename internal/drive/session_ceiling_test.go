@@ -205,6 +205,9 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		// The restore notices (the next schema version) go too.
 		`DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
 		`DROP INDEX IF EXISTS drive_vault_feed_restarts`, // dropping the epoch column above already removed it
+		// And the self-check's record (schema 56).
+		`DROP TABLE drive_vault_selfcheck`,
+		`DROP INDEX IF EXISTS drive_vaults_feed_fenced`, // dropping feed_restored above already removed it
 		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

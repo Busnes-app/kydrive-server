@@ -52,6 +52,10 @@ type VaultConfig struct {
 	// WitnessURL (KYDRIVE_VAULT_WITNESS_URL) is the witness's origin, which the web vault's
 	// relay (/api/vault-witness) forwards to. Empty leaves the web vault off.
 	WitnessURL string
+	// WitnessPins (KYDRIVE_VAULT_WITNESS_PINS, comma separated std base64 SHA-256 digests of
+	// the witness TLS leaf's SubjectPublicKeyInfo) pin the server's own witness reads (the
+	// divergence self-check and the restore notice tool). Empty uses system trust alone.
+	WitnessPins [][]byte
 	// Gateway (KYDRIVE_VAULT_GATEWAY_KEY, std base64) is the vault gateway's Ed25519 key, the
 	// same key the relay lists in adminKeys. It signs the gateway's history reports; without
 	// it no edit reaches the relay, as the history it adds could not be charged.
@@ -569,6 +573,18 @@ func load(existing bool) (*Config, error) {
 		}
 		if cfg.Vault.WitnessURL, err = httpsOrigin(raw, env == "development"); err != nil {
 			return nil, fmt.Errorf("KYDRIVE_VAULT_WITNESS_URL: %w", err)
+		}
+	}
+	if raw := getEnv("KYDRIVE_VAULT_WITNESS_PINS", ""); raw != "" {
+		if cfg.Vault.WitnessURL == "" {
+			return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS requires KYDRIVE_VAULT_WITNESS_URL")
+		}
+		for _, field := range strings.Split(raw, ",") {
+			pin, err := base64.StdEncoding.DecodeString(strings.TrimSpace(field))
+			if err != nil || len(pin) != sha256.Size {
+				return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS must list base64 SHA-256 SPKI digests")
+			}
+			cfg.Vault.WitnessPins = append(cfg.Vault.WitnessPins, pin)
 		}
 	}
 	if err := loadRestoreTrust(cfg, env == "development"); err != nil {

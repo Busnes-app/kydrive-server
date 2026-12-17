@@ -20,6 +20,9 @@ Own operator documentation, restore instructions, security references, integrati
 ## Child DOX Index
 
 - `src/` — mdBook user manual sources (`book.toml`, `src/SUMMARY.md`).
+- `fleet-monitor/` — SQL the fleet monitor's operator installs on a hosted KyDrive database: a
+  read-only scrape role and one SECURITY DEFINER function per signal (tested by
+  `internal/drive/vault_selfcheck_scrape_test.go`). Change it with the code that writes its table.
 
 ## mdBook manual
 

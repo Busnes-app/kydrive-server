@@ -56,7 +56,7 @@ func runVaultCommand(ctx context.Context, args []string, in io.Reader, out io.Wr
 		if err != nil {
 			return err
 		}
-		drafts, err := draftNotices(ctx, cfg, fenced, vault.WitnessGetter(cfg.Vault.WitnessURL), time.Now, out)
+		drafts, err := draftNotices(ctx, cfg, fenced, vault.WitnessGetter(cfg.Vault.WitnessURL, cfg.Vault.WitnessPins, 10*time.Second), time.Now, out)
 		if err != nil {
 			return err
 		}
