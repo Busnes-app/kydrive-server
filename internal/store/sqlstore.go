@@ -510,7 +510,8 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			defer tx.Rollback()
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
 				var erased bool
-				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM drive_erasures WHERE subject = ?)`), d.Subject).Scan(&erased); err != nil {
+				// An erasure a bulk restore's fence holds back counts too (EraseDirectoryUser).
+				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM drive_erasures WHERE subject = ?) OR EXISTS(SELECT 1 FROM server_settings WHERE key = ?)`), d.Subject, heldErasureKey(d.Subject)).Scan(&erased); err != nil {
 					return nil, err
 				}
 				if erased {
@@ -607,6 +608,10 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 	})
 }
 
+// heldErasureKey is the server_settings key that holds an account closed while a bulk
+// restore's fence holds back its erasure.
+func heldErasureKey(subject string) string { return "held_erasure:" + subject }
+
 func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
@@ -639,8 +644,17 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 				return err
 			}
 		}
-		if !fenced {
+		if fenced {
+			// Held closed until the erasure is recorded: an active directory update cannot reopen
+			// it meanwhile (ApplyDirectoryUser), though nothing counts it as an erasure.
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO server_settings(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO NOTHING`), heldErasureKey(subject), org, time.Now().UTC()); err != nil {
+				return err
+			}
+		} else {
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO drive_erasures(subject, org_id, revision) VALUES(?, ?, ?) ON CONFLICT(subject) DO NOTHING`), subject, org, revision); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM server_settings WHERE key = ?`), heldErasureKey(subject)); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM drive_suite_subjects WHERE subject=? AND org_id=?`), subject, org); err != nil {

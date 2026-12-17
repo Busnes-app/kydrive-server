@@ -62,3 +62,4 @@ Owns data models, store interfaces (`UserStore`, `SessionStore`, `GroupStore`, `
 
 ## Child DOX Index
 None.
+- `EraseDirectoryUser` under a bulk restore's fence (`drive.RecordErasureFenced`) closes the account and records `held_erasure:<subject>` in `server_settings` instead of the erasure; `ApplyDirectoryUser` refuses to reactivate a subject with either. Recording the erasure once the fence lifts deletes the hold.

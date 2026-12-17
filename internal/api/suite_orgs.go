@@ -197,17 +197,14 @@ func (s *Server) applyErased(ctx context.Context, client *suitedir.Client, repla
 		if len(subjects) == 0 || next <= since {
 			return nil // the head
 		}
+		held := false
 		for _, e := range subjects {
 			err := s.store.Users().EraseDirectoryUser(ctx, e.Sub, e.OrgID, e.Revision)
 			if errors.Is(err, drive.ErrRestoreFenced) {
-				// A bulk restore holds the fence: the account is closed, and the erasure stays with
-				// KyIdentity (the cursor does not move) until the restore lapses or is imported. A
-				// replay cannot finish past it, so its cell stays unserved.
-				log.Printf("suite erased: a bulk restore holds the erasure fence; erasures wait")
-				if replaying {
-					return err
-				}
-				return nil
+				// A bulk restore holds the fence: the account is closed (and held closed) at once,
+				// but the erasure stays with KyIdentity. Every account in the batch is closed.
+				held = true
+				continue
 			}
 			if errors.Is(err, store.ErrOtherOrg) {
 				log.Printf("ALERT suite erased: an erasure at revision %d names an account in another org; not applied", e.Revision)
@@ -216,6 +213,15 @@ func (s *Server) applyErased(ctx context.Context, client *suitedir.Client, repla
 			if err != nil {
 				return err
 			}
+		}
+		if held {
+			// The cursor stays until the fence lifts, so the held erasures are read again. A
+			// replay cannot finish past them, so its cell stays unserved.
+			log.Printf("suite erased: a bulk restore holds the erasure fence; erasures wait")
+			if replaying {
+				return drive.ErrRestoreFenced
+			}
+			return nil
 		}
 		if err := s.store.Settings().SetSetting(ctx, store.ErasedSince, strconv.FormatInt(next, 10)); err != nil {
 			return err
