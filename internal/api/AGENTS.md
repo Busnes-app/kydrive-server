@@ -160,6 +160,14 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   lifts the restore fence (manager only; `ErrFeedRestored` answers 409), and `GET .../feed`
   adds `restored` and `membership_restored` (rollback spec, "the feed log";
   `TestVaultFeedRollbackAndRestart`).
+- `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions
+  and upload completions take an optional `KyDrive-Vault-Intent` header (base64url JSON
+  `{id, base}`; malformed is 400), which is in `signedHeaders`, so a held request cannot lose it.
+  `POST /api/vaults/{id}/intents/{intent}/cancel` (any member, 200) answers
+  `{"state":"committed","head":H}` or `{"state":"cancelled"}`, the same on every call; a write
+  under a cancelled intent is 409 `Vault write cancelled`. `RunRetention` prunes outcomes after
+  30 days. `TestVaultWriteIntentDelayedCommit` (cases a and b; c is the web client's),
+  `TestVaultWriteIntentRules`.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 

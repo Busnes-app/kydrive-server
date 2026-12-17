@@ -1,0 +1,184 @@
+package drive
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// Write intents (rollback spec 2026-12-17, §4.4 "Write" and "Reconciliation"). A device
+// stores an intent before it sends a feed write: a random 128-bit ID and the feed head B the
+// write extends. KyDrive commits the write only when the feed's head is B and records
+// (vault, intent ID) → committed H in the same transaction. CancelVaultIntent answers that
+// outcome, or records the intent cancelled, so a delayed write carrying it is refused at
+// commit. Outcomes are kept for VaultIntentRetention.
+
+// vaultIntentSchema is drive schema 53: one outcome per (vault, intent ID). A committed row
+// keeps the feed head the write produced; a cancelled row keeps none. user_id is the account
+// that wrote or cancelled it: only that account reads the outcome back. at is Unix seconds.
+const vaultIntentSchema = `
+CREATE TABLE drive_vault_intents (
+ org_id TEXT NOT NULL, vault_id TEXT NOT NULL, intent_id TEXT NOT NULL, user_id TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('committed','cancelled')),
+ head_log TEXT NOT NULL DEFAULT '', head_sequence BIGINT NOT NULL DEFAULT 0, head_hash TEXT NOT NULL DEFAULT '',
+ at BIGINT NOT NULL,
+ PRIMARY KEY(org_id,vault_id,intent_id),
+ FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
+);
+CREATE INDEX drive_vault_intents_at ON drive_vault_intents(at);
+`
+
+// VaultIntentRetention is how long an intent's outcome is kept (spec §4.4: 30 days).
+const VaultIntentRetention = 30 * 24 * time.Hour
+
+// ErrIntentCancelled refuses a write whose intent was cancelled. It is a conflict: the
+// device's write did not happen and will not.
+var ErrIntentCancelled = fmt.Errorf("%w: write intent cancelled", vault.ErrConflict)
+
+// Outcome states of a write intent.
+const (
+	IntentCommitted = "committed"
+	IntentCancelled = "cancelled"
+)
+
+// VaultIntent is a device's write intent as sent with a write: ID is 32 lowercase hex digits
+// (128 random bits) and Base the feed head the write must extend. The zero value is a write
+// without an intent, which commits as before.
+type VaultIntent struct {
+	ID   string     `json:"id"`
+	Base vault.Head `json:"base"`
+}
+
+// IntentOutcome is what CancelVaultIntent answers: committed with the feed head H the write
+// produced, or cancelled (Head zero).
+type IntentOutcome struct {
+	State string      `json:"state"`
+	Head  *vault.Head `json:"head,omitempty"`
+}
+
+var intentID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ValidIntentID reports whether s is an intent ID: 32 lowercase hex digits.
+func ValidIntentID(s string) bool { return intentID.MatchString(s) }
+
+// Valid reports a well-formed intent: a valid ID and a complete base head.
+func (in VaultIntent) Valid() bool {
+	return ValidIntentID(in.ID) && in.Base.Log != "" && in.Base.Hash != "" && in.Base.Sequence >= 0
+}
+
+// vaultIntentState reads an intent's outcome; found is false when none is recorded.
+func vaultIntentState(ctx context.Context, q queryer, org, id, intent string) (out IntentOutcome, user string, found bool, err error) {
+	var head vault.Head
+	err = q.QueryRowContext(ctx, `SELECT state,user_id,head_log,head_sequence,head_hash FROM drive_vault_intents WHERE org_id=? AND vault_id=? AND intent_id=?`,
+		org, id, intent).Scan(&out.State, &user, &head.Log, &head.Sequence, &head.Hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IntentOutcome{}, "", false, nil
+	}
+	if err != nil {
+		return IntentOutcome{}, "", false, err
+	}
+	if out.State == IntentCommitted {
+		out.Head = &head
+	}
+	return out, user, true, nil
+}
+
+// vaultIntentOpen refuses a write whose intent was cancelled. Writes call it before their own
+// retry check, so a retry carrying a cancelled intent is never answered as committed, and
+// before any work. checkVaultIntent repeats it under the vault lock.
+func vaultIntentOpen(ctx context.Context, q queryer, org, id string, in VaultIntent) error {
+	if in.ID == "" {
+		return nil
+	}
+	out, _, found, err := vaultIntentState(ctx, q, org, id, in.ID)
+	if err == nil && found && out.State == IntentCancelled {
+		err = ErrIntentCancelled
+	}
+	return err
+}
+
+// checkVaultIntent runs in a feed write's transaction after it holds the vault row
+// (appendVaultFeed's feed_sequence update), so it and CancelVaultIntent are ordered. The
+// intent must be unsettled (an intent commits once) and the feed's head exactly its base.
+func checkVaultIntent(ctx context.Context, tx *sql.Tx, org, id string, in VaultIntent, head vault.Head) error {
+	if in.ID == "" {
+		return nil
+	}
+	out, _, found, err := vaultIntentState(ctx, tx, org, id, in.ID)
+	switch {
+	case err != nil:
+		return err
+	case found && out.State == IntentCancelled:
+		return ErrIntentCancelled
+	case found, head != in.Base:
+		return vault.ErrConflict
+	}
+	return nil
+}
+
+// recordVaultIntent records the intent committed with head, in the write's transaction. The
+// primary key is the backstop: a concurrent cancel that won leaves a row, and the write fails.
+func recordVaultIntent(ctx context.Context, tx *sql.Tx, org, id, user string, in VaultIntent, head vault.Head) error {
+	if in.ID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,head_log,head_sequence,head_hash,at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		org, id, in.ID, user, IntentCommitted, head.Log, head.Sequence, head.Hash, time.Now().Unix())
+	if uniqueViolation(err) {
+		return ErrIntentCancelled
+	}
+	return err
+}
+
+// CancelVaultIntent settles a member's write intent: committed with the head its write
+// produced, or, when no write committed under it, cancelled, recorded so a delayed write
+// carrying it is refused at commit. Repeating the call gives the same answer. It runs under
+// the vault row lock a feed write takes, so a write and a cancel of one intent are ordered.
+// An intent another account settled is ErrMissing: an intent belongs to its writer. A reader
+// may cancel, so a member demoted since the write can still resolve it.
+func (s *Store) CancelVaultIntent(ctx context.Context, user, id, intent string) (IntentOutcome, error) {
+	if !vault.ID(id) || !ValidIntentID(intent) {
+		return IntentOutcome{}, vault.ErrInvalid
+	}
+	var out IntentOutcome
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		out = IntentOutcome{}
+		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence WHERE org_id=? AND id=?`, record.Org, id); err != nil {
+			return err
+		}
+		settled, owner, found, err := vaultIntentState(ctx, tx, record.Org, id, intent)
+		if err != nil {
+			return err
+		}
+		if found {
+			if owner != user {
+				return vault.ErrMissing
+			}
+			out = settled
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,at) VALUES(?,?,?,?,?,?)`,
+			record.Org, id, intent, user, IntentCancelled, time.Now().Unix()); err != nil {
+			return err
+		}
+		out = IntentOutcome{State: IntentCancelled}
+		return event(WithOrg(ctx, record.Org), tx, user, "vault.intent_cancelled", id)
+	})
+	return out, err
+}
+
+// PruneVaultIntents deletes intent outcomes recorded before cutoff (RunRetention passes
+// VaultIntentRetention ago).
+func (s *Store) PruneVaultIntents(ctx context.Context, cutoff time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_vault_intents WHERE at<?`, cutoff.Unix())
+	return err
+}

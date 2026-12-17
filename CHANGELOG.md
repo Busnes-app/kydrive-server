@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault writes can carry a write intent.** Tree statements, versions and upload completions
+  take an optional signed `KyDrive-Vault-Intent` header (`{id, base}`): KyDrive commits the write
+  only on that feed head and records the head it produced. `POST
+  /api/vaults/{id}/intents/{intent}/cancel` answers that head, or records the intent cancelled so
+  a delayed write carrying it is refused (409). Outcomes are kept 30 days. Drive schema 53 adds
+  `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
+  separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

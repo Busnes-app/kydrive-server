@@ -126,9 +126,10 @@ SELECT id FROM sub`, org, id, item)
 // ApplyVaultOp applies one member-signed tree statement: create or move an item, or trash,
 // restore or purge it. The signer must be the caller, an editor at the exact current membership
 // head under a fresh witness checkpoint; the statement must extend the tree head and its nonce
-// must be new to the vault. A retry of the statement at the tree head changes nothing. It
-// returns the blobs to remove after commit.
-func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) ([]string, error) {
+// must be new to the vault. A retry of the statement at the tree head changes nothing. With a
+// write intent the statement commits only on the intent's base feed head, never after the
+// intent was cancelled (vault_intents.go). It returns the blobs to remove after commit.
+func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) ([]string, error) {
 	if d.Kind == "" {
 		return nil, vault.ErrInvalid // S1's unchained statements are no longer accepted
 	}
@@ -145,6 +146,9 @@ func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion,
 			return err
 		}
 		if err := vaultFeedOpen(ctx, tx, d.Org, d.Vault); err != nil {
+			return err
+		}
+		if err := vaultIntentOpen(ctx, tx, d.Org, d.Vault, in); err != nil {
 			return err
 		}
 		// Editors trash and restore; only a manager destroys (root AGENTS.md: "explicit manager purge").
@@ -186,7 +190,7 @@ WHERE org_id=? AND id=? AND sequence=? AND hash=? AND tree_sequence=? AND tree_h
 			}
 			return err
 		}
-		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, "op", string(statement)); err != nil {
+		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), in); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, d.Org), tx, user, "vault."+d.Kind+"_"+d.Action, d.File)

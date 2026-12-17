@@ -186,20 +186,26 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 }
 
 // WriteVaultVersion stores one single-request ciphertext version of at most
-// vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go).
-func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	stored, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, nil)
-	if err != nil || stored {
+// vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
+// intent it commits only on the intent's base feed head (vault_intents.go).
+func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
+	stored, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, func(tx *sql.Tx) error {
+		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in)
+	})
+	if err != nil {
 		return err
 	}
-	return s.publishVaultVersion(ctx, st, user, r, cp, witness, body, clock, nil)
+	if stored {
+		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in)
+	}
+	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, body, clock, nil)
 }
 
 // publishVaultVersion streams age ciphertext into the normal sealed blob store and commits it
 // only when its streamed SHA-256 and size match the signed revision and the signed state still
 // holds. consume runs first in the commit, so an upload session's own reservation leaves the
 // quota sum it is checked against, and a session commits at most once.
-func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
+func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
@@ -230,7 +236,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	var refused bool
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		refused = false
-		err := publishVaultRow(ctx, tx, user, r, cp, witness, clock, consume, blob, string(manifest))
+		err := publishVaultRow(ctx, tx, user, r, in, cp, witness, clock, consume, blob, string(manifest))
 		refused = err != nil
 		return err
 	})
@@ -240,7 +246,7 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	return err
 }
 
-func publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
+func publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, consume func(*sql.Tx) error, blob Version, manifest string) error {
 	if consume != nil {
 		if err := consume(tx); err != nil {
 			return err
@@ -275,7 +281,7 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	if err != nil {
 		return err
 	}
-	if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, "version", manifest); err != nil {
+	if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "version", manifest, in); err != nil {
 		return err
 	}
 	return event(WithOrg(ctx, r.Org), tx, user, "vault.version_published", r.File)
