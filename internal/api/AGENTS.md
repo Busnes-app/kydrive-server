@@ -185,3 +185,4 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 
 ## Child DOX Index
 - `templates/` — the blank Excalidraw creation asset.
+- `pollOrgs` (`suite_orgs.go`) reads KyIdentity's erased feed, then its org feed, each until a read returns nothing new: `suitedir` stops at a page cap and returns its progress, which is saved per batch (`erased_since`, `ApplyOrgPage`). Only at the org feed's head does `ApplyOrgs` make the mirror fresh, so a restored cell (both cursors reset) serves no customer org until it has replayed every erasure and org deletion (`TestRestoredCellServesNoOrgUntilTheReplayIsComplete`, over 50,000 erasures with a read past the cap failing once). While a bulk restore holds the fence, `applyErased` stops at the first held erasure and the poll goes on.

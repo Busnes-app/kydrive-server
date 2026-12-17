@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
 
@@ -38,5 +39,51 @@ func TestRestoreFenceHoldsLiveErasures(t *testing.T) {
 	noErr(t, "reconcile", o.d.ReconcileWrites(o.ctx))
 	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 || o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND purged=1`) != 1 || hidden != 1 {
 		t.Fatal("the live cell did not resume after the lease lapsed")
+	}
+}
+
+// An org deleted while a bulk restore holds the fence is recorded at once: none of its
+// accounts is served (an existing session's principal is refused), and only its purge waits.
+// A database a restore superseded serves no org at all, the staff org included, and is not
+// opened again.
+func TestRestoreFenceBlocksDeletedAndSupersededOrgs(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	served := func(org string) bool {
+		t.Helper()
+		_, active, err := o.d.OrgActive(o.ctx, org)
+		noErr(t, "org active", err)
+		return active
+	}
+	principal := func(user string) bool {
+		t.Helper()
+		ok, err := o.d.ActivePrincipal(o.ctx, user)
+		noErr(t, "principal", err)
+		return ok
+	}
+	if !served("org-b") || !principal("b1") || !served("org-a") {
+		t.Fatal("the fixture's orgs are not served")
+	}
+	setFence := func(f drive.RestoreFence) {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, f.String())
+	}
+	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour)})
+	_, err := o.d.ApplyOrgs(o.ctx, []suitedir.Org{{ID: "org-b", HomeRegion: "", Status: suitedir.OrgDeleted, Revision: 1 << 40}}, 1<<40)
+	noErr(t, "apply", err)
+	if served("org-b") || principal("b1") || !served("org-a") {
+		t.Fatal("an org deleted under the fence is still served, or another org stopped")
+	}
+	_, err = o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	if o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND status='deleted' AND purged=0`) != 1 {
+		t.Fatal("the deletion was not recorded, or the purge did not wait for the fence")
+	}
+	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour), Imported: true})
+	if served("org-a") || principal("a1") || served(o.d.LocalOrg()) {
+		t.Fatal("a superseded database still serves an org")
+	}
+	if _, err := drive.OpenMulti(o.ctx, o.db, testKey); err == nil {
+		t.Fatal("a superseded database was opened")
 	}
 }

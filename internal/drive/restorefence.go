@@ -12,17 +12,21 @@ import (
 // The restore fence (server_settings key RestoreFenceSetting) is held by a hosted bulk-restore
 // on the cell's live database from before it reads the erasure ledger until its capsule is
 // imported, or its lease expires. While it is held, the live cell completes no erasure the
-// restore could miss: it records no new member erasure (drive_erasures) and no org deletion,
-// leaving both with KyIdentity, whose feed the restored cell reads again from the start
-// (store.ResetAfterRestore); it carries out no member erasure or org purge; and it reconciles
-// no unresolved write (the restore's copies are recorded there too). Once a restore is
-// imported the fence stays (state imported): the live database is superseded. If a lease
-// lapses first, everything resumes, and the restore's copies, unreferenced on the live cell,
-// are hidden by ReconcileWrites before any storage date in their org.
+// restore could miss: it records no new member erasure (drive_erasures; the account itself is
+// closed at once, and the erasure stays with KyIdentity, whose feed the restored cell reads
+// again from the start before it serves any org); it carries out no member erasure or org purge;
+// and it reconciles no unresolved write (the restore's copies are recorded there too). An org
+// deletion is still recorded at once, so the org is served no more; only its purge waits, and
+// the restore, which reads the ledger again, leaves the org out. Once a restore is imported the
+// fence stays (state imported): the live database is superseded, serves no org at all
+// (orgServing) and is not opened again (open). If a lease lapses first, everything resumes,
+// and the restore's copies, unreferenced on the live cell, are hidden by ReconcileWrites before
+// any storage date in their org.
 //
-// A recorder locks its table (ROW EXCLUSIVE, PostgreSQL) before it reads the fence, and the
-// restore locks both tables (SHARE) to read the ledger after taking the fence, so every
-// erasure is either recorded before the restore's read or refused.
+// The member-erasure recorder locks drive_erasures (ROW EXCLUSIVE, PostgreSQL) before it reads
+// the fence, and the restore locks drive_erasures and drive_orgs (SHARE) to read the ledger
+// after taking the fence, so every erasure and deletion is either recorded before the
+// restore's read or refused (an erasure) or seen by a later read (a deletion).
 
 // RestoreFenceSetting is the server_settings key of the restore fence: "<holder> <expires Unix
 // ms> <held|imported>".

@@ -224,7 +224,9 @@ func orgServing(o string) string {
 }
 
 func orgAvailable(o, status string) string {
-	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `' OR COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)>unixepoch())`
+	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `' OR COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)>unixepoch())` +
+		// A database a bulk restore superseded serves no org at all (restorefence.go).
+		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND value LIKE '% imported')`
 }
 
 // sameOrg is true when workspace $W is in user $U's org. Both are column references.
@@ -403,37 +405,23 @@ func (s *Store) OrgsSince(ctx context.Context) (int64, error) {
 // than the row's changes nothing. The seeded staff org is never
 // changed; staffNotActive reports that the directory listed it as anything but active.
 func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, true)
+}
+
+// ApplyOrgPage is ApplyOrgs for a page the poll has not yet caught up past: the mirror is not
+// made fresh, so no customer org is served on it until the poll reaches the feed's head and
+// calls ApplyOrgs.
+func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, false)
+}
+
+func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool) (staffNotActive bool, err error) {
 	if !s.Multi() {
 		return false, ErrNotFound
 	}
-	// While a bulk restore holds the fence, an org deletion is left with KyIdentity: the cursor
-	// stays, so the next poll (or the restored cell's) applies it (restorefence.go). On
-	// PostgreSQL (hosted) the fence is read inside the transaction, after its lock; SQLite reads
-	// it first, so its transaction still begins with a write.
-	var fencedBefore bool
-	if !s.pg {
-		if fencedBefore, err = s.restoreFenced(ctx, s.db); err != nil {
-			return false, err
-		}
-	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		staffNotActive = false
-		fenced := fencedBefore
-		if s.pg {
-			if err := lockForRecord(ctx, tx, true, "drive_orgs"); err != nil {
-				return err
-			}
-			var err error
-			if fenced, err = s.restoreFenced(ctx, tx); err != nil {
-				return err
-			}
-		}
-		holdCursor := false
 		for _, o := range orgs {
-			if fenced && o.Status == suitedir.OrgDeleted {
-				holdCursor = true
-				continue
-			}
 			if o.ID == s.tenancy.StaffOrg {
 				if o.HomeRegion != "" {
 					var home string
@@ -478,14 +466,15 @@ WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revisi
 		now := time.Now().UTC()
 		// A sign-in can poll on another replica while the elected worker polls. An older
 		// response may still contain unapplied rows, but must never rewind the shared cursor.
-		if !holdCursor {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
 WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, orgsSince, strconv.FormatInt(next, 10), now); err != nil {
-				return err
-			}
+			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now)
+		if !fresh {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now)
 		return err
 	})
 	// A key leaves the cache when its org's status may have changed.

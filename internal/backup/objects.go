@@ -399,9 +399,9 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, l
 			return err
 		}
 		ledger = l
-		return orphanDone(ctx, db, rj, journal, want, openedDir)
+		return orphanDone(ctx, db, rj, journal, want, deleted, openedDir)
 	}
-	if err := orphanDone(ctx, db, rj, journal, want, openedDir); err != nil {
+	if err := orphanDone(ctx, db, rj, journal, want, deleted, openedDir); err != nil {
 		return err
 	}
 	dbBytes, err := snapshotOpened(ctx, db, openedDir)
@@ -501,7 +501,7 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, l
 	}
 	// The restored cell reads KyIdentity's erasures and orgs again from the start (as
 	// restore-reset also ensures), so the erasures the fence holds back reach the restored data.
-	for _, k := range []string{store.ErasedSince, drive.OrgsFreshUntil} {
+	for _, k := range []string{store.ErasedSince, drive.OrgsFreshUntil, "orgs_since"} {
 		if _, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, k); err != nil {
 			return err
 		}
@@ -931,17 +931,17 @@ func sameCell(ctx context.Context, db *sql.DB, l *Ledger) error {
 }
 
 // orphanDone puts back into the journal every copy a previous repoint made that the opened
-// database no longer references (its member or org was erased since), and forgets it as
-// done, so settle hides it.
-func orphanDone(ctx context.Context, db *sql.DB, rj *restoreWrites, journal *restoreJournal, want map[string]BulkFile, openedDir string) error {
+// database no longer references (its member was erased since) or whose org the ledger now
+// reports deleted, and forgets it as done, so settle hides it.
+func orphanDone(ctx context.Context, db *sql.DB, rj *restoreWrites, journal *restoreJournal, want map[string]BulkFile, deleted map[string]bool, openedDir string) error {
 	changed := false
 	for old, nu := range journal.Done {
 		refs, err := refsOf(ctx, db, nu)
 		if err != nil {
 			return err
 		}
-		if len(refs) > 0 {
-			continue
+		if len(refs) > 0 && !deleted[want[old].Org] {
+			continue // still referenced, in an org not deleted
 		}
 		var home string
 		if err := db.QueryRowContext(ctx, `SELECT home_region FROM drive_orgs WHERE id=?`, want[old].Org).Scan(&home); err != nil {
@@ -954,7 +954,9 @@ func orphanDone(ctx context.Context, db *sql.DB, rj *restoreWrites, journal *res
 		if err := rj.d.RecordPendingWrite(ctx, key, time.Now()); err != nil {
 			return err
 		}
-		delete(journal.Done, old)
+		if len(refs) == 0 {
+			delete(journal.Done, old) // erased: nothing references it
+		} // a deleted org's rows still name it: hidden, but still the restored name
 		changed = true
 	}
 	if !changed {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
@@ -151,8 +153,76 @@ func TestRestoreReplaysErasures(t *testing.T) {
 	if err := m.st.ResetAfterRestore(ctx); err != nil {
 		t.Fatal(err)
 	}
+	asked := len(f.asked)
 	erase("after the restore")
-	if f.asked[len(f.asked)-1] != "0" {
+	// It reads from the start, then on to the head.
+	if f.asked[asked] != "0" || f.asked[len(f.asked)-1] != "5" {
 		t.Fatalf("the read after the restore asked since %v", f.asked)
+	}
+}
+
+// A restored cell reads KyIdentity's erasures from the start, and serves no customer org until
+// it has replayed every one, past the client's page cap (100 pages of 500): here the feed holds
+// more than 50,000 entries, the erasure of a member comes after the cap, and the read past the
+// cap fails once. The org stays unserved, and the member active only on the unserved mirror,
+// until a poll reaches the feed's head.
+func TestRestoredCellServesNoOrgUntilTheReplayIsComplete(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	if w := hook(t, m.srv, "user.created", scimBody("fay", true, 1, erasedOrg)); w.Code != http.StatusOK {
+		t.Fatalf("create fay: %d %s", w.Code, w.Body)
+	}
+	ctx := context.Background()
+	const total = 50_500
+	var failPastCap atomic.Bool
+	failPastCap.Store(true)
+	f.erasedFeed = func(since, limit int64) string {
+		if since >= 50_000 && failPastCap.Load() {
+			f.down = true
+		}
+		var b strings.Builder
+		b.WriteString(`{"subjects":[`)
+		last := min(since+limit, total)
+		for rev := since + 1; rev <= last; rev++ {
+			sub := "gone"
+			if rev == total {
+				sub = "fay"
+			}
+			if rev > since+1 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"sub":%q,"org_id":%q,"revision":%d}`, sub, erasedOrg, rev)
+		}
+		b.WriteString(`]`)
+		if last < total {
+			fmt.Fprintf(&b, `,"next":"%d"`, last)
+		}
+		b.WriteString(`}`)
+		return b.String()
+	}
+	if err := m.st.ResetAfterRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	served := func() bool {
+		t.Helper()
+		_, active, err := m.st.Drive().OrgActive(ctx, erasedOrg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return active
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err == nil {
+		t.Fatal("a poll that could not read past the page cap succeeded")
+	}
+	if served() || m.state(t, "fay") != "active/"+erasedOrg {
+		t.Fatalf("the org was served before the replay finished (fay %q)", m.state(t, "fay"))
+	}
+	f.down = false
+	failPastCap.Store(false)
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !served() || m.state(t, "fay") != "inactive/"+erasedOrg {
+		t.Fatalf("after the replay: served %t, fay %q", served(), m.state(t, "fay"))
 	}
 }

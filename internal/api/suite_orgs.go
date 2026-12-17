@@ -105,6 +105,10 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 
 // pollOrgs applies KyIdentity's erasures, then the orgs changed since the last poll. A failed
 // call changes nothing. Erasures come first, so a fresh org mirror means they are applied.
+// Both feeds are read until a read returns nothing new (the client stops at a page cap and
+// returns its progress), each page saved as it is applied, and only then is the org mirror
+// made fresh: a restored cell, which reads both from the start, serves no customer org until
+// it has replayed every erasure and org deletion.
 func (s *Server) pollOrgs(ctx context.Context) error {
 	client, ok := s.suiteClient()
 	if !ok {
@@ -116,61 +120,79 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		return err
 	}
 	d := s.store.Drive()
-	since, err := d.OrgsSince(ctx)
-	if err != nil {
-		return err
+	var staffNotActive bool
+	for {
+		since, err := d.OrgsSince(ctx)
+		if err != nil {
+			return err
+		}
+		orgs, next, err := client.Orgs(ctx, since)
+		if err != nil {
+			return err
+		}
+		if len(orgs) == 0 || next <= since {
+			// The head: the mirror is complete, and fresh.
+			notActive, err := d.ApplyOrgs(ctx, nil, since)
+			if err != nil {
+				return err
+			}
+			staffNotActive = staffNotActive || notActive
+			break
+		}
+		notActive, err := d.ApplyOrgPage(ctx, orgs, next)
+		if err != nil {
+			return err
+		}
+		staffNotActive = staffNotActive || notActive
 	}
-	orgs, next, err := client.Orgs(ctx, since)
-	if err != nil {
-		return err
-	}
-	staffNotActive, err := d.ApplyOrgs(ctx, orgs, next)
-	if err == nil {
-		s.orgsOK = time.Now()
-	}
+	s.orgsOK = time.Now()
 	if staffNotActive {
 		log.Printf("ALERT suite orgs: KyIdentity lists the staff org as not active; KyDrive keeps it active")
 	}
-	return err
+	return nil
 }
 
 // applyErased applies the erasures KyIdentity listed after the last read (all of them after a
 // restore, which deletes store.ErasedSince).
 func (s *Server) applyErased(ctx context.Context, client *suitedir.Client) error {
-	since := int64(0)
-	v, err := s.store.Settings().GetSetting(ctx, store.ErasedSince)
-	switch {
-	case err == nil:
-		if since, err = strconv.ParseInt(v, 10, 64); err != nil {
-			return fmt.Errorf("%s: %w", store.ErasedSince, err)
+	for {
+		since := int64(0)
+		v, err := s.store.Settings().GetSetting(ctx, store.ErasedSince)
+		switch {
+		case err == nil:
+			if since, err = strconv.ParseInt(v, 10, 64); err != nil {
+				return fmt.Errorf("%s: %w", store.ErasedSince, err)
+			}
+		case !errors.Is(err, store.ErrNotFound):
+			return err
 		}
-	case !errors.Is(err, store.ErrNotFound):
-		return err
-	}
-	subjects, next, err := client.Erased(ctx, since)
-	if err != nil {
-		return err
-	}
-	for _, e := range subjects {
-		err := s.store.Users().EraseDirectoryUser(ctx, e.Sub, e.OrgID, e.Revision)
-		if errors.Is(err, drive.ErrRestoreFenced) {
-			// A bulk restore holds the fence: the account is closed, and the erasure stays with
-			// KyIdentity (the cursor does not move) until the restore lapses or is imported.
-			log.Printf("suite erased: a bulk restore holds the erasure fence; erasures wait")
-			return nil
-		}
-		if errors.Is(err, store.ErrOtherOrg) {
-			log.Printf("ALERT suite erased: an erasure at revision %d names an account in another org; not applied", e.Revision)
-			continue
-		}
+		subjects, next, err := client.Erased(ctx, since)
 		if err != nil {
 			return err
 		}
+		if len(subjects) == 0 || next <= since {
+			return nil // the head
+		}
+		for _, e := range subjects {
+			err := s.store.Users().EraseDirectoryUser(ctx, e.Sub, e.OrgID, e.Revision)
+			if errors.Is(err, drive.ErrRestoreFenced) {
+				// A bulk restore holds the fence: the account is closed, and the erasure stays with
+				// KyIdentity (the cursor does not move) until the restore lapses or is imported.
+				log.Printf("suite erased: a bulk restore holds the erasure fence; erasures wait")
+				return nil
+			}
+			if errors.Is(err, store.ErrOtherOrg) {
+				log.Printf("ALERT suite erased: an erasure at revision %d names an account in another org; not applied", e.Revision)
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if err := s.store.Settings().SetSetting(ctx, store.ErasedSince, strconv.FormatInt(next, 10)); err != nil {
+			return err
+		}
 	}
-	if next == since {
-		return nil
-	}
-	return s.store.Settings().SetSetting(ctx, store.ErasedSince, strconv.FormatInt(next, 10))
 }
 
 // orgActive reports whether org is registered, active and enabled, polling once for an org not

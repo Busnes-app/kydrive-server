@@ -63,12 +63,6 @@ func TestRestoreFenceHoldsErasuresThroughImport(t *testing.T) {
 	if err := e.erase(t, 2); !errors.Is(err, drive.ErrRestoreFenced) {
 		t.Fatal("an erasure after the restore was not held:", err)
 	}
-	if _, err := e.st.Drive().ApplyOrgs(ctx, []suitedir.Org{{ID: e.org, HomeRegion: "e2e-1", Status: suitedir.OrgDeleted, Revision: 9}}, 99); err != nil {
-		t.Fatal(err)
-	}
-	if since, _ := e.st.Drive().OrgsSince(ctx); since == 99 || e.liveCount(t, `SELECT COUNT(*) FROM drive_orgs WHERE id=? AND status='deleted'`, e.org) != 0 {
-		t.Fatal("an org deletion was recorded, or its cursor moved, under the fence")
-	}
 	if _, err := e.st.Drive().EraseMembers(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +77,12 @@ func TestRestoreFenceHoldsErasuresThroughImport(t *testing.T) {
 	if err := finish(ctx); err != nil {
 		t.Fatal("finish import:", err)
 	}
-	// Imported: the live database is superseded, and stays fenced.
+	// Imported: the live database is superseded, stays fenced, and serves no org.
 	if err := e.erase(t, 4); !errors.Is(err, drive.ErrRestoreFenced) {
 		t.Fatal("an erasure after the import was recorded on the superseded database:", err)
+	}
+	if _, active, err := e.st.Drive().OrgActive(ctx, e.org); err != nil || active {
+		t.Fatal("the superseded database still serves the org:", err)
 	}
 	if e.liveCount(t, `SELECT COUNT(*) FROM drive_erasures`) != 0 || e.liveCount(t, `SELECT COUNT(*) FROM users WHERE id='u1' AND status='active'`) != 0 {
 		t.Fatal("an erasure was recorded under the fence, or the account was left open")
@@ -207,5 +204,38 @@ func TestPinnedRestoreHidesALateCommit(t *testing.T) {
 	time.Sleep(time.Second)
 	if !committed.Load() || e.current(t) != 1 {
 		t.Fatalf("a copy the service committed after its hide is current (%d current, want only the restored copy)", e.current(t))
+	}
+}
+
+// An org deleted while the fence is held is recorded on the live cell at once (its accounts
+// are served no more; only the purge waits). The import then refuses the changed ledger, and a
+// rerun of bulk-restore leaves the org out and hides the copies it had made for it.
+func TestRestoreFenceOrgDeletedBeforeImport(t *testing.T) {
+	e := newRestoreEnv(t, "")
+	ctx := context.Background()
+	if err := e.blobs.Remove(ctx, e.blob); err != nil {
+		t.Fatal(err)
+	}
+	opened := openCapsule(t, e.payload)
+	if err := e.restore(t, opened); err != nil || e.current(t) != 1 {
+		t.Fatalf("restore: %v, %d current", err, e.current(t))
+	}
+	if _, err := e.st.Drive().ApplyOrgs(ctx, []suitedir.Org{{ID: e.org, HomeRegion: "e2e-1", Status: suitedir.OrgDeleted, Revision: 9}}, 99); err != nil {
+		t.Fatal(err)
+	}
+	if _, active, err := e.st.Drive().OrgActive(ctx, e.org); err != nil || active || e.liveCount(t, `SELECT COUNT(*) FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0`, e.org) != 1 {
+		t.Fatal("an org deleted under the fence is still served, or was purged:", err)
+	}
+	if _, err := backup.BeginImport(ctx, opened+"/data", e.live); err == nil || !strings.Contains(err.Error(), "ledger changed") {
+		t.Fatal("an import went ahead after an org deletion:", err)
+	}
+	if err := e.restore(t, opened); err != nil {
+		t.Fatal("rerun:", err)
+	}
+	if e.current(t) != 0 || openedCount(t, opened, `SELECT COUNT(*) FROM drive_orgs WHERE id=? AND status='deleted'`, e.org) != 1 {
+		t.Fatalf("the deleted org's copy stayed current (%d) or the org is not deleted in the opened database", e.current(t))
+	}
+	if finish, err := backup.BeginImport(ctx, opened+"/data", e.live); err != nil || finish == nil {
+		t.Fatal("import after the rerun:", err)
 	}
 }
