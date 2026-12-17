@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,33 +13,25 @@ import (
 	"github.com/google/uuid"
 )
 
-var (
-	fixturesOnce sync.Once
-	fixtures     Fixtures
-	fixturesErr  error
-)
-
-// exported generates the fixtures once and reads them back from JSON, so every run checks
-// that an export is self-contained.
+// exported generates fresh fixtures and reads them back from JSON, so every run checks that an
+// export is self-contained. Each test generates its own: checkpoints expire after five minutes.
 func exported(t *testing.T) []Scenario {
 	t.Helper()
-	fixturesOnce.Do(func() {
-		var f Fixtures
-		if f, fixturesErr = Generate(time.Now()); fixturesErr != nil {
-			return
-		}
-		var buf bytes.Buffer
-		if fixturesErr = json.NewEncoder(&buf).Encode(f); fixturesErr != nil {
-			return
-		}
-		dec := json.NewDecoder(&buf)
-		dec.DisallowUnknownFields()
-		fixturesErr = dec.Decode(&fixtures)
-	})
-	if fixturesErr != nil {
-		t.Fatal(fixturesErr)
+	f, err := Generate(time.Now())
+	if err != nil {
+		t.Fatal(err)
 	}
-	return fixtures.Scenarios
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(f); err != nil {
+		t.Fatal(err)
+	}
+	var out Fixtures
+	dec := json.NewDecoder(&buf)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Scenarios
 }
 
 func reference(t *testing.T, cfg Config) Device { return NewReference(cfg, NewMemoryStorage()) }
@@ -113,10 +104,9 @@ func (m mutant) Restore(t Transport) (Result, error) {
 	return r, err
 }
 
-func failures(t *testing.T, device func(Config) Device) []string {
-	t.Helper()
+func failures(scenarios []Scenario, device func(Config) Device) []string {
 	var failed []string
-	for _, sc := range exported(t) {
+	for _, sc := range scenarios {
 		if Play(sc, device(sc.Config)) != nil {
 			failed = append(failed, sc.Name)
 		}
@@ -170,9 +160,19 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		}}), "publish/kyidentity-down"},
 		"poisons storage on a refusal": {wrap(mutant{refusal: true}), "feed/fork-at-pin"},
 	} {
-		failed := failures(t, c.device)
-		if !slices.Contains(failed, c.mustHit) {
-			t.Errorf("a client without the %s check passes %s (failed: %d scenarios)", name, c.mustHit, len(failed))
+		// The named scenario from fresh fixtures: the reference passes it, the mutant fails it,
+		// so an expired checkpoint can never make a mutant look caught.
+		scenarios := exported(t)
+		i := slices.IndexFunc(scenarios, func(sc Scenario) bool { return sc.Name == c.mustHit })
+		if i < 0 {
+			t.Fatalf("no scenario %s", c.mustHit)
+		}
+		one := scenarios[i : i+1]
+		if failed := failures(one, func(cfg Config) Device { return NewReference(cfg, NewMemoryStorage()) }); len(failed) != 0 {
+			t.Fatalf("%s: the reference fails %s", name, c.mustHit)
+		}
+		if failed := failures(one, c.device); len(failed) == 0 {
+			t.Errorf("a client without the %s check passes %s", name, c.mustHit)
 		}
 	}
 }
@@ -180,7 +180,11 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 // A device that stores nothing between starts fails: the suite reads state back through the
 // adapter's storage.
 func TestSuiteCatchesLostStorage(t *testing.T) {
-	if len(failures(t, func(cfg Config) Device { return forgetful{NewReference(cfg, NewMemoryStorage())} })) == 0 {
+	scenarios := exported(t)
+	if failed := failures(scenarios, func(cfg Config) Device { return NewReference(cfg, NewMemoryStorage()) }); len(failed) != 0 {
+		t.Fatalf("the reference fails %v", failed)
+	}
+	if len(failures(scenarios, func(cfg Config) Device { return forgetful{NewReference(cfg, NewMemoryStorage())} })) == 0 {
 		t.Error("a device that forgets its storage passes the suite")
 	}
 }
