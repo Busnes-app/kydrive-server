@@ -65,12 +65,15 @@ Its blobs are not copied through Restic. They stay in the cell's bucket, under e
 pins the S3 version of every blob the database references. The deposit refuses a bucket
 without versioning, and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
-An org purge erases all of that org's versions, so a capsule from before the purge cannot
-bring its blobs back.
+An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 35
+days later. The purge also destroys the org key, and the next poll that reports the org
+deleted purges a restored copy again.
 
 Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
 `KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database, then removes the delete
-markers above each pinned version so it is current again. It refuses a pinned version that is
+markers above each pinned version so it is current again. On a hosted cell the app key may
+not delete a marker (`s3:DeleteObjectVersion`), nor read the bucket's versioning setting, so
+`bulk-restore` and a pinned deposit fail there until the restore rework lands. It refuses a pinned version that is
 gone, or a name that holds another version, and that blob is left as it was. The drill checks
 only that every pinned version exists at its size: it never writes to the bucket and does not
 decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's

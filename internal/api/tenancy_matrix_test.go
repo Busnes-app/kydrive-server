@@ -390,7 +390,7 @@ func TestPlantedCustomerAdminIsRefused(t *testing.T) {
 // adminClass is every administrator route's class, as the tenancy design's Admin surface
 // lists it. A route registered with another class, or none, fails.
 var adminClass = map[string]string{
-	"GET /api/drive/status": "platformAdmin", "GET /api/settings/kypost": "platformAdmin", "/api/settings/theme": "platformAdmin",
+	"GET /api/drive/status": "platformAdmin", "GET /api/drive/erasure-status": "platformAdmin", "GET /api/settings/kypost": "platformAdmin", "/api/settings/theme": "platformAdmin",
 	"GET /api/settings/rate-limit-networks": "platformAdmin", "PUT /api/settings/rate-limit-networks": "platformAdmin",
 	"GET /api/drive/trash-retention": "platformAdmin", "PUT /api/drive/trash-retention": "platformAdmin",
 	"PUT /api/drive/guest-links-policy": "platformAdmin", "PUT /api/drive/device-policy": "platformAdmin",

@@ -1,8 +1,26 @@
+import { createContext, useContext, useEffect } from 'react';
 import build from '../ky-ui/brand-build.json';
 
-const brand: Pick<typeof build, 'strings'> & { legal?: { eula: string; privacy: string } } = build;
+const brand: Pick<typeof build, 'strings' | 'suite'> & { legal?: { eula: string; privacy: string } } = build;
 
-export function LegalFooter() {
+// D13 (amended 29 Nov) fixes this wording; the suite name follows the brand catalogue.
+export const NOTICE = `Code not verified: you're trusting ${brand.suite}'s server for this page.`;
+
+/** The suite's boxed "Code not verified" notice (`.ky-code-notice` in styles/theme.css). */
+export function CodeNotice() {
+  return <p className="ky-code-notice" role="note">{NOTICE}</p>;
+}
+
+/** Set by the app frame: a page that handles keys turns the notice under the legal footer on. */
+export const CodeNoticeContext = createContext<(on: boolean) => void>(() => {});
+
+/** Shows the notice under the legal footer while the calling page is mounted. */
+export function useCodeNotice() {
+  const show = useContext(CodeNoticeContext);
+  useEffect(() => { show(true); return () => show(false); }, [show]);
+}
+
+export function LegalFooter({ notice = false }: { notice?: boolean }) {
   return (
     <footer className="ky-legal-footer">
       {brand.legal && <div className="ky-legal-links">
@@ -11,6 +29,7 @@ export function LegalFooter() {
         <a href={brand.legal.privacy} target="_blank" rel="noopener noreferrer">Privacy Policy</a>
       </div>}
       <p className="ky-legal-line">{brand.strings.operatorLine}</p>
+      {notice && <CodeNotice />}
     </footer>
   );
 }

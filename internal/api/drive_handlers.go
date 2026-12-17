@@ -29,6 +29,9 @@ func (s *Server) driveRoutes() {
 		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(s.driveExport))
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
+	if s.multi() {
+		s.mux.HandleFunc("GET /api/drive/erasure-status", s.platformAdmin(s.driveErasureStatus))
+	}
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/directory", s.requireAuthenticated(s.driveWorkspaceDirectory))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.driveListTokens))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.requireStepUp(s.driveCreateToken)))
@@ -117,6 +120,8 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		message = "Invalid drive input"
 	case errors.Is(err, drive.ErrEncrypted):
 		status, message = 409, "This workspace is end-to-end encrypted"
+	case errors.Is(err, drive.ErrWriteTooLate):
+		status, message = 408, "The upload took too long; send it again"
 	case errors.Is(err, drive.ErrConflict):
 		status = 409
 		message = err.Error()
@@ -515,7 +520,7 @@ func (s *Server) writeBlob(ctx context.Context, workspace string, r io.Reader, l
 func (s *Server) writeBlobWithKeys(ctx context.Context, k drive.Keys, r io.Reader, limit int64) (drive.Version, objects.Store, error) {
 	if s.bucket == nil {
 		st := s.blobRoot()
-		v, err := drive.WriteBlob(st, k, r, limit)
+		v, err := drive.WriteBlobContext(ctx, st, k, r, limit)
 		return v, st, err
 	}
 	st, err := s.orgStore(ctx, k.OrgID(), "blobs")
@@ -723,6 +728,42 @@ func (s *Server) driveWorkspaceDirectory(w http.ResponseWriter, r *http.Request)
 }
 func (s *Server) driveStatus(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]any{"scim_enabled": s.config.SCIM.Enabled, "identity_authority": "KyIdentity", "bulk_repository_configured": os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != ""})
+}
+
+// driveErasureStatus reports one org purge (?org=) or member erasure (?subject=, the
+// KyIdentity subject) to platform staff. storage_erasure_due_at is a conditional lifecycle
+// estimate of when the hidden objects leave storage, never a deletion receipt or a latest
+// deletion time: it holds only if the bucket's noncurrent-version rule is in force and the
+// provider did not commit a write after KyDrive gave up on it. storage_erasure_due_basis says
+// so in every reply that carries a date, and a date can be withdrawn (drive.ReconcileWrites).
+func (s *Server) driveErasureStatus(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	org, subject := q.Get("org"), q.Get("subject")
+	var st drive.ErasureStatus
+	var err error
+	switch {
+	case org != "" && subject == "":
+		st, err = s.store.Drive().OrgPurgeStatus(r.Context(), org)
+	case subject != "" && org == "":
+		st, err = s.store.Drive().MemberErasureStatus(r.Context(), subject)
+	default:
+		s.writeError(w, http.StatusBadRequest, "Name one org or one subject")
+		return
+	}
+	if errors.Is(err, drive.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "No such purge or erasure")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Internal server error")
+		return
+	}
+	out := map[string]any{"done": st.Done}
+	if st.StorageDue != nil {
+		out["storage_erasure_due_at"] = st.StorageDue.Format(time.RFC3339)
+		out["storage_erasure_due_basis"] = "conditional_lifecycle_estimate"
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) driveMoveFile(w http.ResponseWriter, r *http.Request) {
