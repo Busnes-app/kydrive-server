@@ -1,7 +1,8 @@
 # Vault rollback protection: launch closure
 
-Status: design, revision 5 (17 Dec 2026), after council rounds 1–4. Revision 5 closes the r4
-blockers only. The owner approves it without a further council round. Nothing here is built. Council ruling: the cross-device record (§4) blocks the hosted web launch.
+Status: **Approved** by the owner, 17 Dec 2026 (revision 5, after council rounds 1–4). Not
+built yet. The cross-device record (§4) blocks the hosted web launch. The owner's decisions are
+in §11.
 
 This design covers the launch item "Drive rollback protection". A server that is malicious,
 or restored from a backup, must not silently serve an older encrypted tree or file version to
@@ -54,7 +55,7 @@ gone.
 | 7 The 64-epoch cap | Backup retention keeps a restorable snapshot inside the window, a lifetime cap of 256 epochs applies per vault, and a defined reseed path covers the rest (§5.3). |
 | 8 The self-check could not run `CheckFeed` | It is now a public-head verifier with no member keys. It states which properties it checks and which it cannot (§6.2). |
 | 9 Padding and metadata | Fixed-width encoding, fixed ciphertext sizes per bucket, an overflow rule, size caps, retention, and who reads metrics. The assurance case treats timing and bucket changes as metadata (§4.2, Trust boundary). |
-| r1-4 The web claim | Unchanged boundary. It stays open until the owner records the claim (question 1). |
+| r1-4 The web claim | Unchanged boundary. The owner decided the claim on 17 Dec (§11, decision 1). |
 
 ## Changes since r1
 
@@ -442,8 +443,7 @@ Product copy and the assurance case claim protection against a malicious server 
 first row. Org admins can require the first row for key operations with Krotri Verify's
 `require_verified` policy. The separate-origin browser vault stays staging-only (Q13). Until
 the signed Krotri Verify envelope is published (`docs/VERIFYING-RELEASES.md`), the hosted web
-app is in the second row. This item stays open until the owner records that claim
-(question 1).
+app is in the second row (owner decision, 17 Dec; §11).
 
 ## 8. Native clients (phase 2)
 
@@ -537,19 +537,18 @@ app is in the second row. This item stays open until the owner records that clai
 - **KyIdentity:** paging; account isolation; retention; account deletion removes the logs.
 - **Native:** §8 through real storage. **Drill:** §6.1, recorded as evidence.
 
-## 11. Questions for the owner
+## 11. Decisions (owner, 17 Dec)
 
-1. **What does the web launch claim?** Recommendation: the second row of §7 (honest-restore
-   protection only) until the Krotri Verify envelope ships, recorded in `docs/agents/user-preferences.md`.
-2. **Where does the seen-heads witness run?** Recommendation: a small separate VM with another
-   provider or location from the feed witness, with its own backups.
-3. **Hold the vault closed when the record cannot be written?** Recommendation: **yes** (§4.4),
-   with the 99.9 % target. The alternative weakens the guarantee to "best effort".
-4. **The operator restore key: new or escrowed?** Recommendation: **new**, escrowed alongside but
-   separate from the witness key.
-5. **Lifetime cap of 256 epochs and reseed?** Recommendation: **yes**. A vault restarted 256
-   times is an incident, not a workflow.
-6. **When does member gossip come?** Recommendation: after launch.
+1. **Web launch claim:** the hosted web app claims the second row of §7 only, protection
+   against honest restores, until the Krotri Verify envelope ships. This is recorded in
+   `docs/agents/user-preferences.md`.
+2. **Seen-heads witness:** a separate small VM, at another provider or location from the feed
+   witness, with its own backups. The exact host is proposed before anything is created.
+3. **Vault closed when the record cannot be written:** yes (§4.4), with a 99.9 % availability
+   target.
+4. **Operator restore key:** a new key, escrowed separately from the witness key.
+5. **Lifetime cap of 256 epochs and reseed:** yes (§5.3).
+6. **Member gossip:** after launch.
 
 ## Trust boundary
 
