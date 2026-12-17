@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/store/migrations"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -192,5 +193,91 @@ func TestVaultFeedLinksOnSchema52Upgrade(t *testing.T) {
 			t.Fatalf("row %d: link %d %s, want %+v", i+1, sequence, previous, want)
 		}
 		head.Sequence, head.Hash = want.Sequence, want.Hash()
+	}
+}
+
+// TestVaultNoticesSchemaUpgrade: a database one schema version before the notices gains the
+// notice and restart report tables, both removed with their vault. The notices are the newest
+// schema entry, so the test follows its number when other migrations land first.
+func TestVaultNoticesSchemaUpgrade(t *testing.T) {
+	t.Parallel()
+	testdb.SQLiteOnly(t, "upgrades to the restore notice schema")
+	ctx := context.Background()
+	db := testdb.Open(t, testdb.Config(t))
+	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	d, err := drive.OpenAt(ctx, db, testdb.Key, drive.SchemaVersion-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := uuid.NewString()
+	if _, err := db.Exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'h')`, drive.DefaultOrg, v, vault.Digest([]byte("log"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`SELECT 1 FROM drive_vault_notices`); err == nil {
+		t.Fatal("notice table before its schema version")
+	}
+	if err := drive.Migrate(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms,expires_ms) VALUES(?,?,'r','d',1,'{}',1,2)`,
+		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,epoch,link,notice,time_ms) VALUES(?,?,1,'l','n',1)`,
+	} {
+		if _, err := db.Exec(q, drive.DefaultOrg, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM drive_vaults WHERE id=?`, v); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM drive_vault_notices)+(SELECT COUNT(*) FROM drive_vault_restart_reports)`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows outlived their vault: %v", n, err)
+	}
+}
+
+// TestPostgresVaultNoticesSchemaUpgrade: a PostgreSQL drive recorded one version before the
+// restore notices creates their tables and index on its next open, and opens again cleanly.
+func TestPostgresVaultNoticesSchemaUpgrade(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL upgrade path")
+	}
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db := testdb.Open(t, cfg)
+	for _, q := range []string{`DROP TABLE drive_vault_restart_reports, drive_vault_notices`, `DROP INDEX drive_vault_feed_restarts`,
+		fmt.Sprintf(`DELETE FROM drive_schema WHERE version >= %d`, drive.SchemaVersion)} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for range 2 {
+		up, err := store.Open(ctx, cfg, testdb.Key)
+		if err != nil {
+			t.Fatalf("reopen one version back: %v", err)
+		}
+		if err := up.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_notices`).Scan(&n); err != nil {
+		t.Fatalf("notice table after the upgrade: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname='drive_vault_feed_restarts'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("restart index after the upgrade: %d %v", n, err)
 	}
 }

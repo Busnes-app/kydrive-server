@@ -159,3 +159,8 @@ func VaultCompletionErrorForTest(s *Server, w http.ResponseWriter, err error) {
 
 // ErrChunkLimitForTest exposes errChunkLimit for completion error mapping tests.
 var ErrChunkLimitForTest = errChunkLimit
+
+// DeliverRestartReportsForTest runs one delivery pass of the restart report job. Test-only.
+func DeliverRestartReportsForTest(s *Server, ctx context.Context) error {
+	return s.deliverRestartReports(ctx)
+}

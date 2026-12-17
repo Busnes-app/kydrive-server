@@ -216,7 +216,7 @@ Own drive schema and domain operations over the application's database and blob 
   manager's `vault.FeedRestart`. `VaultFeedLinks` (reader) returns one epoch's links for receipts.
   `RestartVaultFeed` takes a restart only from a manager at the current membership head under a
   fresh checkpoint, with `From` equal to the feed head, a later epoch that acknowledges a loss
-  (`Restarts`, at most 64 ahead) and a fresh witness checkpoint of that
+  (`Restarts`, within the epoch caps) and a fresh witness checkpoint of that
   epoch naming `Lost` (or before it when the checkpoint carries `restored_ms`).
   `drive_vaults.feed_restored` (set by the restore reset) makes `appendVaultFeed` refuse every
   kind but `restart` (`vault.ErrFeedRestored`, a domain refusal) until `RestartVaultFeed` or
@@ -246,6 +246,26 @@ Own drive schema and domain operations over the application's database and blob 
   `TestVaultWriteIntentFutureIDAtTheRetentionBoundary`,
   `TestVaultIntentsOnSchema54Upgrade`,
   `TestPostgresVaultIntentsOnSchema54Upgrade`, `internal/api` `TestVaultWriteIntentDelayedCommit`.
+- The schema entry after the feed log (`vault_notice.go`, rollback protection spec §5; schema 55): `drive_vault_notices` holds operator restore notices and
+  `drive_vault_restart_reports` one report per restart (`(org, vault, epoch)`, with
+  `delivered_ms`); both cascade with their vault. A batch load first drops the vault's expired
+  notices no restart used; at most `MaxPendingVaultNotices` unused ones may remain, and used ones
+  (marked by `RestartVaultFeed`) are kept for later device checks. `PendingVaultRestartReports`
+  first adds a report for every restart in the feed that has none, so a report a restore lost is
+  sent again (at least once). A partial index (`drive_vault_feed_restarts`) keeps that reconciliation to restart rows.
+  `LoadVaultNotices` stores a batch in one transaction only if every notice
+  verifies as issued under the configured trust (`vault.RestoreNotice.VerifyIssued`) and names
+  an existing vault of the org it names (vault IDs are unique only per org); same bytes again are no change, other bytes under a stored `restore_id`
+  conflict. `RestartVaultFeed` takes only v2 restarts, within `vault.FeedRestart.WithinCaps`
+  (64 per restart, 256 per vault); a noticed one needs its stored notice to pass
+  `vault.VerifyRestoreNotice` against the restart's fresh feed checkpoint (`NoNotice` is the
+  discard path), and every accepted restart queues its report in the same transaction; the
+  event log is advisory and never a condition of acceptance. Residual: a restore that removes
+  both a restart and its undelivered report loses that advisory event; `restore-notices list`
+  still names the lost epochs.
+  `FencedVaultFeeds` lists fenced vaults for the operator tool. Tests: `TestVaultNoticesSchemaUpgrade`,
+  `TestPostgresVaultNoticesSchemaUpgrade`; the PostgreSQL downgrade tests of earlier schemas drop
+  the notice tables and the restart index.
 
 ## Verification
 - `go test -race ./internal/drive` covers concurrent saves, offboarding, quotas and atomic memberships; `schema_test.go` (migrations, legacy upgrade), `trash_test.go`, `move_test.go`, `purge_test.go` and `retention_test.go` cover the file-management contracts; `sealed_test.go` (round trip at chunk boundaries and 16 MiB, every seek offset and HTTP Range in both formats, tampering, truncation and reorder in both formats, ID binding, the KYB1 fixture from the last KYB1 release), `upgrade_test.go` (in-place rewrite, idempotence, a crash at every step, purge/copy races, damaged blobs, throttling) and `seal_legacy_test.go` (swap, crash rerun, purge/copy races) cover blob encryption; `credentials_test.go` covers the live-login check, credential revocation on password change and reset, the orphan sweep, the quota index and drive-wide trash retention; `changes_test.go` covers the change row of every mutator, rollback, seq order, pruning, current-state dedupe, 410 cursors and snapshot-then-changes completeness; `devices_test.go` (`TestDeviceLink`, `TestDeviceToken`) covers every redirect, code and token refusal, the 20-device cap, revocation with wipe, pruning and the device context's refusals; `peer_access_test.go` and `peer_test.go` cover the KyPost peer context's refusals and tickets (issue refusals, unknown, spent and expired tickets, chunks, exact size, name collisions, folder rename and recreation, quota at completion); `quota_race_test.go` covers concurrent uploads with room for one; `catalogue_test.go` reads either backend's catalogue and compares them; `changes_test.go` (`TestChangeRowsCommitInSeqOrder`, `TestTransactionsAreSerializable`) and `credential_race_test.go` (a password change committing mid-creation) cover the PostgreSQL ordering and isolation; every test runs on PostgreSQL too unless it calls `testdb.SQLiteOnly`; `names_test.go` covers the populated-database name migration (raw file and WAL hold no plaintext), conflicts on every name write, bytewise order, wrong and missing keys.
