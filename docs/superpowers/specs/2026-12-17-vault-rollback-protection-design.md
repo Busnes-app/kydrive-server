@@ -16,6 +16,16 @@ a client that has already seen a newer one. Most of this is built:
 This document does not redesign that work. It maps the launch item to the built mechanisms
 (§2), names what is open (§3), and designs the remaining pieces (§4–§8).
 
+## Changes since approval
+
+- **17 Dec, Security review clarification, matching #310:** cancelled writes stay
+  uncommittable permanently. Outcomes and the device's cancelled-heads list could otherwise
+  expire after 30 days and let a delayed write with an unchanged base commit.
+  - `intent_id` now carries its creation time, and KyDrive commits a write only within 24 hours
+    of it, so no write can outlive the 30-day outcome retention.
+  - A cancel of an unknown intent older than 30 days answers `expired`.
+  - The wire contract is in §4.4. Test: `TestVaultWriteIntentSurvivesPrune`.
+
 ## Changes since r4
 
 | r4 blocker | Change | Verification |
@@ -233,11 +243,21 @@ sent.
 
 1. Run reconciliation (below) on every stored intent for the vault. If any intent remains, the
    write is not sent and the vault shows the hold.
-2. Choose a random 128-bit `intent_id`. Store
+2. Create an `intent_id`: 32 lowercase hex digits. The first 12 are the creation time in Unix
+   milliseconds; the other 20 are random (80 bits). Store
    `intent{intent_id, vault, base head B, entry records, H}` in the same persistent storage as
    the pins (localStorage, not session state). If the save fails, the write is not sent.
 3. Send the write with `intent_id`. KyDrive commits only when the vault's head is B, and records
    `(vault, intent_id) → committed H` in the same transaction.
+
+**Intent time window (wire contract).**
+
+| Rule | Detail |
+|---|---|
+| Write window | KyDrive commits a write only within **24 hours** of the time in its `intent_id`, by the server's clock. It checks this before any work, and again under the vault row lock in the commit transaction. A write past the window is refused as cancelled (409). The 24 hours covers a resumable upload session. |
+| Future IDs | An `intent_id` more than **5 minutes** in the future (the request-signature clock tolerance) is refused with 400. |
+| Retention | KyDrive keeps outcomes for **30 days**, longer than the write window. A cancelled outcome therefore outlives every write that could still carry its ID, and pruning it can never let that write commit. |
+| Unknown old intent | Cancelling an unknown intent older than 30 days answers `expired` and records nothing. |
 
 **Reconciliation**, holding the lock, on every open and before every write, for each stored
 intent:
@@ -247,10 +267,13 @@ intent:
 - Otherwise, call `POST /api/vaults/{id}/intents/{intent_id}/cancel`. In one transaction,
   KyDrive answers `committed H` if the write committed, or records `cancelled` and answers that.
   A later write carrying a cancelled `intent_id` is refused in its commit transaction. Repeating
-  the call returns the same answer. KyDrive keeps outcomes for 30 days.
+  the call returns the same answer. Outcomes are kept 30 days (wire contract above).
   - On `committed H`: read the feed again and publish H as above.
   - On `cancelled`, if the verified feed does not hold H: move H to the device's
-    `cancelled-heads` list (kept 30 days), then delete the intent.
+    `cancelled-heads` list, then delete the intent. The list may drop entries after 30 days,
+    because by then the write window guarantees KyDrive can no longer commit them.
+  - On `expired`: treat it as unknown and decide from the verified feed. If the feed holds H,
+    publish H as above. If not, the write window has long passed, so treat it as `cancelled`.
   - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
     §4.4.
 - Reconciliation never clears an intent merely because the feed's head is still B.
@@ -493,6 +516,9 @@ app is in the second row (owner decision, 17 Dec; §11).
       published before the intent is deleted;
     - (c) a fake KyDrive commits after `cancelled`, and the device refuses with the
       late-commit message.
+  - `TestVaultWriteIntentSurvivesPrune` (`internal/api`): after the outcome is pruned, the
+    delayed write is still refused by its ID's age; a cancel of an unknown intent older than
+    30 days answers `expired` and records nothing; an ID more than 5 minutes ahead gets 400.
   - The `web/src/vault/vault.test.tsx` cases cover a crash before the save, after the save,
     after the commit and after the publish; a damaged intent; Web Locks unavailable (the vault
     is read-only); and another device opening during each step.
