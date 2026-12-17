@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -83,7 +84,7 @@ func newNoticeScene(t *testing.T) *noticeScene {
 // notice is the operator's notice for this restore, edited by change before it is signed.
 func (s *noticeScene) notice(change func(*vault.RestoreNotice)) vault.RestoreNotice {
 	s.t.Helper()
-	n := vault.RestoreNotice{RestoreID: strings.ReplaceAll(uuid.NewString(), "-", ""), Deployment: "krotri-staging", Vault: s.head0(),
+	n := vault.RestoreNotice{RestoreID: strings.ReplaceAll(uuid.NewString(), "-", ""), Deployment: "krotri-staging", Org: drive.DefaultOrg, Vault: s.head0(),
 		From: s.head, Lost: s.lost.Head, Epoch: 1, Checkpoint: s.lost, ExpiresMS: s.lost.IssuedMS + vault.MaxNoticeLifetime.Milliseconds()}
 	if change != nil {
 		change(&n)
@@ -347,4 +348,36 @@ func TestVaultNoticesPastThePendingBound(t *testing.T) {
 	if len(page.Notices) != drive.MaxPendingVaultNotices+1 || !usedServed {
 		t.Fatalf("%d notices served, the used one %v", len(page.Notices), usedServed)
 	}
+}
+
+// Vault IDs are unique only within an org: a notice loads only for the vault of the org it
+// names, and a restart cites only its own org's notice. Another org's vault with the same ID
+// cannot take it.
+func TestVaultNoticeBoundToOrg(t *testing.T) {
+	t.Parallel()
+	s := newNoticeScene(t)
+	db := testdb.Open(t, s.cfg.Database)
+	otherOrg := uuid.NewString()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, otherOrg); err != nil {
+		t.Fatalf("a second org: %v", err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'h')`, otherOrg, s.head0(), vault.Digest([]byte("other"))); err != nil {
+		t.Fatalf("a second org's vault with the same ID: %v", err)
+	}
+	foreign := s.notice(func(n *vault.RestoreNotice) { n.Org = otherOrg })
+	s.load(foreign) // stored under the other org's vault, the one it names
+	missing := s.notice(func(n *vault.RestoreNotice) { n.Org = uuid.NewString() })
+	if _, err := s.st.Drive().LoadVaultNotices(t.Context(), []vault.RestoreNotice{missing}, s.cfg.Vault.NoticeTrust(), s.cfg.Vault.Witness); !errors.Is(err, vault.ErrMissing) {
+		t.Fatalf("a notice for an org without that vault: %v", err)
+	}
+	var page struct {
+		Notices []vault.RestoreNotice `json:"notices"`
+	}
+	if err := json.Unmarshal(s.call(s.ed, "GET", "/api/vaults/"+s.head0()+"/notices", nil, 200).Body.Bytes(), &page); err != nil || len(page.Notices) != 0 {
+		t.Fatalf("the other org's notice served to this vault: %d %v", len(page.Notices), err)
+	}
+	s.post(s.restart(s.lost.Head, 1, foreign.Digest()), s.fresh(), 409)
+	own := s.notice(nil)
+	s.load(own)
+	s.post(s.restart(s.lost.Head, 1, own.Digest()), s.fresh(), 204)
 }

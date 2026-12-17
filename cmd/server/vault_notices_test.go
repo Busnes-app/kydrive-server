@@ -66,10 +66,10 @@ func TestRestoreNoticeDrafts(t *testing.T) {
 	cfg := &config.Config{Vault: config.VaultConfig{Witness: witnessKey.Public(), Deployment: "krotri-staging", RestoreKeys: []*hybridsig.PublicKey{operator.Public()}}}
 	aheadID, levelID, beforeID, forkedID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	fenced := []drive.FencedVaultFeed{
-		{Vault: aheadID, Membership: membership, Head: from, Epoch: 0},
-		{Vault: levelID, Membership: other, Head: level[4], Epoch: 0},
-		{Vault: beforeID, Membership: before, Head: beforeHeads[4], Epoch: 0},
-		{Vault: forkedID, Membership: forked, Head: forkedHead, Epoch: 0},
+		{Org: drive.DefaultOrg, Vault: aheadID, Membership: membership, Head: from, Epoch: 0},
+		{Org: drive.DefaultOrg, Vault: levelID, Membership: other, Head: level[4], Epoch: 0},
+		{Org: drive.DefaultOrg, Vault: beforeID, Membership: before, Head: beforeHeads[4], Epoch: 0},
+		{Org: drive.DefaultOrg, Vault: forkedID, Membership: forked, Head: forkedHead, Epoch: 0},
 	}
 	var out bytes.Buffer
 	drafts, err := draftNotices(t.Context(), cfg, fenced, lookup, time.Now, &out)
@@ -87,6 +87,24 @@ func TestRestoreNoticeDrafts(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("summary lacks %q:\n%s", want, out.String())
 		}
+	}
+	if drafts[0].Org != drive.DefaultOrg {
+		t.Fatalf("draft org %q", drafts[0].Org)
+	}
+	// A witness that knows every later epoch within the limit: not "agrees", whatever the
+	// current epoch shows.
+	saturated := vault.Digest([]byte("saturated"))
+	satHeads := chain(vault.FeedAnchor(saturated, 0), 2)
+	satLookup := func(ctx context.Context, log string) (vault.Checkpoint, error) {
+		if log == satHeads[3].Log {
+			return w.Current(ctx, log)
+		}
+		return vault.Checkpoint{}, nil // every later epoch is known
+	}
+	out.Reset()
+	satDrafts, err := draftNotices(t.Context(), cfg, []drive.FencedVaultFeed{{Org: drive.DefaultOrg, Vault: aheadID, Membership: saturated, Head: satHeads[3]}}, satLookup, time.Now, &out)
+	if err != nil || len(satDrafts) != 0 || !strings.Contains(out.String(), "no epoch is free") || strings.Contains(out.String(), "agrees") {
+		t.Fatalf("saturated epochs: %d drafts, %v\n%s", len(satDrafts), err, out.String())
 	}
 	dir := t.TempDir()
 	if err := writeBatch(filepath.Join(dir, "drafts.json"), drafts); err != nil {

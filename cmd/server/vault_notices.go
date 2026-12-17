@@ -184,20 +184,22 @@ func draftNotices(ctx context.Context, cfg *config.Config, fenced []drive.Fenced
 				return nil, fmt.Errorf("vault %s: witness: %w", f.Vault, err)
 			}
 		}
+		// No free epoch within the limits means the witness knows them all: whole epochs were
+		// lost, whatever the current one shows.
+		if epoch < 0 {
+			fmt.Fprintf(out, "%s: no epoch is free within the limits; reseed it as a new vault.\n", f.Vault)
+			continue
+		}
 		lostEpochs := epoch > f.Epoch+1
 		if cp.Head == f.Head && !lostEpochs {
 			fmt.Fprintf(out, "%s: the witness agrees with KyDrive (sequence %d) and knows no later epoch; no notice. A manager confirms the restored copy.\n", f.Vault, f.Head.Sequence)
-			continue
-		}
-		if epoch < 0 {
-			fmt.Fprintf(out, "%s: no epoch is free within the limits; reseed it as a new vault.\n", f.Vault)
 			continue
 		}
 		id := make([]byte, 16)
 		if _, err := rand.Read(id); err != nil {
 			return nil, err
 		}
-		n := vault.RestoreNotice{RestoreID: hex.EncodeToString(id), Deployment: cfg.Vault.Deployment, Vault: f.Vault, From: f.Head, Lost: cp.Head,
+		n := vault.RestoreNotice{RestoreID: hex.EncodeToString(id), Deployment: cfg.Vault.Deployment, Org: f.Org, Vault: f.Vault, From: f.Head, Lost: cp.Head,
 			Epoch: epoch, Checkpoint: cp, ExpiresMS: cp.IssuedMS + vault.MaxNoticeLifetime.Milliseconds()}
 		if !n.Valid() {
 			return nil, fmt.Errorf("vault %s: the drafted notice is not valid", f.Vault)

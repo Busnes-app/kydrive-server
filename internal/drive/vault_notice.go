@@ -30,6 +30,7 @@ CREATE TABLE drive_vault_notices (
  PRIMARY KEY(org_id,vault_id,restore_id), UNIQUE(org_id,vault_id,digest),
  FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
+CREATE INDEX drive_vault_feed_restarts ON drive_vault_feed(org_id,vault_id,epoch) WHERE kind='restart';
 CREATE TABLE drive_vault_restart_reports (
  org_id TEXT NOT NULL, vault_id TEXT NOT NULL, epoch BIGINT NOT NULL, link TEXT NOT NULL, notice TEXT NOT NULL,
  time_ms BIGINT NOT NULL, delivered_ms BIGINT NOT NULL DEFAULT 0, attempts BIGINT NOT NULL DEFAULT 0,
@@ -47,7 +48,7 @@ const MaxPendingVaultNotices = 32
 var ErrNoticeTrust = errors.New("no operator restore key is configured")
 
 // LoadVaultNotices stores an operator batch. Each notice must verify as issued for this
-// deployment (vault.RestoreNotice.VerifyIssued) and name an existing vault; the batch is stored
+// deployment (vault.RestoreNotice.VerifyIssued) and name an existing vault of its org; the batch is stored
 // in one transaction, and a notice already stored with the same bytes is left as it is.
 func (s *Store) LoadVaultNotices(ctx context.Context, notices []vault.RestoreNotice, trust vault.NoticeTrust, witness *hybridsig.PublicKey) (int, error) {
 	if len(trust.Keys) == 0 {
@@ -62,8 +63,10 @@ func (s *Store) LoadVaultNotices(ctx context.Context, notices []vault.RestoreNot
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		loaded = 0
 		for _, n := range notices {
-			var org string
-			err := tx.QueryRowContext(ctx, `SELECT org_id FROM drive_vaults WHERE id=?`, n.Vault).Scan(&org)
+			// The notice names its org: vault IDs are unique only within one.
+			org := n.Org
+			var exists int
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM drive_vaults WHERE org_id=? AND id=?`, org, n.Vault).Scan(&exists)
 			if errors.Is(err, sql.ErrNoRows) {
 				return vault.ErrMissing
 			}

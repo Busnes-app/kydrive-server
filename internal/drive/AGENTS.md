@@ -231,9 +231,10 @@ Own drive schema and domain operations over the application's database and blob 
   notices no restart used; at most `MaxPendingVaultNotices` unused ones may remain, and used ones
   (marked by `RestartVaultFeed`) are kept for later device checks. `PendingVaultRestartReports`
   first adds a report for every restart in the feed that has none, so a report a restore lost is
-  sent again (at least once). `LoadVaultNotices` stores a batch in one transaction only if every notice
+  sent again (at least once). A partial index (`drive_vault_feed_restarts`) keeps that reconciliation to restart rows.
+  `LoadVaultNotices` stores a batch in one transaction only if every notice
   verifies as issued under the configured trust (`vault.RestoreNotice.VerifyIssued`) and names
-  an existing vault; same bytes again are no change, other bytes under a stored `restore_id`
+  an existing vault of the org it names (vault IDs are unique only per org); same bytes again are no change, other bytes under a stored `restore_id`
   conflict. `RestartVaultFeed` takes only v2 restarts, within `vault.FeedRestart.WithinCaps`
   (64 per restart, 256 per vault); a noticed one needs its stored notice to pass
   `vault.VerifyRestoreNotice` against the restart's fresh feed checkpoint (`NoNotice` is the
