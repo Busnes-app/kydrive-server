@@ -5,10 +5,19 @@ import { VaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { linkURL, openLink, parseFragment, sealLink, takeShareFragment } from './links';
 import type { Workspace } from '../pages/drive/client';
+import { useState } from 'react';
+import type { ReactNode } from 'react';
+import { CodeNoticeContext, LegalFooter } from '../components/LegalFooter';
 
 let fake: FakeVault;
 vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
 const { EncryptedDrive, NOTICE } = await import('./EncryptedDrive');
+
+// EncryptedDrive turns the notice on under the app frame's legal footer; frame it the same way here.
+function Framed({ children }: { children: ReactNode }) {
+  const [notice, setNotice] = useState(false);
+  return <CodeNoticeContext.Provider value={setNotice}>{children}<LegalFooter notice={notice} /></CodeNoticeContext.Provider>;
+}
 const { PublicLinkDialog } = await import('./PublicLinkDialog');
 const { PublicLinks } = await import('./PublicLinks');
 const { SharePage, ReportSlot } = await import('../pages/SharePage');
@@ -103,7 +112,7 @@ describe('public links from the encrypted drive', () => {
     resetVaultSession();
     fake.requests = [];
     const ws: Workspace = { id: 'w1', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 0, keep_versions: 0, editors_share: false, items: 1, vault };
-    render(<EncryptedDrive workspace={ws} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<Framed><EncryptedDrive workspace={ws} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     await screen.findByRole('button', { name: 'Actions for quarterly-report.txt' });
