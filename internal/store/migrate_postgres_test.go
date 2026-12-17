@@ -162,6 +162,8 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_nonces(org_id,vault_id,nonce) VALUES('` + drive.DefaultOrg + `','vault-fixture','nonce')`,
 		`INSERT INTO drive_vault_retired_rooms(room) VALUES('retired-room')`,
 		`INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind) VALUES('` + drive.DefaultOrg + `','vault-fixture',1,'{}','op')`,
+		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','r1','d1',1,'{}',1)`,
+		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,link,notice,time_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','l1','n1',1)`,
 		`INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES('completion','','org',1,1,0)`,
 		`INSERT INTO drive_vault_usage(org_id,items,bytes) VALUES('` + drive.DefaultOrg + `',3,300)`,
 		`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES('` + w.ID + `','` + drive.DefaultOrg + `','vault-fixture')`,
