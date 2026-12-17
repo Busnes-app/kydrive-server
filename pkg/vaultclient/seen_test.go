@@ -599,3 +599,15 @@ func TestSeenHeadsWitnessMismatch(t *testing.T) {
 		t.Fatal("a checkpoint of another account's log")
 	}
 }
+
+// A signed entry whose slot count is past MaxSeenVaults (bucket 0) is refused, not a panic.
+func TestSeenDecodeRefusesOversizedCount(t *testing.T) {
+	e := SeenEntry{Org: uuid.NewString(), User: "usr_a", Device: uuid.NewString(), Sequence: 2, Previous: vault.Digest([]byte("log")),
+		Slots: []SeenSlot{slot(uuid.NewString(), 1, 2, 0, "")}}
+	encoded := must(e.encode())
+	at := seenHeaderBytes - 4
+	copy(encoded[at:], []byte{0, 0, 0x13, 0x88}) // bucket 0, count 5000
+	if _, err := decodeSeen(encoded); err == nil {
+		t.Fatal("an oversized count decoded")
+	}
+}

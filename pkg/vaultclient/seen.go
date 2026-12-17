@@ -234,9 +234,9 @@ type seenReader struct {
 }
 
 func (r *seenReader) take(n int) []byte {
-	if !r.ok || len(r.data) < n {
+	if !r.ok || n < 0 || len(r.data) < n {
 		r.ok = false
-		return make([]byte, n)
+		return make([]byte, max(n, 0))
 	}
 	out := r.data[:n]
 	r.data = r.data[n:]
@@ -304,7 +304,7 @@ func decodeSeen(data []byte) (SeenEntry, error) {
 		e.Key = &MemberKey{Recipient: string(recipient[:min(rlen, seenRecipientBytes)]), Signing: bytes.Clone(signing)}
 	}
 	bucket, count := r.u16(), r.u16()
-	if seenBucket(count) != bucket {
+	if bucket == 0 || seenBucket(count) != bucket {
 		return SeenEntry{}, errSeenEncoding
 	}
 	for range count {
