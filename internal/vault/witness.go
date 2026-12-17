@@ -24,7 +24,29 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const MaxReceipts = 32
+const (
+	MaxReceipts = 32
+
+	// maxAdvanceBatch bounds how many concurrent Advance calls share one SQLite commit and
+	// marker fsync.
+	maxAdvanceBatch           = 64
+	witnessHeadCacheCap       = 65536
+	witnessCheckpointCacheCap = 16384
+)
+
+type advanceReq struct {
+	ctx      context.Context
+	log      string
+	receipts []Receipt
+	done     chan advanceResult
+}
+
+type advanceResult struct {
+	head       Head
+	restoredMS int64
+	at         time.Time
+	err        error
+}
 
 // ErrRolledBack: the database is older than the witness's marker, so it was restored from a
 // copy and has forgotten heads it signed. Only RestoreWitness accepts it.
@@ -45,9 +67,18 @@ type Witness struct {
 	publisher *hybridsig.PublicKey
 	marker    string
 	lock      *os.File
-	mu        sync.Mutex  // guards marked and orders marker writes
-	marked    markerState // the state last written to the marker
-	now       func() time.Time
+
+	mu      sync.RWMutex          // guards marked, dbState, heads, cpCache and orders marker/DB writes
+	marked  markerState           // the state last written to the marker
+	dbState markerState           // the latest committed DB counter and restore stamp
+	heads   map[string]Head       // committed heads observed or written by this process
+	cpCache map[string]Checkpoint // short-lived Current() checkpoint cache
+
+	batchMu      sync.Mutex
+	batchRunning bool
+	batchPending []*advanceReq
+
+	now func() time.Time
 }
 
 // InitializeWitness creates a new database and its marker. It refuses an existing marker: a
@@ -95,6 +126,7 @@ func initializeWitness(ctx context.Context, path, marker string, key *hybridsig.
 			witness.Close()
 		} else {
 			witness.marked = state
+			witness.dbState = state
 		}
 	}
 	if err != nil {
@@ -130,6 +162,7 @@ func OpenWitness(ctx context.Context, path, marker string, key *hybridsig.Privat
 	}
 	if err == nil {
 		w.marked = stored
+		w.dbState = state
 		err = w.markTo(state) // a crash after a commit and before its marker write
 	}
 	if err != nil {
@@ -349,7 +382,16 @@ func openWitness(ctx context.Context, path, marker string, lock *os.File, key *h
 		lock.Close()
 		return nil, err
 	}
-	return &Witness{db: db, key: key, publisher: publisher, marker: marker, lock: lock, now: time.Now}, nil
+	return &Witness{
+		db:        db,
+		key:       key,
+		publisher: publisher,
+		marker:    marker,
+		lock:      lock,
+		heads:     make(map[string]Head),
+		cpCache:   make(map[string]Checkpoint),
+		now:       time.Now,
+	}, nil
 }
 
 func createWitnessSchema(ctx context.Context, db *sql.DB, signing, publisher *hybridsig.PublicKey, restoredMS int64) error {
@@ -399,33 +441,108 @@ func (w *Witness) sign(head Head, at time.Time, restored int64) (Checkpoint, err
 	return cp, err
 }
 
+func (w *Witness) markerSyncedLocked() bool {
+	return w.marked.counter >= w.dbState.counter && w.marked.restoredMS >= w.dbState.restoredMS
+}
+
+func (w *Witness) putHeadLocked(log string, h Head) {
+	if h.Sequence <= 0 {
+		return
+	}
+	if _, exists := w.heads[log]; !exists && len(w.heads) >= witnessHeadCacheCap {
+		for k := range w.heads {
+			delete(w.heads, k)
+			delete(w.cpCache, k)
+			break
+		}
+	}
+	w.heads[log] = h
+}
+
+func (w *Witness) putCheckpointLocked(log string, cp Checkpoint) {
+	if _, exists := w.cpCache[log]; !exists && len(w.cpCache) >= witnessCheckpointCacheCap {
+		for k := range w.cpCache {
+			delete(w.cpCache, k)
+			break
+		}
+	}
+	w.cpCache[log] = cp
+}
+
 func (w *Witness) Current(ctx context.Context, log string) (Checkpoint, error) {
 	if !validDigest(log) {
 		return Checkpoint{}, ErrInvalid
 	}
+	if err := ctx.Err(); err != nil {
+		return Checkpoint{}, err
+	}
 	// Date the checkpoint before the read. A delayed signature must never refresh an
 	// old head after a concurrent publisher has advanced it.
 	at := w.now()
-	head := Head{Log: log}
-	var counter, restored int64
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	err := w.db.QueryRowContext(ctx, `SELECT h.sequence, h.hash, c.value, c.restored_ms FROM witness_heads h, witness_counter c
-WHERE h.log=? AND c.id=1`, log).Scan(&head.Sequence, &head.Hash, &counter, &restored)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Checkpoint{}, ErrMissing
+	var head Head
+	var restored int64
+	var haveHead bool
+
+	w.mu.RLock()
+	if w.markerSyncedLocked() {
+		if h, ok := w.heads[log]; ok {
+			if cached, ok := w.cpCache[log]; ok && cached.Head == h && cached.RestoredMS == w.dbState.restoredMS && cached.IssuedMS == at.UnixMilli() {
+				w.mu.RUnlock()
+				return cached, nil
+			}
+			head = h
+			restored = w.dbState.restoredMS
+			haveHead = true
+		}
 	}
+	w.mu.RUnlock()
+
+	if !haveHead {
+		head = Head{Log: log}
+		var counter int64
+		w.mu.Lock()
+		err := w.db.QueryRowContext(ctx, `SELECT h.sequence, h.hash, c.value, c.restored_ms FROM witness_heads h, witness_counter c
+WHERE h.log=? AND c.id=1`, log).Scan(&head.Sequence, &head.Hash, &counter, &restored)
+		if errors.Is(err, sql.ErrNoRows) {
+			w.mu.Unlock()
+			return Checkpoint{}, ErrMissing
+		}
+		if err != nil {
+			w.mu.Unlock()
+			return Checkpoint{}, err
+		}
+		w.dbState = markerState{counter: max(w.dbState.counter, counter), restoredMS: max(w.dbState.restoredMS, restored)}
+		// A head whose marker write failed is answered only once the marker holds it.
+		if err := w.markTo(w.dbState); err != nil {
+			w.mu.Unlock()
+			return Checkpoint{}, err
+		}
+		w.putHeadLocked(log, head)
+		restored = w.dbState.restoredMS
+		w.mu.Unlock()
+	}
+
+	cp, err := w.sign(head, at, restored)
 	if err != nil {
 		return Checkpoint{}, err
 	}
-	// A head whose marker write failed is answered only once the marker holds it.
-	if err := w.markTo(markerState{counter: counter, restoredMS: restored}); err != nil {
-		return Checkpoint{}, err
+
+	w.mu.Lock()
+	if w.markerSyncedLocked() && w.dbState.restoredMS == restored {
+		if cur, ok := w.heads[log]; ok && cur == head {
+			if existing, ok := w.cpCache[log]; !ok || existing.Head != head || existing.RestoredMS != restored || cp.IssuedMS >= existing.IssuedMS {
+				w.putCheckpointLocked(log, cp)
+			}
+		}
 	}
-	return w.sign(head, at, restored)
+	w.mu.Unlock()
+	return cp, nil
 }
 
 // Advance accepts a contiguous extension or an exact retry of the current head.
+// Concurrent valid calls are group-committed into a single SQLite transaction and
+// rollback-marker sync, while cryptographic receipt verification and checkpoint signing
+// run outside the witness lock.
 func (w *Witness) Advance(ctx context.Context, log string, receipts []Receipt) (Checkpoint, error) {
 	if !validDigest(log) || len(receipts) == 0 || len(receipts) > MaxReceipts {
 		return Checkpoint{}, ErrInvalid
@@ -441,60 +558,205 @@ func (w *Witness) Advance(ctx context.Context, log string, receipts []Receipt) (
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return Checkpoint{}, err
+	}
+
+	req := &advanceReq{
+		ctx:      ctx,
+		log:      log,
+		receipts: receipts,
+		done:     make(chan advanceResult, 1),
+	}
+	w.batchMu.Lock()
+	w.batchPending = append(w.batchPending, req)
+	isLeader := !w.batchRunning
+	if isLeader {
+		w.batchRunning = true
+	}
+	w.batchMu.Unlock()
+
+	if isLeader {
+		w.drainAdvanceBatches()
+	}
+
+	var res advanceResult
+	select {
+	case res = <-req.done:
+	case <-ctx.Done():
+		return Checkpoint{}, ctx.Err()
+	}
+	if res.err != nil {
+		return Checkpoint{}, res.err
+	}
+	return w.sign(res.head, res.at, res.restoredMS)
+}
+
+func (w *Witness) drainAdvanceBatches() {
+	for {
+		w.batchMu.Lock()
+		if len(w.batchPending) == 0 {
+			w.batchRunning = false
+			w.batchMu.Unlock()
+			return
+		}
+		n := min(len(w.batchPending), maxAdvanceBatch)
+		batch := make([]*advanceReq, n)
+		copy(batch, w.batchPending[:n])
+		clear(w.batchPending[:n])
+		w.batchPending = w.batchPending[n:]
+		if len(w.batchPending) == 0 {
+			w.batchPending = w.batchPending[:0]
+		}
+		w.batchMu.Unlock()
+		w.processAdvanceBatch(batch)
+	}
+}
+
+func (w *Witness) processAdvanceBatch(batch []*advanceReq) {
+	active := make([]*advanceReq, 0, len(batch))
+	for _, req := range batch {
+		if err := req.ctx.Err(); err != nil {
+			req.done <- advanceResult{err: err}
+			continue
+		}
+		active = append(active, req)
+	}
+	if len(active) == 0 {
+		return
+	}
+
+	failAll := func(err error, outcomes []advanceResult) {
+		for i, req := range active {
+			if outcomes != nil && outcomes[i].err != nil {
+				req.done <- outcomes[i]
+			} else {
+				req.done <- advanceResult{err: err}
+			}
+		}
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	tx, err := w.db.BeginTx(ctx, nil)
+
+	txCtx := context.Background()
+	tx, err := w.db.BeginTx(txCtx, nil)
 	if err != nil {
-		return Checkpoint{}, err
+		failAll(err, nil)
+		return
 	}
 	defer tx.Rollback()
-	head := Head{Log: log}
-	err = tx.QueryRowContext(ctx, `SELECT sequence, hash FROM witness_heads WHERE log=?`, log).Scan(&head.Sequence, &head.Hash)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Checkpoint{}, err
-	}
-	changed := false
-	for _, r := range receipts {
-		switch {
-		case r.Link.Sequence < head.Sequence:
-			continue
-		case r.Link.Sequence == head.Sequence && r.Link.Hash() == head.Hash:
-			continue
-		case r.Link.Sequence == head.Sequence+1 && r.Link.Previous == head.Hash:
-			head.Sequence, head.Hash = r.Link.Sequence, r.Link.Hash()
-			changed = true
-		default:
-			return Checkpoint{}, ErrConflict
+
+	staged := make(map[string]Head, len(active))
+	changedLogs := make(map[string]Head)
+	outcomes := make([]advanceResult, len(active))
+	var changedCount int64
+	hasSuccess := false
+
+	for i, req := range active {
+		head, ok := staged[req.log]
+		if !ok {
+			if cached, cachedOK := w.heads[req.log]; cachedOK {
+				head = cached
+			} else {
+				head = Head{Log: req.log}
+				err := tx.QueryRowContext(txCtx, `SELECT sequence, hash FROM witness_heads WHERE log=?`, req.log).Scan(&head.Sequence, &head.Hash)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					failAll(err, outcomes)
+					return
+				}
+			}
 		}
+		cur := head
+		changed := false
+		var reqErr error
+		for _, r := range req.receipts {
+			switch {
+			case r.Link.Sequence < cur.Sequence:
+				continue
+			case r.Link.Sequence == cur.Sequence && r.Link.Hash() == cur.Hash:
+				continue
+			case r.Link.Sequence == cur.Sequence+1 && r.Link.Previous == cur.Hash:
+				cur.Sequence, cur.Hash = r.Link.Sequence, r.Link.Hash()
+				changed = true
+			default:
+				reqErr = ErrConflict
+			}
+			if reqErr != nil {
+				break
+			}
+		}
+		if reqErr == nil && req.receipts[len(req.receipts)-1].Link.Sequence < cur.Sequence {
+			reqErr = ErrConflict
+		}
+		if reqErr != nil {
+			outcomes[i].err = reqErr
+			continue
+		}
+		hasSuccess = true
+		staged[req.log] = cur
+		if changed {
+			changedLogs[req.log] = cur
+			changedCount++
+		}
+		outcomes[i].head = cur
 	}
-	if receipts[len(receipts)-1].Link.Sequence < head.Sequence {
-		return Checkpoint{}, ErrConflict
+
+	if !hasSuccess {
+		for i, req := range active {
+			req.done <- outcomes[i]
+		}
+		return
 	}
+
 	var counter, restored int64
-	if changed {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO witness_heads(log, sequence, hash) VALUES(?,?,?)
-ON CONFLICT(log) DO UPDATE SET sequence=excluded.sequence, hash=excluded.hash`, log, head.Sequence, head.Hash); err != nil {
-			return Checkpoint{}, err
+	if changedCount > 0 {
+		for log, h := range changedLogs {
+			if _, err = tx.ExecContext(txCtx, `INSERT INTO witness_heads(log, sequence, hash) VALUES(?,?,?)
+ON CONFLICT(log) DO UPDATE SET sequence=excluded.sequence, hash=excluded.hash`, log, h.Sequence, h.Hash); err != nil {
+				failAll(err, outcomes)
+				return
+			}
 		}
-		if err = tx.QueryRowContext(ctx, `UPDATE witness_counter SET value=value+1 WHERE id=1 RETURNING value, restored_ms`).Scan(&counter, &restored); err != nil {
-			return Checkpoint{}, err
+		if err = tx.QueryRowContext(txCtx, `UPDATE witness_counter SET value=value+? WHERE id=1 RETURNING value, restored_ms`, changedCount).Scan(&counter, &restored); err != nil {
+			failAll(err, outcomes)
+			return
 		}
-	} else if err = tx.QueryRowContext(ctx, `SELECT value, restored_ms FROM witness_counter WHERE id=1`).Scan(&counter, &restored); err != nil {
-		return Checkpoint{}, err
+	} else if err = tx.QueryRowContext(txCtx, `SELECT value, restored_ms FROM witness_counter WHERE id=1`).Scan(&counter, &restored); err != nil {
+		failAll(err, outcomes)
+		return
 	}
-	cp, err := w.sign(head, w.now(), restored)
-	if err != nil {
-		return Checkpoint{}, err
-	}
+
+	at := w.now()
 	if err = tx.Commit(); err != nil {
-		return Checkpoint{}, err
+		failAll(err, outcomes)
+		return
 	}
+
+	w.dbState = markerState{counter: max(w.dbState.counter, counter), restoredMS: max(w.dbState.restoredMS, restored)}
+	for log, h := range staged {
+		w.putHeadLocked(log, h)
+	}
+	for log := range changedLogs {
+		delete(w.cpCache, log)
+	}
+
 	// The head is answered only once the marker holds it, on a retry too: a restore can then
 	// never start on a database older than a head a device was given.
-	if err := w.markTo(markerState{counter: counter, restoredMS: restored}); err != nil {
-		return Checkpoint{}, err
+	if err := w.markTo(w.dbState); err != nil {
+		failAll(err, outcomes)
+		return
 	}
-	return cp, nil
+
+	for i, req := range active {
+		if outcomes[i].err != nil {
+			req.done <- outcomes[i]
+			continue
+		}
+		outcomes[i].restoredMS = restored
+		outcomes[i].at = at
+		req.done <- outcomes[i]
+	}
 }
 
 func (w *Witness) Handler() http.Handler {

@@ -326,3 +326,289 @@ func copyDatabase(t *testing.T, db *sql.DB, to string) {
 		t.Fatal(err)
 	}
 }
+
+// Concurrent Advance calls across distinct logs share group-commit flushes while isolating
+// per-caller conflicts and maintaining the rollback marker counter strictly >= every answered head.
+func TestWitnessConcurrentAdvanceGroupCommit(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	db, backup, marker := filepath.Join(state, "witness.db"), filepath.Join(state, "backup.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// Seed a shared log that two callers will race on inside the same concurrent wave.
+	sharedGenesis := Link{Sequence: 1, Record: Digest([]byte("shared-genesis"))}
+	sharedLog := sharedGenesis.Hash()
+	sharedR1, err := SignReceipt(publisher, sharedLog, sharedGenesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Advance(ctx, sharedLog, []Receipt{sharedR1}); err != nil {
+		t.Fatal(err)
+	}
+	copyDatabase(t, w.db, backup)
+
+	const distinctLogs = 32
+	type job struct {
+		log     string
+		receipt Receipt
+	}
+	jobs := make([]job, distinctLogs)
+	for i := range distinctLogs {
+		l := Link{Sequence: 1, Record: Digest([]byte{byte(i), byte(i >> 8), 'g'})}
+		r, err := SignReceipt(publisher, l.Hash(), l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs[i] = job{log: l.Hash(), receipt: r}
+	}
+	raceA, err := SignReceipt(publisher, sharedLog, Link{Sequence: 2, Previous: sharedLog, Record: Digest([]byte("race-a"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceB, err := SignReceipt(publisher, sharedLog, Link{Sequence: 2, Previous: sharedLog, Record: Digest([]byte("race-b"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	distinctErrs := make([]error, distinctLogs)
+	distinctCPs := make([]Checkpoint, distinctLogs)
+	for i := range distinctLogs {
+		wg.Go(func() {
+			<-start
+			distinctCPs[i], distinctErrs[i] = w.Advance(ctx, jobs[i].log, []Receipt{jobs[i].receipt})
+		})
+	}
+	raceErrs := make(chan error, 2)
+	for _, r := range []Receipt{raceA, raceB} {
+		wg.Go(func() {
+			<-start
+			_, err := w.Advance(ctx, sharedLog, []Receipt{sharedR1, r})
+			raceErrs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(raceErrs)
+
+	now := time.Now()
+	for i := range distinctLogs {
+		if distinctErrs[i] != nil {
+			t.Fatalf("distinct log %d failed: %v", i, distinctErrs[i])
+		}
+		want := Head{Log: jobs[i].log, Sequence: 1, Hash: jobs[i].log}
+		if err := VerifyCheckpoint(signing.Public(), distinctCPs[i], want, now); err != nil {
+			t.Fatalf("distinct log %d checkpoint invalid: %v", i, err)
+		}
+	}
+	var raceOK, raceConflict int
+	for err := range raceErrs {
+		switch {
+		case err == nil:
+			raceOK++
+		case errors.Is(err, ErrConflict):
+			raceConflict++
+		default:
+			t.Fatalf("unexpected race error: %v", err)
+		}
+	}
+	if raceOK != 1 || raceConflict != 1 {
+		t.Fatalf("shared log race: ok=%d conflict=%d, want 1 and 1", raceOK, raceConflict)
+	}
+
+	// Marker must reflect all 1 (seed) + 32 (distinct) + 1 (race winner) = 34 head changes.
+	m, err := readMarker(marker)
+	if err != nil || m.counter != 1+distinctLogs+1 {
+		t.Fatalf("marker = %+v, err=%v; want counter %d", m, err, 1+distinctLogs+1)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backup, db); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := OpenWitness(ctx, db, marker, signing, publisher.Public()); !errors.Is(err, ErrRolledBack) {
+		if old != nil {
+			old.Close()
+		}
+		t.Fatalf("opened rolled-back backup after group commit: %v", err)
+	}
+}
+
+func TestWitnessCurrentCacheInvalidatesOnAdvanceAndExpiry(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	now := time.UnixMilli(time.Now().UnixMilli())
+	w.now = func() time.Time { return now }
+
+	l1 := Link{Sequence: 1, Record: Digest([]byte("one"))}
+	log := l1.Hash()
+	r1, err := SignReceipt(publisher, log, l1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Advance(ctx, log, []Receipt{r1}); err != nil {
+		t.Fatal(err)
+	}
+
+	cp1, err := w.Current(ctx, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Within the same millisecond, Current coalesces and reuses the signed checkpoint.
+	cp2, err := w.Current(ctx, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp2.IssuedMS != cp1.IssuedMS || string(cp2.Signature) != string(cp1.Signature) {
+		t.Fatalf("expected coalesced checkpoint in same millisecond, got %d vs %d", cp2.IssuedMS, cp1.IssuedMS)
+	}
+
+	// Advancing even 1 millisecond re-signs at the newer timestamp (preserving restore-fence freshness).
+	now = now.Add(time.Millisecond)
+	cp3, err := w.Current(ctx, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp3.IssuedMS != now.UnixMilli() {
+		t.Fatalf("millisecond advance did not refresh: got %d, want %d", cp3.IssuedMS, now.UnixMilli())
+	}
+
+	// Advance invalidates the cache immediately even within the same millisecond.
+	l2 := Link{Sequence: 2, Previous: log, Record: Digest([]byte("two"))}
+	r2, err := SignReceipt(publisher, log, l2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Advance(ctx, log, []Receipt{r2}); err != nil {
+		t.Fatal(err)
+	}
+	cp4, err := w.Current(ctx, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp4.Head.Sequence != 2 || cp4.Head.Hash != l2.Hash() {
+		t.Fatalf("Current returned stale cached head after Advance: %+v", cp4.Head)
+	}
+}
+
+func BenchmarkWitnessAdvanceConcurrent(b *testing.B) {
+	ctx := b.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		b.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := b.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		b.Fatal(err)
+	}
+	db, marker := filepath.Join(b.TempDir(), "bench.db"), filepath.Join(dir, "marker")
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+
+	// Pre-sign receipts outside the timed loop so the benchmark measures witness throughput.
+	const poolSize = 256
+	logs := make([]string, poolSize)
+	receipts := make([]Receipt, poolSize)
+	for i := range poolSize {
+		l := Link{Sequence: 1, Record: Digest([]byte{byte(i), byte(i >> 8), 'b'})}
+		r, err := SignReceipt(publisher, l.Hash(), l)
+		if err != nil {
+			b.Fatal(err)
+		}
+		logs[i], receipts[i] = l.Hash(), r
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			idx := i % poolSize
+			i++
+			if _, err := w.Advance(ctx, logs[idx], []Receipt{receipts[idx]}); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkWitnessCurrentCached(b *testing.B) {
+	ctx := b.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		b.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := b.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		b.Fatal(err)
+	}
+	db, marker := filepath.Join(b.TempDir(), "bench.db"), filepath.Join(dir, "marker")
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+
+	l := Link{Sequence: 1, Record: Digest([]byte("cached"))}
+	r, err := SignReceipt(publisher, l.Hash(), l)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := w.Advance(ctx, l.Hash(), []Receipt{r}); err != nil {
+		b.Fatal(err)
+	}
+	fixed := time.UnixMilli(time.Now().UnixMilli())
+	w.now = func() time.Time { return fixed }
+	if _, err := w.Current(ctx, l.Hash()); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := w.Current(ctx, l.Hash()); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

@@ -14,6 +14,12 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   the database's counter. `OpenWitness` refuses a database
   behind the marker, without a marker or without the counter; only `RestoreWitness` accepts
   one, and `InitializeWitness` refuses an existing marker.
+- `Witness` verifies receipts and signs checkpoints outside `w.mu`, group-commits up to 64
+  concurrent `Advance` calls in one SQLite transaction and rollback-marker sync (isolating
+  per-caller conflicts and bumping `witness_counter` by the batch's committed head changes),
+  and serves `Current` on `RLock` from an in-memory head map with same-millisecond checkpoint
+  coalescing invalidated immediately on `Advance` (so millisecond-freshness checks after a
+  restore reset never see a stale timestamp).
 - `RestoreWitness` validates the marker before touching the database in one transaction, never
   lowers the marker (`max(counter, marker) + 1` to both) and stamps `restored_ms` when heads
   may have been lost, keeping the highest `restored_ms` in the marker too so a second restore
