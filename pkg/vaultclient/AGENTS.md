@@ -61,6 +61,14 @@ and the WebAssembly adapter.
   manager at a verified membership head, with `From` equal to the computed head, within the
   epoch caps. `CheckRestartNotice` is a reader's check of a feed restart against its notice
   (issued and bound; freshness was the acceptance check).
+- `cancelled.go` (§4.4 cancelled list): `SettleIntent` settles a stored `WriteIntent` (ID: 12
+  hex digits of Unix-ms time, then 80 random bits) against a feed `CheckFeed` accepted and the
+  cancel answer: the feed holding H publishes; `cancelled` or `expired` without H adds H and
+  every entry record to the device's `Cancelled` list (kept with the pins for the vault's
+  lifetime, never pruned); a full list (`MaxCancelled`, 256) keeps the intent
+  (`ErrTooManyCancelled`, reseed). `FeedCheck.Cancelled` makes `CheckFeed` refuse a feed holding
+  a listed head or any listed entry record at any position (`ErrFeedCancelledSaved`); a damaged
+  list (`DecodeCancelled`) closes the vault (`ErrCancelledDamaged`).
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
   (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two

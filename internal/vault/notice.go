@@ -30,10 +30,12 @@ type RestoreNotice struct {
 	// RestoreID is unique per notice: 128 random bits as 32 lowercase hex digits.
 	RestoreID  string `json:"restore_id"`
 	Deployment string `json:"deployment"`
-	Vault      string `json:"vault"`
-	From       Head   `json:"from"`
-	Lost       Head   `json:"lost"`
-	Epoch      int64  `json:"epoch"`
+	// Org is the vault's organization: vault IDs are unique only within one.
+	Org   string `json:"org"`
+	Vault string `json:"vault"`
+	From  Head   `json:"from"`
+	Lost  Head   `json:"lost"`
+	Epoch int64  `json:"epoch"`
 	// Checkpoint is the feed witness checkpoint Lost was read from.
 	Checkpoint Checkpoint `json:"checkpoint"`
 	ExpiresMS  int64      `json:"expires_ms"`
@@ -82,7 +84,7 @@ func validRestoreID(s string) bool {
 // MaxNoticeLifetime of it.
 func (n RestoreNotice) Valid() bool {
 	issued := n.Checkpoint.IssuedMS
-	return validRestoreID(n.RestoreID) && ValidDeployment(n.Deployment) && ID(n.Vault) && validLoss(n.From, n.Lost, n.Epoch) &&
+	return validRestoreID(n.RestoreID) && ValidDeployment(n.Deployment) && ID(n.Org) && ID(n.Vault) && validLoss(n.From, n.Lost, n.Epoch) &&
 		n.Epoch < MaxFeedEpochs && n.Checkpoint.Head == n.Lost && issued > 0 &&
 		n.ExpiresMS > issued && n.ExpiresMS <= issued+MaxNoticeLifetime.Milliseconds()
 }
@@ -105,19 +107,20 @@ func (n RestoreNotice) VerifyIssued(trust NoticeTrust, witness *hybridsig.Public
 
 // VerifyFresh checks the notice against a fresh feed witness checkpoint (VerifyCheckpoint's
 // age limit, against now): it names exactly Lost, carries the same RestoredMS as the embedded
-// checkpoint, was issued no earlier than it, and before the notice expires.
+// checkpoint, was issued no earlier than it and before the notice expires, and now is before
+// the notice expires too (a checkpoint stays fresh for minutes after it was issued).
 func (n RestoreNotice) VerifyFresh(fresh Checkpoint, witness *hybridsig.PublicKey, now time.Time) error {
 	if VerifyCheckpoint(witness, fresh, n.Lost, now) != nil || fresh.RestoredMS != n.Checkpoint.RestoredMS ||
-		fresh.IssuedMS < n.Checkpoint.IssuedMS || fresh.IssuedMS >= n.ExpiresMS {
+		fresh.IssuedMS < n.Checkpoint.IssuedMS || fresh.IssuedMS >= n.ExpiresMS || now.UnixMilli() >= n.ExpiresMS {
 		return ErrInvalid
 	}
 	return nil
 }
 
-// Binds reports whether r is the restart n backs: the same vault, From, Lost and Epoch, and
+// Binds reports whether r is the restart n backs: the same org, vault, From, Lost and Epoch, and
 // r.Notice is n's digest.
 func (n RestoreNotice) Binds(r FeedRestart) bool {
-	return r.Vault == n.Vault && r.File == n.Vault && r.From == n.From && r.Lost == n.Lost &&
+	return r.Org == n.Org && r.Vault == n.Vault && r.File == n.Vault && r.From == n.From && r.Lost == n.Lost &&
 		r.Epoch == n.Epoch && r.Notice == n.Digest()
 }
 
