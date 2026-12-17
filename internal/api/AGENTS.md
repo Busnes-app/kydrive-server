@@ -168,7 +168,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   restart reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each
   minute, oldest first, stopping at the first failure, whose row stays and counts the attempt;
   a backlog older than 15 minutes logs `[VAULT] ALERT` each pass, with or without a URL. The
-  outbound report is only `vault`, `restart_link`, `notice` and `time_ms`. Without a URL it
+  outbound report is only `org_tag`, `vault`, `restart_link`, `notice` and `time_ms`: `org_tag`
+  (`RestartReportOrgTag`) is HMAC-SHA256 of the org ID under `Config.RestartReportOrgKey`,
+  truncated to 128 bits, so vaults with the same ID in different orgs stay apart without an
+  org ID leaving KyDrive (`TestVaultRestartReportOrgTag`). Without a URL it
   warns at start and keeps reports queued (`TestVaultRestartReportDelivery`,
   `TestVaultRestartReportQueuedWithoutURL`).
 - `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions

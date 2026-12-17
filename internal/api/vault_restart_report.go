@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -90,9 +93,11 @@ func (s *Server) deliverRestartReports(ctx context.Context) error {
 }
 
 func (s *Server) sendRestartReport(ctx context.Context, r drive.VaultRestartReport) error {
-	// The spec's four fields only: the org stays an outbox key.
+	// The spec's four fields and org_tag: vault IDs are unique only within an org, so the tag
+	// groups an org's reports without revealing its ID; the org stays an outbox key.
 	body, _ := json.Marshal(map[string]any{"kind": "kydrive.vault.feed_restart", "report": map[string]any{
-		"vault": r.Vault, "restart_link": r.Link, "notice": r.Notice, "time_ms": r.TimeMS}})
+		"org_tag": RestartReportOrgTag(s.config.RestartReportOrgKey(), r.Org), "vault": r.Vault,
+		"restart_link": r.Link, "notice": r.Notice, "time_ms": r.TimeMS}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.config.Vault.RestartReportURL, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -110,4 +115,12 @@ func (s *Server) sendRestartReport(ctx context.Context, r drive.VaultRestartRepo
 		return fmt.Errorf("event log answered %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// RestartReportOrgTag is a report's org tag: HMAC-SHA256 of the org ID under the deployment's
+// report key, truncated to 128 bits, as 32 lowercase hex digits.
+func RestartReportOrgTag(key []byte, org string) string {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(org))
+	return hex.EncodeToString(m.Sum(nil)[:16])
 }

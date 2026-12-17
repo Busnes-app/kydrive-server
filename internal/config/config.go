@@ -2,7 +2,9 @@ package config
 
 import (
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -72,6 +74,9 @@ type VaultConfig struct {
 	// (KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE) is its bearer token. Empty keeps reports queued.
 	RestartReportURL   string
 	RestartReportToken string
+	// RestartReportKey (KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE, at least 32 bytes) keys the
+	// report's org tag. Unset, RestartReportOrgKey derives it from the deployment key.
+	RestartReportKey []byte
 }
 
 // NoticeTrust is the restore notice trust from this configuration.
@@ -1021,8 +1026,18 @@ func loadRestoreTrust(cfg *Config, development bool) error {
 			}
 			cfg.Vault.RestartReportToken = strings.TrimSpace(string(token))
 		}
-	} else if getEnv("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE", "") != "" {
-		return errors.New("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE requires KYDRIVE_VAULT_RESTART_REPORT_URL")
+		if file := getEnv("KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE", ""); file != "" {
+			key, err := applysetup.Secret(file)
+			if err != nil {
+				return fmt.Errorf("KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE: %w", err)
+			}
+			if key = strings.TrimSpace(key); len(key) < 32 {
+				return errors.New("KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE must hold at least 32 bytes")
+			}
+			cfg.Vault.RestartReportKey = []byte(key)
+		}
+	} else if getEnv("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE", "") != "" || getEnv("KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE", "") != "" {
+		return errors.New("KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE and KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE require KYDRIVE_VAULT_RESTART_REPORT_URL")
 	}
 	return nil
 }
@@ -1033,4 +1048,22 @@ func loopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// restartReportOrgContext names the derivation of the org-tag key from the deployment key.
+const restartReportOrgContext = "kydrive:vault-restart-report:org-tag:v1"
+
+// RestartReportOrgKey is the key of a restart report's org tag: the configured
+// KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE, or else HKDF-SHA256 of the deployment key under its own
+// context, so every replica of a deployment tags an org the same way and no other use of the
+// deployment key shares it.
+func (c *Config) RestartReportOrgKey() []byte {
+	if len(c.Vault.RestartReportKey) > 0 {
+		return c.Vault.RestartReportKey
+	}
+	key, err := hkdf.Key(sha256.New, c.Security.EncryptionKey, nil, restartReportOrgContext, 32)
+	if err != nil {
+		return nil
+	}
+	return key
 }

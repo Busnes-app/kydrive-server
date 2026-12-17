@@ -9,7 +9,8 @@ Interface and behaviour changes, newest first.
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
   noticed restart only when its stored notice matches exactly (`vault.VerifyRestoreNotice`).
   `GET /api/vaults/{id}/notices` serves notices to members. Restart reports go to the fleet
-  monitor's event log at least once, as an advisory trail (startup warns without its URL). New `kydrive-server vault
+  monitor's event log at least once, as an advisory trail (startup warns without its URL), with
+  a keyed org tag instead of the org ID (`KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE`, optional). New `kydrive-server vault
   restore-notices list|sign|load` operator command; new settings `KYDRIVE_VAULT_DEPLOYMENT`,
   `KYDRIVE_VAULT_RESTORE_KEYS`, `KYDRIVE_VAULT_RESTART_REPORT_URL` and
   `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` (`docs/VAULT-INTEGRATION.md`).

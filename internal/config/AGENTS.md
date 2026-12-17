@@ -44,7 +44,10 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   witness keys) are set together and need the vault keys: the restore notice trust
   (`VaultConfig.NoticeTrust`). `KYDRIVE_VAULT_RESTART_REPORT_URL` (https; loopback HTTP in
   development) and its optional `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` (read through
-  `applysetup.Secret`) name the fleet monitor's event log. The log is advisory: an install without
+  `applysetup.Secret`) name the fleet monitor's event log. `KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE` (at least 32
+  bytes, needs the URL) keys the report's org tag; unset, `RestartReportOrgKey` derives it with
+  HKDF-SHA256 from the deployment key under `kydrive:vault-restart-report:org-tag:v1`
+  (`TestVaultRestartReportOrgKey`). The log is advisory: an install without
   the URL starts, multi-tenant included (`TestHostedVaultStartsWithoutRestartReportURL` in
   `gate_kye2e_test.go`). Replica checks
   fingerprint each only when set, the report URL but not its token (`TestVaultRestoreTrust`).

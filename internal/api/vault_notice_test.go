@@ -306,7 +306,8 @@ func TestVaultRestartReportDelivery(t *testing.T) {
 	}
 	report, _ := first[0]["report"].(map[string]any)
 	after, _ := s.feedHead(s.ed)
-	if len(report) != 4 || report["vault"] != s.head0() || report["notice"] != vault.NoNotice || report["restart_link"] != after.Hash || report["time_ms"] == nil {
+	if len(report) != 5 || report["org_tag"] != api.RestartReportOrgTag(s.cfg.RestartReportOrgKey(), drive.DefaultOrg) || report["vault"] != s.head0() ||
+		report["notice"] != vault.NoNotice || report["restart_link"] != after.Hash || report["time_ms"] == nil {
 		t.Fatalf("report %+v (restart link %s)", report, after.Hash)
 	}
 	if n, _, err := s.st.Drive().VaultRestartReportBacklog(t.Context()); err != nil || n != 0 {
@@ -406,4 +407,60 @@ func TestVaultNoticeBoundToOrg(t *testing.T) {
 	own := s.notice(nil)
 	s.load(own)
 	s.post(s.restart(s.lost.Head, 1, own.Digest()), s.fresh(), 204)
+}
+
+// Vault IDs are unique only within an org: two orgs' restarts of vaults with the same ID reach
+// the event log with different org tags, and neither carries an org ID.
+func TestVaultRestartReportOrgTag(t *testing.T) {
+	t.Parallel()
+	s := newNoticeScene(t)
+	var mu sync.Mutex
+	var got []map[string]any
+	events := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		got = append(got, body["report"].(map[string]any))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(events.Close)
+	s.cfg.Vault.RestartReportURL = events.URL
+	s.post(s.restart(s.lost.Head, 1, vault.NoNotice), s.fresh(), 204)
+	db := testdb.Open(t, s.cfg.Database)
+	otherOrg := uuid.NewString()
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, []any{otherOrg}},
+		{`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'h')`, []any{otherOrg, s.head0(), vault.Digest([]byte("other"))}},
+		{`INSERT INTO drive_vault_restart_reports(org_id,vault_id,epoch,link,notice,time_ms) VALUES(?,?,1,?,?,1)`, []any{otherOrg, s.head0(), vault.Digest([]byte("other restart")), vault.NoNotice}},
+	} {
+		if _, err := db.ExecContext(t.Context(), q.sql, q.args...); err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+	}
+	if err := api.DeliverRestartReportsForTest(s.srv, t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0]["vault"] != got[1]["vault"] {
+		t.Fatalf("reports %+v", got)
+	}
+	tags := map[any]bool{got[0]["org_tag"]: true, got[1]["org_tag"]: true}
+	key := s.cfg.RestartReportOrgKey()
+	if len(tags) != 2 || !tags[api.RestartReportOrgTag(key, drive.DefaultOrg)] || !tags[api.RestartReportOrgTag(key, otherOrg)] {
+		t.Fatalf("org tags %v", tags)
+	}
+	for _, r := range got {
+		tag, _ := r["org_tag"].(string)
+		if len(tag) != 32 || strings.Contains(tag, otherOrg) || strings.Contains(tag, drive.DefaultOrg) {
+			t.Fatalf("org tag %q", tag)
+		}
+		if _, ok := r["org"]; ok {
+			t.Fatal("a report carries the org ID")
+		}
+	}
 }

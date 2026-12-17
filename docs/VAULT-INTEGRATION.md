@@ -38,7 +38,11 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `vault-witness -generate-key -key-file <file>`; it is separate from the witness key. Without
   them a manager can only discard newer changes. `KYDRIVE_VAULT_RESTART_REPORT_URL` (https)
   and `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` send each restart to the fleet monitor's event
-  log, an advisory trail: restarts are accepted without it, reports wait in KyDrive and are
+  log as `{org_tag, vault, restart_link, notice, time_ms}`. `org_tag` is a keyed hash of the org
+  (HMAC-SHA256, 128 bits), stable per deployment, so the log can group an org's reports and tell
+  vaults with the same ID apart without learning org IDs; its key comes from
+  `KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE` or is derived from the deployment key. The log is an
+  advisory trail: restarts are accepted without it, reports wait in KyDrive and are
   retried, and reports a restore lost while the restart stayed are sent again. Set it on hosted
   installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. After a restore, `kydrive-server vault restore-notices list -out
   drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the

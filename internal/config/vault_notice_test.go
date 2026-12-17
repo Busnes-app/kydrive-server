@@ -68,3 +68,43 @@ func TestVaultRestoreTrust(t *testing.T) {
 		t.Fatalf("report target: %+v %v", cfg.Vault, err)
 	}
 }
+
+// The org-tag key: a configured file of at least 32 bytes, or else a key derived from the
+// deployment key under its own context, stable and distinct from the deployment key.
+func TestVaultRestartReportOrgKey(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	vaultKeys(t)
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	derived := cfg.RestartReportOrgKey()
+	if len(derived) != 32 || string(derived) == string(cfg.Security.EncryptionKey) || string(derived) != string(cfg.RestartReportOrgKey()) {
+		t.Fatalf("derived key %x", derived)
+	}
+	other := *cfg
+	other.Security.EncryptionKey = append([]byte{cfg.Security.EncryptionKey[0] ^ 0xff}, cfg.Security.EncryptionKey[1:]...)
+	if string(other.RestartReportOrgKey()) == string(derived) {
+		t.Fatal("the derived key ignores the deployment key")
+	}
+	short, long := filepath.Join(t.TempDir(), "short"), filepath.Join(t.TempDir(), "long")
+	if err := os.WriteFile(short, []byte("too short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(long, []byte(strings.Repeat("k", 40)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE", long)
+	if _, err := config.LoadFromEnv(); err == nil {
+		t.Fatal("a report key without a report URL accepted")
+	}
+	t.Setenv("KYDRIVE_VAULT_RESTART_REPORT_URL", "https://events.example.test/v1")
+	if cfg, err = config.LoadFromEnv(); err != nil || string(cfg.RestartReportOrgKey()) != strings.Repeat("k", 40) {
+		t.Fatalf("configured key: %v", err)
+	}
+	t.Setenv("KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE", short)
+	if _, err := config.LoadFromEnv(); err == nil {
+		t.Fatal("a short report key accepted")
+	}
+}
