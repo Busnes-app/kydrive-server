@@ -282,6 +282,7 @@ var noChange = map[string]string{
 	"OrgPurgeStatus":          "reads only",
 	"MemberErasureStatus":     "reads only",
 	"HideErasureBlobs":        "hides erased members' blobs and dates the erasure; no item changes",
+	"RecordOrphanSweep":       "records a sweep mark and dates erasures; no item changes",
 	"ApplyOrgs":               "the org registry is not items",
 	"ApproveLink":             "device credential bookkeeping",
 	"ApprovePhone":            "device credential bookkeeping",

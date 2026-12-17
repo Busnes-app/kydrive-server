@@ -30,6 +30,11 @@ var partSize int64 = 64 << 20
 // partDone runs after each uploaded part (tests only).
 var partDone = func(int32) {}
 
+// PublishLimit bounds one S3 Publish, hedged and multipart uploads included: past it the
+// upload is cancelled, so no write of that draft can land later. Erasure dating relies on it
+// (drive.WriteFence).
+var PublishLimit = 30 * time.Minute
+
 // S3Config names a bucket on an S3-compatible service. The secret is never logged or put in an
 // error.
 type S3Config struct {
@@ -133,6 +138,9 @@ type s3Draft struct {
 
 func (w *s3Draft) Publish(name string) (err error) {
 	defer w.Discard()
+	ctx, cancel := context.WithTimeout(w.ctx, PublishLimit)
+	defer cancel()
+	w.ctx = ctx
 	key, err := w.st.key(name)
 	if err != nil {
 		return err

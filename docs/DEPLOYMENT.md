@@ -205,12 +205,18 @@ These copies affect the provider bill, not logical tenant quota. Check actual no
 bytes against the estimate during cell qualification.
 
 An org purge hides every current object under the org prefix with plain deletes, which leave
-delete markers. KyDrive never deletes an object version or a marker, so its key needs
+delete markers. The server never deletes an object version or a marker, so it needs
 `s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
-hosted policy. It does not need `s3:GetBucketVersioning` either: the deposit checks versioning
-with a probe object. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+hosted policy (`bulk-restore` still removes markers; RESTORE.md). The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
 the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
 Member erasure and file purges also use plain deletes.
+
+A member erasure is dated only once nothing written for that member can still land. Every
+blob write must finish within 2 hours of its request's start (`MaxWriteAge`; an older upload
+gets 408 and must be sent again). An S3 publish is cut off after 30 minutes. The erasure's
+recorded blobs are confirmed hidden only after that window, plus five minutes, has passed.
+The date then waits for the first successful orphan sweep (hourly, with a one-hour grace) that
+covers the window, so it appears about four hours after the erasure.
 
 A storage failure does not hold back the purge. The org's rows and key go, and the org is
 marked purged without a storage estimate. Later passes retry the objects. Platform staff read

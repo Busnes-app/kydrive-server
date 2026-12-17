@@ -120,6 +120,8 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		message = "Invalid drive input"
 	case errors.Is(err, drive.ErrEncrypted):
 		status, message = 409, "This workspace is end-to-end encrypted"
+	case errors.Is(err, drive.ErrWriteTooLate):
+		status, message = 408, "The upload took too long; send it again"
 	case errors.Is(err, drive.ErrConflict):
 		status = 409
 		message = err.Error()
@@ -518,7 +520,7 @@ func (s *Server) writeBlob(ctx context.Context, workspace string, r io.Reader, l
 func (s *Server) writeBlobWithKeys(ctx context.Context, k drive.Keys, r io.Reader, limit int64) (drive.Version, objects.Store, error) {
 	if s.bucket == nil {
 		st := s.blobRoot()
-		v, err := drive.WriteBlob(st, k, r, limit)
+		v, err := drive.WriteBlobContext(ctx, st, k, r, limit)
 		return v, st, err
 	}
 	st, err := s.orgStore(ctx, k.OrgID(), "blobs")

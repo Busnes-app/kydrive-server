@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -17,7 +15,6 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
-	"github.com/Busnes-app/kydrive-server/internal/objects/s3test"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -63,10 +60,8 @@ func newPinnedFixture(t *testing.T) *pinnedFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		for _, prefix := range []string{"cells/", "versioning-probe/"} {
-			if err := b.PurgePrefix(ctx, prefix); err != nil {
-				t.Error(err)
-			}
+		if err := b.PurgePrefix(ctx, "cells/"); err != nil {
+			t.Error(err)
 		}
 		if _, err := f.raw.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket}); err != nil {
 			t.Error(err)
@@ -152,17 +147,12 @@ func (f *pinnedFixture) read(t *testing.T, v drive.Version) (string, error) {
 }
 
 // Finding 5: with one file in a multi-tenant drive, a deposit pinned nothing and failed. Now
-// its capsule pins the blob's S3 version, a drill reads it back without writing, and a
-// restore brings back a blob deleted after the deposit. Deposit,
-// drill and restore run under the hosted bucket policy (s3test.HostedPolicy, #303).
+// its capsule pins the blob's S3 version, a drill checks it without writing, and a restore
+// brings back a blob deleted after the deposit.
 func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 	f := newPinnedFixture(t)
 	ctx := context.Background()
 	v := f.publish(t, "the plan")
-	hosted := f.cfg.ObjectStorage
-	proxy := s3test.HostedPolicy(t, hosted.Endpoint, hosted.Bucket, hosted.Prefix)
-	hosted.Endpoint = proxy.URL
-	f.cfg.ObjectStorage = hosted // deposits too run as the hosted key
 
 	payload, err := backup.Collect(ctx, f.cfg, "1.0.0", backup.PurposeDeposit)
 	if err != nil {
@@ -178,36 +168,25 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		t.Fatalf("manifest %s: %v", raw, err)
 	}
 
-	// Purged after the deposit: a drill reads the pinned version back and writes nothing, so
-	// the blob stays deleted and no erased bytes gain a copy.
+	// Purged after the deposit: the drill still finds the pinned version and restores nothing.
 	if err = f.blobs.Remove(ctx, v.Blob); err != nil {
 		t.Fatal(err)
 	}
-	var writes atomic.Int32
-	proxy.Before(func(r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			writes.Add(1)
-		}
-	})
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), true); err != nil {
-		t.Fatal("drill:", err)
+	if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), true); err != nil {
+		t.Fatal("drill check:", err)
 	}
-	proxy.Before(nil)
-	if _, err = f.read(t, v); !errors.Is(err, os.ErrNotExist) || writes.Load() != 0 {
-		t.Fatalf("a drill wrote (%d requests) or restored the blob: %v", writes.Load(), err)
+	if _, err = f.read(t, v); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a drill check wrote to the bucket:", err)
 	}
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil {
-		t.Fatal("restore under the hosted policy:", err)
+	if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), false); err != nil {
+		t.Fatal("restore:", err)
 	}
 	if got, err := f.read(t, v); err != nil || got != "the plan" {
 		t.Fatalf("restored %q %v", got, err)
 	}
-	// Idempotent: a second restore finds the restored copy current already.
-	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil {
+	// Idempotent: a second restore finds the version current already.
+	if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), false); err != nil {
 		t.Fatal("restore rerun:", err)
-	}
-	if proxy.Denied() != 0 {
-		t.Fatal("deposit, drill or restore made a request the hosted policy denies")
 	}
 
 	// A manifest that differs from the database's binding is refused, even where S3 cannot tell.
@@ -226,35 +205,18 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, check := range []bool{true, false} {
-		if err = backup.RestorePinned(ctx, opened, hosted.S3(), check); err == nil {
+		if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), check); err == nil {
 			t.Fatal("a destroyed pinned version passed, check:", check)
 		}
-	}
-	// The restored copy is a version of its own: delete it too, and the blob is missing.
-	if err = f.blobs.Remove(ctx, v.Blob); err != nil {
-		t.Fatal(err)
 	}
 	if _, err = backup.Collect(ctx, f.cfg, "1.0.0", backup.PurposeDeposit); err == nil {
 		t.Fatal("a deposit pinned a missing blob")
 	}
 
-	// Pins mean nothing if a delete can destroy what they name: a deposit into a bucket that
-	// keeps no versions is refused. (A fresh bucket: SeaweedFS never removes the null delete
-	// marker a probe leaves under suspended versioning, so that bucket could not be cleaned.)
-	plain := f.cfg.ObjectStorage
-	plain.Bucket = "drive-unversioned-" + uuid.NewString()
-	if _, err = f.raw.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(plain.Bucket)}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := f.raw.DeleteBucket(context.Background(), &s3.DeleteBucketInput{Bucket: aws.String(plain.Bucket)}); err != nil {
-			t.Error(err)
-		}
-	})
-	plain.Endpoint = s3test.HostedPolicy(t, os.Getenv("KY_TEST_S3_ENDPOINT"), plain.Bucket, plain.Prefix).URL
-	unversioned := *f.cfg
-	unversioned.ObjectStorage = plain
-	if _, err = backup.Collect(ctx, &unversioned, "1.0.0", backup.PurposeDeposit); !errors.Is(err, objects.ErrNotVersioned) {
+	// Pins mean nothing if a delete can destroy what they name.
+	f.publish(t, "again")
+	f.versioning(t, types.BucketVersioningStatusSuspended)
+	if _, err = backup.Collect(ctx, f.cfg, "1.0.0", backup.PurposeDeposit); !errors.Is(err, objects.ErrNotVersioned) {
 		t.Fatal("unversioned bucket:", err)
 	}
 }

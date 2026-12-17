@@ -2,7 +2,6 @@ package backup
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
@@ -129,10 +127,9 @@ func readManifest(openedDir string) (BulkManifest, error) {
 	return m, err
 }
 
-// RestorePinned makes every blob a verified capsule pins current again in the bucket, by
-// copying each pinned version over its name. With check (a drill) it writes nothing: it
-// confirms each pinned version is there at its size and reads the smallest one back whole.
-// Blobs are not decrypted here.
+// RestorePinned makes every blob a verified capsule pins current again in the bucket. With
+// check it only confirms each pinned version is there at its size, and changes nothing: a
+// drill must never write to the live bucket. Blobs are not decrypted here.
 func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, check bool) error {
 	m, err := readManifest(openedDir)
 	if err != nil {
@@ -177,11 +174,5 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 			return err
 		}
 	}
-	if !check {
-		return nil
-	}
-	// The drill proves one blob, the smallest, restorable without writing: it reads the whole
-	// pinned version back (Bucket.ReadPin). Only bulk-restore writes to the bucket.
-	smallest := slices.MinFunc(m.Files, func(a, b BulkFile) int { return cmp.Compare(a.Size, b.Size) })
-	return bucket.ReadPin(ctx, prefixes[smallest.Org], pinOf(smallest))
+	return nil
 }

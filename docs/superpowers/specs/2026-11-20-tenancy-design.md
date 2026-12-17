@@ -852,8 +852,10 @@ current object under the org prefix with plain deletes (delete markers). The hos
 may not delete versions, so the bucket lifecycle erases the hidden versions after 35 days.
 `drive_orgs.storage_erasure_due` records that date (Unix seconds) when the objects are hidden,
 and `drive_erasures.storage_erasure_due` records it for a member erasure. The erasure's
-blobs are recorded (`drive_erasure_blobs`) and removed on every pass until each is confirmed
-no longer current. Only then is the erasure dated. A storage failure
+blobs are recorded (`drive_erasure_blobs`) and removed on every pass. Each is confirmed no
+longer current only after the write fence: no blob write may finish more than 2 hours plus the
+30-minute S3 publish limit after its request began. The erasure is dated once every blob is
+confirmed and an orphan sweep has covered the fence. A storage failure
 never holds back steps 5 and 6: the column stays NULL, and later passes retry the objects.
 Platform staff read both through `GET /api/drive/erasure-status`.
 

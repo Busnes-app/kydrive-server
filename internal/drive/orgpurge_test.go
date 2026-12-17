@@ -397,8 +397,10 @@ func (refusingStore) Remove(context.Context, ...string) error {
 }
 
 // A member erasure has no storage date until each of its blobs is removed and confirmed no
-// longer current: not at commit, not after a failed removal, and not while a late write keeps
-// a blob current. Then a pass dates it, and later passes change nothing. With KY_TEST_S3_*
+// longer current after the write fence, and an orphan sweep has covered the fence: not at
+// commit, not before the fence (a write can follow the read-back), not after a failed removal,
+// not while a late write keeps a blob current. Then it is dated, and later passes change
+// nothing. With KY_TEST_S3_*
 // set it also runs on a versioned bucket behind the hosted policy, where the late write
 // re-creates a blob right after its delete.
 func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
@@ -434,18 +436,45 @@ func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
 			if due() != nil || len(blobs) == 0 {
 				t.Fatalf("at commit: due %v, %d blobs recorded", due(), pending())
 			}
-			if err := o.d.HideErasureBlobs(o.ctx, refusingStore{b.st}); err == nil || due() != nil {
-				t.Fatal("dated after a failed removal:", err)
+			erased := clock
+			fence := erased.Add(drive.WriteFence())
+			// Before the write fence a pass hides the blobs but confirms none, even though each
+			// is gone: a request from before the erasure may still write one, right after a
+			// read-back would have found it missing. After the fence no such write can land.
+			clock = erased.Add(time.Hour)
+			noErr(t, "hide before the fence", o.d.HideErasureBlobs(o.ctx, b.st))
+			for _, blob := range blobs {
+				if _, err := b.st.Open(o.ctx, blob); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("blob %s not hidden before the fence: %v", blob, err)
+				}
+			}
+			if due() != nil || pending() != len(blobs) {
+				t.Fatalf("before the fence: due %v, %d of %d blobs left", due(), pending(), len(blobs))
+			}
+			// After the fence: a failed removal, or a blob still current, keeps the records.
+			clock = fence
+			if err := o.d.HideErasureBlobs(o.ctx, refusingStore{b.st}); err == nil || due() != nil || pending() != len(blobs) {
+				t.Fatal("a failed removal ended the records:", err)
 			}
 			b.late(true)
 			if err := o.d.HideErasureBlobs(o.ctx, b.st); err == nil || !strings.Contains(err.Error(), "still current") || due() != nil {
 				t.Fatal("dated while a late write kept a blob current:", err)
 			}
 			b.late(false)
-			clock = clock.Add(time.Hour)
+			// Every name confirmed: still no date until an orphan sweep covers the fence, for a
+			// blob an in-flight upload published under a name nobody recorded.
 			noErr(t, "hide", o.d.HideErasureBlobs(o.ctx, b.st))
-			if want := clock.Add(35 * 24 * time.Hour); due() == nil || !due().Equal(want) || pending() != 0 {
-				t.Fatalf("after the hide: due %v, want %s; %d blobs left", due(), want, pending())
+			if due() != nil || pending() != 0 {
+				t.Fatalf("after the hide: due %v, %d blobs left", due(), pending())
+			}
+			noErr(t, "sweep short of the fence", o.d.RecordOrphanSweep(o.ctx, fence, time.Hour))
+			if due() != nil {
+				t.Fatal("dated by a sweep that does not cover the fence")
+			}
+			clock = fence.Add(90 * time.Minute)
+			noErr(t, "covering sweep", o.d.RecordOrphanSweep(o.ctx, fence.Add(time.Hour), time.Hour))
+			if want := clock.Add(35 * 24 * time.Hour); due() == nil || !due().Equal(want) {
+				t.Fatalf("after a covering sweep: due %v, want %s", due(), want)
 			}
 			for _, blob := range blobs {
 				if _, err := b.st.Open(o.ctx, blob); !errors.Is(err, fs.ErrNotExist) {
@@ -455,6 +484,7 @@ func TestErasureStorageDateWaitsForTheHide(t *testing.T) {
 			first := *due()
 			clock = clock.Add(time.Hour)
 			noErr(t, "again", o.d.HideErasureBlobs(o.ctx, b.st))
+			noErr(t, "sweep again", o.d.RecordOrphanSweep(o.ctx, clock, time.Hour))
 			if !due().Equal(first) {
 				t.Fatal("a later pass moved the date")
 			}
@@ -486,4 +516,22 @@ func (s lateStore) Remove(ctx context.Context, names ...string) error {
 		}
 	}
 	return nil
+}
+
+// The write fence: a blob write in a request older than MaxWriteAge is refused before any
+// object is published, so no request from before an erasure can write after WriteFence.
+func TestBlobWriteRefusedForAStaleRequest(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	stale := drive.WithRequestStart(context.Background(), time.Now().Add(-drive.MaxWriteAge-time.Minute))
+	if _, err := drive.WriteBlobContext(stale, objects.Dir(root), drive.Deployment(testKey), strings.NewReader("late"), 1024); !errors.Is(err, drive.ErrWriteTooLate) {
+		t.Fatal("a stale request wrote a blob:", err)
+	}
+	if left, _ := os.ReadDir(root); len(left) != 0 {
+		t.Fatalf("a refused write left %d files", len(left))
+	}
+	fresh := drive.WithRequestStart(context.Background(), time.Now())
+	if _, err := drive.WriteBlobContext(fresh, objects.Dir(root), drive.Deployment(testKey), strings.NewReader("now"), 1024); err != nil {
+		t.Fatal("a fresh request was refused:", err)
+	}
 }

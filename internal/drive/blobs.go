@@ -16,6 +16,28 @@ import (
 	"github.com/google/uuid"
 )
 
+// MaxWriteAge is how long after its request began a blob may still be published. A request
+// older than that (an upload streaming for hours) gets ErrWriteTooLate instead, so every blob a
+// request writes lands within MaxWriteAge plus objects.PublishLimit of its start. Every
+// multi-tenant blob write runs in a request (api.Server.ServeHTTP stamps its start).
+const MaxWriteAge = 2 * time.Hour
+
+// WriteFence is how long after a moment every blob a request that began before it could write
+// has landed: MaxWriteAge, objects.PublishLimit, and five minutes for a write the service was
+// still committing when its client gave up.
+func WriteFence() time.Duration { return MaxWriteAge + objects.PublishLimit + 5*time.Minute }
+
+// ErrWriteTooLate refuses a blob write whose request began more than MaxWriteAge ago.
+var ErrWriteTooLate = errors.New("drive: the request is too old to write a blob; retry it")
+
+type requestStartKey struct{}
+
+// WithRequestStart records when the request ctx serves began; blob writes in it are fenced
+// by MaxWriteAge.
+func WithRequestStart(ctx context.Context, start time.Time) context.Context {
+	return context.WithValue(ctx, requestStartKey{}, start)
+}
+
 // WriteBlob seals r under k, bound to a new blob ID, into a draft in st and publishes it only
 // after a durable flush. Digest and Size describe the plaintext.
 func WriteBlob(st objects.Store, k Keys, r io.Reader, limit int64) (Version, error) {
@@ -59,6 +81,9 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	}
 	if err := ctx.Err(); err != nil {
 		return v, err
+	}
+	if start, ok := ctx.Value(requestStartKey{}).(time.Time); ok && time.Since(start) > MaxWriteAge {
+		return v, ErrWriteTooLate
 	}
 	if err = w.Publish(name); err != nil {
 		return v, err

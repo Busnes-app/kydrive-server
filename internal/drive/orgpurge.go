@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -152,45 +153,84 @@ func (s *Store) purgeOrgObjects(ctx context.Context, org string) (int64, error) 
 }
 
 // HideErasureBlobs removes, from st, every blob a member erasure left
-// (drive_erasure_blobs), within the erasure's org. It then checks that no current object
-// remains under that name, and only then forgets it. An erasure whose blobs are all
-// confirmed hidden gets its storage date: now plus the bucket lifecycle (SetOrgPurger's
-// retention). A blob that fails either step stays recorded, so the next pass (every org
-// poll) retries it; the date is never set while any of them might still be current.
+// (drive_erasure_blobs), within the erasure's org, on every pass. Once WriteFence has passed
+// since the erasure (no request that could write the member's data can still publish), it also
+// confirms that no current object remains under each name, and only then forgets the name. A
+// blob that fails stays recorded for the next pass.
+//
+// An erasure is dated (now plus the bucket lifecycle) only when every name is forgotten and an
+// orphan sweep has covered every blob written before the fence ended (RecordOrphanSweep): an
+// upload in flight at the erasure may have published a blob under a new name that its failed
+// commit could not remove.
 func (s *Store) HideErasureBlobs(ctx context.Context, st objects.Store) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT x.subject,e.org_id,x.blob FROM drive_erasure_blobs x JOIN drive_erasures e ON e.subject=x.subject ORDER BY x.subject,x.blob`)
+	now := s.now()
+	rows, err := s.db.QueryContext(ctx, `SELECT x.subject,e.org_id,x.blob,COALESCE(e.erased_at,0) FROM drive_erasure_blobs x JOIN drive_erasures e ON e.subject=x.subject ORDER BY x.subject,x.blob`)
 	if err != nil {
 		return err
 	}
-	var todo [][3]string
+	type pending struct {
+		subject, org, blob string
+		erased             int64
+	}
+	var todo []pending
 	for rows.Next() {
-		var r [3]string
-		if err := rows.Scan(&r[0], &r[1], &r[2]); err != nil {
+		var p pending
+		if err := rows.Scan(&p.subject, &p.org, &p.blob, &p.erased); err != nil {
 			rows.Close()
 			return err
 		}
-		todo = append(todo, r)
+		todo = append(todo, p)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	var errs []error
-	for _, r := range todo {
+	for _, p := range todo {
 		if ctx.Err() != nil {
 			return errors.Join(append(errs, ctx.Err())...)
 		}
-		if err := hidden(ctx, objects.Scope(st, r[1]), r[2]); err != nil {
-			errs = append(errs, fmt.Errorf("erasure blob %s: %w", r[2], err))
+		org := objects.Scope(st, p.org)
+		if now.Before(time.UnixMilli(p.erased).Add(WriteFence())) {
+			if err := org.Remove(ctx, p.blob); err != nil { // hide early; confirm after the fence
+				errs = append(errs, fmt.Errorf("erasure blob %s: %w", p.blob, err))
+			}
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_erasure_blobs WHERE subject=? AND blob=?`, r[0], r[2]); err != nil {
+		if err := hidden(ctx, org, p.blob); err != nil {
+			errs = append(errs, fmt.Errorf("erasure blob %s: %w", p.blob, err))
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_erasure_blobs WHERE subject=? AND blob=?`, p.subject, p.blob); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE storage_erasure_due IS NULL AND erased_at IS NOT NULL
-AND NOT EXISTS(SELECT 1 FROM drive_erasure_blobs x WHERE x.subject=drive_erasures.subject)`, s.now().Add(s.retention).Unix())
-	return errors.Join(append(errs, err)...)
+	return errors.Join(append(errs, s.dateErasures(ctx))...)
+}
+
+// orphanSweepSetting is the instant (Unix ms) before which every unreferenced blob is hidden.
+const orphanSweepSetting = "blob_orphans_hidden_before"
+
+// RecordOrphanSweep records a successful orphan sweep of every org's blobs that started at
+// started with grace: every unreferenced blob written before started-grace is now hidden. It
+// dates the erasures that sweep completes.
+func (s *Store) RecordOrphanSweep(ctx context.Context, started time.Time, grace time.Duration) error {
+	before := strconv.FormatInt(started.Add(-grace).UnixMilli(), 10)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, orphanSweepSetting, before, now()); err != nil {
+		return err
+	}
+	return s.dateErasures(ctx)
+}
+
+// dateErasures dates each erasure with no blob left to confirm whose write fence an orphan
+// sweep has covered.
+func (s *Store) dateErasures(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE storage_erasure_due IS NULL AND erased_at IS NOT NULL
+AND erased_at+?<=COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key=?),0)
+AND NOT EXISTS(SELECT 1 FROM drive_erasure_blobs x WHERE x.subject=drive_erasures.subject)`,
+		s.now().Add(s.retention).Unix(), WriteFence().Milliseconds(), orphanSweepSetting)
+	return err
 }
 
 // hidden removes name from st and confirms no current object remains under it.
