@@ -81,14 +81,18 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 	}}
 }
 
-// purgeOrgObjects hides every object of a purged org under delete markers. The app key may not
-// delete versions on hosted (ky-kubernetes docs/HOSTED-BACKUPS.md): the bucket lifecycle
-// removes them within objects.NoncurrentRetention, and the org key, destroyed in the same
-// purge, makes them unreadable.
-func (s *Server) purgeOrgObjects(ctx context.Context, org string) error {
+// purgeOrgObjects hides every object of a purged org under delete markers, then reports
+// whether a fresh listing finds none current. The app key may not delete versions on hosted
+// (ky-kubernetes docs/HOSTED-BACKUPS.md): the bucket lifecycle removes them within
+// objects.NoncurrentRetention, and the org key, destroyed in the same purge, makes them
+// unreadable.
+func (s *Server) purgeOrgObjects(ctx context.Context, org string) (bool, error) {
 	prefix, err := s.orgPrefix(ctx, org)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return s.bucket.HidePrefix(ctx, prefix)
+	if err := s.bucket.HidePrefix(ctx, prefix); err != nil {
+		return false, err
+	}
+	return s.bucket.PrefixEmpty(ctx, prefix)
 }

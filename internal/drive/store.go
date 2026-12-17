@@ -32,7 +32,7 @@ type Store struct {
 	names     names // the deployment key's: single-tenant names
 	tenancy   Tenancy
 	orgKeys   orgKeys
-	orgPurger func(context.Context, string) error
+	orgPurger func(context.Context, string) (bool, error)
 	retention time.Duration // how long hidden objects stay in storage (SetOrgPurger)
 	admission Admission
 	meter     VaultMeter

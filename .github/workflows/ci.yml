@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        image: mirror.gcr.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
         env:
           POSTGRES_PASSWORD: ci
         ports: ["5432:5432"]
@@ -74,7 +74,7 @@ jobs:
       - name: start S3-compatible server
         run: |
           docker run -d --name s3 -p 127.0.0.1:8333:8333 -v "$PWD/.github/ci/seaweedfs-s3.json:/etc/s3.json:ro" \
-            chrislusf/seaweedfs:4.52@sha256:57877e32bb90073b37dc109b438ba66e84fd5ed9ced5f5c04f56444ef243ce59 \
+            mirror.gcr.io/chrislusf/seaweedfs:4.52@sha256:57877e32bb90073b37dc109b438ba66e84fd5ed9ced5f5c04f56444ef243ce59 \
             server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/s3.json
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && exit 0; sleep 1; done
           docker logs s3; exit 1
@@ -201,6 +201,18 @@ jobs:
           if-no-files-found: ignore
       - run: python -m unittest discover -s deploy -p '*_test.py'
       - run: scripts/smoke-test.sh .browser/server
+      # Docker Hub refuses GitHub-hosted runners intermittently, so dockerd pulls its
+      # images (docker build FROM lines, docker run, Compose) through Google's mirror,
+      # which falls back to Docker Hub. dockerd reloads registry-mirrors on SIGHUP, so
+      # running service containers stay up.
+      - name: Pull Docker Hub images through mirror.gcr.io
+        run: |
+          f=/etc/docker/daemon.json
+          sudo sh -c "[ -s $f ] && cat $f || echo '{}'" | jq '."registry-mirrors" = ["https://mirror.gcr.io"]' > "$RUNNER_TEMP/daemon.json"
+          sudo install -m 0644 "$RUNNER_TEMP/daemon.json" "$f"
+          sudo kill -HUP "$(pidof dockerd)"
+          for _ in $(seq 10); do docker info --format '{{.RegistryConfig.Mirrors}}' | grep -qF mirror.gcr.io && exit 0; sleep 1; done
+          echo "dockerd did not load the registry mirror" >&2; exit 1
       - run: docker build --platform linux/amd64 --build-arg SOURCE_REVISION="$GITHUB_SHA" -t kydrive-server:ci .
       - name: Image is a release build
         run: scripts/check-release-image.sh kydrive-server:ci

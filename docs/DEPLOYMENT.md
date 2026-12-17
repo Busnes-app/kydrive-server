@@ -212,15 +212,19 @@ hosted policy; `bulk-restore` writes only fresh names (RESTORE.md). The deposit 
 the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
 Member erasure and file purges also use plain deletes.
 
-A member erasure is dated only once nothing written for that member can still land. Every
-blob write must finish within 2 hours of its request's start (`MaxWriteAge`; an older upload
-gets 408 and must be sent again). An S3 publish is cut off after 30 minutes. The erasure's
+An org purge or a member erasure is dated only once nothing written for it can still land. On
+a multi-tenant deployment every blob write must start publishing within 2 hours of its
+request's start (`MaxWriteAge`; an older upload gets 408 and must be sent again), and its S3
+publish must end 30 minutes after that at the latest. Single-tenant installs have no such
+limit. An S3 publish's own deadline is 30 minutes plus the object's size at 4 MiB/s. A purged
+org's prefix is hidden again on every pass, and dated only by a hide that begins after that
+window, plus five minutes, and finds no current object. The erasure's
 recorded blobs are confirmed hidden only after that window, plus five minutes, has passed.
 The date then waits for the first successful orphan sweep (hourly, with a one-hour grace) that
 covers the window, so it appears about four hours after the erasure.
 
 A storage failure does not hold back the purge. The org's rows and key go, and the org is
-marked purged without a storage estimate. Later passes retry the objects. Platform staff read
+marked purged without a storage estimate. Later passes hide the objects again. Platform staff read
 `GET /api/drive/erasure-status?org=<id>` or `?subject=<KyIdentity subject>`. The response is
 `{"done": bool, "storage_erasure_due_at": RFC 3339}`, and the date is absent until the objects
 are hidden. It is a lifecycle estimate, not a deletion receipt. Provider-managed backups need

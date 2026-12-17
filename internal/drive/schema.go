@@ -202,10 +202,11 @@ UPDATE drive_devices SET revoked_at=unixepoch(),wipe=0 WHERE platform='vault-bro
 
 // storageErasureSchema is drive schema 53: when a purged org's (drive_orgs) or an erased
 // member's (drive_erasures) objects leave storage, as Unix seconds, NULL until they are
-// hidden; when a member erasure committed (Unix milliseconds); and the blobs an erasure
-// still has to hide (HideErasureBlobs).
+// confirmed hidden; when an org purge and a member erasure committed (Unix milliseconds, the
+// start of their write fence); and the blobs an erasure still has to hide (HideErasureBlobs).
 const storageErasureSchema = `
 ALTER TABLE drive_orgs ADD COLUMN storage_erasure_due BIGINT;
+ALTER TABLE drive_orgs ADD COLUMN purged_at BIGINT;
 ALTER TABLE drive_erasures ADD COLUMN storage_erasure_due BIGINT;
 ALTER TABLE drive_erasures ADD COLUMN erased_at BIGINT;
 CREATE TABLE drive_erasure_blobs(subject TEXT NOT NULL,blob TEXT NOT NULL,PRIMARY KEY(subject,blob));

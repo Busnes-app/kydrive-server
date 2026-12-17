@@ -152,6 +152,9 @@ func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if empty, err := hosted.PrefixEmpty(ctx, prefix); err != nil || empty {
+		t.Fatal("PrefixEmpty before hiding:", empty, err)
+	}
 	if err := hosted.PurgePrefix(ctx, prefix); err == nil || proxy.Denied() == 0 {
 		t.Fatal("the proxy let a version delete through:", err)
 	}
@@ -165,6 +168,9 @@ func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
 	var current int
 	if err := root.list(ctx, root.app+prefix, false, func(string, time.Time) error { current++; return nil }); err != nil || current != 0 {
 		t.Fatal("objects still current after hiding:", current, err)
+	}
+	if empty, err := hosted.PrefixEmpty(ctx, prefix); err != nil || !empty {
+		t.Fatal("PrefixEmpty after hiding:", empty, err)
 	}
 	if v, m := root.versionsForTest(t, prefix); v != 3 || m != 3 {
 		t.Fatalf("want 3 versions behind 3 markers for the lifecycle, have %d and %d", v, m)
