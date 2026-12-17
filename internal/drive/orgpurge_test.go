@@ -1,7 +1,9 @@
 package drive_test
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -317,5 +319,68 @@ func TestFailingOrgPurgeDoesNotBlockTheNext(t *testing.T) {
 	}
 	if o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-b'`) != 1 || o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-a'`) != 0 {
 		t.Fatal("org-b waited behind org-a's failure")
+	}
+}
+
+// Object storage never holds an org purge back: when removing the org's objects fails (as
+// version deletes do under the hosted bucket policy), the rows, the users and the org key go
+// and the org is purged, with no storage estimate claimed. A later pass removes the objects
+// and records when the bucket lifecycle takes them out of storage.
+func TestOrgPurgeCompletesWhenObjectStorageFails(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	clock := time.Unix(1_800_000_000, 0)
+	o.d.SetClock(func() time.Time { return clock })
+	var calls atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	o.d.SetOrgPurger(func(_ context.Context, org string) error {
+		if org != "org-b" {
+			t.Errorf("purged objects of %s", org)
+		}
+		calls.Add(1)
+		if fail.Load() {
+			return errors.New("s3 hide: AccessDenied")
+		}
+		return nil
+	}, 35*24*time.Hour)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted',home_region='e2e-1' WHERE id='org-b'`)
+	if _, err := o.d.OrgPurgeStatus(o.ctx, "org-a"); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatal("status of an org not deleted:", err)
+	}
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || st.Done || st.StorageDue != nil {
+		t.Fatalf("before the purge: %+v %v", st, err)
+	}
+
+	_, err := o.d.PurgeOrgs(o.ctx)
+	if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("the storage failure was not reported: %v", err)
+	}
+	if left := o.orgLeft(t, "org-b"); len(left) > 0 {
+		t.Fatalf("org-b left %v", left)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_org_keys WHERE org_id='org-b'`) != 0 ||
+		o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND purged=1 AND storage_erasure_due IS NULL`) != 1 ||
+		o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='platform.org_purged'`) != 1 {
+		t.Fatal("a storage failure held back the key, the purge or its event")
+	}
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || !st.Done || st.StorageDue != nil {
+		t.Fatalf("status claims storage it has not removed: %+v %v", st, err)
+	}
+
+	fail.Store(false)
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal("retry:", err)
+	}
+	want := clock.Add(35 * 24 * time.Hour)
+	if st, err := o.d.OrgPurgeStatus(o.ctx, "org-b"); err != nil || !st.Done || st.StorageDue == nil || !st.StorageDue.Equal(want) {
+		t.Fatalf("after the objects were hidden: %+v %v, want due %s", st, err, want)
+	}
+	n := calls.Load()
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil || calls.Load() != n {
+		t.Fatalf("a finished org was purged again: %v, %d calls", err, calls.Load()-n)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='platform.org_purged'`) != 1 {
+		t.Fatal("the retry purged rows again")
 	}
 }

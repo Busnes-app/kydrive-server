@@ -72,20 +72,9 @@ var errNoSuite = errors.New("KySignOn is not configured")
 
 // purgeLifecycle purges the orgs recorded deleted and carries out recorded erasures, then
 // removes the blobs they left. It runs after every org poll, failed ones included, since both
-// act on what the registry already holds.
+// act on what the registry already holds. PurgeOrgs retries a purged org's object cleanup.
 func (s *Server) purgeLifecycle(ctx context.Context) {
 	d := s.store.Drive()
-	if s.bucket != nil {
-		orgs, err := d.StorageOrgs(ctx, true)
-		if err != nil {
-			log.Printf("org object cleanup: %v", err)
-		}
-		for _, org := range orgs {
-			if err := s.purgeOrgObjects(ctx, org); err != nil {
-				log.Printf("org %s object cleanup: %v", org, err)
-			}
-		}
-	}
 	for _, p := range []struct {
 		what  string
 		purge func(context.Context) ([]drive.OrgBlob, error)

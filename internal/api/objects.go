@@ -18,7 +18,7 @@ func (s *Server) openObjects() {
 	}
 	s.bucket, s.storageErr = objects.NewBucket(s.config.ObjectStorage.S3(), filepath.Join(s.config.Database.DataDir, "object-spool"))
 	if s.storageErr == nil {
-		s.store.Drive().SetOrgPurger(s.purgeOrgObjects)
+		s.store.Drive().SetOrgPurger(s.purgeOrgObjects, objects.NoncurrentRetention)
 	}
 }
 func (s *Server) StorageConfigurationError() error { return s.storageErr }
@@ -41,7 +41,7 @@ func (s *Server) hostedStore(kind string) objects.Store {
 		return s.orgStore(context.Background(), org, kind)
 	}
 	return objects.ScopedStore{Select: selectOrg, All: func(ctx context.Context) ([]objects.Store, error) {
-		orgs, err := s.store.Drive().StorageOrgs(ctx, false)
+		orgs, err := s.store.Drive().StorageOrgs(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +65,7 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 		return s.bucket.Tree(prefix + kind + "/"), nil
 	}
 	return objects.ScopedTree{Select: selectOrg, All: func(ctx context.Context) ([]objects.Tree, error) {
-		orgs, err := s.store.Drive().StorageOrgs(ctx, false)
+		orgs, err := s.store.Drive().StorageOrgs(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -80,10 +80,15 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 		return trees, nil
 	}}
 }
+
+// purgeOrgObjects hides every object of a purged org under delete markers. The app key may not
+// delete versions on hosted (ky-kubernetes docs/HOSTED-BACKUPS.md): the bucket lifecycle
+// removes them within objects.NoncurrentRetention, and the org key, destroyed in the same
+// purge, makes them unreadable.
 func (s *Server) purgeOrgObjects(ctx context.Context, org string) error {
 	prefix, err := s.orgPrefix(ctx, org)
 	if err != nil {
 		return err
 	}
-	return s.bucket.PurgePrefix(ctx, prefix)
+	return s.bucket.HidePrefix(ctx, prefix)
 }

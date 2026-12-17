@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -99,15 +100,17 @@ func canonicalOrg(org string) bool {
 	return err == nil && id.String() == org
 }
 
-// StorageOrgs includes tombstones so failed cleanup remains retryable after key destruction.
-func (s *Store) StorageOrgs(ctx context.Context, deleted bool) ([]string, error) {
-	where := " WHERE home_region<>'' AND (" + cellServing("drive_orgs") + ")"
-	if deleted {
-		where += " AND status='deleted' AND seeded=0"
-	}
-	return column(ctx, s.db, `SELECT id FROM drive_orgs`+where+` ORDER BY id`)
+// StorageOrgs is every org with storage in a served cell. It includes tombstones, so sweeps
+// still remove what a purged org's cleanup missed.
+func (s *Store) StorageOrgs(ctx context.Context) ([]string, error) {
+	return column(ctx, s.db, `SELECT id FROM drive_orgs WHERE home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
 }
-func (s *Store) SetOrgPurger(p func(context.Context, string) error) { s.orgPurger = p }
+
+// SetOrgPurger sets how an org purge removes the org's objects from object storage, and how
+// long what it removes stays in storage after (the bucket's noncurrent-version lifecycle).
+func (s *Store) SetOrgPurger(p func(context.Context, string) error, retention time.Duration) {
+	s.orgPurger, s.retention = p, retention
+}
 
 func searchOrgTriggers(d dialect) string {
 	var out string

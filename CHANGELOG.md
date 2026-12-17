@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted org purge completes under the hosted bucket policy (#303).**
+  - The hosted app key may not delete object versions. An org purge now hides the org's objects with delete markers, and the bucket's 35-day lifecycle erases them.
+  - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.
+  - New `GET /api/drive/erasure-status?org=` or `?subject=` (platform staff) reports `done` and `storage_erasure_due_at`, a lifecycle estimate.
+  - `bulk-restore` now restores a blob by copying its pinned version over the name, instead of removing delete markers.
+  - The restore drill now restores one blob to a scratch name, instead of only checking pins.
+  - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree
   statements, version manifests) is now a witnessed hash chain: devices forward KyDrive's feed

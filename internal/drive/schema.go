@@ -161,6 +161,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	deviceLogoutIndexSchema,
 	// The witnessed feed log (vault_feed.go); fillVaultFeedLinks fills existing rows.
 	vaultFeedLinkSchema(sqlite),
+	// When a purged org's and an erased member's objects leave storage (orgpurge.go).
+	storageErasureSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
@@ -196,6 +198,13 @@ CREATE INDEX drive_devices_session ON drive_devices(session_hash) WHERE revoked_
 UPDATE drive_service_tokens SET expires=unixepoch()+7776000 WHERE revoked=false AND (expires<=0 OR expires>unixepoch()+7776000);
 DELETE FROM drive_device_codes WHERE platform='vault-browser' AND session_hash='';
 UPDATE drive_devices SET revoked_at=unixepoch(),wipe=0 WHERE platform='vault-browser' AND revoked_at=0 AND session_hash='';
+`
+
+// storageErasureSchema is drive schema 53: when a purged org's (drive_orgs) or an erased
+// member's (drive_erasures) objects leave storage, as Unix seconds; NULL while not yet known.
+const storageErasureSchema = `
+ALTER TABLE drive_orgs ADD COLUMN storage_erasure_due BIGINT;
+ALTER TABLE drive_erasures ADD COLUMN storage_erasure_due BIGINT;
 `
 
 // erasuresSchema is drive schema 29: KyIdentity's erased subjects (Delete everything),

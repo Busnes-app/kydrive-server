@@ -33,6 +33,7 @@ type Store struct {
 	tenancy   Tenancy
 	orgKeys   orgKeys
 	orgPurger func(context.Context, string) error
+	retention time.Duration // how long hidden objects stay in storage (SetOrgPurger)
 	admission Admission
 	meter     VaultMeter
 	now       func() time.Time

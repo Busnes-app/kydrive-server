@@ -459,10 +459,48 @@ func ValidateS3(cfg S3Config) error {
 	return nil
 }
 
-// PurgePrefix erases every accessible version and delete marker under an org prefix, inside
-// the app prefix.
+// NoncurrentRetention is how long the hosted bucket keeps an object version after a delete
+// marker hides it: ky-kubernetes cell/backup/lifecycle.xml expires noncurrent versions after
+// 35 days. It is the latest a hidden object's bytes leave storage, not a deletion receipt.
+const NoncurrentRetention = 35 * 24 * time.Hour
+
+// HidePrefix deletes every current object under an org prefix, inside the app prefix, with
+// plain deletes: each leaves a delete marker, and only the bucket lifecycle removes the
+// versions it hides (NoncurrentRetention). The hosted app key may write markers but never
+// delete a version, so this is how the server erases an org's objects.
+func (b *Bucket) HidePrefix(ctx context.Context, prefix string) error {
+	if prefix == "" || !strings.HasSuffix(prefix, "/") {
+		return fs.ErrInvalid
+	}
+	prefix = b.app + prefix
+	pages := s3.NewListObjectsV2Paginator(b.c, &s3.ListObjectsV2Input{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix)})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return wrap("list", prefix, err)
+		}
+		if len(page.Contents) == 0 {
+			continue
+		}
+		hide := make([]types.ObjectIdentifier, 0, len(page.Contents))
+		for _, o := range page.Contents {
+			hide = append(hide, types.ObjectIdentifier{Key: o.Key}) // no VersionId: a marker
+		}
+		result, err := b.c.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(b.bucket), Delete: &types.Delete{Objects: hide, Quiet: aws.Bool(true)}})
+		if err != nil {
+			return wrap("hide", prefix, err)
+		}
+		if len(result.Errors) > 0 {
+			return fmt.Errorf("s3 hide %s: %s", prefix, aws.ToString(result.Errors[0].Code))
+		}
+	}
+	return nil
+}
+
+// PurgePrefix erases every version and delete marker under a prefix, inside the app prefix.
+// It needs s3:DeleteObjectVersion, which the hosted app key is denied, so the server never
+// calls it: it is for test cleanup and for a key that holds version rights.
 // Start each page from the beginning: deleting versions can invalidate a provider's cursor.
-// Provider-managed backup copies and incomplete multipart uploads follow provider policy.
 func (b *Bucket) PurgePrefix(ctx context.Context, prefix string) error {
 	if prefix == "" || !strings.HasSuffix(prefix, "/") {
 		return fs.ErrInvalid

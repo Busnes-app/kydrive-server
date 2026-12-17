@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -81,33 +83,99 @@ func (b *Bucket) CheckPin(ctx context.Context, prefix string, p Pin) error {
 	return nil
 }
 
-// RestorePin makes the pinned version current again by removing the delete markers above it.
-// It refuses when the version is gone or another version was written under the name, and
-// then removes nothing.
+// restoredFrom is the user metadata a restored copy carries: the version it copies.
+const restoredFrom = "kydrive-restored-from"
+
+// copyLimit is the largest object one CopyObject may copy (S3's limit is 5 GiB); a larger one
+// is copied in parts.
+var copyLimit int64 = 5 << 30
+
+// RestorePin makes the pinned version current again by copying it over the name: a new
+// version with the pinned bytes, recording the pinned version in its metadata. A copy needs
+// only GetObjectVersion and PutObject; the hosted app key may not remove a delete marker,
+// which is a version delete. A rerun finds the copy current and writes nothing. It refuses
+// when the pinned version is gone or another object holds the name, and then writes nothing.
 func (b *Bucket) RestorePin(ctx context.Context, prefix string, p Pin) error {
 	if err := b.CheckPin(ctx, prefix, p); err != nil {
 		return err
 	}
 	key, _ := b.pinKey(prefix, p)
-	out, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(b.bucket), Prefix: aws.String(key)})
+	h, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
+	switch err = wrap("restore pin", key, err); {
+	case err == nil:
+		if aws.ToString(h.VersionId) == p.Version || h.Metadata[restoredFrom] == p.Version {
+			return nil
+		}
+		return fmt.Errorf("s3 restore pin %s: %w", key, fs.ErrExist)
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	return b.copyVersion(ctx, key, p, key)
+}
+
+// DrillPin proves a restore of the pinned version works without touching the name it pins: it
+// copies the version, as RestorePin does, to scratch+p.Name, a name nothing uses, checks the
+// copy and hides it again. The copy's bytes stay until the bucket lifecycle expires them.
+func (b *Bucket) DrillPin(ctx context.Context, prefix, scratch string, p Pin) error {
+	key, err := b.pinKey(prefix, p)
+	if err != nil || scratch == "" || !strings.HasSuffix(scratch, "/") || scratch == prefix {
+		return fs.ErrInvalid
+	}
+	dst := b.app + scratch + p.Name
+	if err := b.copyVersion(ctx, key, p, dst); err != nil {
+		return err
+	}
+	h, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(dst)})
+	if err == nil && (aws.ToInt64(h.ContentLength) != p.Size || h.Metadata[restoredFrom] != p.Version) {
+		err = errors.New("copy differs from the pinned version")
+	}
+	_, hideErr := b.c.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(dst)})
+	return errors.Join(wrap("drill restore", dst, err), wrap("drill hide", dst, hideErr))
+}
+
+// copyVersion copies src's version p.Version to dst, in parts above copyLimit, aborting an
+// unfinished multipart copy on any failure.
+func (b *Bucket) copyVersion(ctx context.Context, src string, p Pin, dst string) (err error) {
+	source := copySource(b.bucket, src, p.Version)
+	meta := map[string]string{restoredFrom: p.Version}
+	if p.Size <= copyLimit {
+		_, err := b.c.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(dst), CopySource: aws.String(source),
+			Metadata: meta, MetadataDirective: types.MetadataDirectiveReplace})
+		return wrap("restore pin", dst, err)
+	}
+	up, err := b.c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(b.bucket), Key: aws.String(dst), Metadata: meta})
 	if err != nil {
-		return wrap("list versions", key, err)
+		return wrap("restore pin", dst, err)
 	}
-	if aws.ToBool(out.IsTruncated) {
-		return fmt.Errorf("s3 restore pin %s: too many versions", key)
-	}
-	for _, v := range out.Versions {
-		if aws.ToString(v.Key) == key && aws.ToString(v.VersionId) != p.Version {
-			return fmt.Errorf("s3 restore pin %s: %w", key, fs.ErrExist)
+	defer func() {
+		if err != nil {
+			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_, _ = b.c.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{Bucket: aws.String(b.bucket), Key: aws.String(dst), UploadId: up.UploadId})
 		}
-	}
-	for _, m := range out.DeleteMarkers {
-		if aws.ToString(m.Key) != key {
-			continue
+	}()
+	part := max(partSize, (p.Size+9999)/10000)
+	var parts []types.CompletedPart
+	for n, off := int32(1), int64(0); off < p.Size; n, off = n+1, off+part {
+		end := min(off+part, p.Size) - 1
+		out, err := b.c.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: aws.String(b.bucket), Key: aws.String(dst), UploadId: up.UploadId,
+			PartNumber: aws.Int32(n), CopySource: aws.String(source), CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end))})
+		if err != nil {
+			return wrap("restore pin", dst, err)
 		}
-		if _, err := b.c.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key), VersionId: m.VersionId}); err != nil {
-			return wrap("restore pin", key, err)
-		}
+		parts = append(parts, types.CompletedPart{ETag: out.CopyPartResult.ETag, PartNumber: aws.Int32(n)})
 	}
-	return nil
+	_, err = b.c.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(b.bucket), Key: aws.String(dst), UploadId: up.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+	return wrap("restore pin", dst, err)
+}
+
+// copySource is the x-amz-copy-source of one version: bucket and key, each path segment
+// escaped, and the version.
+func copySource(bucket, key, version string) string {
+	segments := strings.Split(bucket+"/"+key, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	return strings.Join(segments, "/") + "?versionId=" + url.QueryEscape(version)
 }

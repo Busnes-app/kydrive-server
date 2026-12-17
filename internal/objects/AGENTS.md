@@ -25,10 +25,21 @@ Owns the `Store`, `Draft`, `Object` and `Local` interfaces and the directory bac
   - `Open` GETs the first 4 MiB window (`readAhead`) with no HEAD; its reply gives the size and the ETag every later ranged GET is pinned to, so an object replaced meanwhile fails instead of mixing versions (`TestS3PinsTheVersionOpenRead`). Only an empty object (`InvalidRange`) is HEADed. The window before a jump is kept, so the sealed reader's final-chunk check does not refetch the start; a sequential stream holds one window.
   - A Tree's Sub is the key prefix `<prefix><name>/`; `List` dates a Sub by its newest object, and an empty Sub is not listed (S3 has no empty directories).
   - Errors name the operation, the key and the service's error code, never a request or the secret; NotFound and NoSuchKey are `fs.ErrNotExist` (`TestS3ErrorsNeverCarryTheSecret`).
-- `Bucket.PurgePrefix` erases all accessible object versions and delete markers, repeatedly listing the first page so deletion never invalidates its cursor. Org erasure requires version-list/delete permissions; provider backup copies and unfinished multipart uploads remain provider-policy responsibilities.
-- **Pins (`Bucket.Versioned`, `Pins`, `CheckPin`, `RestorePin`)** serve the multi-tenant backup. `Versioned` is nil only when bucket versioning is `Enabled`. `Pins` lists the current version of each object directly under a prefix; a deleted object has none. `CheckPin` HEADs one version and compares its size, writing nothing. `RestorePin` removes the delete markers above a pinned version, and removes nothing when the version is gone or another version holds the name.
+- **The hosted key never deletes a version.** The ky-kubernetes `cell/backup/policies/app.json` policy denies `s3:DeleteObjectVersion`, which covers removing a delete marker. Only the bucket lifecycle erases versions: noncurrent versions expire after `NoncurrentRetention` (35 days).
+  - Every server path deletes with plain deletes, which write markers.
+  - `Bucket.HidePrefix` (org purge) lists the current objects under a prefix and deletes them in batches, with no `VersionId`.
+  - `Bucket.PurgePrefix` erases every version and marker. The server never calls it; it is for test cleanup and keys with version rights.
+  - Tests that need the hosted policy put `s3test.DenyVersionDeletes` in front of the test S3 server. That proxy answers 403 to any version delete (`TestS3HidePrefixUnderHostedPolicy`).
+  - Unfinished multipart uploads are left to provider policy.
+- **Pins (`Bucket.Versioned`, `Pins`, `CheckPin`, `RestorePin`, `DrillPin`)** serve the multi-tenant backup.
+  - `Versioned` is nil only when bucket versioning is `Enabled`.
+  - `Pins` lists the current version of each object directly under a prefix; a deleted object has none.
+  - `CheckPin` HEADs one version and compares its size, writing nothing.
+  - `RestorePin` copies the pinned version over its name: `CopyObject` from `?versionId=`, or `UploadPartCopy` above `copyLimit` (5 GiB). The copy carries `kydrive-restored-from: <version>` metadata, so a rerun finds it and writes nothing.
+  - `RestorePin` refuses, writing nothing, when the version is gone or another object holds the name.
+  - `DrillPin` copies the same way to a scratch name, checks the copy and hides it again (`TestS3RestorePinUnderHostedPolicy`).
 - `ScopedStore`/`ScopedTree` select an org namespace through `Scope`/`ScopeTree`. Unscoped reads and writes fail closed; maintenance alone enumerates/removes all served namespaces by generated UUID. `Each`/`EachTree` visit each namespace in turn, so a sweep removes an object in the namespace it listed it in, never across every org (F12). `Tree.RemoveAll` removes nested objects recursively, including an org's staging sessions and derived caches.
-- Runtime keys are `<app>/cells/<home_region>/orgs/<org_id>/<kind>/<object>`; `Bucket` prepends `<app>/` (`S3Config.Prefix`, `KYDRIVE_S3_PREFIX`, default `kydrive`, `ValidAppPrefix`) in `Store`, `Tree` and `PurgePrefix`, so nothing addresses another app's keys in a shared bucket (`TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`); `internal/api/objects.go` resolves authoritative cells through the drive store. The private spool contains sealed drafts only.
+- Runtime keys are `<app>/cells/<home_region>/orgs/<org_id>/<kind>/<object>`; `Bucket` prepends `<app>/` (`S3Config.Prefix`, `KYDRIVE_S3_PREFIX`, default `kydrive`, `ValidAppPrefix`) in `Store`, `Tree`, `HidePrefix` and `PurgePrefix`, so nothing addresses another app's keys in a shared bucket (`TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`); `internal/api/objects.go` resolves authoritative cells through the drive store. The private spool contains sealed drafts only.
 - `Local` adds `Root()`, the directory itself. Only single-tenant maintenance jobs use it: legacy sealing, the KYB1 format upgrade (both rewrite a file in place), and Restic's single-tenant bulk backup, which reads files.
 
 ## Verification

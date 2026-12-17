@@ -87,8 +87,10 @@ var orgRows = []step{
 }
 
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
-// transaction, then every other row and purged=1 in one. The tombstone row stays, so the ID is
-// never reused. It returns the blobs left unreferenced.
+// transaction, then its objects from object storage, then every other row, the org key and
+// purged=1 in one. The tombstone row stays, so the ID is never reused. Object storage never
+// holds the rest back: a purged org whose objects were not removed is retried on every pass,
+// in a served cell, until they are. It returns the blobs left unreferenced.
 func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
@@ -108,7 +110,49 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
 		}
 	}
+	if s.orgPurger == nil || ctx.Err() != nil {
+		return blobs, errors.Join(errs...)
+	}
+	pending, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
+AND storage_erasure_due IS NULL AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
+	if err != nil {
+		return blobs, errors.Join(append(errs, err)...)
+	}
+	for _, org := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		if slices.Contains(orgs, org) {
+			continue // just tried by purgeOrg; the next pass retries it
+		}
+		if due, err := s.purgeOrgObjects(ctx, org); err != nil {
+			errs = append(errs, fmt.Errorf("org %s object storage: %w", org, err))
+		} else if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET storage_erasure_due=? WHERE id=? AND storage_erasure_due IS NULL`, due, org); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return blobs, errors.Join(errs...)
+}
+
+// purgeOrgObjects removes org's objects from object storage, and returns when (Unix seconds)
+// their bytes leave it: at once without object storage, else when the bucket lifecycle
+// expires what the removal hid.
+func (s *Store) purgeOrgObjects(ctx context.Context, org string) (int64, error) {
+	if s.orgPurger == nil {
+		return s.now().Unix(), nil
+	}
+	if err := s.orgPurger(ctx, org); err != nil {
+		return 0, err
+	}
+	return s.now().Add(s.retention).Unix(), nil
+}
+
+// storageDue is when (Unix seconds) objects a member erasure removes now leave storage.
+func (s *Store) storageDue() int64 {
+	if s.orgPurger == nil {
+		return s.now().Unix()
+	}
+	return s.now().Add(s.retention).Unix()
 }
 
 func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
@@ -134,10 +178,14 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 		}
 		blobs = append(blobs, b...)
 	}
-	if s.orgPurger != nil {
-		if err := s.orgPurger(ctx, org); err != nil {
-			return blobs, err
-		}
+	// A storage failure is reported, and retried by later passes, but never holds back the
+	// rows and the key: destroying the key makes every object left unreadable at once.
+	var due any // NULL: not yet removed from object storage
+	var storageErr error
+	if d, err := s.purgeOrgObjects(ctx, org); err != nil {
+		storageErr = fmt.Errorf("object storage: %w", err)
+	} else {
+		due = d
 	}
 	var vaultBlobs []string
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
@@ -169,16 +217,58 @@ SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_org_keys WHERE org_id=?`, org); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET purged=1,grant_ceiling=NULL,grant_expires=0,report_inflight=0 WHERE id=?`, org); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET purged=1,grant_ceiling=NULL,grant_expires=0,report_inflight=0,storage_erasure_due=? WHERE id=?`, due, org); err != nil {
 			return err
 		}
 		return platformEvent(ctx, tx, "platform.org_purged", fmt.Sprintf("org:%s workspaces=%d%s", org, len(workspaces), counts))
 	})
 	s.orgKeys.evict(org)
 	if err != nil {
-		return blobs, err
+		return blobs, errors.Join(err, storageErr)
 	}
-	return append(blobs, vaultBlobs...), nil
+	return append(blobs, vaultBlobs...), storageErr
+}
+
+// ErasureStatus is how far an org purge or a member erasure has gone. Done means its rows
+// are gone (for an org, its key too). StorageDue is when its objects leave object storage: an
+// estimate from the bucket lifecycle, not a deletion receipt; nil while not yet known.
+type ErasureStatus struct {
+	Done       bool
+	StorageDue *time.Time
+}
+
+func erasureStatus(done bool, due sql.NullInt64) ErasureStatus {
+	st := ErasureStatus{Done: done}
+	if done && due.Valid {
+		t := time.Unix(due.Int64, 0).UTC()
+		st.StorageDue = &t
+	}
+	return st
+}
+
+// OrgPurgeStatus reports a deleted org's purge; ErrNotFound for an org never recorded
+// deleted.
+func (s *Store) OrgPurgeStatus(ctx context.Context, org string) (ErasureStatus, error) {
+	var purged int
+	var due sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT purged,storage_erasure_due FROM drive_orgs WHERE id=? AND status='deleted' AND seeded=0`, org).Scan(&purged, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErasureStatus{}, ErrNotFound
+	}
+	return erasureStatus(purged == 1, due), err
+}
+
+// MemberErasureStatus reports a recorded Delete everything by its KyIdentity subject; it is
+// done once the account is gone. ErrNotFound for a subject never recorded erased.
+func (s *Store) MemberErasureStatus(ctx context.Context, subject string) (ErasureStatus, error) {
+	var left int
+	var due sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id),
+e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&left, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErasureStatus{}, ErrNotFound
+	}
+	return erasureStatus(left == 0, due), err
 }
 
 // EraseMembers carries out every recorded Delete everything (drive_erasures) whose account is
@@ -310,6 +400,10 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org); err != nil {
+		return nil, err
+	}
+	// Its blobs are removed right after commit; hidden objects stay until the lifecycle.
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=? WHERE subject=? AND org_id=?`, s.storageDue(), subject, org); err != nil {
 		return nil, err
 	}
 	blobs = append(blobs, vaultBlobs...)

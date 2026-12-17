@@ -65,15 +65,21 @@ Its blobs are not copied through Restic. They stay in the cell's bucket, under e
 pins the S3 version of every blob the database references. The deposit refuses a bucket
 without versioning, and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
-An org purge erases all of that org's versions, so a capsule from before the purge cannot
-bring its blobs back.
+An org purge hides that org's blobs, and the lifecycle expires them 35 days later. The
+purge also destroys the org key, so a capsule from before the purge cannot bring the blobs
+back in readable form once a later poll purges the org again.
 
 Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
-`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database, then removes the delete
-markers above each pinned version so it is current again. It refuses a pinned version that is
-gone, or a name that holds another version, and that blob is left as it was. The drill checks
-only that every pinned version exists at its size: it never writes to the bucket and does not
-decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
+`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database. It then copies each pinned
+version over its name (`CopyObject` from the version), so the pinned bytes are current again
+as a new version. That takes only `s3:GetObjectVersion` and `s3:PutObject`, so it works with
+the hosted key, which may not remove delete markers. A rerun finds the copy and writes
+nothing. It refuses a pinned version that is gone, or a name that holds another object, and
+leaves that blob as it was. The drill checks that every pinned version exists at its size.
+It then restores the smallest blob the same way to a scratch name,
+`cells/<home>/orgs/<org>/restore-drill/<random>/`, and hides that copy again. It never
+writes a name the drive uses and does not decrypt blobs. The copy's bytes stay until the
+lifecycle expires them. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
 `migrate-postgres` (DEPLOYMENT.md, "Moving to PostgreSQL"), run from the opened directory's
 settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`. It creates the

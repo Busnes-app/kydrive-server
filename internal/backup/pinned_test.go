@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/objects/s3test"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -99,6 +100,11 @@ func newPinnedFixture(t *testing.T) *pinnedFixture {
 	return f
 }
 
+// pinSize is the stored size of the one blob m pins.
+func pinSize(m backup.BulkManifest) int64 {
+	return drive.OrgSealedSize(m.Files[0].Org, m.Files[0].Size)
+}
+
 func (f *pinnedFixture) versioning(t *testing.T, status types.BucketVersioningStatus) {
 	t.Helper()
 	if _, err := f.raw.PutBucketVersioning(context.Background(), &s3.PutBucketVersioningInput{Bucket: aws.String(f.cfg.ObjectStorage.Bucket),
@@ -147,12 +153,16 @@ func (f *pinnedFixture) read(t *testing.T, v drive.Version) (string, error) {
 }
 
 // Finding 5: with one file in a multi-tenant drive, a deposit pinned nothing and failed. Now
-// its capsule pins the blob's S3 version, a drill checks it without writing, and a restore
-// brings back a blob deleted after the deposit.
+// its capsule pins the blob's S3 version, a drill restores a copy to a scratch name without
+// touching the blob, and a restore brings back a blob deleted after the deposit. Drill and
+// restore run under the hosted bucket policy, which denies every version delete (#303).
 func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 	f := newPinnedFixture(t)
 	ctx := context.Background()
 	v := f.publish(t, "the plan")
+	hosted := f.cfg.ObjectStorage
+	var denied *s3test.Denied
+	hosted.Endpoint, denied = s3test.DenyVersionDeletes(t, hosted.Endpoint)
 
 	payload, err := backup.Collect(ctx, f.cfg, "1.0.0", backup.PurposeDeposit)
 	if err != nil {
@@ -168,25 +178,34 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		t.Fatalf("manifest %s: %v", raw, err)
 	}
 
-	// Purged after the deposit: the drill still finds the pinned version and restores nothing.
+	// Purged after the deposit: the drill still finds the pinned version, restores a copy of
+	// it to a scratch name and hides that again, and leaves the blob deleted.
 	if err = f.blobs.Remove(ctx, v.Blob); err != nil {
 		t.Fatal(err)
 	}
-	if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), true); err != nil {
+	scratch := aws.String(objects.DefaultAppPrefix + "/" + strings.TrimSuffix(f.prefix, "blobs/") + "restore-drill/")
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), true); err != nil {
 		t.Fatal("drill check:", err)
 	}
 	if _, err = f.read(t, v); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a drill check wrote to the bucket:", err)
+		t.Fatal("a drill restored the blob itself:", err)
 	}
-	if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), false); err != nil {
-		t.Fatal("restore:", err)
+	drilled, err := f.raw.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(f.cfg.ObjectStorage.Bucket), Prefix: scratch})
+	if err != nil || len(drilled.Versions) != 1 || len(drilled.DeleteMarkers) != 1 || aws.ToInt64(drilled.Versions[0].Size) != pinSize(m) {
+		t.Fatal("the drill did not restore and hide one copy:", err)
+	}
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil {
+		t.Fatal("restore under the hosted policy:", err)
 	}
 	if got, err := f.read(t, v); err != nil || got != "the plan" {
 		t.Fatalf("restored %q %v", got, err)
 	}
-	// Idempotent: a second restore finds the version current already.
-	if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), false); err != nil {
+	// Idempotent: a second restore finds the restored copy current already.
+	if err = backup.RestorePinned(ctx, opened, hosted.S3(), false); err != nil {
 		t.Fatal("restore rerun:", err)
+	}
+	if denied.Count() != 0 {
+		t.Fatal("drill or restore asked for a version delete")
 	}
 
 	// A manifest that differs from the database's binding is refused, even where S3 cannot tell.
@@ -205,9 +224,13 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, check := range []bool{true, false} {
-		if err = backup.RestorePinned(ctx, opened, f.cfg.ObjectStorage.S3(), check); err == nil {
+		if err = backup.RestorePinned(ctx, opened, hosted.S3(), check); err == nil {
 			t.Fatal("a destroyed pinned version passed, check:", check)
 		}
+	}
+	// The restored copy is a version of its own: delete it too, and the blob is missing.
+	if err = f.blobs.Remove(ctx, v.Blob); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = backup.Collect(ctx, f.cfg, "1.0.0", backup.PurposeDeposit); err == nil {
 		t.Fatal("a deposit pinned a missing blob")

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
@@ -127,9 +128,10 @@ func readManifest(openedDir string) (BulkManifest, error) {
 	return m, err
 }
 
-// RestorePinned makes every blob a verified capsule pins current again in the bucket. With
-// check it only confirms each pinned version is there at its size, and changes nothing: a
-// drill must never write to the live bucket. Blobs are not decrypted here.
+// RestorePinned makes every blob a verified capsule pins current again in the bucket, by
+// copying each pinned version over its name. With check (a drill) it confirms each pinned
+// version is there at its size and restores one to a scratch name, which it hides again: a
+// drill never writes a name the drive uses. Blobs are not decrypted here.
 func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, check bool) error {
 	m, err := readManifest(openedDir)
 	if err != nil {
@@ -164,6 +166,7 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 	if err != nil {
 		return err
 	}
+	smallest := m.Files[0]
 	for _, f := range m.Files {
 		if check {
 			err = bucket.CheckPin(ctx, prefixes[f.Org], pinOf(f))
@@ -173,6 +176,16 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, c
 		if err != nil {
 			return err
 		}
+		if f.Size < smallest.Size {
+			smallest = f
+		}
 	}
-	return nil
+	if !check {
+		return nil
+	}
+	// The drill restores one blob, the smallest, as a restore restores a blob deleted after
+	// the backup: copied from its pinned version to a fresh name beside the org's blobs, which
+	// it hides again.
+	scratch := strings.TrimSuffix(prefixes[smallest.Org], "blobs/") + "restore-drill/" + uuid.NewString() + "/"
+	return bucket.DrillPin(ctx, prefixes[smallest.Org], scratch, pinOf(smallest))
 }

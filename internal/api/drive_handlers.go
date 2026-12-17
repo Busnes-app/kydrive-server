@@ -29,6 +29,9 @@ func (s *Server) driveRoutes() {
 		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(s.driveExport))
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
+	if s.multi() {
+		s.mux.HandleFunc("GET /api/drive/erasure-status", s.platformAdmin(s.driveErasureStatus))
+	}
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/directory", s.requireAuthenticated(s.driveWorkspaceDirectory))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.driveListTokens))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/tokens", s.requireAuthenticated(s.requireStepUp(s.driveCreateToken)))
@@ -723,6 +726,38 @@ func (s *Server) driveWorkspaceDirectory(w http.ResponseWriter, r *http.Request)
 }
 func (s *Server) driveStatus(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]any{"scim_enabled": s.config.SCIM.Enabled, "identity_authority": "KyIdentity", "bulk_repository_configured": os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != ""})
+}
+
+// driveErasureStatus reports one org purge (?org=) or member erasure (?subject=, the
+// KyIdentity subject) to platform staff. storage_erasure_due_at is when the bucket lifecycle
+// removes the objects it hid: an estimate, not a deletion receipt.
+func (s *Server) driveErasureStatus(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	org, subject := q.Get("org"), q.Get("subject")
+	var st drive.ErasureStatus
+	var err error
+	switch {
+	case org != "" && subject == "":
+		st, err = s.store.Drive().OrgPurgeStatus(r.Context(), org)
+	case subject != "" && org == "":
+		st, err = s.store.Drive().MemberErasureStatus(r.Context(), subject)
+	default:
+		s.writeError(w, http.StatusBadRequest, "Name one org or one subject")
+		return
+	}
+	if errors.Is(err, drive.ErrNotFound) {
+		s.writeError(w, http.StatusNotFound, "No such purge or erasure")
+		return
+	}
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Internal server error")
+		return
+	}
+	out := map[string]any{"done": st.Done}
+	if st.StorageDue != nil {
+		out["storage_erasure_due_at"] = st.StorageDue.Format(time.RFC3339)
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) driveMoveFile(w http.ResponseWriter, r *http.Request) {

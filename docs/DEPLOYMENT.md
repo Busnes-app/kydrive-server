@@ -204,10 +204,19 @@ For example, 10 GiB/day of hedged bytes adds up to 350 GiB before that retry all
 These copies affect the provider bill, not logical tenant quota. Check actual noncurrent
 bytes against the estimate during cell qualification.
 
-Erasure recursively removes the org prefix; failed cleanup
-retries from the tombstone. Erasure requires bucket version-list/delete permissions and removes accessible versions
-and delete markers. Provider-managed backups need their own retention policy and become
-unreadable when the org key is destroyed.
+An org purge hides every current object under the org prefix with plain deletes, which leave
+delete markers. KyDrive never deletes an object version or a marker, so its key needs
+`s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
+hosted policy. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
+Member erasure and file purges also use plain deletes.
+
+A storage failure does not hold back the purge. The org's rows and key go, and the org is
+marked purged without a storage estimate. Later passes retry the objects. Platform staff read
+`GET /api/drive/erasure-status?org=<id>` or `?subject=<KyIdentity subject>`. The response is
+`{"done": bool, "storage_erasure_due_at": RFC 3339}`, and the date is absent until the objects
+are hidden. It is a lifecycle estimate, not a deletion receipt. Provider-managed backups need
+their own retention policy and become unreadable when the org key is destroyed.
 
 Provider durability/read-after-write, cold-fetch costs,
 restore against object storage, real desktop clients and hosted Office remain unqualified.
