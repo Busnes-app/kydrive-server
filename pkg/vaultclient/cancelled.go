@@ -198,6 +198,9 @@ const (
 	CancelExpired   = "expired"
 )
 
+// Holds reports whether the verified feed holds exactly h, not merely a restart covering it.
+func (t *Tree) Holds(h vault.Head) bool { return t.holdsHead(h) }
+
 // holdsHead reports whether the verified feed holds exactly h.
 func (t *Tree) holdsHead(h vault.Head) bool {
 	hash, ok := t.links[feedPos{h.Log, h.Sequence}]

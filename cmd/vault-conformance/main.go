@@ -1,7 +1,7 @@
 // Command vault-conformance exports the vault rollback-protection conformance fixtures
 // (pkg/vaultclient/vaulttest) as JSON, for clients that run the suite outside Go. The
 // checkpoints are signed at export time and clients accept them for five minutes, so export
-// just before each run.
+// just before each run. They hold throwaway private keys: treat an export as test credentials.
 package main
 
 import (
@@ -37,5 +37,9 @@ func export(path string) error {
 		_, err = os.Stdout.Write(data)
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	// The fixtures hold throwaway private keys: keep the file owner-only even if it existed.
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }

@@ -72,7 +72,9 @@ and the WebAssembly adapter.
   list closes the vault (`ErrCancelledDamaged`): `DecodeCancelled` takes the
   recorded count the device stores with the pins (`Cancelled.Recorded`), so a zero-byte, absent
   or shortened list after a cancellation is damaged; only a device that never cancelled may have
-  no list.
+  no list. `DecodeIntent` reads an intent stored under its own key; anything else is
+  `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
+  a restart only covers (the acknowledgement check, §5.2).
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
   (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
@@ -97,17 +99,21 @@ and the WebAssembly adapter.
   rotates the key as `vault.VerifyRecord` requires.
 - `vaulttest/` is the rollback-protection conformance suite (spec §8). `Generate` builds the
   scenarios from this package's own signing API with checkpoints signed at that moment
-  (`vault.SignCheckpoint`); each scenario is the device's stored `State`, what the servers
-  serve per step (`Served`) and the outcome (`Want`). `Run`/`Play` drive a `Device` (the client
-  under test, a new app start per step) over a `Transport` (`ServedTransport` answers from the
-  fixture); `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the
-  browser key names. A device holding a record pin whose record cannot be read opens only at
-  its own recorded head and signs no restart (§4.4). A client passes when it reaches every `Want` through its real storage and
-  request layer. `cmd/vault-conformance` exports the fixtures as JSON for clients outside Go;
-  they expire with the checkpoints (5 minutes). Add a scenario for every new refusal or floor;
-  `TestSuiteCatchesMissingChecks` must fail when a check is dropped. Out of scope here: the
-  seen-heads publish and its 412 race, per-device acknowledgements, and entries that drop a
-  floor (the writer refuses to sign them; `seen_test.go` covers them).
+  (`vault.SignCheckpoint`). Each scenario is the device's stored `State`, what the servers serve
+  per step (`Served`) and exactly what the device must show, send and store (`Want`): `Check`
+  compares the result, KyIdentity's record after the step and the whole stored state, and a
+  refusal must leave storage unchanged. Returned restarts must verify as the served feed's next
+  entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
+  `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
+  outages) and the seen-heads witness, which it signs for with the fixture's test key.
+  `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the browser
+  key names: it publishes before display (§4.4), re-anchors after a seen-heads witness restore,
+  asks for per-device acknowledgements (§5.2), and never pins a head the record does not hold.
+  `forge.go` is a test-only record signer for entries the writer refuses (floor drops, early
+  rollovers); `TestForgeMatchesWriter` keeps its encoding in step. `cmd/vault-conformance`
+  exports the fixtures as JSON for clients outside Go; they expire with the checkpoints
+  (5 minutes) and hold throwaway private keys. Add a scenario for every new refusal or floor;
+  `TestSuiteCatchesMissingChecks` must fail a named scenario when a check is dropped.
 - Keep crypto portable between native Go and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 

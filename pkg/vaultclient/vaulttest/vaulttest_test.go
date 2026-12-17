@@ -3,10 +3,15 @@ package vaulttest
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+	"github.com/google/uuid"
 )
 
 var (
@@ -59,11 +64,17 @@ func TestScenarioCoverage(t *testing.T) {
 	}
 	for _, want := range []string{
 		"feed/tree-rollback", "feed/file-rollback", "feed/fork-at-pin", "feed/witness-ahead", "feed/missing-restart",
-		"record/slot-past-the-feed", "record/unavailable-newer-head", "record/replayed-older-entry", "record/forked-slot", "record/forked-record-pin", "record/gap-in-compacted-log",
+		"feed/first-open-record-unavailable", "feed/restart-covers-pin",
+		"record/slot-past-the-feed", "record/replayed-older-entry", "record/forked-slot", "record/forked-record-pin",
+		"record/gap-in-compacted-log", "record/intermediate-entry-drops-a-floor", "record/floor-drop-after-the-pin",
+		"record/rollover-from-a-pin", "record/forged-rollover", "record/older-slot-is-published", "record/re-anchor-after-witness-restore",
+		"publish/lost-put-response", "publish/three-412s", "publish/witness-stalled", "publish/412-another-device-saw-newer",
+		"publish/unrecorded-head-never-pinned",
+		"ack/another-device-still-asks", "ack/new-profile-asks-again",
 		"restore/valid-notice", "restore/notice-reused-after-its-restart", "restore/notice-with-another-lost", "restore/notice-expired",
 		"caps/64-epochs-ahead", "caps/65-epochs-ahead", "caps/lifetime-epoch-255", "caps/lifetime-epoch-256",
 		"intent/delayed-commit", "intent/committed-before-cancel", "intent/expired-not-held", "intent/crash-before-save",
-		"intent/crash-after-commit", "intent/crash-after-publish", "intent/id-format",
+		"intent/crash-after-commit", "intent/crash-after-publish", "intent/own-write-not-yet-recorded", "intent/id-format",
 		"cancelled/kept-for-the-vault-lifetime", "cancelled/record-at-another-position", "cancelled/257th-keeps-the-vault-held",
 		"cancelled/damaged-zero-bytes",
 	} {
@@ -73,45 +84,94 @@ func TestScenarioCoverage(t *testing.T) {
 	}
 }
 
-// Each check the suite exists for fails a scenario when a client drops it.
-func TestSuiteCatchesMissingChecks(t *testing.T) {
-	scenarios := exported(t)
-	for name, mutate := range map[string]func(*Reference){
-		"cancelled list": func(r *Reference) { r.skipCancelled = true },
-		"seen record":    func(r *Reference) { r.skipRecord = true },
-		"local pin":      func(r *Reference) { r.skipPin = true },
-	} {
-		failed := 0
-		for _, sc := range scenarios {
-			r := NewReference(sc.Config, NewMemoryStorage())
-			mutate(r)
-			if Play(sc, r) != nil {
-				failed++
-			}
-		}
-		if failed == 0 {
-			t.Errorf("a client without the %s check passes the suite", name)
-		}
-	}
+// mutant wraps the reference device with one change a faulty client could make.
+type mutant struct {
+	*Reference
+	open    func(Result) Result
+	restore func(Result) Result
+	refusal bool // poison storage after a refusal
 }
 
-// A device holding a record pin refuses a newer head while the record is unavailable.
-func TestPinnedSeenRecordUnavailable(t *testing.T) {
-	var picked []Scenario
+func (m mutant) Open(t Transport, ack bool) (Result, error) {
+	r, err := m.Reference.Open(t, ack)
+	if m.open != nil {
+		r = m.open(r)
+	}
+	if m.refusal && r.Code != OK {
+		bad := vault.Head{Log: vault.Digest([]byte("poison")), Sequence: 99, Hash: vault.Digest([]byte("poison"))}
+		data, _ := json.Marshal(bad)
+		m.storage.Update(map[string][]byte{m.key("feed"): data}, nil)
+	}
+	return r, err
+}
+
+func (m mutant) Restore(t Transport) (Result, error) {
+	r, err := m.Reference.Restore(t)
+	if m.restore != nil {
+		r = m.restore(r)
+	}
+	return r, err
+}
+
+func failures(t *testing.T, device func(Config) Device) []string {
+	t.Helper()
+	var failed []string
 	for _, sc := range exported(t) {
-		if strings.HasPrefix(sc.Name, "record/unavailable-") {
-			picked = append(picked, sc)
+		if Play(sc, device(sc.Config)) != nil {
+			failed = append(failed, sc.Name)
 		}
 	}
-	if len(picked) != 3 {
-		t.Fatalf("%d unavailable-record scenarios", len(picked))
+	return failed
+}
+
+// Each check the suite exists for fails a scenario when a client drops it.
+func TestSuiteCatchesMissingChecks(t *testing.T) {
+	ref := func(f func(*Reference)) func(Config) Device {
+		return func(cfg Config) Device {
+			r := NewReference(cfg, NewMemoryStorage())
+			f(r)
+			return r
+		}
 	}
-	Run(t, picked, reference)
-	for _, sc := range picked[:1] {
-		r := NewReference(sc.Config, NewMemoryStorage())
-		r.skipRecord = true
-		if Play(sc, r) == nil {
-			t.Errorf("%s passes without the record check", sc.Name)
+	wrap := func(m mutant) func(Config) Device {
+		return func(cfg Config) Device {
+			m.Reference = NewReference(cfg, NewMemoryStorage())
+			return m
+		}
+	}
+	for name, c := range map[string]struct {
+		device  func(Config) Device
+		mustHit string
+	}{
+		"cancelled list":  {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
+		"seen record":     {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
+		"local pin":       {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
+		"publish":         {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
+		"acknowledgement": {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"restart signature": {wrap(mutant{restore: func(r Result) Result {
+			if r.Restart != nil {
+				r.Restart.Signature = slices.Clone(r.Restart.Signature)
+				r.Restart.Signature[0] ^= 1
+			}
+			return r
+		}}), "restore/valid-notice"},
+		"no restart signature": {wrap(mutant{restore: func(r Result) Result {
+			if r.Restart != nil {
+				r.Restart.Signature = nil
+			}
+			return r
+		}}), "caps/64-epochs-ahead"},
+		"shows an unrecorded head": {wrap(mutant{open: func(r Result) Result {
+			if r.Code == Unrecorded {
+				r.Code, r.Shown = OK, &vault.Head{}
+			}
+			return r
+		}}), "publish/kyidentity-down"},
+		"poisons storage on a refusal": {wrap(mutant{refusal: true}), "feed/fork-at-pin"},
+	} {
+		failed := failures(t, c.device)
+		if !slices.Contains(failed, c.mustHit) {
+			t.Errorf("a client without the %s check passes %s (failed: %d scenarios)", name, c.mustHit, len(failed))
 		}
 	}
 }
@@ -119,13 +179,7 @@ func TestPinnedSeenRecordUnavailable(t *testing.T) {
 // A device that stores nothing between starts fails: the suite reads state back through the
 // adapter's storage.
 func TestSuiteCatchesLostStorage(t *testing.T) {
-	failed := 0
-	for _, sc := range exported(t) {
-		if Play(sc, forgetful{NewReference(sc.Config, NewMemoryStorage())}) != nil {
-			failed++
-		}
-	}
-	if failed == 0 {
+	if len(failures(t, func(cfg Config) Device { return forgetful{NewReference(cfg, NewMemoryStorage())} })) == 0 {
 		t.Error("a device that forgets its storage passes the suite")
 	}
 }
@@ -133,6 +187,52 @@ func TestSuiteCatchesLostStorage(t *testing.T) {
 type forgetful struct{ *Reference }
 
 func (f forgetful) Seed(State) error { return nil }
+
+// A device holding a record pin, or none, never opens a newer head while the record is
+// unavailable; only its own recorded head opens.
+func TestPinnedSeenRecordUnavailable(t *testing.T) {
+	var picked []Scenario
+	for _, sc := range exported(t) {
+		switch sc.Name {
+		case "feed/first-open-record-unavailable", "publish/unrecorded-head-never-pinned", "publish/outage-with-the-recorded-head",
+			"publish/outage-without-a-floor", "restore/record-unavailable":
+			picked = append(picked, sc)
+		}
+	}
+	if len(picked) != 5 {
+		t.Fatalf("%d unavailable-record scenarios", len(picked))
+	}
+	Run(t, picked, reference)
+}
+
+// The test-only signer encodes exactly as the writer does: an entry it forges with the
+// writer's rules verifies, so its refused entries are refused for the rule they break.
+func TestForgeMatchesWriter(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := w.slot(vault.Head{Log: vault.FeedLog(w.mlog(), 0), Sequence: 2, Hash: vault.Digest([]byte("h"))}, 0, "")
+	c, err := w.recordAt(slot.Feed, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := c.entryAfter([]vaultclient.SeenSlot{slot})
+	if err := c.forge(e, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.add(); err != nil {
+		t.Fatalf("a forged entry that keeps the rules does not verify: %v", err)
+	}
+	e = c.entryAfter(nil)
+	e.Device = uuid.NewString()
+	if err := c.forge(e, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.add(); err == nil {
+		t.Fatal("a forged entry that drops a floor verifies")
+	}
+}
 
 // Intent IDs older than the time format, or without one, are refused by the format check.
 func TestIntentIDFormat(t *testing.T) {

@@ -1,13 +1,16 @@
 package vaulttest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
 
@@ -31,28 +34,36 @@ func Play(sc Scenario, d Device) error {
 		return fmt.Errorf("seed: %w", err)
 	}
 	for i, step := range sc.Steps {
-		got, err := Do(d, step)
-		if err != nil {
-			return fmt.Errorf("step %d: %w", i+1, err)
-		}
-		stored, err := d.Snapshot()
+		before, err := d.Snapshot()
 		if err != nil {
 			return fmt.Errorf("step %d: snapshot: %w", i+1, err)
 		}
-		if err := Check(step, got, stored); err != nil {
+		tr, err := NewServedTransport(step.Served)
+		if err != nil {
+			return fmt.Errorf("step %d: %w", i+1, err)
+		}
+		got, err := Do(d, step, tr)
+		if err != nil {
+			return fmt.Errorf("step %d: %w", i+1, err)
+		}
+		after, err := d.Snapshot()
+		if err != nil {
+			return fmt.Errorf("step %d: snapshot: %w", i+1, err)
+		}
+		if err := Check(sc, step, got, tr, before, after); err != nil {
 			return fmt.Errorf("step %d (%s): %w", i+1, step.Action, err)
 		}
 	}
 	return nil
 }
 
-// Do runs one step on d.
-func Do(d Device, step Step) (Result, error) {
+// Do runs one step on d over tr.
+func Do(d Device, step Step, tr Transport) (Result, error) {
 	switch step.Action {
 	case ActionOpen:
-		return d.Open(&ServedTransport{Served: step.Served})
+		return d.Open(tr, step.Acknowledge)
 	case ActionRestore:
-		return d.Restore(&ServedTransport{Served: step.Served})
+		return d.Restore(tr)
 	case ActionIntentID:
 		id, err := d.NewIntentID(time.UnixMilli(step.NowMS))
 		return Result{Code: OK, IntentID: id}, err
@@ -60,50 +71,138 @@ func Do(d Device, step Step) (Result, error) {
 	return Result{}, fmt.Errorf("unknown action %q", step.Action)
 }
 
-// Check compares a step's result and the state stored after it with the step's Want.
-func Check(step Step, got Result, stored State) error {
+func sameHead(a, b *vault.Head) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+
+// Check compares everything a step produced with its Want: the result, KyIdentity's record and
+// the whole stored state, which a refusal must leave unchanged.
+func Check(sc Scenario, step Step, got Result, tr *ServedTransport, before, after State) error {
 	want := step.Want
-	if got.Code != want.Code {
+	switch {
+	case got.Code != want.Code:
 		return fmt.Errorf("code %q, want %q", got.Code, want.Code)
-	}
-	if want.Code == OK && step.Action == ActionOpen {
-		if want.Head != nil && (got.Head == nil || *got.Head != *want.Head) {
-			return fmt.Errorf("head %+v, want %+v", got.Head, want.Head)
-		}
-		if got.Reduced != want.Reduced {
-			return fmt.Errorf("reduced assurance %v, want %v", got.Reduced, want.Reduced)
-		}
-	}
-	if want.Intents != nil && !maps.Equal(got.Intents, want.Intents) {
+	case !sameHead(got.Shown, want.Shown):
+		return fmt.Errorf("shows %+v, want %+v", got.Shown, want.Shown)
+	case got.Reduced != want.Reduced:
+		return fmt.Errorf("reduced assurance %v, want %v", got.Reduced, want.Reduced)
+	case got.NotRecorded != want.NotRecorded:
+		return fmt.Errorf("not-yet-recorded marker %v, want %v", got.NotRecorded, want.NotRecorded)
+	case got.Held != want.Held:
+		return fmt.Errorf("writes held %v, want %v", got.Held, want.Held)
+	case len(got.Intents)+len(want.Intents) > 0 && !maps.Equal(got.Intents, want.Intents):
 		return fmt.Errorf("intents %v, want %v", got.Intents, want.Intents)
+	case got.Ack != want.Ack:
+		return fmt.Errorf("asks to acknowledge %q, want %q", got.Ack, want.Ack)
+	case (got.Restart == nil) != (want.Restart == nil):
+		return fmt.Errorf("restart %+v, want %+v", got.Restart, want.Restart)
 	}
 	if r := want.Restart; r != nil {
 		g := got.Restart
-		if g == nil || g.From != r.From || g.Lost != r.Lost || g.Epoch != r.Epoch || g.Notice != r.Notice {
-			return fmt.Errorf("restart %+v, want from %+v lost %+v epoch %d notice %s", g, r.From, r.Lost, r.Epoch, r.Notice)
+		if g.From != r.From || g.Lost != r.Lost || g.Epoch != r.Epoch || g.Notice != r.Notice {
+			return fmt.Errorf("restart from %+v lost %+v epoch %d notice %s, want %+v %+v %d %s", g.From, g.Lost, g.Epoch, g.Notice, r.From, r.Lost, r.Epoch, r.Notice)
+		}
+		if err := verifyRestart(sc.Config, step.Served, *g); err != nil {
+			return err
 		}
 	}
 	if step.Action == ActionIntentID {
 		if err := checkIntentID(got.IntentID, step.NowMS); err != nil {
 			return err
 		}
+	} else if got.IntentID != "" {
+		return errors.New("an intent ID outside an intent_id step")
 	}
-	if s := want.Stored; s != nil {
-		if (s.FeedPin == nil) != (stored.FeedPin == nil) || s.FeedPin != nil && *s.FeedPin != *stored.FeedPin {
-			return fmt.Errorf("stored feed pin %+v, want %+v", stored.FeedPin, s.FeedPin)
+	if step.Served.Seen != nil {
+		recorded, err := tr.Recorded(sc.Config)
+		if err != nil {
+			return err
 		}
-		if s.SeenPin != nil && (stored.SeenPin == nil || *stored.SeenPin != *s.SeenPin) {
-			return fmt.Errorf("stored record pin %+v, want %+v", stored.SeenPin, s.SeenPin)
+		if !sameHead(recorded, want.Recorded) {
+			return fmt.Errorf("the record holds %+v, want %+v", recorded, want.Recorded)
 		}
-		if stored.CancelledRecorded != s.CancelledRecorded {
-			return fmt.Errorf("stored cancelled count %d, want %d", stored.CancelledRecorded, s.CancelledRecorded)
-		}
-		got, want := slices.Sorted(maps.Keys(stored.Intents)), slices.Sorted(maps.Keys(s.Intents))
-		if !slices.Equal(got, want) {
-			return fmt.Errorf("stored intents %v, want %v", got, want)
+	}
+	if tr.Appended != want.Appends {
+		return fmt.Errorf("appended %d record entries, want %d", tr.Appended, want.Appends)
+	}
+	wantState, headPin := before, false
+	if want.Stored != nil {
+		wantState, headPin = *want.Stored, want.StoredSeenPinAtHead
+	}
+	if headPin {
+		wantState.SeenPin = tr.HeadPin()
+	}
+	if err := sameState(wantState, after); err != nil {
+		return fmt.Errorf("stored state: %w", err)
+	}
+	return nil
+}
+
+// verifyRestart checks a signed restart as every member's device will: as the next entry of
+// the served feed, signed by a manager at the verified membership head, within the caps.
+func verifyRestart(cfg Config, served Served, r vault.FeedRestart) error {
+	id, err := cfg.Identity.Identity()
+	if err != nil {
+		return err
+	}
+	s, err := vaultclient.NewSession(cfg.User, cfg.Org, id)
+	if err != nil {
+		return err
+	}
+	if _, err := s.OpenHistory(vaultclient.HistoryInput{Invite: cfg.Invite, Records: served.Membership, Keys: cfg.Keys,
+		Checkpoint: served.MembershipCheckpoint, WitnessKey: cfg.WitnessKey, FirstOpen: true}); err != nil {
+		return fmt.Errorf("verify restart: %w", err)
+	}
+	tree := vaultclient.NewTree(cfg.Invite.Vault)
+	if err := s.VerifyFeed(tree, served.Feed); err != nil {
+		return fmt.Errorf("verify restart: %w", err)
+	}
+	if err := s.VerifyFeed(tree, []vault.FeedEntry{{Seq: tree.Cursor() + 1, Restart: &r}}); err != nil || tree.Epoch() != r.Epoch {
+		return fmt.Errorf("the signed restart does not verify as the feed's next entry: %v", err)
+	}
+	return nil
+}
+
+// sameJSON compares stored text as JSON values when both parse, else as bytes.
+func sameJSON(a, b string) bool {
+	if a == b {
+		return true
+	}
+	var x, y any
+	return json.Unmarshal([]byte(a), &x) == nil && json.Unmarshal([]byte(b), &y) == nil && reflect.DeepEqual(x, y)
+}
+
+func sameState(want, got State) error {
+	switch {
+	case !sameHead(got.MembershipPin, want.MembershipPin):
+		return fmt.Errorf("membership pin %+v, want %+v", got.MembershipPin, want.MembershipPin)
+	case !sameHead(got.FeedPin, want.FeedPin):
+		return fmt.Errorf("feed pin %+v, want %+v", got.FeedPin, want.FeedPin)
+	case (got.SeenPin == nil) != (want.SeenPin == nil) || got.SeenPin != nil && *got.SeenPin != *want.SeenPin:
+		return fmt.Errorf("record pin %+v, want %+v", got.SeenPin, want.SeenPin)
+	case (got.Cancelled == nil) != (want.Cancelled == nil) || got.Cancelled != nil && !sameJSON(*got.Cancelled, *want.Cancelled):
+		return errors.New("cancelled list differs")
+	case got.CancelledRecorded != want.CancelledRecorded:
+		return fmt.Errorf("cancelled count %d, want %d", got.CancelledRecorded, want.CancelledRecorded)
+	case !slices.Equal(slices.Sorted(maps.Keys(got.Intents)), slices.Sorted(maps.Keys(want.Intents))):
+		return fmt.Errorf("intents %v, want %v", slices.Sorted(maps.Keys(got.Intents)), slices.Sorted(maps.Keys(want.Intents)))
+	case !slices.Equal(slices.Sorted(slices.Values(got.Acks)), slices.Sorted(slices.Values(want.Acks))):
+		return fmt.Errorf("acknowledgements %v, want %v", got.Acks, want.Acks)
+	}
+	for id, text := range want.Intents {
+		if !sameJSON(got.Intents[id], text) {
+			return fmt.Errorf("intent %s differs", id)
 		}
 	}
 	return nil
+}
+
+// HeadPin is the record pin of KyIdentity's head after the step, or nil.
+func (s *ServedTransport) HeadPin() *vaultclient.SeenPin {
+	if len(s.logs) == 0 {
+		return nil
+	}
+	last := s.logs[len(s.logs)-1]
+	l := last.Links[len(last.Links)-1].Link
+	return &vaultclient.SeenPin{Log: last.Index, Head: vault.Head{Log: s.ids[len(s.ids)-1], Sequence: l.Sequence, Hash: l.Hash()}}
 }
 
 // checkIntentID requires the wire format (§4.4): 32 lowercase hex digits, the first 12 the

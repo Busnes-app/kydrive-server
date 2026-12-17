@@ -6,10 +6,12 @@ Interface and behaviour changes, newest first.
 
 - **Vault rollback-protection conformance suite** (rollback protection spec §8):
   `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a
-  stale or forked seen-heads record, restore notices, epoch caps, the write-intent lifecycle and
-  the cancelled list. Clients plug in their storage and request layer; `pkg/vaultclient` passes
-  through an in-memory adapter. `cmd/vault-conformance` exports the fixtures as JSON.
-  `pkg/vaultclient` adds `DecodeIntent`, `WriteIntent.Encode` and the sentinel errors
+  stale, forked, gapped or floor-dropping seen-heads record, rollover, publish before display
+  (lost PUT responses, 412s, outages, a stalled witness), per-device acknowledgements, restore
+  notices with signed restarts, epoch caps, the write-intent lifecycle and the cancelled list.
+  Clients plug in their storage and request layer; `pkg/vaultclient` passes through an
+  in-memory adapter. `cmd/vault-conformance` exports the fixtures as JSON.
+  `pkg/vaultclient` adds `Tree.Holds`, `DecodeIntent`, `WriteIntent.Encode` and the sentinel errors
   `ErrIntentDamaged`, `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`
   (same messages as before); `internal/vault` exports `SignCheckpoint`.
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores

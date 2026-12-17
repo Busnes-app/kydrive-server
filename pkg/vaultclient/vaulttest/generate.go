@@ -212,13 +212,17 @@ func (w *world) restart(restored []vault.FeedEntry, lost vault.Head, firstUnknow
 	return vault.FeedEntry{Restart: &r}, err
 }
 
-func (w *world) config(user string) Config {
+func (w *world) secrets(user string) Secrets {
 	id := w.edID
 	if user == managerUser {
 		id = w.mgrID
 	}
 	recipient, ml, ed := id.Secrets()
-	return Config{Org: w.org, User: user, Identity: Secrets{recipient, ml, ed}, Invite: w.invite(), Keys: w.keys,
+	return Secrets{recipient, ml, ed}
+}
+
+func (w *world) config(user string) Config {
+	return Config{Org: w.org, User: user, Device: uuid.NewString(), Identity: w.secrets(user), Invite: w.invite(), Keys: w.keys,
 		WitnessKey: encodeKey(w.witness.Public().Bytes()), SeenWitnessKey: encodeKey(w.seen.Public().Bytes()),
 		Deployment: deployment, NoticeKeys: []string{encodeKey(w.operator.Public().Bytes())}}
 }
@@ -236,65 +240,132 @@ func (w *world) notice(key *hybridsig.PrivateKey, vaultID string, from, lost vau
 	return &n, err
 }
 
-// seenChain is the editor's seen-heads record, one log, as KyIdentity holds it.
+// seenChain is the editor's seen-heads record as KyIdentity holds it: its logs, each log's ID,
+// and the verified record at its head.
 type seenChain struct {
 	w      *world
 	device string
-	links  []vaultclient.SeenLink
+	logs   []vaultclient.SeenLogLinks
+	ids    []string
 	rec    vaultclient.SeenRecord
 }
 
-func (w *world) startSeen(slots []vaultclient.SeenSlot, noContinuity bool) (*seenChain, error) {
+func (w *world) newRecord(slots []vaultclient.SeenSlot, noContinuity bool) (*seenChain, error) {
 	c := &seenChain{w: w, device: uuid.NewString()}
 	write, err := vaultclient.StartSeen(w.edID, w.org, editorUser, c.device, slots, 0, noContinuity)
 	if err != nil {
 		return nil, err
 	}
-	return c, c.add([]vaultclient.SeenWrite{write})
+	return c, c.add(write)
 }
 
-func (c *seenChain) append(slots []vaultclient.SeenSlot) error {
-	writes, err := c.rec.Append(c.w.edID, c.device, slots, 0)
+// recordAt is a one-entry record holding h for the vault.
+func (w *world) recordAt(h vault.Head, epoch int64, via string) (*seenChain, error) {
+	return w.newRecord([]vaultclient.SeenSlot{w.slot(h, epoch, via)}, false)
+}
+
+// clone is a copy that grows on its own.
+func (c *seenChain) clone() *seenChain {
+	out := *c
+	out.logs = nil
+	for _, l := range c.logs {
+		out.logs = append(out.logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
+	}
+	out.ids = slices.Clone(c.ids)
+	return &out
+}
+
+// append writes slots after the head as a device of the account would, restoredMS being the
+// seen-heads witness stamp it verified, and returns the writes.
+func (c *seenChain) append(slots []vaultclient.SeenSlot, restoredMS int64) ([]vaultclient.SeenWrite, error) {
+	writes, err := c.rec.Append(c.w.edID, uuid.NewString(), slots, restoredMS)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.add(writes)
+	return writes, c.add(writes...)
 }
 
-func (c *seenChain) logID() string { return c.links[0].Link.Previous }
-
-func (c *seenChain) headAt(i int) vault.Head {
-	l := c.links[i].Link
-	return vault.Head{Log: c.logID(), Sequence: l.Sequence, Hash: l.Hash()}
-}
-
-func (c *seenChain) add(writes []vaultclient.SeenWrite) error {
+// add appends writes (or forged links) as KyIdentity would and verifies the new head.
+func (c *seenChain) add(writes ...vaultclient.SeenWrite) error {
 	for _, wr := range writes {
-		if wr.Log != 0 {
-			return fmt.Errorf("the fixture record stays in log 0")
-		}
-		c.links = append(c.links, wr.Link)
+		c.addUnchecked(wr)
 	}
-	rec, err := vaultclient.VerifySeen(c.read(c.links, len(c.links)-1, 0), c.w.now)
-	c.rec = rec
+	rec, err := vaultclient.VerifySeen(c.read(), c.w.now)
+	if err == nil {
+		c.rec = rec
+	}
 	return err
 }
 
-func (c *seenChain) read(links []vaultclient.SeenLink, head int, restoredMS int64) vaultclient.SeenRead {
-	return vaultclient.SeenRead{Org: c.w.org, User: editorUser, Identities: []*vaultclient.Identity{c.w.edID},
-		Logs: []vaultclient.SeenLogLinks{{Index: 0, Links: links}}, Witness: c.w.seen.Public(), Checkpoint: c.w.sign(c.w.seen, c.headAt(head), c.w.now, restoredMS)}
+// read is the newest log read from its first held entry, with the witness at its head.
+func (c *seenChain) read() vaultclient.SeenRead {
+	last := c.logs[len(c.logs)-1]
+	in := vaultclient.SeenRead{Org: c.w.org, User: editorUser, Identities: []*vaultclient.Identity{c.w.edID},
+		Logs: []vaultclient.SeenLogLinks{last}, Witness: c.w.seen.Public(), Checkpoint: c.w.sign(c.w.seen, c.head(), c.w.now, 0)}
+	if first := last.Links[0].Link; first.Sequence != 2 {
+		in.Pin = &vaultclient.SeenPin{Log: last.Index, Head: vault.Head{Log: c.ids[len(c.ids)-1], Sequence: first.Sequence, Hash: first.Hash()}}
+	}
+	return in
 }
 
-// served is KyIdentity holding links, with the seen-heads witness at entry head.
-func (c *seenChain) served(links []vaultclient.SeenLink, head int, restoredMS int64) *SeenServed {
-	r := c.read(links, head, restoredMS)
-	return &SeenServed{Logs: r.Logs, Checkpoint: r.Checkpoint}
+func (c *seenChain) head() vault.Head { return c.headOf(len(c.logs)-1, -1) }
+
+// headOf is entry i of log li (-1: its last) as a head.
+func (c *seenChain) headOf(li, i int) vault.Head {
+	links := c.logs[li].Links
+	if i < 0 {
+		i = len(links) - 1
+	}
+	l := links[i].Link
+	return vault.Head{Log: c.ids[li], Sequence: l.Sequence, Hash: l.Hash()}
 }
 
-func (c *seenChain) all() *SeenServed { return c.served(c.links, len(c.links)-1, 0) }
+// pin is the record pin at entry i of log li.
+func (c *seenChain) pin(li, i int) *vaultclient.SeenPin {
+	return &vaultclient.SeenPin{Log: c.logs[li].Index, Head: c.headOf(li, i)}
+}
 
-func (c *seenChain) pin(i int) *vaultclient.SeenPin {
-	return &vaultclient.SeenPin{Log: 0, Head: c.headAt(i)}
+// served is KyIdentity holding the whole chain and the witness at every log's head.
+func (c *seenChain) served() *SeenServed {
+	s := c.w.noRecord()
+	for li, l := range c.logs {
+		s.Logs = append(s.Logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
+		s.LogIDs = append(s.LogIDs, c.ids[li])
+		s.Witness = append(s.Witness, c.headOf(li, -1))
+	}
+	return s
+}
+
+// noRecord is an account with no record: KyIdentity holds nothing and the witness knows no log.
+func (w *world) noRecord() *SeenServed {
+	ml, ed := w.seen.Seeds()
+	return &SeenServed{WitnessML: ml, WitnessEd: ed}
+}
+
+// forge signs entry e at the chain's head with the test-only signer.
+func (c *seenChain) forge(e vaultclient.SeenEntry, log int64) error {
+	link, err := forgeSeen(c.w.secrets(editorUser), e)
+	if err != nil {
+		return err
+	}
+	c.addUnchecked(vaultclient.SeenWrite{Log: log, Link: link})
+	return nil
+}
+
+// addUnchecked adds a link without verifying the new head: a forged chain need not verify.
+func (c *seenChain) addUnchecked(wr vaultclient.SeenWrite) {
+	if n := len(c.logs); n == 0 || wr.Log == c.logs[n-1].Index+1 {
+		c.logs = append(c.logs, vaultclient.SeenLogLinks{Index: wr.Log})
+		c.ids = append(c.ids, wr.Link.Link.Previous)
+	}
+	c.logs[len(c.logs)-1].Links = append(c.logs[len(c.logs)-1].Links, wr.Link)
+}
+
+// entryAfter is a normal entry after the chain's head with slots.
+func (c *seenChain) entryAfter(slots []vaultclient.SeenSlot) vaultclient.SeenEntry {
+	h := c.head()
+	return vaultclient.SeenEntry{Org: c.w.org, User: editorUser, Device: uuid.NewString(), Kind: vaultclient.SeenNormal,
+		Log: c.logs[len(c.logs)-1].Index, Sequence: h.Sequence + 1, Previous: h.Hash, Slots: slots}
 }
 
 func (w *world) slot(feed vault.Head, epoch int64, via string) vaultclient.SeenSlot {

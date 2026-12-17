@@ -13,18 +13,18 @@ import (
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
 
-// Refused is any other refusal: a membership history, feed or checkpoint that does not verify.
-const Refused = "refused"
-
 // Result is what a device reports for one step. Refusals are Code; an error from a Device
 // method is a failure of the device itself (its storage, say), never a refusal.
 type Result struct {
-	Code     string             `json:"code"`
-	Head     *vault.Head        `json:"head,omitempty"`
-	Reduced  bool               `json:"reduced,omitempty"`
-	Intents  map[string]string  `json:"intents,omitempty"`
-	Restart  *vault.FeedRestart `json:"restart,omitempty"`
-	IntentID string             `json:"intent_id,omitempty"`
+	Code        string             `json:"code"`
+	Shown       *vault.Head        `json:"shown,omitempty"`
+	Reduced     bool               `json:"reduced,omitempty"`
+	NotRecorded bool               `json:"not_recorded,omitempty"`
+	Held        bool               `json:"held,omitempty"`
+	Intents     map[string]string  `json:"intents,omitempty"`
+	Ack         string             `json:"ack,omitempty"`
+	Restart     *vault.FeedRestart `json:"restart,omitempty"`
+	IntentID    string             `json:"intent_id,omitempty"`
 }
 
 // Device is the client under test. Each call is a new start of the app over the same storage.
@@ -33,87 +33,18 @@ type Device interface {
 	Seed(s State) error
 	// Snapshot reads the stored state back.
 	Snapshot() (State, error)
-	// Open opens the vault and reconciles its stored intents (ActionOpen).
-	Open(t Transport) (Result, error)
+	// Open opens the vault (ActionOpen). acknowledge is the user's choice to open a restored
+	// copy if the device asks.
+	Open(t Transport, acknowledge bool) (Result, error)
 	// Restore signs a manager's restart for a restored copy (ActionRestore).
 	Restore(t Transport) (Result, error)
 	// NewIntentID makes an intent ID at now (ActionIntentID).
 	NewIntentID(now time.Time) (string, error)
 }
 
-// Transport is the client's request layer.
-type Transport interface {
-	// Membership is the vault's membership log and the witness's checkpoint of its head.
-	Membership() ([]vault.Record, vault.Checkpoint, error)
-	// Feed is the vault's feed.
-	Feed() ([]vault.FeedEntry, error)
-	// Checkpoint is the feed witness's checkpoint of a log; ok is false when it has none.
-	Checkpoint(log string) (cp vault.Checkpoint, ok bool, err error)
-	// Cancel asks KyDrive to cancel an intent; ok is false when no answer came.
-	Cancel(intentID string) (answer string, ok bool, err error)
-	// SeenHeads is KyIdentity's GET from the pin (or the current log's start) to the head, and
-	// the seen-heads witness's checkpoint; ok is false when the step does not use the record.
-	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, cp vault.Checkpoint, ok bool, err error)
-	// Notice is the restore notice KyDrive serves, or nil.
-	Notice() (*vault.RestoreNotice, error)
-}
-
-// ServedTransport answers from a step's fixture in memory.
-type ServedTransport struct {
-	Served Served
-	// Cancels lists the intent IDs a device asked to cancel.
-	Cancels []string
-}
-
-func (s *ServedTransport) Membership() ([]vault.Record, vault.Checkpoint, error) {
-	return s.Served.Membership, s.Served.MembershipCheckpoint, nil
-}
-
-func (s *ServedTransport) Feed() ([]vault.FeedEntry, error) { return s.Served.Feed, nil }
-
-func (s *ServedTransport) Checkpoint(log string) (vault.Checkpoint, bool, error) {
-	cp, ok := s.Served.Checkpoints[log]
-	return cp, ok, nil
-}
-
-func (s *ServedTransport) Cancel(id string) (string, bool, error) {
-	s.Cancels = append(s.Cancels, id)
-	answer, ok := s.Served.Cancel[id]
-	return answer, ok, nil
-}
-
-// SeenHeads serves as KyIdentity's GET does: from the pin's entry (after = pin sequence - 1)
-// in the pin's log, or from the start of the newest log, through the head.
-func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, vault.Checkpoint, bool, error) {
-	seen := s.Served.Seen
-	if seen == nil || len(seen.Logs) == 0 {
-		return nil, vault.Checkpoint{}, false, nil
-	}
-	from, after := seen.Logs[len(seen.Logs)-1].Index, int64(1)
-	if pin != nil {
-		from, after = pin.Log, pin.Head.Sequence-1
-	}
-	var out []vaultclient.SeenLogLinks
-	for _, l := range seen.Logs {
-		if l.Index < from {
-			continue
-		}
-		var links []vaultclient.SeenLink
-		for _, link := range l.Links {
-			if l.Index != from || link.Link.Sequence > after {
-				links = append(links, link)
-			}
-		}
-		out = append(out, vaultclient.SeenLogLinks{Index: l.Index, Links: links})
-	}
-	return out, seen.Checkpoint, true, nil
-}
-
-func (s *ServedTransport) Notice() (*vault.RestoreNotice, error) { return s.Served.Notice, nil }
-
 // Storage is a client's durable key-value store. Update applies its writes and deletions
-// together or not at all: pins, the cancelled list and its count, and intent deletions that
-// depend on them are one write.
+// together or not at all: pins, the cancelled list and its count, acknowledgements and intent
+// deletions that depend on them are one write.
 type Storage interface {
 	Get(key string) (value []byte, ok bool, err error)
 	// Keys lists the stored keys with prefix.
@@ -162,13 +93,14 @@ func (m *MemoryStorage) Update(set map[string][]byte, remove []string) error {
 }
 
 // Reference is the pkg/vaultclient client over a Storage, with the browser's key names:
-// kydrive-vault-head, -feed, -cancelled and -intent (spec §4.4); the cancelled count and the
-// seen-heads pin under kydrive-vault-cancelled-recorded and kydrive-vault-seen.
+// kydrive-vault-head, -feed, -cancelled and -intent (spec §4.4); the cancelled count, the
+// record pin and acknowledgements under kydrive-vault-cancelled-recorded, kydrive-vault-seen
+// and kydrive-vault-ack.
 type Reference struct {
 	cfg     Config
 	storage Storage
 	// Mutations for the suite's own sensitivity test: each drops one check.
-	skipCancelled, skipRecord, skipPin bool
+	skipCancelled, skipRecord, skipPin, skipPublish, skipAck bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -186,12 +118,18 @@ func (r *Reference) seenKey() string { return "kydrive-vault-seen:" + r.cfg.User
 
 func (r *Reference) intentPrefix() string { return r.key("intent") + ":" }
 
+func (r *Reference) ackPrefix() string { return r.key("ack") + ":" }
+
 func (r *Reference) Seed(s State) error {
-	old, err := r.storage.Keys(r.intentPrefix())
-	if err != nil {
-		return err
+	var remove []string
+	for _, prefix := range []string{r.intentPrefix(), r.ackPrefix()} {
+		old, err := r.storage.Keys(prefix)
+		if err != nil {
+			return err
+		}
+		remove = append(remove, old...)
 	}
-	remove := append(old, r.key("head"), r.key("feed"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey())
+	remove = append(remove, r.key("head"), r.key("feed"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey())
 	set := map[string][]byte{r.key("cancelled-recorded"): []byte(strconv.Itoa(s.CancelledRecorded))}
 	put := func(k string, v any) {
 		data, _ := json.Marshal(v)
@@ -211,6 +149,9 @@ func (r *Reference) Seed(s State) error {
 	}
 	for id, text := range s.Intents {
 		set[r.intentPrefix()+id] = []byte(text)
+	}
+	for _, a := range s.Acks {
+		set[r.ackPrefix()+a] = []byte("1")
 	}
 	return r.storage.Update(set, remove)
 }
@@ -265,6 +206,13 @@ func (r *Reference) Snapshot() (State, error) {
 		}
 		s.Intents[strings.TrimPrefix(k, r.intentPrefix())] = string(data)
 	}
+	acks, err := r.storage.Keys(r.ackPrefix())
+	if err != nil {
+		return State{}, err
+	}
+	for _, k := range acks {
+		s.Acks = append(s.Acks, strings.TrimPrefix(k, r.ackPrefix()))
+	}
 	return s, nil
 }
 
@@ -281,10 +229,14 @@ var codes = []struct {
 	{vaultclient.ErrIntentDamaged, IntentDamaged},
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
+	{errUnrecorded, Unrecorded},
 	{vaultclient.ErrRestoreNotCovered, RestoreNotCovered},
 	{vaultclient.ErrRestoreNotice, RestoreNotice},
 	{vaultclient.ErrRestoreEpochCap, RestoreEpochCap},
 }
+
+// errUnrecorded: §4.4's "Can't record this workspace for your other devices right now".
+var errUnrecorded = errors.New("Can't record this workspace for your other devices right now. Try again shortly.")
 
 // Code is the outcome code of a vaultclient error.
 func Code(err error) string {
@@ -303,19 +255,28 @@ func refused(err error) (Result, error) { return Result{Code: Code(err)}, nil }
 
 // opened is the verified state an open or restore works from.
 type opened struct {
-	state   State
-	session *vaultclient.Session
-	tree    *vaultclient.Tree
-	record  *vaultclient.SeenRecord
-	// unrecorded: the device holds a record pin but the record could not be read. It may open
-	// only at its own recorded head (§4.4).
-	unrecorded bool
-	cancelled  vaultclient.Cancelled
-	intents    []vaultclient.WriteIntent
+	state     State
+	identity  *vaultclient.Identity
+	session   *vaultclient.Session
+	tree      *vaultclient.Tree
+	record    *vaultclient.SeenRecord // nil: no record yet, or none available
+	available bool                    // KyIdentity and the seen-heads witness answered
+	cancelled vaultclient.Cancelled
+	intents   []vaultclient.WriteIntent
 }
 
-// open checks the stored state, the seen-heads record and the membership history, and verifies
-// the feed. A refusal is a non-nil error.
+func (o *opened) slot(vaultID string) *vaultclient.SeenSlot {
+	if o.record == nil {
+		return nil
+	}
+	if s, ok := o.record.Slot(vaultID); ok {
+		return &s
+	}
+	return nil
+}
+
+// open checks the stored state, reads the seen-heads record and the membership history, and
+// verifies the feed. A refusal is the second result.
 func (r *Reference) open(t Transport) (*opened, error, error) {
 	st, err := r.Snapshot()
 	if err != nil {
@@ -341,17 +302,16 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 		}
 		o.intents = append(o.intents, in)
 	}
-	identity, err := r.cfg.Identity.Identity()
-	if err != nil {
+	if o.identity, err = r.cfg.Identity.Identity(); err != nil {
 		return nil, nil, err
 	}
-	if !r.skipRecord {
-		if o.record, err = r.readSeen(t, st.SeenPin, identity); err != nil {
-			return nil, err, nil
+	if o.record, o.available, err = r.readRecord(t, st.SeenPin); err != nil {
+		if Code(err) == Refused {
+			return nil, nil, err
 		}
-		o.unrecorded = o.record == nil && st.SeenPin != nil
+		return nil, err, nil
 	}
-	if o.session, err = vaultclient.NewSession(r.cfg.User, r.cfg.Org, identity); err != nil {
+	if o.session, err = vaultclient.NewSession(r.cfg.User, r.cfg.Org, o.identity); err != nil {
 		return nil, nil, err
 	}
 	records, cp, err := t.Membership()
@@ -377,26 +337,52 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	return o, nil, nil
 }
 
-func (o *opened) slot(vaultID string) *vaultclient.SeenSlot {
-	if o.record == nil {
-		return nil
+// readRecord reads and verifies the seen-heads record (§4.2) from the record pin, reading again
+// twice while its witness is ahead. available is false when KyIdentity or the witness does not
+// answer; a nil record that is available is an account with no record yet.
+func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultclient.SeenRecord, bool, error) {
+	id, err := r.cfg.Identity.Identity()
+	if err != nil {
+		return nil, false, err
 	}
-	if s, ok := o.record.Slot(vaultID); ok {
-		return &s
-	}
-	return nil
-}
-
-// readSeen verifies the record, reading again twice while the witness is ahead (§4.2).
-func (r *Reference) readSeen(t Transport, pin *vaultclient.SeenPin, id *vaultclient.Identity) (*vaultclient.SeenRecord, error) {
 	witness, err := vault.ParsePublicKey(r.cfg.SeenWitnessKey)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	fp := id.PublicKey().Fingerprint()
+	if r.skipRecord {
+		return nil, true, nil
 	}
 	for attempt := 0; ; attempt++ {
-		logs, cp, ok, err := t.SeenHeads(pin)
-		if err != nil || !ok {
-			return nil, err
+		logs, available, err := t.SeenHeads(pin)
+		if err != nil || !available {
+			return nil, false, err
+		}
+		if len(logs) == 0 {
+			if pin != nil {
+				return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
+			}
+			// No record: the witness must not know the account's first log either.
+			_, known, available, err := t.SeenCheckpoint(vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0))
+			if err != nil || !available {
+				return nil, false, err
+			}
+			if known {
+				return nil, true, vaultclient.ErrSeenRefused
+			}
+			return nil, true, nil
+		}
+		last := logs[len(logs)-1]
+		logID := vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, last.Index)
+		if pin != nil && pin.Log == last.Index {
+			logID = pin.Head.Log
+		}
+		cp, known, available, err := t.SeenCheckpoint(logID)
+		if err != nil || !available {
+			return nil, false, err
+		}
+		if !known {
+			return nil, true, vaultclient.ErrSeenRefused
 		}
 		rec, err := vaultclient.VerifySeen(vaultclient.SeenRead{Org: r.cfg.Org, User: r.cfg.User, Identities: []*vaultclient.Identity{id},
 			Pin: pin, Logs: logs, Witness: witness, Checkpoint: cp}, time.Now())
@@ -404,23 +390,17 @@ func (r *Reference) readSeen(t Transport, pin *vaultclient.SeenPin, id *vaultcli
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
-		return &rec, nil
+		return &rec, true, nil
 	}
 }
 
-func (r *Reference) Open(t Transport) (Result, error) {
-	o, refusal, err := r.open(t)
-	if err != nil || refusal != nil {
-		if err != nil {
-			return Result{}, err
-		}
-		return refused(refusal)
-	}
+// checkFeed runs CheckFeed with every floor and the witness's checkpoints of every epoch.
+func (r *Reference) checkFeed(o *opened, t Transport) (vault.Head, error, error) {
 	logs, err := o.session.FeedLogs(o.tree)
 	if err != nil {
-		return refused(err)
+		return vault.Head{}, err, nil
 	}
 	in := vaultclient.FeedCheck{Pin: o.state.FeedPin, FirstOpen: o.state.FeedPin == nil, Record: o.slot(r.vault())}
 	if r.skipPin {
@@ -432,42 +412,93 @@ func (r *Reference) Open(t Transport) (Result, error) {
 	for _, log := range logs[:len(logs)-1] {
 		cp, ok, err := t.Checkpoint(log)
 		if err != nil {
-			return Result{}, err
+			return vault.Head{}, nil, err
 		}
 		if !ok {
-			return Result{Code: Refused}, nil
+			return vault.Head{}, errors.New("The witness has no checkpoint of an epoch the feed holds"), nil
 		}
 		in.Checkpoints = append(in.Checkpoints, cp)
 	}
 	_, known, err := t.Checkpoint(logs[len(logs)-1])
 	if err != nil {
-		return Result{}, err
+		return vault.Head{}, nil, err
 	}
 	in.NextUnknown = !known
 	head, err := o.session.CheckFeed(o.tree, in)
-	if err != nil {
-		return refused(err)
-	}
-	// Without the record, show nothing newer than the head this device last recorded.
-	if o.unrecorded && (o.state.FeedPin == nil || head != *o.state.FeedPin) {
-		return Result{Code: SeenRefused}, nil
-	}
+	return head, err, nil
+}
+
+// restartLink is the link hash of a restart in the feed: link 2 of its epoch's log.
+func restartLink(membership string, r vault.FeedRestart) string {
+	return vault.Link{Sequence: 2, Previous: vault.FeedLog(membership, r.Epoch), Record: vault.FeedEntry{Restart: &r}.Record()}.Hash()
+}
+
+// coveringRestart is the restart of the verified feed that covers floor f without the feed
+// holding it: f is in From's epoch past From, or in an epoch the restart skipped.
+func coveringRestart(o *opened, f vault.Head) (string, bool) {
 	membership, _ := o.session.Head()
-	pins := map[string][]byte{}
-	put := func(k string, v any) {
-		data, _ := json.Marshal(v)
-		pins[k] = data
+	epoch := func(log string) int64 {
+		for e := int64(0); e <= o.tree.Epoch(); e++ {
+			if vault.FeedLog(membership.Log, e) == log {
+				return e
+			}
+		}
+		return -1
 	}
-	put(r.key("head"), membership)
-	put(r.key("feed"), head)
-	if o.record != nil {
-		put(r.seenKey(), o.record.Pin())
+	fe := epoch(f.Log)
+	for _, r := range o.tree.Restarts() {
+		from := epoch(r.From.Log)
+		if fe == from && f.Sequence > r.From.Sequence || fe > from && fe < r.Epoch {
+			return restartLink(membership.Log, r), true
+		}
 	}
-	if err := r.storage.Update(pins, nil); err != nil {
+	return "", false
+}
+
+func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
+	o, refusal, err := r.open(t)
+	if err != nil {
 		return Result{}, err
 	}
-	res := Result{Code: OK, Head: &head, Intents: map[string]string{},
+	if refusal != nil {
+		return refused(refusal)
+	}
+	head, refusal, err := r.checkFeed(o, t)
+	if err != nil {
+		return Result{}, err
+	}
+	if refusal != nil {
+		return refused(refusal)
+	}
+	membership, _ := o.session.Head()
+
+	// §5.2: a restart covering one of this device's floors opens only once its user chose to.
+	var acks []string
+	floors := []vault.Head{}
+	if o.state.FeedPin != nil {
+		floors = append(floors, *o.state.FeedPin)
+	}
+	if s := o.slot(r.vault()); s != nil {
+		floors = append(floors, s.Feed)
+	}
+	for _, f := range floors {
+		if o.tree.Holds(f) || r.skipAck {
+			continue
+		}
+		hash, ok := coveringRestart(o, f)
+		if !ok || slices.Contains(o.state.Acks, hash) || slices.Contains(acks, hash) {
+			continue
+		}
+		if !acknowledge {
+			return Result{Code: AckRequired, Ack: hash}, nil
+		}
+		acks = append(acks, hash)
+	}
+
+	// Reconcile every stored intent (§4.4).
+	res := Result{Code: OK, Intents: map[string]string{},
 		Reduced: o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
+	var publish []vaultclient.WriteIntent
 	for _, intent := range o.intents {
 		outcome, err := o.session.SettleIntent(o.tree, intent, "", &o.cancelled)
 		if err == nil && outcome == vaultclient.IntentKeep {
@@ -484,9 +515,8 @@ func (r *Reference) Open(t Transport) (Result, error) {
 		}
 		switch outcome {
 		case vaultclient.IntentPublish:
-			// Deleted only once a seen-heads checkpoint names an entry holding H (§4.4), which
-			// the web client's publish step does.
-			res.Intents[intent.ID] = IntentPublish
+			publish = append(publish, intent)
+			res.Intents[intent.ID] = IntentKeep // until the record holds it
 		case vaultclient.IntentCancelled:
 			// The list and its count are stored before, and with, the intent's deletion.
 			set := map[string][]byte{r.key("cancelled"): o.cancelled.Encode(),
@@ -499,19 +529,148 @@ func (r *Reference) Open(t Transport) (Result, error) {
 			res.Intents[intent.ID] = IntentKeep
 		}
 	}
+	remaining := func() bool {
+		for _, v := range res.Intents {
+			if v == IntentKeep {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Publish before display (§4.4).
+	slot := vaultclient.SeenSlot{Vault: r.vault(), Membership: membership, Feed: head, Epoch: o.tree.Epoch()}
+	if rs := o.tree.Restarts(); o.tree.Epoch() > 0 && len(rs) > 0 {
+		slot.Via = restartLink(membership.Log, rs[len(rs)-1])
+	}
+	rec, err := r.publish(t, o, slot)
+	if err != nil {
+		if !errors.Is(err, errUnrecorded) {
+			return refused(err)
+		}
+		switch {
+		case o.state.FeedPin != nil && *o.state.FeedPin == head:
+			// The head this device recorded and showed before.
+		case slices.ContainsFunc(publish, func(in vaultclient.WriteIntent) bool { return in.Head == head }):
+			res.NotRecorded = true // its own write: shown with the marker, never pinned
+		default:
+			return Result{Code: Unrecorded}, nil
+		}
+		res.Shown, res.Held = &head, remaining()
+		return res, nil
+	}
+	set := map[string][]byte{}
+	put := func(k string, v any) {
+		data, _ := json.Marshal(v)
+		set[k] = data
+	}
+	put(r.key("head"), membership)
+	put(r.key("feed"), head)
+	if rec != nil {
+		put(r.seenKey(), rec.Pin())
+	}
+	for _, a := range acks {
+		set[r.ackPrefix()+a] = []byte("1")
+	}
+	var remove []string
+	for _, in := range publish {
+		remove = append(remove, r.intentPrefix()+in.ID)
+		res.Intents[in.ID] = IntentPublished
+	}
+	if err := r.storage.Update(set, remove); err != nil {
+		return Result{}, err
+	}
+	res.Shown, res.Held = &head, remaining()
 	return res, nil
+}
+
+// recordHolds reports whether rec's head entry holds slot's heads for its vault.
+func recordHolds(rec *vaultclient.SeenRecord, slot vaultclient.SeenSlot) bool {
+	if rec == nil {
+		return false
+	}
+	s, ok := rec.Slot(slot.Vault)
+	return ok && s.Feed == slot.Feed && s.Membership == slot.Membership
+}
+
+// publish makes the record hold slot: it appends an entry unless the verified record already
+// holds it (re-anchoring after a seen-heads witness restore if this device has a record pin),
+// re-reads after every PUT, and after a 412 checks the feed against the new record and tries
+// again, three times at most. It returns the record that holds slot, or errUnrecorded.
+func (r *Reference) publish(t Transport, o *opened, slot vaultclient.SeenSlot) (*vaultclient.SeenRecord, error) {
+	rec := o.record
+	if r.skipPublish {
+		return rec, nil
+	}
+	if !o.available {
+		return nil, errUnrecorded
+	}
+	reanchor := rec != nil && o.state.SeenPin != nil && rec.WitnessRestoredMS > rec.Entry.SeenRestoredMS
+	if recordHolds(rec, slot) && !reanchor {
+		return rec, nil
+	}
+	for conflicts := 0; ; {
+		var writes []vaultclient.SeenWrite
+		if rec == nil {
+			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, []vaultclient.SeenSlot{slot}, 0, false)
+			if err != nil {
+				return nil, err
+			}
+			writes = []vaultclient.SeenWrite{w}
+		} else {
+			slots := slices.DeleteFunc(slices.Clone(rec.Entry.Slots), func(s vaultclient.SeenSlot) bool { return s.Vault == slot.Vault })
+			var err error
+			if writes, err = rec.Append(o.identity, r.cfg.Device, append(slots, slot), rec.WitnessRestoredMS); err != nil {
+				return nil, err
+			}
+		}
+		answer := PutAccepted
+		for _, w := range writes {
+			var err error
+			if answer, err = t.PutSeen(w); err != nil {
+				return nil, err
+			}
+			if answer != PutAccepted {
+				break
+			}
+		}
+		var pin *vaultclient.SeenPin
+		if rec != nil {
+			p := rec.Pin()
+			pin = &p
+		}
+		next, available, err := r.readRecord(t, pin)
+		if err != nil || !available {
+			return nil, errUnrecorded // a stalled witness, a withheld entry or an outage
+		}
+		if recordHolds(next, slot) {
+			return next, nil
+		}
+		if answer != PutPreconditionFailed {
+			return nil, errUnrecorded
+		}
+		if conflicts++; conflicts == 3 {
+			return nil, errUnrecorded
+		}
+		// §4.3 again against the record another device just wrote.
+		o.record = next
+		if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
+			return nil, errors.Join(refusal, err)
+		}
+		rec = next
+	}
 }
 
 func (r *Reference) Restore(t Transport) (Result, error) {
 	o, refusal, err := r.open(t)
-	if err != nil || refusal != nil {
-		if err != nil {
-			return Result{}, err
-		}
+	if err != nil {
+		return Result{}, err
+	}
+	if refusal != nil {
 		return refused(refusal)
 	}
-	if o.unrecorded {
-		return Result{Code: SeenRefused}, nil
+	if !o.available {
+		return Result{Code: Unrecorded}, nil
 	}
 	head, err := o.session.FeedHead(o.tree)
 	if err != nil {

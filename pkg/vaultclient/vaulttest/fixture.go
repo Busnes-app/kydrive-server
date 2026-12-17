@@ -1,20 +1,23 @@
 // Package vaulttest is the rollback-protection conformance suite (rollback protection spec §8,
 // docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md). Generate builds
-// table-driven scenarios with freshly signed fixtures; each is the device's stored state, what
-// KyDrive, the witnesses and KyIdentity serve, and the outcome the reference client reaches. A
-// client passes when it reaches the same outcome through its real storage and request layer.
+// table-driven scenarios with freshly signed fixtures. A scenario holds the device's stored
+// state, what KyDrive, the witnesses and KyIdentity serve and answer at each step, and exactly
+// what the device must show, store and send. A client passes when it reaches every Want through
+// its real storage and request layer.
 //
 // Three adapters plug in:
 //   - Device is the client under test. Each step is a new start of the app: only what the
 //     client stored carries over. Reference is the pkg/vaultclient implementation.
 //   - Storage is the durable key-value store under Reference: MemoryStorage here, browser
 //     storage under WebAssembly, the OS keystore-backed database in a native client.
-//   - Transport is the request layer. Served answers from a scenario's fixture in memory; a
-//     native client serves the same JSON through its own HTTP stack.
+//   - Transport is the request layer. ServedTransport plays the servers from a step's fixture,
+//     including KyIdentity's seen-heads PUT (If-Match, 412, lost responses) and the seen-heads
+//     witness, which it signs for with the fixture's test witness key. A native client serves
+//     the same fixture through its own HTTP stack.
 //
-// Fixtures carry witness checkpoints signed when Generate ran, and devices accept a checkpoint
-// for vault.MaxCheckpointAge (5 minutes), so export them (cmd/vault-conformance) just before a
-// run.
+// Fixtures carry feed witness checkpoints signed when Generate ran, and devices accept a
+// checkpoint for vault.MaxCheckpointAge (5 minutes), so export them (cmd/vault-conformance)
+// just before a run. They hold throwaway private keys: treat an export as test credentials.
 package vaulttest
 
 import (
@@ -37,7 +40,8 @@ const (
 	CancelledSaved = "cancelled_saved"
 	// The stored cancelled list is damaged (ErrCancelledDamaged).
 	CancelledDamaged = "cancelled_damaged"
-	// The cancelled list is full; the intent stays and the vault is held (ErrTooManyCancelled).
+	// The cancelled list is full; the intent stays and writes are held (ErrTooManyCancelled).
+	// The vault is still read after publish before display.
 	TooManyCancelled = "too_many_cancelled"
 	// A stored write intent is damaged (ErrIntentDamaged).
 	IntentDamaged = "intent_damaged"
@@ -45,31 +49,51 @@ const (
 	SeenRefused = "seen_refused"
 	// The seen-heads witness names a later record head than KyIdentity served (ErrSeenBehind).
 	SeenBehind = "seen_behind"
+	// The head could not be recorded for the account's other devices (§4.4): the record is
+	// unavailable, the PUT failed, three 412s, or the witness never named the append.
+	Unrecorded = "unrecorded"
+	// A restart covers a floor of this device that it has not acknowledged (§5.2).
+	AckRequired = "ack_required"
 	// A restart would not cover a floor this device holds (ErrRestoreNotCovered).
 	RestoreNotCovered = "restore_not_covered"
 	// The restore notice does not verify or bind the restart (ErrRestoreNotice).
 	RestoreNotice = "restore_notice"
 	// The restart passes an epoch cap (ErrRestoreEpochCap).
 	RestoreEpochCap = "restore_epoch_cap"
+	// Any other refusal: a membership history, feed or checkpoint that does not verify.
+	Refused = "refused"
 )
 
 // Intent outcomes, per stored intent ID.
 const (
-	IntentKeep      = "keep"
-	IntentPublish   = "publish"
+	IntentKeep = "keep"
+	// IntentPublished: the record holds H and the intent was deleted.
+	IntentPublished = "published"
+	// IntentCancelled: H and its records joined the cancelled list and the intent was deleted.
 	IntentCancelled = "cancelled"
 )
 
 // Step actions.
 const (
-	// ActionOpen opens the vault: membership history, seen-heads record (when served), feed,
-	// then reconciliation of every stored intent.
+	// ActionOpen opens the vault: seen-heads record, membership history, feed, acknowledgement
+	// of restarts, reconciliation of every stored intent, then publish before display.
 	ActionOpen = "open"
 	// ActionRestore is a manager's acceptance of a restored copy: SignFeedRestart with the
 	// device's floors, the first epoch the witness does not know and the served notice.
 	ActionRestore = "restore"
 	// ActionIntentID makes a new intent ID at Step.NowMS.
 	ActionIntentID = "intent_id"
+)
+
+// PUT outcomes KyIdentity's fake plays, in order, one per PUT; "ok" once the list runs out.
+const (
+	PutOK = "ok"
+	// PutConflict: another device appends Concurrent's next entry first, so this PUT gets 412.
+	PutConflict = "conflict"
+	// PutLost: the entry is appended but the response is lost.
+	PutLost = "lost"
+	// PutDown: KyIdentity does not answer and appends nothing.
+	PutDown = "down"
 )
 
 // Secrets is an account identity's private material (vaultclient.Identity.Secrets), test keys
@@ -87,8 +111,10 @@ func (s Secrets) Identity() (*vaultclient.Identity, error) {
 
 // Config is what a device holds from its own configuration and keystore, never from a server.
 type Config struct {
-	Org      string                           `json:"org"`
+	Org string `json:"org"`
+	// User is the account; Device names this device in the record entries it writes.
 	User     string                           `json:"user"`
+	Device   string                           `json:"device"`
 	Identity Secrets                          `json:"identity"`
 	Invite   vaultclient.Invitation           `json:"invite"`
 	Keys     map[string]vaultclient.MemberKey `json:"keys"`
@@ -117,9 +143,10 @@ func (c Config) Trust() (vault.NoticeTrust, error) {
 // State is one device's stored state for the scenario's vault: what survives a restart of the
 // app. Text values are stored bytes exactly; a nil pointer is absent, "" is zero bytes.
 type State struct {
-	MembershipPin *vault.Head          `json:"membership_pin,omitempty"`
-	FeedPin       *vault.Head          `json:"feed_pin,omitempty"`
-	SeenPin       *vaultclient.SeenPin `json:"seen_pin,omitempty"`
+	MembershipPin *vault.Head `json:"membership_pin,omitempty"`
+	// FeedPin is the newest head this device recorded and showed (§4.4 step 4).
+	FeedPin *vault.Head          `json:"feed_pin,omitempty"`
+	SeenPin *vaultclient.SeenPin `json:"seen_pin,omitempty"`
 	// Cancelled is the stored cancelled list (vaultclient.Cancelled.Encode), and
 	// CancelledRecorded the count stored with the pins (Cancelled.Recorded).
 	Cancelled         *string `json:"cancelled,omitempty"`
@@ -127,13 +154,31 @@ type State struct {
 	// Intents are stored write intents by ID (vaultclient.WriteIntent.Encode), each under its
 	// own key.
 	Intents map[string]string `json:"intents,omitempty"`
+	// Acks are the restart link hashes this device's user chose to open (§5.2), sorted.
+	Acks []string `json:"acks,omitempty"`
 }
 
-// SeenServed is the account's seen-heads record as KyIdentity holds it, every log in full,
-// and the seen-heads witness's checkpoint of the head log.
+// SeenServed is the account's seen-heads record as KyIdentity holds it and the seen-heads
+// witness's state. ServedTransport plays both through a step, appending what the device PUTs.
 type SeenServed struct {
-	Logs       []vaultclient.SeenLogLinks `json:"logs"`
-	Checkpoint vault.Checkpoint           `json:"checkpoint"`
+	// Logs are what KyIdentity still holds, oldest first; each log's ID is in LogIDs. A log
+	// may start after its first entry when earlier ones were compacted. Empty: no record yet.
+	Logs   []vaultclient.SeenLogLinks `json:"logs"`
+	LogIDs []string                   `json:"log_ids"`
+	// Witness are the heads the seen-heads witness holds, one per log it knows.
+	Witness []vault.Head `json:"witness"`
+	// RestoredMS is the witness's restore stamp on every checkpoint it signs.
+	RestoredMS int64 `json:"restored_ms,omitempty"`
+	// WitnessML and WitnessEd are the test witness's private seeds, for the fake to sign
+	// checkpoints with.
+	WitnessML []byte `json:"witness_ml"`
+	WitnessEd []byte `json:"witness_ed"`
+	// Put scripts KyIdentity's answers to the device's PUTs (PutOK, PutConflict, ...).
+	Put []string `json:"put,omitempty"`
+	// Concurrent are other devices' entries, appended one per PutConflict.
+	Concurrent []vaultclient.SeenWrite `json:"concurrent,omitempty"`
+	// Stalled: the witness does not advance past the heads in Witness.
+	Stalled bool `json:"stalled,omitempty"`
 }
 
 // Served is what the servers answer during one step.
@@ -147,34 +192,49 @@ type Served struct {
 	// Cancel is KyDrive's answer to POST /api/vaults/{id}/intents/{intent_id}/cancel by intent
 	// ID: committed, cancelled or expired. Missing is no answer.
 	Cancel map[string]string `json:"cancel,omitempty"`
-	// Seen is the seen-heads record. Nil is no answer from KyIdentity or its witness: a device
-	// holding a record pin then opens only at its own recorded head (§4.4); one without a pin
-	// treats the record as absent (reduced assurance).
+	// Seen is the seen-heads record and its witness. Nil: neither answers (an outage).
 	Seen *SeenServed `json:"seen,omitempty"`
 	// Notice is the operator's restore notice KyDrive serves for a restore step, or nil.
 	Notice *vault.RestoreNotice `json:"notice,omitempty"`
 }
 
-// Want is the outcome a step must reach.
+// Want is exactly what a step must reach. Every field is compared.
 type Want struct {
 	Code string `json:"code"`
-	// Head is the confirmed feed head, for OK.
-	Head *vault.Head `json:"head,omitempty"`
-	// Reduced is reduced assurance (§4.5) on an OK open.
+	// Shown is the feed head the device shows; nil when it shows nothing.
+	Shown *vault.Head `json:"shown,omitempty"`
+	// Reduced is reduced assurance (§4.5), offered with Open and Cancel.
 	Reduced bool `json:"reduced,omitempty"`
+	// NotRecorded: the shown head is the device's own write, not yet recorded for its other
+	// devices (§4.4's one exception); it is not pinned.
+	NotRecorded bool `json:"not_recorded,omitempty"`
+	// Held: writes wait, because an intent is still stored.
+	Held bool `json:"held,omitempty"`
 	// Intents are each stored intent's outcome on an open.
 	Intents map[string]string `json:"intents,omitempty"`
-	// Restart is the restart a restore step signs, without its signature.
+	// Ack is the link hash of the restart the device asks its user to acknowledge.
+	Ack string `json:"ack,omitempty"`
+	// Restart is the restart a restore step signs; its signature must verify as the next entry
+	// of the served feed.
 	Restart *vault.FeedRestart `json:"restart,omitempty"`
-	// Stored is the state after the step, when checked: the feed pin, the recorded count and
-	// the intent IDs still stored (their text is not compared).
-	Stored *State `json:"stored,omitempty"`
+	// Recorded is the feed head the record's head entry holds for the vault after the step, and
+	// Appends how many entries the device appended; both are checked on KyIdentity's state
+	// whenever the step serves a record.
+	Recorded *vault.Head `json:"recorded,omitempty"`
+	Appends  int         `json:"appends"`
+	// Stored is the whole state after the step; nil means unchanged. With StoredSeenPinAtHead,
+	// Stored.SeenPin is ignored and the stored record pin must be KyIdentity's head after the
+	// step (its hash depends on the device's own signature).
+	Stored              *State `json:"stored,omitempty"`
+	StoredSeenPinAtHead bool   `json:"stored_seen_pin_at_head,omitempty"`
 }
 
 // Step is one start of the app.
 type Step struct {
 	Action string `json:"action"`
 	Served Served `json:"served"`
+	// Acknowledge: the user chooses "Open the restored copy" if the device asks.
+	Acknowledge bool `json:"acknowledge,omitempty"`
 	// NowMS is the time an intent_id step makes an ID at.
 	NowMS int64 `json:"now_ms,omitempty"`
 	Want  Want  `json:"want"`
@@ -198,7 +258,7 @@ type Fixtures struct {
 }
 
 // FixturesVersion is the export format's version.
-const FixturesVersion = 1
+const FixturesVersion = 2
 
 func encodeKey(raw []byte) string { return base64.StdEncoding.EncodeToString(raw) }
 
