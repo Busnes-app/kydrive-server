@@ -174,6 +174,13 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   org ID leaving KyDrive (`TestVaultRestartReportOrgTag`). Without a URL it
   warns at start and keeps reports queued (`TestVaultRestartReportDelivery`,
   `TestVaultRestartReportQueuedWithoutURL`).
+- `vault_selfcheck.go` (rollback spec §6.2): `RunVaultSelfCheck` (a scheduled job, on an
+  install with vault keys) runs `drive.Store.CheckVaultFeeds` every 10 minutes through
+  `vault.WitnessGetter(KYDRIVE_VAULT_WITNESS_URL)`, logs one `[VAULT] self-check:` line of
+  totals and `[VAULT] ALERT self-check:` for divergence, restore marks, check errors on two
+  sweeps running, feeds fenced over 24 h and vaults at 32 epochs. No line names a vault, org,
+  log or head (`TestVaultSelfCheckExportsOnlyTotals`). Without a witness URL it warns at start
+  and exports only database totals.
 - `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions
   and upload completions take an optional `KyDrive-Vault-Intent` header (base64url JSON
   `{id, base}`; `id` is 12 hex digits of creation time in Unix ms then 80 random bits;

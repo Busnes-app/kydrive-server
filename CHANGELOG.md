@@ -4,6 +4,17 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault divergence self-check** (rollback protection spec §6.2): a job every 10 minutes
+  compares each vault's feed with the feed witness, using public data only (no member keys):
+  a witness head past KyDrive's or forked from it, a past epoch's checkpoint the witness lost,
+  or a witness that knows the epoch after KyDrive's counts as divergent. It exports only
+  unlabelled totals as expvar gauges (`kydrive_vault_witness_divergent`, `_restore_marked`,
+  `_check_errors`, `_sweep_completed_timestamp`, `kydrive_vault_feeds_fenced`,
+  `kydrive_vault_notices_unused`, `kydrive_vault_restart_reports_stuck`,
+  `kydrive_vault_intents_cancelled`, `kydrive_vault_epochs_high`) and a
+  `[VAULT] self-check:` summary line; alert-worthy totals log `[VAULT] ALERT self-check:`.
+  It needs `KYDRIVE_VAULT_WITNESS_URL` to poll the witness (startup warns without it).
+
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a

@@ -138,6 +138,18 @@ Own drive schema and domain operations over the application's database and blob 
   can release the session claim without deleting staged data. Local filesystem calls are not
   forcibly interrupted. `admission_test.go` covers fairness, busy retries, the budget and a noisy-org
   load run (`KYDRIVE_LOAD_MIB=<n>` for a measured run).
+- `vault_selfcheck.go` (rollback spec §6.2, advisory): `CheckVaultFeeds` compares, per vault,
+  the feed witness's checkpoint of each epoch KyDrive holds (current, and each restart's From
+  log) and of the next epoch with KyDrive's feed, reading the witness before re-reading KyDrive
+  (KyDrive commits first, so a witness ahead is never a race; a vault whose epoch moved is
+  skipped). Divergent: the witness knows epoch current+1; a head past KyDrive's (current) or the
+  restart's `Lost` (past); a head at or before KyDrive's own head of the epoch that is not
+  KyDrive's link at that sequence; a past epoch the witness does not know. A missing current
+  epoch is lag, not divergence. Restore marked: a checkpoint's `restored_ms` above the vault's
+  `witness_restored`. A failed poll or unverified checkpoint is a check error. It sets only
+  unlabelled expvar gauges (`kydrive_vault_witness_*`, fenced feeds, unused notices, restart
+  reports stuck past 15 min, cancelled intents, vaults at `VaultEpochAlert` epochs) and returns
+  `VaultSelfCheck` totals; nothing it exports names a vault. Tests: `internal/api/vault_selfcheck_test.go`.
 - `vault_meter.go` (Daybreak DB-H2, drive schema 42): `CommitVaultRecord`, `BindVaultEditor`
   and `ApplyVaultOp` (tree statements, `vault_tree.go`) call `chargeVault` in their transaction, charging rows and bytes to the
   org and to the signer's share of it (`drive_vault_usage`, user '' for the org). Usage is

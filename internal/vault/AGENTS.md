@@ -23,6 +23,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   bytes it always did.
 - Accept only age `mlkem768x25519` hybrid recipients (`ValidRecipient`). Post-quantum marketing
   claims rest on it (`docs/superpowers/specs/2026-11-28-kydrive-pq-status.md`).
+- `WitnessGetter` (`witnessclient.go`) is the one witness reader for server-side callers (the
+  notice tool and the self-check): `GET /v1/logs/{log}`, no redirects, 10 s, `ErrMissing` on
+  404. It returns the checkpoint unverified; callers verify it with the witness key.
 - Browser WebAssembly builds the wire verification code. The SQLite witness is native-only.
 
 - Sign document revisions and room bindings under separate domains. The signed scope includes
