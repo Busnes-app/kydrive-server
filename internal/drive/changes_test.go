@@ -289,6 +289,7 @@ var noChange = map[string]string{
 	"RecordOrphanSweep":       "records a sweep mark and dates erasures; no item changes",
 	"ApplyOrgs":               "the org registry is not items",
 	"ApplyOrgPage":            "the org registry is not items",
+	"RestoreReplay":           "read",
 	"ApproveLink":             "device credential bookkeeping",
 	"ApprovePhone":            "device credential bookkeeping",
 	"Authorize":               "read",

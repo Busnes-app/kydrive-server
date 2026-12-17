@@ -23,7 +23,7 @@ Interface and behaviour changes, newest first.
   `expired`. Outcomes are kept 30 days (plus a margin) from the intent's time, past any write's 24-hour window. Drive schema 54 adds
   `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
   separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
-- **The org poll reads KyIdentity's erasure and org feeds to their head before it makes the org mirror fresh**, so a restored cell serves no customer org until it has replayed every erasure, however long the feed.
+- **A restored cell serves no customer org until it has replayed KyIdentity's erasure and org feeds to their head**, however long they are (`restore_replay`, set by the restore's cursor reset). Routine polls of a live cell are unchanged: one read per feed, freshness renewed each poll.
 - **Hosted builds run `bulk-restore` only with `KYDRIVE_HOSTED_BULK_RESTORE=on`** (off by default).
 - **Hosted org purge completes under the hosted bucket policy (#303).**
   - The hosted app key may not delete object versions. An org purge now hides the org's objects with delete markers, and the bucket's 35-day lifecycle erases them.

@@ -87,3 +87,30 @@ func TestRestoreFenceBlocksDeletedAndSupersededOrgs(t *testing.T) {
 		t.Fatal("a superseded database was opened")
 	}
 }
+
+// While a restore's replay is under way no customer org is served, even on a fresh mirror;
+// the ApplyOrgs that makes the mirror fresh at the feed's head ends the replay.
+func TestRestoreReplayHoldsCustomerOrgs(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	served := func(org string) bool {
+		t.Helper()
+		_, active, err := o.d.OrgActive(o.ctx, org)
+		noErr(t, "org active", err)
+		return active
+	}
+	o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, drive.RestoreReplaySetting, "1")
+	if _, replaying, err := o.d.RestoreReplay(o.ctx); err != nil || !replaying || served("org-a") || !served(o.d.LocalOrg()) {
+		t.Fatal("a customer org is served during a restore's replay, or the staff org is not")
+	}
+	_, err := o.d.ApplyOrgPage(o.ctx, nil, 1)
+	noErr(t, "page", err)
+	if served("org-a") {
+		t.Fatal("a page before the feed's head ended the replay")
+	}
+	_, err = o.d.ApplyOrgs(o.ctx, nil, 1)
+	noErr(t, "head", err)
+	if _, replaying, _ := o.d.RestoreReplay(o.ctx); replaying || !served("org-a") {
+		t.Fatal("reaching the feed's head did not end the replay")
+	}
+}

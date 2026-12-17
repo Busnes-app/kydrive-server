@@ -80,7 +80,8 @@ cell records and carries out no member erasure. It closes an erased account at o
 the erasure with KyIdentity. An org deleted meanwhile is blocked at once on the live cell; only
 its purge waits, and bulk-restore leaves it out (rerun it if the import reports a changed
 ledger). The restored cell reads KyIdentity's erasures and orgs again from the start and serves
-no customer org until it has replayed them all. A hosted build runs bulk-restore only with
+no customer org until it has replayed them all (it logs its progress, and alerts after 30
+minutes). A hosted build runs bulk-restore only with
 `KYDRIVE_HOSTED_BULK_RESTORE=on`; it is off by default until hosted restore is qualified. If the lease lapses (a stalled restore, or more than two hours
 between bulk-restore and the import), the restore aborts: it hides every copy it made, and the
 opened directory can no longer be restored or imported. Open the capsule again. It reads the ledger again

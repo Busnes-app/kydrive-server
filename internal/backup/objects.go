@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -505,6 +506,10 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, l
 		if _, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, k); err != nil {
 			return err
 		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		drive.RestoreReplaySetting, strconv.FormatInt(time.Now().Unix(), 10), time.Now().UTC()); err != nil {
+		return err
 	}
 	journal.Ledger, journal.Finished = ledgerHash(ledger), true
 	if err := writeRestoreJournal(openedDir, journal); err != nil {

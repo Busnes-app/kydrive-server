@@ -133,6 +133,12 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 				return err
 			}
 		}
+		// The replay of both feeds from the start must reach their head before any customer
+		// org is served (drive.RestoreReplaySetting).
+		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`),
+			drive.RestoreReplaySetting, strconv.FormatInt(time.Now().Unix(), 10), time.Now().UTC()); err != nil {
+			return err
+		}
 		if s.drive.Multi() {
 			if err := drive.ResetSuiteFeed(ctx, tx); err != nil {
 				return err

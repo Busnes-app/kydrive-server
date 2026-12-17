@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -217,12 +219,86 @@ func TestRestoredCellServesNoOrgUntilTheReplayIsComplete(t *testing.T) {
 	if served() || m.state(t, "fay") != "active/"+erasedOrg {
 		t.Fatalf("the org was served before the replay finished (fay %q)", m.state(t, "fay"))
 	}
+	// A restart mid-replay: the replay state is durable, so the new server keeps the org
+	// unserved and goes on from the saved progress.
+	m.srv = api.NewServer(m.cfg, m.st)
+	if m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='restore_replay'`) != 1 || served() {
+		t.Fatal("the replay state did not survive a restart")
+	}
+	if v, err := m.st.Settings().GetSetting(ctx, store.ErasedSince); err != nil || v != "50000" {
+		t.Fatalf("replay progress not saved: %q %v", v, err)
+	}
 	f.down = false
 	failPastCap.Store(false)
 	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !served() || m.state(t, "fay") != "inactive/"+erasedOrg {
+	if !served() || m.state(t, "fay") != "inactive/"+erasedOrg || m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='restore_replay'`) != 0 {
 		t.Fatalf("after the replay: served %t, fay %q", served(), m.state(t, "fay"))
+	}
+}
+
+// A live cell (no restore replay) keeps serving through a slow or failing KyIdentity feed:
+// each routine poll applies what it reads and renews the org mirror's freshness, and a poll
+// that fails leaves the freshness it had. Here the erased feed holds more than one read's worth
+// (the client's page cap) and the read past it fails.
+func TestLiveCellKeepsServingThroughAFailingFeed(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	ctx := context.Background()
+	const total = 50_500
+	f.erasedFeed = func(since, limit int64) string {
+		if since >= 50_000 {
+			f.down = true // the tail fails
+		}
+		var b strings.Builder
+		b.WriteString(`{"subjects":[`)
+		last := min(since+limit, total)
+		for rev := since + 1; rev <= last; rev++ {
+			if rev > since+1 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"sub":"gone","org_id":%q,"revision":%d}`, erasedOrg, rev)
+		}
+		b.WriteString(`]`)
+		if last < total {
+			fmt.Fprintf(&b, `,"next":"%d"`, last)
+		}
+		b.WriteString(`}`)
+		return b.String()
+	}
+	// The mirror is about to expire.
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=? WHERE key='orgs_fresh_until'`, strconv.FormatInt(time.Now().Add(5*time.Second).Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+	freshFor := func() time.Duration {
+		t.Helper()
+		v, err := m.st.Settings().GetSetting(ctx, "orgs_fresh_until")
+		if err != nil {
+			t.Fatal(err)
+		}
+		unix, _ := strconv.ParseInt(v, 10, 64)
+		return time.Until(time.Unix(unix, 0))
+	}
+	served := func() bool {
+		t.Helper()
+		_, active, err := m.st.Drive().OrgActive(ctx, erasedOrg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return active
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
+		t.Fatal("a routine poll that read up to the page cap:", err)
+	}
+	if !served() || freshFor() < 30*time.Minute {
+		t.Fatalf("a routine poll did not renew the mirror: served %t, fresh for %s", served(), freshFor())
+	}
+	before := freshFor()
+	if err := api.PollOrgsForTest(m.srv, ctx); err == nil {
+		t.Fatal("a poll whose read failed succeeded")
+	}
+	if !served() || freshFor() > before {
+		t.Fatalf("a failed poll took the cell out of service or renewed it: served %t", served())
 	}
 }
