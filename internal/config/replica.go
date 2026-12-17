@@ -80,8 +80,8 @@ func ReplicaFingerprint(c *Config) map[string]string {
 		fields["KYDRIVE_VAULT_RESTORE_KEYS"] = strings.Join(keys, ",")
 	}
 	if c.Vault.RestartReportURL != "" {
+		// The URL only: each replica may roll its bearer token separately.
 		fields["KYDRIVE_VAULT_RESTART_REPORT_URL"] = c.Vault.RestartReportURL
-		fields["KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE"] = c.Vault.RestartReportToken
 	}
 	if c.Vault.Publisher != nil && c.Vault.Witness != nil {
 		fields["KYDRIVE_VAULT_PUBLISHER_KEY_FILE"] = string(c.Vault.Publisher.Public().Bytes())

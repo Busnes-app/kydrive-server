@@ -163,7 +163,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust
   (`VaultConfig.NoticeTrust`); `GET /api/vaults/{id}/notices` serves a vault's operator restore
   notices to members (`{notices}`; `TestVaultRestartNotice`).
-- `vault_restart_report.go`: `RunVaultRestartReports` (a scheduled job) posts undelivered
+- `vault_restart_report.go`: with `KYDRIVE_VAULT_RESTART_REPORT_URL` set, the restart route
+  delivers the report before the restart commits (`restartReporter`, 5 s; a failure is 503 and
+  no restart). `RunVaultRestartReports` (a scheduled job) posts undelivered
   restart reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each
   minute, oldest first, stopping at the first failure, which stays undelivered; a backlog older
   than 15 minutes logs `[VAULT] ALERT` each pass. The outbound report is only `vault`,

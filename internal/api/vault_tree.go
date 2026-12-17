@@ -99,7 +99,7 @@ func (s *Server) restartVaultFeed(w http.ResponseWriter, r *http.Request, user s
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	if err := s.store.Drive().RestartVaultFeed(r.Context(), user, in.Restart, in.Checkpoint, in.FeedCheckpoint, s.config.Vault.Witness, s.config.Vault.NoticeTrust(), s.now); err != nil {
+	if err := s.store.Drive().RestartVaultFeed(r.Context(), user, in.Restart, in.Checkpoint, in.FeedCheckpoint, s.config.Vault.Witness, s.config.Vault.NoticeTrust(), s.restartReporter(), s.now); err != nil {
 		s.vaultError(w, err)
 		return
 	}

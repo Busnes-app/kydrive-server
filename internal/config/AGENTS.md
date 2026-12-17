@@ -46,7 +46,7 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   development) and its optional `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` (read through
   `applysetup.Secret`) name the fleet monitor's event log; a multi-tenant install with vault keys
   requires the URL (`TestHostedVaultRequiresRestartReportURL` in `gate_kye2e_test.go`). Replica checks
-  fingerprint each only when set (`TestVaultRestoreTrust`).
+  fingerprint each only when set, the report URL but not its token (`TestVaultRestoreTrust`).
 - `KYDRIVE_VAULT_GATEWAY_KEY` (standard base64 Ed25519 public key, needs the vault keys) is the
   vault gateway's relay admin key. It verifies the gateway's history reports; without it every
   vault edit relay check is refused. Replica checks do not fingerprint it yet.

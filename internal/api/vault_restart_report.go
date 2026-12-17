@@ -78,6 +78,22 @@ func (s *Server) deliverRestartReports(ctx context.Context) error {
 	return nil
 }
 
+// restartReporter delivers a restart's report during its acceptance (drive.RestartVaultFeed),
+// or is nil when no event log is configured (single-tenant only).
+func (s *Server) restartReporter() func(context.Context, drive.VaultRestartReport) error {
+	if s.config.Vault.RestartReportURL == "" {
+		return nil
+	}
+	return func(ctx context.Context, r drive.VaultRestartReport) error {
+		ctx, cancel := context.WithTimeout(ctx, restartReportAcceptTimeout)
+		defer cancel()
+		return s.sendRestartReport(ctx, r)
+	}
+}
+
+// restartReportAcceptTimeout bounds a delivery made while a restart's transaction is open.
+const restartReportAcceptTimeout = 5 * time.Second
+
 func (s *Server) sendRestartReport(ctx context.Context, r drive.VaultRestartReport) error {
 	// The spec's four fields only: the org stays an outbox key.
 	body, _ := json.Marshal(map[string]any{"kind": "kydrive.vault.feed_restart", "report": map[string]any{
