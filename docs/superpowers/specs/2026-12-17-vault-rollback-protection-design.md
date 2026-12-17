@@ -1,7 +1,7 @@
 # Vault rollback protection: launch closure
 
-Status: design, revision 3 (17 Dec 2026), after council rounds 1 and 2. Nothing here is
-built. Council ruling: the cross-device record (§4) blocks the hosted web launch.
+Status: design, revision 4 (17 Dec 2026), after council rounds 1–3. Round 4 was approved by
+the owner and is limited to the r3 fixes. Nothing here is built. Council ruling: the cross-device record (§4) blocks the hosted web launch.
 
 This design covers the launch item "Drive rollback protection". A server that is malicious,
 or restored from a backup, must not silently serve an older encrypted tree or file version to
@@ -14,6 +14,20 @@ a client that has already seen a newer one. Most of this is built:
 
 This document does not redesign that work. It maps the launch item to the built mechanisms
 (§2), names what is open (§3), and designs the remaining pieces (§4–§8).
+
+## Changes since r3
+
+Revision 4 makes only the r3 fixes. It adds no new mechanism beyond what they require.
+
+| r3 finding | Change |
+|---|---|
+| 1 The own write had no durable state | Before sending a write, the device stores a **write intent**: the base head, the entry records, and the head H they produce, which is computable in advance. The intent is stored in the same storage as the pins, and it is also the write hold. If that storage fails, the write is not sent. On every open, and before any write, an intent is reconciled against the served feed and the witnessed record. A lost commit response is resolved the same way. A damaged intent closes the vault (§4.4). |
+| 2 Rollover deletion broke old pins | A rollover entry now carries its log's full, padded link list. It is the signed bridge. KyIdentity keeps every rollover entry for the account's lifetime and deletes only the middle entries of older logs. A device with an old pin verifies the pin against that list, the chain of rollovers, and its own stored slots (§4.2). |
+| 3 The notice did not enforce its loss and checkpoint | The notice adds a unique `restore_id`. Devices and KyDrive require exact equality of deployment, vault, `From`, `Lost` and `Epoch` with the restart. They verify the notice's embedded checkpoint (signature, head = `Lost`), and require its `restored_ms` to equal the fresh checkpoint's. Otherwise they refuse (§5.1). |
+| 4 Rotation for a device with only the new key (non-blocking) | The new log's first entry, signed by the new key, names the old public key, and the old key's successor entry is sealed to both recipients, so the binding is mutual (§4.1). |
+| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing 5-minute device-clock freshness check bounds the witness clock (§5.1). |
+| 6 Reseed (non-blocking) | Reseed is a new vault with an explicit loss disclosure, not a recovery. The 32-epoch alert stops further restores (§5.3). |
+| 7 The audit trail (non-blocking) | KyDrive reports each restart to the fleet monitor's append-only event log, as an advisory, not an authority. "Visible to every member" is narrowed to devices that read a verified feed (§5.2). |
 
 ## Changes since r2
 
@@ -103,9 +117,13 @@ gone.
 - **Who verifies:** a device verifies with the public half of the identity it unlocked itself
   (from the hosted keyring or from local storage). It never uses a key that KyIdentity or
   KyDrive supplies.
-- **Rotation:** the log anchor includes the key fingerprint. The old log's last entry, signed
-  with the old key, names the new fingerprint, and a newly linked device that holds only the
-  new key fetches that one entry and verifies it with the fingerprint chain.
+- **Rotation:** the log anchor includes the key fingerprint.
+  - The old log's last entry (kind `successor`) is signed with the old key. It names the new
+    public keys and is sealed to both the old and the new recipient.
+  - The new log's first entry, signed with the new key, carries the old public signing key.
+  - A device holding only the new key trusts the new key, reads the old public key from that
+    first entry, and verifies the successor entry with it. It accepts the rotation only when
+    each entry names the other's key.
 - **Recovery without the old key:** a recovery that lost the old key cannot continue the chain.
   The new log starts with `continuity: none`, and every device without a local floor is in
   reduced assurance for it (§4.5).
@@ -124,11 +142,25 @@ gone.
 - **Log.** Entries are `vault.Link`s. The anchor is
   `SHA-256("kydrive-seen-heads-v1" NUL org NUL drive_user NUL key fingerprint NUL log index)`,
   and `Record` is the SHA-256 of the sealed entry.
-- **Rollover (bounded verification).** When a log reaches 512 entries, the next write is a
-  `rollover` entry. It is the last entry of log *i*; log *i+1* starts with the same slots and
-  cites log *i*'s head. Only a device that has verified all of log *i* writes a rollover. A
-  device verifies the current log in full and, for older logs, only the rollover chain.
-  KyIdentity keeps the current log and the previous one; older logs are deleted.
+- **Rollover (the signed bridge).** When a log reaches 511 entries, the next write is a
+  `rollover` entry, the last entry of log *i*.
+  - It carries the full slots and the list of every link in log *i*, padded to 512 (about
+    40 KB).
+  - Only a device that has verified every entry of log *i*, the floor rule included, writes it.
+    Its signature attests to that check.
+  - Log *i+1* starts with the same slots, citing the rollover's link.
+  - KyIdentity keeps the current and previous logs in full, and **every rollover entry for the
+    account's lifetime**. Only the middle entries of older logs are deleted.
+- **Verifying from a pin in a compacted log *j*.** All of these must pass:
+  1. the pin's link is in log *j*'s rollover link list, and the list is hash-continuous up to
+     the rollover's own link;
+  2. the seen-heads witness's checkpoint for log *j* names that rollover link exactly;
+  3. the rollover's slots keep every slot of the device's pinned entry under the floor rule.
+     The device stores the decrypted slots of its record pin next to the pin for this;
+  4. each later rollover verifies the same way, up to the current log, which is then checked
+     in full.
+
+  A device with no record pin starts at the current log.
 - **KyIdentity routes.** Both are authenticated like the other `/api/v1/drive/*` routes, by
   token plus device proof-of-possession. They log no body sizes.
   - `GET /api/v1/drive/seen-heads?log=<i>&after=<seq>` returns up to 64 `(link, sealed entry)`
@@ -174,15 +206,29 @@ local pin equals the served head, and was recorded, opens normally. Anything els
 record this workspace for your other devices right now. Try again shortly", and the vault
 stays closed.
 
-**The device's own writes.** KyDrive commits the write, then the device publishes as in step 3.
-Until the publish succeeds:
+**The device's own writes (durable write intent).** A feed link is determined by its
+predecessor and its record, so the head H a write will produce is known before the write is
+sent.
 
-- the device's view of that vault carries a "Not yet recorded for your other devices" marker;
-- the device makes no further writes to that vault;
-- it retries with backoff.
+1. Before sending, the device stores `intent{vault, base head B, entry records, H}` in the same
+   storage as its pins: browser localStorage under `kydrive-vault-intent:<user>:<vault>`, not
+   session state, or one transaction for native clients. The read, the check and the save
+   happen with no await between them. If an intent already exists for the vault, or the save
+   fails, the write is not sent. The intent is the write hold.
+2. The device sends the write. Whether or not a response arrives, it reconciles as below.
+3. **Reconciliation** runs on every open and before every write while an intent exists. The
+   device reads the served feed and runs `CheckFeed` with its floors.
+   - If the verified feed holds H, the device publishes H (step 3 above), then deletes the
+     intent.
+   - If the feed's head is B and the feed witness names B, the write did not commit. The
+     device deletes the intent.
+   - Anything else leaves the intent in place and the vault refuses, as for a rollback.
+4. Until the intent is deleted, the vault shows H with the marker "Not yet recorded for your
+   other devices", and other tabs on the device see the same intent and the same hold. A
+   damaged or unreadable intent closes the vault, as damaged pins do.
 
-This is the one residual window. Only this device shows the unrecorded head, and the user can
-see it.
+The one residual is a profile cleared while an intent exists. That device is then a new device
+(§4.5), and H is held only by KyDrive and the feed witness until another device publishes it.
 
 ### 4.5 Reduced assurance
 
@@ -210,20 +256,33 @@ unavailable, §4.4 applies.
 ### 5.1 Routine acceptance needs a bound operator notice
 
 - **Notice.** `RestoreNotice` (domain `kydrive-restore-notice-v1`) contains:
+  - a unique 128-bit `restore_id`;
   - the deployment ID (from the clients' signed configuration);
   - the vault ID;
   - `From` (the restored feed head), `Lost`, and the restart `Epoch`;
   - the feed witness checkpoint `Lost` was read from (head, `issued_ms`, `restored_ms`);
-  - `expires_ms`.
+  - `expires_ms`, at most 7 days after that checkpoint's `issued_ms`.
 - **Issuing.** The operator runs a new `kydrive vault restore-notices` command after runbook step 3. It lists
   each fenced vault whose feed witness is ahead and proposes the epoch §5.3 gives. The operator
   signs the batch on the offline signer and loads it into KyDrive.
-- **Checks.** A device accepts a notice only if all of these hold:
-  - the signature verifies with a configured operator key;
-  - the notice's vault, `From` and `Epoch` equal the restart it would sign;
-  - its `Lost` is at least the device's own floor in that log;
-  - a fresh feed witness checkpoint has `issued_ms` before `expires_ms`. The expiry uses the
-    witness's signed time, not the device clock.
+- **Checks.** A device accepts a notice, and KyDrive accepts a restart citing one, only if
+  all of these hold. Otherwise the notice is refused and the routine button is not shown:
+  - the signature verifies with a configured operator key, and the deployment ID equals the
+    configured one;
+  - the notice's vault, `From`, `Lost` and `Epoch` are **exactly equal** to the restart's
+    fields. The device signs a restart with those values and no others, and §5.3's epoch rule
+    must produce the same `Epoch`, or it refuses;
+  - the notice's embedded checkpoint verifies with the feed witness key and names exactly
+    `Lost`;
+  - a fresh feed witness checkpoint (the one the restart already needs, `VerifyCheckpoint`'s
+    5-minute freshness against the device clock) names exactly `Lost`, has the **same
+    `restored_ms`** as the embedded one, and an `issued_ms` no earlier than the embedded one
+    and before `expires_ms`;
+  - `Lost` is at least each of the device's own floors in that log. If not, it refuses, because
+    the notice does not cover what this device saw.
+
+  A witness whose clock runs backwards produces checkpoints that fail the device's freshness
+  check. Witness clock health is monitored by the fleet monitor, as for NTP today.
 - **Binding.** `FeedRestart` v2 (`kydrive-vault-feed-restart-v2`) adds `Notice`, the notice's
   digest, or zeros. KyDrive and every device check that a non-zero `Notice` matches. A notice
   names one epoch of one vault, and an epoch is started once, so a notice is single use.
@@ -239,7 +298,7 @@ unavailable, §4.4 applies.
   - Each signing session is logged in the private ops repository with the batch digest.
 - **With a valid notice,** the manager sees **Accept the restored copy**. The confirmation shows
   the backup time, the lost range ("changes from <time> to <time>, sequences a–b") and the
-  restore ID.
+  notice's `restore_id`.
 - **Without one,** the manager sees "No restore was announced for this drive. Contact your
   administrator." There is no routine button.
 
@@ -248,9 +307,12 @@ unavailable, §4.4 applies.
 - **Discard.** The manager menu, not the refusal screen, offers **Discard newer changes…**. It
   requires a fresh KyIdentity sign-in, shows the exact range, asks the manager to type the
   workspace name, and signs a restart with `Notice` zero.
-  - The restart is a witnessed link in the feed, permanent and visible to every member. That
-    is the audit record, and no restore of a single system removes it. No separate audit log is
-    needed.
+  - The restart is a witnessed link in the feed, visible to every member whose device reads a
+    verified feed. That is the cryptographic record.
+  - KyDrive also reports each accepted restart (vault, restart link hash, notice digest or zero,
+    time) to the fleet monitor's append-only event log, which sits outside KyDrive's restore
+    set. A failed report is retried and alerts. The log is an operator trail, never an
+    authority for accepting a restart.
 - **Acknowledgement.** A device whose floor (local, or from a record entry it verified) a
   restart covers shows a blocking notice before opening the vault: "<manager> accepted the loss
   of changes made between <time> and <time> on <date> (restored from a backup | no restore was
@@ -275,11 +337,16 @@ unavailable, §4.4 applies.
   `FeedLogs`, in the self-check and in every open. Both the server and the devices refuse a
   restart past it.
 - **Retention.** KyDrive backups are kept daily for 30 days. A restore always uses the newest
-  good backup, and epochs advance only with restores, so a restorable snapshot stays inside the
-  64-epoch window. An alert fires at 32 epochs in one vault.
-- **Reseed** (outside the window, or at the lifetime cap): a manager creates a new vault and
-  copies the files into it from a device that holds them (download, then upload; no new protocol). The
-  old vault becomes read-only. This is a manual product step, not a protocol path.
+  good backup, and epochs advance only with restores. At 32 epochs in one vault, an alert pages
+  the operator, and the runbook stops further restores until the cause is found. The 64-epoch
+  limit is enforced by the server and the devices either way.
+- **Reseed** (outside the window, or at the lifetime cap) is a **new vault, not a recovery**.
+  - The manager confirms a loss disclosure ("Changes after <time> can't be recovered in this
+    workspace").
+  - The files are copied from devices that hold them; files that no device holds are listed as
+    unavailable.
+  - The old vault stays read-only, with its floors and records unchanged.
+  - Rollback protection for the new vault starts at its own first witnessed head.
 
 ## 6. Deployment and detection
 
@@ -342,8 +409,9 @@ app is in the second row. This item stays open until the owner records that clai
     witness;
   - **record:** a stale or replayed record, an intermediate entry that drops a floor, a fork
     against the local pin, a 412 race, an outage with and without a floor, reduced assurance,
-    a rollover;
-  - **restore:** a bound notice, notice reuse, per-device acknowledgement.
+    a rollover, a pin in a compacted log, a write intent at each crash point;
+  - **restore:** a bound notice, notice reuse, a `Lost` or `restored_ms` mismatch, per-device
+    acknowledgement.
 - **Real-path tests.** Native hosted rollout (#286 §4.4) requires each client to pass the
   fixture through its real keystore-backed storage and request layer.
 
@@ -353,11 +421,11 @@ app is in the second row. This item stays open until the owner records that clai
 |---|---|
 | `pkg/vaultclient` | `Pins []Head`; `ErrFeedForked`; `SeenEntry` (encode, pad, seal, sign and verify, the floor rule, rollover); `RestoreNotice`; `FeedRestart` v2 with `Notice`; `SignFeedRestart(floors)`; the epoch cap; `vaulttest` |
 | `internal/vault` | `FeedRestart` v2 domain and field; golden vectors |
-| `internal/drive` | Check `Notice` on a restart; notice storage and route; the 256-epoch cap; the self-check job and metrics |
+| `internal/drive` | Check `Notice` on a restart; notice storage and route; the exact notice equality checks; the 256-epoch cap; the self-check job and metrics; restart reports to the fleet monitor's event log |
 | `cmd/vault-browser` (WebAssembly) | Bridge the new functions |
-| `web/` | Publish before display; the "Not yet recorded" marker and write hold; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
+| `web/` | Publish before display; the durable write intent (`kydrive-vault-intent:`), its reconciliation and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
 | `cmd/vault-witness` | None (a second instance) |
-| KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, two-log retention, and the publisher key |
+| KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, retention (the current and previous logs in full, every rollover for the account's lifetime), and the publisher key |
 | Ops (private) | The second witness host, the offline restore key, the notice tool, the drill, and alerts |
 | Docs | `VAULT-INTEGRATION.md` runbook step 3 (notices), `ASSURANCE-CASE.md` (§7 rows, residuals, metadata), the rollback design's residuals, `CHANGELOG.md`, and the owning AGENTS files |
 
@@ -372,6 +440,13 @@ app is in the second row. This item stays open until the owner records that clai
   - KyIdentity and the seen-heads witness restored, with no local floor: reduced assurance;
   - after a pinned device re-anchors: normal open;
   - an exact `If-Match`, a lost PUT response, and three 412s.
+- **Write intent:** a crash or lost response at each step (before the save, after the save,
+  after the commit, after the publish), a reload, a second tab, a damaged intent, and another
+  device opening during each step. The vault never shows or writes past an unreconciled
+  intent.
+- **Rollover:** a pin three rollovers old verifies; a floor dropped just before a rollover is
+  refused; a rollover whose link list omits the pin, or that the witness does not name, is
+  refused; a rotation across a rollover is accepted.
 - **Publish before display:**
   - a lost PUT, a stalled witness, and A and B opening at once, at each step of §4.4. B never
     shows a head the record does not hold;
@@ -384,6 +459,8 @@ app is in the second row. This item stays open until the owner records that clai
 - **Restore:**
   - KyDrive divergence with no notice: no routine button;
   - a notice reused for another head, vault or epoch, or after a later restore: refused;
+  - a restart differing from its notice only in `Lost`, and one whose fresh checkpoint differs
+    only in `restored_ms`: refused, on the device and the server;
   - an expired notice, by witness time: refused;
   - a discard restart is visible to every member;
   - A acknowledges while B refuses: B stays closed, and a new profile asks again;
