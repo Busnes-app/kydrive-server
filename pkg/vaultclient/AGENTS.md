@@ -101,7 +101,8 @@ and the WebAssembly adapter.
   serve per step (`Served`) and the outcome (`Want`). `Run`/`Play` drive a `Device` (the client
   under test, a new app start per step) over a `Transport` (`ServedTransport` answers from the
   fixture); `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the
-  browser key names. A client passes when it reaches every `Want` through its real storage and
+  browser key names. A device holding a record pin whose record cannot be read opens only at
+  its own recorded head and signs no restart (§4.4). A client passes when it reaches every `Want` through its real storage and
   request layer. `cmd/vault-conformance` exports the fixtures as JSON for clients outside Go;
   they expire with the checkpoints (5 minutes). Add a scenario for every new refusal or floor;
   `TestSuiteCatchesMissingChecks` must fail when a check is dropped. Out of scope here: the

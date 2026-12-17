@@ -205,6 +205,17 @@ func (g *generator) record() error {
 	g.add(Scenario{Name: "record/rolled-back-with-its-witness", Spec: "R8 KyIdentity and the seen-heads witness restored, device pinned",
 		Stored: State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: chain.pin(2)},
 		Steps:  g.open(withSeen(g.honest(g.full), chain.served(chain.links[:2], 1, 0)), refusal(SeenRefused))})
+	// The record is unavailable and the device holds a record pin: a newer served head stays
+	// closed, even when KyDrive and its witness agree on it; the recorded head opens.
+	g.add(Scenario{Name: "record/unavailable-newer-head", Spec: "§4.4 the record cannot be read: nothing newer than the last recorded head",
+		Stored: State{MembershipPin: &g.membership, FeedPin: &b, SeenPin: chain.pin(0)},
+		Steps:  g.open(g.honest(g.full), withStored(refusal(SeenRefused), State{FeedPin: &b}))})
+	g.add(Scenario{Name: "record/unavailable-recorded-head", Spec: "§4.4 an outage with an equal recorded pin opens",
+		Stored: State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: chain.pin(2)},
+		Steps:  g.open(g.honest(g.full), ok(p))})
+	g.add(Scenario{Name: "record/unavailable-restore", Spec: "§4.4 no restart is signed without the record", Config: g.config(managerUser),
+		Stored: State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: chain.pin(2)},
+		Steps:  []Step{{Action: ActionRestore, Served: g.served(g.restored, map[int64]vault.Head{0: p}), Want: refusal(SeenRefused)}}})
 	forkedPin := chain.pin(1)
 	forkedPin.Head.Hash = digest("forked record")
 	g.add(Scenario{Name: "record/forked-record-pin", Spec: "§4.2 a record that forks from the device's record pin",

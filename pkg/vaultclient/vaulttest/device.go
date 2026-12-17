@@ -303,12 +303,15 @@ func refused(err error) (Result, error) { return Result{Code: Code(err)}, nil }
 
 // opened is the verified state an open or restore works from.
 type opened struct {
-	state     State
-	session   *vaultclient.Session
-	tree      *vaultclient.Tree
-	record    *vaultclient.SeenRecord
-	cancelled vaultclient.Cancelled
-	intents   []vaultclient.WriteIntent
+	state   State
+	session *vaultclient.Session
+	tree    *vaultclient.Tree
+	record  *vaultclient.SeenRecord
+	// unrecorded: the device holds a record pin but the record could not be read. It may open
+	// only at its own recorded head (§4.4).
+	unrecorded bool
+	cancelled  vaultclient.Cancelled
+	intents    []vaultclient.WriteIntent
 }
 
 // open checks the stored state, the seen-heads record and the membership history, and verifies
@@ -346,6 +349,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 		if o.record, err = r.readSeen(t, st.SeenPin, identity); err != nil {
 			return nil, err, nil
 		}
+		o.unrecorded = o.record == nil && st.SeenPin != nil
 	}
 	if o.session, err = vaultclient.NewSession(r.cfg.User, r.cfg.Org, identity); err != nil {
 		return nil, nil, err
@@ -444,6 +448,10 @@ func (r *Reference) Open(t Transport) (Result, error) {
 	if err != nil {
 		return refused(err)
 	}
+	// Without the record, show nothing newer than the head this device last recorded.
+	if o.unrecorded && (o.state.FeedPin == nil || head != *o.state.FeedPin) {
+		return Result{Code: SeenRefused}, nil
+	}
 	membership, _ := o.session.Head()
 	pins := map[string][]byte{}
 	put := func(k string, v any) {
@@ -501,6 +509,9 @@ func (r *Reference) Restore(t Transport) (Result, error) {
 			return Result{}, err
 		}
 		return refused(refusal)
+	}
+	if o.unrecorded {
+		return Result{Code: SeenRefused}, nil
 	}
 	head, err := o.session.FeedHead(o.tree)
 	if err != nil {

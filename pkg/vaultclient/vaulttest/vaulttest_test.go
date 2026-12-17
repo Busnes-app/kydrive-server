@@ -59,7 +59,7 @@ func TestScenarioCoverage(t *testing.T) {
 	}
 	for _, want := range []string{
 		"feed/tree-rollback", "feed/file-rollback", "feed/fork-at-pin", "feed/witness-ahead", "feed/missing-restart",
-		"record/slot-past-the-feed", "record/replayed-older-entry", "record/forked-slot", "record/forked-record-pin", "record/gap-in-compacted-log",
+		"record/slot-past-the-feed", "record/unavailable-newer-head", "record/replayed-older-entry", "record/forked-slot", "record/forked-record-pin", "record/gap-in-compacted-log",
 		"restore/valid-notice", "restore/notice-reused-after-its-restart", "restore/notice-with-another-lost", "restore/notice-expired",
 		"caps/64-epochs-ahead", "caps/65-epochs-ahead", "caps/lifetime-epoch-255", "caps/lifetime-epoch-256",
 		"intent/delayed-commit", "intent/committed-before-cancel", "intent/expired-not-held", "intent/crash-before-save",
@@ -91,6 +91,27 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		}
 		if failed == 0 {
 			t.Errorf("a client without the %s check passes the suite", name)
+		}
+	}
+}
+
+// A device holding a record pin refuses a newer head while the record is unavailable.
+func TestPinnedSeenRecordUnavailable(t *testing.T) {
+	var picked []Scenario
+	for _, sc := range exported(t) {
+		if strings.HasPrefix(sc.Name, "record/unavailable-") {
+			picked = append(picked, sc)
+		}
+	}
+	if len(picked) != 3 {
+		t.Fatalf("%d unavailable-record scenarios", len(picked))
+	}
+	Run(t, picked, reference)
+	for _, sc := range picked[:1] {
+		r := NewReference(sc.Config, NewMemoryStorage())
+		r.skipRecord = true
+		if Play(sc, r) == nil {
+			t.Errorf("%s passes without the record check", sc.Name)
 		}
 	}
 }

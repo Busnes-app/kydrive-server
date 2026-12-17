@@ -147,7 +147,9 @@ type Served struct {
 	// Cancel is KyDrive's answer to POST /api/vaults/{id}/intents/{intent_id}/cancel by intent
 	// ID: committed, cancelled or expired. Missing is no answer.
 	Cancel map[string]string `json:"cancel,omitempty"`
-	// Seen is the seen-heads record, or nil when the step does not use it.
+	// Seen is the seen-heads record. Nil is no answer from KyIdentity or its witness: a device
+	// holding a record pin then opens only at its own recorded head (§4.4); one without a pin
+	// treats the record as absent (reduced assurance).
 	Seen *SeenServed `json:"seen,omitempty"`
 	// Notice is the operator's restore notice KyDrive serves for a restore step, or nil.
 	Notice *vault.RestoreNotice `json:"notice,omitempty"`
