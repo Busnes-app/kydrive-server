@@ -23,24 +23,36 @@ type Pin struct {
 	Size    int64
 }
 
+// versioningProbes is where Versioned writes its probes, under the app prefix.
+const versioningProbes = "versioning-probe/"
+
 // ErrNotVersioned refuses pins on a bucket whose deletes would destroy what they name.
 var ErrNotVersioned = errors.New("s3 bucket versioning is not enabled")
 
 // Versioned is nil only when the bucket keeps a deleted object's version. The hosted app key
 // may not read the bucket's versioning setting (s3:GetBucketVersioning), so it probes: it
 // writes an object under the app prefix, deletes it, and requires the written version to
-// remain behind a delete marker. The probe's version stays until the bucket lifecycle
-// expires it.
+// remain behind a delete marker. The probe's version (5 constant bytes) stays until the
+// bucket lifecycle expires it. A current probe would never expire, so the probe is hidden even
+// when its PUT's outcome is unknown or ctx ends, and each probe first hides any probe an
+// earlier one could not.
 func (b *Bucket) Versioned(ctx context.Context) error {
-	key := b.app + "versioning-probe/" + rand.Text()
+	if err := b.HidePrefix(ctx, versioningProbes); err != nil {
+		return err
+	}
+	key := b.app + versioningProbes + rand.Text()
+	hide := func() error {
+		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		_, err := b.c.DeleteObject(hctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
+		return err
+	}
 	put, err := b.c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key), Body: strings.NewReader("probe")})
 	if err != nil {
+		_ = hide() // the service may have stored it anyway; a failure here is hidden by the next probe
 		return wrap("versioning probe", key, err)
 	}
-	// Hide the probe even if ctx ends: a current probe would never expire.
-	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	if _, err = b.c.DeleteObject(hctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)}); err != nil {
+	if err = hide(); err != nil {
 		return wrap("versioning probe", key, err)
 	}
 	out, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(b.bucket), Prefix: aws.String(key)})

@@ -457,6 +457,41 @@ func TestS3VersionedProbesUnderHostedPolicy(t *testing.T) {
 	if err := plain.Versioned(ctx); !errors.Is(err, ErrNotVersioned) {
 		t.Fatal("unversioned bucket:", err)
 	}
+
+	// A probe never stays current: not after a failed hide (the next probe hides it), and not
+	// when the service stores a PUT whose client gave up.
+	probes := func() int {
+		t.Helper()
+		n := 0
+		if err := root.list(ctx, root.app+versioningProbes, false, func(string, time.Time) error { n++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	proxy.Refuse(func(r *http.Request) bool { // every attempt, retries included
+		return r.Method == http.MethodDelete && strings.Contains(r.URL.Path, versioningProbes)
+	})
+	if err := hosted.Versioned(ctx); err == nil || probes() != 1 {
+		t.Fatalf("a failed hide: %v, %d current probes", err, probes())
+	}
+	proxy.Refuse(nil)
+	proxy.After(func(r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, versioningProbes) {
+			select { // stored, but the client gives up first
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}
+	})
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := hosted.Versioned(short); err == nil || probes() != 0 {
+		t.Fatalf("a probe whose PUT timed out: %v, %d current probes", err, probes())
+	}
+	proxy.After(nil)
+	if err := hosted.Versioned(ctx); err != nil || probes() != 0 {
+		t.Fatalf("after a clean probe: %v, %d current probes", err, probes())
+	}
 	if proxy.Denied()+plainProxy.Denied() != 0 {
 		t.Fatal("the probe made a request the hosted policy denies")
 	}
