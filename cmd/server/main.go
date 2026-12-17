@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -67,14 +68,13 @@ func main() {
 			// names, not into a directory. A fresh recovery host has no deployment to load.
 			if pinned, err := backup.Pinned(*opened); *opened != "" && err == nil && pinned {
 				s3, err := config.HostedObjectStorage()
-				var ledger backup.LedgerReader
-				var ledgerDB interface{ Close() error }
+				var live *sql.DB
 				if err == nil {
-					ledger, ledgerDB, err = restoreLedger()
+					live, err = restoreLedger(true)
 				}
 				if err == nil {
-					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), ledger, false)
-					ledgerDB.Close()
+					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), live, false)
+					live.Close()
 				}
 				if err != nil {
 					log.Fatal(err)

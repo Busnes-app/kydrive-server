@@ -408,7 +408,21 @@ func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) 
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		staffNotActive = false
+		// While a bulk restore holds the fence, an org deletion is left with KyIdentity: the
+		// cursor stays, so the next poll (or the restored cell's) applies it (restorefence.go).
+		if err := lockForRecord(ctx, tx, s.pg, "drive_orgs"); err != nil {
+			return err
+		}
+		fenced, err := s.restoreFenced(ctx, tx)
+		if err != nil {
+			return err
+		}
+		holdCursor := false
 		for _, o := range orgs {
+			if fenced && o.Status == suitedir.OrgDeleted {
+				holdCursor = true
+				continue
+			}
 			if o.ID == s.tenancy.StaffOrg {
 				if o.HomeRegion != "" {
 					var home string
@@ -453,12 +467,14 @@ WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revisi
 		now := time.Now().UTC()
 		// A sign-in can poll on another replica while the elected worker polls. An older
 		// response may still contain unapplied rows, but must never rewind the shared cursor.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?)
+		if !holdCursor {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
 WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, orgsSince, strconv.FormatInt(next, 10), now); err != nil {
-			return err
+				return err
+			}
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now)
+		_, err = tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now)
 		return err
 	})
 	// A key leaves the cache when its org's status may have changed.

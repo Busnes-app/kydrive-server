@@ -608,6 +608,12 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			return err
 		}
 		defer tx.Rollback()
+		// A bulk restore's fence: the account is still closed now, but the erasure is left
+		// with KyIdentity, for the restored cell to apply (drive/restorefence.go).
+		fenced, err := drive.RecordErasureFenced(ctx, tx, u.store.driver == "postgres", time.Now())
+		if err != nil {
+			return err
+		}
 		var id, have string
 		err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT id, org_id FROM users WHERE sso_subject = ? AND sso_provider = 'kysignon'`), subject).Scan(&id, &have)
 		switch {
@@ -627,13 +633,18 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO drive_erasures(subject, org_id, revision) VALUES(?, ?, ?) ON CONFLICT(subject) DO NOTHING`), subject, org, revision); err != nil {
+		if !fenced {
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`INSERT INTO drive_erasures(subject, org_id, revision) VALUES(?, ?, ?) ON CONFLICT(subject) DO NOTHING`), subject, org, revision); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM drive_suite_subjects WHERE subject=? AND org_id=?`), subject, org); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil || !fenced {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM drive_suite_subjects WHERE subject=? AND org_id=?`), subject, org); err != nil {
-			return err
-		}
-		return tx.Commit()
+		return drive.ErrRestoreFenced
 	})
 }
 

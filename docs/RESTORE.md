@@ -74,7 +74,13 @@ Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `K
 `KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings, and `KY_RESTORE_LEDGER_DSN` naming the
 cell's live KyDrive PostgreSQL primary (read only; a standby is refused, since it can lag);
 it needs no local deployment. It refuses without that database, which is the erasure ledger,
-and refuses one that does not know every org of the capsule. It reads the ledger again
+and refuses one that does not know every org of the capsule. It then takes the cell's erasure
+fence there, a two-hour lease it renews as it works: until the import below finishes, the live
+cell records and carries out no member erasure or org deletion. It closes an erased account at
+once, but leaves the erasure with KyIdentity, which the restored cell reads again from the
+start before it serves any org. If the lease lapses (a stalled restore, or more than two hours
+between bulk-restore and the import), the restore aborts: it hides every copy it made, and the
+opened directory can no longer be restored or imported. Open the capsule again. It reads the ledger again
 before each copy and just before each repoint commits, so an erasure that lands while it runs
 is applied at once: nothing erased is written after that, and a copy already made for erased
 data is hidden before the command finishes. Before it writes anything, bulk-restore
@@ -105,7 +111,10 @@ checks that every pinned version exists at its size, then reads the smallest one
 and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
 `migrate-postgres` (DEPLOYMENT.md, "Moving to PostgreSQL"), run from the opened directory's
-settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`. It creates the
+settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`, with the same
+`KY_RESTORE_LEDGER_DSN`. For a bulk-restored directory it renews the fence, refuses if the
+erasure ledger changed since bulk-restore finished, and after the import marks the live
+database superseded, so it never records or carries out an erasure again. It creates the
 multi-tenant schema the snapshot records, copies and verifies every row, and keeps change
 sequence numbers. Single-tenant PostgreSQL still has no KyDrive backup, and multi-mode
 startup stays refused. There is no per-org restore: a restore rewinds every org in the cell.

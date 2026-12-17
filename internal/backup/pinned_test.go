@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/backup"
@@ -44,6 +45,7 @@ func newPinnedFixture(t *testing.T) *pinnedFixture {
 	}
 	ctx := context.Background()
 	f := &pinnedFixture{cfg: &config.Config{}, org: uuid.NewString()}
+	backup.SetCommitSettle(t, time.Second) // the late-commit recheck, at test speed
 	f.cfg.Server.AppName = "KyDrive"
 	f.cfg.Database = testdb.Config(t)
 	f.cfg.Database.Tenancy, f.cfg.Database.StaffOrg, f.cfg.Database.Cells = "multi", uuid.NewString(), []string{"e2e-1"}
@@ -135,11 +137,10 @@ func (f *pinnedFixture) publish(t *testing.T, content string) drive.Version {
 	return v
 }
 
-// ledger reads the erasure ledger from the live database, as bulk-restore does.
-func (f *pinnedFixture) ledger(t *testing.T) backup.LedgerReader {
+// ledger is the live database bulk-restore takes the fence on and reads the ledger from.
+func (f *pinnedFixture) ledger(t *testing.T) *sql.DB {
 	t.Helper()
-	live := testdb.Open(t, f.cfg.Database)
-	return func(ctx context.Context) (*backup.Ledger, error) { return backup.ReadLedger(ctx, live) }
+	return testdb.Open(t, f.cfg.Database)
 }
 
 func (f *pinnedFixture) read(t *testing.T, v drive.Version) (string, error) {
@@ -295,6 +296,7 @@ func TestPinnedBulkBackupInMultiMode(t *testing.T) {
 
 	// A reference that changes while the blob is copied is skipped and reported; the copy is
 	// hidden and the database keeps the change.
+	backup.ClearFence(t, f.ledger(t)) // a second restore of the cell
 	changed := openCapsule(t, payload)
 	cdb := openedDB(changed)
 	proxy.After(func(r *http.Request) {

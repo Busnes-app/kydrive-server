@@ -14,6 +14,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/objects/s3test"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -114,7 +115,7 @@ func TestPinnedRestoreAppliesTheErasureLedger(t *testing.T) {
 		}
 	})
 	opened := openCapsule(t, e.payload)
-	if err := backup.RestorePinned(ctx, opened, e.hosted.S3(), nil, false); err == nil {
+	if err := backup.RestorePinned(ctx, opened, e.hosted.S3(), (*sql.DB)(nil), false); err == nil {
 		t.Fatal("a restore without the erasure ledger ran")
 	}
 	if err := e.restore(t, opened); err != nil {
@@ -130,6 +131,7 @@ func TestPinnedRestoreAppliesTheErasureLedger(t *testing.T) {
 	// The org deleted after the deposit: nothing of it is written either.
 	e.exec(t, `DELETE FROM drive_erasures`)
 	e.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id=?`, e.org)
+	backup.ClearFence(t, e.live) // a second restore of the cell
 	purged := openCapsule(t, e.payload)
 	if err := e.restore(t, purged); err != nil {
 		t.Fatal("restore after an org deletion:", err)
@@ -180,6 +182,7 @@ func TestPinnedRestoreJournalsItsWrites(t *testing.T) {
 	}
 
 	// A copy that is not wanted (its reference changed) and whose hide fails.
+	backup.ClearFence(t, e.live) // a second restore of the cell
 	changed := openCapsule(t, e.payload)
 	cdb, err := sql.Open("sqlite", "file:"+changed+"/data/ky_server.db")
 	if err != nil {
@@ -318,16 +321,25 @@ func TestPinnedRestoreCrashBeforeRepoint(t *testing.T) {
 }
 
 // The ledger must come from this cell's primary: a database that does not know the capsule's
-// orgs, or that is not PostgreSQL, is refused before anything is written.
+// orgs, or that is not PostgreSQL, is refused before anything is written or fenced.
 func TestPinnedRestoreRefusesAForeignLedger(t *testing.T) {
 	e := newRestoreEnv(t, "")
 	ctx := context.Background()
 	opened := openCapsule(t, e.payload)
-	foreign := func(context.Context) (*backup.Ledger, error) {
-		return &backup.Ledger{Orgs: []string{uuid.NewString()}}, nil
+	cfg := testdb.Config(t) // another cell's database, with its schema and none of our orgs
+	cfg.Tenancy, cfg.StaffOrg, cfg.Cells, cfg.DataDir = "multi", uuid.NewString(), []string{"e2e-2"}, t.TempDir()
+	other, err := store.Open(ctx, cfg, e.cfg.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
 	}
+	other.Close()
+	foreign := testdb.Open(t, cfg)
 	if err := backup.RestorePinned(ctx, opened, e.hosted.S3(), foreign, false); err == nil || !strings.Contains(err.Error(), "not this capsule's cell") {
 		t.Fatal("a ledger from another cell was accepted:", err)
+	}
+	var fenced int
+	if err := foreign.QueryRow(`SELECT COUNT(*) FROM server_settings WHERE key='restore_fence'`).Scan(&fenced); err != nil || fenced != 0 {
+		t.Fatal("another cell was fenced:", fenced, err)
 	}
 	lite, err := sql.Open("sqlite", "file:"+t.TempDir()+"/x.db")
 	if err != nil {

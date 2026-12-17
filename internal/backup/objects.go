@@ -145,11 +145,6 @@ type Ledger struct {
 	Orgs        []string // every org the cell knows, to check the ledger is this cell's
 }
 
-// LedgerReader reads the cell's current ledger. bulk-restore reads it again before each copy
-// and inside each repoint, so an erasure that lands while it runs is applied before anything
-// erased is written or referenced.
-type LedgerReader func(context.Context) (*Ledger, error)
-
 func (l *Ledger) equal(o *Ledger) bool {
 	return slices.Equal(l.Erasures, o.Erasures) && slices.Equal(l.DeletedOrgs, o.DeletedOrgs) && slices.Equal(l.Orgs, o.Orgs)
 }
@@ -164,13 +159,16 @@ type LedgerErasure struct {
 }
 
 // ReadLedger reads the erasure ledger from the cell's live KyDrive PostgreSQL database, in one
-// read-only repeatable-read transaction (one consistent snapshot), and refuses a standby: a
-// replica can lag the primary, so only the primary holds every erasure. Its errors name no
-// database detail.
+// repeatable-read transaction (one consistent snapshot) that writes nothing, and refuses a
+// standby: a replica can lag the primary, so only the primary holds every erasure. It first
+// locks drive_erasures and drive_orgs in SHARE mode, which waits for every recorder already
+// writing them (they take ROW EXCLUSIVE before they read the restore fence), so after the fence
+// is taken no erasure is recorded unseen (drive/restorefence.go). Its errors name no database
+// detail.
 func ReadLedger(ctx context.Context, live *sql.DB) (*Ledger, error) {
-	tx, err := live.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := live.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return nil, errors.New("erasure ledger: cannot open a read-only transaction")
+		return nil, errors.New("erasure ledger: cannot open a transaction")
 	}
 	defer tx.Rollback()
 	var standby bool
@@ -179,6 +177,9 @@ func ReadLedger(ctx context.Context, live *sql.DB) (*Ledger, error) {
 	}
 	if standby {
 		return nil, errors.New("erasure ledger: the database is a standby; name the cell's primary, which holds every erasure")
+	}
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE drive_erasures, drive_orgs IN SHARE MODE`); err != nil {
+		return nil, errors.New("erasure ledger: cannot lock the cell's erasures and orgs")
 	}
 	l, err := readLedger(ctx, tx)
 	if err != nil {
@@ -256,7 +257,8 @@ func column(ctx context.Context, db interface {
 //
 // The opened database is then what migrate-postgres imports (RESTORE.md). A journal beside it
 // (restoreJournalPath) records each finished blob, so a rerun skips it.
-func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, readLedger LedgerReader, check bool) error {
+func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, live *sql.DB, check bool) error {
+	readLedger := func(ctx context.Context) (*Ledger, error) { return ReadLedger(ctx, live) }
 	m, err := readManifest(openedDir)
 	if err != nil {
 		return err
@@ -264,7 +266,7 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, r
 	if m.Version != pinnedManifest || m.Snapshot != "" || m.Root != "" || len(m.Files) == 0 {
 		return errors.New("invalid bulk manifest")
 	}
-	if !check && readLedger == nil {
+	if !check && live == nil {
 		return errors.New("bulk restore needs the cell's erasure ledger (KY_RESTORE_LEDGER_DSN): without it a restore could bring back erased data")
 	}
 	if !check {
@@ -277,6 +279,9 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, r
 	journal, err := readRestoreJournal(openedDir)
 	if err != nil {
 		return err
+	}
+	if !check && journal.Aborted {
+		return errors.New("bulk restore: this restore was aborted when its fence lapsed; open the capsule again")
 	}
 	want := map[string]BulkFile{}
 	for _, f := range m.Files {
@@ -333,17 +338,50 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, r
 	if err != nil {
 		return err
 	}
-	rj := &restoreWrites{d: d, db: db, dir: openedDir, journal: journal}
+	rj := &restoreWrites{d: d, db: db, live: live, dir: openedDir, journal: journal}
 	bucket.SetJournal(rj)
+	// A repoint records its blob done in its own transaction (resealPin), so a stop before the
+	// file journal caught up loses nothing.
+	if err := loadDone(ctx, db, journal); err != nil {
+		return err
+	}
+	// The ledger database must be this capsule's cell before anything is fenced there.
+	if l, err := readLedger(ctx); err != nil {
+		return err
+	} else if err := sameCell(ctx, db, l); err != nil {
+		return err
+	}
+	// The fence: taken (or renewed) before the ledger is read, so the live cell records no
+	// erasure from here until the import, or until the lease lapses, which aborts the restore.
+	if journal.Fence == "" {
+		journal.Fence = uuid.NewString()
+		if err := writeRestoreJournal(openedDir, journal); err != nil {
+			return err
+		}
+		err = acquireFence(ctx, live, journal.Fence)
+	} else {
+		err = renewFence(ctx, live, journal.Fence)
+	}
+	abort := func() error {
+		if err := orphanAll(ctx, db, rj, journal, want, openedDir); err != nil {
+			return err
+		}
+		journal.Aborted = true
+		return errors.Join(rj.settle(ctx, bucket, false), writeRestoreJournal(openedDir, journal),
+			errors.New("bulk restore: the restore fence lapsed, so the live cell may have resumed erasures; the restore is aborted and its copies hidden. Open the capsule again"))
+	}
+	if errors.Is(err, errFenceLapsed) {
+		return abort()
+	}
+	if err != nil {
+		return err
+	}
 	// Copies an earlier run left unreferenced are hidden before anything new is written.
-	if err := rj.settle(ctx, bucket); err != nil {
+	if err := rj.settle(ctx, bucket, false); err != nil {
 		return err
 	}
 	ledger, err := readLedger(ctx)
 	if err != nil {
-		return err
-	}
-	if err := sameCell(ctx, db, ledger); err != nil {
 		return err
 	}
 	deleted, err := applyLedger(ctx, db, d, ledger)
@@ -395,6 +433,9 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, r
 	var skipped []string
 	restoreErr := func() error {
 		for _, f := range todo {
+			if err := renewFence(ctx, live, journal.Fence); err != nil {
+				return err
+			}
 			// Before each copy, and again inside its repoint, the ledger is read afresh.
 			if err := refresh(); err != nil {
 				return err
@@ -440,14 +481,58 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, r
 		// A final read: an erasure during the last copy is applied before success.
 		return refresh()
 	}()
-	// Whatever happened, no copy of this run stays current unreferenced.
-	if err := errors.Join(restoreErr, rj.settle(ctx, bucket)); err != nil {
+	if errors.Is(restoreErr, errFenceLapsed) {
+		return abort()
+	}
+	// Whatever happened, no copy of this run stays current unreferenced. Before reporting
+	// success, a copy whose write was not confirmed is checked again after its deadline has
+	// settled, for a late commit; a failed run leaves that to the run that succeeds (only a
+	// finished restore may be imported).
+	if err := errors.Join(restoreErr, rj.settle(ctx, bucket, restoreErr == nil && len(skipped) == 0)); err != nil {
 		return err
 	}
 	if len(skipped) > 0 {
 		return fmt.Errorf("bulk restore: %d blobs skipped, their database references changed: %s", len(skipped), strings.Join(skipped, " "))
 	}
-	return nil
+	if err := renewFence(ctx, live, journal.Fence); errors.Is(err, errFenceLapsed) {
+		return abort()
+	} else if err != nil {
+		return err
+	}
+	// The restored cell reads KyIdentity's erasures and orgs again from the start (as
+	// restore-reset also ensures), so the erasures the fence holds back reach the restored data.
+	for _, k := range []string{store.ErasedSince, drive.OrgsFreshUntil} {
+		if _, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, k); err != nil {
+			return err
+		}
+	}
+	journal.Ledger, journal.Finished = ledgerHash(ledger), true
+	if err := writeRestoreJournal(openedDir, journal); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `DELETE FROM server_settings WHERE key LIKE ?`, doneSetting+"%")
+	return err
+}
+
+// doneSetting prefixes the opened database's server_settings key that records, in the
+// repoint's own transaction, a blob's new name.
+const doneSetting = "bulk_restore_done:"
+
+// loadDone adds the opened database's done records to the journal.
+func loadDone(ctx context.Context, db *sql.DB, journal *restoreJournal) error {
+	rows, err := db.QueryContext(ctx, `SELECT key,value FROM server_settings WHERE key LIKE ?`, doneSetting+"%")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return err
+		}
+		journal.Done[strings.TrimPrefix(k, doneSetting)] = v
+	}
+	return rows.Err()
 }
 
 func reverse(m map[string]string) map[string]string {
@@ -547,8 +632,9 @@ func snapshotOpened(ctx context.Context, db *sql.DB, openedDir string) ([]byte, 
 	return os.ReadFile(path)
 }
 
-// repointHook runs between a confirmed copy and its repoint (tests only).
-var repointHook func()
+// repointHook runs between a confirmed copy and its repoint, repointedHook after the repoint
+// commits (tests only).
+var repointHook, repointedHook func()
 
 // errReferenceChanged skips a blob whose references in the opened database changed while it
 // was copied.
@@ -659,6 +745,9 @@ func resealPin(ctx context.Context, db *sql.DB, bucket *objects.Bucket, deployme
 		}
 	}
 	if err == nil {
+		_, err = tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, doneSetting+f.Blob, v.Blob, time.Now().UTC())
+	}
+	if err == nil {
 		err = fresh() // the ledger, read again just before the commit
 	}
 	if err == nil {
@@ -666,6 +755,9 @@ func resealPin(ctx context.Context, db *sql.DB, bucket *objects.Bucket, deployme
 	}
 	if err != nil {
 		return unwanted(err)
+	}
+	if repointedHook != nil {
+		repointedHook() // tests: the process stops after the repoint, before the file journal
 	}
 	return v.Blob, nil
 }
@@ -684,6 +776,7 @@ func rowsAffected(res sql.Result, err error) (int64, error) {
 type restoreWrites struct {
 	d       *drive.Store
 	db      *sql.DB // the opened database d is over
+	live    *sql.DB // the live cell's database, which records every copy too
 	dir     string
 	journal *restoreJournal
 }
@@ -695,24 +788,53 @@ func (w *restoreWrites) Begin(ctx context.Context, key string, deadline time.Tim
 			return err
 		}
 	}
-	return w.d.RecordPendingWrite(ctx, key, deadline)
+	if err := w.d.RecordPendingWrite(ctx, key, deadline); err != nil {
+		return err
+	}
+	// The live cell records it too: if the fence lapses, its ReconcileWrites hides the copy
+	// (unreferenced there) before any storage date in its org.
+	parts := strings.SplitN(key, "/", 5)
+	if len(parts) < 5 || parts[0] != "cells" || parts[2] != "orgs" {
+		return nil
+	}
+	if _, err := w.live.ExecContext(ctx, `INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES(?,?,?,0) ON CONFLICT(key) DO UPDATE SET at=excluded.at,hidden=0`, key, parts[3], deadline.UnixMilli()); err != nil {
+		return errors.New("bulk restore: cannot record the copy on the live cell")
+	}
+	return nil
 }
 
 // End clears nothing: a restore copy's record goes only in the transaction that repoints the
-// database to it (resealPin), so a copy whose repoint never commits stays recorded.
-func (w *restoreWrites) End(context.Context, string) error { return nil }
+// database to it (resealPin), so a copy whose repoint never commits stays recorded. It notes
+// the write confirmed: such a copy cannot be committed again later, so one hide suffices.
+func (w *restoreWrites) End(_ context.Context, key string) error {
+	w.journal.Confirmed = append(w.journal.Confirmed, key)
+	return writeRestoreJournal(w.dir, w.journal)
+}
+
+// commitSettle is how long after its latest hide an unconfirmed copy is checked again for a
+// late commit by the service, before a restore reports success.
+var commitSettle = 5 * time.Minute
 
 // settle hides every write this restore began whose record is still unresolved (failed,
 // uncertain or unwanted), confirming each is no longer current, with bounded retries. Its
 // record stays, marked hidden, for the cell's ReconcileWrites to recheck after import. It
 // fails while any stays unresolved, so a restore never reports success over a current copy.
-func (w *restoreWrites) settle(ctx context.Context, bucket *objects.Bucket) error {
+func (w *restoreWrites) settle(ctx context.Context, bucket *objects.Bucket, final bool) error {
 	var left []string
 	for _, key := range w.journal.Own {
-		var hidden int64
-		err := w.db.QueryRowContext(ctx, `SELECT hidden FROM drive_unresolved_writes WHERE key=?`, key).Scan(&hidden)
+		var hidden, at int64
+		err := w.db.QueryRowContext(ctx, `SELECT hidden,at FROM drive_unresolved_writes WHERE key=?`, key).Scan(&hidden, &at)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // its repoint committed: referenced
+		}
+		// A write never confirmed may still be committed by the service after the client gave
+		// up: the final check waits a settling time past its latest hide, then hides again.
+		if wait := time.Until(time.UnixMilli(hidden).Add(commitSettle)); final && err == nil && hidden != 0 && wait > 0 && !slices.Contains(w.journal.Confirmed, key) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
 		}
 		// A key already hidden is checked again: the service may have committed it late.
 		if err != nil {
@@ -724,8 +846,9 @@ func (w *restoreWrites) settle(ctx context.Context, bucket *objects.Bucket) erro
 			}
 			time.Sleep(time.Duration(attempt+1) * time.Second)
 		}
-		if err == nil && hidden == 0 {
-			_, err = w.db.ExecContext(ctx, `UPDATE drive_unresolved_writes SET hidden=? WHERE key=? AND hidden=0`, time.Now().UnixMilli(), key)
+		if err == nil {
+			// The latest hide: a final check waits a settling time past it.
+			_, err = w.db.ExecContext(ctx, `UPDATE drive_unresolved_writes SET hidden=? WHERE key=?`, time.Now().UnixMilli(), key)
 		}
 		if err != nil {
 			left = append(left, key)
@@ -742,8 +865,13 @@ func (w *restoreWrites) settle(ctx context.Context, bucket *objects.Bucket) erro
 const restoreJournalPath = "data/drive-bulk-restore.json"
 
 type restoreJournal struct {
-	Done map[string]string `json:"done"`
-	Own  []string          `json:"own"`
+	Done      map[string]string `json:"done"`
+	Own       []string          `json:"own"`
+	Confirmed []string          `json:"confirmed,omitempty"`
+	Fence     string            `json:"fence,omitempty"`    // this restore's hold on the live cell's fence
+	Ledger    string            `json:"ledger,omitempty"`   // the ledger it applied last (ledgerHash)
+	Finished  bool              `json:"finished,omitempty"` // done; migrate-postgres may import
+	Aborted   bool              `json:"aborted,omitempty"`  // the fence lapsed: copies hidden, never import
 }
 
 func readRestoreJournal(openedDir string) (*restoreJournal, error) {
@@ -831,6 +959,26 @@ func orphanDone(ctx context.Context, db *sql.DB, rj *restoreWrites, journal *res
 	}
 	if !changed {
 		return nil
+	}
+	return writeRestoreJournal(openedDir, journal)
+}
+
+// orphanAll puts every copy a repoint made back into the journal, for settle to hide: an
+// aborted restore leaves none current.
+func orphanAll(ctx context.Context, db *sql.DB, rj *restoreWrites, journal *restoreJournal, want map[string]BulkFile, openedDir string) error {
+	for old, nu := range journal.Done {
+		var home string
+		if err := db.QueryRowContext(ctx, `SELECT home_region FROM drive_orgs WHERE id=?`, want[old].Org).Scan(&home); err != nil {
+			return err
+		}
+		key := fmt.Sprintf("cells/%s/orgs/%s/blobs/%s", home, want[old].Org, nu)
+		if !slices.Contains(journal.Own, key) {
+			journal.Own = append(journal.Own, key)
+		}
+		if err := rj.d.RecordPendingWrite(ctx, key, time.Now()); err != nil {
+			return err
+		}
+		delete(journal.Done, old)
 	}
 	return writeRestoreJournal(openedDir, journal)
 }

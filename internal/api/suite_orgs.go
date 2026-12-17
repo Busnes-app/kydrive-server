@@ -153,6 +153,12 @@ func (s *Server) applyErased(ctx context.Context, client *suitedir.Client) error
 	}
 	for _, e := range subjects {
 		err := s.store.Users().EraseDirectoryUser(ctx, e.Sub, e.OrgID, e.Revision)
+		if errors.Is(err, drive.ErrRestoreFenced) {
+			// A bulk restore holds the fence: the account is closed, and the erasure stays with
+			// KyIdentity (the cursor does not move) until the restore lapses or is imported.
+			log.Printf("suite erased: a bulk restore holds the erasure fence; erasures wait")
+			return nil
+		}
 		if errors.Is(err, store.ErrOtherOrg) {
 			log.Printf("ALERT suite erased: an erasure at revision %d names an account in another org; not applied", e.Revision)
 			continue
