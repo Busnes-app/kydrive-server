@@ -49,7 +49,7 @@ const (
 )
 
 // signedHeaders are the request headers a handler acts on. Lowercase, in signing order.
-var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
+var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "kydrive-vault-intent", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
 
 var (
 	errDeviceSignature = errors.New("device request signature refused")

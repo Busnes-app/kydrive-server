@@ -25,11 +25,12 @@ func (s *Server) postVaultOp(w http.ResponseWriter, r *http.Request, user string
 }
 
 func (s *Server) applyVaultOp(w http.ResponseWriter, r *http.Request, user, item string, op vault.Deletion, cp vault.Checkpoint) {
-	if op.Vault != r.PathValue("id") || op.File != item {
+	in, err := vaultIntentOf(r)
+	if err != nil || op.Vault != r.PathValue("id") || op.File != item {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	blobs, err := s.store.Drive().ApplyVaultOp(r.Context(), user, op, cp, s.config.Vault.Witness, s.now)
+	blobs, err := s.store.Drive().ApplyVaultOp(r.Context(), user, op, in, cp, s.config.Vault.Witness, s.now)
 	if err != nil {
 		s.vaultError(w, err)
 		return

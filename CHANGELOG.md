@@ -4,7 +4,7 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **Vault restore notices on the server** (rollback protection spec §5): drive schema 54 stores
+- **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
   noticed restart only when its stored notice matches exactly (`vault.VerifyRestoreNotice`).
@@ -23,6 +23,15 @@ Interface and behaviour changes, newest first.
   `internal/vault` adds `RestoreNotice` (bound to org and vault) and its checks.
   The web vault keeps its current flow (`treeRestart` passes the pin as the only floor); the
   server-side notice checks, KyIdentity storage and the web flow follow in separate changes.
+- **Vault writes can carry a write intent.** Tree statements, versions and upload completions
+  take an optional signed `KyDrive-Vault-Intent` header (`{id, base}`, the ID starting with its
+  creation time): KyDrive commits the write only on that feed head, within 24 hours of the ID's
+  time, and records the head it produced. `POST
+  /api/vaults/{id}/intents/{intent}/cancel` answers that head, or records the intent cancelled so
+  a delayed write carrying it is refused (409); an unknown intent older than 30 days answers
+  `expired`. Outcomes are kept 30 days (plus a margin) from the intent's time, past any write's 24-hour window. Drive schema 54 adds
+  `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
+  separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
 - **Hosted org purge completes under the hosted bucket policy (#303).**
   - The hosted app key may not delete object versions. An org purge now hides the org's objects with delete markers, and the bucket's 35-day lifecycle erases them.
   - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.

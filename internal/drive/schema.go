@@ -163,7 +163,9 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultFeedLinkSchema(sqlite),
 	// When a purged org's and an erased member's objects leave storage (orgpurge.go).
 	storageErasureSchema,
-	// Operator restore notices and the restart reports (vault_notice.go).
+	// Write intent outcomes (vault_intents.go, rollback spec 2026-12-17 §4.4); drive schema 54.
+	vaultIntentSchema,
+	// Operator restore notices and the restart reports (vault_notice.go); drive schema 55.
 	vaultNoticeSchema,
 }
 

@@ -169,6 +169,18 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   than 15 minutes logs `[VAULT] ALERT` each pass. The outbound report is only `vault`,
   `restart_link`, `notice` and `time_ms`. Without a URL (single-tenant only) it logs once and
   sends nothing (`TestVaultRestartReportDelivery`).
+- `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions
+  and upload completions take an optional `KyDrive-Vault-Intent` header (base64url JSON
+  `{id, base}`; `id` is 12 hex digits of creation time in Unix ms then 80 random bits;
+  malformed or dated over 5 min ahead is 400), which is in `signedHeaders`, so a held request
+  cannot lose it. An intent more than 24 h old commits nothing (409).
+  `POST /api/vaults/{id}/intents/{intent}/cancel` (any member, 200) answers
+  `{"state":"committed","head":H}` or `{"state":"cancelled"}`, the same on every call, or
+  `{"state":"expired"}` for an unknown intent older than 30 days by its ID time (nothing recorded); outcomes are pruned 30 days and 10 minutes after their ID time; a write
+  under a cancelled intent is 409 `Vault write cancelled`. `RunRetention` prunes outcomes after
+  30 days. `TestVaultWriteIntentDelayedCommit` (cases a and b; c is the web client's),
+  `TestVaultWriteIntentRules`, `TestVaultWriteIntentSurvivesPrune`,
+  `TestVaultWriteIntentFutureIDAtTheRetentionBoundary`.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 
