@@ -188,7 +188,7 @@ func (s *Store) AppendUpload(ctx context.Context, staging objects.Tree, user, id
 // appendSegment seals one chunk into staging and records it at offset start of session id.
 func (s *Store) appendSegment(ctx context.Context, t uploadTables, staging objects.Tree, k Keys, user, id string, start, length int64, r io.Reader) error {
 	segments, name := objects.ScopeTree(staging, k.org).Sub(id), uuid.NewString()
-	if err := writeSegment(segments, name, k, r, length); err != nil {
+	if err := writeSegment(ctx, segments, name, k, r, length); err != nil {
 		return err
 	}
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -208,10 +208,13 @@ func (s *Store) appendSegment(ctx context.Context, t uploadTables, staging objec
 	return err
 }
 
-// writeSegment seals exactly length bytes of r as segments' object name.
-func writeSegment(segments objects.Store, name string, k Keys, r io.Reader, length int64) error {
+// writeSegment seals exactly length bytes of r as segments' object name. A client that goes
+// away does not stop it, but the request's write fence does (fenceWrite).
+func writeSegment(ctx context.Context, segments objects.Store, name string, k Keys, r io.Reader, length int64) error {
 	segments = objects.Scope(segments, k.org)
-	w, err := segments.Create(context.Background())
+	ctx, cancel, inTime := fenceWrite(context.WithoutCancel(ctx))
+	defer cancel()
+	w, err := segments.Create(ctx)
 	if err != nil {
 		return err
 	}
@@ -222,6 +225,9 @@ func writeSegment(segments objects.Store, name string, k Keys, r io.Reader, leng
 	}
 	if n != length {
 		return fmt.Errorf("%w: chunk is %d bytes, not %d", ErrInvalid, n, length)
+	}
+	if err := inTime(); err != nil {
+		return err
 	}
 	return w.Publish(name)
 }

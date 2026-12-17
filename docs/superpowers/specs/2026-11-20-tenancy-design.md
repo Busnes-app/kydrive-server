@@ -766,7 +766,7 @@ fails the build.
 
 | Class | Routes | Multi-tenant behaviour |
 |---|---|---|
-| **platform** | `GET /api/drive/status`; `/api/backup/*` (`server.go:362-370`); `PUT /api/settings/theme`; rate-limit networks (`server.go:375-376`); `GET/PUT /api/drive/trash-retention`; `PUT /api/drive/guest-links-policy`; `PUT /api/drive/device-policy`; `GET /api/settings/kypost` | Staff admins, with today's step-up where it exists. One setting for the whole install. Audited as platform events (`org_id` NULL). |
+| **platform** | `GET /api/drive/status`; `GET /api/drive/erasure-status`; `/api/backup/*` (`server.go:362-370`); `PUT /api/settings/theme`; rate-limit networks (`server.go:375-376`); `GET/PUT /api/drive/trash-retention`; `PUT /api/drive/guest-links-policy`; `PUT /api/drive/device-policy`; `GET /api/settings/kypost` | Staff admins, with today's step-up where it exists. One setting for the whole install. Audited as platform events (`org_id` NULL). |
 | **org** | `GET /api/drive/directory`; `GET /api/drive/audit`; `GET /api/drive/leavers`; `POST /api/drive/leavers/{workspace}/handover`; `GET /api/drive/deleted-workspaces`; `POST /api/drive/workspaces/{id}/restore` | Need `X-Ky-Org` naming an org in `drive_orgs`. Without it: `400 org_required`. Bound to that org only. A target or object in another org answers like a missing one. Every request writes `staff.read` or its existing audit row into that org's log, naming the staff account (as in T "Roles"). Single-tenant ignores the header and binds the default org. |
 | **refused** | `POST /api/drive/workspaces`; `PUT /api/drive/workspaces/{id}/quota`; `PUT …/name`; `DELETE /api/drive/workspaces/{id}`; `PUT …/retention`; inbound `/scim/v2/*` | 404 (D5, D7, D10). Suite groups create, rename and archive shared workspaces. Quotas come from billing through KyIdentity. Per-workspace retention stays a single-tenant feature. |
 
@@ -846,6 +846,28 @@ crash halfway repeats safely.
    more. The orphan sweep removes leftover objects.
 6. `drive_orgs` keeps the tombstone (`status='deleted'`, `purged=1`), and a platform audit
    row records the org ID and row counts per table, with no names.
+
+Object storage (amended 2026-12-16, #303). Before step 5's transaction, the purge hides every
+current object under the org prefix with plain deletes (delete markers). The hosted app key
+may not delete versions, so the bucket lifecycle erases the hidden versions after 35 days.
+`drive_orgs.storage_erasure_due` records that date (Unix seconds) once a hide that began after
+the org's write fence (`purged_at` plus the fence below) finds no current object under the
+prefix; every pass until then hides the prefix again. `drive_erasures.storage_erasure_due`
+records it for a member erasure. The erasure's
+blobs are recorded (`drive_erasure_blobs`) and removed on every pass. Each is confirmed no
+longer current only after the write fence: no multi-tenant blob write may finish more than
+2 hours plus 30 minutes after its request began. The erasure is dated once every blob is
+confirmed, the member's upload staging (recorded in `drive_erasure_staging`) is confirmed
+empty, no publish in its org from before the fence is unresolved, and an orphan sweep has
+covered the fence. Upload chunks are fenced like blobs. Every S3 publish is recorded before it
+is sent and cleared once confirmed (a database error refuses or fails it), so failed,
+timed-out or interrupted S3 publishes are
+recorded (`drive_unresolved_writes`), hidden before any date in their org and rechecked for
+the lifecycle period; dated purged orgs' prefixes are rechecked too. A reappearing object
+withdraws the dates it may affect and raises an alert, so every date is a conditional
+lifecycle estimate. A storage failure
+never holds back steps 5 and 6: the column stays NULL, and later passes retry the objects.
+Platform staff read both through `GET /api/drive/erasure-status`.
 
 A capsule restore brings back every org key it held. In multi mode the restore reset
 (`ResetAfterRestore` today, the replica pattern's `prepareRestoredDatabase` in R3) therefore

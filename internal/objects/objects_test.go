@@ -207,3 +207,22 @@ func TestDirTree(t *testing.T) {
 		t.Fatal("not staging/<sub>/<name>:", err)
 	}
 }
+
+// A publish's deadline grows with its size from the PublishLimit floor, at PublishRate: the
+// 10 GiB default largest file gets well past the floor, and the hosted write fence still
+// bounds it through its context (drive.FenceWrites).
+func TestPublishTimeoutScalesWithSize(t *testing.T) {
+	if got := objects.PublishTimeout(0); got != objects.PublishLimit {
+		t.Fatalf("empty object: %s, want the floor %s", got, objects.PublishLimit)
+	}
+	if got := objects.PublishTimeout(64 << 20); got != objects.PublishLimit+16*time.Second {
+		t.Fatalf("64 MiB: %s", got)
+	}
+	tenGiB := objects.PublishTimeout(10 << 30)
+	if want := objects.PublishLimit + 2560*time.Second; tenGiB != want {
+		t.Fatalf("10 GiB: %s, want %s", tenGiB, want)
+	}
+	if five := objects.PublishTimeout(5 << 40); five <= tenGiB || five < 14*24*time.Hour {
+		t.Fatalf("5 TiB: %s", five)
+	}
+}

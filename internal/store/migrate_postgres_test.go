@@ -169,6 +169,9 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES('` + w.ID + `','` + drive.DefaultOrg + `','vault-fixture')`,
 		`INSERT INTO drive_vault_rates(org_id,vault_id,kind,since,n) VALUES('` + drive.DefaultOrg + `','vault-fixture','transition',1,2)`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('erased','org',1)`,
+		`INSERT INTO drive_erasure_blobs(subject,blob) VALUES('erased','blob-1')`,
+		`INSERT INTO drive_erasure_staging(subject,session) VALUES('erased','session-1')`,
+		`INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES('cells/e2e-1/orgs/org/blobs/x','org',1,0)`,
 		`INSERT INTO drive_public_links(id,org_id,owner,size,received,upload_expires,blob,created,expires,max_downloads,downloads)
 			VALUES('public-link','` + drive.DefaultOrg + `','owner',4,4,1,'public-blob',1,2,100,1)`,
 		`INSERT INTO drive_public_link_segments(session,start,path,size) VALUES('public-link',0,'segment',4)`,
