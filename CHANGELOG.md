@@ -45,6 +45,8 @@ Interface and behaviour changes, newest first.
   `expired`. Outcomes are kept 30 days (plus a margin) from the intent's time, past any write's 24-hour window. Drive schema 54 adds
   `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
   separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
+- **A restored cell serves no customer org until it has replayed KyIdentity's erasure and org feeds to their head**, however long they are (`restore_replay`, set by the restore's cursor reset). Routine polls of a live cell are unchanged: one read per feed, freshness renewed each poll.
+- **Hosted builds run `bulk-restore` only with `KYDRIVE_HOSTED_BULK_RESTORE=on`** (off by default).
 - **Hosted org purge completes under the hosted bucket policy (#303).**
   - The hosted app key may not delete object versions. An org purge now hides the org's objects with delete markers, and the bucket's 35-day lifecycle erases them.
   - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.
@@ -57,6 +59,10 @@ Interface and behaviour changes, newest first.
   - A member erasure also removes and confirms the member's upload staging before it is dated.
   - Every S3 publish is recorded before it is sent and cleared once confirmed; a database error refuses or fails it. Failed, timed-out or interrupted publishes stay recorded, are hidden before any date in their org and rechecked; an object that reappears withdraws the dates it affects and raises an alert (log, `kydrive_storage_reappeared`, platform event).
   - `erasure-status` adds `storage_erasure_due_basis: "conditional_lifecycle_estimate"` beside every date.
+  - `bulk-restore` needs the cell's live PostgreSQL primary (`KY_RESTORE_LEDGER_DSN`; a standby or another cell's database is refused). It applies its erasures and org deletions to the opened capsule before writing anything, and again whenever they change during the restore. It holds an erasure fence on the live cell from before its first ledger read through the import (`migrate-postgres` needs the same `KY_RESTORE_LEDGER_DSN`): the live cell records no member erasure meanwhile, leaving it for the restored cell, blocks an org deleted meanwhile at once (deferring only its purge), and once superseded serves no org and refuses to start, and a lapsed lease aborts the restore and hides its copies. It journals every S3 write until the repoint that references it commits (recording the blob done in the same transaction), hides any unreferenced copy before it succeeds, and repoints exactly the rows it read, under a write lock.
+  - `bulk-restore` no longer removes delete markers or writes a name the drive uses. It seals each pinned version again under a fresh name and repoints the opened database, skipping and reporting a blob whose references changed. It uses no conditional write.
+  - The restore drill now reads one pinned blob back whole. It still writes nothing.
+  - The deposit's versioning check now probes with one object, because the hosted key may not read the bucket's versioning setting.
   - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `purged_at` to `drive_orgs`, `erased_at` to `drive_erasures`, and the tables `drive_erasure_blobs`, `drive_erasure_staging` and `drive_unresolved_writes`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree

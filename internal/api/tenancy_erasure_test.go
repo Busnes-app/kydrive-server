@@ -2,11 +2,17 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -151,8 +157,191 @@ func TestRestoreReplaysErasures(t *testing.T) {
 	if err := m.st.ResetAfterRestore(ctx); err != nil {
 		t.Fatal(err)
 	}
+	asked := len(f.asked)
 	erase("after the restore")
-	if f.asked[len(f.asked)-1] != "0" {
+	// It reads from the start, then on to the head.
+	if f.asked[asked] != "0" || f.asked[len(f.asked)-1] != "5" {
 		t.Fatalf("the read after the restore asked since %v", f.asked)
+	}
+}
+
+// A restored cell reads KyIdentity's erasures from the start, and serves no customer org until
+// it has replayed every one, past the client's page cap (100 pages of 500): here the feed holds
+// more than 50,000 entries, the erasure of a member comes after the cap, and the read past the
+// cap fails once. The org stays unserved, and the member active only on the unserved mirror,
+// until a poll reaches the feed's head.
+func TestRestoredCellServesNoOrgUntilTheReplayIsComplete(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	if w := hook(t, m.srv, "user.created", scimBody("fay", true, 1, erasedOrg)); w.Code != http.StatusOK {
+		t.Fatalf("create fay: %d %s", w.Code, w.Body)
+	}
+	ctx := context.Background()
+	const total = 50_500
+	var failPastCap atomic.Bool
+	failPastCap.Store(true)
+	f.erasedFeed = func(since, limit int64) string {
+		if since >= 50_000 && failPastCap.Load() {
+			f.down = true
+		}
+		var b strings.Builder
+		b.WriteString(`{"subjects":[`)
+		last := min(since+limit, total)
+		for rev := since + 1; rev <= last; rev++ {
+			sub := "gone"
+			if rev == total {
+				sub = "fay"
+			}
+			if rev > since+1 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"sub":%q,"org_id":%q,"revision":%d}`, sub, erasedOrg, rev)
+		}
+		b.WriteString(`]`)
+		if last < total {
+			fmt.Fprintf(&b, `,"next":"%d"`, last)
+		}
+		b.WriteString(`}`)
+		return b.String()
+	}
+	if err := m.st.ResetAfterRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	served := func() bool {
+		t.Helper()
+		_, active, err := m.st.Drive().OrgActive(ctx, erasedOrg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return active
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err == nil {
+		t.Fatal("a poll that could not read past the page cap succeeded")
+	}
+	if served() || m.state(t, "fay") != "active/"+erasedOrg {
+		t.Fatalf("the org was served before the replay finished (fay %q)", m.state(t, "fay"))
+	}
+	// A restart mid-replay: the replay state is durable, so the new server keeps the org
+	// unserved and goes on from the saved progress.
+	m.srv = api.NewServer(m.cfg, m.st)
+	if m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='restore_replay'`) != 1 || served() {
+		t.Fatal("the replay state did not survive a restart")
+	}
+	if v, err := m.st.Settings().GetSetting(ctx, store.ErasedSince); err != nil || v != "50000" {
+		t.Fatalf("replay progress not saved: %q %v", v, err)
+	}
+	f.down = false
+	failPastCap.Store(false)
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !served() || m.state(t, "fay") != "inactive/"+erasedOrg || m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='restore_replay'`) != 0 {
+		t.Fatalf("after the replay: served %t, fay %q", served(), m.state(t, "fay"))
+	}
+}
+
+// A live cell (no restore replay) keeps serving through a slow or failing KyIdentity feed:
+// each routine poll applies what it reads and renews the org mirror's freshness, and a poll
+// that fails leaves the freshness it had. Here the erased feed holds more than one read's worth
+// (the client's page cap) and the read past it fails.
+func TestLiveCellKeepsServingThroughAFailingFeed(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	ctx := context.Background()
+	const total = 50_500
+	f.erasedFeed = func(since, limit int64) string {
+		if since >= 50_000 {
+			f.down = true // the tail fails
+		}
+		var b strings.Builder
+		b.WriteString(`{"subjects":[`)
+		last := min(since+limit, total)
+		for rev := since + 1; rev <= last; rev++ {
+			if rev > since+1 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"sub":"gone","org_id":%q,"revision":%d}`, erasedOrg, rev)
+		}
+		b.WriteString(`]`)
+		if last < total {
+			fmt.Fprintf(&b, `,"next":"%d"`, last)
+		}
+		b.WriteString(`}`)
+		return b.String()
+	}
+	// The mirror is about to expire.
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=? WHERE key='orgs_fresh_until'`, strconv.FormatInt(time.Now().Add(5*time.Second).Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+	freshFor := func() time.Duration {
+		t.Helper()
+		v, err := m.st.Settings().GetSetting(ctx, "orgs_fresh_until")
+		if err != nil {
+			t.Fatal(err)
+		}
+		unix, _ := strconv.ParseInt(v, 10, 64)
+		return time.Until(time.Unix(unix, 0))
+	}
+	served := func() bool {
+		t.Helper()
+		_, active, err := m.st.Drive().OrgActive(ctx, erasedOrg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return active
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
+		t.Fatal("a routine poll that read up to the page cap:", err)
+	}
+	if !served() || freshFor() < 30*time.Minute {
+		t.Fatalf("a routine poll did not renew the mirror: served %t, fresh for %s", served(), freshFor())
+	}
+	before := freshFor()
+	if err := api.PollOrgsForTest(m.srv, ctx); err == nil {
+		t.Fatal("a poll whose read failed succeeded")
+	}
+	if !served() || freshFor() > before {
+		t.Fatalf("a failed poll took the cell out of service or renewed it: served %t", served())
+	}
+}
+
+// While a bulk restore holds the fence, a poll closes every account its batch erases, not
+// just the first, records none of the erasures and keeps the feed's cursor. An active
+// directory update cannot reopen a held account; once the fence lifts, the next poll records
+// the erasures and the hold goes.
+func TestFencedErasuresHoldEveryAccountClosed(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	for _, u := range []string{"fay", "gus"} {
+		if w := hook(t, m.srv, "user.created", scimBody(u, true, 1, erasedOrg)); w.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", u, w.Code, w.Body)
+		}
+	}
+	ctx := context.Background()
+	fence := drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour)}.String()
+	if _, err := m.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, drive.RestoreFenceSetting, fence); err != nil {
+		t.Fatal(err)
+	}
+	f.erased = fmt.Sprintf(`{"subjects":[{"sub":"fay","org_id":%q,"revision":5},{"sub":"gus","org_id":%q,"revision":6}]}`, erasedOrg, erasedOrg)
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.state(t, "fay") != "inactive/"+erasedOrg || m.state(t, "gus") != "inactive/"+erasedOrg {
+		t.Fatalf("a held erasure left an account open: fay %q, gus %q", m.state(t, "fay"), m.state(t, "gus"))
+	}
+	if _, err := m.st.Settings().GetSetting(ctx, store.ErasedSince); !errors.Is(err, store.ErrNotFound) || m.count(t, `SELECT COUNT(*) FROM drive_erasures`) != 0 {
+		t.Fatal("a held erasure was recorded, or the cursor moved past it")
+	}
+	if w := hook(t, m.srv, "user.updated", scimBody("gus", true, 9, erasedOrg)); m.state(t, "gus") != "inactive/"+erasedOrg {
+		t.Fatalf("an active directory update reopened a held account: %d %q", w.Code, m.state(t, "gus"))
+	}
+	if _, err := m.db.Exec(`DELETE FROM server_settings WHERE key=?`, drive.RestoreFenceSetting); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.count(t, `SELECT COUNT(*) FROM drive_erasures WHERE subject IN ('fay','gus')`) != 2 || m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key LIKE 'held_erasure:%'`) != 0 {
+		t.Fatal("the erasures were not recorded once the fence lifted, or a hold stayed")
 	}
 }

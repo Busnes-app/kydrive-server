@@ -224,7 +224,11 @@ func orgServing(o string) string {
 }
 
 func orgAvailable(o, status string) string {
-	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `' OR COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)>unixepoch())`
+	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `' OR (COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)>unixepoch()` +
+		// A restored cell serves no customer org until its replay of KyIdentity's feeds is done.
+		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `')))` +
+		// A database a bulk restore superseded serves no org at all (restorefence.go).
+		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND value LIKE '% imported')`
 }
 
 // sameOrg is true when workspace $W is in user $U's org. Both are column references.
@@ -385,6 +389,28 @@ func (s *Store) ActiveOrgs(ctx context.Context) ([]string, error) {
 	return column(ctx, s.db, `SELECT o.id FROM drive_orgs o WHERE `+orgServing("o")+` ORDER BY o.id`)
 }
 
+// RestoreReplaySetting is the server_settings key a restore sets (its value the Unix time it
+// was set) when it resets the cell's feed cursors (store.ResetAfterRestore, bulk-restore): the
+// cell then serves no customer org (orgServing) until a poll has replayed KyIdentity's erasure
+// and org feeds to their head, which clears it in the transaction that makes the mirror fresh
+// (ApplyOrgs). A routine poll of a live cell, without it, renews freshness on every poll.
+const RestoreReplaySetting = "restore_replay"
+
+// RestoreReplay reports whether the cell is replaying the feeds after a restore, and since
+// when.
+func (s *Store) RestoreReplay(ctx context.Context) (since time.Time, replaying bool, err error) {
+	var v string
+	err = s.db.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=?`, RestoreReplaySetting).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	unix, _ := strconv.ParseInt(v, 10, 64)
+	return time.Unix(unix, 0), true, nil
+}
+
 // orgsSince is the server_settings key holding the revision the next org poll starts after.
 const orgsSince = "orgs_since"
 
@@ -403,6 +429,17 @@ func (s *Store) OrgsSince(ctx context.Context) (int64, error) {
 // than the row's changes nothing. The seeded staff org is never
 // changed; staffNotActive reports that the directory listed it as anything but active.
 func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, true)
+}
+
+// ApplyOrgPage is ApplyOrgs for a page a restore's replay has not yet caught up past: the
+// mirror is not made fresh, so no customer org is served on it until the replay reaches the
+// feed's head and calls ApplyOrgs, which also ends the replay (RestoreReplaySetting).
+func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, false)
+}
+
+func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool) (staffNotActive bool, err error) {
 	if !s.Multi() {
 		return false, ErrNotFound
 	}
@@ -458,7 +495,15 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_
 WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, orgsSince, strconv.FormatInt(next, 10), now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now)
+		if !fresh {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now); err != nil {
+			return err
+		}
+		// A poll that makes the mirror fresh while a restore's replay is under way has read both
+		// feeds to their head (pollOrgs): the replay is done.
+		_, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, RestoreReplaySetting)
 		return err
 	})
 	// A key leaves the cache when its org's status may have changed.

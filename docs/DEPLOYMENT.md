@@ -207,7 +207,8 @@ bytes against the estimate during cell qualification.
 An org purge hides every current object under the org prefix with plain deletes, which leave
 delete markers. The server never deletes an object version or a marker, so it needs
 `s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
-hosted policy (`bulk-restore` still removes markers; RESTORE.md). The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+hosted policy; `bulk-restore` writes only fresh names (RESTORE.md). The deposit does not need
+`s3:GetBucketVersioning` either: it checks versioning with a probe object. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
 the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
 Member erasure and file purges also use plain deletes.
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/Busnes-app/kydrive-server/internal/backup"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -36,9 +37,26 @@ func migratePostgres(ctx context.Context, args []string, out io.Writer) error {
 	if cfg.Database.Driver != "sqlite" {
 		return errors.New("run migrate-postgres with the SQLite deployment's settings (KY_DB_DRIVER=sqlite)")
 	}
+	// A bulk-restored directory imports only under its restore's erasure fence.
+	live, err := restoreLedger(false)
+	if err != nil {
+		return err
+	}
+	if live != nil {
+		defer live.Close()
+	}
+	finish, err := backup.BeginImport(ctx, cfg.Database.DataDir, live)
+	if err != nil {
+		return err
+	}
 	report, err := store.MigrateToPostgres(ctx, cfg.Database.SQLitePath(), dsn, cfg.Security.EncryptionKey, *check)
 	if err != nil {
 		return err
+	}
+	if finish != nil && !*check {
+		if err := finish(ctx); err != nil {
+			return err
+		}
 	}
 	if err := json.NewEncoder(out).Encode(report); err != nil {
 		return err

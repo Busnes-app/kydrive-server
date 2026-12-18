@@ -1,9 +1,11 @@
 package backup
 
 import (
+	"database/sql"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 var testBulkRepos sync.Map
@@ -47,3 +49,38 @@ func SetDBPartBytes(t testing.TB, n int) {
 
 // SizeWarningFor is the capsule size warning for n bytes of members.
 func SizeWarningFor(n int64) string { return sizeWarning(n) }
+
+// SetRepointHook runs fn between each confirmed restore copy and its repoint.
+func SetRepointHook(t testing.TB, fn func()) {
+	repointHook = fn
+	t.Cleanup(func() { repointHook = nil })
+}
+
+// SetRepointedHook runs fn after each restore repoint commits, before the file journal.
+func SetRepointedHook(t testing.TB, fn func()) {
+	repointedHook = fn
+	t.Cleanup(func() { repointedHook = nil })
+}
+
+// SetFenceLease sets the restore fence's lease.
+func SetFenceLease(t testing.TB, d time.Duration) {
+	old := fenceLease
+	fenceLease = d
+	t.Cleanup(func() { fenceLease = old })
+}
+
+// SetCommitSettle sets how long after its deadline an unconfirmed restore copy is checked.
+func SetCommitSettle(t testing.TB, d time.Duration) {
+	old := commitSettle
+	commitSettle = d
+	t.Cleanup(func() { commitSettle = old })
+}
+
+// ClearFence drops the live cell's restore fence, as if an earlier restore's lease lapsed, so
+// a test can run a second restore against the same cell.
+func ClearFence(t testing.TB, live *sql.DB) {
+	t.Helper()
+	if _, err := live.Exec(`DELETE FROM server_settings WHERE key='restore_fence'`); err != nil {
+		t.Fatal(err)
+	}
+}
