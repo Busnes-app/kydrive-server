@@ -169,6 +169,13 @@ func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error)
 	if err != nil {
 		return Tokens{}, err
 	}
+	// A refresh token is presented once. When the provider advertises both client
+	// authentication methods (KyIdentity does), oauth2 detects the style by sending a refused
+	// request again in the other one, which would present the refresh token a second time;
+	// client_secret_basic is the default (RFC 8414 §2).
+	if config.Endpoint.AuthStyle == oauth2.AuthStyleAutoDetect {
+		config.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
+	}
 	token, err := config.TokenSource(strongOIDCContext(ctx), &oauth2.Token{RefreshToken: refresh}).Token()
 	if err != nil {
 		return Tokens{}, err
