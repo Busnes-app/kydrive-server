@@ -1091,7 +1091,7 @@ describe('EncryptedDrive', () => {
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'Can\'t check this workspace' })).toBeNull());
     expect(fake.runs.map(r => r.action)).toContain('rollbackRecheck');
     expect(localStorage.getItem('kydrive-vault-seen:u1')).toBeNull();
-    expect(fake.runs.at(-1)?.action).toBe('rollbackOpen');
+    await waitFor(() => expect(fake.runs.at(-1)?.action).toBe('rollbackOpen'));
   });
 
   // rolledBack serves a feed older than the one this browser saw, with an operator notice when given.
