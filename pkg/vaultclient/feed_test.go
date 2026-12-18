@@ -4,9 +4,7 @@ package vaultclient
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -453,23 +451,5 @@ func TestCheckFeedSecondRestoreAcrossRestart(t *testing.T) {
 	}
 	if _, _, err := f.open(t, v.mgr, second, nil); err == nil {
 		t.Fatal("a rebuilt witness let a fresh device open the feed without its restart")
-	}
-}
-
-// The web vault tells the feed refusals from other errors by how they start
-// (web/src/vault/client.ts ROLLED_BACK and BEHIND); both sides change together.
-func TestFeedRefusalsMatchTheWebVault(t *testing.T) {
-	source, err := os.ReadFile("../../web/src/vault/client.ts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range []error{ErrFeedRolledBack, ErrFeedBehind} {
-		prefix := strings.Join(strings.Fields(e.Error())[:4], " ")
-		if !strings.Contains(string(source), strings.ReplaceAll(prefix, "'", `\'`)) {
-			t.Errorf("client.ts does not recognise %q", prefix)
-		}
-	}
-	if !strings.Contains(string(source), strings.ReplaceAll(ErrFeedRolledBack.Error(), "'", `\'`)) {
-		t.Error("client.ts shows another rollback message than ErrFeedRolledBack")
 	}
 }

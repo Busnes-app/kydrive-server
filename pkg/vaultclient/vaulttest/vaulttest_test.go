@@ -3,6 +3,7 @@ package vaulttest
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -298,5 +299,20 @@ func TestRecordlessDeployment(t *testing.T) {
 	}
 	if opened == 0 || refused == 0 {
 		t.Fatalf("opened %d, refused %d: the fixtures no longer cover both", opened, refused)
+	}
+}
+
+// The web client (web/src/vault/client.ts settle) shows each outcome of an open by its code:
+// every code an open can give is named there, except Refused, its default message.
+func TestWebClientHandlesEveryOpenCode(t *testing.T) {
+	source, err := os.ReadFile("../../../web/src/vault/client.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{OK, RolledBack, Forked, Behind, CancelledSaved, CancelledDamaged, TooManyCancelled,
+		IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired} {
+		if !strings.Contains(string(source), "'"+code+"'") && !strings.Contains(string(source), "  "+code+": ") {
+			t.Errorf("client.ts does not handle the %q outcome", code)
+		}
 	}
 }
