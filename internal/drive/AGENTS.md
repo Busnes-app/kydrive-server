@@ -49,6 +49,18 @@ Own drive schema and domain operations over the application's database and blob 
   one transaction. Stage by org until the mirror admits it; materialize only within the
   eligible org and retain only unresolved member subjects after apply. Keep org exclusion,
   erasure, purge and restore cleanup in sync when changing these tables. See `docs/SUITE.md`.
+- Sign-in KyIdentity tokens (`identity_tokens.go`, `sessions.identity_tokens`, sealed by
+  `internal/api`): `BrowserLoginTokens` (the live sign-in a vault browser was linked from),
+  `SetLoginTokens`, and `RefreshLoginTokens`, the only path a token refresh may take. It holds
+  the sign-in's refresh lock, rereads the row under it, calls the refresh with what it read,
+  stores a changed non-empty result before releasing, and gives `ErrRefreshBusy` without calling
+  the refresh once its wait runs out. PostgreSQL: `pg_advisory_xact_lock(hashtextextended('kydrive
+  identity refresh '||token_hash,0))` under `SET LOCAL lock_timeout` in a READ COMMITTED
+  transaction (an advisory lock, not the row's, so the sign-in's other session updates never wait
+  on a refresh; `55P03` is busy). SQLite: a process-wide keyed lock (`sqliteRefreshLocks`), since
+  a SQLite install is one process and its one connection must not be held across a network call.
+  `LoginTokensReauth` (`'reauth'`) marks a sign-in whose refresh family KyIdentity ended: no
+  token, never refreshed again.
 
 ## Work Guidance
 

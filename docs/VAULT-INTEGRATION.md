@@ -34,6 +34,14 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   Enable refresh tokens for the `kydrive` client in KyIdentity, or the record becomes unreadable
   15 minutes after sign-in until the user signs in again. Without KySignOn, or for a local
   sign-in, the record is unavailable and the web vault stays closed.
+- KyIdentity rotates refresh tokens with no reuse grace window: a spent one presented again
+  revokes the whole family. KyDrive therefore refreshes one sign-in at a time across all
+  replicas, under a per-sign-in lock in the shared database (PostgreSQL: a transaction advisory
+  lock; SQLite, always one process: an in-process lock), and uses a pair another replica already
+  stored. A request waits at most 15 seconds for that lock, then gets 503 and retries; KyIdentity
+  gets 10 seconds to answer. When KyIdentity answers `invalid_grant`, KyDrive marks the sign-in,
+  stops refreshing it and answers `sign_in_again`; the vault stays held and the page offers Sign
+  in again.
 - `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (set together) are
   optional: they name the seen-heads witness, a second witness that signs the record (row 5,
   after launch). Unset, the record works without them: the web client reads it live on every

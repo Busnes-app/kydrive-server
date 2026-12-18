@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { AckRequired, CHUNK, FeedRolledBack, PinChanged, VaultChanged, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { AckRequired, CHUNK, FeedRolledBack, PinChanged, SignInAgain, VaultChanged, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
@@ -635,6 +635,30 @@ describe('vault client', () => {
     await expect(s.loadTree()).rejects.toThrow('Can\'t record this workspace for your other devices right now');
     fake.outcomes.push({ code: 'something_new' });
     await expect(s.loadTree()).rejects.toThrow('could not be checked');
+  });
+
+  it('holds a vault whose sign-in ended (sign_in_again) and asks for a new sign-in instead of refusing it', async () => {
+    const { s, vault } = await readyVault({ ...config, identity_origin: 'https://id.example' });
+    const ended = vi.spyOn(SeenRecord.prototype, 'heads').mockImplementation(async function (this: SeenRecord) {
+      this.signInAgain = true;
+      return JSON.stringify({ available: false });
+    });
+    try {
+      fake.readSeen = true;
+      fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, not_recorded: true });
+      await s.loadTree();
+      expect(s.assurance()).toMatchObject({ held: true, signIn: true });
+      // Writes wait for the new sign-in.
+      await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'held' }, vault)).rejects.toThrow('Sign in again');
+      // A vault that can't open without the record is held for a sign-in, not refused.
+      fake.outcomes.push({ code: 'unrecorded' });
+      const closed = await s.loadTree().catch((e: unknown) => e);
+      expect(closed).toBeInstanceOf(SignInAgain);
+      expect(closed).not.toBeInstanceOf(VaultRefused);
+      // Other refusals keep their own meaning.
+      fake.outcomes.push({ code: 'forked' });
+      await expect(s.loadTree()).rejects.toBeInstanceOf(VaultRefused);
+    } finally { ended.mockRestore(); }
   });
 
   it('offers the restored copy only with a notice the device accepts, and posts the restart it signed', async () => {

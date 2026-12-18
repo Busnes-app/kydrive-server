@@ -144,8 +144,22 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   seals the KyIdentity tokens into the session row (`sessions.identity_tokens`, AES-GCM under
   `DeriveKey(EncryptionKey, "kydrive:identity-tokens")`, the session token hash as AAD;
   export-only sign-ins keep none). `GET /api/vault-seen-heads/token` returns only the token's hex
-  SHA-256 and the account's subject, refreshing an access token within a minute of expiry (one
-  refresh per sign-in per replica, `singleflight`, rereading the tokens first, detached from the request with a 30-second limit, so a cancelled request cannot lose the rotated refresh token; tokens the store refuses stay in memory on that replica, `seenUnstored`, used by the token route and the relay and stored again on the next call). Only the exact URI,
+  SHA-256 and the account's subject, refreshing an access token within a minute of expiry.
+  KyIdentity rotates refresh tokens with no reuse grace and revokes the family when a spent one
+  comes back, so one refresh per sign-in runs at a time across all replicas: this replica's
+  requests share one call (`Server.seen.refreshes`, `singleflight` by session token hash), which
+  runs under `drive.Store.RefreshLoginTokens` (the per-sign-in store lock), rereads the tokens
+  there and uses a pair another request or replica already stored instead of refreshing. The
+  call is detached from the request (counted in `detached`, so shutdown waits) and bounded:
+  `seenRefreshWait` (15 s) for the lock, then 503 `Retry-After: 1` with nothing refreshed;
+  `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. A
+  refreshed pair the store refuses is still answered and stays in memory on that replica
+  (`Server.seen.unstored`), used by the token route and the relay and written by the next
+  refresh, under the lock. KyIdentity's `invalid_grant` (`sso.RefreshRevoked`) writes
+  `drive.LoginTokensReauth` to the row (or, if that write fails, `Server.seen.reauth`), and from
+  then on the token route and the relay answer 403 `{"code":"sign_in_again"}` without contacting
+  KyIdentity; nothing refreshes that sign-in again (`TestSeenHeadsRefresh*`, two replicas on two
+  store handles; PostgreSQL in CI). Only the exact URI,
   the four `KyIdentity-*` headers (once each), `If-Match` on an append and the body (at most
   `seenRequestLimit`, also the ServeHTTP cap for these PUTs) cross; answers are capped at
   `seenResponseLimit`; nothing about a body, account or address is logged

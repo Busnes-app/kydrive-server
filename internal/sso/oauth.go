@@ -176,6 +176,15 @@ func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error)
 	return Tokens{Access: token.AccessToken, Refresh: cmp.Or(token.RefreshToken, refresh), Expiry: token.Expiry}, nil
 }
 
+// RefreshRevoked reports whether err is the provider's OAuth invalid_grant answer to a refresh
+// (RFC 6749 §5.2): the refresh token is spent, expired or revoked. KyIdentity answers it, without
+// saying which, when a spent token comes back and it has revoked the whole family. Presenting the
+// token again can never succeed; only a new sign-in can.
+func RefreshRevoked(err error) bool {
+	var re *oauth2.RetrieveError
+	return errors.As(err, &re) && re.ErrorCode == "invalid_grant"
+}
+
 func contextClient(ctx context.Context) *http.Client {
 	if client, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok {
 		return client

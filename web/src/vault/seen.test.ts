@@ -74,6 +74,37 @@ describe('seen-heads record', () => {
     expect(hashes).toBe(2);
   });
 
+  it('stops asking once KyDrive says the sign-in ended (sign_in_again), and relays nothing', async () => {
+    const ended = async (method: string, path: string) => {
+      if (path === '/api/vault-seen-heads/token') { hashes++; return json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403); }
+      sent.push({ url: path, init: { method, headers: {} } });
+      return json({});
+    };
+    const r = new SeenRecord(bridge, ORIGIN, ended, relay);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(1), sealed: 's1' } })))).toEqual({ answer: '' });
+    expect(hashes).toBe(1);
+    expect(sent).toEqual([]);
+  });
+
+  it('takes a relayed sign_in_again as the end of the sign-in: no retry, nothing more sent', async () => {
+    serve(() => json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403));
+    const r = record();
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(sent.length).toBe(1);
+    expect(hashes).toBe(1);
+  });
+
+  it('keeps an ordinary 403 apart from sign_in_again', async () => {
+    const r = record(null);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(false);
+  });
+
   it('reads without a seen-heads witness, whose checkpoint is then unavailable', async () => {
     serve(() => json(page(0, [1], false, 1)));
     const r = record('tok', false);

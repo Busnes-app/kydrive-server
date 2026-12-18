@@ -39,6 +39,9 @@ export class SeenRecord {
   private receipts: Receipt[] = [];
   private tokenSHA256 = '';
   private sub = '';
+  // signInAgain: KyDrive answered sign_in_again (403). KyIdentity ended this sign-in's refresh
+  // family, so the record stays unreadable until the user signs in again; nothing here retries it.
+  signInAgain = false;
 
   // witness is null without a seen-heads witness: the record is then read live on every open.
   constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null) {}
@@ -46,7 +49,9 @@ export class SeenRecord {
   // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
   // account's KyIdentity subject; false when this sign-in has none.
   private async identify(): Promise<boolean> {
+    if (this.signInAgain) return false;
     const r = await this.request('GET', `${RELAY}/token`).catch(() => null);
+    if (r) await this.ended(r);
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
     const ok = record(v) && typeof v.token_sha256 === 'string' && typeof v.sub === 'string' && v.sub !== '';
     this.tokenSHA256 = ok ? v.token_sha256 as string : '';
@@ -57,6 +62,7 @@ export class SeenRecord {
   // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
   // refresh) since this page hashed it, so it hashes the token again and retries once.
   private async send(method: string, path: string, body?: unknown, ifMatch?: string): Promise<Response | null> {
+    if (this.signInAgain) return null;
     const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
     for (let attempt = 0; attempt < 2; attempt++) {
       if ((!this.tokenSHA256 || attempt) && !await this.identify()) return null;
@@ -64,9 +70,18 @@ export class SeenRecord {
         TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
       let r: Response;
       try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
+      if (await this.ended(r)) return null;
       if (r.status !== 401) return r;
     }
     return null;
+  }
+
+  // ended notes KyDrive's sign_in_again answer (internal/api seenUnavailable): true when r is one.
+  private async ended(r: Response): Promise<boolean> {
+    if (r.status !== 403) return false;
+    const v: unknown = await r.clone().json().catch(() => null);
+    if (record(v) && v.code === 'sign_in_again') this.signInAgain = true;
+    return this.signInAgain;
   }
 
   // page reads one page; 'gap' is a compacted or missing log, null no answer.

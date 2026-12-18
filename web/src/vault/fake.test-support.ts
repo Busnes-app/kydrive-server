@@ -132,6 +132,8 @@ export class FakeVault {
   cancels: string[] = [];
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
+  // readSeen: the device reads the seen-heads record through the transport before it answers.
+  readSeen = false;
   // swapRestart is the restart the server keeps for one posted (a dishonest server's swap).
   swapRestart = <T,>(r: T): T => r;
 
@@ -154,6 +156,7 @@ export class FakeVault {
       if (notice?.restore_id === 'refused') return { code: 'restore_notice' };
       return { code: 'ok', restart: { from: { log, sequence: at }, lost: pin ?? cp?.head, epoch: this.epoch + 1, signer: this.user, ...notice ? { notice: notice.restore_id } : {} } };
     }
+    if (this.readSeen) await t.seenHeads('null');
     const scripted = this.outcomes.shift();
     if (scripted) { this.confirmed = scripted.code === 'ok'; return scripted; }
     const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
