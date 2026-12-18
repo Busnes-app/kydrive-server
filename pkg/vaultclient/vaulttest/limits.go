@@ -150,7 +150,7 @@ func (g *generator) accountCap() error {
 
 // fullQuota is KyIdentity's 512 MiB quota with an older log, pinned by a stale device, keeping
 // enough retained that c's next entry of the same bucket does not fit: compaction cannot release
-// that log while the pin stays. It is a KyIdentity without the cancellation reserve.
+// that log while the pin stays. Its cancellation reserve is spent (both tiers zero).
 func fullQuota(c *seenChain) *SeenQuota {
 	retained, next := chainBytes(c)
 	const quota = 512 << 20
@@ -188,10 +188,11 @@ func pastEvidenceReserve(c *seenChain) *SeenQuota {
 // quota held by a stale device's pin in an older log. Until the record holds the evidence or a
 // hold, a device that never saw the cancellation would accept the cancelled write once space is
 // freed, so the cancelling device spends KyIdentity's cancellation reserve: the evidence first,
-// and past that reserve a hold of every vault. A KyIdentity without the reserve records neither:
-// the cancelling device keeps the intent and the list, shows only what the record already holds,
-// read-only, and holds writes; a fresh device shows nothing the record does not hold while it
-// stays full. Reads still check the feed against a fresh record.
+// and past that reserve a hold of every vault. No device opens against a KyIdentity without the
+// reserve. If the reserve was spent (on other content, by a holder of the record key), nothing is
+// recorded: the cancelling device keeps the intent and the list, shows only what the record
+// already holds, read-only, and holds writes; a fresh device shows nothing the record does not
+// hold while it stays full. Reads still check the feed against a fresh record.
 func (g *generator) recordFull() error {
 	b := g.b
 	id := g.intent.ID
@@ -252,9 +253,23 @@ func (g *generator) recordFull() error {
 				Want: g.shows(afterCancel, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = VaultHeld, outcome(IntentCancelled), true, 1 })},
 		}})
 
-	// Without the reserve (a KyIdentity that refuses the claim) nothing is recorded: A stays held.
+	// Without the reserve (a KyIdentity whose reads name no tiers, and which would refuse a claim)
+	// no device opens: had A opened, its cancellation would stay on A alone, and B, opening after
+	// space is freed and before A retries, would accept the cancelled write.
+	noReserve := func(s Served) Served { s.Seen.NoReserve = true; return s }
+	g.add(Scenario{Name: "full/without-the-reserve-no-device-opens", Spec: "§4.4 KyIdentity's reads name no cancellation reserve: A, holding a cancelled intent, refuses to open while the record is full, sending nothing; B, served the cancelled write, refuses while it is full and after space is freed, before A opens again",
+		Stored: held, Second: g.peer(State{}), Steps: []Step{
+			{Action: ActionOpen, Served: noReserve(cancel(g.full[:4], withQuota(g.recB.served(), q))), Want: refusal(ReserveMissing, &b)},
+			{Action: ActionOpen, Device: 1, Served: noReserve(carried(g.full, q)), Want: refusal(ReserveMissing, &b)},
+			// The stale device is unlinked: compaction releases the older log. A has not reopened.
+			{Action: ActionOpen, Device: 1, Served: noReserve(carried(g.full, nil)), Want: refusal(ReserveMissing, &b)},
+			{Action: ActionOpen, Served: noReserve(carried(g.full[:4], nil)), Want: refusal(ReserveMissing, &b)},
+		}})
+
+	// The reserve spent (a holder of the record key filled it): KyIdentity answers 409 to the
+	// claims too, nothing is recorded, and A stays held.
 	heldFull := g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = RecordFull, outcome(IntentKeep), true })
-	g.add(Scenario{Name: "full/without-the-reserve-the-cancelling-device-stays-held", Spec: "§4.4 KyIdentity answers 409 seen_heads_full to A's evidence append and refuses the reserve claim: A keeps the intent and the list, shows the recorded head read-only and holds writes; a fresh device B shows nothing the record does not hold while it is full; once the pin is released A publishes and B refuses the write",
+	g.add(Scenario{Name: "full/reserve-spent-the-cancelling-device-stays-held", Spec: "§4.4 KyIdentity answers 409 seen_heads_full to A's evidence append and to both reserve claims: A keeps the intent and the list, shows the recorded head read-only and holds writes; a fresh device B shows nothing the record does not hold while it is full; once the pin is released A publishes and B refuses the write",
 		Stored: held, Second: g.peer(State{}), Steps: []Step{
 			{Action: ActionOpen, Served: cancel(g.full[:4], withQuota(g.recB.served(), q)), Want: heldFull},
 			// Still full: a fresh device served the cancelled write cannot record it, so shows nothing.
@@ -282,7 +297,7 @@ func (g *generator) recordFull() error {
 	pinned.SeenPin = recL.pin(0, 0)
 	shownL := pinned
 	shownL.FeedPin = &legit
-	ql := fullQuota(recL) // without the reserve, so the evidence stays unrecorded
+	ql := fullQuota(recL) // the reserve spent, so the evidence stays unrecorded
 	g.add(Scenario{Name: "full/reads-check-a-fresh-record", Spec: "§4.2 a full record is still read live on every open: a feed older than its slot is refused, and the honest feed is shown read-only at the head it holds",
 		Stored: pinned, Steps: []Step{
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), withQuota(recL.served(), ql)), Want: refusal(RolledBack, &legit)},

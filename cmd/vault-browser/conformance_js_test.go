@@ -129,8 +129,8 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 		if err := json.Unmarshal(arg, &pin); err != nil {
 			return nil, err
 		}
-		logs, available, err := t.SeenHeads(pin)
-		return map[string]any{"available": available, "logs": logs}, err
+		logs, available, reserve, err := t.SeenHeads(pin)
+		return map[string]any{"available": available, "logs": logs, "reserve": reserve}, err
 	})
 	method("seenCheckpoint", func(arg json.RawMessage) (any, error) {
 		var log string

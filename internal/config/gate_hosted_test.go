@@ -3,12 +3,16 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 )
 
 const taggedBuild = true
@@ -158,5 +162,51 @@ func TestHostedBuildInstallerIssuer(t *testing.T) {
 		if err := ApplyInstallerConfiguration(cfg, b); err == nil || !strings.Contains(err.Error(), hostedIssuerRefusal) {
 			t.Errorf("%s: got %v, want the hosted issuer refusal", issuer, err)
 		}
+	}
+}
+
+// The hosted build with vault keys refuses to start without a pinned witness (rollback spec
+// §6.1), in any KY_ENV: the URL alone, or neither, is refused; the URL with pins starts.
+func TestHostedVaultRequiresWitnessPins(t *testing.T) {
+	setMultiEnv(t, "https://id.krotri.app")
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	seeds := make([]byte, hybridsig.SeedBytes+ed25519.SeedSize)
+	rand.Read(seeds)
+	file := filepath.Join(t.TempDir(), "publisher.key")
+	if err := os.WriteFile(file, seeds, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	witness, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
+	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
+	// KY_ENV never lifts it: development, the default, is refused the same way (council #314 r3).
+	for _, env := range []string{"production", "development", ""} {
+		t.Setenv("KY_ENV", env)
+		for _, url := range []string{"", "https://witness.example.test"} {
+			t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
+			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires an https KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS") {
+				t.Fatalf("KY_ENV=%q, witness URL %q without pins: %v", env, url, err)
+			}
+		}
+	}
+	// Valid pins never admit a plain HTTP witness, which would skip the TLS pin check: not even
+	// development's loopback HTTP (council #314 r3, Security).
+	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	for _, env := range []string{"development", ""} {
+		t.Setenv("KY_ENV", env)
+		for _, url := range []string{"http://localhost:18970", "http://127.0.0.1:18970"} {
+			t.Setenv("KYDRIVE_VAULT_WITNESS_URL", url)
+			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires an https KYDRIVE_VAULT_WITNESS_URL") {
+				t.Fatalf("KY_ENV=%q, pinned witness %q: %v", env, url, err)
+			}
+		}
+	}
+	t.Setenv("KY_ENV", "production")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
+	if cfg, err := LoadFromEnv(); err != nil || len(cfg.Vault.WitnessPins) != 1 {
+		t.Fatalf("pinned witness: %v", err)
 	}
 }

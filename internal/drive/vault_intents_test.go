@@ -98,7 +98,7 @@ func TestPostgresVaultIntentsOnSchema54Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range []string{`DROP TABLE drive_vault_intents`, `DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
+	for _, q := range []string{`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`, `DROP INDEX drive_vaults_feed_fenced`, `DROP TABLE drive_vault_intents`, `DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
 		`DROP INDEX drive_vault_feed_restarts`, `DELETE FROM drive_schema WHERE version >= 54`} {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)

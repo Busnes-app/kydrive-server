@@ -87,7 +87,20 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE` or is derived from the deployment key. The log is an
   advisory trail: restarts are accepted without it, reports wait in KyDrive and are
   retried, and reports a restore lost while the restart stayed are sent again. Set it on hosted
-  installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. After a restore, `kydrive-server vault restore-notices list -out
+  installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. The divergence
+  self-check (every 10 minutes) needs `KYDRIVE_VAULT_WITNESS_URL`; set
+  `KYDRIVE_VAULT_WITNESS_PINS` (base64 SHA-256 of the witness TLS leaf's SubjectPublicKeyInfo,
+  comma separated for rotation): the hosted build refuses to start without it. The pinned key
+  must survive certificate renewal: renew with the same key (for lego, `renew --reuse-key`), or
+  add the next key's pin before rotating. Install
+  `docs/fleet-monitor/kydrive-vault-selfcheck.sql` on the cell's KyDrive database for the fleet
+  monitor's collector, with the two pg_hba lines its header names (the role's peer allow for
+  this database, then its reject for all others), and check on each DB node that the role
+  cannot log in to another database or over TCP. Alert on `[VAULT] ALERT self-check:` lines and on a completion time older
+  than 30 minutes; a sweep that is incomplete (it did not probe every fenced vault's future
+  epochs), times out, fails or cannot poll the witness never moves it. The
+  check is advisory: the witness signs heads, not absence, so it cannot catch a witness that
+  lies about an unknown log, nor a KyDrive that lies to itself. After a restore, `kydrive-server vault restore-notices list -out
   drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the
   witness holds, and marks a vault whose witness head diverges (`DIVERGED`) for investigation
   instead; sign it offline with
@@ -401,8 +414,9 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
   start a log above 0 (today `StartSeen` writes only log 0), K2 routes the reset's `410`/`404`
   answers, and K3 and K4 keep the generation floor across it. Which evidence a reset log carries
   for workspaces already reseeded, so they stay refused, needs a spec decision first.
-- **`409 seen_heads_full`.** KyIdentity refuses an append when the account's retained bytes, live
-  pins (64) or device rows (256) are used up. A device must handle it whatever the caps are: a
+- **`409 seen_heads_full`.** KyIdentity refuses an append when the account's retained bytes are
+  used up. Its live-pin (64) and device-row (256) limits refuse only a pin, never an append, so
+  they cannot keep a cancellation out of the record. A device must handle it whatever the caps are: a
   stale device pinned in an older log keeps that log retained until it moves its pin or is
   unlinked (by itself, or after 90 days idle), so more than two logs can be retained. The device
   stores the cancelled list and keeps the intent before the append, so nothing is lost
@@ -425,12 +439,19 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
 
   The conformance suite checks both tiers with two devices, freeing the space before the second
   device is served the cancelled write (`full/reserve-records-the-evidence-two-devices`,
-  `full/past-the-evidence-reserve-every-vault-is-held`). **Until KyIdentity has the reserve**, it
-  refuses the claim (`400`): nothing is recorded, and the cancelling device stays held as below
-  (`full/without-the-reserve-the-cancelling-device-stays-held`). Other devices then show nothing
-  the record does not hold while it stays full: they cannot record a feed holding the cancelled
-  write, so they do not show it. If space is freed before the cancelling device opens again,
-  they would accept it. That window closes when KyIdentity ships the reserve.
+  `full/past-the-evidence-reserve-every-vault-is-held`). **The reserve is required.** Every
+  KyIdentity seen-heads read names its tiers (`"reserve": ["evidence", "hold"]`); against one that
+  does not, no workspace opens (`reserve_missing`, "Encrypted workspaces can't open on this
+  server… Tell your administrator to update single sign-on"), as for a missing `identity_origin`.
+  Such a KyIdentity would refuse the claim, so the cancellation would stay on the cancelling
+  device, and another device opening after space is freed would accept the cancelled write
+  (`full/without-the-reserve-no-device-opens`). Deploy KyIdentity with the reserve before this
+  KyDrive. If the reserve was spent on other content, the claims get `409` and the cancelling
+  device stays held as below (`full/reserve-spent-the-cancelling-device-stays-held`).
+- **Evidence published later.** When the cancelled write reaches the feed after the evidence
+  append failed, the device publishes the stored evidence then; past a cap it holds the vault at
+  the recorded head instead, from the reserve if the record is full, and never publishes neither
+  (`evidence/pending-past-the-cap-holds-the-vault`).
 - **While the record stays full.** If the record already holds the head, the files show
   read-only and writes are refused; otherwise the workspace stays closed. Either way every open reads the record again,
   and once space is freed (an unused device removed, another device's pin moved on, the idle

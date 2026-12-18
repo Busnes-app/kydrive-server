@@ -59,6 +59,11 @@ const (
 	// or device rows). The intent and the cancelled list stay and writes are held. The head is
 	// shown, read-only, only when the record already holds it; otherwise nothing is shown.
 	RecordFull = "record_full"
+	// KyIdentity's seen-heads reads name no cancellation reserve (an older KyIdentity, which
+	// would refuse a reserve claim): a cancellation that meets a full record could then stay on
+	// this device only, so no vault opens. Nothing is shown, stored or sent past the record read;
+	// the administrator must update KyIdentity.
+	ReserveMissing = "reserve_missing"
 	// A stored write intent is damaged (ErrIntentDamaged).
 	IntentDamaged = "intent_damaged"
 	// The seen-heads record could not be checked (ErrSeenRefused).
@@ -204,6 +209,9 @@ type SeenServed struct {
 	Stalled bool `json:"stalled,omitempty"`
 	// Quota is KyIdentity's per-account retention quota, or nil for none.
 	Quota *SeenQuota `json:"quota,omitempty"`
+	// NoReserve is a KyIdentity without the cancellation reserve: its reads name no reserve
+	// tiers, and it refuses a claim (400) and appends nothing.
+	NoReserve bool `json:"no_reserve,omitempty"`
 	// FromPrevious: KyIdentity and the witness hold what they held after the scenario's last
 	// step that served a record, the other device's appends included; Logs, LogIDs and Witness
 	// are empty. The other fields apply as written.
@@ -223,8 +231,9 @@ type SeenQuota struct {
 	// Reserve and HoldReserve are KyIdentity's cancellation reserve past Bytes (SeenReserveBytes
 	// and SeenHoldReserveBytes). An append claiming ReserveEvidence is accepted while the
 	// retained bytes after it stay within Bytes + Reserve, one claiming ReserveHold within
-	// Bytes + Reserve + HoldReserve; neither is refused for the org or instance budgets. Both
-	// zero is a KyIdentity without the reserve: it refuses a claim (400) and appends nothing.
+	// Bytes + Reserve + HoldReserve; neither is refused for the org or instance budgets, or for
+	// KyIdentity's live-pin and device-row limits, which no append is counted against. Both zero
+	// is a reserve already spent: a claim is refused as full (409) like an ordinary append.
 	Reserve     int64 `json:"reserve,omitempty"`
 	HoldReserve int64 `json:"hold_reserve,omitempty"`
 }

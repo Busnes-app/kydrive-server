@@ -151,7 +151,9 @@ and the WebAssembly adapter.
   KyIdentity's cancellation reserve (`PutSeen`'s `reserve`, `SeenQuota.Reserve` and `HoldReserve`),
   first for the evidence alone (or the vault's hold past a cap, `ReserveEvidence`),
   then for one entry holding every vault (`ReserveHold`), after which no cancellation needs space;
-  a hold moves no head but the cancelling vault's, to the head the open verified; `Want.Reserved` checks the claims. A KyIdentity without the reserve
+  a hold moves no head but the cancelling vault's, to the head the open verified; `Want.Reserved` checks the claims. No vault opens against a KyIdentity whose reads name no
+  reserve tiers (`Transport.SeenHeads`'s `reserve`, `SeenServed.NoReserve`, `ReserveMissing`). Evidence published
+  after the feed is refused falls back to the vault's hold past a cap, as at cancel time. A spent reserve
   refuses the claim: nothing is recorded and the device is held, not broken (`RecordFull`: the
   intent and list stay, the head shows read-only only when the record already holds it), refuses a vault the record has no room
   for (`TooManyVaults`; `Usage` is the check before creating one), checks the feed again against every record it re-reads

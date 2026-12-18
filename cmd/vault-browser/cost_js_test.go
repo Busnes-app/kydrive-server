@@ -91,7 +91,7 @@ func TestWebSeenCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs, _, err := tr.SeenHeads(sc.Stored.SeenPin)
+	logs, _, _, err := tr.SeenHeads(sc.Stored.SeenPin)
 	if err != nil {
 		t.Fatal(err)
 	}

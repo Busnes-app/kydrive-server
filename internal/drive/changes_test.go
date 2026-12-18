@@ -403,6 +403,8 @@ var noChange = map[string]string{
 	"FencedVaultFeeds":           "read",
 	"PendingVaultRestartReports": "report outbox only",
 	"VaultRestartReportBacklog":  "read",
+	"CheckVaultFeeds":            "read (the divergence self-check)",
+	"RecordVaultSelfCheck":       "self-check record only",
 	"LoadVaultNotices":           "operator restore notices; no file or folder changes",
 	"SettleVaultRestartReport":   "report outbox only",
 	"CommitVaultRecovery":        "vault identity",

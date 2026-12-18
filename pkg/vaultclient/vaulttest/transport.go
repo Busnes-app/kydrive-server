@@ -19,8 +19,9 @@ const (
 	PutPreconditionFailed = "precondition_failed"
 	// PutNoAnswer: no response came; the entry may or may not have been appended.
 	PutNoAnswer = ""
-	// PutFull is 409 seen_heads_full: KyIdentity's quota, live pins or device rows are used up.
-	// Nothing was appended; retrying will not help until space is freed.
+	// PutFull is 409 seen_heads_full: KyIdentity's retained bytes, and with a reserve claim its
+	// tier too, are used up (its live-pin and device-row limits never refuse an append). Nothing
+	// was appended; retrying will not help until space is freed.
 	PutFull = "full"
 )
 
@@ -50,15 +51,17 @@ type Transport interface {
 	Cancel(intentID string) (answer string, ok bool, err error)
 	// SeenHeads is KyIdentity's GET, all pages: from the pin's entry in the pin's log, or from
 	// the start of the newest log, through the head. available is false when KyIdentity does
-	// not answer; an answer with no logs is an account without a record.
-	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, available bool, err error)
+	// not answer; an answer with no logs is an account without a record. reserve is whether the
+	// pages read name both cancellation reserve tiers (KyIdentity's "reserve" field).
+	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, available, reserve bool, err error)
 	// SeenCheckpoint is the seen-heads witness's fresh checkpoint of a log: known is false when
 	// it has no such log, available false when it does not answer.
 	SeenCheckpoint(log string) (cp vault.Checkpoint, known, available bool, err error)
 	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous), claiming
 	// reserve (ReserveNone, ReserveEvidence or ReserveHold): PutAccepted, PutPreconditionFailed,
 	// PutFull or PutNoAnswer. A KyIdentity without the reserve refuses a claim (400), which is
-	// PutNoAnswer. KyIdentity forwards the receipt.
+	// PutNoAnswer; a device never opens against one (ReserveMissing). KyIdentity forwards the
+	// receipt.
 	PutSeen(w vaultclient.SeenWrite, reserve string) (answer string, err error)
 	// Notice is the restore notice KyDrive serves, or nil.
 	Notice() (*vault.RestoreNotice, error)
@@ -138,12 +141,13 @@ func (s *ServedTransport) Cancel(id string) (string, bool, error) {
 
 func (s *ServedTransport) Notice() (*vault.RestoreNotice, error) { return s.Served.Notice, nil }
 
-func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, error) {
+func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, bool, error) {
 	if s.Served.Seen == nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
+	reserve := !s.Served.Seen.NoReserve
 	if len(s.logs) == 0 {
-		return nil, true, nil
+		return nil, true, reserve, nil
 	}
 	from, after := s.logs[len(s.logs)-1].Index, int64(1)
 	if pin != nil {
@@ -162,7 +166,7 @@ func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.See
 		}
 		out = append(out, vaultclient.SeenLogLinks{Index: l.Index, Links: links})
 	}
-	return out, true, nil
+	return out, true, reserve, nil
 }
 
 func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
@@ -212,7 +216,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, reserve string) (stri
 	default:
 		return "", errors.New("vaulttest: unknown reserve tier " + reserve)
 	}
-	if q := seen.Quota; reserve != ReserveNone && q != nil && q.Reserve == 0 && q.HoldReserve == 0 {
+	if reserve != ReserveNone && seen.NoReserve {
 		return PutNoAnswer, nil // KyIdentity without the reserve: 400 invalid_request, nothing appended
 	}
 	outcome := PutOK

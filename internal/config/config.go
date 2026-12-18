@@ -60,6 +60,10 @@ type VaultConfig struct {
 	// cannot. Unset, the web vault keeps the feed's own floors only.
 	SeenWitness    *hybridsig.PublicKey
 	SeenWitnessURL string
+	// WitnessPins (KYDRIVE_VAULT_WITNESS_PINS, comma separated std base64 SHA-256 digests of
+	// the witness TLS leaf's SubjectPublicKeyInfo) pin the server's own witness reads (the
+	// divergence self-check and the restore notice tool). Empty uses system trust alone.
+	WitnessPins [][]byte
 	// Gateway (KYDRIVE_VAULT_GATEWAY_KEY, std base64) is the vault gateway's Ed25519 key, the
 	// same key the relay lists in adminKeys. It signs the gateway's history reports; without
 	// it no edit reaches the relay, as the history it adds could not be charged.
@@ -595,6 +599,29 @@ func load(existing bool) (*Config, error) {
 		if cfg.Vault.SeenWitnessURL == cfg.Vault.WitnessURL {
 			return nil, errors.New("the seen-heads witness requires its own host, not the feed witness's")
 		}
+	}
+	if raw := getEnv("KYDRIVE_VAULT_WITNESS_PINS", ""); raw != "" {
+		if cfg.Vault.WitnessURL == "" {
+			return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS requires KYDRIVE_VAULT_WITNESS_URL")
+		}
+		// A pin is checked only in the TLS handshake: over plain HTTP (development's loopback
+		// witness) it would check nothing, so pins need an https witness in every build.
+		if !strings.HasPrefix(cfg.Vault.WitnessURL, "https://") {
+			return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS requires an https KYDRIVE_VAULT_WITNESS_URL")
+		}
+		for _, field := range strings.Split(raw, ",") {
+			pin, err := base64.StdEncoding.DecodeString(strings.TrimSpace(field))
+			if err != nil || len(pin) != sha256.Size {
+				return nil, errors.New("KYDRIVE_VAULT_WITNESS_PINS must list base64 SHA-256 SPKI digests")
+			}
+			cfg.Vault.WitnessPins = append(cfg.Vault.WitnessPins, pin)
+		}
+	}
+	// Hosted: the server's own witness reads (the self-check, the notice tool) need pinned TLS
+	// 1.3 (rollback spec §6.1), so the hosted build with vault keys does not start without an
+	// https witness URL and its pins, whatever KY_ENV says. Only the non-hosted builds are exempt.
+	if hostedBuild && cfg.Vault.Publisher != nil && cfg.Vault.Witness != nil && len(cfg.Vault.WitnessPins) == 0 {
+		return nil, errors.New("a multi-tenant install with vault keys requires an https KYDRIVE_VAULT_WITNESS_URL and KYDRIVE_VAULT_WITNESS_PINS")
 	}
 	if err := loadRestoreTrust(cfg, env == "development"); err != nil {
 		return nil, err
