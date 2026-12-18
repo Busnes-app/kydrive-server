@@ -113,7 +113,7 @@ type Reference struct {
 	skipFullHold, skipHold, skipReserve, skipReserveHold                        bool
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
-	skipAnchorOnly, anchorAfterLiveLog                                                                     bool
+	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence                                                bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -694,6 +694,18 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 			res.Intents[intent.ID] = IntentKeep // until the record holds its evidence
 		default:
 			res.Intents[intent.ID] = IntentKeep
+		}
+	}
+	// A record that continues no earlier one (after a reset or discard, KyIdentity #473 §7.5)
+	// holds only what devices put back: this device's completed cancellations for this vault go
+	// back in as it opens it, with anything else it publishes, before anything is shown.
+	if o.record != nil && o.record.NoContinuity && !r.skipRestoreEvidence {
+		for _, c := range o.cancelled.Writes {
+			for _, e := range vaultclient.CancelledEvidence(r.vault(), c) {
+				if !o.record.HoldsEvidence([]vaultclient.SeenEvidence{e}) && !slices.Contains(evidence, e) {
+					evidence = append(evidence, e)
+				}
+			}
 		}
 	}
 	// A cancellation recorded just now may name entries this very feed holds (SettleIntent

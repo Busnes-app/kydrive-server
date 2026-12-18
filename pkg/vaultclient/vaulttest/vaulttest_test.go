@@ -85,7 +85,7 @@ func TestScenarioCoverage(t *testing.T) {
 		"restore/pinned-past-T", "restore/pinned-before-T", "restore/unpinned-floor", "restore/unpinned-no-floor",
 		"discard/pinned", "discard/unpinned-floor", "discard/unpinned-no-floor", "discard/another-key", "discard/gap-without-a-new-log",
 		"generation/lower", "generation/jump-relaxes-nothing", "generation/jump-signs-with-the-served-generation",
-		"generation/restore-older-after-newer", "reset/account-cap-recovers", "discard/start-cut-short-after-the-anchor", "record/rollover-cut-short-after-the-anchor",
+		"generation/restore-older-after-newer", "reset/account-cap-recovers", "discard/start-cut-short-after-the-anchor", "record/rollover-cut-short-after-the-anchor", "reset/devices-put-their-cancellations-back",
 	} {
 		if !names[want] {
 			t.Errorf("missing scenario %s", want)
@@ -212,6 +212,8 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"a new log only under a held key":        {ref(func(r *Reference) { r.startForAnyKey = true }), "discard/another-key"},
 		"a start cut short after its anchor":     {ref(func(r *Reference) { r.skipAnchorOnly = true }), "launch/discard/start-cut-short-after-the-anchor"},
 		"an anchor after a live log is no reset": {ref(func(r *Reference) { r.anchorAfterLiveLog = true }), "launch/record/rollover-cut-short-after-the-anchor"},
+		"cancellations put back after a reset":   {ref(func(r *Reference) { r.skipRestoreEvidence = true }), "reset/devices-put-their-cancellations-back"},
+		"cancellations put back, launch":         {ref(func(r *Reference) { r.skipRestoreEvidence = true }), "launch/reset/devices-put-their-cancellations-back"},
 		"re-check keeps the floors":              {ref(func(r *Reference) { r.recheckDropsFloors = true }), "restore/pinned-past-T"},
 		"re-check keeps the floors, launch":      {ref(func(r *Reference) { r.recheckDropsFloors = true }), "launch/restore/pinned-past-T"},
 		"shows what a full record lacks": {wrap(mutant{open: func(r Result) Result {

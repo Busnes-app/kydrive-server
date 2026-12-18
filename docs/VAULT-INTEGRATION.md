@@ -408,7 +408,9 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
      cancelled list for it (K1). The held cancellation is recorded, the new log holds no
      workspace's hold, and writes work again.
   6. **The other devices** re-check too, read the new log and add each workspace's floor and
-     cancelled list as they open it. A workspace with no local floor on a device shows "Nothing
+     cancelled list as they open it: on a log without continuity, a device publishes every
+     completed cancellation of the workspace it opens that the log lacks (vaulttest
+     `reset/devices-put-their-cancellations-back`). A workspace with no local floor on a device shows "Nothing
      earlier to compare with" (Open or Cancel) once.
 
   What stays refused: a server serving the old log again (a replay of the record from before the

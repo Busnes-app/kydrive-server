@@ -199,5 +199,18 @@ func (g *generator) recordReset() error {
 			// KyIdentity rolled back to before the reset, replaying the old log.
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), filled.served()), Want: refusal(SeenRefused, &b)},
 		}})
+	// After the reset, device A (no cancelled list) starts the new log. Device B's cancellation
+	// was completed before the reset (its list holds it, no intent is left), so the new log lacks
+	// its evidence until B opens the vault and puts it back. A then refuses the cancelled write.
+	completed := State{MembershipPin: &g.membership, FeedPin: &b, Cancelled: text(list.Encode()), CancelledRecorded: 1}
+	plain := State{MembershipPin: &g.membership, FeedPin: &b}
+	g.add(Scenario{Name: "reset/devices-put-their-cancellations-back", Spec: "KyIdentity #473 §7.5: a log without continuity holds only what devices put back; a device joining it publishes its completed cancellations for the vault it opens, so another device refuses the cancelled write",
+		Stored: plain, Second: g.peer(completed), Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), g.gone(filled, 1)),
+				Want: g.shows(withGeneration(plain, 1), b).with(func(w *Want) { w.Appends = 1 })},
+			{Action: ActionOpen, Device: 1, Served: g.carriedAt(g.full[:4], 1),
+				Want: g.shows(withGeneration(completed, 1), b).with(func(w *Want) { w.Appends = 1 })},
+			{Action: ActionOpen, Served: g.carriedAt(g.full, 1), Want: refusal(CancelledSaved, &b)},
+		}})
 	return nil
 }
