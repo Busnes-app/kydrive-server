@@ -168,6 +168,14 @@ func (s *Store) unwrap(ctx context.Context, q queryer, org string) (dataKey, err
 	return k, nil
 }
 
+// OrgKeysIn is org's Keys read from db's drive_org_keys and unwrapped under deploymentKey,
+// without a Store: a restore reading an opened capsule's database. A deleted org's key is
+// refused like any missing one.
+func OrgKeysIn(ctx context.Context, db *sql.DB, deploymentKey []byte, org string) (Keys, error) {
+	k, err := (&Store{key: deploymentKey}).unwrap(ctx, db, org)
+	return k.keys, err
+}
+
 // KeysFor is the Keys that seal workspace's blobs and caches: the deployment key on a
 // single-tenant install, the workspace's org key on a multi-tenant one.
 func (s *Store) KeysFor(ctx context.Context, workspace string) (Keys, error) {

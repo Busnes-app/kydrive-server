@@ -105,7 +105,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - `RunRetention` is a background loop (at start, then hourly): it applies retention with the drive-wide trash age (an unreadable setting turns the trash purge off for that pass and logs) and then `SweepOrphans` with a 1h grace on the blob root, `ExpireUploads` and `PruneChanges`; `RunBlobSealing` runs `drive.SealLegacyBlobs` and then `drive.UpgradeBlobs` (KYB1 to KYB2, `blobUpgradeRate`) the same way. `cmd/server` waits for all three before closing the store.
 - Uploads and templates go through `drive.WriteBlob` with the deployment key; downloads go through `drive.OpenBlob` and `http.ServeContent`, so Range requests decrypt only the chunks they touch. A blob that fails authentication is 503, never served. `GET /api/backup/status` carries `key_in_data_dir`.
 
-- `objects.go` selects S3 stores and staging trees by the org's immutable home; only `blobs/` selects the store that can hedge single PUTs. `TestHostedUploadSaveIsolation` holds both PUTs to check no metadata or usage changes until S3 succeeds, then checks one publish and a verified download. Configuration errors are fatal before the listener starts; legacy sealing/format upgrades run only on local single-tenant files. `purgeLifecycle` retries every deleted org prefix, including already-purged tombstones.
+- `objects.go` selects S3 stores and staging trees by the org's immutable home; only `blobs/` selects the store that can hedge single PUTs. `TestHostedUploadSaveIsolation` holds both PUTs to check no metadata or usage changes until S3 succeeds, then checks one publish and a verified download. Configuration errors are fatal before the listener starts; legacy sealing/format upgrades run only on local single-tenant files. `orgStorage` is `drive.ObjectStorage` over the bucket: it hides with plain deletes (`Bucket.HidePrefix`, `HideKey`), never deleting a version (the hosted key may not), and lists with `Bucket.PrefixEmpty`. `openObjects` also sets `Bucket.SetJournal(writeJournal)`, which records each S3 publish with `drive.RecordPendingWrite` before it is sent and clears it with `ClearPendingWrite` once confirmed; a database error refuses or fails the publish. `drive.PurgeOrgs` hides again on every pass for purged orgs not yet dated, and dates one only after its write fence (`TestHostedOrgPurgeUnderHostedBucketPolicy`, SQLite and PostgreSQL, behind `s3test.HostedPolicy`). `purgeLifecycle` removes member-erasure blobs and staging only through `drive.HideErasureBlobs(blobRoot, stagingRoot)`, then runs `drive.ReconcileWrites`, on every pass. `RunRetention` calls `drive.RecordOrphanSweep` after each successful blob orphan sweep; an erasure is dated once both cover its write fence. `ServeHTTP` stamps each request's start for the multi-tenant write fence (`drive.Store.FenceWrites`, a no-op on single-tenant); `drive.ErrWriteTooLate` answers 408.
+- `GET /api/drive/erasure-status?org=<id>` or `?subject=<KyIdentity subject>` (platform admin, multi-tenant only) returns `{"done", "storage_erasure_due_at", "storage_erasure_due_basis"}` from `drive.OrgPurgeStatus` or `MemberErasureStatus`. The date is RFC 3339, absent until the objects are confirmed hidden, and comes with `storage_erasure_due_basis: "conditional_lifecycle_estimate"`: never a receipt or a latest deletion time, and withdrawn if an object reappears. It answers 400 unless exactly one parameter is given, and 404 for an unknown purge or erasure.
 - Regional KyPost pairing resolves each account via `suitedir.Peer.URLFor(home_region)` with no default-region fallback. Ticket preflight accepts served cell origins; the ticket upload narrows it to its owner's cell before acting. Pairing bindings include that cell's URL.
 
 - Vault control-plane routes (`vault.go`) require a signed linked device and both configured
@@ -159,7 +160,32 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   feed_checkpoint}`, 204) takes a manager's restart; `POST .../feed/confirm` (`{checkpoint}`, 204)
   lifts the restore fence (manager only; `ErrFeedRestored` answers 409), and `GET .../feed`
   adds `restored` and `membership_restored` (rollback spec, "the feed log";
-  `TestVaultFeedRollbackAndRestart`).
+  `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust
+  (`VaultConfig.NoticeTrust`); `GET /api/vaults/{id}/notices` serves a vault's operator restore
+  notices to members (`{notices}`; `TestVaultRestartNotice`).
+- `vault_restart_report.go`: the event log is advisory; the restart route never waits for it.
+  `RunVaultRestartReports` (a scheduled job, on an install with vault keys) posts undelivered
+  restart reports to `KYDRIVE_VAULT_RESTART_REPORT_URL` (bearer token, no redirects, 10 s) each
+  minute, oldest first, stopping at the first failure, whose row stays and counts the attempt;
+  a backlog older than 15 minutes logs `[VAULT] ALERT` each pass, with or without a URL. The
+  outbound report is only `org_tag`, `vault`, `restart_link`, `notice` and `time_ms`: `org_tag`
+  (`RestartReportOrgTag`) is HMAC-SHA256 of the org ID under `Config.RestartReportOrgKey`,
+  truncated to 128 bits, so vaults with the same ID in different orgs stay apart without an
+  org ID leaving KyDrive (`TestVaultRestartReportOrgTag`). Without a URL it
+  warns at start and keeps reports queued (`TestVaultRestartReportDelivery`,
+  `TestVaultRestartReportQueuedWithoutURL`).
+- `vault_intents.go` (rollback spec 2026-12-17 §4.4): tree statements, single-request versions
+  and upload completions take an optional `KyDrive-Vault-Intent` header (base64url JSON
+  `{id, base}`; `id` is 12 hex digits of creation time in Unix ms then 80 random bits;
+  malformed or dated over 5 min ahead is 400), which is in `signedHeaders`, so a held request
+  cannot lose it. An intent more than 24 h old commits nothing (409).
+  `POST /api/vaults/{id}/intents/{intent}/cancel` (any member, 200) answers
+  `{"state":"committed","head":H}` or `{"state":"cancelled"}`, the same on every call, or
+  `{"state":"expired"}` for an unknown intent older than 30 days by its ID time (nothing recorded); outcomes are pruned 30 days and 10 minutes after their ID time; a write
+  under a cancelled intent is 409 `Vault write cancelled`. `RunRetention` prunes outcomes after
+  30 days. `TestVaultWriteIntentDelayedCommit` (cases a and b; c is the web client's),
+  `TestVaultWriteIntentRules`, `TestVaultWriteIntentSurvivesPrune`,
+  `TestVaultWriteIntentFutureIDAtTheRetentionBoundary`.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 
@@ -172,3 +198,4 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 
 ## Child DOX Index
 - `templates/` — the blank Excalidraw creation asset.
+- `pollOrgs` (`suite_orgs.go`) reads KyIdentity's erased feed, then its org feed. A routine poll of a live cell reads each once (`suitedir` returns up to its page cap; the next poll goes on) and renews the mirror's freshness, so a slow or failing KyIdentity never takes a healthy cell's orgs out of service (`TestLiveCellKeepsServingThroughAFailingFeed`). A restored cell (`drive.RestoreReplay`, set by the restore's cursor reset) replays both feeds until a read returns nothing new, saving progress per batch (`erased_since`, `ApplyOrgPage`), logging progress and an `ALERT restore replay` after 30 minutes; only at the org feed's head does `ApplyOrgs` make the mirror fresh and end the replay, so it serves no customer org before (`TestRestoredCellServesNoOrgUntilTheReplayIsComplete`: over 50,000 erasures, a read past the cap failing once, a restart mid-replay). While a bulk restore holds the fence, `applyErased` closes every account its batch erases (each held closed, below) and keeps `erased_since`; a routine poll goes on, a replay fails, so its cell stays unserved (`TestFencedErasuresHoldEveryAccountClosed`).

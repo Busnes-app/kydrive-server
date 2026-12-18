@@ -1,0 +1,116 @@
+package drive_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+)
+
+// While a bulk restore holds the fence, the live cell carries out no member erasure or org
+// purge and hides no unresolved write; once its lease lapses, all three resume.
+func TestRestoreFenceHoldsLiveErasures(t *testing.T) {
+	t.Parallel()
+	o, _, _, _, _ := eraseFixture(t)
+	var hidden int
+	o.d.SetObjectStorage(fakeStorage{key: func(context.Context, string) (bool, error) { hidden++; return false, nil }}, 35*24*time.Hour)
+	fence := func(expires time.Time) {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, drive.RestoreFence{Holder: "restore-1", Expires: expires}.String())
+	}
+	fence(time.Now().Add(time.Hour))
+	o.exec(t, `UPDATE drive_orgs SET status='deleted',home_region='e2e-1' WHERE id='org-b'`)
+	noErr(t, "record", o.d.RecordPendingWrite(o.ctx, "cells/e2e-1/orgs/org-a/blobs/copy", time.Now().Add(-time.Hour)))
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	_, err = o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	noErr(t, "reconcile", o.d.ReconcileWrites(o.ctx))
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 || o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND purged=1`) != 0 || hidden != 0 {
+		t.Fatal("the live cell erased, purged or reconciled under the fence")
+	}
+	fence(time.Now().Add(-time.Second)) // the lease lapsed
+	_, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	_, err = o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	noErr(t, "reconcile", o.d.ReconcileWrites(o.ctx))
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 || o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND purged=1`) != 1 || hidden != 1 {
+		t.Fatal("the live cell did not resume after the lease lapsed")
+	}
+}
+
+// An org deleted while a bulk restore holds the fence is recorded at once: none of its
+// accounts is served (an existing session's principal is refused), and only its purge waits.
+// A database a restore superseded serves no org at all, the staff org included, and is not
+// opened again.
+func TestRestoreFenceBlocksDeletedAndSupersededOrgs(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	served := func(org string) bool {
+		t.Helper()
+		_, active, err := o.d.OrgActive(o.ctx, org)
+		noErr(t, "org active", err)
+		return active
+	}
+	principal := func(user string) bool {
+		t.Helper()
+		ok, err := o.d.ActivePrincipal(o.ctx, user)
+		noErr(t, "principal", err)
+		return ok
+	}
+	if !served("org-b") || !principal("b1") || !served("org-a") {
+		t.Fatal("the fixture's orgs are not served")
+	}
+	setFence := func(f drive.RestoreFence) {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, f.String())
+	}
+	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour)})
+	_, err := o.d.ApplyOrgs(o.ctx, []suitedir.Org{{ID: "org-b", HomeRegion: "", Status: suitedir.OrgDeleted, Revision: 1 << 40}}, 1<<40)
+	noErr(t, "apply", err)
+	if served("org-b") || principal("b1") || !served("org-a") {
+		t.Fatal("an org deleted under the fence is still served, or another org stopped")
+	}
+	_, err = o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	if o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND status='deleted' AND purged=0`) != 1 {
+		t.Fatal("the deletion was not recorded, or the purge did not wait for the fence")
+	}
+	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour), Imported: true})
+	if served("org-a") || principal("a1") || served(o.d.LocalOrg()) {
+		t.Fatal("a superseded database still serves an org")
+	}
+	if _, err := drive.OpenMulti(o.ctx, o.db, testKey); err == nil {
+		t.Fatal("a superseded database was opened")
+	}
+}
+
+// While a restore's replay is under way no customer org is served, even on a fresh mirror;
+// the ApplyOrgs that makes the mirror fresh at the feed's head ends the replay.
+func TestRestoreReplayHoldsCustomerOrgs(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	served := func(org string) bool {
+		t.Helper()
+		_, active, err := o.d.OrgActive(o.ctx, org)
+		noErr(t, "org active", err)
+		return active
+	}
+	o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, drive.RestoreReplaySetting, "1")
+	if _, replaying, err := o.d.RestoreReplay(o.ctx); err != nil || !replaying || served("org-a") || !served(o.d.LocalOrg()) {
+		t.Fatal("a customer org is served during a restore's replay, or the staff org is not")
+	}
+	_, err := o.d.ApplyOrgPage(o.ctx, nil, 1)
+	noErr(t, "page", err)
+	if served("org-a") {
+		t.Fatal("a page before the feed's head ended the replay")
+	}
+	_, err = o.d.ApplyOrgs(o.ctx, nil, 1)
+	noErr(t, "head", err)
+	if _, replaying, _ := o.d.RestoreReplay(o.ctx); replaying || !served("org-a") {
+		t.Fatal("reaching the feed's head did not end the replay")
+	}
+}

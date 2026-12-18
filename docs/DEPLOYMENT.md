@@ -204,9 +204,44 @@ For example, 10 GiB/day of hedged bytes adds up to 350 GiB before that retry all
 These copies affect the provider bill, not logical tenant quota. Check actual noncurrent
 bytes against the estimate during cell qualification.
 
-Erasure recursively removes the org prefix; failed cleanup
-retries from the tombstone. Erasure requires bucket version-list/delete permissions and removes accessible versions
-and delete markers. Provider-managed backups need their own retention policy and become
+An org purge hides every current object under the org prefix with plain deletes, which leave
+delete markers. The server never deletes an object version or a marker, so it needs
+`s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
+hosted policy; `bulk-restore` writes only fresh names (RESTORE.md). The deposit does not need
+`s3:GetBucketVersioning` either: it checks versioning with a probe object. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
+Member erasure and file purges also use plain deletes.
+
+An org purge or a member erasure is dated only once nothing written for it can still land. On
+a multi-tenant deployment every blob or upload-chunk write must start publishing within 2 hours of its
+request's start (`MaxWriteAge`; an older upload gets 408 and must be sent again), and its S3
+publish must end 30 minutes after that at the latest. Single-tenant installs have no such
+limit. An S3 publish's own deadline is 30 minutes plus the object's size at 4 MiB/s. A purged
+org's prefix is hidden again on every pass, and dated only by a hide that begins after that
+window, plus five minutes, and finds no current object. The erasure's
+recorded blobs, and the member's upload staging (their unfinished file, vault and public-link
+uploads, removed at erasure), are confirmed hidden only after that window, plus five minutes,
+has passed.
+The date then waits for the first successful orphan sweep (hourly, with a one-hour grace) that
+covers the window, so it appears about four hours after the erasure.
+
+A storage failure does not hold back the purge. The org's rows and key go, and the org is
+marked purged without a storage estimate. Later passes hide the objects again. Platform staff read
+`GET /api/drive/erasure-status?org=<id>` or `?subject=<KyIdentity subject>`. The response is
+`{"done": bool, "storage_erasure_due_at": RFC 3339, "storage_erasure_due_basis":
+"conditional_lifecycle_estimate"}`, and the date is absent until the objects are confirmed
+hidden. It is a conditional estimate, never a deletion receipt or a latest deletion time: it
+holds only while the bucket's 35-day noncurrent-version rule is in force and the provider
+does not commit a write after KyDrive gave up on it. KyDrive cannot prove the second, so it
+records every S3 publish in its database before sending it and clears the record only once
+the service confirms it. If the database cannot take the record, the upload is refused and
+sent again by the client. A failed, timed-out or interrupted publish stays recorded, is
+hidden before any date in its org, and is rechecked for 35 days; dated purged orgs' prefixes are rechecked too. An object found current again is
+hidden, its dates are withdrawn and given again later, and the server logs
+`ALERT storage:`, raises the `kydrive_storage_reappeared` counter and writes a
+`platform.storage_reappeared` platform event. Clocks of replicas, the worker and the
+provider are assumed within five minutes of each other. Erasures recorded before this release
+stay undated. Provider-managed backups need their own retention policy and become
 unreadable when the org key is destroyed.
 
 Provider durability/read-after-write, cold-fetch costs,

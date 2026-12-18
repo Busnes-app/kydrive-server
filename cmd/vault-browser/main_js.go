@@ -389,7 +389,11 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 		if err := json.Unmarshal(input, &in); err != nil {
 			return nil, err
 		}
-		return b.vault.SignFeedRestart(b.tree, in.Checkpoint, in.Pin, in.Epoch)
+		restart := vaultclient.RestartInput{Checkpoint: in.Checkpoint, FirstUnknown: in.Epoch}
+		if in.Pin != nil {
+			restart.Floors = []vault.Head{*in.Pin}
+		}
+		return b.vault.SignFeedRestart(b.tree, restart)
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {
@@ -473,7 +477,7 @@ func validAccount(a account) bool {
 }
 
 // signedHeaders mirrors internal/api devicesig.go: the headers a handler acts on, in signing order.
-var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
+var signedHeaders = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "kydrive-vault-intent", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
 
 // headerDigest is the hex SHA-256 of "name:value\n" for each signed header sent, in order.
 func headerDigest(headers map[string]string) (string, error) {

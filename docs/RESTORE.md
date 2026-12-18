@@ -63,20 +63,63 @@ drill are as above.
 Its blobs are not copied through Restic. They stay in the cell's bucket, under each org's
 `cells/<home>/orgs/<org>/blobs/` prefix, and the capsule's `data/drive-bulk.json` (version 3)
 pins the S3 version of every blob the database references. The deposit refuses a bucket
-without versioning, and a referenced blob that has no current version or the wrong size.
+without versioning (it probes with one object under `<app>/versioning-probe/`, since the hosted
+key may not read the bucket's versioning setting), and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
-An org purge erases all of that org's versions, so a capsule from before the purge cannot
-bring its blobs back.
+An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 35
+days later. The purge also destroys the org key, and the next poll that reports the org
+deleted purges a restored copy again.
 
 Instead of step 4, run `bulk-restore -opened /private/opened` with the cell's `KY_CELLS`,
-`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings; it needs no local deployment. It checks every pin against the database, then removes the delete
-markers above each pinned version so it is current again. It refuses a pinned version that is
-gone, or a name that holds another version, and that blob is left as it was. The drill checks
-only that every pinned version exists at its size: it never writes to the bucket and does not
-decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
+`KY_DB_DRIVER=postgres` and `KYDRIVE_S3_*` settings, and `KY_RESTORE_LEDGER_DSN` naming the
+cell's live KyDrive PostgreSQL primary (read only; a standby is refused, since it can lag);
+it needs no local deployment. It refuses without that database, which is the erasure ledger,
+and refuses one that does not know every org of the capsule. It then takes the cell's erasure
+fence there, a two-hour lease it renews as it works: until the import below finishes, the live
+cell records and carries out no member erasure. It closes an erased account at once, but leaves
+the erasure with KyIdentity. An org deleted meanwhile is blocked at once on the live cell; only
+its purge waits, and bulk-restore leaves it out (rerun it if the import reports a changed
+ledger). The restored cell reads KyIdentity's erasures and orgs again from the start and serves
+no customer org until it has replayed them all (it logs its progress, and alerts after 30
+minutes). A hosted build runs bulk-restore only with
+`KYDRIVE_HOSTED_BULK_RESTORE=on`; it is off by default until hosted restore is qualified. If the lease lapses (a stalled restore, or more than two hours
+between bulk-restore and the import), the restore aborts: it hides every copy it made, and the
+opened directory can no longer be restored or imported. Open the capsule again. It reads the ledger again
+before each copy and just before each repoint commits, so an erasure that lands while it runs
+is applied at once: nothing erased is written after that, and a copy already made for erased
+data is hidden before the command finishes. Before it writes anything, bulk-restore
+applies the ledger to the opened database, so a capsule taken before an erasure never brings
+the erased data back. An org the ledger reports deleted is marked deleted and none of its
+blobs is restored. Each member erased since the capsule is erased in the opened database as
+on the live cell; if one cannot be (their org is not active there), the restore is refused.
+Only one bulk-restore runs per opened directory at a time. It checks every pin it still
+needs against the database before it writes. It never writes a
+name the drive already uses. For each blob it decrypts the pinned version under the org key
+in the opened database and seals it again under a fresh name; a sealed blob opens only under
+the name it was written for. It checks the plaintext's digest and size against the manifest.
+Then, in one write-locked transaction, it repoints exactly the database rows that referenced
+the old name before the copy, all in the blob's org, but only if that set of rows is
+unchanged.
+Otherwise it hides the new object and reports the blob as skipped; the command fails, listing
+the skipped blobs. Whatever happened to an old name meanwhile (a new write, a delete) is left
+alone. It needs only `s3:GetObjectVersion`, `s3:PutObject` and `s3:DeleteObject`, so it works
+with the hosted key. `data/drive-bulk-restore.json` in the opened directory records each
+finished blob, so a rerun after a failure skips it. Run it before `migrate-postgres` imports
+the opened database below. Every object it writes is recorded in the opened database before it
+is sent and cleared only in the transaction that repoints the database to it, so even a crash
+between the write and the repoint leaves it recorded for the next run to hide; a copy that failed, timed out or is not
+wanted stays recorded, and the restore hides it and confirms it is no longer current before it
+reports success. If it cannot, the command fails: rerun it before importing. The records go
+with the import, and the cell rechecks them for 35 days. It refuses a pinned version that is gone. The drill writes nothing. It
+checks that every pinned version exists at its size, then reads the smallest one back whole
+and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
 `migrate-postgres` (DEPLOYMENT.md, "Moving to PostgreSQL"), run from the opened directory's
-settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`. It creates the
+settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`, with the same
+`KY_RESTORE_LEDGER_DSN`. For a bulk-restored directory it renews the fence, refuses if the
+erasure ledger changed since bulk-restore finished, and after the import marks the live
+database superseded: it never records or carries out an erasure again, serves no org at all
+and refuses to start. It creates the
 multi-tenant schema the snapshot records, copies and verifies every row, and keeps change
 sequence numbers. Single-tenant PostgreSQL still has no KyDrive backup, and multi-mode
 startup stays refused. There is no per-org restore: a restore rewinds every org in the cell.

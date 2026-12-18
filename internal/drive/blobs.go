@@ -16,6 +16,34 @@ import (
 	"github.com/google/uuid"
 )
 
+// MaxWriteAge is how long after its request began a multi-tenant blob may still be published.
+// A request older than that (an upload streaming for hours) gets ErrWriteTooLate instead, and
+// its publish must end by MaxWriteAge plus objects.PublishLimit after its start, so every blob
+// it writes lands by then. Every multi-tenant blob write runs in a request
+// (api.Server.ServeHTTP stamps its start). Single-tenant installs are not fenced: org purge and
+// member erasure are multi-tenant only, so a single request there may upload for as long as
+// it needs.
+const MaxWriteAge = 2 * time.Hour
+
+// WriteFence is how long after a moment every blob a multi-tenant request that began before it
+// could write has landed: MaxWriteAge, objects.PublishLimit, and five minutes for a write the
+// service was still committing when its client gave up.
+func WriteFence() time.Duration { return MaxWriteAge + objects.PublishLimit + 5*time.Minute }
+
+// ErrWriteTooLate refuses a blob write whose request began more than MaxWriteAge ago.
+var ErrWriteTooLate = errors.New("drive: the request is too old to write a blob; retry it")
+
+type requestStartKey struct{}
+
+// FenceWrites records, on a multi-tenant store, when the request ctx serves began: blob writes
+// in it are then fenced by MaxWriteAge and WriteFence. A single-tenant store returns ctx as is.
+func (s *Store) FenceWrites(ctx context.Context, start time.Time) context.Context {
+	if !s.Multi() {
+		return ctx
+	}
+	return context.WithValue(ctx, requestStartKey{}, start)
+}
+
 // WriteBlob seals r under k, bound to a new blob ID, into a draft in st and publishes it only
 // after a durable flush. Digest and Size describe the plaintext.
 func WriteBlob(st objects.Store, k Keys, r io.Reader, limit int64) (Version, error) {
@@ -37,6 +65,25 @@ func writeBlob(ctx context.Context, st objects.Store, k Keys, r io.Reader, limit
 	return v, nil
 }
 
+// fenceWrite bounds an object write in a fenced (multi-tenant) request: the returned context
+// ends at the request's start + MaxWriteAge + objects.PublishLimit, which caps the size-scaled
+// publish deadline, and inTime, run right before Publish, refuses once the request is older
+// than MaxWriteAge. Every object write in a request goes through it (blobs and upload
+// segments), so no request from before a purge or an erasure publishes after WriteFence.
+func fenceWrite(ctx context.Context) (_ context.Context, cancel context.CancelFunc, inTime func() error) {
+	start, fenced := ctx.Value(requestStartKey{}).(time.Time)
+	if !fenced {
+		return ctx, func() {}, func() error { return nil }
+	}
+	ctx, cancel = context.WithDeadline(ctx, start.Add(MaxWriteAge+objects.PublishLimit))
+	return ctx, cancel, func() error {
+		if time.Since(start) > MaxWriteAge {
+			return ErrWriteTooLate
+		}
+		return nil
+	}
+}
+
 // writeObject seals r under k and bind as st's object name.
 func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind string, r io.Reader, limit int64) (Version, error) {
 	var v Version
@@ -44,6 +91,8 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 		return v, ErrInvalid
 	}
 	st = objects.Scope(st, k.org)
+	ctx, cancel, inTime := fenceWrite(ctx)
+	defer cancel()
 	w, err := st.Create(ctx)
 	if err != nil {
 		return v, err
@@ -58,6 +107,9 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 		return v, ErrTooLarge
 	}
 	if err := ctx.Err(); err != nil {
+		return v, err
+	}
+	if err := inTime(); err != nil {
 		return v, err
 	}
 	if err = w.Publish(name); err != nil {

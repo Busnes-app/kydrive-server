@@ -1,6 +1,7 @@
 package objects
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,23 @@ var partSize int64 = 64 << 20
 // partDone runs after each uploaded part (tests only).
 var partDone = func(int32) {}
 
+// PublishLimit is the floor of one S3 Publish's deadline, hedged and multipart uploads
+// included (PublishTimeout): past its deadline the upload is cancelled, so no write of that
+// draft can land later. A multi-tenant write's context also ends PublishLimit after its
+// request may last publish, which keeps every hosted write inside drive.WriteFence.
+var PublishLimit = 30 * time.Minute
+
+// PublishRate is the slowest sustained upload rate, in bytes per second, a Publish is given
+// time for beyond PublishLimit.
+const PublishRate = 4 << 20
+
+// PublishTimeout is the deadline of a Publish of size bytes: PublishLimit plus the size at
+// PublishRate. KYDRIVE_MAX_FILE_SIZE's 10 GiB default gets about 73 minutes; S3's 5 TiB
+// object limit about 15 days. A context with an earlier deadline ends it sooner.
+func PublishTimeout(size int64) time.Duration {
+	return PublishLimit + time.Duration(max(size, 0)/PublishRate)*time.Second
+}
+
 // S3Config names a bucket on an S3-compatible service. The secret is never logged or put in an
 // error.
 type S3Config struct {
@@ -57,11 +75,28 @@ func ValidAppPrefix(app string) bool {
 // Bucket is one S3-compatible bucket. Its Stores and Trees share one client, each under its own
 // key prefix, and every key, list and purge is under the app prefix ("<app>/").
 type Bucket struct {
-	c      *s3.Client
-	bucket string
-	app    string // ends in "/"
-	spool  string
+	c       *s3.Client
+	bucket  string
+	app     string // ends in "/"
+	spool   string
+	journal WriteJournal
 }
+
+// WriteJournal durably records each S3 publish before any request of it is sent, and clears
+// it only once the service has confirmed it. Cancelling a request does not prove the service
+// discarded it, so a publish that failed, timed out or never returned (a crash) stays
+// recorded, for its key to be reconciled.
+type WriteJournal interface {
+	// Begin records key (relative to the app prefix) before its first request. deadline is
+	// when the publish's last request ends. An error refuses the publish: nothing is sent.
+	Begin(ctx context.Context, key string, deadline time.Time) error
+	// End clears key after the service confirmed it. An error fails the publish, so its
+	// caller never references a key that stays recorded.
+	End(ctx context.Context, key string) error
+}
+
+// SetJournal journals every later Publish through j (single, hedged or multipart).
+func (b *Bucket) SetJournal(j WriteJournal) { b.journal = j }
 
 // NewBucket opens cfg's bucket. Drafts are written to files in spool, a private local
 // directory, and uploaded on Publish (in parts when larger than partSize).
@@ -141,16 +176,41 @@ func (w *s3Draft) Publish(name string) (err error) {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(w.ctx, PublishTimeout(size))
+	defer cancel()
+	w.ctx = ctx
+	journal, rel := w.st.b.journal, strings.TrimPrefix(key, w.st.b.app)
+	if journal != nil {
+		deadline, _ := ctx.Deadline()
+		if err := journal.Begin(ctx, rel, deadline); err != nil {
+			return fmt.Errorf("s3 put %s: not sent, the write could not be journalled: %w", key, err)
+		}
+	}
 	started := time.Now()
 	defer func() {
 		if elapsed := time.Since(started); elapsed >= time.Second {
 			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", size > partSize, elapsed, err == nil)
 		}
+		if err != nil && journal != nil {
+			log.Printf("S3 publish of %s failed; it stays journalled for reconciliation: %v", rel, err)
+		}
 	}()
 	if size > partSize {
-		return wrap("put", key, w.putParts(key, size))
+		err = w.putParts(key, size)
+	} else {
+		err = w.putSingle(key, size)
 	}
-	return wrap("put", key, w.putSingle(key, size))
+	if err != nil {
+		return wrap("put", key, err)
+	}
+	if journal != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := journal.End(ctx, rel); err != nil {
+			return fmt.Errorf("s3 put %s: stored, but its journal entry could not be cleared, so it counts as failed: %w", key, err)
+		}
+	}
+	return nil
 }
 
 // putParts uploads the draft as a multipart upload, and aborts it on any failure so no parts
@@ -222,12 +282,13 @@ const readAhead = 4 << 20
 // context; Close cancels a read still in flight. It keeps the last two windows, so the
 // sealed reader's check of the final chunk does not evict the start it streams next.
 type s3Object struct {
-	st     s3Store
-	key    string
-	etag   string
-	size   int64
-	ctx    context.Context
-	cancel context.CancelFunc
+	st      s3Store
+	key     string
+	version string // a pinned version (PinStore); "" reads the current one
+	etag    string
+	size    int64
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	mu        sync.Mutex
 	off, poff int64
@@ -237,16 +298,23 @@ type s3Object struct {
 func (o *s3Object) Size() int64  { return o.size }
 func (o *s3Object) Close() error { o.cancel(); return nil }
 
+func (o *s3Object) versionID() *string {
+	if o.version == "" {
+		return nil
+	}
+	return aws.String(o.version)
+}
+
 // first fetches the first window. Its response carries the size and the ETag later windows
 // are pinned to, so no HEAD precedes it.
 func (o *s3Object) first() error {
 	out, err := o.st.b.c.GetObject(o.ctx, &s3.GetObjectInput{
-		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), Range: aws.String(fmt.Sprintf("bytes=0-%d", readAhead-1)),
+		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), Range: aws.String(fmt.Sprintf("bytes=0-%d", readAhead-1)), VersionId: o.versionID(),
 	})
 	var ae smithy.APIError
 	if errors.As(err, &ae) && ae.ErrorCode() == "InvalidRange" {
 		// Only an empty object has no byte 0.
-		h, err := o.st.b.c.HeadObject(o.ctx, &s3.HeadObjectInput{Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key)})
+		h, err := o.st.b.c.HeadObject(o.ctx, &s3.HeadObjectInput{Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key), VersionId: o.versionID()})
 		if err != nil {
 			return err
 		}
@@ -319,7 +387,7 @@ func (o *s3Object) fill(off, want int64) error {
 	end := min(off+max(want, readAhead), o.size) - 1
 	out, err := o.st.b.c.GetObject(o.ctx, &s3.GetObjectInput{
 		Bucket: aws.String(o.st.b.bucket), Key: aws.String(o.key),
-		Range: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)), IfMatch: aws.String(o.etag),
+		Range: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)), IfMatch: aws.String(o.etag), VersionId: o.versionID(),
 	})
 	if err != nil {
 		return wrap("read", o.key, err)
@@ -459,15 +527,91 @@ func ValidateS3(cfg S3Config) error {
 	return nil
 }
 
-// PurgePrefix erases every accessible version and delete marker under an org prefix, inside
-// the app prefix.
+// NoncurrentRetention is how long the hosted bucket keeps an object version after a delete
+// marker hides it: ky-kubernetes cell/backup/lifecycle.xml expires noncurrent versions after
+// 35 days. It is the latest a hidden object's bytes leave storage, not a deletion receipt.
+const NoncurrentRetention = 35 * 24 * time.Hour
+
+// HidePrefix deletes every current object under an org prefix, inside the app prefix, with
+// plain deletes: each leaves a delete marker, and only the bucket lifecycle removes the
+// versions it hides (NoncurrentRetention). The hosted app key may write markers but never
+// delete a version, so this is how the server erases an org's objects.
+func (b *Bucket) HidePrefix(ctx context.Context, prefix string) error {
+	if prefix == "" || !strings.HasSuffix(prefix, "/") {
+		return fs.ErrInvalid
+	}
+	prefix = b.app + prefix
+	pages := s3.NewListObjectsV2Paginator(b.c, &s3.ListObjectsV2Input{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix)})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return wrap("list", prefix, err)
+		}
+		if len(page.Contents) == 0 {
+			continue
+		}
+		hide := make([]types.ObjectIdentifier, 0, len(page.Contents))
+		for _, o := range page.Contents {
+			hide = append(hide, types.ObjectIdentifier{Key: o.Key}) // no VersionId: a marker
+		}
+		result, err := b.c.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(b.bucket), Delete: &types.Delete{Objects: hide, Quiet: aws.Bool(true)}})
+		if err != nil {
+			return wrap("hide", prefix, err)
+		}
+		if len(result.Errors) > 0 {
+			return fmt.Errorf("s3 hide %s: %s", prefix, aws.ToString(result.Errors[0].Code))
+		}
+	}
+	return nil
+}
+
+// HideKey hides one key (relative to the app prefix) with a plain delete, and reports whether
+// it was current; it confirms the key is no longer current after.
+func (b *Bucket) HideKey(ctx context.Context, key string) (wasCurrent bool, err error) {
+	full := b.app + key
+	current := func() (bool, error) {
+		_, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)})
+		if err = wrap("head", full, err); errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	if wasCurrent, err = current(); err != nil || !wasCurrent {
+		return false, err
+	}
+	if _, err := b.c.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)}); err != nil {
+		return true, wrap("hide", full, err)
+	}
+	if still, err := current(); err != nil || still {
+		return true, cmp.Or(err, fmt.Errorf("s3 hide %s: still current", full))
+	}
+	return true, nil
+}
+
+// PrefixEmpty reports whether no current object remains under a prefix, inside the app
+// prefix. Hidden versions and delete markers do not count.
+func (b *Bucket) PrefixEmpty(ctx context.Context, prefix string) (bool, error) {
+	if prefix == "" || !strings.HasSuffix(prefix, "/") {
+		return false, fs.ErrInvalid
+	}
+	prefix = b.app + prefix
+	page, err := b.c.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1)})
+	if err != nil {
+		return false, wrap("list", prefix, err)
+	}
+	return len(page.Contents) == 0, nil
+}
+
+// PurgePrefix erases every version and delete marker under a prefix, inside the app prefix.
+// It needs s3:DeleteObjectVersion, which the hosted app key is denied, so the server never
+// calls it: it is for test cleanup and for a key that holds version rights.
 // Start each page from the beginning: deleting versions can invalidate a provider's cursor.
-// Provider-managed backup copies and incomplete multipart uploads follow provider policy.
 func (b *Bucket) PurgePrefix(ctx context.Context, prefix string) error {
 	if prefix == "" || !strings.HasSuffix(prefix, "/") {
 		return fs.ErrInvalid
 	}
 	prefix = b.app + prefix
+	var last string // the first entry of the previous page: the same again means no progress
 	for {
 		page, err := b.c.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(b.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1000)})
 		if err != nil {
@@ -483,6 +627,11 @@ func (b *Bucket) PurgePrefix(ctx context.Context, prefix string) error {
 		if len(remove) == 0 {
 			return nil
 		}
+		first := aws.ToString(remove[0].Key) + "?" + aws.ToString(remove[0].VersionId)
+		if first == last {
+			return fmt.Errorf("s3 purge versions %s: %s survives deletion", prefix, first)
+		}
+		last = first
 		result, err := b.c.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(b.bucket), Delete: &types.Delete{Objects: remove, Quiet: aws.Bool(true)}})
 		if err != nil {
 			return wrap("purge versions", prefix, err)

@@ -90,7 +90,7 @@ Root owns product identity, CLI lifecycle, Compose/Docker packaging, shared veri
 - `internal/store/` — base identity repositories, atomic group replacement, PostgreSQL replica coordination and SQLite initialization.
 - `internal/drive/` — workspace/file domain, immutable blob publication, grants and service sessions.
 - `internal/vault/` and `cmd/vault-witness/` — signed vault membership, opaque receipts and the independently operated checkpoint service.
-- `pkg/vaultclient/` — shared client vault verification, ciphertext revisions and editor binding.
+- `pkg/vaultclient/` — shared client vault verification, ciphertext revisions and editor binding; `vaulttest` conformance suite and its `cmd/vault-conformance` exporter.
 - `cmd/vault-browser/` — staging-only WebAssembly adapter for the vault acceptance fixture.
 - `internal/crypto/` — inherited application encryption helpers over shared primitives.
 - `internal/auth/` — local/bootstrap password authentication, sessions, CAPTCHA and CSRF. Two-factor sign-in is KyIdentity's; KyDrive has no local MFA.

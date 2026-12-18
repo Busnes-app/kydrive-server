@@ -25,11 +25,12 @@ func (s *Server) postVaultOp(w http.ResponseWriter, r *http.Request, user string
 }
 
 func (s *Server) applyVaultOp(w http.ResponseWriter, r *http.Request, user, item string, op vault.Deletion, cp vault.Checkpoint) {
-	if op.Vault != r.PathValue("id") || op.File != item {
+	in, err := vaultIntentOf(r)
+	if err != nil || op.Vault != r.PathValue("id") || op.File != item {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	blobs, err := s.store.Drive().ApplyVaultOp(r.Context(), user, op, cp, s.config.Vault.Witness, s.now)
+	blobs, err := s.store.Drive().ApplyVaultOp(r.Context(), user, op, in, cp, s.config.Vault.Witness, s.now)
 	if err != nil {
 		s.vaultError(w, err)
 		return
@@ -98,11 +99,26 @@ func (s *Server) restartVaultFeed(w http.ResponseWriter, r *http.Request, user s
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	if err := s.store.Drive().RestartVaultFeed(r.Context(), user, in.Restart, in.Checkpoint, in.FeedCheckpoint, s.config.Vault.Witness, s.now); err != nil {
+	if err := s.store.Drive().RestartVaultFeed(r.Context(), user, in.Restart, in.Checkpoint, in.FeedCheckpoint, s.config.Vault.Witness, s.config.Vault.NoticeTrust(), s.now); err != nil {
 		s.vaultError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// vaultNotices serves a vault's operator restore notices to its members. A device verifies each
+// against its own configuration; KyDrive can withhold one, not forge it.
+func (s *Server) vaultNotices(w http.ResponseWriter, r *http.Request, user string) {
+	if !vault.ID(r.PathValue("id")) {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	notices, err := s.store.Drive().VaultNotices(r.Context(), user, r.PathValue("id"))
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"notices": notices})
 }
 
 // confirmVaultFeed lifts a restored vault's feed fence with a witness checkpoint of its feed head.

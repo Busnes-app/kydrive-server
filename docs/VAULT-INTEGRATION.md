@@ -32,6 +32,25 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `KY_VAULT_SANDBOX_ORIGIN`, separate from `KY_APP_URL`; loopback HTTP in development only). When
   set, KyDrive adds only those two exact origins to `frame-src` and `connect-src` in its app CSP
   (leaving guest/public pages, the whiteboard and unconfigured installs unchanged; no wildcards).
+- Set `KYDRIVE_VAULT_DEPLOYMENT` (the deployment ID clients are configured with) and
+  `KYDRIVE_VAULT_RESTORE_KEYS` (the operator restore public keys, standard base64, at most two)
+  together to accept restore notices. Create a restore key on the offline signer with
+  `vault-witness -generate-key -key-file <file>`; it is separate from the witness key. Without
+  them a manager can only discard newer changes. `KYDRIVE_VAULT_RESTART_REPORT_URL` (https)
+  and `KYDRIVE_VAULT_RESTART_REPORT_TOKEN_FILE` send each restart to the fleet monitor's event
+  log as `{org_tag, vault, restart_link, notice, time_ms}`. `org_tag` is a keyed hash of the org
+  (HMAC-SHA256, 128 bits), stable per deployment, so the log can group an org's reports and tell
+  vaults with the same ID apart without learning org IDs; its key comes from
+  `KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE` or is derived from the deployment key. The log is an
+  advisory trail: restarts are accepted without it, reports wait in KyDrive and are
+  retried, and reports a restore lost while the restart stayed are sent again. Set it on hosted
+  installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. After a restore, `kydrive-server vault restore-notices list -out
+  drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the
+  witness holds, and marks a vault whose witness head diverges (`DIVERGED`) for investigation
+  instead; sign it offline with
+  `kydrive-server vault restore-notices sign -key-file <key> -in drafts.json -out signed.json`
+  (record the printed batch digest), then load it with `kydrive-server vault restore-notices
+  load -in signed.json`.
 - Leave `KYDRIVE_KEY_STEWARD` unset or `off`. Any other value refuses startup: the Enterprise
   Key Steward is not built.
 - Run the witness once with `-initialize -state-dir /private/state -marker-file

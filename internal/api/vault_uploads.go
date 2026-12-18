@@ -81,13 +81,14 @@ func (s *Server) appendVaultUpload(w http.ResponseWriter, r *http.Request, user 
 // checked when the version commits, not when the session opened.
 func (s *Server) completeVaultUpload(w http.ResponseWriter, r *http.Request, user string) {
 	var cp vault.Checkpoint
-	if decodeVaultHeader(r, vaultCheckpointHeader, &cp) != nil {
+	in, err := vaultIntentOf(r)
+	if err != nil || decodeVaultHeader(r, vaultCheckpointHeader, &cp) != nil {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
 	// Re-sealing can outlast KY_WRITE_TIMEOUT; the completion budget bounds the work.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	if err := s.store.Drive().CompleteVaultUpload(r.Context(), s.stagingRoot(), s.blobRoot(), user, vaultDeviceOf(r), r.PathValue("sid"), cp, s.config.Vault.Witness, s.now); err != nil {
+	if err := s.store.Drive().CompleteVaultUpload(r.Context(), s.stagingRoot(), s.blobRoot(), user, vaultDeviceOf(r), r.PathValue("sid"), in, cp, s.config.Vault.Witness, s.now); err != nil {
 		s.vaultError(w, completionErr(err))
 		return
 	}

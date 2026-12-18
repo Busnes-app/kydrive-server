@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/google/uuid"
 )
 
@@ -84,14 +87,23 @@ var orgRows = []step{
 	{"", `DELETE FROM group_members WHERE group_id IN (SELECT id FROM groups WHERE org_id=?)`},
 	{"groups", `DELETE FROM groups WHERE org_id=?`},
 	{"users", `DELETE FROM users WHERE org_id=?`},
+	// An erased member's blobs still to hide: the org prefix is hidden whole instead.
+	{"", `DELETE FROM drive_erasure_blobs WHERE subject IN (SELECT subject FROM drive_erasures WHERE org_id=?)`},
 }
 
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
-// transaction, then every other row and purged=1 in one. The tombstone row stays, so the ID is
-// never reused. It returns the blobs left unreferenced.
+// transaction, then hides its objects in object storage, then every other row, the org key and
+// purged=1 (with purged_at) in one. The tombstone row stays, so the ID is never reused. Object
+// storage never holds the rest back: every pass, in a served cell, hides a purged org's prefix
+// again until a hide that began after its write fence (purged_at plus WriteFence) confirms no
+// current object remains; only then is storage_erasure_due set. It returns the blobs left
+// unreferenced.
 func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
+	}
+	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
+		return nil, err // a bulk restore holds the fence: purge after it (restorefence.go)
 	}
 	orgs, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=0 AND seeded=0 ORDER BY id`)
 	if err != nil {
@@ -108,7 +120,218 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
 		}
 	}
-	return blobs, errors.Join(errs...)
+	if s.storage == nil || ctx.Err() != nil {
+		return blobs, errors.Join(errs...)
+	}
+	type purged struct {
+		org string
+		at  int64 // purged_at, Unix ms; 0 for an org purged before it was recorded
+	}
+	var pending []purged
+	rows, err := s.db.QueryContext(ctx, `SELECT id,COALESCE(purged_at,0) FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
+AND storage_erasure_due IS NULL AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
+	if err != nil {
+		return blobs, errors.Join(append(errs, err)...)
+	}
+	for rows.Next() {
+		var p purged
+		if err := rows.Scan(&p.org, &p.at); err != nil {
+			rows.Close()
+			return blobs, errors.Join(append(errs, err)...)
+		}
+		pending = append(pending, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return blobs, errors.Join(append(errs, err)...)
+	}
+	for _, p := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		if slices.Contains(orgs, p.org) {
+			continue // just hidden by purgeOrg; the next pass hides it again
+		}
+		// Read before the hide: only a hide that starts after the fence can confirm the prefix.
+		fenced := !s.now().Before(time.UnixMilli(p.at).Add(WriteFence()))
+		empty, err := s.storage.HideOrg(ctx, p.org)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("org %s object storage: %w", p.org, err))
+		case !fenced:
+			// Hidden again; a request from before the purge may still publish until the fence.
+		case !empty:
+			errs = append(errs, fmt.Errorf("org %s object storage: objects still current after the hide", p.org))
+		default:
+			// A publish in this org whose outcome is unknown waits for ReconcileWrites first.
+			if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET storage_erasure_due=? WHERE id=? AND storage_erasure_due IS NULL
+AND NOT EXISTS(SELECT 1 FROM drive_unresolved_writes w WHERE w.org=? AND w.hidden=0)`, s.now().Add(s.retention).Unix(), p.org, p.org); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return blobs, errors.Join(append(errs, s.recheckDatedOrgs(ctx))...)
+}
+
+// HideErasureBlobs removes, from st, every blob a member erasure left
+// (drive_erasure_blobs), within the erasure's org, on every pass. Once WriteFence has passed
+// since the erasure (no request that could write the member's data can still publish), it also
+// confirms that no current object remains under each name, and only then forgets the name. A
+// blob that fails stays recorded for the next pass.
+//
+// It does the same for each upload staging subtree the erasure recorded
+// (drive_erasure_staging: the member's file, vault and public-link sessions) in staging: it
+// removes the subtree every pass, and after the fence confirms it holds no object before
+// forgetting it.
+//
+// An erasure is dated (now plus the bucket lifecycle) only when every blob and staging name is
+// forgotten, no publish in its org from before its fence is still unresolved
+// (ReconcileWrites), and an orphan sweep has covered every blob written before the fence ended
+// (RecordOrphanSweep): an upload in flight at the erasure may have published a blob under a
+// new name that its failed commit could not remove.
+func (s *Store) HideErasureBlobs(ctx context.Context, st objects.Store, staging objects.Tree) error {
+	now := s.now()
+	rows, err := s.db.QueryContext(ctx, `SELECT x.subject,e.org_id,x.blob,COALESCE(e.erased_at,0) FROM drive_erasure_blobs x JOIN drive_erasures e ON e.subject=x.subject ORDER BY x.subject,x.blob`)
+	if err != nil {
+		return err
+	}
+	type pending struct {
+		subject, org, blob string
+		erased             int64
+	}
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.subject, &p.org, &p.blob, &p.erased); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range todo {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		org := objects.Scope(st, p.org)
+		if now.Before(time.UnixMilli(p.erased).Add(WriteFence())) {
+			if err := org.Remove(ctx, p.blob); err != nil { // hide early; confirm after the fence
+				errs = append(errs, fmt.Errorf("erasure blob %s: %w", p.blob, err))
+			}
+			continue
+		}
+		if err := hidden(ctx, org, p.blob); err != nil {
+			errs = append(errs, fmt.Errorf("erasure blob %s: %w", p.blob, err))
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_erasure_blobs WHERE subject=? AND blob=?`, p.subject, p.blob); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, s.hideErasureStaging(ctx, staging, now))
+	return errors.Join(append(errs, s.dateErasures(ctx))...)
+}
+
+// hideErasureStaging removes each recorded staging subtree of an erasure, and after the
+// erasure's write fence forgets it once a listing finds it empty. Appends are fenced
+// (fenceWrite), and the erasure deleted their sessions, so none can recreate a key after that.
+func (s *Store) hideErasureStaging(ctx context.Context, staging objects.Tree, now time.Time) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT g.subject,e.org_id,g.session,COALESCE(e.erased_at,0) FROM drive_erasure_staging g JOIN drive_erasures e ON e.subject=g.subject ORDER BY g.subject,g.session`)
+	if err != nil {
+		return err
+	}
+	type pending struct {
+		subject, org, session string
+		erased                int64
+	}
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.subject, &p.org, &p.session, &p.erased); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range todo {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		tree := objects.ScopeTree(staging, p.org)
+		if err := tree.RemoveAll(ctx, p.session); err != nil {
+			errs = append(errs, fmt.Errorf("erasure staging %s: %w", p.session, err))
+			continue
+		}
+		if now.Before(time.UnixMilli(p.erased).Add(WriteFence())) {
+			continue // hidden early; confirmed after the fence
+		}
+		left := 0
+		if err := tree.Sub(p.session).List(ctx, func(string, time.Time) error { left++; return nil }); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("erasure staging %s: %w", p.session, err))
+			continue
+		}
+		if left > 0 {
+			errs = append(errs, fmt.Errorf("erasure staging %s: %d objects still current after removal", p.session, left))
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_erasure_staging WHERE subject=? AND session=?`, p.subject, p.session); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// orphanSweepSetting is the instant (Unix ms) before which every unreferenced blob is hidden.
+const orphanSweepSetting = "blob_orphans_hidden_before"
+
+// RecordOrphanSweep records a successful orphan sweep of every org's blobs that started at
+// started with grace: every unreferenced blob written before started-grace is now hidden. It
+// dates the erasures that sweep completes.
+func (s *Store) RecordOrphanSweep(ctx context.Context, started time.Time, grace time.Duration) error {
+	before := strconv.FormatInt(started.Add(-grace).UnixMilli(), 10)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, orphanSweepSetting, before, now()); err != nil {
+		return err
+	}
+	return s.dateErasures(ctx)
+}
+
+// dateErasures dates each erasure with no blob or staging subtree left to confirm and no
+// unresolved publish in its org from before its fence ended, whose write fence an orphan sweep
+// has covered.
+func (s *Store) dateErasures(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE drive_erasures SET storage_erasure_due=?1 WHERE storage_erasure_due IS NULL AND erased_at IS NOT NULL
+AND erased_at+?2<=COALESCE((SELECT CAST(value AS BIGINT) FROM server_settings WHERE key=?3),0)
+AND NOT EXISTS(SELECT 1 FROM drive_erasure_blobs x WHERE x.subject=drive_erasures.subject)
+AND NOT EXISTS(SELECT 1 FROM drive_erasure_staging g WHERE g.subject=drive_erasures.subject)
+AND NOT EXISTS(SELECT 1 FROM drive_unresolved_writes w WHERE w.org=drive_erasures.org_id AND w.hidden=0 AND w.at<=drive_erasures.erased_at+?2)`,
+		s.now().Add(s.retention).Unix(), WriteFence().Milliseconds(), orphanSweepSetting)
+	return err
+}
+
+// hidden removes name from st and confirms no current object remains under it.
+func hidden(ctx context.Context, st objects.Store, name string) error {
+	if err := st.Remove(ctx, name); err != nil {
+		return err
+	}
+	o, err := st.Open(ctx, name)
+	if err == nil {
+		o.Close()
+		return errors.New("still current after removal")
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
@@ -134,10 +357,16 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 		}
 		blobs = append(blobs, b...)
 	}
-	if s.orgPurger != nil {
-		if err := s.orgPurger(ctx, org); err != nil {
-			return blobs, err
-		}
+	// The first hide. A storage failure is reported, and retried by later passes, but never
+	// holds back the rows and the key: destroying the key makes every object left unreadable
+	// at once. The storage date waits for a hide after the write fence (PurgeOrgs), since a
+	// request from before the purge may still publish under the prefix until then.
+	var due any // NULL: not yet confirmed gone from object storage
+	var storageErr error
+	if s.storage == nil {
+		due = s.now().Unix()
+	} else if _, err := s.storage.HideOrg(ctx, org); err != nil {
+		storageErr = fmt.Errorf("object storage: %w", err)
 	}
 	var vaultBlobs []string
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
@@ -169,16 +398,58 @@ SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_org_keys WHERE org_id=?`, org); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET purged=1,grant_ceiling=NULL,grant_expires=0,report_inflight=0 WHERE id=?`, org); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET purged=1,grant_ceiling=NULL,grant_expires=0,report_inflight=0,storage_erasure_due=?,purged_at=? WHERE id=?`, due, s.now().UnixMilli(), org); err != nil {
 			return err
 		}
 		return platformEvent(ctx, tx, "platform.org_purged", fmt.Sprintf("org:%s workspaces=%d%s", org, len(workspaces), counts))
 	})
 	s.orgKeys.evict(org)
 	if err != nil {
-		return blobs, err
+		return blobs, errors.Join(err, storageErr)
 	}
-	return append(blobs, vaultBlobs...), nil
+	return append(blobs, vaultBlobs...), storageErr
+}
+
+// ErasureStatus is how far an org purge or a member erasure has gone. Done means its rows
+// are gone (for an org, its key too). StorageDue is when its objects leave object storage: an
+// estimate from the bucket lifecycle, not a deletion receipt; nil while not yet known.
+type ErasureStatus struct {
+	Done       bool
+	StorageDue *time.Time
+}
+
+func erasureStatus(done bool, due sql.NullInt64) ErasureStatus {
+	st := ErasureStatus{Done: done}
+	if done && due.Valid {
+		t := time.Unix(due.Int64, 0).UTC()
+		st.StorageDue = &t
+	}
+	return st
+}
+
+// OrgPurgeStatus reports a deleted org's purge; ErrNotFound for an org never recorded
+// deleted.
+func (s *Store) OrgPurgeStatus(ctx context.Context, org string) (ErasureStatus, error) {
+	var purged int
+	var due sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT purged,storage_erasure_due FROM drive_orgs WHERE id=? AND status='deleted' AND seeded=0`, org).Scan(&purged, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErasureStatus{}, ErrNotFound
+	}
+	return erasureStatus(purged == 1, due), err
+}
+
+// MemberErasureStatus reports a recorded Delete everything by its KyIdentity subject; it is
+// done once the account is gone. ErrNotFound for a subject never recorded erased.
+func (s *Store) MemberErasureStatus(ctx context.Context, subject string) (ErasureStatus, error) {
+	var left int
+	var due sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id),
+e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&left, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErasureStatus{}, ErrNotFound
+	}
+	return erasureStatus(left == 0, due), err
 }
 
 // EraseMembers carries out every recorded Delete everything (drive_erasures) whose account is
@@ -192,6 +463,9 @@ SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`
 func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
+	}
+	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
+		return nil, err // a bulk restore holds the fence: erase after it (restorefence.go)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
 JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 ORDER BY e.revision`)
@@ -249,6 +523,31 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	// The member's upload staging (file sessions anywhere in the org, their My files' sessions,
+	// vault uploads and public-link uploads) is hidden after commit and confirmed before the
+	// erasure is dated (hideErasureStaging). A session claimed for completion holds the erasure
+	// back until its claim ends: the completion owns those bytes.
+	claimedSince := time.Now().Unix() - int64(completionClaim/time.Second)
+	var claimed int
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE (owner=?1 OR workspace=?3) AND completing>=?4
+AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2))+(SELECT COUNT(*) FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2 AND completing>=?4)`,
+		user, org, mine, claimedSince).Scan(&claimed); err != nil {
+		return nil, err
+	}
+	if claimed > 0 {
+		return nil, fmt.Errorf("%w: an upload of the member is completing", ErrConflict)
+	}
+	staged, err := column(ctx, tx, `SELECT id FROM drive_upload_sessions WHERE (owner=?1 OR workspace=?3) AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)
+UNION SELECT id FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2
+UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org, mine)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range staged {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_erasure_staging(subject,session) VALUES(?,?) ON CONFLICT DO NOTHING`, subject, id); err != nil {
+			return nil, err
+		}
+	}
 	// F9: vaults outlive their founder; a vault they alone were in goes.
 	vaultBlobs, err := leaveVaults(ctx, tx, org, user, mine)
 	if err != nil {
@@ -275,6 +574,9 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 		{"public_links", `DELETE FROM drive_public_links WHERE owner=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_public_link_usage WHERE owner=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_public_strikes WHERE account=?1 AND org_id=?2`},
+		// Their sessions in shared workspaces (My files' go with it in purgeWorkspace).
+		{"", `DELETE FROM drive_upload_segments WHERE session IN (SELECT id FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2))`},
+		{"", `DELETE FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_vault_user_keys WHERE user_id=?1 AND org_id=?2`}, // their recovery rows cascade
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
@@ -313,6 +615,15 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 		return nil, err
 	}
 	blobs = append(blobs, vaultBlobs...)
+	// HideErasureBlobs removes these after commit, and dates the erasure once each is gone.
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_erasures SET erased_at=?,storage_erasure_due=NULL WHERE subject=? AND org_id=?`, s.now().UnixMilli(), subject, org); err != nil {
+		return nil, err
+	}
+	for _, b := range blobs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_erasure_blobs(subject,blob) VALUES(?,?) ON CONFLICT DO NOTHING`, subject, b); err != nil {
+			return nil, err
+		}
+	}
 	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", fmt.Sprintf("%s handed_on=%d%s%s", user, moved, purged, counts))
 }
 

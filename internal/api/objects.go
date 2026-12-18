@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 )
 
@@ -18,7 +20,9 @@ func (s *Server) openObjects() {
 	}
 	s.bucket, s.storageErr = objects.NewBucket(s.config.ObjectStorage.S3(), filepath.Join(s.config.Database.DataDir, "object-spool"))
 	if s.storageErr == nil {
-		s.store.Drive().SetOrgPurger(s.purgeOrgObjects)
+		d := s.store.Drive()
+		d.SetObjectStorage(orgStorage{s}, objects.NoncurrentRetention)
+		s.bucket.SetJournal(writeJournal{d})
 	}
 }
 func (s *Server) StorageConfigurationError() error { return s.storageErr }
@@ -41,7 +45,7 @@ func (s *Server) hostedStore(kind string) objects.Store {
 		return s.orgStore(context.Background(), org, kind)
 	}
 	return objects.ScopedStore{Select: selectOrg, All: func(ctx context.Context) ([]objects.Store, error) {
-		orgs, err := s.store.Drive().StorageOrgs(ctx, false)
+		orgs, err := s.store.Drive().StorageOrgs(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +69,7 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 		return s.bucket.Tree(prefix + kind + "/"), nil
 	}
 	return objects.ScopedTree{Select: selectOrg, All: func(ctx context.Context) ([]objects.Tree, error) {
-		orgs, err := s.store.Drive().StorageOrgs(ctx, false)
+		orgs, err := s.store.Drive().StorageOrgs(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -80,10 +84,45 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 		return trees, nil
 	}}
 }
-func (s *Server) purgeOrgObjects(ctx context.Context, org string) error {
-	prefix, err := s.orgPrefix(ctx, org)
+
+// writeJournal records every S3 publish in drive_unresolved_writes before it is sent, and
+// clears it once confirmed (objects.WriteJournal). A database error refuses or fails the
+// publish: an unrecorded write is never sent, and a recorded one is never referenced.
+type writeJournal struct{ d *drive.Store }
+
+func (j writeJournal) Begin(ctx context.Context, key string, deadline time.Time) error {
+	return j.d.RecordPendingWrite(ctx, key, deadline)
+}
+
+func (j writeJournal) End(ctx context.Context, key string) error {
+	return j.d.ClearPendingWrite(ctx, key)
+}
+
+// orgStorage is drive.ObjectStorage over the bucket. It hides objects under delete markers
+// only: the app key may not delete versions on hosted (ky-kubernetes docs/HOSTED-BACKUPS.md),
+// so the bucket lifecycle removes them within objects.NoncurrentRetention, and an org key,
+// destroyed in its purge, makes them unreadable.
+type orgStorage struct{ s *Server }
+
+func (o orgStorage) HideOrg(ctx context.Context, org string) (bool, error) {
+	prefix, err := o.s.orgPrefix(ctx, org)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return s.bucket.PurgePrefix(ctx, prefix)
+	if err := o.s.bucket.HidePrefix(ctx, prefix); err != nil {
+		return false, err
+	}
+	return o.s.bucket.PrefixEmpty(ctx, prefix)
+}
+
+func (o orgStorage) OrgEmpty(ctx context.Context, org string) (bool, error) {
+	prefix, err := o.s.orgPrefix(ctx, org)
+	if err != nil {
+		return false, err
+	}
+	return o.s.bucket.PrefixEmpty(ctx, prefix)
+}
+
+func (o orgStorage) HideKey(ctx context.Context, key string) (bool, error) {
+	return o.s.bucket.HideKey(ctx, key)
 }

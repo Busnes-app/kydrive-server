@@ -32,7 +32,8 @@ type Store struct {
 	names     names // the deployment key's: single-tenant names
 	tenancy   Tenancy
 	orgKeys   orgKeys
-	orgPurger func(context.Context, string) error
+	storage   ObjectStorage // org purge and member erasure object storage (SetObjectStorage)
+	retention time.Duration // how long hidden objects stay in storage (SetObjectStorage)
 	admission Admission
 	meter     VaultMeter
 	now       func() time.Time
@@ -174,6 +175,12 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 	}
 	if err = s.seedStaffOrg(ctx); err != nil {
 		return nil, err
+	}
+	if t.Mode == TenancyMulti {
+		// A database a bulk restore superseded is never served again (restorefence.go).
+		if f, err := ReadRestoreFence(ctx, db); err == nil && f.Imported {
+			return nil, errors.New("drive: a bulk restore superseded this database; serve the restored one")
+		}
 	}
 	return s, nil
 }

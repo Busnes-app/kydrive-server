@@ -190,10 +190,21 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		`DROP INDEX drive_devices_session`,
 		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
-		// Schema 52 (the feed log) goes too, so the reopen applies 50 to 52.
+		// Schema 52 (the feed log) goes too, so the reopen applies 50 to 53.
 		`ALTER TABLE drive_vault_feed DROP COLUMN epoch, DROP COLUMN link_sequence, DROP COLUMN link_previous`,
 		`ALTER TABLE drive_vaults DROP COLUMN feed_restored`,
 		`ALTER TABLE drive_vault_feed DROP CONSTRAINT drive_vault_feed_kind_check, ADD CONSTRAINT drive_vault_feed_kind_check CHECK(kind IN ('op','version'))`,
+		// Schema 53 (storage erasure estimates) goes too, so the reopen applies 50 to 54.
+		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
+		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,
+		`DROP TABLE drive_erasure_blobs`,
+		`DROP TABLE drive_erasure_staging`,
+		`DROP TABLE drive_unresolved_writes`,
+		// Schema 54 (write intents) goes too.
+		`DROP TABLE drive_vault_intents`,
+		// The restore notices (the next schema version) go too.
+		`DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
+		`DROP INDEX IF EXISTS drive_vault_feed_restarts`, // dropping the epoch column above already removed it
 		`DELETE FROM drive_schema WHERE version >= 50`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

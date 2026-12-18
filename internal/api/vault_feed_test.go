@@ -157,7 +157,7 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 			key = v.edKey
 		}
 		r, err := vault.FeedRestart{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: v.head.Vault,
-			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: epoch}.Sign(key)
+			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: epoch, Notice: vault.NoNotice}.Sign(key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,6 +198,18 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 	forged.Hash = vault.Digest([]byte("other"))
 	post(v.mgrA, restart("usr_upmgr", head, forged), lost, 409)          // Lost is not the witness's head
 	post(v.mgrA, restartAt("usr_upmgr", head, lost.Head, 65), lost, 409) // past the 64-epoch skip limit
+	v1 := restart("usr_upmgr", head, lost.Head)
+	v1.Notice = ""
+	if v1, err = v1.Sign(v.mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	post(v.mgrA, v1, lost, 400) // a v1 restart: devices sign v2 with a notice digest or NoNotice
+	unknown := restart("usr_upmgr", head, lost.Head)
+	unknown.Notice = vault.Digest([]byte("a notice KyDrive does not hold"))
+	if unknown, err = unknown.Sign(v.mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	post(v.mgrA, unknown, lost, 409)
 	post(v.mgrB, restart("usr_upmgr", head, lost.Head), lost, 204)
 	if page := v.feedPage(v.ed); page.Restored {
 		t.Fatal("the restart left the feed fenced")
