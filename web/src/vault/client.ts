@@ -77,10 +77,10 @@ const deviceName = (user: string) => `kydrive-vault-device:${user}`;
 const counterName = (user: string) => `kydrive-vault-seen-counter:${user}`;
 const seenName = (user: string) => `kydrive-vault-seen:${user}`;
 const INTENT = 'kydrive-vault-intent:';
-// REFUSED holds a write KyDrive refused before commit (a 4xx), set aside from its intent while
+// ASIDE holds a write KyDrive refused before commit (a 4xx), set aside from its intent while
 // this tab decides it (settleRefused): {intent, entry}, under the intent's own key suffix.
-const REFUSED = 'kydrive-vault-refused:';
-const ROLLBACK_PREFIXES = [INTENT, REFUSED, 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
+const ASIDE = 'kydrive-vault-refused:';
+const ROLLBACK_PREFIXES = [INTENT, ASIDE, 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
 // refusal is a definitive answer to a write: refused before commit. A timeout (408), a rate
 // limit (429), any other status or no answer is ambiguous and keeps the intent's cancel path.
 const refusal = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
@@ -183,7 +183,7 @@ export class VaultSession {
   private acked: { vault: string; hashes: string[] } | null = null;
   private posted: { vault: string; restart: string } | null = null;
   private holding = '';
-  // aside: the refused writes this tab set aside and has yet to settle (REFUSED keys); pinned:
+  // aside: the refused writes this tab set aside and has yet to settle (ASIDE keys); pinned:
   // the vault whose last check pinned the tree it confirmed as the device's floor, not merely
   // showed it, the only tree a refused write may be dropped against.
   private aside = new Set<string>();
@@ -864,10 +864,10 @@ export class VaultSession {
   // (its tree position or version number taken by another entry: no feed the device accepts
   // later can hold it). Anything else is put back as an intent and takes the cancel path.
 
-  // setAside moves a refused write's intent to its REFUSED key, saved before the intent is
+  // setAside moves a refused write's intent to its ASIDE key, saved before the intent is
   // removed. If the save fails the intent stays and is reconciled as before.
   private setAside(intent: Intent, entry: Record<string, unknown>) {
-    const key = REFUSED + intent.key.slice(INTENT.length);
+    const key = ASIDE + intent.key.slice(INTENT.length);
     try { localStorage.setItem(key, JSON.stringify({ intent: intent.intent, entry })); } catch { return; }
     this.aside.add(key);
     localStorage.removeItem(intent.key);
@@ -877,7 +877,7 @@ export class VaultSession {
   // that this tab is not settling (one a crashed tab or an earlier page left). A value that does
   // not parse goes back as it is, and the device closes the vault on the damaged intent.
   private restoreRefused(vault: string, keys?: string[]) {
-    const prefix = `${REFUSED}${this.user}:${vault}:`;
+    const prefix = `${ASIDE}${this.user}:${vault}:`;
     if (!keys) {
       keys = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -890,7 +890,7 @@ export class VaultSession {
       if (raw === null) continue;
       let text = raw;
       try { const v: unknown = JSON.parse(raw); if (record(v) && typeof v.intent === 'string') text = v.intent; } catch { /* damaged: restored as is */ }
-      localStorage.setItem(INTENT + k.slice(REFUSED.length), text);
+      localStorage.setItem(INTENT + k.slice(ASIDE.length), text);
       localStorage.removeItem(k);
     }
   }
@@ -899,7 +899,7 @@ export class VaultSession {
   // pinned tree excludes is dropped, without a cancel or evidence; the rest go back as intents,
   // and a check reconciles them (cancel, evidence, or publish if KyDrive did commit after all).
   private async settleRefused(vault: string) {
-    const prefix = `${REFUSED}${this.user}:${vault}:`;
+    const prefix = `${ASIDE}${this.user}:${vault}:`;
     const mine = [...this.aside].filter(k => k.startsWith(prefix));
     if (!mine.length) return;
     await this.locked(vault, async () => {
