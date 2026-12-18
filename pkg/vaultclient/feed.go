@@ -24,6 +24,12 @@ var (
 	// hash, or two floors do. Neither wins; the vault stays closed. It starts as
 	// ErrFeedRolledBack does, so the web vault shows the same refusal.
 	ErrFeedForked = errors.New("This workspace's files are not the ones this device or your other devices have seen. The server may have been changed. Do not add files; tell your administrator.")
+	// ErrRestoreNotCovered: a restart would not cover a floor this device holds.
+	ErrRestoreNotCovered = errors.New("This restored copy does not cover what this device has seen")
+	// ErrRestoreNotice: the restore notice does not verify or does not bind the restart.
+	ErrRestoreNotice = errors.New("The restore notice does not match this restored copy")
+	// ErrRestoreEpochCap: the restart would pass the per-restart or lifetime epoch cap.
+	ErrRestoreEpochCap = errors.New("This workspace has been restored too many times to accept another restored copy")
 )
 
 // FeedCheck is what CheckFeed compares the verified feed with.
@@ -38,6 +44,9 @@ type FeedCheck struct {
 	// Cancelled is this device's cancelled list for the vault (DecodeCancelled), which every
 	// check needs: a feed holding a cancelled head or a listed entry record is refused.
 	Cancelled *Cancelled
+	// Evidence is the verified seen-heads record head's cancellation evidence for the vault
+	// (SeenRecord.Evidence): another device of the account cancelled these heads and records.
+	Evidence []SeenEvidence
 	// Record is the vault's slot in the verified seen-heads record head (VerifySeen), if any.
 	// Its feed head is a floor too, and a non-zero Via must be a restart the served feed holds,
 	// starting the slot's epoch.
@@ -161,7 +170,7 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	if len(floors) == 0 && !in.FirstOpen {
 		return vault.Head{}, errors.New("Pass the feed head this device saw last, or FirstOpen")
 	}
-	if err := t.checkCancelled(in.Cancelled); err != nil {
+	if err := t.checkCancelled(in.Cancelled, in.Evidence); err != nil {
 		return vault.Head{}, err
 	}
 	if floor, floored := b.feedFloor[t.vault]; floored {
@@ -280,18 +289,17 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 	if floorsDisagree(in.Floors) {
 		return vault.FeedRestart{}, ErrFeedForked
 	}
-	notCovered := errors.New("This restored copy does not cover what this device has seen")
 	lost, epoch := checkpoint.Head, in.FirstUnknown
 	for _, f := range in.Floors {
 		fe := b.feedEpoch(f.Log)
 		switch {
 		case fe < 0:
-			return vault.FeedRestart{}, notCovered
+			return vault.FeedRestart{}, ErrRestoreNotCovered
 		case fe > t.epoch:
 			epoch = max(epoch, fe+1) // a later epoch than the served feed's: skipped, lost whole
 		case fe < t.epoch:
 			if !t.holdsFeed(f) {
-				return vault.FeedRestart{}, notCovered
+				return vault.FeedRestart{}, ErrRestoreNotCovered
 			}
 		case f.Sequence > lost.Sequence && checkpoint.RestoredMS != 0 && t.checkFloor(f) == ErrFeedRolledBack:
 			lost = f
@@ -299,7 +307,7 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 	}
 	for _, f := range in.Floors {
 		if f.Log == head.Log && !t.holdsFeed(f) && f != lost && (f.Sequence <= head.Sequence || f.Sequence >= lost.Sequence) {
-			return vault.FeedRestart{}, notCovered
+			return vault.FeedRestart{}, ErrRestoreNotCovered
 		}
 	}
 	notice := vault.NoNotice
@@ -311,10 +319,10 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 		return vault.FeedRestart{}, errors.New("Nothing newer than this copy was seen, so there is nothing to accept")
 	}
 	if !r.WithinCaps(t.epoch) {
-		return vault.FeedRestart{}, errors.New("This workspace has been restored too many times to accept another restored copy")
+		return vault.FeedRestart{}, ErrRestoreEpochCap
 	}
 	if in.Notice != nil && vault.VerifyRestoreNotice(*in.Notice, r, in.Trust, b.active.witness, checkpoint, time.Now()) != nil {
-		return vault.FeedRestart{}, errors.New("The restore notice does not match this restored copy")
+		return vault.FeedRestart{}, ErrRestoreNotice
 	}
 	return r.Sign(b.signing)
 }
@@ -330,7 +338,7 @@ func (b *Session) CheckRestartNotice(r vault.FeedRestart, n vault.RestoreNotice,
 		return errors.New("Open a verified vault first")
 	}
 	if !r.Noticed() || n.VerifyIssued(trust, b.active.witness) != nil || !n.Binds(r) {
-		return errors.New("The restore notice does not match this restored copy")
+		return ErrRestoreNotice
 	}
 	return nil
 }

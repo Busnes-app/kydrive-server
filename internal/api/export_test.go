@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -163,4 +164,17 @@ var ErrChunkLimitForTest = errChunkLimit
 // DeliverRestartReportsForTest runs one delivery pass of the restart report job. Test-only.
 func DeliverRestartReportsForTest(s *Server, ctx context.Context) error {
 	return s.deliverRestartReports(ctx)
+}
+
+// VaultSelfCheckPassForTest runs one divergence self-check pass after a sweep whose result was
+// previous. Test-only.
+func VaultSelfCheckPassForTest(s *Server, ctx context.Context, previous drive.VaultSelfCheck) drive.VaultSelfCheck {
+	return s.vaultSelfCheckPass(ctx, previous)
+}
+
+// SetVaultSelfCheckDeadlineForTest shortens the sweep deadline until the returned undo.
+func SetVaultSelfCheckDeadlineForTest(d time.Duration) (undo func()) {
+	old := vaultSelfCheckDeadline
+	vaultSelfCheckDeadline = d
+	return func() { vaultSelfCheckDeadline = old }
 }

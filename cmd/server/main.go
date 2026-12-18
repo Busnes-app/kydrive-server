@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -67,8 +68,13 @@ func main() {
 			// names, not into a directory. A fresh recovery host has no deployment to load.
 			if pinned, err := backup.Pinned(*opened); *opened != "" && err == nil && pinned {
 				s3, err := config.HostedObjectStorage()
+				var live *sql.DB
 				if err == nil {
-					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), false)
+					live, err = restoreLedger(true)
+				}
+				if err == nil {
+					err = backup.RestorePinned(context.Background(), *opened, s3.S3(), live, false)
+					live.Close()
 				}
 				if err != nil {
 					log.Fatal(err)
@@ -243,9 +249,10 @@ func runServer() {
 	srv.StartKyPost(ctx)
 	jobsDone := startJobs(ctx, st, srv.RunRetention, srv.RunSuiteGroups,
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
-		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool, srv.RunVaultRestartReports)
+		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool, srv.RunVaultRestartReports, srv.RunVaultSelfCheck)
 	retentionDone, suiteGroupsDone, suiteOrgsDone, sealingDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]
 	cleanupDone, backupDone, storagePoolDone, restartReportsDone := jobsDone[4], jobsDone[5], jobsDone[6], jobsDone[7]
+	selfCheckDone := jobsDone[8]
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpServer := &http.Server{
@@ -327,6 +334,11 @@ func runServer() {
 	case <-restartReportsDone:
 	case <-waitCtx.Done():
 		log.Print("Vault restart report shutdown timed out")
+	}
+	select {
+	case <-selfCheckDone:
+	case <-waitCtx.Done():
+		log.Print("Vault self-check shutdown timed out")
 	}
 	select {
 	case <-sealingDone:

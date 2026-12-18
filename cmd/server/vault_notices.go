@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"time"
 
@@ -57,7 +56,7 @@ func runVaultCommand(ctx context.Context, args []string, in io.Reader, out io.Wr
 		if err != nil {
 			return err
 		}
-		drafts, err := draftNotices(ctx, cfg, fenced, witnessGetter(cfg.Vault.WitnessURL), time.Now, out)
+		drafts, err := draftNotices(ctx, cfg, fenced, vault.WitnessGetter(cfg.Vault.WitnessURL, cfg.Vault.WitnessPins, 10*time.Second), time.Now, out)
 		if err != nil {
 			return err
 		}
@@ -118,34 +117,7 @@ func runVaultCommand(ctx context.Context, args []string, in io.Reader, out io.Wr
 }
 
 // witnessLookup returns a log's current checkpoint, or vault.ErrMissing for an unknown log.
-type witnessLookup func(ctx context.Context, log string) (vault.Checkpoint, error)
-
-func witnessGetter(origin string) witnessLookup {
-	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return func(ctx context.Context, log string) (vault.Checkpoint, error) {
-		if origin == "" {
-			return vault.Checkpoint{}, errors.New("KYDRIVE_VAULT_WITNESS_URL is not configured")
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/v1/logs/"+log, nil)
-		if err != nil {
-			return vault.Checkpoint{}, err
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return vault.Checkpoint{}, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound {
-			return vault.Checkpoint{}, vault.ErrMissing
-		}
-		if resp.StatusCode != http.StatusOK {
-			return vault.Checkpoint{}, fmt.Errorf("witness answered %d", resp.StatusCode)
-		}
-		var cp vault.Checkpoint
-		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&cp)
-		return cp, err
-	}
-}
+type witnessLookup = drive.WitnessFetch
 
 // draftNotices drafts a notice for each fenced vault that lost something the feed witness
 // holds: later heads of its current epoch, or whole later epochs (a backup from before a

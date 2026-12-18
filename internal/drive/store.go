@@ -177,6 +177,12 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 	if err = s.seedStaffOrg(ctx); err != nil {
 		return nil, err
 	}
+	if t.Mode == TenancyMulti {
+		// A database a bulk restore superseded is never served again (restorefence.go).
+		if f, err := ReadRestoreFence(ctx, db); err == nil && f.Imported {
+			return nil, errors.New("drive: a bulk restore superseded this database; serve the restored one")
+		}
+	}
 	return s, nil
 }
 

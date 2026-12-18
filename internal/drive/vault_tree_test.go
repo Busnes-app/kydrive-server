@@ -196,8 +196,8 @@ func TestVaultFeedLinksOnSchema52Upgrade(t *testing.T) {
 	}
 }
 
-// TestVaultNoticesSchemaUpgrade: a database at schema 54 (one schema version before the
-// schema 55 notices) gains the notice and restart report tables, both removed with their vault.
+// TestVaultNoticesSchemaUpgrade: a database one schema version before the notices (schema 55)
+// gains the notice and restart report tables, both removed with their vault.
 func TestVaultNoticesSchemaUpgrade(t *testing.T) {
 	t.Parallel()
 	testdb.SQLiteOnly(t, "upgrades to the restore notice schema")
@@ -257,7 +257,9 @@ func TestPostgresVaultNoticesSchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range append(append([]string{}, dropSchema56Postgres...),
+	for _, q := range append(append([]string{}, dropSchema57Postgres...),
+		`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`,
+		`DROP INDEX drive_vaults_feed_fenced`,
 		`DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
 		`DROP INDEX drive_vault_feed_restarts`,
 		`DELETE FROM drive_schema WHERE version >= 55`) {

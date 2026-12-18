@@ -205,12 +205,15 @@ func TestPostgresLegacyVaultBrowserInvalidatedOnSchema50Upgrade(t *testing.T) {
 		// Schema 55 (restore notices) goes too.
 		`DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
 		`DROP INDEX IF EXISTS drive_vault_feed_restarts`, // dropping the epoch column above already removed it
+		// And the self-check's record (schema 56).
+		`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`,
+		`DROP INDEX IF EXISTS drive_vaults_feed_fenced`, // dropping feed_restored above already removed it
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	for _, stmt := range append(append([]string{}, dropSchema56Postgres...), `DELETE FROM drive_schema WHERE version >= 50`) {
+	for _, stmt := range append(append([]string{}, dropSchema57Postgres...), `DELETE FROM drive_schema WHERE version >= 50`) {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}

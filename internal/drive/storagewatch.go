@@ -117,6 +117,11 @@ func (s *Store) ReconcileWrites(ctx context.Context) error {
 	if s.storage == nil {
 		return nil
 	}
+	// A bulk restore's copies are recorded here while it holds the fence: hidden only if it
+	// lapses (restorefence.go).
+	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT key,org,at,hidden FROM drive_unresolved_writes ORDER BY at,key`)
 	if err != nil {
 		return err

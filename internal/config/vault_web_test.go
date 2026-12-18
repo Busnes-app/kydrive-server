@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -28,6 +29,7 @@ func vaultKeys(t *testing.T) {
 	}
 	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
 	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
+	config.HostedWitness(t)
 }
 
 // TestVaultWitnessURL: the web vault's witness is an HTTPS origin (loopback HTTP only in
@@ -56,6 +58,9 @@ func TestVaultWitnessURL(t *testing.T) {
 		t.Setenv("KY_SESSION_SECRET", strings.Repeat("s", 32))
 		t.Setenv("KY_SCIM_ENABLED", "false")
 		t.Setenv("KYDRIVE_VAULT_WITNESS_URL", c.raw)
+		if config.HostedBuild() && strings.HasPrefix(c.raw, "http://") {
+			c.want = "" // the hosted build pins its witness, and a pin needs https
+		}
 		cfg, err := config.LoadFromEnv()
 		switch {
 		case c.want == "" && err == nil:
@@ -65,6 +70,43 @@ func TestVaultWitnessURL(t *testing.T) {
 		case c.want != "" && (err != nil || cfg.Vault.WitnessURL != c.want):
 			t.Errorf("%s %q: got %v, %v; want %q", c.env, c.raw, cfg, err, c.want)
 		}
+	}
+}
+
+// TestVaultWitnessPins: KYDRIVE_VAULT_WITNESS_PINS lists base64 SHA-256 SPKI digests and needs
+// a witness URL.
+func TestVaultWitnessPins(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	t.Setenv("KY_SESSION_SECRET", strings.Repeat("s", 32))
+	t.Setenv("KY_SCIM_ENABLED", "false")
+	vaultKeys(t)
+	pin := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", pin(1))
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires KYDRIVE_VAULT_WITNESS_URL") {
+		t.Fatalf("pins without a witness URL: %v", err)
+	}
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
+	for _, raw := range []string{"nope", base64.StdEncoding.EncodeToString([]byte("short")), pin(1) + ",x"} {
+		t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", raw)
+		if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KYDRIVE_VAULT_WITNESS_PINS") {
+			t.Errorf("%q: %v", raw, err)
+		}
+	}
+	// Pins need https in every build: a loopback HTTP witness never runs the TLS pin check.
+	t.Setenv("KY_ENV", "development")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "http://localhost:18970")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", pin(1))
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "requires an https KYDRIVE_VAULT_WITNESS_URL") {
+		t.Fatalf("pins with a loopback HTTP witness: %v", err)
+	}
+	t.Setenv("KY_ENV", "production")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
+	t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", pin(1)+", "+pin(2))
+	cfg, err := config.LoadFromEnv()
+	if err != nil || len(cfg.Vault.WitnessPins) != 2 || cfg.Vault.WitnessPins[1][0] != 2 {
+		t.Fatalf("two pins: %v %v", cfg, err)
 	}
 }
 

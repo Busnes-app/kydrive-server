@@ -1,0 +1,242 @@
+package vaulttest
+
+import (
+	"errors"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+)
+
+// Answers to a seen-heads PUT.
+const (
+	PutAccepted = "ok"
+	// PutPreconditionFailed is 412: If-Match was not the log's head.
+	PutPreconditionFailed = "precondition_failed"
+	// PutNoAnswer: no response came; the entry may or may not have been appended.
+	PutNoAnswer = ""
+)
+
+// Transport is the client's request layer.
+type Transport interface {
+	// Membership is the vault's membership log and the witness's checkpoint of its head.
+	Membership() ([]vault.Record, vault.Checkpoint, error)
+	// Feed is the vault's feed.
+	Feed() ([]vault.FeedEntry, error)
+	// Checkpoint is the feed witness's checkpoint of a log; ok is false when it has none.
+	Checkpoint(log string) (cp vault.Checkpoint, ok bool, err error)
+	// Cancel asks KyDrive to cancel an intent; ok is false when no answer came.
+	Cancel(intentID string) (answer string, ok bool, err error)
+	// SeenHeads is KyIdentity's GET, all pages: from the pin's entry in the pin's log, or from
+	// the start of the newest log, through the head. available is false when KyIdentity does
+	// not answer; an answer with no logs is an account without a record.
+	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, available bool, err error)
+	// SeenCheckpoint is the seen-heads witness's fresh checkpoint of a log: known is false when
+	// it has no such log, available false when it does not answer.
+	SeenCheckpoint(log string) (cp vault.Checkpoint, known, available bool, err error)
+	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous):
+	// PutAccepted, PutPreconditionFailed or PutNoAnswer. KyIdentity forwards the receipt.
+	PutSeen(w vaultclient.SeenWrite) (answer string, err error)
+	// Notice is the restore notice KyDrive serves, or nil.
+	Notice() (*vault.RestoreNotice, error)
+}
+
+// ServedTransport plays the servers of one step: KyDrive and the feed witness answer from the
+// fixture; KyIdentity and the seen-heads witness start from it and take the device's appends.
+type ServedTransport struct {
+	Served Served
+	// Cancels lists the intent IDs a device asked to cancel.
+	Cancels []string
+	// Appended counts the device's entries KyIdentity appended.
+	Appended int
+
+	logs       []vaultclient.SeenLogLinks
+	ids        []string
+	witness    map[string]vault.Head
+	key        *hybridsig.PrivateKey
+	put, extra int
+}
+
+// NewServedTransport starts the servers of one step.
+func NewServedTransport(s Served) (*ServedTransport, error) {
+	t := &ServedTransport{Served: s}
+	if seen := s.Seen; seen != nil {
+		if len(seen.Logs) != len(seen.LogIDs) {
+			return nil, errors.New("vaulttest: every served log needs its ID")
+		}
+		for _, l := range seen.Logs {
+			t.logs = append(t.logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
+		}
+		t.ids = slices.Clone(seen.LogIDs)
+		t.witness = map[string]vault.Head{}
+		for _, h := range seen.Witness {
+			t.witness[h.Log] = h
+		}
+		var err error
+		if t.key, err = hybridsig.FromSeeds(seen.WitnessML, seen.WitnessEd); err != nil {
+			return nil, err
+		}
+	}
+	return t, nil
+}
+
+// continueFrom starts KyIdentity and the witness where prev left them (SeenServed.FromPrevious).
+func (s *ServedTransport) continueFrom(prev *ServedTransport) error {
+	seen := s.Served.Seen
+	if prev == nil || len(seen.Logs) != 0 || len(seen.LogIDs) != 0 || len(seen.Witness) != 0 {
+		return errors.New("vaulttest: a record from the previous step needs one and serves no logs of its own")
+	}
+	for _, l := range prev.logs {
+		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
+	}
+	s.ids = slices.Clone(prev.ids)
+	maps.Copy(s.witness, prev.witness)
+	return nil
+}
+
+func (s *ServedTransport) Membership() ([]vault.Record, vault.Checkpoint, error) {
+	return s.Served.Membership, s.Served.MembershipCheckpoint, nil
+}
+
+func (s *ServedTransport) Feed() ([]vault.FeedEntry, error) { return s.Served.Feed, nil }
+
+func (s *ServedTransport) Checkpoint(log string) (vault.Checkpoint, bool, error) {
+	cp, ok := s.Served.Checkpoints[log]
+	return cp, ok, nil
+}
+
+func (s *ServedTransport) Cancel(id string) (string, bool, error) {
+	s.Cancels = append(s.Cancels, id)
+	answer, ok := s.Served.Cancel[id]
+	return answer, ok, nil
+}
+
+func (s *ServedTransport) Notice() (*vault.RestoreNotice, error) { return s.Served.Notice, nil }
+
+func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, error) {
+	if s.Served.Seen == nil {
+		return nil, false, nil
+	}
+	if len(s.logs) == 0 {
+		return nil, true, nil
+	}
+	from, after := s.logs[len(s.logs)-1].Index, int64(1)
+	if pin != nil {
+		from, after = pin.Log, pin.Head.Sequence-1
+	}
+	var out []vaultclient.SeenLogLinks
+	for _, l := range s.logs {
+		if l.Index < from {
+			continue
+		}
+		var links []vaultclient.SeenLink
+		for _, link := range l.Links {
+			if l.Index != from || link.Link.Sequence > after {
+				links = append(links, link)
+			}
+		}
+		out = append(out, vaultclient.SeenLogLinks{Index: l.Index, Links: links})
+	}
+	return out, true, nil
+}
+
+func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
+	if s.Served.Seen == nil {
+		return vault.Checkpoint{}, false, false, nil
+	}
+	h, ok := s.witness[log]
+	if !ok {
+		return vault.Checkpoint{}, false, true, nil
+	}
+	cp, err := vault.SignCheckpoint(s.key, h, time.Now(), s.Served.Seen.RestoredMS)
+	return cp, true, true, err
+}
+
+// apply appends w at its log's exact head, or starts the next log; false is a 412.
+func (s *ServedTransport) apply(w vaultclient.SeenWrite) bool {
+	l := w.Link.Link
+	n := len(s.logs)
+	switch {
+	case (n == 0 && w.Log == 0 || n > 0 && w.Log == s.logs[n-1].Index+1) && l.Sequence == 2:
+		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: w.Log})
+		s.ids = append(s.ids, l.Previous)
+	case n > 0 && w.Log == s.logs[n-1].Index:
+		last := s.logs[n-1].Links[len(s.logs[n-1].Links)-1].Link
+		if l.Previous != last.Hash() || l.Sequence != last.Sequence+1 {
+			return false
+		}
+	default:
+		return false
+	}
+	i := len(s.logs) - 1
+	s.logs[i].Links = append(s.logs[i].Links, w.Link)
+	if !s.Served.Seen.Stalled {
+		id := s.ids[i]
+		s.witness[id] = vault.Head{Log: id, Sequence: l.Sequence, Hash: l.Hash()}
+	}
+	return true
+}
+
+func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
+	seen := s.Served.Seen
+	if seen == nil {
+		return PutNoAnswer, nil
+	}
+	outcome := PutOK
+	if s.put < len(seen.Put) {
+		outcome = seen.Put[s.put]
+	}
+	s.put++
+	switch outcome {
+	case PutDown:
+		return PutNoAnswer, nil
+	case PutConflict:
+		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra]) {
+			return "", errors.New("vaulttest: the scenario's concurrent entry does not chain")
+		}
+		s.extra++
+	}
+	if !s.apply(w) {
+		return PutPreconditionFailed, nil
+	}
+	s.Appended++
+	if outcome == PutLost {
+		return PutNoAnswer, nil
+	}
+	return PutAccepted, nil
+}
+
+// Recorded is the feed head the record's head entry holds for the vault, or nil, read as
+// KyIdentity holds it, with the account's keys.
+func (s *ServedTransport) Recorded(cfg Config) (*vault.Head, error) {
+	if len(s.logs) == 0 {
+		return nil, nil
+	}
+	id, err := cfg.Identity.Identity()
+	if err != nil {
+		return nil, err
+	}
+	last := s.logs[len(s.logs)-1]
+	logID := s.ids[len(s.ids)-1]
+	head := last.Links[len(last.Links)-1]
+	headAt := vault.Head{Log: logID, Sequence: head.Link.Sequence, Hash: head.Link.Hash()}
+	cp, err := vault.SignCheckpoint(s.key, headAt, time.Now(), 0)
+	if err != nil {
+		return nil, err
+	}
+	// Only the head entry: what it holds, whatever came before it.
+	rec, err := vaultclient.VerifySeen(vaultclient.SeenRead{Org: cfg.Org, User: cfg.User, Identities: []*vaultclient.Identity{id},
+		Pin: &vaultclient.SeenPin{Log: last.Index, Head: headAt}, Logs: []vaultclient.SeenLogLinks{{Index: last.Index, Links: []vaultclient.SeenLink{head}}},
+		Witness: s.key.Public(), Checkpoint: cp}, time.Now())
+	if err != nil {
+		return nil, nil // a head the account's keys do not verify holds nothing for it
+	}
+	slot, ok := rec.Slot(cfg.Invite.Vault)
+	if !ok {
+		return nil, nil
+	}
+	return &slot.Feed, nil
+}

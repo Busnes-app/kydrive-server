@@ -60,20 +60,32 @@ and the WebAssembly adapter.
   without one it signs the discard restart (`vault.NoNotice`). A restart verifies only from a
   manager at a verified membership head, with `From` equal to the computed head, within the
   epoch caps. `CheckRestartNotice` is a reader's check of a feed restart against its notice
-  (issued and bound; freshness was the acceptance check).
+  (issued and bound; freshness was the acceptance check). Restart refusals are the sentinels
+  `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`.
 - `cancelled.go` (§4.4 cancelled list): `SettleIntent` settles a stored `WriteIntent` (ID: 12
   hex digits of Unix-ms time, then 80 random bits) against a feed `CheckFeed` accepted and the
   cancel answer: the feed holding H publishes; `cancelled` or `expired` without H adds H and
   every entry record to the device's `Cancelled` list (kept with the pins for the vault's
   lifetime, never pruned); a full list (`MaxCancelled`, 256) keeps the intent
-  (`ErrTooManyCancelled`, reseed). `FeedCheck.Cancelled` makes `CheckFeed` refuse a feed holding
-  a listed head or any listed entry record at any position (`ErrFeedCancelledSaved`); a damaged
+  (`ErrTooManyCancelled`, reseed); a write already on the list settles as cancelled again, so its
+  intent stays until the record holds its evidence. `FeedCheck.Cancelled` makes `CheckFeed` refuse a feed holding
+  a listed head or any listed entry record at any position (`ErrFeedCancelledSaved`), and
+  `FeedCheck.Evidence` (the record's items for the vault) does the same for writes another device
+  of the account cancelled (`ErrFeedCancelledElsewhere`, which is an `ErrFeedCancelledSaved`); a damaged
   list closes the vault (`ErrCancelledDamaged`): `DecodeCancelled` takes the
   recorded count the device stores with the pins (`Cancelled.Recorded`), so a zero-byte, absent
   or shortened list after a cancellation is damaged; only a device that never cancelled may have
-  no list.
-- `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
-  (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
+  no list. A cancel answer for a write whose entries the settled feed already holds at another
+  position still records the write, and returns `ErrFeedCancelledSaved` with the tree
+  unconfirmed: store the list, delete the intent, show nothing. `DecodeIntent` reads an intent
+  stored under its own key (at most `MaxIntentBytes`, checked before parsing); anything else is
+  `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
+  a restart only covers (the acknowledgement check, §5.2).
+- `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding,
+  version 2 only (slots padded to 16/64/256/1024/4096 vaults, more refused; then the shared
+  cancellation evidence, `SeenEvidence` items sorted and unique, padded to 64/256/1024/4096 items
+  and always present, at most 256 per vault and 4096 per account, `ErrTooManyCancelled` past
+  either), signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
   recipient stanzas (a successor's second is the new key, any other entry's a discarded padding
   key), so the sealed size depends on the bucket alone. `NoContinuity` is a chain flag: the
@@ -83,9 +95,16 @@ and the WebAssembly adapter.
   decryption, signature, position, `CheckSeenFloors` against the entry before, rollover after
   exactly `SeenLogEntries` entries, successor and first entry naming each other's key, a head
   that is a normal entry, and a fresh seen-heads witness checkpoint naming exactly the head
-  (`ErrSeenBehind` when ahead). A gap is `ErrSeenRefused`. Keys come only from the device's own
-  identities. `StartSeen`, `SeenRecord.Append` (rollover included) and `Rotate` write entries;
-  `SeenRecord.Reduced` is §4.5. KyIdentity storage and the web flow are separate PRs.
+  (`ErrSeenBehind` when ahead). `CheckSeenFloors` also keeps every evidence item. A gap is
+  `ErrSeenRefused`. Keys come only from the device's own identities. `SeenRead.Launch` is the
+  launch read rule (no seen-heads witness, §4.2): it must come with no witness key or checkpoint
+  (and a witness key needs it unset), runs every check but the witness's on the answer the caller
+  fetched live in this open, and returns a record that is not `Witnessed`; the record pin is then
+  the only check on KyIdentity. `StartSeen`, `SeenRecord.Append` (rollover included; both add
+  evidence) and `Rotate` (carrying it) write entries; `SeenRecord.Evidence` and `HoldsEvidence`
+  read it; `SeenRecord.Reduced` is §4.5. `TestSeenSizesAgainstKyIdentityLimits` reports the
+  largest entry and a full log against KyIdentity's limits. KyIdentity storage and the web flow
+  are separate PRs.
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
   `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is
@@ -94,10 +113,37 @@ and the WebAssembly adapter.
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
   rotates the key as `vault.VerifyRecord` requires.
+- `vaulttest/` is the rollback-protection conformance suite (spec §8). `Generate` builds the
+  scenarios from this package's own signing API with checkpoints signed at that moment
+  (`vault.SignCheckpoint`). Each scenario is the device's stored `State`, what the servers serve
+  per step (`Served`) and exactly what the device must show, send and store (`Want`): `Check`
+  compares the result, KyIdentity's record after the step and the whole stored state, and a
+  refusal must leave storage unchanged. Returned restarts must verify as the served feed's next
+  entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
+  `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
+  outages) and the seen-heads witness, which it signs for with the fixture's test key.
+  `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the browser
+  key names: it stays closed whenever the record cannot be read fresh (no equal-pin exception,
+  and no intent is reconciled), publishes before display (§4.4), saves a cancelled write to its
+  list, publishes the evidence to the record and only then deletes the intent (evidence alone,
+  slots unchanged, when the feed already holds the write, on that open or a later one that
+  refuses the feed for it), records the head alone when the record cannot take the evidence
+  (`TooManyCancelled`, writes held), checks the feed again against every record it re-reads
+  while publishing a head (another device's entry may hold newer heads or evidence), re-anchors after a seen-heads witness
+  restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not
+  hold. An empty `Config.SeenWitnessKey` is the launch configuration (`SeenRead.Launch`). A
+  scenario may have a `Second` device of the same account; each `Step.Device` names who starts,
+  and `SeenServed.FromPrevious` carries KyIdentity's record from the last step that served one.
+  `Generate` adds a `launch/` copy of every scenario that opens or restores.
+  `forge.go` is a test-only record signer for entries the writer refuses (floor drops, early
+  rollovers); `TestForgeMatchesWriter` keeps its encoding in step. `cmd/vault-conformance`
+  exports the fixtures as JSON for clients outside Go; they expire with the checkpoints
+  (5 minutes) and hold throwaway private keys. Add a scenario for every new refusal or floor;
+  `TestSuiteCatchesMissingChecks` must fail a named scenario when a check is dropped.
 - Keep crypto portable between native Go and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 
 ## Verification
 
-- `go test -race -count=1 ./pkg/vaultclient`
-- CI runs the same tests through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.
+- `go test -race -count=1 ./pkg/vaultclient/... ./cmd/vault-conformance`
+- CI runs `./pkg/vaultclient/...` through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.

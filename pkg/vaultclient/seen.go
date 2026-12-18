@@ -21,7 +21,9 @@ import (
 // signing key, and a second witness checks the chain's head. An entry holds, per vault, the
 // newest membership and feed heads a device of the account accepted, so another device of the
 // account refuses an older feed even when KyDrive and the feed witness were rolled back
-// together. KyIdentity sees fixed-size ciphertexts only.
+// together. Entries also carry the account's shared cancellation evidence. KyIdentity sees
+// fixed-size ciphertexts only. Until the seen-heads witness ships (row 5), devices read the
+// record live under the launch read rule (SeenRead.Launch).
 
 const (
 	seenDomain = "kydrive-seen-heads-v1"
@@ -31,10 +33,20 @@ const (
 	SeenPageEntries = 64
 	// MaxSeenVaults bounds an entry's slots; an account with more vaults is refused.
 	MaxSeenVaults = 4096
+	// MaxSeenEvidence bounds an entry's cancellation evidence items, and MaxSeenVaultEvidence
+	// one vault's: a cancellation past either is not recorded (ErrTooManyCancelled).
+	MaxSeenEvidence      = 4096
+	MaxSeenVaultEvidence = 256
+	// seenVersion is the encoding's version: 2 adds the evidence section.
+	seenVersion = 2
 )
 
-// seenBuckets are the padded slot counts: an entry's size depends on its bucket alone.
-var seenBuckets = []int{16, 64, 256, 1024, MaxSeenVaults}
+// seenBuckets are the padded slot counts and seenEvidenceBuckets the padded evidence counts: an
+// entry's size depends on its two buckets alone. The evidence section is always present.
+var (
+	seenBuckets         = []int{16, 64, 256, 1024, MaxSeenVaults}
+	seenEvidenceBuckets = []int{64, 256, 1024, MaxSeenEvidence}
+)
 
 // SeenKind is an entry's role in its log.
 type SeenKind uint8
@@ -56,6 +68,72 @@ var (
 	// served. Read the record again (another device may have written) up to twice, then refuse.
 	ErrSeenBehind = errors.New("Your other devices recorded a newer state of this workspace after it was read")
 )
+
+// SeenEvidenceKind is what a cancellation evidence item names.
+type SeenEvidenceKind uint8
+
+const (
+	// EvidenceHead is a cancelled write's head: its feed link hash.
+	EvidenceHead SeenEvidenceKind = 1
+	// EvidenceRecord is an entry a cancelled write carried: its FeedEntry.Record.
+	EvidenceRecord SeenEvidenceKind = 2
+)
+
+// SeenEvidence is one item of shared cancellation evidence (§4.4): a head or entry record a
+// device of the account cancelled. Every device refuses a feed holding it, at any position.
+type SeenEvidence struct {
+	Vault  string           `json:"vault"`
+	Kind   SeenEvidenceKind `json:"kind"`
+	Digest string           `json:"digest"`
+}
+
+func compareEvidence(a, b SeenEvidence) int {
+	if c := compareStrings(a.Vault, b.Vault); c != 0 {
+		return c
+	}
+	if a.Kind != b.Kind {
+		return int(a.Kind) - int(b.Kind)
+	}
+	return compareStrings(a.Digest, b.Digest)
+}
+
+// CancelledEvidence is the evidence of one cancelled write: its head and every entry record.
+func CancelledEvidence(vaultID string, w CancelledWrite) []SeenEvidence {
+	out := []SeenEvidence{{Vault: vaultID, Kind: EvidenceHead, Digest: w.Head.Hash}}
+	for _, r := range w.Records {
+		out = append(out, SeenEvidence{Vault: vaultID, Kind: EvidenceRecord, Digest: r})
+	}
+	return out
+}
+
+// mergeEvidence is a and b, sorted and unique, or ErrTooManyCancelled past a cap.
+func mergeEvidence(a, b []SeenEvidence) ([]SeenEvidence, error) {
+	out := slices.Concat(a, b)
+	slices.SortFunc(out, compareEvidence)
+	out = slices.Compact(out)
+	if !evidenceWithinCaps(out) {
+		return nil, ErrTooManyCancelled
+	}
+	return out, nil
+}
+
+func evidenceWithinCaps(items []SeenEvidence) bool {
+	if len(items) > MaxSeenEvidence {
+		return false
+	}
+	run := 0
+	for i := range items {
+		if i > 0 && items[i-1].Vault == items[i].Vault {
+			run++
+		} else {
+			run = 1
+		}
+		if run > MaxSeenVaultEvidence {
+			return false
+		}
+	}
+	return true
+}
 
 // SeenSlot is one vault's floors in an entry.
 type SeenSlot struct {
@@ -87,6 +165,9 @@ type SeenEntry struct {
 	// Key names the new key on a successor entry, and the old key on the first entry after one.
 	Key   *MemberKey
 	Slots []SeenSlot
+	// Evidence is the account's shared cancellation evidence, sorted and unique. Every entry
+	// keeps every item of the one before it.
+	Evidence []SeenEvidence
 }
 
 // Fixed-width layout, big-endian.
@@ -97,12 +178,13 @@ const (
 	seenSlotBytes      = 16 + 2*seenHeadBytes + 8 + 32 // vault, membership head, feed head, epoch, via
 	seenHeaderBytes    = 4 + 1 + 1 + 1 + 16 + 1 + seenUserBytes + 16 + 8 + 8 + 32 + 8 + 32 +
 		hybridsig.PublicKeyBytes + 2 + seenRecipientBytes + 2 + 2
+	seenEvidenceBytes = 16 + 1 + 32 // vault, kind, digest
 )
 
 var seenMagic = []byte("KYSH")
 
-func seenBucket(n int) int {
-	for _, b := range seenBuckets {
+func bucketOf(buckets []int, n int) int {
+	for _, b := range buckets {
 		if n <= b {
 			return b
 		}
@@ -110,9 +192,12 @@ func seenBucket(n int) int {
 	return 0
 }
 
-// SeenEntrySize is the plaintext size (encoding and signature) of an entry in a bucket.
-func SeenEntrySize(bucket int) int {
-	return seenHeaderBytes + bucket*seenSlotBytes + hybridsig.SignatureBytes
+func seenBucket(n int) int { return bucketOf(seenBuckets, n) }
+
+// SeenEntrySize is the plaintext size (encoding and signature) of an entry with a slot bucket
+// and an evidence bucket.
+func SeenEntrySize(slots, evidence int) int {
+	return seenHeaderBytes + slots*seenSlotBytes + 2 + 2 + evidence*seenEvidenceBytes + hybridsig.SignatureBytes
 }
 
 func digestBytes(s string, optional bool) ([]byte, bool) {
@@ -156,19 +241,19 @@ var errSeenEncoding = errors.New("invalid seen-heads entry")
 
 // encode is the entry's fixed-width encoding: what is signed.
 func (e SeenEntry) encode() ([]byte, error) {
-	bucket := seenBucket(len(e.Slots))
+	bucket, evidence := seenBucket(len(e.Slots)), bucketOf(seenEvidenceBuckets, len(e.Evidence))
 	org, okOrg := idBytes(e.Org)
 	device, okDevice := idBytes(e.Device)
 	previous, okPrevious := digestBytes(e.Previous, false)
 	cites, okCites := digestBytes(e.Cites, true)
-	if bucket == 0 || !okOrg || !okDevice || !okPrevious || !okCites || !vault.ValidUserID(e.User) ||
+	if bucket == 0 || evidence == 0 || !evidenceWithinCaps(e.Evidence) || !okOrg || !okDevice || !okPrevious || !okCites || !vault.ValidUserID(e.User) ||
 		e.Kind > SeenSuccessor || e.Log < 0 || e.Sequence < 2 || e.SeenRestoredMS < 0 ||
 		!slices.IsSortedFunc(e.Slots, func(a, b SeenSlot) int { return compareStrings(a.Vault, b.Vault) }) {
 		return nil, errSeenEncoding
 	}
-	w := bytes.NewBuffer(make([]byte, 0, seenHeaderBytes+bucket*seenSlotBytes))
+	w := bytes.NewBuffer(make([]byte, 0, SeenEntrySize(bucket, evidence)))
 	w.Write(seenMagic)
-	w.WriteByte(1)
+	w.WriteByte(seenVersion)
 	w.WriteByte(byte(e.Kind))
 	w.WriteByte(boolByte(e.NoContinuity))
 	w.Write(org)
@@ -209,6 +294,19 @@ func (e SeenEntry) encode() ([]byte, error) {
 		w.Write(via)
 	}
 	w.Write(make([]byte, (bucket-len(e.Slots))*seenSlotBytes))
+	w.Write(binary.BigEndian.AppendUint16(nil, uint16(evidence)))
+	w.Write(binary.BigEndian.AppendUint16(nil, uint16(len(e.Evidence))))
+	for i, v := range e.Evidence {
+		id, okID := idBytes(v.Vault)
+		digest, okDigest := digestBytes(v.Digest, false)
+		if !okID || !okDigest || v.Kind != EvidenceHead && v.Kind != EvidenceRecord || i > 0 && compareEvidence(e.Evidence[i-1], v) >= 0 {
+			return nil, errSeenEncoding
+		}
+		w.Write(id)
+		w.WriteByte(byte(v.Kind))
+		w.Write(digest)
+	}
+	w.Write(make([]byte, (evidence-len(e.Evidence))*seenEvidenceBytes))
 	return w.Bytes(), nil
 }
 
@@ -286,7 +384,7 @@ func (r *seenReader) head() vault.Head {
 func decodeSeen(data []byte) (SeenEntry, error) {
 	r := &seenReader{data: data, ok: true}
 	var e SeenEntry
-	if !bytes.Equal(r.take(4), seenMagic) || r.take(1)[0] != 1 {
+	if !bytes.Equal(r.take(4), seenMagic) || r.take(1)[0] != seenVersion {
 		return SeenEntry{}, errSeenEncoding
 	}
 	e.Kind = SeenKind(r.take(1)[0])
@@ -314,6 +412,14 @@ func decodeSeen(data []byte) (SeenEntry, error) {
 		e.Slots = append(e.Slots, s)
 	}
 	r.zeros((bucket - count) * seenSlotBytes)
+	evidence, items := r.u16(), r.u16()
+	if evidence == 0 || bucketOf(seenEvidenceBuckets, items) != evidence {
+		return SeenEntry{}, errSeenEncoding
+	}
+	for range items {
+		e.Evidence = append(e.Evidence, SeenEvidence{Vault: r.id(), Kind: SeenEvidenceKind(r.take(1)[0]), Digest: r.digest(false)})
+	}
+	r.zeros((evidence - items) * seenEvidenceBytes)
 	if !r.ok || len(r.data) != 0 {
 		return SeenEntry{}, errSeenEncoding
 	}
@@ -403,7 +509,7 @@ func openSeen(l SeenLink, ids []*Identity, signer *hybridsig.PublicKey) (SeenEnt
 	var plain []byte
 	r, err := age.Decrypt(bytes.NewReader(l.Sealed), identities...)
 	if err == nil {
-		limit := int64(SeenEntrySize(MaxSeenVaults))
+		limit := int64(SeenEntrySize(MaxSeenVaults, MaxSeenEvidence))
 		plain, err = io.ReadAll(io.LimitReader(r, limit+1))
 		if int64(len(plain)) > limit {
 			err = errSeenEncoding
@@ -425,10 +531,16 @@ func openSeen(l SeenLink, ids []*Identity, signer *hybridsig.PublicKey) (SeenEnt
 
 // CheckSeenFloors is the floor rule between an entry and the one before it: every vault slot
 // is kept, with the same heads or later ones; a feed floor whose log changed moved to a later
-// epoch through a restart it names in Via; and the witness restore stamp never goes back.
+// epoch through a restart it names in Via; every evidence item is kept; and the witness restore
+// stamp never goes back.
 func CheckSeenFloors(prev, next SeenEntry) error {
 	if next.SeenRestoredMS < prev.SeenRestoredMS {
 		return ErrSeenRefused
+	}
+	for _, v := range prev.Evidence {
+		if _, ok := slices.BinarySearchFunc(next.Evidence, v, compareEvidence); !ok {
+			return ErrSeenRefused
+		}
 	}
 	slots := make(map[string]SeenSlot, len(next.Slots))
 	for _, s := range next.Slots {
@@ -480,6 +592,10 @@ type SeenRead struct {
 	// its fresh checkpoint of the head's log.
 	Witness    *hybridsig.PublicKey
 	Checkpoint vault.Checkpoint
+	// Launch is the launch read rule (§4.2): no seen-heads witness is configured, so Witness and
+	// Checkpoint must be unset, and the caller asserts that Logs is the answer this open fetched
+	// from KyIdentity's authenticated GET, never a cached copy. Every other check still runs.
+	Launch bool
 }
 
 // SeenRecord is a verified record head.
@@ -493,6 +609,9 @@ type SeenRecord struct {
 	// NoContinuity is the head entry's chain flag (SeenEntry.NoContinuity).
 	NoContinuity      bool
 	WitnessRestoredMS int64
+	// Witnessed: a seen-heads witness checkpoint named the head. False under the launch read
+	// rule, where the head's freshness rests on this open's live read alone.
+	Witnessed bool
 }
 
 // Pin is what the device stores after a verified read or its own append.
@@ -507,6 +626,27 @@ func (r SeenRecord) Slot(vaultID string) (SeenSlot, bool) {
 		return SeenSlot{}, false
 	}
 	return r.Entry.Slots[i], true
+}
+
+// Evidence is the head entry's cancellation evidence for a vault (FeedCheck.Evidence).
+func (r SeenRecord) Evidence(vaultID string) []SeenEvidence {
+	var out []SeenEvidence
+	for _, v := range r.Entry.Evidence {
+		if v.Vault == vaultID {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// HoldsEvidence reports whether the head entry holds every item.
+func (r SeenRecord) HoldsEvidence(items []SeenEvidence) bool {
+	for _, v := range items {
+		if _, ok := slices.BinarySearchFunc(r.Entry.Evidence, v, compareEvidence); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Reduced reports reduced assurance (§4.5) for a device with no local floor for the vault: the
@@ -531,9 +671,11 @@ func newSeenKey(k MemberKey) (seenKey, bool) {
 // start) to the head is checked for its digest, chain, signature, decryption, position and the
 // floor rule against the one before it; logs follow each other only through a rollover or a
 // successor whose next log cites it; and the seen-heads witness's fresh checkpoint names
-// exactly the head. Anything missing, including a gap left by compaction, is refused.
+// exactly the head. Anything missing, including a gap left by compaction, is refused. With
+// Launch, the witness step alone is not run, and the record is not Witnessed.
 func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
-	if len(in.Logs) == 0 || len(in.Identities) == 0 || in.Witness == nil {
+	if len(in.Logs) == 0 || len(in.Identities) == 0 || in.Launch != (in.Witness == nil) ||
+		in.Launch && in.Checkpoint.Signature != nil {
 		return SeenRecord{}, ErrSeenRefused
 	}
 	for i, l := range in.Logs {
@@ -604,6 +746,12 @@ func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
 	if prev.Kind != SeenNormal {
 		return SeenRecord{}, ErrSeenRefused
 	}
+	last := len(in.Logs) - 1
+	rec := SeenRecord{Org: in.Org, User: in.User, Log: in.Logs[last].Index, Head: head, Entry: *prev, Key: keys[last].key,
+		NoContinuity: prev.NoContinuity}
+	if in.Launch {
+		return rec, nil
+	}
 	cp := in.Checkpoint
 	if cp.Head.Log == head.Log && cp.Head.Sequence > head.Sequence && vault.VerifyCheckpoint(in.Witness, cp, cp.Head, now) == nil {
 		return SeenRecord{}, ErrSeenBehind
@@ -611,9 +759,8 @@ func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
 	if vault.VerifyCheckpoint(in.Witness, cp, head, now) != nil {
 		return SeenRecord{}, ErrSeenRefused
 	}
-	last := len(in.Logs) - 1
-	return SeenRecord{Org: in.Org, User: in.User, Log: in.Logs[last].Index, Head: head, Entry: *prev, Key: keys[last].key,
-		NoContinuity: prev.NoContinuity, WitnessRestoredMS: cp.RestoredMS}, nil
+	rec.WitnessRestoredMS, rec.Witnessed = cp.RestoredMS, true
+	return rec, nil
 }
 
 // seenKeys finds each log's signing key, last log first: the last log's must be one of the
@@ -723,24 +870,33 @@ func sortSlots(slots []SeenSlot) []SeenSlot {
 }
 
 // StartSeen is the first entry of a new log 0: the account's first record, or, with
-// noContinuity, a recovery that lost the old key.
-func StartSeen(id *Identity, org, user, device string, slots []SeenSlot, restoredMS int64, noContinuity bool) (SeenWrite, error) {
+// noContinuity, a recovery that lost the old key. evidence is cancellation evidence to record.
+func StartSeen(id *Identity, org, user, device string, slots []SeenSlot, evidence []SeenEvidence, restoredMS int64, noContinuity bool) (SeenWrite, error) {
+	items, err := mergeEvidence(nil, evidence)
+	if err != nil {
+		return SeenWrite{}, err
+	}
 	log := SeenLog(org, user, id.PublicKey().Fingerprint(), 0)
 	e := SeenEntry{Org: org, User: user, Device: device, Kind: SeenNormal, NoContinuity: noContinuity, Log: 0, Sequence: 2,
-		Previous: log, SeenRestoredMS: restoredMS, Slots: sortSlots(slots)}
+		Previous: log, SeenRestoredMS: restoredMS, Slots: sortSlots(slots), Evidence: items}
 	l, err := sealSeen(id, e)
 	return SeenWrite{Log: 0, Link: l}, err
 }
 
-// Append returns the entries that move the record head to slots, written by device after it
-// verified restoredMS from the seen-heads witness: one entry, or a rollover and the next log's
-// first entry when the log is full. Slots must pass the floor rule against the head.
-func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, restoredMS int64) ([]SeenWrite, error) {
+// Append returns the entries that move the record head to slots and add evidence to the head's
+// items, written by device after it verified restoredMS from the seen-heads witness (0 at
+// launch): one entry, or a rollover and the next log's first entry when the log is full. Slots
+// must pass the floor rule against the head; evidence past a cap is ErrTooManyCancelled.
+func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, evidence []SeenEvidence, restoredMS int64) ([]SeenWrite, error) {
 	if id.PublicKey().Fingerprint() != r.Key.Fingerprint() {
 		return nil, errors.New("Append with the key the record is signed with")
 	}
+	items, err := mergeEvidence(r.Entry.Evidence, evidence)
+	if err != nil {
+		return nil, err
+	}
 	next := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, NoContinuity: r.Entry.NoContinuity, Log: r.Log, Sequence: r.Head.Sequence + 1,
-		Previous: r.Head.Hash, SeenRestoredMS: max(restoredMS, r.Entry.SeenRestoredMS), Slots: sortSlots(slots)}
+		Previous: r.Head.Hash, SeenRestoredMS: max(restoredMS, r.Entry.SeenRestoredMS), Slots: sortSlots(slots), Evidence: items}
 	if CheckSeenFloors(r.Entry, next) != nil {
 		return nil, errors.New("These heads are older than the record's")
 	}
@@ -755,7 +911,7 @@ func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, restor
 	}
 	first := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, NoContinuity: next.NoContinuity, Log: r.Log + 1, Sequence: 2,
 		Previous: SeenLog(r.Org, r.User, r.Key.Fingerprint(), r.Log+1), SeenRestoredMS: next.SeenRestoredMS,
-		Cites: rollover.Link.Hash(), Slots: next.Slots}
+		Cites: rollover.Link.Hash(), Slots: next.Slots, Evidence: next.Evidence}
 	l, err := sealSeen(id, first)
 	return []SeenWrite{{r.Log, rollover}, {r.Log + 1, l}}, err
 }
@@ -768,7 +924,7 @@ func (r SeenRecord) Rotate(old, replacement *Identity, device string) ([]SeenWri
 		return nil, errors.New("Rotate from the key the record is signed with")
 	}
 	successor := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenSuccessor, NoContinuity: r.Entry.NoContinuity, Log: r.Log, Sequence: r.Head.Sequence + 1,
-		Previous: r.Head.Hash, SeenRestoredMS: r.Entry.SeenRestoredMS, Key: &newKey, Slots: r.Entry.Slots}
+		Previous: r.Head.Hash, SeenRestoredMS: r.Entry.SeenRestoredMS, Key: &newKey, Slots: r.Entry.Slots, Evidence: r.Entry.Evidence}
 	if successor.Sequence-1 > SeenLogEntries+1 {
 		return nil, errors.New("Append to the record before rotating its key")
 	}
@@ -778,7 +934,7 @@ func (r SeenRecord) Rotate(old, replacement *Identity, device string) ([]SeenWri
 	}
 	first := SeenEntry{Org: r.Org, User: r.User, Device: device, Kind: SeenNormal, NoContinuity: r.Entry.NoContinuity, Log: r.Log + 1, Sequence: 2,
 		Previous: SeenLog(r.Org, r.User, newKey.Fingerprint(), r.Log+1), SeenRestoredMS: r.Entry.SeenRestoredMS,
-		Cites: s.Link.Hash(), Key: &oldKey, Slots: r.Entry.Slots}
+		Cites: s.Link.Hash(), Key: &oldKey, Slots: r.Entry.Slots, Evidence: r.Entry.Evidence}
 	l, err := sealSeen(replacement, first)
 	return []SeenWrite{{r.Log, s}, {r.Log + 1, l}}, err
 }

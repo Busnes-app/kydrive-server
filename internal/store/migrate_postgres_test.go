@@ -165,6 +165,8 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','0123456789abcdef0123456789abcdef','owner','cancelled',1)`,
 		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms,expires_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','r1','d1',1,'{}',1,2)`,
 		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,epoch,link,notice,time_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture',1,'l1','n1',1)`,
+		`INSERT INTO drive_vault_window_probes(org_id,vault_id,probed_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture',1)`,
+		`INSERT INTO drive_vault_selfcheck(id,status,checked_ms,duration_ms,completed_ms,divergent,restore_marked,check_errors) VALUES(1,'ok',2,3,2,0,0,1)`,
 		`INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES('completion','','org',1,1,0)`,
 		`INSERT INTO drive_vault_usage(org_id,items,bytes) VALUES('` + drive.DefaultOrg + `',3,300)`,
 		`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES('` + w.ID + `','` + drive.DefaultOrg + `','vault-fixture')`,

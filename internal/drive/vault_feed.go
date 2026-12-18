@@ -136,7 +136,7 @@ func decodeFeedEntry(kind, body string) (vault.FeedEntry, error) {
 	return e, err
 }
 
-// vaultFeedHead is the feed log's head and epoch, cached on drive_vaults (schema 56):
+// vaultFeedHead is the feed log's head and epoch, cached on drive_vaults (schema 57):
 // empty feed_head_hash means epoch 0's genesis anchor.
 func vaultFeedHead(ctx context.Context, q queryer, org, id string) (vault.Head, int64, string, error) {
 	var log, headHash string

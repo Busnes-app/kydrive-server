@@ -11,6 +11,16 @@ func HostedBase(t *testing.T) {
 	}
 }
 
+// HostedWitness sets, in the hosted build, the pinned witness a multi-tenant install with vault
+// keys requires. Call it after the vault keys.
+func HostedWitness(t *testing.T) {
+	t.Helper()
+	if hostedBuild {
+		t.Setenv("KYDRIVE_VAULT_WITNESS_URL", "https://witness.example.test")
+		t.Setenv("KYDRIVE_VAULT_WITNESS_PINS", "6jKUUBdA90EVAg/UJzfluNw+IUNP/rz2UxWl68eRGEY=")
+	}
+}
+
 // SingleTenantOnly skips, in the hosted build, a test of what only a single-tenant install
 // has; that build refuses single mode before anything else (TestHostedBuildMode).
 func SingleTenantOnly(t *testing.T) {

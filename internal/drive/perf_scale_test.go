@@ -141,17 +141,17 @@ func TestOrgUsageParityAcrossAllSevenTables(t *testing.T) {
 
 func TestOrgUsageUpgradeBackfillFromSchema55AndIndexes(t *testing.T) {
 	t.Parallel()
-	testdb.SQLiteOnly(t, "tests SQLite schema 55 -> 56 upgrade")
+	testdb.SQLiteOnly(t, "tests SQLite schema 56 -> 57 upgrade")
 	ctx := t.Context()
 	db := testdb.Open(t, testdb.Config(t))
 	// Bootstrap main schema first via store/drive at schema 55.
 	st, _, _ := fixture(t)
 	st.Close()
 
-	// Create a fresh SQLite DB at schema 55 directly.
+	// Create a fresh SQLite DB at schema 56 directly.
 	cfg := testdb.Config(t)
 	db = testdb.Open(t, cfg)
-	// Seed minimal users/groups tables that drive expects, then open at schema 55.
+	// Seed minimal users/groups tables that drive expects, then open at schema 56.
 	if _, err := db.ExecContext(ctx, `
 CREATE TABLE users(id TEXT PRIMARY KEY,username TEXT NOT NULL,email TEXT NOT NULL,display_name TEXT NOT NULL DEFAULT '',password_hash TEXT NOT NULL DEFAULT '',role TEXT NOT NULL DEFAULT 'user',status TEXT NOT NULL DEFAULT 'active',sso_provider TEXT NOT NULL DEFAULT 'local',sso_subject TEXT NOT NULL DEFAULT '',recovery_codes_hash TEXT NOT NULL DEFAULT '[]',created_at DATETIME DEFAULT CURRENT_TIMESTAMP,updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE groups(id TEXT PRIMARY KEY,display_name TEXT NOT NULL,external_id TEXT NOT NULL DEFAULT '');
@@ -166,7 +166,7 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 `); err != nil {
 		t.Fatal(err)
 	}
-	d55, err := drive.OpenAt(ctx, db, testdb.Key, 55)
+	d55, err := drive.OpenAt(ctx, db, testdb.Key, 56)
 	if err != nil {
 		t.Fatalf("OpenAt 55: %v", err)
 	}
@@ -178,8 +178,8 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 	if _, err := d55.Publish(ctx, "u1", drive.File{Workspace: ws, Name: "pre-upgrade.bin"}, blob(t, root, strings.Repeat("z", 777)), 0); err != nil {
 		t.Fatal(err)
 	}
-	// Seed a vault with a feed row at schema 55 to verify schema 56 backfills cached feed heads.
-	vID, vLog := uuid.NewString(), vault.Digest([]byte("pre56-log"))
+	// Seed a vault with a feed row at schema 56 to verify schema 57 backfills cached feed heads.
+	vID, vLog := uuid.NewString(), vault.Digest([]byte("pre57-log"))
 	opBody := `{"action":"create","kind":"file","sequence":1,"nonce":"n1"}`
 	var preOp vault.Deletion
 	_ = json.Unmarshal([]byte(opBody), &preOp)
@@ -192,9 +192,9 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 		drive.DefaultOrg, vID, opBody, wantEpoch, wantLink.Sequence, wantLink.Previous); err != nil {
 		t.Fatal(err)
 	}
-	// Now upgrade to latest (schema 56).
+	// Now upgrade to latest (schema 57).
 	if _, err := drive.New(ctx, db, testdb.Key); err != nil {
-		t.Fatalf("upgrade to 56: %v", err)
+		t.Fatalf("upgrade to 57: %v", err)
 	}
 	var bytes int64
 	if err := db.QueryRowContext(ctx, `SELECT bytes FROM drive_org_usage WHERE org_id=?`, drive.DefaultOrg).Scan(&bytes); err != nil {
@@ -211,7 +211,7 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 	if gotEpoch != wantEpoch || gotLinkSeq != wantLink.Sequence || gotHash != wantLink.Hash() {
 		t.Fatalf("backfilled feed head = (%d,%d,%s), want (%d,%d,%s)", gotEpoch, gotLinkSeq, gotHash, wantEpoch, wantLink.Sequence, wantLink.Hash())
 	}
-	// Verify all 5 new schema 56 indexes exist.
+	// Verify all 5 new schema 57 indexes exist.
 	for _, want := range []string{
 		"drive_vault_feed_epoch_link",
 		"drive_public_links_blob",
@@ -221,7 +221,7 @@ INSERT INTO users(id,username,email) VALUES('u1','u1','u1@example.com');
 	} {
 		var n int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, want).Scan(&n); err != nil || n != 1 {
-			t.Fatalf("index %s missing after schema 56 upgrade (n=%d, err=%v)", want, n, err)
+			t.Fatalf("index %s missing after schema 57 upgrade (n=%d, err=%v)", want, n, err)
 		}
 	}
 }
@@ -672,10 +672,10 @@ func TestVaultFeedHeadCachedParity(t *testing.T) {
 	}
 }
 
-func TestPostgresSchema56BackfillsBucketsAndFeedHead(t *testing.T) {
+func TestPostgresSchema57BackfillsBucketsAndFeedHead(t *testing.T) {
 	t.Parallel()
 	if !testdb.Postgres() {
-		t.Skip("PostgreSQL schema 55 -> 56 backfill test")
+		t.Skip("PostgreSQL schema 56 -> 57 backfill test")
 	}
 	ctx := context.Background()
 	cfg := testdb.Config(t)
@@ -687,13 +687,13 @@ func TestPostgresSchema56BackfillsBucketsAndFeedHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range append(append([]string{}, dropSchema56Postgres...), `DELETE FROM drive_schema WHERE version >= 56`) {
+	for _, q := range append(append([]string{}, dropSchema57Postgres...), `DELETE FROM drive_schema WHERE version >= 57`) {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	// Seed pre-schema-56 workspace file + vault feed row.
-	vID, vLog := uuid.NewString(), vault.Digest([]byte("pg-pre56-log"))
+	// Seed pre-schema-57 workspace file + vault feed row.
+	vID, vLog := uuid.NewString(), vault.Digest([]byte("pg-pre57-log"))
 	opBody := `{"action":"create","kind":"file","sequence":1,"nonce":"pg-n1"}`
 	var preOp vault.Deletion
 	_ = json.Unmarshal([]byte(opBody), &preOp)
@@ -712,7 +712,7 @@ func TestPostgresSchema56BackfillsBucketsAndFeedHead(t *testing.T) {
 	}
 	up, err := store.Open(ctx, cfg, testdb.Key)
 	if err != nil {
-		t.Fatalf("upgrade 55->56: %v", err)
+		t.Fatalf("upgrade 56->57: %v", err)
 	}
 	defer up.Close()
 

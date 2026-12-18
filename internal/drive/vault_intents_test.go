@@ -98,7 +98,9 @@ func TestPostgresVaultIntentsOnSchema54Upgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range append(append([]string{}, dropSchema56Postgres...),
+	for _, q := range append(append([]string{}, dropSchema57Postgres...),
+		`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`,
+		`DROP INDEX drive_vaults_feed_fenced`,
 		`DROP TABLE drive_vault_restart_reports, drive_vault_notices`,
 		`DROP INDEX drive_vault_feed_restarts`,
 		`DROP TABLE drive_vault_intents`,

@@ -8,10 +8,10 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
-// orgUsageVersion is the drive schema version (56) that adds sharded incremental org byte
+// orgUsageVersion is the drive schema version (57) that adds sharded incremental org byte
 // accounting (drive_org_usage_buckets + drive_org_usage view), cached vault feed heads on
 // drive_vaults, and missing hot-path indexes.
-const orgUsageVersion = 56
+const orgUsageVersion = 57
 
 // usageBucket returns a deterministic SQL expression mapping a row key (file_id, vault_id,
 // upload id, room, blob, etc.) to a bucket in [0, 63] identically on SQLite and PostgreSQL.
@@ -136,7 +136,7 @@ CREATE INDEX IF NOT EXISTS drive_vault_editor_blobs_pending ON drive_vault_edito
 	return b.String()
 }
 
-// fillOrgUsage backfills drive_org_usage_buckets from existing rows during the schema 56 upgrade.
+// fillOrgUsage backfills drive_org_usage_buckets from existing rows during the schema 57 upgrade.
 func fillOrgUsage(ctx context.Context, tx *sql.Tx, d dialect) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_org_usage_buckets(org_id,bucket,bytes)
 SELECT org_id,bucket,SUM(bytes) FROM (
@@ -152,7 +152,7 @@ SELECT org_id,bucket,SUM(bytes) FROM (
 }
 
 // fillVaultFeedHeads backfills cached feed_epoch, feed_link_seq, and feed_head_hash on
-// drive_vaults from each vault's latest drive_vault_feed row during the schema 56 upgrade.
+// drive_vaults from each vault's latest drive_vault_feed row during the schema 57 upgrade.
 func fillVaultFeedHeads(ctx context.Context, tx *sql.Tx) error {
 	type row struct {
 		org, id             string

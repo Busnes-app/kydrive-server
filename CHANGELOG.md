@@ -4,6 +4,47 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback protection, launch configuration and shared cancellation evidence** (rollback
+  protection spec, 18 Dec revision, row 2b): seen-heads entries move to encoding version 2 with
+  a padded cancellation-evidence section (version 1 entries are refused). `SeenRecord.Append`
+  and `StartSeen` take evidence to add, `Rotate` and rollovers carry it, `CheckSeenFloors` keeps
+  it, and `FeedCheck.Evidence` makes `CheckFeed` refuse a feed holding a head or entry another
+  device of the account cancelled (`ErrFeedCancelledElsewhere`). `SeenEntrySize` takes the
+  slot and evidence buckets. `SeenRead.Launch` verifies the record without a seen-heads witness;
+  `SeenRecord.Witnessed` says which. The conformance suite runs every scenario without the
+  witness too, keeps the vault closed whenever the record cannot be read (no equal-pin
+  exception), and gains a second device, evidence publishing before an intent is deleted, and
+  a joint KyDrive and feed-witness rollback during a record outage. Fixtures are version 3.
+
+- **Vault rollback-protection conformance suite** (rollback protection spec §8):
+  `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a
+  stale, forked, gapped or floor-dropping seen-heads record, rollover, publish before display
+  (lost PUT responses, 412s, outages, a stalled witness), per-device acknowledgements, restore
+  notices with signed restarts, epoch caps, the write-intent lifecycle and the cancelled list.
+  Clients plug in their storage and request layer; `pkg/vaultclient` passes through an
+  in-memory adapter. `cmd/vault-conformance` exports the fixtures as JSON.
+  `SettleIntent` now refuses a feed that already holds a write it is recording as cancelled
+  (`ErrFeedCancelledSaved`). `pkg/vaultclient` adds `Tree.Holds`, `DecodeIntent` (bounded by
+  `MaxIntentBytes`), `WriteIntent.Encode` and the sentinel errors
+  `ErrIntentDamaged`, `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`
+  (same messages as before); `internal/vault` exports `SignCheckpoint`.
+- **Vault divergence self-check** (rollback protection spec §6.2): drive schema 56. A job every
+  10 minutes compares each vault's feed with the feed witness, using public data only (no member
+  keys). A witness head past KyDrive's or forked from it, a past epoch's checkpoint the witness
+  lost, or a witness that knows any epoch in the restart cap's window after KyDrive's counts as
+  divergent. E+1 is probed every sweep. The whole window (to E+64) is granted to up to 512 vaults
+  a sweep, fenced vaults first, oldest probe first, so every fenced vault's window is probed
+  within a bounded number of sweeps; a sweep that missed a fenced vault's window or had any check
+  error is `incomplete`. Each sweep has an 8-minute deadline and 5-second witness requests. Only the four
+  approved series are kept (divergent, restore marked, check errors, completion time), in
+  `drive_vault_selfcheck`, which the fleet monitor reads through the scrape role in
+  `docs/fleet-monitor/kydrive-vault-selfcheck.sql`; only a complete sweep moves the completion
+  time. The log carries the same four values with the sweep's duration, and count-free
+  `[VAULT] ALERT self-check:` lines. Without `KYDRIVE_VAULT_WITNESS_URL` each pass records
+  `not_checked` and alerts. New `KYDRIVE_VAULT_WITNESS_PINS` pins the witness TLS key for the
+  server's own witness reads, which now require TLS 1.3; **the hosted build with vault keys
+  refuses to start without it and an https witness URL, whatever `KY_ENV` says**. Pins need an
+  https witness URL in every build.
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
@@ -33,6 +74,8 @@ Interface and behaviour changes, newest first.
   `expired`. Outcomes are kept 30 days (plus a margin) from the intent's time, past any write's 24-hour window. Drive schema 54 adds
   `drive_vault_intents`. Writes without the header are unchanged; the web client adopts it
   separately (rollback spec `2026-12-17-vault-rollback-protection-design.md`, §4.4).
+- **A restored cell serves no customer org until it has replayed KyIdentity's erasure and org feeds to their head**, however long they are (`restore_replay`, set by the restore's cursor reset). Routine polls of a live cell are unchanged: one read per feed, freshness renewed each poll.
+- **Hosted builds run `bulk-restore` only with `KYDRIVE_HOSTED_BULK_RESTORE=on`** (off by default).
 - **Hosted org purge completes under the hosted bucket policy (#303).**
   - The hosted app key may not delete object versions. An org purge now hides the org's objects with delete markers, and the bucket's 35-day lifecycle erases them.
   - A storage failure no longer holds back the purge: the org's rows and key still go, and later passes retry the objects.
@@ -45,6 +88,10 @@ Interface and behaviour changes, newest first.
   - A member erasure also removes and confirms the member's upload staging before it is dated.
   - Every S3 publish is recorded before it is sent and cleared once confirmed; a database error refuses or fails it. Failed, timed-out or interrupted publishes stay recorded, are hidden before any date in their org and rechecked; an object that reappears withdraws the dates it affects and raises an alert (log, `kydrive_storage_reappeared`, platform event).
   - `erasure-status` adds `storage_erasure_due_basis: "conditional_lifecycle_estimate"` beside every date.
+  - `bulk-restore` needs the cell's live PostgreSQL primary (`KY_RESTORE_LEDGER_DSN`; a standby or another cell's database is refused). It applies its erasures and org deletions to the opened capsule before writing anything, and again whenever they change during the restore. It holds an erasure fence on the live cell from before its first ledger read through the import (`migrate-postgres` needs the same `KY_RESTORE_LEDGER_DSN`): the live cell records no member erasure meanwhile, leaving it for the restored cell, blocks an org deleted meanwhile at once (deferring only its purge), and once superseded serves no org and refuses to start, and a lapsed lease aborts the restore and hides its copies. It journals every S3 write until the repoint that references it commits (recording the blob done in the same transaction), hides any unreferenced copy before it succeeds, and repoints exactly the rows it read, under a write lock.
+  - `bulk-restore` no longer removes delete markers or writes a name the drive uses. It seals each pinned version again under a fresh name and repoints the opened database, skipping and reporting a blob whose references changed. It uses no conditional write.
+  - The restore drill now reads one pinned blob back whole. It still writes nothing.
+  - The deposit's versioning check now probes with one object, because the hosted key may not read the bucket's versioning setting.
   - Schema 53 adds `storage_erasure_due` to `drive_orgs` and `drive_erasures`, `purged_at` to `drive_orgs`, `erased_at` to `drive_erasures`, and the tables `drive_erasure_blobs`, `drive_erasure_staging` and `drive_unresolved_writes`.
 - **Vendor ky-ui 0.21.2 (`9e9bb972`):** the app rail's shared app marks add Vault and Billing.
 - **Vault files and versions can no longer be rolled back silently.** The vault feed (tree

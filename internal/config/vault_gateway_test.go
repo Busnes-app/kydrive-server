@@ -35,6 +35,7 @@ func TestVaultGatewayKey(t *testing.T) {
 	}
 	t.Setenv("KYDRIVE_VAULT_PUBLISHER_KEY_FILE", file)
 	t.Setenv("KYDRIVE_VAULT_WITNESS_KEY", base64.StdEncoding.EncodeToString(witness.Public().Bytes()))
+	config.HostedWitness(t)
 	cfg, err := config.LoadFromEnv()
 	if err != nil || !bytes.Equal(cfg.Vault.Gateway, public) {
 		t.Fatalf("gateway key not loaded: %v", err)

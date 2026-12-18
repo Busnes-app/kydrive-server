@@ -23,7 +23,7 @@ var (
 		"drive_vault_recovery": "drive_vault_user_keys",
 		"drive_vault_uploads":  "drive_vaults", "drive_vault_upload_segments": "drive_vault_uploads",
 		"drive_vault_file_states": "drive_vaults", "drive_vault_version_purges": "drive_vaults", "drive_vault_nonces": "drive_vaults", "drive_vault_feed": "drive_vaults", "drive_vault_intents": "drive_vaults",
-		"drive_vault_notices": "drive_vaults", "drive_vault_restart_reports": "drive_vaults",
+		"drive_vault_notices": "drive_vaults", "drive_vault_restart_reports": "drive_vaults", "drive_vault_window_probes": "drive_vaults",
 		"drive_vault_usage": "drive_orgs", "drive_vault_rates": "drive_vaults", "drive_workspace_vaults": "drive_vaults",
 		"sessions": "users", "group_members": "groups", "mfa_challenges": "users",
 		"drive_personal_workspaces": "drive_workspaces", "drive_grants": "drive_workspaces",
@@ -41,6 +41,7 @@ var (
 		"drive_schema", "drive_key", "drive_name_scrub", "drive_blob_retire", "drive_blob_kyb1",
 		"drive_orgs", "drive_erasures", "drive_erasure_blobs", "drive_erasure_staging", "drive_unresolved_writes", "drive_cells", "drive_vault_retired_rooms",
 		"drive_completions", "drive_suite_foreign_orgs", // admission and routing state: org IDs, no content
+		"drive_vault_selfcheck", // the divergence self-check's last sweep: cell-wide totals only
 	}
 	// MultiTenantTables exist on a multi-tenant database only (orgKeysDDL), each reaching an
 	// org through its foreign key to the table named: the org data keys (D14).

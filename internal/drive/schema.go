@@ -167,7 +167,9 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultIntentSchema,
 	// Operator restore notices and the restart reports (vault_notice.go); drive schema 55.
 	vaultNoticeSchema,
-	// Incremental org byte accounting and hot-path indexes (org_usage_schema.go); drive schema 56.
+	// The divergence self-check's last sweep (vault_selfcheck.go); drive schema 56.
+	vaultSelfCheckSchema,
+	// Incremental org byte accounting and hot-path indexes (org_usage_schema.go); drive schema 57.
 	orgUsageSchema(sqlite),
 }
 

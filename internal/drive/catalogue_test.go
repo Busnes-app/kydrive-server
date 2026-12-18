@@ -191,9 +191,9 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema56Postgres reverts PostgreSQL schema 56 objects so older-schema upgrade tests
-// can reopen and replay through schema 56 cleanly.
-var dropSchema56Postgres = []string{
+// dropSchema57Postgres reverts PostgreSQL schema 57 objects so older-schema upgrade tests
+// can reopen and replay through schema 57 cleanly.
+var dropSchema57Postgres = []string{
 	`DROP VIEW IF EXISTS drive_org_usage`,
 	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
 	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
@@ -271,6 +271,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_file_states`,
 		`DROP TABLE drive_vault_version_purges`,
 		`DROP TABLE drive_vault_nonces`,
+		`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`,
+		`DROP INDEX drive_vaults_feed_fenced`,
 		`DROP TABLE drive_vault_intents`,
 		`DROP TABLE drive_vault_notices, drive_vault_restart_reports`,
 		`DROP TABLE drive_vault_feed`,

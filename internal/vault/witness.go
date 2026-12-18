@@ -438,10 +438,7 @@ func (w *Witness) sign(head Head, at time.Time, restored int64) (Checkpoint, err
 	if w.onSign != nil {
 		w.onSign(head)
 	}
-	cp := Checkpoint{Head: head, IssuedMS: at.UnixMilli(), RestoredMS: restored}
-	var err error
-	cp.Signature, err = w.key.Sign(checkpointDomain, cp.message())
-	return cp, err
+	return SignCheckpoint(w.key, head, at, restored)
 }
 
 func (w *Witness) markerSyncedLocked() bool {
