@@ -111,7 +111,8 @@ export const TOO_MANY = 'This workspace has too many cancelled changes, so it is
 export const CANCELLED_DAMAGED = 'This device\'s record of cancelled changes for this workspace is damaged, so the workspace stays closed here. Open it on another of your devices, or ask a manager to move its files to a new workspace. Keep this browser\'s data and tell your administrator.';
 // NO_RECORD_CONFIG: the server's /api/vault/config names no identity_origin (no KySignOn), so
 // no device can check a workspace against the account's other devices (rollback spec §4.4).
-export const NO_RECORD_CONFIG = 'Encrypted workspaces can\'t open on this server: it has no KyIdentity sign-in configured (identity_origin is missing from /api/vault/config), so workspaces can\'t be checked against your other devices. Tell your administrator to configure KySignOn.';
+// It names no product, so it reads the same in every brand build.
+export const NO_RECORD_CONFIG = 'Encrypted workspaces can\'t open on this server: single sign-on is not configured (identity_origin is missing from /api/vault/config), so workspaces can\'t be checked against your other devices. Tell your administrator to set up single sign-on (KY_KYSIGNON_ISSUER).';
 
 // The device's refusals, by outcome code (pkg/vaultclient/vaulttest).
 const UNRECORDED = 'Can\'t record this workspace for your other devices right now. Try again shortly.';

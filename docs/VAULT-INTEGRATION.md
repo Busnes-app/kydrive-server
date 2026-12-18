@@ -35,7 +35,7 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   15 minutes after sign-in until the user signs in again. Without KySignOn, `GET /api/vault/config`
   has no `identity_origin`, and the web client treats that as a configuration error: no
   encrypted workspace opens, even one this browser opened before, and every user sees "Encrypted
-  workspaces can't open on this server: it has no KyIdentity sign-in configured". A local
+  workspaces can't open on this server: single sign-on is not configured". A local
   sign-in on a KySignOn deployment has no KyIdentity token, so the record is unavailable and the
   web vault stays closed for that user.
 - Every write KyDrive refuses is cancelled and kept as cancellation evidence. A workspace holds up to 4096
