@@ -229,9 +229,11 @@ gone.
   More than 5,632 items per account, or 4096 per vault, is refused (§4.4). The ciphertext size
   is then a function of the two buckets alone, because the signature has a fixed size.
 
-  The largest entry (256 slots, 5632 items) is 338,167 bytes sealed and 450,892 as base64;
-  with its receipt (the signature as base64, 4,520 bytes), as KyIdentity #473 counts it, it is
-  455,412 bytes stored. That is under KyIdentity's 2 MiB sealed-entry limit, which is unchanged.
+  The largest entry (256 slots, 5632 items) is 338,167 bytes sealed and 450,892 as base64, as
+  KyIdentity stores it; that is under KyIdentity's 2 MiB sealed-entry limit, which is
+  unchanged. Its receipt (the signature as base64) adds 4,520 bytes, so KyIdentity #473's
+  measure (base64 plus receipt) counts 455,412 bytes against the quota. Today `stored_bytes`
+  counts the 450,892 alone, so 455,412 is the upper bound.
   A full log is 512 entries, its rollover and the next log's first entry (514). A device pinned
   in the older log keeps both logs retained, so the caps are sized for two full logs:
   2 × 514 × 455,412 = 468,163,536 bytes, 87% of the per-account quota of 536,870,912 bytes
