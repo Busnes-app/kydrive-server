@@ -902,9 +902,10 @@ func TestVerifySeenLaunch(t *testing.T) {
 // and evidence buckets, fits KyIdentity's sealed-entry limit, and two full logs at that size, what
 // one device pinned in the older log keeps retained, fit its per-account quota
 // (docs/SEEN-HEADS.md in KyIdentity-server: 2 MiB per sealed entry as base64, 512 MiB retained
-// per account, 1,024 entries per log). Each entry is counted as KyIdentity stores it, base64 text,
-// with the receipt signature it keeps beside it (KyIdentity #473's byte measure, §8.1; today's
-// quota counts the sealed text alone, so this is the larger figure).
+// per account, 1,024 entries per log). Each entry is counted as KyIdentity #473 counts it against
+// the quota (§8.1): the sealed entry as base64 text plus the receipt signature, as base64, kept
+// beside it. Today's stored_bytes counts the base64 sealed entry alone, so this is the larger
+// figure.
 func TestSeenSizesAgainstKyIdentityLimits(t *testing.T) {
 	const entryLimit, accountQuota = 2 << 20, 512 << 20
 	id := must(GenerateIdentity())
@@ -919,26 +920,29 @@ func TestSeenSizesAgainstKyIdentityLimits(t *testing.T) {
 	}
 	w := must(StartSeen(id, uuid.NewString(), "usr_a", uuid.NewString(), 0, slots, evidence, 0, false))
 	sealed := len(w.Link.Sealed)
-	receipt := (hybridsig.SignatureBytes + 2) / 3 * 4
-	stored := (sealed+2)/3*4 + receipt // the sealed entry and its receipt, as base64 text
+	base64 := (sealed + 2) / 3 * 4                    // the sealed entry as KyIdentity stores it
+	receipt := (hybridsig.SignatureBytes + 2) / 3 * 4 // the receipt signature, as base64
+	counted := base64 + receipt                       // what #473 counts against the quota
 	plain := SeenEntrySize(MaxSeenVaults, MaxSeenEvidence)
 	// A full log is 512 entries and its rollover, and the next log's first entry is written
 	// with them. A device pinned in the older log keeps it retained while the next log fills,
 	// so the worst case is two full logs.
-	full := (SeenLogEntries + 2) * stored
-	t.Logf("largest entry (%d slots, %d items): plaintext %d, sealed %d, stored as base64 with its %d-byte receipt %d (entry limit %d)",
-		MaxSeenVaults, MaxSeenEvidence, plain, sealed, receipt, stored, entryLimit)
-	t.Logf("a full log and the next log's first entry: %d bytes stored; two full logs: %d, %.1f%% of the quota %d (fits %d entries)",
-		full, 2*full, float64(2*full)*100/accountQuota, accountQuota, accountQuota/stored)
-	if base64 := (sealed + 2) / 3 * 4; base64 > entryLimit {
+	full := (SeenLogEntries + 2) * counted
+	t.Logf("largest entry (%d slots, %d items): plaintext %d, sealed %d, base64 %d, receipt %d, counted %d (entry limit %d)",
+		MaxSeenVaults, MaxSeenEvidence, plain, sealed, base64, receipt, counted, entryLimit)
+	t.Logf("a full log and the next log's first entry: %d bytes counted; two full logs: %d, %.1f%% of the quota %d (fits %d entries)",
+		full, 2*full, float64(2*full)*100/accountQuota, accountQuota, accountQuota/counted)
+	if base64 > entryLimit {
 		t.Errorf("the largest entry, %d bytes as base64, is over KyIdentity's %d", base64, entryLimit)
 	}
 	if 2*full > accountQuota {
 		t.Errorf("two full logs at the largest buckets, %d bytes, are over KyIdentity's per-account quota %d", 2*full, accountQuota)
 	}
-	// The PR's and the spec's arithmetic: 514 entries of 455,412 bytes per log.
-	if stored != 455412 || 2*full != 468163536 {
-		t.Errorf("the size model changed: %d bytes per entry, %d for two full logs; update docs/VAULT-INTEGRATION.md and the spec", stored, 2*full)
+	// The figures seen.go, docs/VAULT-INTEGRATION.md and the spec state: 338,167 sealed, 450,892
+	// as base64, a 4,520-byte receipt, 455,412 counted, and 2 × 514 × 455,412 = 468,163,536.
+	if sealed != 338167 || base64 != 450892 || receipt != 4520 || counted != 455412 || 2*full != 468163536 {
+		t.Errorf("the size model changed: %d sealed, %d as base64, %d receipt, %d counted per entry, %d for two full logs; update seen.go, docs/VAULT-INTEGRATION.md and the spec",
+			sealed, base64, receipt, counted, 2*full)
 	}
 	if small := len(must(StartSeen(id, uuid.NewString(), "usr_a", uuid.NewString(), 0, slots[:1], nil, 0, false)).Link.Sealed); small >= sealed {
 		t.Errorf("the smallest bucket %d is not below the largest %d", small, sealed)

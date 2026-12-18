@@ -44,9 +44,12 @@ const (
 	// frees none (docs/VAULT-INTEGRATION.md, "Record caps").
 	//
 	// The caps are the owner's option C (18 Dec), kept until KyIdentity's per-account retention
-	// quota rises past 512 MiB (KyIdentity #473): the largest entry, 256 slots and 5632 items, is
-	// 455,412 bytes as stored base64, so two full logs, which one device pinned in the older log
-	// keeps retained, are 468,163,536 bytes, 87% of 536,870,912 (TestSeenSizesAgainstKyIdentityLimits).
+	// quota rises past 512 MiB (KyIdentity #473). The largest entry, 256 slots and 5632 items, is
+	// 338,167 bytes sealed and 450,892 as base64; its receipt adds 4,520 (the signature as
+	// base64), so KyIdentity counts 455,412 against the quota (#473's measure, base64 plus
+	// receipt; today's stored_bytes counts the 450,892 alone, so 455,412 is the upper bound). Two
+	// full logs, which one device pinned in the older log keeps retained, are 2 × 514 × 455,412 =
+	// 468,163,536 bytes, 87% of 536,870,912 (TestSeenSizesAgainstKyIdentityLimits).
 	MaxSeenEvidence      = 5632
 	MaxSeenVaultEvidence = 4096
 	// seenVersion is the encoding's version: 2 adds the evidence section.
