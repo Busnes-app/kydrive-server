@@ -189,6 +189,28 @@ describe('seen-heads record', () => {
     expect(JSON.parse(await r.put(write))).toEqual({ answer: '' });
   });
 
+  it('claims the cancellation reserve only when asked, signing its tier, and reads a refused claim as no answer', async () => {
+    let status = 400;
+    serve((_url, init) => {
+      if (init.method !== 'PUT') return json(page(0, [1], false, 1));
+      return status === 400 ? json({ error: 'invalid_request' }, 400) : status === 409 ? json({ error: 'seen_heads_full', scope: 'account' }, 409)
+        : json({ receipt: { log: 'seen-0', link: link(2), signature: 'rs' }, head: { log_index: 0, log: 'seen-0', sequence: 2, hash: 'h2' } });
+    });
+    const r = record(), write = (reserve?: string) => JSON.stringify({ log: 0, link: { link: link(2), sealed: 's2' }, ...(reserve && { reserve }) });
+    await r.heads('null');
+    // A KyIdentity without the reserve refuses the field: nothing was appended.
+    expect(JSON.parse(await r.put(write('evidence')))).toEqual({ answer: '' });
+    status = 409;
+    expect(JSON.parse(await r.put(write('evidence')))).toEqual({ answer: 'full' });
+    status = 200;
+    expect(JSON.parse(await r.put(write('hold')))).toEqual({ answer: 'ok' });
+    await r.put(write('bogus'));
+    const bodies = sent.filter(s => s.init.method === 'PUT').map(s => JSON.parse(new TextDecoder().decode(s.init.body!)) as Record<string, unknown>);
+    expect(bodies.map(b => b.reserve)).toEqual(['evidence', 'evidence', 'hold', undefined]);
+    const ops = calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields);
+    expect(ops).toEqual([['0', '2', 'p1', 'r2', 'evidence'], ['0', '2', 'p1', 'r2', 'evidence'], ['0', '2', 'p1', 'r2', 'hold'], ['0', '2', 'p1', 'r2']]);
+  });
+
   it('reports a pin under the device ID with its counter', async () => {
     serve(() => json({}));
     await record().reportPin('0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', 5, { log: 2, head: { log: 'seen-2', sequence: 9, hash: 'h9' } });

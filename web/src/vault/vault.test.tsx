@@ -470,6 +470,8 @@ describe('vault client', () => {
     await s.loadTree();
     expect(s.assurance()).toMatchObject({ held: true, warning: TOO_MANY });
     expect(TOO_MANY).toContain('a manager must move its files to a new workspace');
+    expect(TOO_MANY).toContain('works only once per account');
+    expect(VAULT_HELD).toContain('only once per account');
     fake.outcomes.push({ code: 'too_many_cancelled', shown, held: true });
     await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault)).rejects.toThrow(TOO_MANY);
     expect(fake.requests.some(r => /\/items\//.test(r.url))).toBe(false);

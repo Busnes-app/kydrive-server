@@ -377,7 +377,11 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
 - **4096 items in one workspace.** The workspace is read-only (`too_many_cancelled`): its files
   list and download, every open still checks the feed and a fresh record, and writes are refused.
   The intent, the list and the evidence are kept. The recovery is a reseed: a manager moves the
-  files to a new workspace, which starts with no items of its own.
+  files to a new workspace, which starts with no items of its own. **It works once per account.**
+  The old workspace's 4096 items stay in the account's 5,632 for its lifetime, so every workspace
+  of the account, the reseeded one included, then shares the other 1,536 items: about 768 refused
+  writes. A second workspace can never reach its own cap, and past the account's cap there is no
+  recovery at launch (below). The read-only messages say so (`RESEED_ONCE`).
 - **The hold.** A cancellation the record cannot take (either cap, or this device's full list)
   is never replaced by the head alone, since another device, with neither the intent nor the
   evidence, would then accept the cancelled write if it landed later. The device records the
@@ -402,8 +406,33 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
   stale device pinned in an older log keeps that log retained until it moves its pin or is
   unlinked (by itself, or after 90 days idle), so more than two logs can be retained. The device
   stores the cancelled list and keeps the intent before the append, so nothing is lost
-  (`record_full`). If the record already holds the head, the files show read-only and writes are
-  refused; otherwise the workspace stays closed. Either way every open reads the record again,
+  (`record_full`).
+- **A full record and a cancellation.** Holding the vault on the cancelling device alone is not
+  enough: once space is freed, another device that never saw the cancellation would accept the
+  cancelled write if it reached the feed first. So a cancellation KyIdentity refuses for space is
+  recorded from KyIdentity's **cancellation reserve**, a fixed allowance past the account's
+  limit (and past the org and instance budgets) for appends that only record a cancellation.
+  The device claims it in two tiers, the record key signing the claim:
+  1. `evidence` (4 MiB past the limit, nine entries at the largest buckets): the evidence alone,
+     every slot unchanged, or the vault's hold past a cap.
+  2. `hold` (a further 2 × (2 MiB + 8 KiB), kept for this one entry): when the first tier does
+     not fit, one entry that holds every vault of the account. Other vaults keep their recorded
+     heads; the cancelling vault is held at the head this open verified, as an ordinary publish
+     would record it, so its files still show read-only.
+     After it no cancellation needs space, since every vault's hold refuses its cancelled
+     writes, so the tier always takes it. Every workspace of the account is then read-only on
+     every device (`vault_held`) until a reseed or the record reset, as for any hold.
+
+  The conformance suite checks both tiers with two devices, freeing the space before the second
+  device is served the cancelled write (`full/reserve-records-the-evidence-two-devices`,
+  `full/past-the-evidence-reserve-every-vault-is-held`). **Until KyIdentity has the reserve**, it
+  refuses the claim (`400`): nothing is recorded, and the cancelling device stays held as below
+  (`full/without-the-reserve-the-cancelling-device-stays-held`). Other devices then show nothing
+  the record does not hold while it stays full: they cannot record a feed holding the cancelled
+  write, so they do not show it. If space is freed before the cancelling device opens again,
+  they would accept it. That window closes when KyIdentity ships the reserve.
+- **While the record stays full.** If the record already holds the head, the files show
+  read-only and writes are refused; otherwise the workspace stays closed. Either way every open reads the record again,
   and once space is freed (an unused device removed, another device's pin moved on, the idle
   unlink, or a larger quota) the next open publishes what was held. A fresh device shows only
   heads the record already holds while it is full. The message is KyIdentity #473's §8.6: "This
