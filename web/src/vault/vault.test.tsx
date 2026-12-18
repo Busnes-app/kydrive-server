@@ -257,7 +257,7 @@ describe('vault client', () => {
     await s.loadTree();
     const run = fake.runs.at(-1)!;
     expect(run.action).toBe('rollbackOpen');
-    expect(run.input).toMatchObject({ Acknowledge: false, Config: { invite: { vault }, witness_key: config.witness_key, seen_witness_key: '' } });
+    expect(run.input).toMatchObject({ Acknowledge: [], Config: { invite: { vault }, witness_key: config.witness_key, seen_witness_key: '' } });
     // One random device ID, kept for this browser.
     const device = (run.input.Config as { device: string }).device;
     expect(device).toBe(localStorage.getItem('kydrive-vault-device:u1'));
@@ -426,18 +426,41 @@ describe('vault client', () => {
     });
   }
 
-  it('asks before opening past a restart that covers what this device saw, then opens on the user\'s choice', async () => {
+  it('asks before opening past a restart that covers what this device saw, and acknowledges only that restart', async () => {
     const { s, vault } = await readyVault();
     const restart = { from: { log: `feed-${vault}`, sequence: 3 }, lost: { log: `feed-${vault}`, sequence: 5 }, epoch: 1, signer: 'u2', notice: 'r1' };
-    fake.outcomes.push({ code: 'ack_required', ack: 'h', acknowledge: restart });
+    fake.outcomes.push({ code: 'ack_required', ack: 'h1', acknowledge: restart });
     const err = await s.loadTree().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AckRequired);
+    expect((err as AckRequired).ack).toBe('h1');
     expect((err as Error).message).toBe('u2 accepted the loss of changes made to this workspace, sequences 4 to 5 (restored from a backup).');
     expect(() => s.list('')).toThrow();
-    await s.acknowledge();
-    expect(fake.runs.at(-1)!.input.Acknowledge).toBe(true);
+    // The server serves another restart after the prompt: the device asks again for it.
+    fake.outcomes.push({ code: 'ack_required', ack: 'h2', acknowledge: { ...restart, lost: { log: `feed-${vault}`, sequence: 9 } } });
+    const again = await s.acknowledge('h1').catch((e: unknown) => e);
+    expect(fake.runs.at(-1)!.input.Acknowledge).toEqual(['h1']);
+    expect(again).toBeInstanceOf(AckRequired);
+    expect((again as AckRequired).ack).toBe('h2');
+    expect((again as Error).message).toContain('sequences 4 to 9');
+    await s.acknowledge('h2');
+    expect(fake.runs.at(-1)!.input.Acknowledge).toEqual(['h1', 'h2']); // both choices, this open only
     await s.loadTree();
-    expect(fake.runs.at(-1)!.input.Acknowledge).toBe(false); // for that restart only
+    expect(fake.runs.at(-1)!.input.Acknowledge).toEqual([]);
+  });
+
+  it('opens a manager\'s own restart without asking only when the device names that same restart', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.feed.get(vault)!.pop();
+    await expect(s.loadTree()).rejects.toBeInstanceOf(FeedRolledBack);
+    const offer = await s.discardOffer();
+    await s.acceptRestart(offer);
+    expect(fake.runs.at(-1)).toMatchObject({ action: 'rollbackOpen', input: { Acknowledge: ['restart-1'] } });
+    expect(s.list('')).toEqual([]);
+    // A restart other than the one posted asks.
+    const other = await s.discardOffer();
+    fake.swapRestart = r => ({ ...r, signer: 'someone-else' }); // the server keeps another restart than the one posted
+    await expect(s.acceptRestart(other)).rejects.toBeInstanceOf(AckRequired);
   });
 
   it('shows what the device answered with the files: not recorded, held, reduced, too many cancelled', async () => {
@@ -472,7 +495,7 @@ describe('vault client', () => {
     expect(fake.runs.filter(r => r.action === 'rollbackRestore')).toHaveLength(2);
     await s.acceptRestart(offer);
     expect(fake.restarts.at(-1)).toMatchObject({ restart: offer.restart, feed_checkpoint: offer.checkpoint });
-    expect(fake.runs.at(-1)).toMatchObject({ action: 'rollbackOpen', input: { Acknowledge: true } });
+    expect(fake.runs.at(-1)).toMatchObject({ action: 'rollbackOpen', input: { Acknowledge: ['restart-1'] } });
   });
 
   it('gives a manager a discard restart without a notice, and nobody else', async () => {
@@ -840,7 +863,7 @@ describe('EncryptedDrive', () => {
     expect(screen.getByText(/u2 accepted the loss of changes made to this workspace, sequences 4 to 5 \(no restore was announced\)/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Open the restored copy' }));
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'This workspace was restored' })).toBeNull());
-    expect(fake.runs.some(r => r.input.Acknowledge === true)).toBe(true);
+    expect(fake.runs.at(-1)!.input.Acknowledge).toEqual(['h']);
   });
 
   it('marks files not yet recorded for the other devices', async () => {

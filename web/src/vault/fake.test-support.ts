@@ -20,7 +20,7 @@ type Rec = { vault: string; sequence: number; signer: string; change?: string; s
 type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
 // A feed entry is a tree statement or a manager's restart into a later epoch.
 // intent is the write's intent ID, which the fake server keeps with the entry it committed.
-type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number }; intent?: string };
+type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
 type Head = { log: string; sequence: number };
 export const feedLog = (vault: string, epoch: number) => epoch === 0 ? 'feed-' + vault : `feed-${vault}-${epoch}`;
 type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
@@ -125,6 +125,8 @@ export class FakeVault {
   cancels: string[] = [];
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
+  // swapRestart is the restart the server keeps for one posted (a dishonest server's swap).
+  swapRestart = <T,>(r: T): T => r;
 
   // device stands in for cmd/vault-browser's rollbackOpen and rollbackRestore (the real one,
   // vaulttest.Reference, runs the conformance suite): it reads through the page's transport,
@@ -160,9 +162,9 @@ export class FakeVault {
     }
     if (!cp || cp.head.sequence > at) return { code: 'behind' };
     if (pin && pin.log === log && pin.sequence > at) return { code: 'rolled_back' };
-    if (pin && pin.log !== log && input.Acknowledge !== true) {
-      return { code: 'ack_required', ack: 'h', acknowledge: { from: pin, lost: pin, epoch: this.epoch, signer: 'u2' } };
-    }
+    // As the device: a restart past this browser's floor opens only with its own hash acknowledged.
+    const restart = entries.filter(e => e.restart).at(-1)?.restart, ack = 'restart-' + this.epoch;
+    if (pin && pin.log !== log && !(input.Acknowledge as string[]).includes(ack)) return { code: 'ack_required', ack, acknowledge: restart };
     localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
     this.confirmed = true;
     return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded };
@@ -356,7 +358,7 @@ export class FakeVault {
         if (this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
         const body = text() as { restart: { epoch: number } }, list = this.feed.get(vault) ?? [];
         this.restarts.push(body);
-        this.feed.set(vault, [...list, { seq: list.length + 1, restart: body.restart }]);
+        this.feed.set(vault, [...list, { seq: list.length + 1, restart: this.swapRestart(body.restart) }]);
         this.feedFenced.delete(vault);
         return json(null, 204);
       }

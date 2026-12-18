@@ -36,7 +36,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   promise-returning methods, awaited from a goroutine). The account, org and keys come from the
   linked account and unlocked identity, never from the page. An open that shows a head installs
   its session and confirmed tree as the open vault; anything else leaves an unconfirmed tree.
-  One call at a time; `closeVault`, `lock`, `unlock` and `treeReset` make a running one's result
+  `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a
+  yes for whatever restart is served. One call at a time; `closeVault`, `lock`, `unlock` and `treeReset` make a running one's result
   void. `intentCreate` makes a write intent on the shown head (refused while one is stored) and
   returns its storage key, stored form and `KyDrive-Vault-Intent` header; the page saves it
   before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"syscall/js"
 	"testing"
 	"time"
@@ -129,7 +130,7 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 }
 
 // async calls kyDriveVaultAsync as the page does and waits for its answer.
-func (d *webDevice) async(action string, t vaulttest.Transport, ack bool) (vaulttest.Result, error) {
+func (d *webDevice) async(action string, t vaulttest.Transport, ack []string) (vaulttest.Result, error) {
 	obj, release := served(t)
 	defer release()
 	input, _ := json.Marshal(rollbackConfig{Config: d.cfg, Acknowledge: ack})
@@ -150,12 +151,20 @@ func (d *webDevice) async(action string, t vaulttest.Transport, ack bool) (vault
 	return out.Value, nil
 }
 
+// Open is the page's flow: an open that asks for an acknowledgement stores nothing, and a user
+// who chooses to open the restored copy opens again acknowledging the restart it named.
 func (d *webDevice) Open(t vaulttest.Transport, ack bool) (vaulttest.Result, error) {
-	return d.async("rollbackOpen", t, ack)
+	var acks []string
+	res, err := d.async("rollbackOpen", t, nil)
+	for err == nil && ack && res.Code == vaulttest.AckRequired && !slices.Contains(acks, res.Ack) {
+		acks = append(acks, res.Ack)
+		res, err = d.async("rollbackOpen", t, acks)
+	}
+	return res, err
 }
 
 func (d *webDevice) Restore(t vaulttest.Transport) (vaulttest.Result, error) {
-	return d.async("rollbackRestore", t, false)
+	return d.async("rollbackRestore", t, nil)
 }
 
 // The web client passes the rollback-protection conformance suite through the WebAssembly

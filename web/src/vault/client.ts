@@ -112,7 +112,8 @@ export class VaultRefused extends Error {}
 
 // AckRequired is a restart that covers this device's floor: the user chooses before it opens (§5.2).
 export class AckRequired extends Error {
-  constructor(readonly restart: Restart | undefined) {
+  // ack is the restart's hash, which acknowledge passes back: only this restart opens.
+  constructor(readonly restart: Restart | undefined, readonly ack: string) {
     const lost = restart ? `, sequences ${restart.from.sequence + 1} to ${restart.lost.sequence}` : '';
     super(`${restart?.signer ?? 'A manager'} accepted the loss of changes made to this workspace${lost} (${restart?.notice ? 'restored from a backup' : 'no restore was announced'}).`);
   }
@@ -153,9 +154,12 @@ export class VaultSession {
   private checkpoints = new Map<string, Checkpoint>();
   private failure: unknown = null;
   private offered: Notice | null = null;
-  // acked: the vault whose covering restart the user chose to open; holding: this page holds
-  // the vault's Web Lock, so a check inside a write does not ask for it again.
-  private acked = '';
+  // acked: the covering restarts (hashes) the user chose to open in a row of prompts, for one
+  // vault; posted: the restart this manager just posted, which opens without asking only if the
+  // device names that very restart. holding: this page holds the vault's Web Lock, so a check
+  // inside a write does not ask for it again.
+  private acked: { vault: string; hashes: string[] } | null = null;
+  private posted: { vault: string; restart: string } | null = null;
   private holding = false;
   private seenToken: SeenToken = async () => null;
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
@@ -735,14 +739,20 @@ export class VaultSession {
       const seen = this.seenRecord();
       let r: Outcome;
       try {
-        r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked === vault }, this.transport(vault, seen));
+        r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [] }, this.transport(vault, seen));
       } catch (e) {
         if (this.isWiped()) throw new DeviceWiped();
         if (this.failure instanceof Error && this.failure.message === MEMBERS_MOVED && attempt < 2) { await this.open(vault); continue; }
         throw this.failure ?? e;
       }
       if (r.code === 'behind' && attempt < 2) continue;
-      this.acked = '';
+      const posted = this.posted?.vault === vault ? this.posted.restart : '';
+      this.posted = null;
+      if (r.code === 'ack_required' && r.ack && posted && JSON.stringify(r.acknowledge) === posted) {
+        this.acked = { vault, hashes: [...this.acked?.vault === vault ? this.acked.hashes : [], r.ack] };
+        continue;
+      }
+      if (r.code !== 'ack_required') this.acked = null;
       await this.settle(vault, r, seen);
       return;
     }
@@ -758,7 +768,7 @@ export class VaultSession {
       if (seen) await this.reportPin(seen);
       return;
     }
-    if (r.code === 'ack_required') throw new AckRequired(r.acknowledge);
+    if (r.code === 'ack_required') throw new AckRequired(r.acknowledge, r.ack ?? '');
     if (r.code === 'rolled_back' || r.code === 'behind') throw new FeedRolledBack(ROLLED_BACK_MESSAGE, this.role() === 'manager');
     void vault;
     throw new VaultRefused(REFUSALS[r.code] ?? REFUSED);
@@ -774,9 +784,14 @@ export class VaultSession {
     await seen.reportPin(this.deviceId(), counter, JSON.parse(raw) as SeenPin).catch(() => {});
   }
 
-  // acknowledge opens the vault after the user chose to open the restored copy (§5.2): the choice
-  // is stored on this device only, for that restart.
-  async acknowledge() { const { vault } = this.need(); this.acked = vault; await this.sync(); }
+  // acknowledge opens the vault after the user chose to open the restored copy they were shown
+  // (§5.2), named by its hash (AckRequired.ack): the choice is stored on this device only, for that
+  // restart. Another restart, even one served in its place, asks again.
+  async acknowledge(ack: string) {
+    const { vault } = this.need();
+    this.acked = { vault, hashes: [...this.acked?.vault === vault ? this.acked.hashes : [], ack] };
+    await this.sync();
+  }
 
   // write sends one feed write under the vault's lock (§4.4): reconcile every stored intent first
   // (an intent left over holds the write), store this write's intent under its own key (a failed
@@ -884,13 +899,13 @@ export class VaultSession {
   // read-only until its members are replayed: when they did not change since the backup, an
   // empty replay at the witness's head clears that here; otherwise a device holding the lost
   // membership records must replay them first. The manager's own floor is covered by the restart
-  // they chose, so this device opens it without asking again.
+  // they chose, so this device opens it without asking again, if it is exactly that restart.
   async acceptRestart(offer: RestoreOffer): Promise<void> {
     const { vault } = this.need();
     const membership = await this.fresh();
     if (this.pending.membership) await this.replayUnchanged(membership);
     await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart: offer.restart, checkpoint: membership, feed_checkpoint: offer.checkpoint });
-    this.acked = vault;
+    this.posted = { vault, restart: JSON.stringify(offer.restart) };
     await this.sync();
   }
 

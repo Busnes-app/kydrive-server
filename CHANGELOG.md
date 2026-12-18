@@ -16,7 +16,7 @@ Interface and behaviour changes, newest first.
   `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` with the relay
   `GET`/`POST /api/vault-seen-witness/{log}`; `GET /api/vault/config` adds `deployment`,
   `notice_keys` and, with the seen-heads witness, `seen_witness_key` and `identity_origin`.
-  `vaulttest` adds `Config.Recovery`, `Result.Session`/`Tree`, `RestartByLink` and recordless
+  `vaulttest` adds `Config.Recovery`, `Result.Session`/`Tree`, `RestartByLink`, `OpenAcknowledging` and recordless
   deployments (no seen-heads witness key). The web vault's old browser-side feed check and
   restored-copy flow are removed.
 - **Vault rollback-protection conformance suite** (rollback protection spec §8):

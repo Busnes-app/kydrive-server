@@ -316,3 +316,54 @@ func TestWebClientHandlesEveryOpenCode(t *testing.T) {
 		}
 	}
 }
+
+// An acknowledgement opens only the restart the user was shown (§5.2): the hash of another,
+// such as one a server swapped in after the prompt, still asks and stores nothing.
+func TestAcknowledgementIsForTheRestartShown(t *testing.T) {
+	checked := 0
+	for _, sc := range exported(t) {
+		// The first acknowledged open, after opens that only asked (and stored nothing).
+		i := slices.IndexFunc(sc.Steps, func(s Step) bool { return s.Action != ActionOpen || s.Want.Code != AckRequired })
+		if i < 0 {
+			continue
+		}
+		step := sc.Steps[i]
+		if step.Action != ActionOpen || !step.Acknowledge || step.Want.Code != OK {
+			continue
+		}
+		d := NewReference(sc.Config, NewMemoryStorage())
+		if err := d.Seed(sc.Stored); err != nil {
+			t.Fatal(err)
+		}
+		open := func(acks []string) Result {
+			tr, err := NewServedTransport(step.Served)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := d.OpenAcknowledging(tr, acks)
+			if err != nil {
+				t.Fatalf("%s: %v", sc.Name, err)
+			}
+			return got
+		}
+		other := strings.Repeat("0", 64)
+		asked := open([]string{other})
+		if asked.Code != AckRequired {
+			continue // nothing for this device to acknowledge here
+		}
+		checked++
+		after, err := d.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if asked.Ack == other || asked.Shown != nil || sameState(sc.Stored, after) != nil {
+			t.Errorf("%s: another restart's acknowledgement changed something: %+v", sc.Name, asked)
+		}
+		if got := open([]string{asked.Ack}); got.Code != OK || !sameHead(got.Shown, step.Want.Shown) {
+			t.Errorf("%s: the restart shown, acknowledged, gave %+v", sc.Name, got)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no scenario asks for an acknowledgement")
+	}
+}

@@ -252,10 +252,10 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   };
   // Discard newer changes… is in the manager's menu, never on the refusal screen (§5.2).
   const startDiscard = () => session && run(async () => setDiscard({ offer: await serial(() => session.discardOffer()), typed: '' }));
-  // openRestored is this device's acknowledgement of a restart that covers what it saw (§5.2).
-  const openRestored = () => session && run(async () => {
+  // openRestored is this device's acknowledgement of the restart it showed (§5.2).
+  const openRestored = (shown: AckRequired) => session && run(async () => {
     setAck(null); setPhase('opening');
-    await serial(() => session.acknowledge());
+    await serial(() => session.acknowledge(shown.ack));
     show(session, '', false); setNotice(session.restoreNotice()); setPhase(session.assurance().reduced ? 'reduced' : 'ready');
   });
   // act runs a tree change and shows the verified result.
@@ -390,7 +390,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       <h2 id="vault-ack-heading">This workspace was restored</h2>
       <p>{ack.message}</p>
       <p>Changes this device saw after that are not in this copy. Your choice is kept on this device only.</p>
-      <div className="button-row"><button className="btn-secondary" onClick={() => { setAck(null); setPhase('declined'); }}>Not now</button><button className="btn-danger" disabled={busy} onClick={() => void openRestored()}>Open the restored copy</button></div>
+      <div className="button-row"><button className="btn-secondary" onClick={() => { setAck(null); setPhase('declined'); }}>Not now</button><button className="btn-danger" disabled={busy} onClick={() => void openRestored(ack)}>Open the restored copy</button></div>
     </section>
     : rolled ? <section className="panel" role="alert" aria-labelledby="vault-rolled-heading">
       <h2 id="vault-rolled-heading">These files are older than before</h2>

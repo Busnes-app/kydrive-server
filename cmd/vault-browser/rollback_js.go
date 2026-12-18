@@ -153,8 +153,10 @@ func (j jsTransport) Notice() (*vault.RestoreNotice, error) {
 // rollbackConfig is what the page sends for an open or restore: vaulttest.Config without the
 // account and identity, which come from this unlocked account only.
 type rollbackConfig struct {
-	Config      vaulttest.Config
-	Acknowledge bool
+	Config vaulttest.Config
+	// Acknowledge lists the hashes of the covering restarts the user chose to open (the Ack of
+	// each open that asked); only those are acknowledged.
+	Acknowledge []string
 }
 
 // reference is the Reference client for this account over localStorage.
@@ -194,7 +196,7 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	}
 	switch action {
 	case "rollbackOpen":
-		res, err := d.Open(jsTransport{t}, in.Acknowledge)
+		res, err := d.OpenAcknowledging(jsTransport{t}, in.Acknowledge)
 		if err != nil {
 			return nil, err
 		}

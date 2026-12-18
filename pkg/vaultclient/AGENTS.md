@@ -117,7 +117,8 @@ and the WebAssembly adapter.
   and `Result.Tree` (not serialised) are what an open showed. With no `SeenWitnessKey` the
   deployment is recordless: feed floors only, nothing published, never `Reduced`, and a device
   that already holds a record pin refuses (`seen_refused`) rather than drop the record
-  (`TestRecordlessDeployment`). `RestartByLink` finds the restart an `ack_required` names.
+  (`TestRecordlessDeployment`). `RestartByLink` finds the restart an `ack_required` names, and `OpenAcknowledging` acknowledges
+  only the restart hashes the user was shown (`TestAcknowledgementIsForTheRestartShown`).
   `forge.go` is a test-only record signer for entries the writer refuses (floor drops, early
   rollovers); `TestForgeMatchesWriter` keeps its encoding in step. `cmd/vault-conformance`
   exports the fixtures as JSON for clients outside Go; they expire with the checkpoints

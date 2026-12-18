@@ -487,6 +487,16 @@ func coveringRestart(o *opened, f vault.Head) (string, bool) {
 }
 
 func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
+	return r.openWith(t, func(string) bool { return acknowledge })
+}
+
+// OpenAcknowledging opens like Open, acknowledging only the covering restarts whose hashes the
+// user was shown and accepted (Result.Ack of earlier opens); any other still asks (§5.2).
+func (r *Reference) OpenAcknowledging(t Transport, acks []string) (Result, error) {
+	return r.openWith(t, func(hash string) bool { return slices.Contains(acks, hash) })
+}
+
+func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (Result, error) {
 	o, refusal, err := r.open(t)
 	if err != nil {
 		return Result{}, err
@@ -520,7 +530,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 		if !ok || slices.Contains(o.state.Acks, hash) || slices.Contains(acks, hash) {
 			continue
 		}
-		if !acknowledge {
+		if !acknowledge(hash) {
 			return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
 		}
 		acks = append(acks, hash)
