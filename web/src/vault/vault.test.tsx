@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY } from './fake.test-support';
+import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
 import { AckRequired, CHUNK, FeedRolledBack, PinChanged, VaultChanged, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
@@ -383,6 +383,90 @@ describe('vault client', () => {
     fake.cancelAnswer = 'cancelled';
     await s.loadTree();
     expect(s.assurance().held).toBe(false);
+  });
+
+  // Refused writes (§4.4, proposed): a write the server refused before commit spends no
+  // cancellation evidence once another statement took its tree position, so ordinary conflicts
+  // never fill the vault's 256 items; one whose place is still free, or any ambiguous failure,
+  // still takes the cancel path.
+  const theirs = async (vault: string) => {
+    const list = fake.feed.get(vault) ?? [];
+    const op = { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', name: seal('theirs'), sequence: list.filter(e => e.op).length + 1, nonce: crypto.randomUUID() };
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op }]);
+    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+  };
+  const keysOf = (prefix: string) => Object.keys(localStorage).filter(k => k.startsWith(prefix));
+
+  it('repeated 409s, each behind another member\'s change: no cancellation evidence, nothing left stored', async () => {
+    const { s, vault } = await readyVault();
+    let conflicts = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      // Another member's statement lands first, so the server refuses this one: a stale head.
+      if (/\/items\//.test(String(input)) && init?.method === 'POST' && conflicts-- > 0) { await theirs(vault); return new Response(JSON.stringify({ error: 'Vault state changed' }), { status: 409 }); }
+      return fake.fetch(input, init);
+    });
+    for (let i = 0; i < 5; i++) {
+      conflicts = 2;
+      await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: `mine ${i}` }, vault);
+    }
+    expect(fake.excluded).toHaveLength(10);
+    expect(fake.excluded.every(e => e.excluded)).toBe(true);
+    expect(fake.cancels).toEqual([]);
+    expect(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)).toBeNull();
+    expect(keysOf('kydrive-vault-intent:')).toEqual([]);
+    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+    expect(s.assurance().held).toBe(false);
+    expect(s.list('').map(i => i.name).filter(n => n.startsWith('mine')).sort()).toEqual(['mine 0', 'mine 1', 'mine 2', 'mine 3', 'mine 4']);
+  });
+
+  it('a 409 is not trusted: a refused write whose place is still free is cancelled and recorded as evidence', async () => {
+    const { s, vault } = await readyVault();
+    fake.conflicts = 3; // refused, with nothing taking its place
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('Vault state changed');
+    expect(fake.excluded.map(e => e.excluded)).toEqual([false, false, false]);
+    expect(fake.cancels).toHaveLength(3);
+    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(fake.cancels);
+    expect(keysOf('kydrive-vault-intent:')).toEqual([]);
+    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+  });
+
+  it('a server that answers 409 but committed the write: the write is published as committed, not dropped', async () => {
+    const { s, vault } = await readyVault();
+    let lie = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await fake.fetch(input, init);
+      if (/\/items\//.test(String(input)) && init?.method === 'POST' && lie) { lie = false; return new Response(JSON.stringify({ error: 'Vault state changed' }), { status: 409 }); }
+      return r;
+    });
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
+    expect(fake.excluded.map(e => e.excluded)).toEqual([false]);
+    expect(fake.cancels).toEqual([]);
+    expect(keysOf('kydrive-vault-intent:')).toEqual([]);
+    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+  });
+
+  it('an ambiguous failure (a 503) still cancels the write and records its evidence', async () => {
+    const { s, vault } = await readyVault();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/items\//.test(String(input)) && init?.method === 'POST') { await theirs(vault); return new Response(JSON.stringify({ error: 'Try again' }), { status: 503 }); }
+      return fake.fetch(input, init);
+    });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow();
+    expect(fake.excluded).toEqual([]);
+    expect(fake.cancels).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(fake.cancels);
+    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+  });
+
+  it('a refused write a crashed tab left set aside goes back as an intent and is cancelled', async () => {
+    const { s, vault } = await readyVault();
+    const id = Date.now().toString(16).padStart(12, '0') + 'a'.repeat(20);
+    localStorage.setItem(`kydrive-vault-refused:u1:${vault}:${id}`, JSON.stringify({ intent: JSON.stringify({ intent_id: id, vault }), entry: { Op: { vault, file: 'x', action: 'create', kind: 'folder', sequence: 1 } } }));
+    await s.loadTree();
+    expect(fake.excluded).toEqual([]);
+    expect(fake.cancels).toEqual([id]);
+    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual([id]);
+    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
   });
 
   it('refuses a vault whose stored intent is damaged', async () => {

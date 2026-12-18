@@ -17,7 +17,9 @@ const json = (v: unknown, status = 200, headers: Record<string, string> = {}) =>
 
 type Member = { user: string; fingerprint: string; role: string };
 type Rec = { vault: string; sequence: number; signer: string; change?: string; state: { members: Member[] } };
-type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
+// sequence is the statement's tree position (vault.Deletion.Sequence): the tree head it was
+// signed on, plus one; nonce makes every signed statement distinct, as the real one's does.
+type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string; sequence?: number; nonce?: string };
 // A feed entry is a tree statement or a manager's restart into a later epoch.
 // intent is the write's intent ID, which the fake server keeps with the entry it committed.
 type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
@@ -58,6 +60,11 @@ export class FakeVault {
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
+  // treeHead counts the verified tree statements; held, the statements verified (as JSON).
+  private treeHead = 0;
+  private held = new Set<string>();
+  // excluded are the intentExcluded questions asked, with the answers.
+  excluded: { op: unknown; excluded: boolean }[] = [];
   // confirmed: as the adapter, nothing is listed or signed until the device showed the feed.
   private confirmed = false;
   // The feed's epochs as the adapter tracks them: restarts move to a later epoch's log.
@@ -209,7 +216,15 @@ export class FakeVault {
         if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
         return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
       }
-      case 'treeReset': this.tree.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
+      case 'treeReset': this.tree.clear(); this.cursor = 0; this.treeHead = 0; this.held.clear(); this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
+      // As the adapter (vaultclient.Tree.Excludes): a statement the confirmed tree lacks, whose
+      // tree position another statement took. A version is not modelled here: never excluded.
+      case 'intentExcluded': {
+        const op = input.Op as Op | undefined;
+        const excluded = this.confirmed && !!op && typeof op.sequence === 'number' && op.sequence <= this.treeHead && !this.held.has(JSON.stringify(op));
+        this.excluded.push({ op, excluded });
+        return excluded;
+      }
       // As the adapter: an intent only on a confirmed tree, and none while one is stored.
       case 'intentCreate': {
         if (!this.confirmed) throw new Error('unconfirmed tree');
@@ -225,6 +240,8 @@ export class FakeVault {
           if (e.restart) { this.epoch = e.restart.epoch; this.epochStart = e.seq - 1; this.epochs.push(this.epoch); continue; }
           if (!e.op) continue; // a version's revision entry
           const op = e.op, node = this.tree.get(op.file);
+          this.treeHead++;
+          this.held.add(JSON.stringify(op));
           if (op.action === 'create') this.tree.set(op.file, { id: op.file, kind: op.kind, parent: op.parent ?? '', state: 'live', latest: 1, sealed: op.name! });
           else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
           else if (op.action === 'trash' && node) node.state = 'trashed';
@@ -234,7 +251,7 @@ export class FakeVault {
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, name: open(n.sealed) }));
-      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag' };
+      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', sequence: this.treeHead + 1, nonce: crypto.randomUUID() };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;

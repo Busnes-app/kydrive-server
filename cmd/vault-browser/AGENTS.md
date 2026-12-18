@@ -40,7 +40,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   yes for whatever restart is served. One call at a time; `closeVault`, `lock`, `unlock` and `treeReset` make a running one's result
   void. `intentCreate` makes a write intent on the shown head (refused while one is stored) and
   returns its storage key, stored form and `KyDrive-Vault-Intent` header; the page saves it
-  before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
+  before sending. `intentExcluded` takes a refused write's entry (`Op` or `Revision`) and answers
+  `vaultclient.Tree.Excludes` on the tree the last `rollbackOpen` installed (false for another
+  vault or an unconfirmed tree); the page asks only after an open that pinned it. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
   device key over `TokenSHA256`, the hex SHA-256 of the access token KyDrive's relay attaches
   (the page never holds the token; `TestSeenSign`), and `seenOp` an append or pin with the record
   key (KyIdentity `docs/SEEN-HEADS.md`).

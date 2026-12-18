@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Refused vault writes spend no cancellation evidence** (rollback protection spec §4.4,
+  proposed "Refused writes"): a web vault write the server refuses before commit (a 4xx other
+  than 408 and 429) is set aside under `kydrive-vault-refused:<user>:<vault>:<id>` and dropped
+  without a cancel once the tree the device pinned excludes it (`vaultclient.Tree.Excludes`, the
+  WebAssembly's `intentExcluded`: its tree position or version number taken by another entry).
+  Anything else, and every ambiguous failure, still cancels and records evidence. Before, every
+  ordinary 409 added at least two of the vault's 256 evidence items, so about 128 conflicts
+  closed the vault (`TooManyCancelled`).
+
 - **Vault rollback protection, launch configuration and shared cancellation evidence** (rollback
   protection spec, 18 Dec revision, row 2b): seen-heads entries move to encoding version 2 with
   a padded cancellation-evidence section (version 1 entries are refused). `SeenRecord.Append`

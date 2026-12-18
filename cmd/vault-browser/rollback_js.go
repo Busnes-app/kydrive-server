@@ -274,6 +274,25 @@ func (b *browser) intentCreate(input json.RawMessage) (any, error) {
 		"header": base64.RawURLEncoding.EncodeToString(header)}, nil
 }
 
+// intentExcluded reports whether a write KyDrive refused before commit can never be in a feed
+// this device accepts (vaultclient.Tree.Excludes on the tree the last open confirmed), so the
+// page drops its intent without cancellation evidence (rollback spec §4.4, refused writes). The
+// page asks only after an open that pinned that tree as its floor; anything else is false.
+func (b *browser) intentExcluded(input json.RawMessage) (any, error) {
+	var in struct {
+		Vault    string
+		Op       *vault.Deletion
+		Revision *vault.Revision
+	}
+	if err := json.Unmarshal(input, &in); err != nil {
+		return nil, err
+	}
+	if b.tree == nil || in.Vault != b.treeVault {
+		return false, nil
+	}
+	return b.tree.Excludes(vault.FeedEntry{Op: in.Op, Revision: in.Revision}), nil
+}
+
 // seenSign signs a KyIdentity seen-heads request with this browser's device key
 // (KyIdentity docs/SEEN-HEADS.md, request authentication): P-256 over SHA-256 of
 // kyidentity-seen-heads-request-v1|origin|method|URI|date|nonce|If-Match or -|SHA-256(body)|SHA-256(token).

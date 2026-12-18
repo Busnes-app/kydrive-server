@@ -76,7 +76,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
-		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "intentExcluded":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -287,6 +287,8 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
 	case "intentCreate":
 		return b.intentCreate(input)
+	case "intentExcluded":
+		return b.intentExcluded(input)
 	case "seenSign":
 		return b.seenSign(input)
 	case "seenOp":

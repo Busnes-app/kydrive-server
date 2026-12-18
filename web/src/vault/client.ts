@@ -76,7 +76,14 @@ const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 const deviceName = (user: string) => `kydrive-vault-device:${user}`;
 const counterName = (user: string) => `kydrive-vault-seen-counter:${user}`;
 const seenName = (user: string) => `kydrive-vault-seen:${user}`;
-const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
+const INTENT = 'kydrive-vault-intent:';
+// REFUSED holds a write KyDrive refused before commit (a 4xx), set aside from its intent while
+// this tab decides it (settleRefused): {intent, entry}, under the intent's own key suffix.
+const REFUSED = 'kydrive-vault-refused:';
+const ROLLBACK_PREFIXES = [INTENT, REFUSED, 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
+// refusal is a definitive answer to a write: refused before commit. A timeout (408), a rate
+// limit (429), any other status or no answer is ambiguous and keeps the intent's cancel path.
+const refusal = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
 const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
 // recordLock serialises the account's seen record across vaults and tabs: one device run reads
 // it, then saves and reports its pin, and another vault's run must not save an older pin over it.
@@ -176,6 +183,11 @@ export class VaultSession {
   private acked: { vault: string; hashes: string[] } | null = null;
   private posted: { vault: string; restart: string } | null = null;
   private holding = '';
+  // aside: the refused writes this tab set aside and has yet to settle (REFUSED keys); pinned:
+  // the vault whose last check pinned the tree it confirmed as the device's floor, not merely
+  // showed it, the only tree a refused write may be dropped against.
+  private aside = new Set<string>();
+  private pinned = '';
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -756,7 +768,9 @@ export class VaultSession {
   // at most. Run it holding the vault's lock.
   private async check(): Promise<void> {
     const { vault } = this.need();
+    this.restoreRefused(vault);
     for (let attempt = 0; ; attempt++) {
+      this.pinned = '';
       this.b.call('treeReset', { Vault: vault });
       this.checkpoints.clear();
       this.failure = null;
@@ -790,6 +804,7 @@ export class VaultSession {
   private async settle(vault: string, r: Outcome) {
     this.assured = { notRecorded: false, held: false, reduced: false, warning: '' };
     if ((r.code === 'ok' || r.code === 'too_many_cancelled') && r.shown) {
+      if (r.not_recorded !== true) this.pinned = vault;
       this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code === 'too_many_cancelled', reduced: r.reduced === true, warning: r.code === 'too_many_cancelled' ? TOO_MANY : '' };
       const cp = this.checkpoints.get(r.shown.log);
       if (cp) await this.finishRestore(cp);
@@ -823,15 +838,97 @@ export class VaultSession {
   // write sends one feed write under the vault's lock (§4.4): reconcile every stored intent first
   // (an intent left over holds the write), store this write's intent under its own key (a failed
   // save sends nothing), send it with the intent, then reconcile again, which publishes its head
-  // or records its cancellation.
-  private async write<T>(vault: string, entry: () => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>): Promise<T> {
+  // or records its cancellation. A write KyDrive refused (refusal) is set aside instead, for the
+  // caller to settle once it is done retrying (refusing).
+  private async write(vault: string, entry: () => Promise<Record<string, unknown>>, send: (header: string) => Promise<Response>): Promise<Response> {
     return this.locked(vault, async () => {
       await this.check();
       if (this.assured.held) throw new Error(this.assured.warning || HELD);
-      const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry() });
+      const fields = await entry();
+      const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...fields });
       localStorage.setItem(intent.key, intent.intent);
-      try { return await send(intent.header); } finally { await this.check(); }
+      try {
+        const r = await send(intent.header);
+        if (refusal(r.status)) this.setAside(intent, fields);
+        return r;
+      } finally { await this.check(); }
     });
+  }
+
+  // Refused writes (rollback spec §4.4, proposed "Refused writes"). A write refused before commit
+  // is never in the feed, so its cancel would answer cancelled and spend two or more of the
+  // vault's 256 evidence items: ordinary conflicts would close the vault (TooManyCancelled). But
+  // KyDrive's refusal is not trusted: KyDrive may answer 409 and serve the write later, and its
+  // record, which names no feed position, could land anywhere. So the intent is set aside, not
+  // deleted, and dropped only once the tree the device pinned as its floor excludes the write
+  // (its tree position or version number taken by another entry: no feed the device accepts
+  // later can hold it). Anything else is put back as an intent and takes the cancel path.
+
+  // setAside moves a refused write's intent to its REFUSED key, saved before the intent is
+  // removed. If the save fails the intent stays and is reconciled as before.
+  private setAside(intent: Intent, entry: Record<string, unknown>) {
+    const key = REFUSED + intent.key.slice(INTENT.length);
+    try { localStorage.setItem(key, JSON.stringify({ intent: intent.intent, entry })); } catch { return; }
+    this.aside.add(key);
+    localStorage.removeItem(intent.key);
+  }
+
+  // restoreRefused puts refused writes back as intents: the keys given, or every one of vault's
+  // that this tab is not settling (one a crashed tab or an earlier page left). A value that does
+  // not parse goes back as it is, and the device closes the vault on the damaged intent.
+  private restoreRefused(vault: string, keys?: string[]) {
+    const prefix = `${REFUSED}${this.user}:${vault}:`;
+    if (!keys) {
+      keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k !== null && k.startsWith(prefix) && !this.aside.has(k)) keys.push(k);
+      }
+    }
+    for (const k of keys) {
+      const raw = localStorage.getItem(k);
+      if (raw === null) continue;
+      let text = raw;
+      try { const v: unknown = JSON.parse(raw); if (record(v) && typeof v.intent === 'string') text = v.intent; } catch { /* damaged: restored as is */ }
+      localStorage.setItem(INTENT + k.slice(REFUSED.length), text);
+      localStorage.removeItem(k);
+    }
+  }
+
+  // settleRefused decides the writes this tab set aside for vault, under its lock: each one the
+  // pinned tree excludes is dropped, without a cancel or evidence; the rest go back as intents,
+  // and a check reconciles them (cancel, evidence, or publish if KyDrive did commit after all).
+  private async settleRefused(vault: string) {
+    const prefix = `${REFUSED}${this.user}:${vault}:`;
+    const mine = [...this.aside].filter(k => k.startsWith(prefix));
+    if (!mine.length) return;
+    await this.locked(vault, async () => {
+      for (const k of mine) this.aside.delete(k);
+      const back: string[] = [];
+      for (const k of mine) {
+        const raw = localStorage.getItem(k);
+        if (raw === null) continue; // another tab put it back and reconciled it
+        let excluded = false;
+        try {
+          const v: unknown = JSON.parse(raw);
+          const entry = record(v) && record(v.entry) ? v.entry : null;
+          excluded = this.pinned === vault && entry !== null && this.b.call<boolean>('intentExcluded', { Vault: vault, ...entry }) === true;
+        } catch { /* unreadable or refused by the WebAssembly: back to the cancel path */ }
+        if (excluded) localStorage.removeItem(k);
+        else back.push(k);
+      }
+      if (back.length) { this.restoreRefused(vault, back); await this.check(); }
+    });
+  }
+
+  // refusing runs work, which may set writes aside, then settles them: after every retry, so a
+  // retry that lands takes the refused write's place first. A failed settle never hides work's
+  // own error; its intents are back and the next check reconciles them.
+  private async refusing<T>(vault: string, work: () => Promise<T>): Promise<T> {
+    let out: T;
+    try { out = await work(); } catch (e) { await this.settleRefused(vault).catch(() => {}); throw e; }
+    await this.settleRefused(vault);
+    return out;
   }
 
   // forwardFeed gives the witness the receipts of one feed epoch it lacks and returns its checkpoint.
@@ -887,6 +984,7 @@ export class VaultSession {
   // the device used, which the server checks too.
   private async offer(notice: Notice | null): Promise<RestoreOffer | null> {
     const { vault } = this.need();
+    this.pinned = '';
     this.b.call('treeReset', { Vault: vault });
     this.checkpoints.clear();
     this.failure = null;
@@ -953,18 +1051,20 @@ export class VaultSession {
   // (write); a stale head is re-read.
   async change(input: TreeChange, expect?: string): Promise<void> {
     const { vault } = this.need(expect);
-    for (let attempt = 0; ; attempt++) {
-      let checkpoint: Checkpoint | undefined, op: unknown;
-      const r = await this.write(vault, async () => {
-        // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
-        checkpoint = await this.fresh();
-        op = this.b.call('treeChange', input);
-        return { Op: op };
-      }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
-      if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
-      await response(r);
-      return;
-    }
+    await this.refusing(vault, async () => {
+      for (let attempt = 0; ; attempt++) {
+        let checkpoint: Checkpoint | undefined, op: unknown;
+        const r = await this.write(vault, async () => {
+          // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
+          checkpoint = await this.fresh();
+          op = this.b.call('treeChange', input);
+          return { Op: op };
+        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
+        if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
+        await response(r);
+        return;
+      }
+    });
   }
 
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
@@ -1026,8 +1126,8 @@ export class VaultSession {
       progress(offset);
     }
     // The completion is the version's feed write: it carries the version's intent.
-    const done = await this.write(vault, async () => ({ Revision: manifest }),
-      async header => this.request('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()), 'KyDrive-Vault-Intent': header }));
+    const done = await this.refusing(vault, () => this.write(vault, async () => ({ Revision: manifest }),
+      async header => this.request('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()), 'KyDrive-Vault-Intent': header })));
     await response(done);
   }
 
