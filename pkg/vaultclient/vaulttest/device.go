@@ -110,7 +110,7 @@ type Reference struct {
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
-	skipFullHold                                                                bool
+	skipFullHold, skipHold                                                      bool
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
 	skipAnchorOnly, anchorAfterLiveLog                                                                     bool
@@ -251,6 +251,7 @@ var codes = []struct {
 	{vaultclient.ErrFeedRolledBack, RolledBack},
 	{vaultclient.ErrFeedBehind, Behind},
 	{vaultclient.ErrFeedCancelledSaved, CancelledSaved},
+	{vaultclient.ErrFeedPastHold, PastHold},
 	{vaultclient.ErrCancelledDamaged, CancelledDamaged},
 	{vaultclient.ErrAccountTooManyCancelled, AccountTooManyCancelled},
 	{vaultclient.ErrTooManyCancelled, TooManyCancelled},
@@ -725,10 +726,18 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	if rs := o.tree.Restarts(); o.tree.Epoch() > 0 && len(rs) > 0 {
 		slot.Via = restartLink(membership.Log, rs[len(rs)-1])
 	}
+	// A hold the record carries is kept (CheckFeed admitted only its head); a write this device's
+	// full list could not take is held here too, so the other devices stop where this one does.
+	if s := o.slot(r.vault()); s != nil && s.Held || slices.Contains([]string{TooManyCancelled, AccountTooManyCancelled}, res.Code) && !r.skipHold {
+		slot.Held = true
+	}
 	rec, err := r.publish(t, o, &slot, evidence)
-	if capped := err; errors.Is(capped, vaultclient.ErrTooManyCancelled) && rec == nil && !r.skipCapFallback {
-		// The record cannot take the evidence (§4.4 caps): it records the head alone, and the
-		// cancelled intents stay, holding writes.
+	if capped := err; errors.Is(capped, vaultclient.ErrTooManyCancelled) && (rec == nil || !slot.Held) && !r.skipCapFallback {
+		// The record cannot take the evidence (§4.4 caps): it records the head with the vault's
+		// hold instead, which every device then honours, and the cancelled intents stay. Never
+		// the head alone: another device, with neither the intent nor the evidence, would
+		// accept the cancelled write if it landed later.
+		slot.Held = !r.skipHold
 		if rec, err = r.publish(t, o, &slot, nil); err == nil {
 			err = capped
 		}
@@ -759,7 +768,7 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 		default:
 			return Result{Code: Unrecorded}, nil
 		}
-		res.Shown, res.Held, res.Session, res.Tree = &head, remaining(), o.session, o.tree
+		res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || slot.Held, o.session, o.tree
 		return res, nil
 	}
 	set := map[string][]byte{}
@@ -791,7 +800,10 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	if err := r.storage.Update(set, remove); err != nil {
 		return Result{}, err
 	}
-	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull, o.session, o.tree
+	if slot.Held && res.Code == OK {
+		res.Code = VaultHeld // held by another device's cap: read-only here as well
+	}
+	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull || slot.Held, o.session, o.tree
 	return res, nil
 }
 
@@ -858,7 +870,7 @@ func recordHolds(rec *vaultclient.SeenRecord, slot *vaultclient.SeenSlot) bool {
 		return rec != nil
 	}
 	s, ok := rec.Slot(slot.Vault)
-	return ok && s.Feed == slot.Feed && s.Membership == slot.Membership
+	return ok && s.Feed == slot.Feed && s.Membership == slot.Membership && s.Held == slot.Held
 }
 
 // publish makes the record hold slot and evidence: it appends an entry unless the verified

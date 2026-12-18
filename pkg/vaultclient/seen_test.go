@@ -566,6 +566,51 @@ func TestCheckSeenFloors(t *testing.T) {
 	if CheckSeenFloors(moved, entry(5, slot(a, 2, 9, 0, ""))) == nil {
 		t.Error("a floor moved back to an earlier epoch")
 	}
+	// A hold (§4.4 caps) never ends or moves: only the membership head may go on.
+	hold := func(s SeenSlot) SeenSlot { s.Held = true; return s }
+	held := entry(5, hold(slot(a, 2, 4, 0, "")))
+	for name, c := range map[string]struct {
+		next SeenEntry
+		ok   bool
+	}{
+		"hold kept":                 {entry(5, hold(slot(a, 2, 4, 0, ""))), true},
+		"hold set":                  {held, true},
+		"membership on, hold kept":  {entry(5, hold(slot(a, 3, 4, 0, ""))), true},
+		"hold dropped":              {entry(5, slot(a, 2, 4, 0, "")), false},
+		"held feed moved on":        {entry(5, hold(slot(a, 2, 5, 0, ""))), false},
+		"held feed through restart": {entry(5, hold(slot(a, 2, 2, 1, via))), false},
+	} {
+		from := held
+		if name == "hold set" {
+			from = prev
+		}
+		if err := CheckSeenFloors(from, c.next); (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The hold is one byte of every slot: it round-trips, and any value but 0 or 1 is refused.
+func TestSeenHoldEncoding(t *testing.T) {
+	s := slot(uuid.NewString(), 1, 2, 0, "")
+	s.Held = true
+	e := SeenEntry{Org: uuid.NewString(), User: "usr_a", Device: uuid.NewString(), Sequence: 2, Previous: vault.Digest([]byte("log")), Slots: []SeenSlot{s}}
+	encoded := must(e.encode())
+	got, err := decodeSeen(encoded)
+	if err != nil || !got.Slots[0].Held {
+		t.Fatalf("decoded %+v: %v", got.Slots, err)
+	}
+	at := seenHeaderBytes + seenSlotBytes - 1 // the first slot's last byte
+	if encoded[at] != 1 {
+		t.Fatalf("the hold byte is %d", encoded[at])
+	}
+	encoded[at] = 2
+	if _, err := decodeSeen(encoded); err == nil {
+		t.Fatal("a hold byte of 2 decoded")
+	}
+	if len(encoded) != SeenEntrySize(16, 64)-hybridsig.SignatureBytes {
+		t.Fatalf("an entry is %d bytes, want the bucket's %d", len(encoded), SeenEntrySize(16, 64)-hybridsig.SignatureBytes)
+	}
 }
 
 // SeenAnchor is a wire contract for KyIdentity, the seen-heads witness and native clients; the
@@ -938,9 +983,9 @@ func TestSeenSizesAgainstKyIdentityLimits(t *testing.T) {
 	if 2*full > accountQuota {
 		t.Errorf("two full logs at the largest buckets, %d bytes, are over KyIdentity's per-account quota %d", 2*full, accountQuota)
 	}
-	// The figures seen.go, docs/VAULT-INTEGRATION.md and the spec state: 338,167 sealed, 450,892
-	// as base64, a 4,520-byte receipt, 455,412 counted, and 2 × 514 × 455,412 = 468,163,536.
-	if sealed != 338167 || base64 != 450892 || receipt != 4520 || counted != 455412 || 2*full != 468163536 {
+	// The figures seen.go, docs/VAULT-INTEGRATION.md and the spec state: 338,423 sealed, 451,232
+	// as base64, a 4,520-byte receipt, 455,752 counted, and 2 × 514 × 455,752 = 468,513,056.
+	if sealed != 338423 || base64 != 451232 || receipt != 4520 || counted != 455752 || 2*full != 468513056 {
 		t.Errorf("the size model changed: %d sealed, %d as base64, %d receipt, %d counted per entry, %d for two full logs; update seen.go, docs/VAULT-INTEGRATION.md and the spec",
 			sealed, base64, receipt, counted, 2*full)
 	}

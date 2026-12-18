@@ -30,11 +30,11 @@ func (g *generator) limits() error {
 	return g.recordFull()
 }
 
-// heldReads: a vault held past the cancelled-list cap is read-only, not unchecked. Every open
-// still verifies the feed against the device's floor and a fresh read of the record: a rolled-back
-// feed and a feed older than the record's slot are refused, and the honest feed is shown
-// read-only at the record's newer head with the intent kept. The web adapter reads every listed
-// file after each open that shows a head (cmd/vault-browser readPath).
+// heldReads: a vault held past the cancelled-list cap is read-only, not unchecked. The first
+// open records the vault's hold; every open still verifies the feed against the device's floor
+// and a fresh read of the record: a rolled-back feed and a feed past the hold are refused, and
+// the honest feed is shown read-only at the held head with the intent kept. The web adapter reads
+// every listed file after each open that shows a head (cmd/vault-browser readPath).
 func (g *generator) heldReads() error {
 	b := g.b
 	id := g.intent.ID
@@ -50,21 +50,17 @@ func (g *generator) heldReads() error {
 		s.Cancel = map[string]string{id: vaultclient.CancelCancelled}
 		return s
 	}
-	recL := g.recB.clone()
-	legit := g.headOf(g.legit)
-	if _, err := recL.append([]vaultclient.SeenSlot{g.slot(legit, 0, "")}, 0); err != nil {
-		return err
-	}
-	g.add(Scenario{Name: "cancelled/held-vault-reads-check-the-feed-and-record", Spec: "§4.4 a vault held past the cap is read-only: every open still checks the feed against the floor and a fresh record, and shows the record's newer head read-only",
-		Stored: full, Steps: []Step{
-			{Action: ActionOpen, Served: answer(withSeen(g.honest(g.full[:4]), g.recB.served())),
-				Want: g.shows(full, b).with(func(w *Want) { w.Code, w.Held, w.Intents = TooManyCancelled, true, keep })},
+	heldAtB := g.shows(full, b).with(func(w *Want) { w.Code, w.Held, w.Intents = TooManyCancelled, true, keep })
+	g.add(Scenario{Name: "cancelled/held-vault-reads-check-the-feed-and-record", Spec: "§4.4 a vault held past the cap is read-only: the record holds it, and every open still checks the feed against the floor and a fresh record, and shows the held head read-only; another device refuses the cancelled write",
+		Stored: full, Second: g.peer(State{MembershipPin: &g.membership, FeedPin: &b}), Steps: []Step{
+			{Action: ActionOpen, Served: answer(withSeen(g.honest(g.full[:4]), g.recB.served())), Want: heldAtB.with(func(w *Want) { w.Appends = 1 })},
 			// A rolled-back feed: refused from this device's floor.
 			{Action: ActionOpen, Served: answer(g.carried(g.full[:3])), Want: refusal(RolledBack, &b)},
-			// Another device recorded L: the feed at B is refused from the record read now.
-			{Action: ActionOpen, Served: answer(withSeen(g.honest(g.full[:4]), recL.served())), Want: refusal(RolledBack, &legit)},
-			{Action: ActionOpen, Served: answer(withSeen(g.honest(g.legit), recL.served())),
-				Want: g.shows(full, legit).with(func(w *Want) { w.Code, w.Held, w.Intents = TooManyCancelled, true, keep })},
+			// Another member's write moved the feed past the hold: refused from the record.
+			{Action: ActionOpen, Served: answer(g.carried(g.legit)), Want: refusal(PastHold, &b)},
+			{Action: ActionOpen, Served: answer(g.carried(g.full[:4])), Want: heldAtB},
+			// The other device has neither the intent nor the evidence: the hold refuses the write.
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full), Want: refusal(PastHold, &b)},
 		}})
 	return nil
 }
@@ -80,7 +76,8 @@ func (g *generator) otherSlots(n int) []vaultclient.SeenSlot {
 	return out
 }
 
-// evidenceFor are n items of a vault's cancellation evidence.
+// evidenceFor are n distinct items of a vault's cancellation evidence (digest adds a random
+// suffix to its label; TestCapRecordsReachTheirMaxima checks none collapse).
 func evidenceFor(vaultID string, n int) []vaultclient.SeenEvidence {
 	out := make([]vaultclient.SeenEvidence, n)
 	for i := range out {
@@ -143,9 +140,10 @@ func (g *generator) accountCap() error {
 			// The reseeded vault's first open: KyDrive has not answered the write yet.
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), filled.served()),
 				Want: g.shows(held, b).with(func(w *Want) { w.Intents, w.Held, w.Appends = keep, true, 1 })},
-			// KyDrive refuses the write: the account cannot take its evidence.
+			// KyDrive refuses the write: the account cannot take its evidence, so the record holds
+			// the new vault instead.
 			{Action: ActionOpen, Served: answered,
-				Want: g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = AccountTooManyCancelled, keep, true })},
+				Want: g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = AccountTooManyCancelled, keep, true, 1 })},
 		}})
 	return nil
 }

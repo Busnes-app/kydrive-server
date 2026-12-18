@@ -4,11 +4,21 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A cancellation the record cannot take holds the vault on every device** (rollback protection
+  spec §4.4; docs/VAULT-INTEGRATION.md "Record caps"): past an evidence cap or a full cancelled
+  list, the device records the vault's hold (`SeenSlot.Held`, one byte per slot) instead of the
+  head alone. `CheckFeed` refuses any feed but the held head (`ErrFeedPastHold`), and the floor
+  rule keeps the hold, its feed head, epoch and Via in every later entry; only the reseed or the
+  record reset (K1 to K4) ends it. Version 2 entries gain the byte, so the largest entry is
+  455,752 bytes counted and two full logs 468,513,056. `vaulttest`: outcomes `vault_held` and
+  `past_hold`, scenarios `evidence/held-at-the-cap-two-devices` and
+  `evidence/held-at-the-cap-cleared-profile`.
+
 - **Vault record caps at the owner's option C; a full record holds the vault** (rollback
   protection spec §4.2, §4.4; docs/VAULT-INTEGRATION.md "Record caps"): `MaxSeenVaults` goes from
   4096 to 256 (slot buckets 16, 64 and 256), `MaxSeenEvidence` from 12288 to 5632 (evidence
   buckets 64, 256, 1024, 4096 and 5632); `MaxSeenVaultEvidence` and `MaxCancelled` stay 4096. Two
-  full logs at the largest buckets are 468,163,536 bytes, under KyIdentity's 512 MiB quota.
+  full logs at the largest buckets are 468,513,056 bytes, under KyIdentity's 512 MiB quota.
   Entries at the removed buckets (1024 or 4096 slots, 12288 items) no longer decode; no record
   was written outside tests. New `ErrTooManyVaults` (the 257th vault is refused before it is
   created and never opens), `ErrAccountTooManyCancelled` (an `ErrTooManyCancelled` past the

@@ -825,9 +825,11 @@ func (g *generator) cancelled() error {
 		Stored: stored(almost, true), Steps: g.open(answer(recB(g.full[:4])),
 			g.shows(stored(append(almost, mine), false), b).with(func(w *Want) { w.Intents, w.Appends = map[string]string{id: IntentCancelled}, 1 }))})
 	full := stored(fake(vaultclient.MaxCancelled), true)
-	g.add(Scenario{Name: "cancelled/past-the-cap-keeps-the-vault-held", Spec: "§4.4 overflow keeps the intent, the list and the pins, and holds writes: the vault is read-only until it is reseeded",
+	g.add(Scenario{Name: "cancelled/past-the-cap-keeps-the-vault-held", Spec: "§4.4 overflow keeps the intent, the list and the pins, holds writes and records the vault's hold: the vault is read-only until it is reseeded",
 		Stored: full, Steps: g.open(answer(recB(g.full[:4])),
-			g.shows(full, b).with(func(w *Want) { w.Code, w.Held, w.Intents = TooManyCancelled, true, map[string]string{id: IntentKeep} }))})
+			g.shows(full, b).with(func(w *Want) {
+				w.Code, w.Held, w.Intents, w.Appends = TooManyCancelled, true, map[string]string{id: IntentKeep}, 1
+			}))})
 
 	one := stored(fake(1), false)
 	damaged := map[string]State{
@@ -922,17 +924,17 @@ func (g *generator) evidence() error {
 	race.Put, race.Concurrent = []string{PutConflict}, against
 	g.add(Scenario{Name: "evidence/412-another-device-cancelled-it", Spec: "§10 a 412 re-read holds this device's slot and another device's evidence against the feed: the feed is refused",
 		Stored: plain, Steps: g.open(withSeen(g.honest(g.full), race), refusal(CancelledSaved, &p))})
-	full := make([]vaultclient.SeenEvidence, vaultclient.MaxSeenVaultEvidence)
-	for i := range full {
-		full[i] = vaultclient.SeenEvidence{Vault: g.vaultID(), Kind: vaultclient.EvidenceRecord, Digest: digest("cancelled")}
-	}
+	full := evidenceFor(g.vaultID(), vaultclient.MaxSeenVaultEvidence)
 	capped, err := g.newRecordWith([]vaultclient.SeenSlot{g.slot(b, 0, "")}, full, false)
 	if err != nil {
 		return err
 	}
-	g.add(Scenario{Name: "evidence/past-the-cap-keeps-the-vault-held", Spec: "§4.4 a cancellation past the record's 4096 items per vault (MaxSeenVaultEvidence) is not recorded there; the intent stays and writes are held",
-		Stored: held, Steps: g.open(cancel(capped.served()),
-			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = TooManyCancelled, outcome(IntentKeep), true }))})
+	atCap := g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = TooManyCancelled, outcome(IntentKeep), true, 1 })
+	g.add(Scenario{Name: "evidence/past-the-cap-keeps-the-vault-held", Spec: "§4.4 a cancellation past the record's 4096 items per vault (MaxSeenVaultEvidence) is not recorded there; the intent stays, writes are held and the record holds the vault",
+		Stored: held, Steps: g.open(cancel(capped.served()), atCap)})
+	if err := g.heldAtTheCap(held, capped, atCap); err != nil {
+		return err
+	}
 	unslotted, err := g.newRecordWith(nil, full, false)
 	if err != nil {
 		return err
@@ -960,6 +962,33 @@ func (g *generator) evidence() error {
 	g.add(Scenario{Name: "record/evidence-drop-after-the-pin", Spec: "§10 a device pinned before the evidence drop refuses",
 		Stored: State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: pin},
 		Steps:  g.open(withSeen(g.honest(g.full), drop.served()), refusal(SeenRefused, &p))})
+	return nil
+}
+
+// heldAtTheCap: device A's cancellation meets the record's evidence cap, so A records the
+// vault's hold in place of the evidence, never the head alone. Device B has neither A's intent nor
+// its evidence; it refuses every feed past the held head, A's cancelled write at its own position
+// or at another, and shows the held head read-only. A refuses the write from its own list.
+func (g *generator) heldAtTheCap(held State, capped *seenChain, atCap Want) error {
+	b := g.b
+	served := withSeen(g.honest(g.full[:4]), capped.served())
+	served.Cancel = map[string]string{g.intent.ID: vaultclient.CancelCancelled}
+	for _, c := range []struct {
+		name, spec string
+		second     State
+	}{
+		{"evidence/held-at-the-cap-two-devices", "§4.4 A's evidence meets the cap, so the record holds the vault: B refuses A's cancelled write at its position or another, and shows the held head read-only",
+			State{MembershipPin: &g.membership, FeedPin: &b}},
+		{"evidence/held-at-the-cap-cleared-profile", "§4.4 the same for B with a cleared profile and no floor", State{}},
+	} {
+		g.add(Scenario{Name: c.name, Spec: c.spec, Stored: held, Second: g.peer(c.second), Steps: []Step{
+			{Action: ActionOpen, Served: served, Want: atCap},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full), Want: refusal(PastHold, &b)},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.moved), Want: refusal(PastHold, &b)},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full[:4]), Want: g.shows(c.second, b).with(func(w *Want) { w.Code, w.Held = VaultHeld, true })},
+			{Action: ActionOpen, Served: g.carried(g.full), Want: refusal(CancelledSaved, &b)},
+		}})
+	}
 	return nil
 }
 

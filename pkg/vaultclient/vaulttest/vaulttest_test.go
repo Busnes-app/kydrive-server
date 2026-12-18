@@ -78,6 +78,7 @@ func TestScenarioCoverage(t *testing.T) {
 		"evidence/account-cap-survives-a-reseed", "full/cancellation-evidence-held-until-space",
 		"full/control-released-pin-records-the-evidence", "full/reads-check-a-fresh-record",
 		"cancelled/held-vault-reads-check-the-feed-and-record",
+		"evidence/held-at-the-cap-two-devices", "evidence/held-at-the-cap-cleared-profile",
 		// KyIdentity #473 §7.6 (K7) and the record reset.
 		"restore/pinned-past-T", "restore/pinned-before-T", "restore/unpinned-floor", "restore/unpinned-no-floor",
 		"discard/pinned", "discard/unpinned-floor", "discard/unpinned-no-floor", "discard/another-key", "discard/gap-without-a-new-log",
@@ -162,25 +163,28 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		device  func(Config) Device
 		mustHit string
 	}{
-		"cancelled list":                  {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
-		"seen record":                     {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
-		"seen record at launch":           {ref(func(r *Reference) { r.skipRecord = true }), "launch/record/slot-past-the-feed"},
-		"record evidence":                 {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/two-devices-refuse-a-cancelled-write"},
-		"record evidence at launch":       {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/cleared-profile-refuses"},
-		"evidence after a rewind":         {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/refused-write-replayed-after-a-rewind"},
-		"evidence after a rewind, launch": {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/refused-write-replayed-after-a-rewind"},
-		"evidence before the intent":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/two-devices-refuse-it-at-another-position"},
-		"evidence on a refused feed":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/published-when-the-feed-is-refused"},
-		"head alone past the cap":         {ref(func(r *Reference) { r.skipCapFallback = true }), "evidence/past-the-cap-records-the-head-alone"},
-		"record read at an equal pin":     {ref(func(r *Reference) { r.openOnEqualPin = true }), "launch/publish/outage-with-the-recorded-head"},
-		"record read in a joint rollback": {ref(func(r *Reference) { r.openOnEqualPin = true }), "publish/joint-rollback-during-record-outage"},
-		"stop without the record":         {ref(func(r *Reference) { r.openOnEqualPin = true }), "intent/record-unavailable-waits"},
-		"local pin":                       {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
-		"publish":                         {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
-		"cancellation in the same open":   {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
-		"acknowledgement":                 {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
-		"hold on a full record":           {ref(func(r *Reference) { r.skipFullHold = true }), "full/cancellation-evidence-held-until-space"},
-		"hold on a full record, launch":   {ref(func(r *Reference) { r.skipFullHold = true }), "launch/full/reads-check-a-fresh-record"},
+		"cancelled list":                   {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
+		"seen record":                      {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
+		"seen record at launch":            {ref(func(r *Reference) { r.skipRecord = true }), "launch/record/slot-past-the-feed"},
+		"record evidence":                  {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/two-devices-refuse-a-cancelled-write"},
+		"record evidence at launch":        {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/cleared-profile-refuses"},
+		"evidence after a rewind":          {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/refused-write-replayed-after-a-rewind"},
+		"evidence after a rewind, launch":  {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/refused-write-replayed-after-a-rewind"},
+		"evidence before the intent":       {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/two-devices-refuse-it-at-another-position"},
+		"evidence on a refused feed":       {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/published-when-the-feed-is-refused"},
+		"head alone past the cap":          {ref(func(r *Reference) { r.skipCapFallback = true }), "evidence/past-the-cap-records-the-head-alone"},
+		"hold at the evidence cap":         {ref(func(r *Reference) { r.skipHold = true }), "evidence/held-at-the-cap-two-devices"},
+		"hold at the cap, cleared, launch": {ref(func(r *Reference) { r.skipHold = true }), "launch/evidence/held-at-the-cap-cleared-profile"},
+		"hold at the list cap":             {ref(func(r *Reference) { r.skipHold = true }), "cancelled/held-vault-reads-check-the-feed-and-record"},
+		"record read at an equal pin":      {ref(func(r *Reference) { r.openOnEqualPin = true }), "launch/publish/outage-with-the-recorded-head"},
+		"record read in a joint rollback":  {ref(func(r *Reference) { r.openOnEqualPin = true }), "publish/joint-rollback-during-record-outage"},
+		"stop without the record":          {ref(func(r *Reference) { r.openOnEqualPin = true }), "intent/record-unavailable-waits"},
+		"local pin":                        {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
+		"publish":                          {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
+		"cancellation in the same open":    {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
+		"acknowledgement":                  {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"hold on a full record":            {ref(func(r *Reference) { r.skipFullHold = true }), "full/cancellation-evidence-held-until-space"},
+		"hold on a full record, launch":    {ref(func(r *Reference) { r.skipFullHold = true }), "launch/full/reads-check-a-fresh-record"},
 		// KyIdentity #473 §7.5 (K1 to K4).
 		"generation floor":                       {ref(func(r *Reference) { r.skipGenerationFloor = true }), "generation/lower"},
 		"generation floor, launch":               {ref(func(r *Reference) { r.skipGenerationFloor = true }), "launch/generation/lower"},
@@ -341,7 +345,7 @@ func TestWebClientHandlesEveryOpenCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, code := range []string{OK, RolledBack, Forked, Behind, CancelledSaved, CancelledDamaged, TooManyCancelled,
-		AccountTooManyCancelled, TooManyVaults, RecordFull, IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired} {
+		AccountTooManyCancelled, TooManyVaults, RecordFull, IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired, VaultHeld, PastHold} {
 		if !strings.Contains(string(source), "'"+code+"'") && !strings.Contains(string(source), "  "+code+": ") {
 			t.Errorf("client.ts does not handle the %q outcome", code)
 		}
@@ -444,5 +448,54 @@ func TestUsageBeforeCreatingAVault(t *testing.T) {
 				t.Errorf("%s: usage stored %v or appended %d", c.name, keys, tr.Appended)
 			}
 		}
+	}
+}
+
+// The cap scenarios' records reach the true maxima: evidence items are sorted and compacted when
+// an entry is written, so items that collapsed would leave the caps and the largest buckets
+// untested.
+func TestCapRecordsReachTheirMaxima(t *testing.T) {
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultID, other := g.vaultID(), uuid.NewString()
+	items := append(evidenceFor(vaultID, vaultclient.MaxSeenVaultEvidence), evidenceFor(other, vaultclient.MaxSeenEvidence-vaultclient.MaxSeenVaultEvidence)...)
+	slots := append(g.otherSlots(vaultclient.MaxSeenVaults-1), g.slot(g.b, 0, ""))
+	rec, err := g.newRecordWith(slots, items, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, v := len(rec.rec.Entry.Evidence), len(rec.rec.Evidence(vaultID)); n != vaultclient.MaxSeenEvidence || v != vaultclient.MaxSeenVaultEvidence {
+		t.Fatalf("the record holds %d items, %d for the vault; want %d and %d", n, v, vaultclient.MaxSeenEvidence, vaultclient.MaxSeenVaultEvidence)
+	}
+	sc, err := g.largestRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := sc.Steps[0].Served.Seen.Logs
+	id, err := sc.Config.Identity.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	largest, err := vaultclient.VerifySeen(vaultclient.SeenRead{Org: sc.Config.Org, User: sc.Config.User, Identities: []*vaultclient.Identity{id},
+		Pin: sc.Stored.SeenPin, Logs: logs, Launch: true}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, n, v := len(largest.Entry.Slots), len(largest.Entry.Evidence), len(largest.Evidence(vaultID)); s != vaultclient.MaxSeenVaults ||
+		n != vaultclient.MaxSeenEvidence || v != vaultclient.MaxSeenVaultEvidence {
+		t.Fatalf("%s holds %d slots and %d items, %d for the vault", LargestRecordScenario, s, n, v)
+	}
+	cancelled, err := vaultclient.DecodeCancelled(vaultID, []byte(*sc.Stored.Cancelled), sc.Stored.CancelledRecorded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct := map[vault.Head]bool{}
+	for _, w := range cancelled.Writes {
+		distinct[w.Head] = true
+	}
+	if len(distinct) != vaultclient.MaxCancelled {
+		t.Fatalf("the full list holds %d distinct writes, want %d", len(distinct), vaultclient.MaxCancelled)
 	}
 }

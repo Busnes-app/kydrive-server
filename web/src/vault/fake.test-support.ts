@@ -165,7 +165,7 @@ export class FakeVault {
     }
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
-    if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
+    if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
     const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
     const cancelled = JSON.parse(localStorage.getItem(cancelledKey) ?? '[]') as string[];
     if (entries.some(e => e.intent && cancelled.includes(e.intent))) return { code: 'cancelled_saved' };

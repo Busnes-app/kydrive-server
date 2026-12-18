@@ -94,9 +94,12 @@ and the WebAssembly adapter.
   so unsorted, duplicate or unknown-kind items are refused), padded to 64/256/1024/4096/5632 items
   and always present, at most `MaxSeenVaultEvidence` (4096) per vault and `MaxSeenEvidence`
   (5632) per account for its lifetime, `ErrTooManyCancelled` past either (`ErrAccountTooManyCancelled`,
-  which is one, past the account's: a reseed does not clear it). These are the owner's option C
+  which is one, past the account's: a reseed does not clear it). Each slot ends in a one-byte
+  hold (`SeenSlot.Held`): set when a cancellation meets a cap, kept by `CheckSeenFloors` with the
+  slot's feed head, epoch and Via unchanged, and ended only by the reseed or the record reset
+  (KyDrive K1 to K4); `CheckFeed` refuses any feed but a held slot's head (`ErrFeedPastHold`). These are the owner's option C
   caps, kept until KyIdentity's quota rises past 512 MiB: the largest entry stays under
-  KyIdentity's 2 MiB as base64 and two full logs (468,163,536 bytes with receipts) under its
+  KyIdentity's 2 MiB as base64 and two full logs (468,513,056 bytes with receipts) under its
   512 MiB, `TestSeenSizesAgainstKyIdentityLimits`; `Limits` returns them), signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
   recipient stanzas (a successor's second is the new key, any other entry's a discarded padding
@@ -142,8 +145,9 @@ and the WebAssembly adapter.
   and no intent is reconciled), publishes before display (§4.4), saves a cancelled write to its
   list, publishes the evidence to the record and only then deletes the intent (evidence alone,
   slots unchanged, when the feed already holds the write, on that open or a later one that
-  refuses the feed for it), records the head alone when the record cannot take the evidence
-  (`TooManyCancelled`, or `AccountTooManyCancelled`; writes held), treats KyIdentity's
+  refuses the feed for it), records the vault's hold, never the head alone, when the record cannot take the evidence or
+  its own list is full (`TooManyCancelled`, or `AccountTooManyCancelled`; writes held), keeps a
+  hold the record carries (`VaultHeld` read-only, `PastHold` past it), treats KyIdentity's
   `409 seen_heads_full` (`PutFull`; `SeenServed.Quota` models the retained bytes, an older log a
   stale pin keeps included) as held, not broken (`RecordFull`: the intent and list stay, the head
   shows read-only only when the record already holds it), refuses a vault the record has no room

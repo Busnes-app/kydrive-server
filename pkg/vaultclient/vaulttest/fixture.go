@@ -46,6 +46,12 @@ const (
 	// The record's evidence is full for the whole account (ErrAccountTooManyCancelled): held as
 	// TooManyCancelled, but moving the files to a new vault does not help.
 	AccountTooManyCancelled = "account_too_many_cancelled"
+	// The record holds the vault (SeenSlot.Held: a device's cancellation met a cap) and this
+	// device has no cap of its own: the held head is shown read-only and writes are held.
+	VaultHeld = "vault_held"
+	// The record holds the vault and the served feed is not its held head (ErrFeedPastHold):
+	// nothing is shown or stored.
+	PastHold = "past_hold"
 	// The record already holds MaxSeenVaults vaults and not this one (ErrTooManyVaults): nothing
 	// is shown or stored.
 	TooManyVaults = "too_many_vaults"

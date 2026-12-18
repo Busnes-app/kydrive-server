@@ -185,10 +185,10 @@ func (g *generator) recordReset() error {
 		return s
 	}
 	keep := map[string]string{id: IntentKeep}
-	g.add(Scenario{Name: "reset/account-cap-recovers", Spec: "docs/VAULT-INTEGRATION.md record reset: past the account's 5632 items a cancellation is held; after the owner's same-key reset every device recovers through a re-check, the held cancellation is recorded in a new log, and the old log replayed is refused",
+	g.add(Scenario{Name: "reset/account-cap-recovers", Spec: "docs/VAULT-INTEGRATION.md record reset: past the account's 5632 items a cancellation is held and the record holds the vault; after the owner's same-key reset every device recovers through a re-check, the held cancellation is recorded in a new log that no longer holds the vault, and the old log replayed is refused",
 		Stored: held, Second: g.peer(peer), Steps: []Step{
 			{Action: ActionOpen, Served: cancel(withSeen(g.honest(g.full[:4]), filled.served())),
-				Want: g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = AccountTooManyCancelled, keep, true })},
+				Want: g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = AccountTooManyCancelled, keep, true, 1 })},
 			{Action: ActionOpen, Served: cancel(withSeen(g.honest(g.full[:4]), g.gone(filled, 1))), Want: refusal(SeenRefused, nil)},
 			{Action: ActionRecheck, Want: Want{Code: OK, Stored: &rechecked}},
 			{Action: ActionOpen, Served: cancel(withSeen(g.honest(g.full[:4]), g.gone(filled, 1))),

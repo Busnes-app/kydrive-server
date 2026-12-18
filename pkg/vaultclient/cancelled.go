@@ -24,7 +24,8 @@ import (
 
 // MaxCancelled bounds a vault's cancelled list on one device, matching the record's
 // MaxSeenVaultEvidence. Past it a cancelled write is not recorded and its intent is kept, so the
-// vault stays held (read-only) until a manager moves it to a new workspace (reseed, §5.3); the
+// vault stays held (read-only), and the record holds it for every device (SeenSlot.Held), until a
+// manager moves it to a new workspace (reseed, §5.3); the
 // list, the intent and the record's evidence are kept, as the old vault stays read-only.
 const MaxCancelled = 4096
 
