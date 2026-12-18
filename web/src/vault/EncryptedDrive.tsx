@@ -118,8 +118,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   shown.current = { workspace: workspace.id, vault: workspace.vault };
   const role = session && phase === 'ready' ? session.role() : '';
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
-  const readOnly = !!session && session.readOnly();
-  const canEdit = (role === 'editor' || role === 'manager') && !readOnly && !assurance.held;
+  const canEdit = (role === 'editor' || role === 'manager') && !assurance.held;
   const canPurge = role === 'manager';
 
   // Public link is offered only while the server allows this account to make links.
@@ -495,7 +494,6 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {assurance.notRecorded && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>Not yet recorded for your other devices. Your latest change is saved here; it is recorded for your other devices when this workspace opens again, and further changes wait until then.</p>}
     {assurance.held && !assurance.notRecorded && !assurance.warning && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>An earlier change from this browser is still being checked, so changes wait. Refresh to check again.</p>}
     {assurance.warning && <div style={{ marginBottom: '1rem' }}><Alert>{assurance.warning}</Alert></div>}
-    {readOnly && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>This browser can't keep two tabs from writing at once, so encrypted files are read-only here.</p>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">
       {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}

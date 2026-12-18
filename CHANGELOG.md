@@ -8,8 +8,8 @@ Interface and behaviour changes, newest first.
   client opens and writes encrypted workspaces through the conformance suite's reference device,
   compiled into the vault WebAssembly and storing in the page's `localStorage`
   (`kyDriveVaultAsync`: `rollbackOpen`, `rollbackRestore`; `intentCreate`, `seenSign`, `seenOp`).
-  Every check and write holds the vault's Web Lock; browsers without Web Locks keep encrypted
-  files read-only. Each feed write stores its intent first and carries `KyDrive-Vault-Intent`.
+  Every check and write holds the vault's Web Lock; browsers without Web Locks do not open
+  encrypted files. Each feed write stores its intent first and carries `KyDrive-Vault-Intent`.
   New: the lifetime cancelled list, per-device acknowledgements of a restored copy, a "Not yet
   recorded for your other devices" marker, Accept the restored copy only with an operator notice,
   and Discard newer changes… behind the typed workspace name. New settings

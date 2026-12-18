@@ -103,7 +103,7 @@ const REFUSALS: Record<string, string> = {
 const REFUSED = 'This workspace\'s encrypted history could not be checked. Do not add files; tell your administrator.';
 const TOO_MANY = 'This workspace has too many cancelled changes on this device. Ask a manager to move it to a new workspace.';
 const HELD = 'An earlier change to this workspace is not yet recorded for your other devices. Try again shortly.';
-const READ_ONLY = 'This browser can\'t keep two tabs from writing at once, so encrypted files are read-only here. Use a current browser to make changes.';
+const NO_LOCKS = 'This browser can\'t keep two tabs from changing this workspace\'s records at once, so encrypted files don\'t open here. Use a current browser.';
 // MEMBERS_MOVED: the membership head moved during a check; the vault is opened again first.
 const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
 
@@ -170,8 +170,6 @@ export class VaultSession {
   // unavailable, so a new head stays closed while the record is deployed.
   useSeenToken(token: SeenToken) { this.seenToken = token; }
   assurance(): Assurance { return this.assured; }
-  // readOnly: without Web Locks two tabs could write at once, so nothing is written (§4.4).
-  readOnly(): boolean { return !navigator.locks; }
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
@@ -628,13 +626,15 @@ export class VaultSession {
   // loadTree and sync check the whole feed against every floor (rollback spec §4.3, §4.4): nothing
   // is listed or signed on the tree until the device confirmed and published it.
   async loadTree() { await this.sync(); }
-  async sync() { const { vault } = this.need(); await this.locked(vault, false, () => this.check()); }
+  async sync() { const { vault } = this.need(); await this.locked(vault, () => this.check()); }
 
   // locked runs work inside the vault's Web Lock, which the browser gives one tab at a time and
-  // releases when that tab closes or crashes (§4.4). Without Web Locks nothing is written.
-  private async locked<T>(vault: string, write: boolean, work: () => Promise<T>): Promise<T> {
+  // releases when that tab closes or crashes (§4.4). Without Web Locks nothing opens.
+  private async locked<T>(vault: string, work: () => Promise<T>): Promise<T> {
     if (this.holding) return work();
-    if (!navigator.locks) { if (write) throw new Error(READ_ONLY); return work(); }
+    // Even a read saves floors, and two tabs saving them at once could lower one: no Web Locks,
+    // no encrypted files.
+    if (!navigator.locks) throw new VaultRefused(NO_LOCKS);
     return navigator.locks.request(lockName(this.user, vault), { mode: 'exclusive' }, async () => {
       this.holding = true;
       try { return await work(); } finally { this.holding = false; }
@@ -783,7 +783,7 @@ export class VaultSession {
   // save sends nothing), send it with the intent, then reconcile again, which publishes its head
   // or records its cancellation.
   private async write<T>(vault: string, entry: () => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>): Promise<T> {
-    return this.locked(vault, true, async () => {
+    return this.locked(vault, async () => {
       await this.check();
       if (this.assured.held) throw new Error(this.assured.warning || HELD);
       const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry() });

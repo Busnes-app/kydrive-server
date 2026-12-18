@@ -31,7 +31,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
   json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every
-  `Update` all or nothing, rolled back on a JavaScript exception) and `jsTransport` (the page's
+  `Update` all or nothing, rolled back on a JavaScript exception, and saving every value before
+  removing any key, so a page that dies midway keeps an intent and its cancellation both) and `jsTransport` (the page's
   promise-returning methods, awaited from a goroutine). The account, org and keys come from the
   linked account and unlocked identity, never from the page. An open that shows a head installs
   its session and confirmed tree as the open vault; anything else leaves an unconfirmed tree.

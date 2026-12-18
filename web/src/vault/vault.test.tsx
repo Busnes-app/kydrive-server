@@ -380,12 +380,15 @@ describe('vault client', () => {
     expect((err as Error).message).toBe('A change this device cancelled was saved anyway. Tell your administrator.');
   });
 
-  it('keeps encrypted files read-only without Web Locks', async () => {
+  it('opens nothing without Web Locks: even a read saves floors another tab could lower', async () => {
     const { s, vault } = await readyVault();
     locks = undefined;
-    expect(s.readOnly()).toBe(true);
-    await s.loadTree(); // reading still works
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('read-only');
+    const runs = fake.runs.length;
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toContain('encrypted files don\'t open here');
+    expect(fake.runs.length).toBe(runs); // the device never ran
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('don\'t open here');
     expect(fake.requests.some(r => /\/items\//.test(r.url))).toBe(false);
   });
 
@@ -840,16 +843,24 @@ describe('EncryptedDrive', () => {
     expect(fake.runs.some(r => r.input.Acknowledge === true)).toBe(true);
   });
 
-  it('marks files not yet recorded for the other devices, and shows a browser without Web Locks as read-only', async () => {
+  it('marks files not yet recorded for the other devices', async () => {
     const { vault } = await readyVault();
     fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, not_recorded: true });
-    locks = undefined;
     resetVaultSession();
     render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(/^Not yet recorded for your other devices\./)).toBeTruthy();
-    expect(screen.getByText(/encrypted files are read-only here/)).toBeTruthy();
+  });
+
+  it('shows why encrypted files do not open in a browser without Web Locks', async () => {
+    const { vault } = await readyVault();
+    locks = undefined;
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/encrypted files don't open here/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
   });
 

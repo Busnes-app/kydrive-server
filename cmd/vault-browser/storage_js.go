@@ -70,11 +70,13 @@ func (s browserStorage) Update(set map[string][]byte, remove []string) (err erro
 			}
 		}
 	}()
-	for _, k := range remove {
-		s.ls.Call("removeItem", k)
-	}
+	// Everything set is saved before anything is removed: a page that dies in between keeps an
+	// intent and its cancellation both, never neither (the next check settles it again).
 	for k, v := range set {
 		s.ls.Call("setItem", k, string(v))
+	}
+	for _, k := range remove {
+		s.ls.Call("removeItem", k)
 	}
 	return nil
 }
