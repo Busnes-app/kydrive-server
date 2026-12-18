@@ -4,6 +4,18 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback protection, launch configuration and shared cancellation evidence** (rollback
+  protection spec, 18 Dec revision, row 2b): seen-heads entries move to encoding version 2 with
+  a padded cancellation-evidence section (version 1 entries are refused). `SeenRecord.Append`
+  and `StartSeen` take evidence to add, `Rotate` and rollovers carry it, `CheckSeenFloors` keeps
+  it, and `FeedCheck.Evidence` makes `CheckFeed` refuse a feed holding a head or entry another
+  device of the account cancelled (`ErrFeedCancelledElsewhere`). `SeenEntrySize` takes the
+  slot and evidence buckets. `SeenRead.Launch` verifies the record without a seen-heads witness;
+  `SeenRecord.Witnessed` says which. The conformance suite runs every scenario without the
+  witness too, keeps the vault closed whenever the record cannot be read (no equal-pin
+  exception), and gains a second device, evidence publishing before an intent is deleted, and
+  a joint KyDrive and feed-witness rollback during a record outage. Fixtures are version 3.
+
 - **Vault rollback protection in the web client** (rollback protection spec §4.4, §5): the web
   client opens and writes encrypted workspaces through the conformance suite's reference device,
   compiled into the vault WebAssembly and storing in the page's `localStorage`
@@ -16,8 +28,8 @@ Interface and behaviour changes, newest first.
   `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` with the relay
   `GET`/`POST /api/vault-seen-witness/{log}`; `GET /api/vault/config` adds `deployment`,
   `notice_keys` and, with the seen-heads witness, `seen_witness_key` and `identity_origin`.
-  `vaulttest` adds `Config.Recovery`, `Result.Session`/`Tree`, `RestartByLink`, `OpenAcknowledging` and recordless
-  deployments (no seen-heads witness key). The web vault's old browser-side feed check and
+  `vaulttest` adds `Config.Recovery`, `Result.Session`/`Tree`, `RestartByLink`, `OpenAcknowledging`; with no
+  seen-heads witness key the suite runs row 2b's launch mode (record read live, no witness). The web vault's old browser-side feed check and
   restored-copy flow are removed.
 - **Vault rollback-protection conformance suite** (rollback protection spec §8):
   `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a

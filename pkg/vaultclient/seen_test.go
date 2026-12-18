@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -193,13 +194,13 @@ func TestSeenHeadsRecord(t *testing.T) {
 	id := must(GenerateIdentity())
 	s := newSeenServer(t, id)
 	a, b := uuid.NewString(), uuid.NewString()
-	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, false)))
 	r := s.head(id)
 	if r.Reduced(a) || !r.Reduced(b) || r.Log != 0 || r.Head.Sequence != 2 {
 		t.Fatalf("record %+v", r)
 	}
 	pin := r.Pin()
-	writes := must(r.Append(id, s.device, []SeenSlot{slot(a, 2, 3, 0, ""), slot(b, 1, 2, 0, "")}, 0))
+	writes := must(r.Append(id, s.device, []SeenSlot{slot(a, 2, 3, 0, ""), slot(b, 1, 2, 0, "")}, nil, 0))
 	if len(writes) != 1 || writes[0].Link.Link.Previous != r.Head.Hash {
 		t.Fatalf("append %+v does not follow the head (If-Match)", writes)
 	}
@@ -217,7 +218,7 @@ func TestSeenHeadsRecord(t *testing.T) {
 		t.Fatalf("slot %+v", got)
 	}
 	// Older heads are refused by Append itself.
-	if _, err := r2.Append(id, s.device, []SeenSlot{slot(a, 2, 2, 0, "")}, 0); err == nil {
+	if _, err := r2.Append(id, s.device, []SeenSlot{slot(a, 2, 2, 0, "")}, nil, 0); err == nil {
 		t.Fatal("append dropped a floor")
 	}
 	// A fork against the local pin.
@@ -279,12 +280,12 @@ func TestSeenHeadsRecord(t *testing.T) {
 		for range n {
 			slots = append(slots, slot(uuid.NewString(), 1, 2, 0, ""))
 		}
-		return len(must(StartSeen(id, s.org, s.user, s.device, slots, 0, false)).Link.Sealed)
+		return len(must(StartSeen(id, s.org, s.user, s.device, slots, nil, 0, false)).Link.Sealed)
 	}
 	if size(1) != size(16) || size(16) >= size(17) || size(17) != size(64) {
 		t.Errorf("sizes %d %d %d %d", size(1), size(16), size(17), size(64))
 	}
-	if _, err := StartSeen(id, s.org, s.user, s.device, make([]SeenSlot, MaxSeenVaults+1), 0, false); err == nil {
+	if _, err := StartSeen(id, s.org, s.user, s.device, make([]SeenSlot, MaxSeenVaults+1), nil, 0, false); err == nil {
 		t.Error("an entry above the vault limit")
 	}
 }
@@ -306,7 +307,7 @@ func TestSeenHeadsIntermediateDrop(t *testing.T) {
 	id := must(GenerateIdentity())
 	s := newSeenServer(t, id)
 	a := uuid.NewString()
-	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 5, 0, "")}, 0, false)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 5, 0, "")}, nil, 0, false)))
 	pin := s.head(id).Pin()
 	s.put(s.forge(id, 0, SeenNormal, []SeenSlot{slot(a, 1, 3, 0, "")}, nil)) // drops the feed floor
 	s.put(s.forge(id, 0, SeenNormal, []SeenSlot{slot(a, 1, 6, 0, "")}, nil)) // and restores it
@@ -337,11 +338,11 @@ func TestSeenHeadsDropAndRestoreBeforeRollover(t *testing.T) {
 
 	// Honest: a full log rolls over through Append, and every device reads across it.
 	s := newSeenServer(t, id)
-	s.put(must(StartSeen(id, s.org, s.user, s.device, high, 0, false)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, high, nil, 0, false)))
 	early := s.head(id).Pin()
 	s.fillLog(id, 0, SeenLogEntries, high)
 	r := s.head(id)
-	writes := must(r.Append(id, s.device, high, 0))
+	writes := must(r.Append(id, s.device, high, nil, 0))
 	if len(writes) != 2 || writes[0].Log != 0 || writes[1].Log != 1 {
 		t.Fatalf("append at a full log: %+v", writes)
 	}
@@ -387,7 +388,7 @@ func TestSeenHeadsDropAndRestoreBeforeRollover(t *testing.T) {
 		},
 	} {
 		s := newSeenServer(t, id)
-		s.put(must(StartSeen(id, s.org, s.user, s.device, high, 0, false)))
+		s.put(must(StartSeen(id, s.org, s.user, s.device, high, nil, 0, false)))
 		pin := s.head(id).Pin()
 		build(s)
 		if _, err := s.read(ids(id), &pin); err == nil {
@@ -412,7 +413,7 @@ func TestSeenHeadsDropAndRestoreBeforeRollover(t *testing.T) {
 		},
 	} {
 		s := newSeenServer(t, id)
-		s.put(must(StartSeen(id, s.org, s.user, s.device, high, 0, false)))
+		s.put(must(StartSeen(id, s.org, s.user, s.device, high, nil, 0, false)))
 		pin := s.head(id).Pin()
 		build(s)
 		if _, err := s.read(ids(id), &pin); err == nil {
@@ -430,7 +431,7 @@ func TestSeenHeadsRotationAcrossRollover(t *testing.T) {
 	a := uuid.NewString()
 	slots := []SeenSlot{slot(a, 1, 2, 0, "")}
 	s := newSeenServer(t, old, replacement)
-	s.put(must(StartSeen(old, s.org, s.user, s.device, slots, 0, false)))
+	s.put(must(StartSeen(old, s.org, s.user, s.device, slots, nil, 0, false)))
 	pin := s.head(old).Pin()
 	s.put(s.forge(old, 0, SeenNormal, slots, nil))
 	s.put(must(s.head(old).Rotate(old, replacement, s.device))...)
@@ -442,7 +443,7 @@ func TestSeenHeadsRotationAcrossRollover(t *testing.T) {
 		t.Fatal("a device with only the old key read the new key's log")
 	}
 	s.fillLog(replacement, 1, SeenLogEntries, slots)
-	s.put(must(s.head(replacement).Append(replacement, s.device, slots, 0))...)
+	s.put(must(s.head(replacement).Append(replacement, s.device, slots, nil, 0))...)
 	if r, err := s.read(ids(old, replacement), &pin); err != nil || r.Log != 2 {
 		t.Fatalf("pinned read across rotation and rollover: %+v %v", r, err)
 	}
@@ -458,7 +459,7 @@ func TestSeenHeadsRotationAcrossRollover(t *testing.T) {
 	// successor does not name the key that log is signed with.
 	third := must(GenerateIdentity())
 	s2 := newSeenServer(t, old, replacement, third)
-	s2.put(must(StartSeen(old, s2.org, s2.user, s2.device, slots, 0, false)))
+	s2.put(must(StartSeen(old, s2.org, s2.user, s2.device, slots, nil, 0, false)))
 	pin2 := s2.head(old).Pin()
 	oldKey, thirdKey := old.PublicKey(), third.PublicKey()
 	succ := s2.forge(old, 0, SeenSuccessor, slots, func(e *SeenEntry) { e.Key = &thirdKey })
@@ -476,13 +477,13 @@ func TestSeenHeadsReducedAssurance(t *testing.T) {
 	id := must(GenerateIdentity())
 	s := newSeenServer(t, id)
 	a := uuid.NewString()
-	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, true)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, true)))
 	r := s.head(id)
 	if !r.Reduced(a) || !r.NoContinuity {
 		t.Fatal("a log without continuity is not reduced")
 	}
 	s2 := newSeenServer(t, id)
-	s2.put(must(StartSeen(id, s2.org, s2.user, s2.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	s2.put(must(StartSeen(id, s2.org, s2.user, s2.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, false)))
 	pin := s2.head(id).Pin()
 	if s2.head(id).Reduced(a) {
 		t.Fatal("an anchored record is reduced")
@@ -499,7 +500,7 @@ func TestSeenHeadsReducedAssurance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2.put(must(anchored.Append(id, s2.device, anchored.Entry.Slots, anchored.WitnessRestoredMS))...)
+	s2.put(must(anchored.Append(id, s2.device, anchored.Entry.Slots, nil, anchored.WitnessRestoredMS))...)
 	if s2.head(id).Reduced(a) {
 		t.Fatal("still reduced after a pinned device re-anchored")
 	}
@@ -555,9 +556,9 @@ func TestSeenHeadsReplayedEntry(t *testing.T) {
 	id := must(GenerateIdentity())
 	s := newSeenServer(t, id)
 	a := uuid.NewString()
-	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, false)))
 	pin := s.head(id).Pin()
-	s.put(must(s.head(id).Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, 0))...)
+	s.put(must(s.head(id).Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, nil, 0))...)
 	last := s.logs[0][len(s.logs[0])-1]
 	s.put(SeenWrite{Log: 0, Link: SeenLink{Link: vault.Link{Sequence: last.Link.Sequence + 1, Previous: last.Link.Hash(), Record: last.Link.Record}, Sealed: last.Sealed}})
 	if _, err := s.read(ids(id), &pin); err == nil {
@@ -572,10 +573,10 @@ func TestSeenHeadsWitnessMismatch(t *testing.T) {
 	id := must(GenerateIdentity())
 	s := newSeenServer(t, id)
 	a := uuid.NewString()
-	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, false)))
 	r := s.head(id)
 	pin := r.Pin()
-	unforwarded := must(r.Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, 0))[0]
+	unforwarded := must(r.Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, nil, 0))[0]
 	logs := s.serve(&pin)
 	logs[0].Links = append(logs[0].Links, unforwarded.Link)
 	if _, err := s.readLogs(ids(id), &pin, logs); !errors.Is(err, ErrSeenRefused) {
@@ -596,7 +597,7 @@ func TestSeenHeadsWitnessMismatch(t *testing.T) {
 	other.witnessKey, other.publisher = s.witnessKey, s.publisher
 	other.newWitness(false)
 	other.org, other.user = s.org, "usr_b"
-	other.put(must(StartSeen(id, other.org, other.user, other.device, []SeenSlot{slot(a, 1, 2, 0, "")}, 0, false)))
+	other.put(must(StartSeen(id, other.org, other.user, other.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, false)))
 	if err := read(must(other.witness.Current(t.Context(), other.ids[0])), s.witnessKey.Public()); err == nil {
 		t.Fatal("a checkpoint of another account's log")
 	}
@@ -624,11 +625,11 @@ func TestSeenHeadsContinuityAcrossRollover(t *testing.T) {
 	slots := []SeenSlot{slot(a, 1, 2, 0, "")}
 	s := newSeenServer(t, id)
 	s.noContinuity = true
-	s.put(must(StartSeen(id, s.org, s.user, s.device, slots, 0, true)))
+	s.put(must(StartSeen(id, s.org, s.user, s.device, slots, nil, 0, true)))
 	pin := s.head(id).Pin()
 	for log := int64(0); log < 2; log++ {
 		s.fillLog(id, log, SeenLogEntries, slots)
-		s.put(must(s.head(id).Append(id, s.device, slots, 0))...)
+		s.put(must(s.head(id).Append(id, s.device, slots, nil, 0))...)
 		fresh := s.head(id)
 		if fresh.Log != log+1 || !fresh.NoContinuity || !fresh.Reduced(a) {
 			t.Fatalf("after rollover %d: log %d, no continuity %v, reduced %v", log+1, fresh.Log, fresh.NoContinuity, fresh.Reduced(a))
@@ -647,7 +648,7 @@ func TestSeenHeadsContinuityAcrossRollover(t *testing.T) {
 	}
 	r := newSeenServer(t, id)
 	r.noContinuity = true
-	r.put(must(StartSeen(id, r.org, r.user, r.device, slots, 0, true)))
+	r.put(must(StartSeen(id, r.org, r.user, r.device, slots, nil, 0, true)))
 	rpin := r.head(id).Pin()
 	r.fillLog(id, 0, SeenLogEntries, slots)
 	r.put(r.forge(id, 0, SeenRollover, slots, nil))
@@ -666,10 +667,10 @@ func TestSeenSealedSizeIndependentOfKind(t *testing.T) {
 	old, replacement := must(GenerateIdentity()), must(GenerateIdentity())
 	slots := []SeenSlot{slot(uuid.NewString(), 1, 2, 0, "")}
 	s := newSeenServer(t, old, replacement)
-	start := must(StartSeen(old, s.org, s.user, s.device, slots, 0, false))
+	start := must(StartSeen(old, s.org, s.user, s.device, slots, nil, 0, false))
 	s.put(start)
 	s.fillLog(old, 0, SeenLogEntries, slots)
-	roll := must(s.head(old).Append(old, s.device, slots, 0))
+	roll := must(s.head(old).Append(old, s.device, slots, nil, 0))
 	s.put(roll...)
 	rot := must(s.head(old).Rotate(old, replacement, s.device))
 	want := len(start.Link.Sealed)
@@ -678,5 +679,223 @@ func TestSeenSealedSizeIndependentOfKind(t *testing.T) {
 		if len(l.Sealed) != want {
 			t.Errorf("%s: %d bytes, a normal entry %d", name, len(l.Sealed), want)
 		}
+	}
+}
+
+func (s *seenServer) readLaunch(ids []*Identity, pin *SeenPin, logs []SeenLogLinks) (SeenRecord, error) {
+	return VerifySeen(SeenRead{Org: s.org, User: s.user, Identities: ids, Pin: pin, Logs: logs, Launch: true}, time.Now())
+}
+
+// Shared cancellation evidence (§4.2, §4.4): Append adds items to the head's, rollovers and
+// rotations carry them, an entry that drops one is refused even when a later one restores it,
+// and the caps refuse a cancellation past 256 items per vault or 4096 per account.
+func TestSeenHeadsEvidence(t *testing.T) {
+	t.Parallel()
+	old, replacement := must(GenerateIdentity()), must(GenerateIdentity())
+	a, b := uuid.NewString(), uuid.NewString()
+	slots := []SeenSlot{slot(a, 1, 2, 0, "")}
+	item := func(vaultID string, kind SeenEvidenceKind, label string) SeenEvidence {
+		return SeenEvidence{Vault: vaultID, Kind: kind, Digest: vault.Digest([]byte(label))}
+	}
+	first := []SeenEvidence{item(a, EvidenceRecord, "r1"), item(a, EvidenceHead, "h1"), item(a, EvidenceHead, "h1")}
+	s := newSeenServer(t, old, replacement)
+	s.put(must(StartSeen(old, s.org, s.user, s.device, slots, first, 0, false)))
+	pin := s.head(old).Pin()
+	if got := s.head(old).Evidence(a); len(got) != 2 || got[0].Kind != EvidenceHead || !s.head(old).HoldsEvidence(first) {
+		t.Fatalf("evidence sorted and unique: %+v", got)
+	}
+	s.put(must(s.head(old).Append(old, s.device, slots, []SeenEvidence{item(b, EvidenceHead, "h2")}, 0))...)
+	if got := s.head(old); len(got.Entry.Evidence) != 3 || len(got.Evidence(b)) != 1 || len(got.Evidence(uuid.NewString())) != 0 {
+		t.Fatalf("appended evidence: %+v", got.Entry.Evidence)
+	}
+	// An entry that drops an item, then one that restores it: refused from a pin and fresh.
+	kept := s.head(old).Entry.Evidence
+	s.put(s.forge(old, 0, SeenNormal, slots, func(e *SeenEntry) { e.Evidence = kept[1:] }))
+	s.put(s.forge(old, 0, SeenNormal, slots, func(e *SeenEntry) { e.Evidence = kept }))
+	if _, err := s.read(ids(old), &pin); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("an intermediate entry dropped an evidence item: %v", err)
+	}
+	if _, err := s.readLaunch(ids(old), &pin, s.serve(&pin)); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("launch read: an intermediate entry dropped an evidence item: %v", err)
+	}
+
+	// Rollover and rotation carry the items; a next log's first entry without them is refused.
+	r := newSeenServer(t, old, replacement)
+	r.put(must(StartSeen(old, r.org, r.user, r.device, slots, first, 0, false)))
+	rpin := r.head(old).Pin()
+	r.fillLog(old, 0, SeenLogEntries, slots) // forged without the items
+	r2 := newSeenServer(t, old, replacement)
+	r2.put(must(StartSeen(old, r2.org, r2.user, r2.device, slots, first, 0, false)))
+	r2pin := r2.head(old).Pin()
+	items := r2.head(old).Entry.Evidence
+	for int64(len(r2.logs[0])) < SeenLogEntries {
+		r2.put(r2.forge(old, 0, SeenNormal, slots, func(e *SeenEntry) { e.Evidence = items }))
+	}
+	roll := must(r2.head(old).Append(old, r2.device, slots, nil, 0))
+	r2.put(roll...)
+	if got := r2.head(old); got.Log != 1 || !got.HoldsEvidence(first) {
+		t.Fatalf("rollover dropped evidence: log %d", got.Log)
+	}
+	if _, err := r2.read(ids(old), &r2pin); err != nil {
+		t.Fatalf("an honest rollover with evidence: %v", err)
+	}
+	r2.put(must(r2.head(old).Rotate(old, replacement, r2.device))...)
+	if got := r2.head(replacement); got.Log != 2 || !got.HoldsEvidence(first) {
+		t.Fatal("rotation dropped evidence")
+	}
+	if _, err := r2.read(ids(replacement, old), &r2pin); err != nil {
+		t.Fatalf("a rotation with evidence: %v", err)
+	}
+	if _, err := r.read(ids(old), &rpin); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("entries without the first entry's evidence: %v", err)
+	}
+
+	// Caps: 256 items per vault, 4096 per account.
+	many := func(vaultID string, n int) []SeenEvidence {
+		out := make([]SeenEvidence, n)
+		for i := range out {
+			out[i] = item(vaultID, EvidenceRecord, vaultID+strconv.Itoa(i))
+		}
+		return out
+	}
+	c := newSeenServer(t, old)
+	c.put(must(StartSeen(old, c.org, c.user, c.device, slots, many(a, MaxSeenVaultEvidence), 0, false)))
+	if _, err := c.head(old).Append(old, c.device, slots, many(a, MaxSeenVaultEvidence+1)[MaxSeenVaultEvidence:], 0); !errors.Is(err, ErrTooManyCancelled) {
+		t.Fatalf("the 257th item for a vault: %v", err)
+	}
+	var account []SeenEvidence
+	for range MaxSeenEvidence / MaxSeenVaultEvidence {
+		account = append(account, many(uuid.NewString(), MaxSeenVaultEvidence)...)
+	}
+	if _, err := StartSeen(old, c.org, c.user, c.device, slots, account, 0, false); err != nil {
+		t.Fatalf("4096 items: %v", err)
+	}
+	if _, err := StartSeen(old, c.org, c.user, c.device, slots, append(account, item(b, EvidenceHead, "one more")), 0, false); !errors.Is(err, ErrTooManyCancelled) {
+		t.Fatalf("4097 items: %v", err)
+	}
+	// An unsorted, duplicated or invalid item cannot be encoded.
+	e := c.head(old).Entry
+	for name, edit := range map[string]func([]SeenEvidence) []SeenEvidence{
+		"unsorted":  func(v []SeenEvidence) []SeenEvidence { v[0], v[1] = v[1], v[0]; return v },
+		"duplicate": func(v []SeenEvidence) []SeenEvidence { v[1] = v[0]; return v },
+		"kind":      func(v []SeenEvidence) []SeenEvidence { v[0].Kind = 3; return v },
+		"digest":    func(v []SeenEvidence) []SeenEvidence { v[0].Digest = "x"; return v },
+	} {
+		bad := e
+		bad.Evidence = edit(slices.Clone(e.Evidence))
+		if _, err := bad.encode(); err == nil {
+			t.Errorf("%s evidence encoded", name)
+		}
+	}
+}
+
+// Version 1 entries (no evidence section) are refused: every entry has one encoding.
+func TestSeenDecodeRefusesVersion1(t *testing.T) {
+	e := SeenEntry{Org: uuid.NewString(), User: "usr_a", Device: uuid.NewString(), Sequence: 2, Previous: vault.Digest([]byte("log")),
+		Slots: []SeenSlot{slot(uuid.NewString(), 1, 2, 0, "")}}
+	encoded := must(e.encode())
+	if _, err := decodeSeen(encoded); err != nil {
+		t.Fatal(err)
+	}
+	encoded[4] = 1
+	if _, err := decodeSeen(encoded); err == nil {
+		t.Fatal("a version 1 entry decoded")
+	}
+	v1 := slices.Clone(encoded[:len(encoded)-4-64*seenEvidenceBytes])
+	if _, err := decodeSeen(v1); err == nil {
+		t.Fatal("an entry without the evidence section decoded")
+	}
+}
+
+// The launch read rule (§4.2): with no seen-heads witness, VerifySeen runs every check but the
+// witness's, on a live read, and says the head was not witnessed. Launch mode is explicit: no
+// witness without it, or a witness with it, is refused.
+func TestVerifySeenLaunch(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	a := uuid.NewString()
+	s := newSeenServer(t, id)
+	s.put(must(StartSeen(id, s.org, s.user, s.device, []SeenSlot{slot(a, 1, 2, 0, "")}, nil, 0, false)))
+	pin := s.head(id).Pin()
+	s.put(must(s.head(id).Append(id, s.device, []SeenSlot{slot(a, 1, 3, 0, "")}, nil, 0))...)
+	rec, err := s.readLaunch(ids(id), &pin, s.serve(&pin))
+	if err != nil || rec.Witnessed || rec.Head.Sequence != 3 || rec.WitnessRestoredMS != 0 {
+		t.Fatalf("launch read: %+v %v", rec, err)
+	}
+	if w := s.head(id); !w.Witnessed {
+		t.Fatal("a witnessed read is not marked witnessed")
+	}
+	cp := must(s.witness.Current(t.Context(), s.ids[0]))
+	for name, in := range map[string]SeenRead{
+		"no witness, not launch": {Org: s.org, User: s.user, Identities: ids(id), Logs: s.serve(nil)},
+		"witness and launch":     {Org: s.org, User: s.user, Identities: ids(id), Logs: s.serve(nil), Witness: s.witnessKey.Public(), Checkpoint: cp, Launch: true},
+		"witness key and launch": {Org: s.org, User: s.user, Identities: ids(id), Logs: s.serve(nil), Witness: s.witnessKey.Public(), Launch: true},
+		"checkpoint and launch":  {Org: s.org, User: s.user, Identities: ids(id), Logs: s.serve(nil), Checkpoint: cp, Launch: true},
+	} {
+		if _, err := VerifySeen(in, time.Now()); !errors.Is(err, ErrSeenRefused) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The pin is the only check on KyIdentity: an older head, a fork from the pin or a gap is
+	// refused; a fresh device accepts what is served (the launch residual).
+	newer := s.head(id).Pin()
+	if _, err := s.readLaunch(ids(id), &newer, s.serve(&pin)); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("a head older than the pin: %v", err)
+	}
+	forked := newer
+	forked.Head.Hash = vault.Digest([]byte("fork"))
+	if _, err := s.readLaunch(ids(id), &forked, s.serve(&newer)); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("a fork from the pin: %v", err)
+	}
+	s.put(must(s.head(id).Append(id, s.device, []SeenSlot{slot(a, 1, 4, 0, "")}, nil, 0))...)
+	gap := s.serve(&pin)
+	gap[0].Links = append(gap[0].Links[:1:1], gap[0].Links[2])
+	if _, err := s.readLaunch(ids(id), &pin, gap); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("a gap: %v", err)
+	}
+	older := s.serve(nil)
+	older[0].Links = older[0].Links[:2]
+	if r, err := s.readLaunch(ids(id), nil, older); err != nil || r.Head.Sequence != 3 {
+		t.Fatalf("a fresh device reads what is served: %v", err)
+	}
+	// A forged entry is refused in launch mode too.
+	if _, err := s.readLaunch(ids(id), nil, s.withForged(id, must(GenerateIdentity()), nil)); !errors.Is(err, ErrSeenRefused) {
+		t.Fatalf("an entry signed by another key: %v", err)
+	}
+}
+
+// Row 2b's size check (§4.2): the largest entry, at the largest vault and evidence buckets, fits
+// KyIdentity's sealed-entry limit, and the bytes KyIdentity must retain are reported against
+// its per-account quota (docs/SEEN-HEADS.md in KyIdentity-server: 2 MiB per sealed entry as
+// base64, 512 MiB retained per account, 1,024 entries per log).
+func TestSeenSizesAgainstKyIdentityLimits(t *testing.T) {
+	const entryLimit, accountQuota = 2 << 20, 512 << 20
+	id := must(GenerateIdentity())
+	slots := make([]SeenSlot, MaxSeenVaults)
+	for i := range slots {
+		slots[i] = slot(uuid.NewString(), 1, 2, 0, "")
+	}
+	evidence := make([]SeenEvidence, MaxSeenEvidence)
+	for i := range evidence {
+		evidence[i] = SeenEvidence{Vault: slots[i/MaxSeenVaultEvidence].Vault, Kind: EvidenceRecord, Digest: vault.Digest([]byte(strconv.Itoa(i)))}
+	}
+	w := must(StartSeen(id, uuid.NewString(), "usr_a", uuid.NewString(), slots, evidence, 0, false))
+	sealed := len(w.Link.Sealed)
+	stored := (sealed + 2) / 3 * 4 // KyIdentity stores and counts the base64 text
+	plain := SeenEntrySize(MaxSeenVaults, MaxSeenEvidence)
+	// A full log is 512 entries and its rollover, and the next log's first entry is written
+	// with them; a device pinned in the full log keeps it all retained.
+	full := (SeenLogEntries + 2) * stored
+	t.Logf("largest entry: plaintext %d, sealed %d, stored as base64 %d (limit %d)", plain, sealed, stored, entryLimit)
+	t.Logf("a full log and the next log's first entry: %d bytes stored; two full logs: %d; quota %d (fits %d entries)",
+		full, 2*full, accountQuota, accountQuota/stored)
+	if full > accountQuota {
+		t.Logf("KyIdentity's per-account quota is below one full log at the largest buckets: raise it to at least %d bytes", full)
+	}
+	if stored > entryLimit {
+		t.Errorf("the largest entry, %d bytes as base64, is over KyIdentity's %d", stored, entryLimit)
+	}
+	if small := len(must(StartSeen(id, uuid.NewString(), "usr_a", uuid.NewString(), slots[:1], nil, 0, false)).Link.Sealed); small >= sealed {
+		t.Errorf("the smallest bucket %d is not below the largest %d", small, sealed)
 	}
 }

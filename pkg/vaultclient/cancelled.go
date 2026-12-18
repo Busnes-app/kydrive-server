@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"time"
 
@@ -36,6 +37,9 @@ var (
 	// ErrFeedCancelledSaved: the served feed holds a write this device cancelled. Nothing from
 	// it is shown or published.
 	ErrFeedCancelledSaved = errors.New("A change this device cancelled was saved anyway. Tell your administrator.")
+	// ErrFeedCancelledElsewhere: the served feed holds a write another device of the account
+	// cancelled (the seen-heads record's evidence). It is an ErrFeedCancelledSaved.
+	ErrFeedCancelledElsewhere error = cancelledElsewhere{}
 	// ErrTooManyCancelled: the cancelled list is full; the intent stays and the vault is held.
 	ErrTooManyCancelled = errors.New("This device has too many cancelled changes for this workspace. Ask a manager to move it to a new workspace.")
 	// ErrCancelledDamaged: the stored list does not parse or verify; the vault stays closed.
@@ -43,6 +47,14 @@ var (
 	// ErrIntentDamaged: a stored write intent does not parse or verify; the vault stays closed.
 	ErrIntentDamaged = errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
 )
+
+type cancelledElsewhere struct{}
+
+func (cancelledElsewhere) Error() string {
+	return "A change one of your devices cancelled was saved anyway. Tell your administrator."
+}
+
+func (cancelledElsewhere) Is(target error) bool { return target == ErrFeedCancelledSaved }
 
 // CancelledWrite is one cancelled write: the head it would have produced and the record digest
 // of every entry it carried.
@@ -234,6 +246,11 @@ func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancel
 	if t.holdsHead(in.Head) {
 		return IntentPublish, nil
 	}
+	// Already on the list: an earlier open cancelled it, and its evidence is still to count in
+	// the record before the intent goes.
+	if slices.ContainsFunc(c.Writes, func(w CancelledWrite) bool { return w.Head == in.Head && slices.Equal(w.Records, in.Records) }) {
+		return IntentCancelled, nil
+	}
 	if answer != CancelCancelled && answer != CancelExpired {
 		return IntentKeep, nil
 	}
@@ -253,22 +270,38 @@ func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancel
 }
 
 // checkCancelled refuses a served feed holding a cancelled head, or any entry whose record a
-// cancelled write carried.
-func (t *Tree) checkCancelled(c *Cancelled) error {
-	if c == nil {
-		return nil
-	}
-	if c.check(t.vault) != nil {
-		return ErrCancelledDamaged
-	}
-	for _, w := range c.Writes {
-		if t.holdsHead(w.Head) {
-			return ErrFeedCancelledSaved
+// cancelled write carried: on this device's list, or in the record's evidence.
+func (t *Tree) checkCancelled(c *Cancelled, evidence []SeenEvidence) error {
+	if c != nil {
+		if c.check(t.vault) != nil {
+			return ErrCancelledDamaged
 		}
-		for _, r := range w.Records {
-			if t.records[r] {
+		for _, w := range c.Writes {
+			if t.holdsHead(w.Head) {
 				return ErrFeedCancelledSaved
 			}
+			for _, r := range w.Records {
+				if t.records[r] {
+					return ErrFeedCancelledSaved
+				}
+			}
+		}
+	}
+	if len(evidence) == 0 {
+		return nil
+	}
+	heads := make(map[string]bool, len(t.links))
+	for _, hash := range t.links {
+		heads[hash] = true
+	}
+	for _, v := range evidence {
+		switch {
+		case v.Vault != t.vault:
+			return ErrSeenRefused
+		case v.Kind == EvidenceHead && heads[v.Digest], v.Kind == EvidenceRecord && t.records[v.Digest]:
+			return ErrFeedCancelledElsewhere
+		case v.Kind != EvidenceHead && v.Kind != EvidenceRecord:
+			return ErrSeenRefused
 		}
 	}
 	return nil
