@@ -127,12 +127,14 @@ export class SeenRecord {
 
   // heads is the device's read (vaulttest.Transport.SeenHeads): every entry from the pin's entry
   // in its log, or from the start of the head's log, through the head, with the served head and
-  // record key. Sequence 1 of every log is its anchor, not an entry, so a read starts after it.
+  // record key. Sequence 1 of every log is its anchor, not an entry: a read from a log's start
+  // asks from sequence 0 so the anchor's receipt reaches the witness (checkpoint), whose log
+  // starts there, but the anchor is not among the links the device verifies.
   // Gone is the pin's log, or the head's, answering 410 or 404 (S1); the device routes it
   // (KyIdentity #473 §7.5 step 3).
   async heads(arg: string): Promise<string> {
     const { pin, floor } = JSON.parse(arg) as { pin: SeenPin | null; floor: number };
-    let index = pin ? pin.log : 0, after = pin ? Math.max(1, pin.head.sequence - 1) : 1;
+    let index = pin ? pin.log : 0, after = pin && pin.head.sequence > 2 ? pin.head.sequence - 1 : 0;
     // reserve is true only when a page was read and every page read named both tiers.
     this.reserve = true;
     this.read = false;
@@ -140,7 +142,7 @@ export class SeenRecord {
     let first = await this.page(index, after, floor);
     // Without a pin the read starts at the head's log, which any answer names.
     const named = first?.head;
-    if (!pin && named && named.log_index !== index) { index = named.log_index; first = await this.page(index, 1, floor); }
+    if (!pin && named && named.log_index !== index) { index = named.log_index; first = await this.page(index, 0, floor); }
     if (first === null) return unavailable;
     if ('gone' in first) {
       // No head: a KyIdentity before S1. No page was read, so the answer reports no reserve and
@@ -160,12 +162,12 @@ export class SeenRecord {
       if (page.head) head = page.head;
       if (!logs.length || logs[logs.length - 1].log !== index) logs.push({ log: index, links: [] });
       for (const e of page.entries) {
-        logs[logs.length - 1].links.push({ link: e.link, sealed: e.sealed });
         if (e.receipt_signature) this.receipts.push({ log: page.log, link: e.link, signature: e.receipt_signature });
         after = e.link.sequence;
+        if (e.link.sequence > 1) logs[logs.length - 1].links.push({ link: e.link, sealed: e.sealed });
       }
       if (page.more) page = await this.page(index, after, floor);
-      else if (page.head && page.head.log_index > index && logs.length < MAX_LOGS) { index++; after = 1; page = await this.page(index, 1, floor); }
+      else if (page.head && page.head.log_index > index && logs.length < MAX_LOGS) { index++; after = 0; page = await this.page(index, 0, floor); }
       else break;
     }
     return answer({ logs, head, record_key: key });
