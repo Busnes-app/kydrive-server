@@ -7,8 +7,9 @@ amended by the owner's launch decision of 18 Dec (§11, decision 7): the product
 are in §11. Revised 18 Dec to match row 7 (#315 at `5dc3f41`): the record caps (the owner's
 option C), the too-many-cancelled message, the missing `identity_origin` rule, the KyIdentity
 quota and `409 seen_heads_full` (see "Changes since approval"); to #315 at `c436cec`: the
-vault hold (§4.4); and to #315 at `abdf566`: the cancellation reserve for a full record (§4.2)
-and the reseed's once-per-account limit (§4.4). If the council's review of #315 changes the
+vault hold (§4.4); to #315 at `abdf566`: the cancellation reserve for a full record (§4.2)
+and the reseed's once-per-account limit (§4.4); and to #315 at `beab9e9` with KyIdentity #475:
+the reserve covers the count limits, and no vault opens without it (§4.2). If the council's review of #315 changes the
 caps, this spec follows.
 
 **Launch configuration.** Wherever this spec says the seen-heads witness checks, names or
@@ -85,8 +86,10 @@ This document does not redesign that work. It maps the launch item to the built 
   - Holding the cancelling device alone on `409 seen_heads_full` let another device accept the
     cancelled write once space was freed. A cancellation KyIdentity refuses for space is now
     recorded from KyIdentity's cancellation reserve, the evidence first and then one hold of
-    every vault (§4.2 "A full record and a cancellation"). Until KyIdentity ships the reserve the
-    cancelling device stays held and the residual there applies.
+    every vault (§4.2 "A full record and a cancellation"). The reserve covers every limit that
+    answers `409 seen_heads_full`, the byte limit and the live-pin and device-row counts, and no
+    vault opens against a KyIdentity without it, so no device is left holding a cancellation
+    alone.
 
 ## Changes since r4
 
@@ -260,8 +263,10 @@ gone.
 
   **Quota at launch.** KyIdentity's per-account quota stays at 512 MiB until KyIdentity #473
   ships; the caps above (the owner's option C, 18 Dec) are kept until it rises. KyIdentity
-  answers an append with `409 seen_heads_full` when the account's retained bytes, live pins
-  (64) or device rows (256) are used up. A device must handle that whatever the caps are.
+  answers `409 seen_heads_full` when the account's retained bytes, live pins (64) or device
+  rows (256) are used up. An append is refused only for the bytes: it adds no pin or device
+  row, and the two counts refuse only a pin. A device must handle the answer whatever the caps
+  are.
   Compaction deletes only logs before the earliest live pin's log, so a stale device pinned in
   an older log keeps that log and every later one retained until it moves its pin or is
   unlinked (by itself, or after 90 days idle). An account can therefore retain more than two
@@ -283,9 +288,12 @@ gone.
   enough. If space is freed before that device opens again, another device that never saw the
   cancellation accepts the cancelled write when it reaches the feed. So a cancellation KyIdentity
   refuses for space is recorded from KyIdentity's **cancellation reserve**, a follow-up
-  KyIdentity change (§9.1 row 4). Appends that only record a cancellation may pass the account's
-  limit, and the org and instance budgets, by a fixed amount, in two tiers that the record key
-  signs with the append:
+  KyIdentity change (§9.1 row 4, KyIdentity #475). The reserve covers the byte limit **and** the
+  count limits: appends that only record a cancellation may pass the account's byte limit, and
+  the org and instance budgets, by a fixed amount, and the live-pin and device-row counts never
+  refuse an append, so a claim passes them whatever they hold and cannot grow them (a claim adds
+  no pin or device row; a body naming one is `400`). The tiers, which the record key signs with
+  the append:
   1. `evidence`, up to 4 MiB past the limit: the evidence alone, every slot unchanged, or the
      vault's hold when a cap stops the evidence.
   2. `hold`, a further 2 × (2 MiB + 8 KiB) kept for one entry: when the first tier is spent,
@@ -295,14 +303,35 @@ gone.
      needs space, and this tier always takes the entry. Every vault is then read-only on every
      device until a reseed or the record reset.
 
-  Until KyIdentity has the reserve it refuses the claim: nothing is recorded, and the cancelling
-  device stays held as above. Other devices show nothing the record does not hold while it stays
-  full, so they do not show the cancelled write. If space is freed before the cancelling device
-  opens again, they would accept it; that residual closes when the reserve ships. Tests:
-  vaulttest `full/reserve-records-the-evidence-two-devices` and
-  `full/past-the-evidence-reserve-every-vault-is-held` (a second device is served the cancelled
-  write after space is freed and refuses it), and
-  `full/without-the-reserve-the-cancelling-device-stays-held`.
+  **The reserve is required.** Every KyIdentity seen-heads read names its tiers
+  (`"reserve": ["evidence", "hold"]`). Against a KyIdentity whose reads do not, no vault opens
+  (`reserve_missing`), with a message for the administrator, as for a missing `identity_origin`
+  (§4.4): such a KyIdentity would refuse the claim, the cancellation would stay on the cancelling
+  device, and another device opening after space is freed, before the cancelling device opens
+  again, would accept the cancelled write. KyIdentity #475 is deployed before #315. If the
+  reserve was spent on other content (only a holder of the record key can spend it), the claims
+  get `409`, nothing is recorded and the cancelling device stays held as above.
+
+  Evidence a device publishes later, when the cancelled write reaches the feed after its
+  evidence append failed, follows the same rules: past a cap the vault's hold instead, from the
+  reserve if the record is full, never neither.
+
+  Tests:
+  - vaulttest `full/reserve-records-the-evidence-two-devices` and
+    `full/past-the-evidence-reserve-every-vault-is-held`: a second device is served the
+    cancelled write after space is freed and refuses it.
+  - Count limits, two devices: the account's live pins (64), device rows (256) and bytes are
+    all used up; device A cancels a write and records the evidence from the reserve; capacity
+    is freed; device B is served the cancelled write and refuses it. The counts never refuse an
+    append, so the server half is KyIdentity `TestSeenHeadsReserveCoversTheCountLimits` (each
+    count full: an ordinary append refused for the bytes, both tiers accepted, no pin or device
+    row added) and the device half is `full/reserve-records-the-evidence-two-devices`, whose
+    `409` is the same whichever limit is full.
+  - vaulttest `full/without-the-reserve-no-device-opens`: a KyIdentity without the reserve;
+    device B opens after capacity is freed and before device A opens again, and refuses
+    (`reserve_missing`), as A does.
+  - vaulttest `full/reserve-spent-the-cancelling-device-stays-held` and
+    `evidence/pending-past-the-cap-holds-the-vault`.
 - **Log.** Entries are `vault.Link`s. The anchor is
   `SHA-256("kydrive-seen-heads-v1" NUL org NUL drive_user NUL key fingerprint NUL log index)`,
   and `Record` is the SHA-256 of the sealed entry.
@@ -798,7 +827,7 @@ app is in the second row (owner decision, 17 Dec; §11).
 | 2 | Client floors, seen-heads record, restore notices (`pkg/vaultclient`) | #309 | Merged | Yes, as row 2b |
 | 2b | Follow-up to rows 2 and 6 for this revision | new | Not started | See below |
 | 3 | Server restore notices, epoch caps, restart reports (§5) | #311 | Merged | None |
-| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change. Two full logs at the largest buckets (256 slots, 5632 items) are 468,513,056 bytes against the 512 MiB per-account quota, which stays until KyIdentity #473 ships; the 2 MiB entry limit is unchanged (§4.2 "Quota at launch"). The cancellation reserve (§4.2 "A full record and a cancellation") is a follow-up KyIdentity change: an optional signed `reserve` field on the append |
+| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change. Two full logs at the largest buckets (256 slots, 5632 items) are 468,513,056 bytes against the 512 MiB per-account quota, which stays until KyIdentity #473 ships; the 2 MiB entry limit is unchanged (§4.2 "Quota at launch"). The cancellation reserve (§4.2 "A full record and a cancellation") is a follow-up KyIdentity change (#475): an optional signed `reserve` field on the append, the tiers named on every read, and no count limit on an append |
 | 5 | Seen-heads witness deployment and its client checks | — | **After launch** (decision 7) | Its rollout seeds the witness from the record's head at that time; its drill takes the cases §6.1 moves |
 | 6 | `vaulttest` conformance suite (§8) | #313 | Merged | Yes, as row 2b |
 | 7 | Web client (§4.4, §4.5, §5) | #315 | Open | Yes, see below |
