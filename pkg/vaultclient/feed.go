@@ -24,6 +24,10 @@ var (
 	// hash, or two floors do. Neither wins; the vault stays closed. It starts as
 	// ErrFeedRolledBack does, so the web vault shows the same refusal.
 	ErrFeedForked = errors.New("This workspace's files are not the ones this device or your other devices have seen. The server may have been changed. Do not add files; tell your administrator.")
+	// ErrFeedPastHold: the record holds the vault (SeenSlot.Held) and the served feed is not
+	// exactly its held head: a write one of the account's devices cancelled, whose evidence the
+	// record could not take, may be in it. Nothing from it is shown.
+	ErrFeedPastHold = errors.New("This workspace is read-only on all your devices because one of them could not record a cancelled change, and its files have changed since then, so they are not shown. To keep working, a manager must move its files to a new workspace. Tell your administrator.")
 	// ErrRestoreNotCovered: a restart would not cover a floor this device holds.
 	ErrRestoreNotCovered = errors.New("This restored copy does not cover what this device has seen")
 	// ErrRestoreNotice: the restore notice does not verify or does not bind the restart.
@@ -49,7 +53,7 @@ type FeedCheck struct {
 	Evidence []SeenEvidence
 	// Record is the vault's slot in the verified seen-heads record head (VerifySeen), if any.
 	// Its feed head is a floor too, and a non-zero Via must be a restart the served feed holds,
-	// starting the slot's epoch.
+	// starting the slot's epoch. A held slot (SeenSlot.Held) admits its feed head alone.
 	Record *SeenSlot
 	// Checkpoints are the witness's fresh checkpoints of every epoch's log (FeedLogs, all but
 	// the last, skipped epochs included), asked for after forwarding the receipts each lacked.
@@ -158,9 +162,9 @@ func (t *Tree) checkFloor(p vault.Head) error {
 // CheckFeed accepts the verified feed only if every floor (the device's pin, Pins, the record
 // slot and the Session's floor) is, on its own, held or covered by a verified restart, a record
 // slot's Via is a restart the feed holds, every closed epoch's witness head is one it holds or
-// its restart acknowledged lost, the current epoch's checkpoint names exactly its head, and no
-// later epoch exists. It returns the head for the caller to store as the next pin (never
-// lowering a stored one).
+// its restart acknowledged lost, the current epoch's checkpoint names exactly its head, no
+// later epoch exists, and a held record slot names exactly that head (ErrFeedPastHold). It
+// returns the head for the caller to store as the next pin (never lowering a stored one).
 func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	logs, err := b.FeedLogs(t)
 	if err != nil {
@@ -196,6 +200,9 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 		if epoch, ok := t.restarts[r.Via]; !ok || epoch != r.Epoch {
 			return vault.Head{}, ErrFeedForked
 		}
+	}
+	if r := in.Record; r != nil && r.Held && t.feed != r.Feed {
+		return vault.Head{}, ErrFeedPastHold
 	}
 	if len(in.Checkpoints) != len(logs)-1 {
 		return vault.Head{}, errors.New("Ask the witness about every epoch of the feed")

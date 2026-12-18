@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, PinChanged, TOO_MANY, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, PinChanged, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
@@ -513,6 +513,20 @@ describe('vault client', () => {
     await s.loadTree();
     expect(s.assurance()).toMatchObject({ held: true, warning: ACCOUNT_TOO_MANY });
     expect(ACCOUNT_TOO_MANY).toContain('Moving its files to a new workspace won\'t help');
+  });
+
+  it('a vault another device held: read-only at the held point, and refused past it', async () => {
+    const { s, vault } = await readyVault();
+    const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };
+    fake.outcomes.push({ code: 'vault_held', shown, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: true, warning: VAULT_HELD });
+    fake.outcomes.push({ code: 'vault_held', shown, held: true });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault)).rejects.toThrow(VAULT_HELD);
+    fake.outcomes.push({ code: 'past_hold' });
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toContain('its files have changed since then');
   });
 
   it('refuses to create a 257th encrypted workspace before anything is created, and one past the limit never opens', async () => {

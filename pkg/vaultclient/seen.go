@@ -45,11 +45,11 @@ const (
 	//
 	// The caps are the owner's option C (18 Dec), kept until KyIdentity's per-account retention
 	// quota rises past 512 MiB (KyIdentity #473). The largest entry, 256 slots and 5632 items, is
-	// 338,167 bytes sealed and 450,892 as base64; its receipt adds 4,520 (the signature as
-	// base64), so KyIdentity counts 455,412 against the quota (#473's measure, base64 plus
-	// receipt; today's stored_bytes counts the 450,892 alone, so 455,412 is the upper bound). Two
-	// full logs, which one device pinned in the older log keeps retained, are 2 × 514 × 455,412 =
-	// 468,163,536 bytes, 87% of 536,870,912 (TestSeenSizesAgainstKyIdentityLimits).
+	// 338,423 bytes sealed and 451,232 as base64; its receipt adds 4,520 (the signature as
+	// base64), so KyIdentity counts 455,752 against the quota (#473's measure, base64 plus
+	// receipt; today's stored_bytes counts the 451,232 alone, so 455,752 is the upper bound). Two
+	// full logs, which one device pinned in the older log keeps retained, are 2 × 514 × 455,752 =
+	// 468,513,056 bytes, 87.3% of 536,870,912 (TestSeenSizesAgainstKyIdentityLimits).
 	MaxSeenEvidence      = 5632
 	MaxSeenVaultEvidence = 4096
 	// seenVersion is the encoding's version: 2 adds the evidence section.
@@ -184,6 +184,15 @@ type SeenSlot struct {
 	Epoch      int64      `json:"epoch"`
 	// Via is the link hash of the restart the feed floor last moved through, or "".
 	Via string `json:"via,omitempty"`
+	// Held is the vault's hold (§4.4 caps): a device of the account cancelled a write whose
+	// evidence the record could not take (ErrTooManyCancelled), so no device may accept a feed
+	// past Feed, where that write could land. A held slot's Feed, Epoch and Via never change, and
+	// the hold is never dropped (CheckSeenFloors), so every later entry carries it; CheckFeed
+	// refuses any other feed head (ErrFeedPastHold). It is one byte in every slot, so setting it
+	// never meets a cap. Only the reseed or the record reset (KyDrive K1 to K4,
+	// docs/VAULT-INTEGRATION.md "Record caps") ends it: a reseed moves the files to a new vault,
+	// whose slot starts unheld, and the old vault stays held.
+	Held bool `json:"held,omitempty"`
 }
 
 // SeenEntry is one record entry. Log, Sequence and Previous are its own link's position, so a
@@ -216,7 +225,7 @@ const (
 	seenUserBytes      = 128
 	seenRecipientBytes = 2048
 	seenHeadBytes      = 32 + 8 + 32
-	seenSlotBytes      = 16 + 2*seenHeadBytes + 8 + 32 // vault, membership head, feed head, epoch, via
+	seenSlotBytes      = 16 + 2*seenHeadBytes + 8 + 32 + 1 // vault, membership head, feed head, epoch, via, held
 	seenHeaderBytes    = 4 + 1 + 1 + 1 + 16 + 1 + seenUserBytes + 16 + 8 + 8 + 32 + 8 + 32 +
 		hybridsig.PublicKeyBytes + 2 + seenRecipientBytes + 2 + 2
 	seenEvidenceBytes = 16 + 1 + 32 // vault, kind, digest
@@ -333,6 +342,7 @@ func (e SeenEntry) encode() ([]byte, error) {
 		}
 		w.Write(binary.BigEndian.AppendUint64(nil, uint64(s.Epoch)))
 		w.Write(via)
+		w.WriteByte(boolByte(s.Held))
 	}
 	w.Write(make([]byte, (bucket-len(e.Slots))*seenSlotBytes))
 	w.Write(binary.BigEndian.AppendUint16(nil, uint16(evidence)))
@@ -449,7 +459,7 @@ func decodeSeen(data []byte) (SeenEntry, error) {
 		return SeenEntry{}, errSeenEncoding
 	}
 	for range count {
-		s := SeenSlot{Vault: r.id(), Membership: r.head(), Feed: r.head(), Epoch: r.u64(), Via: r.digest(true)}
+		s := SeenSlot{Vault: r.id(), Membership: r.head(), Feed: r.head(), Epoch: r.u64(), Via: r.digest(true), Held: r.take(1)[0] == 1}
 		e.Slots = append(e.Slots, s)
 	}
 	r.zeros((bucket - count) * seenSlotBytes)
@@ -572,8 +582,8 @@ func openSeen(l SeenLink, ids []*Identity, signer *hybridsig.PublicKey) (SeenEnt
 
 // CheckSeenFloors is the floor rule between an entry and the one before it: every vault slot
 // is kept, with the same heads or later ones; a feed floor whose log changed moved to a later
-// epoch through a restart it names in Via; every evidence item is kept; and the witness restore
-// stamp never goes back.
+// epoch through a restart it names in Via; a held slot stays held with the same feed head, epoch
+// and Via; every evidence item is kept; and the witness restore stamp never goes back.
 func CheckSeenFloors(prev, next SeenEntry) error {
 	if next.SeenRestoredMS < prev.SeenRestoredMS {
 		return ErrSeenRefused
@@ -594,6 +604,9 @@ func CheckSeenFloors(prev, next SeenEntry) error {
 		n, ok := slots[p.Vault]
 		if !ok || !later(p.Membership, n.Membership) {
 			return ErrSeenRefused
+		}
+		if p.Held && (!n.Held || n.Feed != p.Feed || n.Epoch != p.Epoch || n.Via != p.Via) {
+			return ErrSeenRefused // a hold never moves or ends here (K1 to K4 own its end)
 		}
 		if n.Feed.Log == p.Feed.Log {
 			if n.Epoch != p.Epoch || n.Via != p.Via || !later(p.Feed, n.Feed) {

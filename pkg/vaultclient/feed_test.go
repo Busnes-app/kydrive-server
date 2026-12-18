@@ -453,3 +453,47 @@ func TestCheckFeedSecondRestoreAcrossRestart(t *testing.T) {
 		t.Fatal("a rebuilt witness let a fresh device open the feed without its restart")
 	}
 }
+
+// A held record slot (§4.4 caps) admits its feed head alone: a device with no floor of its own,
+// and so neither the intent nor the evidence of the write that set the hold, opens the feed at
+// the held head and refuses the same feed once anything follows it.
+func TestCheckFeedStopsAtTheRecordsHold(t *testing.T) {
+	t.Parallel()
+	v := newTreeVault(t)
+	f := newFeedWitness(t, v)
+	folder := uuid.NewString()
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "Reports"})
+	_, held, err := f.open(t, v.mgr, v.entries, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := SeenSlot{Vault: v.records[0].Vault, Feed: held, Held: true}
+	check := func(entries []vault.FeedEntry, record SeenSlot) (*Tree, error) {
+		v.ed.feedFloor = nil
+		tree := NewTree(v.records[0].Vault)
+		if err := v.ed.VerifyFeed(tree, entries); err != nil {
+			t.Fatal(err)
+		}
+		f.forward(t, entries, tree.Epochs())
+		logs := must(v.ed.FeedLogs(tree))
+		in := FeedCheck{Record: &record}
+		for _, log := range logs[:len(logs)-1] {
+			in.Checkpoints = append(in.Checkpoints, must(f.witness.Current(t.Context(), log)))
+		}
+		_, err := f.witness.Current(t.Context(), logs[len(logs)-1])
+		in.NextUnknown = errors.Is(err, vault.ErrMissing)
+		_, err = v.ed.CheckFeed(tree, in)
+		return tree, err
+	}
+	if _, err := check(v.entries, slot); err != nil {
+		t.Fatalf("the feed at the held head: %v", err)
+	}
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: uuid.NewString(), Parent: folder, Name: "late.docx"})
+	if tree, err := check(v.entries, slot); !errors.Is(err, ErrFeedPastHold) || tree.Confirmed() {
+		t.Fatalf("a feed past the hold: %v", err)
+	}
+	slot.Held = false
+	if _, err := check(v.entries, slot); err != nil {
+		t.Fatalf("control, the same slot without the hold: %v", err)
+	}
+}
