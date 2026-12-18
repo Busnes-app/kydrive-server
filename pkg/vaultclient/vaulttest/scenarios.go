@@ -404,6 +404,13 @@ func (g *generator) rollover() error {
 		Steps:  g.open(withSeen(g.honest(g.full), tail.served()), g.shows(State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: pin}, p))})
 	g.add(Scenario{Name: "record/rollover-fresh-device", Spec: "§4.2 a fresh device reads the current log from its start",
 		Steps: g.open(withSeen(g.honest(g.full), tail.served()), g.shows(State{}, p))})
+	// The rollover was written but the next log holds only its anchor: the old log is live, so
+	// this is no reset, and a fresh device must not start that log without continuity.
+	cut := tail.served()
+	cut.Logs[len(cut.Logs)-1].Links = nil
+	cut.Witness = cut.Witness[:len(cut.Witness)-1]
+	g.add(Scenario{Name: "record/rollover-cut-short-after-the-anchor", Spec: "KyIdentity #473 §7.5: an anchor alone after a live log is a rollover cut short, refused, never a start without continuity",
+		Steps: g.open(withSeen(g.honest(g.full), cut), refusal(SeenRefused, nil))})
 
 	early, err := g.recordAt(p, 0, "")
 	if err != nil {

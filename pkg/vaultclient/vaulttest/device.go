@@ -113,7 +113,7 @@ type Reference struct {
 	skipFullHold                                                                bool
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
-	skipAnchorOnly                                                                                         bool
+	skipAnchorOnly, anchorAfterLiveLog                                                                     bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -455,9 +455,21 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int6
 			return out, vaultclient.ErrSeenRefused
 		}
 		// A start cut short after its anchor: the head log holds the anchor of this device's key
-		// alone, and a device with no pin writes that log's first entry.
+		// alone, and a device with no pin writes that log's first entry. Above log 0 only when the
+		// log before it is gone (compacted by a reset or discard): a live one is a rollover or
+		// rotation cut short after its anchor, and a start without continuity there would drop
+		// the record's other slots and evidence, so that is refused.
 		if h := ans.Head; pin == nil && !r.skipAnchorOnly && h != nil && h.Sequence == 1 && h.Log == vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, h.LogIndex) &&
 			!slices.ContainsFunc(ans.Logs, func(l vaultclient.SeenLogLinks) bool { return len(l.Links) > 0 }) {
+			if h.LogIndex > 0 && !r.anchorAfterLiveLog {
+				before, err := t.SeenHeads(&vaultclient.SeenPin{Log: h.LogIndex - 1, Head: vault.Head{Sequence: 1}}, sent)
+				if err != nil || !before.Available {
+					return seenRead{}, err
+				}
+				if !before.Gone {
+					return out, vaultclient.ErrSeenRefused
+				}
+			}
 			out.start = ptr(h.LogIndex)
 			return out, nil
 		}

@@ -411,7 +411,10 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
   the whole procedure (cap reached, reset, refusal, re-check, new log, writes recorded, a second
   device, the old log replayed and refused), in Go and in the browser.
   A reset changes nothing for a device that has not re-checked: it stays refused, which is the
-  safe failure. A device whose start stopped after the anchor finishes the log at its next open.
+  safe failure. A device whose start stopped after the anchor finishes the log at its next open, but only when
+  the log before it is gone (a reset or discard compacted it). An ordinary rollover or rotation
+  cut short after its anchor leaves the older log live; a device refuses that record rather than
+  start a log without continuity (vaulttest `record/rollover-cut-short-after-the-anchor`).
 - **`409 seen_heads_full`.** KyIdentity refuses an append when the account's retained bytes, live
   pins (64) or device rows (256) are used up. A device must handle it whatever the caps are: a
   stale device pinned in an older log keeps that log retained until it moves its pin or is

@@ -82,7 +82,7 @@ func TestScenarioCoverage(t *testing.T) {
 		"restore/pinned-past-T", "restore/pinned-before-T", "restore/unpinned-floor", "restore/unpinned-no-floor",
 		"discard/pinned", "discard/unpinned-floor", "discard/unpinned-no-floor", "discard/another-key", "discard/gap-without-a-new-log",
 		"generation/lower", "generation/jump-relaxes-nothing", "generation/jump-signs-with-the-served-generation",
-		"generation/restore-older-after-newer", "reset/account-cap-recovers", "discard/start-cut-short-after-the-anchor",
+		"generation/restore-older-after-newer", "reset/account-cap-recovers", "discard/start-cut-short-after-the-anchor", "record/rollover-cut-short-after-the-anchor",
 	} {
 		if !names[want] {
 			t.Errorf("missing scenario %s", want)
@@ -182,17 +182,18 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"hold on a full record":           {ref(func(r *Reference) { r.skipFullHold = true }), "full/cancellation-evidence-held-until-space"},
 		"hold on a full record, launch":   {ref(func(r *Reference) { r.skipFullHold = true }), "launch/full/reads-check-a-fresh-record"},
 		// KyIdentity #473 §7.5 (K1 to K4).
-		"generation floor":                   {ref(func(r *Reference) { r.skipGenerationFloor = true }), "generation/lower"},
-		"generation floor, launch":           {ref(func(r *Reference) { r.skipGenerationFloor = true }), "launch/generation/lower"},
-		"generation floor sent":              {ref(func(r *Reference) { r.skipFloorHeader = true }), "launch/generation/lower"},
-		"signs with the served generation":   {ref(func(r *Reference) { r.signWithFloor = true }), "generation/jump-signs-with-the-served-generation"},
-		"pinned device never starts a log":   {ref(func(r *Reference) { r.startOnAnyGap = true }), "discard/pinned"},
-		"pinned device, launch":              {ref(func(r *Reference) { r.startOnAnyGap = true }), "launch/discard/pinned"},
-		"a new log needs new_log_required":   {ref(func(r *Reference) { r.startOnAnyGap = true }), "launch/discard/gap-without-a-new-log"},
-		"a new log only under a held key":    {ref(func(r *Reference) { r.startForAnyKey = true }), "discard/another-key"},
-		"a start cut short after its anchor": {ref(func(r *Reference) { r.skipAnchorOnly = true }), "launch/discard/start-cut-short-after-the-anchor"},
-		"re-check keeps the floors":          {ref(func(r *Reference) { r.recheckDropsFloors = true }), "restore/pinned-past-T"},
-		"re-check keeps the floors, launch":  {ref(func(r *Reference) { r.recheckDropsFloors = true }), "launch/restore/pinned-past-T"},
+		"generation floor":                       {ref(func(r *Reference) { r.skipGenerationFloor = true }), "generation/lower"},
+		"generation floor, launch":               {ref(func(r *Reference) { r.skipGenerationFloor = true }), "launch/generation/lower"},
+		"generation floor sent":                  {ref(func(r *Reference) { r.skipFloorHeader = true }), "launch/generation/lower"},
+		"signs with the served generation":       {ref(func(r *Reference) { r.signWithFloor = true }), "generation/jump-signs-with-the-served-generation"},
+		"pinned device never starts a log":       {ref(func(r *Reference) { r.startOnAnyGap = true }), "discard/pinned"},
+		"pinned device, launch":                  {ref(func(r *Reference) { r.startOnAnyGap = true }), "launch/discard/pinned"},
+		"a new log needs new_log_required":       {ref(func(r *Reference) { r.startOnAnyGap = true }), "launch/discard/gap-without-a-new-log"},
+		"a new log only under a held key":        {ref(func(r *Reference) { r.startForAnyKey = true }), "discard/another-key"},
+		"a start cut short after its anchor":     {ref(func(r *Reference) { r.skipAnchorOnly = true }), "launch/discard/start-cut-short-after-the-anchor"},
+		"an anchor after a live log is no reset": {ref(func(r *Reference) { r.anchorAfterLiveLog = true }), "launch/record/rollover-cut-short-after-the-anchor"},
+		"re-check keeps the floors":              {ref(func(r *Reference) { r.recheckDropsFloors = true }), "restore/pinned-past-T"},
+		"re-check keeps the floors, launch":      {ref(func(r *Reference) { r.recheckDropsFloors = true }), "launch/restore/pinned-past-T"},
 		"shows what a full record lacks": {wrap(mutant{open: func(r Result) Result {
 			if r.Code == RecordFull && r.Shown == nil {
 				r.Code, r.Shown = OK, &vault.Head{}
