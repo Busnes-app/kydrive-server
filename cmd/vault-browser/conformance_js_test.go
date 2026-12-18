@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"syscall/js"
@@ -190,7 +191,18 @@ func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result,
 			acks = append(acks, res.Ack)
 			res, err = d.async("rollbackOpen", t, acks)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		// The page lists files exactly when the open showed a head (a held vault too).
+		var listed struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal([]byte(js.Global().Call("kyDriveVault", "treeList", `{"Parent":""}`).String()), &listed)
+		if (listed.Error == "") != (res.Shown != nil) {
+			return fmt.Errorf("%s open: files listed %v, head shown %v", res.Code, listed.Error == "", res.Shown != nil)
+		}
+		return nil
 	})
 	return res, err
 }

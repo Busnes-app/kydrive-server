@@ -34,8 +34,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `Update` all or nothing, rolled back on a JavaScript exception, and saving every value before
   removing any key, so a page that dies midway keeps an intent and its cancellation both) and `jsTransport` (the page's
   promise-returning methods, awaited from a goroutine). The account, org and keys come from the
-  linked account and unlocked identity, never from the page. An open that shows a head installs
-  its session and confirmed tree as the open vault; anything else leaves an unconfirmed tree.
+  linked account and unlocked identity, never from the page. An open that shows a head (`ok`, or a
+  held `too_many_cancelled`) installs its session and confirmed tree as the open vault; anything else leaves an unconfirmed tree.
   `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a
   yes for whatever restart is served. One call at a time; `closeVault`, `lock`, `unlock` and `treeReset` make a running one's result
   void. `intentCreate` makes a write intent on the shown head (refused while one is stored) and
@@ -51,6 +51,7 @@ CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_
 `localStorage`, a two-device scenario with one `webDevice` per device, each with its own storage
 swapped into the page for each call: Node has none, so it skips there and `web/browser/vault-conformance.spec.mjs`
 runs it in Chromium (`KYDRIVE_REQUIRE_BROWSER_STORAGE=1` makes a missing `localStorage` fail).
+After every open it checks that `treeList` works exactly when the open showed a head.
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

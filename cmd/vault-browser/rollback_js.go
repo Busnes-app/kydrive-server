@@ -211,8 +211,9 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 				acknowledge = &r
 			}
 		}
-		// Only what this open showed is listed and signed on; anything else lists nothing.
-		if res.Code == vaulttest.OK && res.Shown != nil && res.Tree != nil {
+		// Only what this open showed is listed and signed on (a held vault's too: TooManyCancelled
+		// shows its head); anything else lists nothing.
+		if res.Shown != nil && res.Tree != nil {
 			b.vault, b.tree = res.Session, res.Tree
 		} else {
 			b.tree = vaultclient.NewTree(in.Config.Invite.Vault)
