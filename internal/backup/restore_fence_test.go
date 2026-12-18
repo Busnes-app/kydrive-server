@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,8 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/backup"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
@@ -237,5 +240,87 @@ func TestRestoreFenceOrgDeletedBeforeImport(t *testing.T) {
 	}
 	if finish, err := backup.BeginImport(ctx, opened+"/data", e.live); err != nil || finish == nil {
 		t.Fatal("import after the rerun:", err)
+	}
+}
+
+// A restore refused its fence (another restore holds the cell) leaves no fence in its journal:
+// a retry once the cell is free takes a fresh fence and completes, rather than aborting.
+func TestRestoreFenceRefusedThenRetried(t *testing.T) {
+	e := newRestoreEnv(t, "")
+	ctx := context.Background()
+	if err := e.blobs.Remove(ctx, e.blob); err != nil {
+		t.Fatal(err)
+	}
+	opened := openCapsule(t, e.payload)
+	other := drive.RestoreFence{Holder: "another-restore", Expires: time.Now().Add(time.Hour)}
+	e.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?)`, drive.RestoreFenceSetting, other.String(), time.Now().UTC())
+	if err := e.restore(t, opened); err == nil || !strings.Contains(err.Error(), "another restore holds") {
+		t.Fatal("a restore ran while another held the fence:", err)
+	}
+	backup.ClearFence(t, e.live)
+	if err := e.restore(t, opened); err != nil || e.current(t) != 1 {
+		t.Fatalf("retry after a refused fence: %v, %d current", err, e.current(t))
+	}
+	if finish, err := backup.BeginImport(ctx, opened+"/data", e.live); err != nil || finish == nil {
+		t.Fatal("the retried restore cannot be imported:", err)
+	}
+}
+
+// A member erasure whose recorder holds drive_erasures when the ledger read starts, and commits
+// while the read waits for its lock, is in the ledger: the read's snapshot follows the lock.
+func TestReadLedgerSeesARecorderItWaitedFor(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("requires KY_TEST_POSTGRES_DSN")
+	}
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	recorder, reader, watcher := testdb.Open(t, cfg), testdb.Open(t, cfg), testdb.Open(t, cfg)
+
+	tx, err := recorder.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if fenced, err := drive.RecordErasureFenced(ctx, tx, true, time.Now()); err != nil || fenced {
+		t.Fatal("recorder:", fenced, err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-waited','org',1)`); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		l   *backup.Ledger
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		l, err := backup.ReadLedger(ctx, reader)
+		done <- result{l, err}
+	}()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var waiting bool
+		if err := watcher.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND relation='drive_erasures'::regclass)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the ledger read never waited for the recorder's lock")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if !slices.Contains(r.l.Erasures, backup.LedgerErasure{Subject: "sub-waited", Org: "org", Revision: 1}) {
+		t.Fatalf("the ledger missed an erasure committed while its lock waited: %+v", r.l.Erasures)
 	}
 }

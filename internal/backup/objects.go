@@ -164,23 +164,30 @@ type LedgerErasure struct {
 // standby: a replica can lag the primary, so only the primary holds every erasure. It first
 // locks drive_erasures and drive_orgs in SHARE mode, which waits for every recorder already
 // writing them (they take ROW EXCLUSIVE before they read the restore fence), so after the fence
-// is taken no erasure is recorded unseen (drive/restorefence.go). Its errors name no database
-// detail.
+// is taken no erasure is recorded unseen (drive/restorefence.go). The lock is its first
+// statement: the snapshot is taken by the first query, so it includes every recorder the lock
+// waited for. Its errors name no database detail.
 func ReadLedger(ctx context.Context, live *sql.DB) (*Ledger, error) {
 	tx, err := live.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, errors.New("erasure ledger: cannot open a transaction")
 	}
 	defer tx.Rollback()
-	var standby bool
-	if err := tx.QueryRowContext(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
+	standby := errors.New("erasure ledger: the database is a standby; name the cell's primary, which holds every erasure")
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE drive_erasures, drive_orgs IN SHARE MODE`); err != nil {
+		// A standby refuses the lock; say so rather than a bare lock failure.
+		var recovery bool
+		if live.QueryRowContext(ctx, `SELECT pg_is_in_recovery()`).Scan(&recovery) == nil && recovery {
+			return nil, standby
+		}
+		return nil, errors.New("erasure ledger: cannot lock the cell's erasures and orgs")
+	}
+	var recovery bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_is_in_recovery()`).Scan(&recovery); err != nil {
 		return nil, errors.New("erasure ledger: not a PostgreSQL database")
 	}
-	if standby {
-		return nil, errors.New("erasure ledger: the database is a standby; name the cell's primary, which holds every erasure")
-	}
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE drive_erasures, drive_orgs IN SHARE MODE`); err != nil {
-		return nil, errors.New("erasure ledger: cannot lock the cell's erasures and orgs")
+	if recovery {
+		return nil, standby
 	}
 	l, err := readLedger(ctx, tx)
 	if err != nil {
@@ -354,12 +361,17 @@ func RestorePinned(ctx context.Context, openedDir string, s3 objects.S3Config, l
 	}
 	// The fence: taken (or renewed) before the ledger is read, so the live cell records no
 	// erasure from here until the import, or until the lease lapses, which aborts the restore.
+	// Its holder is journalled before it is taken, so a run that stops after taking it renews it.
+	// A refused acquire forgets it, so a retry takes a fresh fence instead of aborting.
 	if journal.Fence == "" {
 		journal.Fence = uuid.NewString()
 		if err := writeRestoreJournal(openedDir, journal); err != nil {
 			return err
 		}
-		err = acquireFence(ctx, live, journal.Fence)
+		if err = acquireFence(ctx, live, journal.Fence); err != nil {
+			journal.Fence = ""
+			return errors.Join(err, writeRestoreJournal(openedDir, journal))
+		}
 	} else {
 		err = renewFence(ctx, live, journal.Fence)
 	}
