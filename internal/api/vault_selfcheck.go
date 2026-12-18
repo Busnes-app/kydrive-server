@@ -91,7 +91,7 @@ func (s *Server) vaultSelfCheckPass(ctx context.Context, previous drive.VaultSel
 	alert(c.CheckErrors > 0 && previous.CheckErrors > 0, "vault checks failed on two sweeps running")
 	alert(c.FencedStale, "a restored vault feed has been fenced for over 24 hours")
 	alert(c.EpochsHigh, "a vault has reached 32 feed epochs")
-	alert(c.Status == drive.SelfCheckIncomplete, "sweep incomplete: not every fenced vault's future epochs were probed")
+	alert(c.Status == drive.SelfCheckIncomplete, "sweep incomplete: a vault check failed or a fenced vault's future epochs were not probed")
 	alert(c.WindowsDeferred, "future-epoch probes of unfenced vaults deferred to a later sweep")
 	return c
 }

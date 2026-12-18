@@ -148,7 +148,7 @@ Own drive schema and domain operations over the application's database and blob 
   their last window probe, each oldest probe first (`drive_vault_window_probes`, derived from
   `drive_vaults`). So every fenced vault's window is probed within
   ceil(fenced/`WindowsPerSweep`) sweeps, and a sweep that did not probe every fenced vault's
-  window is `SelfCheckIncomplete`. Divergent: the witness knows a later epoch; a head past
+  window, or had any check error, is `SelfCheckIncomplete`. Divergent: the witness knows a later epoch; a head past
   KyDrive's (current) or the restart's `Lost` (past); a head at or before KyDrive's own head of
   the epoch that is not KyDrive's link at that sequence; a past epoch the witness does not know.
   A missing current epoch is lag. Restore marked: a checkpoint's `restored_ms` above the vault's

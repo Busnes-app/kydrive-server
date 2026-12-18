@@ -147,12 +147,13 @@ func TestVaultSelfCheckWitnessLag(t *testing.T) {
 			t.Errorf("%s: %+v", name, c)
 		}
 	}
-	// A checkpoint whose signature does not verify is a check error, not a verdict.
+	// A checkpoint whose signature does not verify is a check error, not a verdict, and leaves
+	// the sweep incomplete.
 	other := *forged
 	other.Signature = append([]byte(nil), other.Signature...)
 	other.Signature[0] ^= 1
 	forged = &other
-	if c := selfCheck(t, v); c.CheckErrors != 1 || c.Divergent != 0 {
+	if c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), drive.VaultSelfCheck{}); c.Status != drive.SelfCheckIncomplete || c.CheckErrors != 1 || c.Divergent != 0 {
 		t.Fatalf("bad signature: %+v", c)
 	}
 }
@@ -194,23 +195,55 @@ func TestVaultSelfCheckSkippedEpochs(t *testing.T) {
 	}
 }
 
-// TestVaultSelfCheckPollFailure: a witness that does not answer is a check error, and errors on
-// two sweeps running alert.
+// TestVaultSelfCheckPollFailure: a witness that does not answer is a check error. A sweep with a
+// check error is incomplete, with or without fenced vaults: its counts are recorded but the
+// completion time stays at the last clean sweep's, so the stale-sweep alert fires. Errors on two
+// sweeps running alert.
 func TestVaultSelfCheckPollFailure(t *testing.T) {
 	t.Parallel()
 	v := newUploadVault(t)
+	down := false
 	serveWitness(t, v, func(w http.ResponseWriter, _ *http.Request) bool {
-		http.Error(w, "witness unavailable", http.StatusServiceUnavailable)
-		return true
+		if down {
+			http.Error(w, "witness unavailable", http.StatusServiceUnavailable)
+		}
+		return down
 	})
-	first := selfCheck(t, v)
-	if first.CheckErrors != 1 || first.Divergent != 0 {
-		t.Fatalf("poll failure: %+v", first)
+	clean := selfCheck(t, v)
+	_, completed, _ := selfCheckRow(t, v)
+	failed := func(name string, previous drive.VaultSelfCheck) drive.VaultSelfCheck {
+		t.Helper()
+		c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), previous)
+		if c.Status != drive.SelfCheckIncomplete || c.CompletedMS != 0 || c.CheckErrors != 1 || c.Divergent != 0 {
+			t.Fatalf("%s: %+v", name, c)
+		}
+		var errs int64
+		db := testdb.Open(t, v.cfg.Database)
+		if err := db.QueryRowContext(t.Context(), `SELECT check_errors FROM drive_vault_selfcheck WHERE id=1`).Scan(&errs); err != nil {
+			t.Fatal(err)
+		}
+		if status, got, _ := selfCheckRow(t, v); status != drive.SelfCheckIncomplete || got != completed || errs != 1 {
+			t.Fatalf("%s recorded as %s, completion %d (was %d), check_errors %d", name, status, got, completed, errs)
+		}
+		return c
 	}
+
+	// No fenced vaults: nothing but the error keeps the sweep from completing.
+	var fenced int
+	if err := testdb.Open(t, v.cfg.Database).QueryRowContext(t.Context(), `SELECT COUNT(*) FROM drive_vaults WHERE feed_restored<>0`).Scan(&fenced); err != nil {
+		t.Fatal(err)
+	}
+	if fenced != 0 {
+		t.Fatalf("%d fenced vaults, want none", fenced)
+	}
+	down = true
+	first := failed("unavailable witness", clean)
 	v.cfg.Vault.WitnessURL = "http://127.0.0.1:1"
-	if c := api.VaultSelfCheckPassForTest(v.srv, t.Context(), first); c.Status != drive.SelfCheckOK || c.CheckErrors != 1 {
-		t.Fatalf("unreachable witness: %+v", c)
-	}
+	failed("unreachable witness", first)
+
+	// A fenced vault whose check failed.
+	execSQL(t, v, fmt.Sprintf(`UPDATE drive_vaults SET feed_restored=%d`, time.Now().UnixMilli()))
+	failed("fenced vault, unreachable witness", first)
 }
 
 // TestVaultSelfCheckRestore (§10 self-check): a vault restored behind the witness diverges until

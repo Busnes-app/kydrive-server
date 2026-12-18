@@ -26,8 +26,8 @@ import (
 // oldest probe first (drive_vault_window_probes), fenced vaults before the others: a restore reset
 // fences every vault, and that is where a rollback is likeliest. An unfenced vault is due again a
 // day after its last window probe. Every fenced vault therefore gets its whole window within
-// ceil(fenced/WindowsPerSweep) sweeps, and a sweep that did not probe every fenced vault's window
-// records SelfCheckIncomplete, never a completion.
+// ceil(fenced/WindowsPerSweep) sweeps. A sweep that did not probe every fenced vault's window, or
+// had any check error, records SelfCheckIncomplete, never a completion.
 //
 // The witness is read before KyDrive's state is read again. KyDrive commits a link before any
 // device forwards its receipt, so a witness head past KyDrive's is never a race; a vault whose
@@ -56,8 +56,8 @@ const (
 
 // Self-check sweep states, as drive_vault_selfcheck.status records them.
 const (
-	SelfCheckOK         = "ok"          // the sweep completed, every fenced vault's window included
-	SelfCheckIncomplete = "incomplete"  // every vault was checked, but not every fenced vault's window
+	SelfCheckOK         = "ok"          // every vault checked without error, every fenced vault's window included
+	SelfCheckIncomplete = "incomplete"  // every vault was visited, but a check failed or a fenced window was missed
 	SelfCheckNotChecked = "not_checked" // no witness URL: the witness was not polled
 	SelfCheckTimeout    = "timeout"     // the sweep passed its deadline
 	SelfCheckFailed     = "failed"      // a database read failed
@@ -173,7 +173,7 @@ func (s *Store) CheckVaultFeeds(ctx context.Context, in VaultSelfCheckInput) (ou
 		}
 		afterOrg, afterID = page[len(page)-1][0], page[len(page)-1][1]
 	}
-	if coveredFenced < plan.fenced {
+	if coveredFenced < plan.fenced || out.CheckErrors > 0 {
 		out.Status = SelfCheckIncomplete
 		return out, nil
 	}

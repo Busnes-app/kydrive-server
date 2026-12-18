@@ -10,8 +10,8 @@ Interface and behaviour changes, newest first.
   lost, or a witness that knows any epoch in the restart cap's window after KyDrive's counts as
   divergent. E+1 is probed every sweep. The whole window (to E+64) is granted to up to 512 vaults
   a sweep, fenced vaults first, oldest probe first, so every fenced vault's window is probed
-  within a bounded number of sweeps; a sweep that missed a fenced vault's window is
-  `incomplete`. Each sweep has an 8-minute deadline and 5-second witness requests. Only the four
+  within a bounded number of sweeps; a sweep that missed a fenced vault's window or had any check
+  error is `incomplete`. Each sweep has an 8-minute deadline and 5-second witness requests. Only the four
   approved series are kept (divergent, restore marked, check errors, completion time), in
   `drive_vault_selfcheck`, which the fleet monitor reads through the scrape role in
   `docs/fleet-monitor/kydrive-vault-selfcheck.sql`; only a complete sweep moves the completion
