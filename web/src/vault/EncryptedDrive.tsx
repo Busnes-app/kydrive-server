@@ -136,7 +136,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     if (e instanceof PinChanged) { setPin(e); return; }
     if (e instanceof FeedRolledBack) { setRolled(e); return; }
     if (e instanceof AckRequired) { setAck(e); return; }
-    if (e instanceof SeenRefused && shown.current.vault) { setRefused(e); return; }
+    // A refusal (on open, or on a later refresh) takes the workspace off the screen: its files are
+    // no longer checked, so the view drops them and shows only the re-check panel.
+    if (e instanceof SeenRefused && shown.current.vault) {
+      setItems([]); setFolders([]); setPeople([]); setWaiting([]);
+      setNewFolder(null); setEdit(null); setSharing(null);
+      setRefused(e); setPhase('opening');
+      return;
+    }
     // Every confirmed hosted wipe lands here: VaultSession already forgot the key and the open vault,
     // so the view drops everything it showed or was doing (files, folder path, uploads, dialogs).
     if (e instanceof DeviceWiped) {

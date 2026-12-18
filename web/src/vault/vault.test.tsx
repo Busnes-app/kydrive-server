@@ -1110,6 +1110,22 @@ describe('EncryptedDrive', () => {
     await waitFor(() => expect(fake.runs.at(-1)?.action).toBe('rollbackOpen'));
   });
 
+  it('a record refusal on refresh takes the files off the screen and offers the re-check', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    fake.outcomes.push({ code: 'seen_refused' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('heading', { name: 'Can\'t check this workspace' })).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Re-check this device' })).toBeTruthy();
+  });
+
   // rolledBack serves a feed older than the one this browser saw, with an operator notice when given.
   async function rolledBack(notice: boolean, before?: (vault: string) => void): Promise<string> {
     const { s, vault } = await readyVault();
