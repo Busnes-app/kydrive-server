@@ -159,6 +159,17 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 			return m
 		}
 	}
+	// fresh reuses one export for up to a minute: generating every fixture per mutation is most
+	// of this test's time under -race, and a checkpoint lives 5 minutes, so one under a minute
+	// old cannot expire while a mutant runs.
+	var cached []Scenario
+	var made time.Time
+	fresh := func() []Scenario {
+		if cached == nil || time.Since(made) > time.Minute {
+			made, cached = time.Now(), exported(t)
+		}
+		return cached
+	}
 	for name, c := range map[string]struct {
 		device  func(Config) Device
 		mustHit string
@@ -233,7 +244,7 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 	} {
 		// The named scenario from fresh fixtures: the reference passes it, the mutant fails it,
 		// so an expired checkpoint can never make a mutant look caught.
-		scenarios := exported(t)
+		scenarios := fresh()
 		i := slices.IndexFunc(scenarios, func(sc Scenario) bool { return sc.Name == c.mustHit })
 		if i < 0 {
 			t.Fatalf("no scenario %s", c.mustHit)
