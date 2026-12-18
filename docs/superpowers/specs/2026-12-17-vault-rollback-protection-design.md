@@ -6,8 +6,8 @@ amended by the owner's launch decision of 18 Dec (§11, decision 7): the product
 §9.1. The cross-device record (§4) still blocks the hosted web launch. The owner's decisions
 are in §11. Revised 18 Dec to match row 7 (#315 at `5dc3f41`): the record caps (the owner's
 option C), the too-many-cancelled message, the missing `identity_origin` rule, the KyIdentity
-quota and `409 seen_heads_full` (see "Changes since approval"). If the council's review of #315
-changes the caps, this spec follows.
+quota and `409 seen_heads_full` (see "Changes since approval"); and to #315 at `c436cec`: the
+vault hold (§4.4). If the council's review of #315 changes the caps, this spec follows.
 
 **Launch configuration.** Wherever this spec says the seen-heads witness checks, names or
 restores something, that applies once row 5 ships. Until then §4.2 "Launch read rule" and
@@ -65,10 +65,12 @@ This document does not redesign that work. It maps the launch item to the built 
     (§4.2, §4.4).
   - An account holds at most 256 vaults, with slots padded to 16, 64 or 256 (§4.2).
   - These are option C, kept until KyIdentity's per-account quota rises past 512 MiB
-    (KyIdentity #473): two full logs at the largest buckets are 468,163,536 bytes, 87% of the
+    (KyIdentity #473): two full logs at the largest buckets are 468,513,056 bytes, 87.3% of the
     536,870,912-byte quota. The 2 MiB entry limit is unchanged (§4.2 "Quota at launch", §9.1).
   - A vault past a cap stays readable and read-only, and keeps its intent, list and evidence
     (§4.4).
+  - A cancellation a cap stops records the vault's **hold** in its slot, never the head
+    alone, so every device of the account stops at the held head (§4.2, §4.4).
   - `409 seen_heads_full` holds the vault with its evidence kept, whatever the caps (§4.2).
   - A missing `identity_origin` is a configuration error: no vault opens (§4.4).
 
@@ -213,8 +215,10 @@ gone.
 - **Entry.** `SeenEntry` uses a fixed-width binary encoding:
   - a header: org, drive user, writing device, kind (`normal`, `rollover` or `successor`), and
     `seen_restored_ms`;
-  - one slot per vault: vault ID; membership `Head`; feed `Head` with its epoch; and `via`, the
-    link hash of the restart a floor moved through, or zeros.
+  - one slot per vault: vault ID; membership `Head`; feed `Head` with its epoch; `via`, the
+    link hash of the restart a floor moved through, or zeros; and the one-byte **hold** (0 or
+    1, §4.4 "Caps"). The floor rule keeps a hold and, while it is set, the slot's feed head,
+    epoch and `via` unchanged.
 
   - an **evidence section** (encoding version 2, §4.4 "Shared cancellation evidence"): one
     item per cancelled head or cancelled entry record, each the vault ID, the kind (head or
@@ -229,14 +233,14 @@ gone.
   More than 5,632 items per account, or 4096 per vault, is refused (§4.4). The ciphertext size
   is then a function of the two buckets alone, because the signature has a fixed size.
 
-  The largest entry (256 slots, 5632 items) is 338,167 bytes sealed and 450,892 as base64, as
+  The largest entry (256 slots, 5632 items) is 338,423 bytes sealed and 451,232 as base64, as
   KyIdentity stores it; that is under KyIdentity's 2 MiB sealed-entry limit, which is
   unchanged. Its receipt (the signature as base64) adds 4,520 bytes, so KyIdentity #473's
-  measure (base64 plus receipt) counts 455,412 bytes against the quota. Today `stored_bytes`
-  counts the 450,892 alone, so 455,412 is the upper bound.
+  measure (base64 plus receipt) counts 455,752 bytes against the quota. Today `stored_bytes`
+  counts the 451,232 alone, so 455,752 is the upper bound.
   A full log is 512 entries, its rollover and the next log's first entry (514). A device pinned
   in the older log keeps both logs retained, so the caps are sized for two full logs:
-  2 × 514 × 455,412 = 468,163,536 bytes, 87% of the per-account quota of 536,870,912 bytes
+  2 × 514 × 455,752 = 468,513,056 bytes, 87.3% of the per-account quota of 536,870,912 bytes
   (512 MiB). `TestSeenSizesAgainstKyIdentityLimits` checks the entry limit and the two logs
   against the quota (§9.1).
 
@@ -468,6 +472,16 @@ every entry's evidence section (§4.2).
 - **Caps.** At most 4096 items per vault, matching the local list, and 5,632 per account,
   lifetime. A cancellation that would exceed either cap is not recorded, the intent is kept,
   and the vault stays held, readable and read-only as above.
+  - **The hold.** Such a cancellation, or one the local list's cap stops, is never replaced
+    by the head alone: another device, with neither the intent nor the evidence, would then
+    accept the write if it landed later. The device records the vault's hold in its slot
+    instead (§4.2), with the feed head it verified. The hold is one fixed byte per slot, so
+    setting it never meets a cap. Every device then shows the vault only at the held head,
+    read-only, and refuses any other feed, the cancelled write's included, at any position
+    (`ErrFeedPastHold`). The floor rule keeps the hold in every later entry. Only the reseed
+    (§5.3), whose new vault starts with an unheld slot while the old vault stays held, or the
+    record reset (K1 to K4, below) ends it; how a reset log carries holds is part of the same
+    spec decision as its evidence.
   - Past the vault cap (`ErrTooManyCancelled`) the recovery is a reseed (§5.3).
   - Past the account cap (`ErrAccountTooManyCancelled`) a reseed does not help: the floor
     rule keeps every item, so the new vault's first cancellation is refused too. The device
@@ -736,7 +750,7 @@ app is in the second row (owner decision, 17 Dec; §11).
 | 2 | Client floors, seen-heads record, restore notices (`pkg/vaultclient`) | #309 | Merged | Yes, as row 2b |
 | 2b | Follow-up to rows 2 and 6 for this revision | new | Not started | See below |
 | 3 | Server restore notices, epoch caps, restart reports (§5) | #311 | Merged | None |
-| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change. Two full logs at the largest buckets (256 slots, 5632 items) are 468,163,536 bytes against the 512 MiB per-account quota, which stays until KyIdentity #473 ships; the 2 MiB entry limit is unchanged (§4.2 "Quota at launch") |
+| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change. Two full logs at the largest buckets (256 slots, 5632 items) are 468,513,056 bytes against the 512 MiB per-account quota, which stays until KyIdentity #473 ships; the 2 MiB entry limit is unchanged (§4.2 "Quota at launch") |
 | 5 | Seen-heads witness deployment and its client checks | — | **After launch** (decision 7) | Its rollout seeds the witness from the record's head at that time; its drill takes the cases §6.1 moves |
 | 6 | `vaulttest` conformance suite (§8) | #313 | Merged | Yes, as row 2b |
 | 7 | Web client (§4.4, §4.5, §5) | #315 | Open | Yes, see below |
