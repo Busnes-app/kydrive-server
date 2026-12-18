@@ -106,7 +106,7 @@ type Reference struct {
 	storage Storage
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
-	skipEvidence, skipEvidencePublish, openOnEqualPin                           bool
+	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -527,6 +527,13 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 		return Result{}, err
 	}
 	if refusal != nil {
+		// A feed holding a write this device cancelled may be the first sign the write was
+		// saved; evidence an earlier open could not publish goes to the record now.
+		if errors.Is(refusal, vaultclient.ErrFeedCancelledSaved) {
+			if err := r.publishPending(t, o); err != nil {
+				return Result{}, err
+			}
+		}
 		return refused(refusal)
 	}
 	membership, _ := o.session.Head()
@@ -607,19 +614,8 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	// reports it as ErrFeedCancelledSaved); nothing from it is shown or published. Check the feed
 	// against the updated list once more as well.
 	if res.Code == CancelledSaved {
-		// Its evidence still goes to the record, the slots unchanged, so the account's other
-		// devices refuse this feed too; the intent goes once it counts.
-		if len(evidence) == 0 {
-			return Result{Code: CancelledSaved}, nil
-		}
-		if _, err := r.publish(t, o, nil, evidence); err == nil {
-			var remove []string
-			for _, in := range cancelled {
-				remove = append(remove, r.intentPrefix()+in.ID)
-			}
-			if err := r.storage.Update(nil, remove); err != nil {
-				return Result{}, err
-			}
+		if err := r.publishPending(t, o); err != nil {
+			return Result{}, err
 		}
 		return Result{Code: CancelledSaved}, nil
 	}
@@ -645,6 +641,13 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 		slot.Via = restartLink(membership.Log, rs[len(rs)-1])
 	}
 	rec, err := r.publish(t, o, &slot, evidence)
+	if errors.Is(err, vaultclient.ErrTooManyCancelled) && rec == nil && !r.skipCapFallback {
+		// The record cannot take the evidence (§4.4 caps): it records the head alone, and the
+		// cancelled intents stay, holding writes.
+		if rec, err = r.publish(t, o, &slot, nil); err == nil {
+			err = vaultclient.ErrTooManyCancelled
+		}
+	}
 	switch {
 	case errors.Is(err, vaultclient.ErrTooManyCancelled) && rec != nil:
 		res.Code = TooManyCancelled // the head is recorded; the intent stays and writes are held
@@ -693,6 +696,31 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	}
 	res.Shown, res.Held, res.Session, res.Tree = &head, remaining(), o.session, o.tree
 	return res, nil
+}
+
+// publishPending puts the evidence of every stored intent already on the cancelled list into the
+// record, every slot unchanged, so the account's other devices refuse a feed holding it too; each
+// intent goes once its evidence counts. The vault stays closed either way.
+func (r *Reference) publishPending(t Transport, o *opened) error {
+	if r.skipEvidencePublish {
+		return nil
+	}
+	var remove []string
+	var evidence []vaultclient.SeenEvidence
+	for _, in := range o.intents {
+		w := vaultclient.CancelledWrite{Head: in.Head, Records: in.Records}
+		if slices.ContainsFunc(o.cancelled.Writes, func(c vaultclient.CancelledWrite) bool { return c.Head == w.Head && slices.Equal(c.Records, w.Records) }) {
+			remove = append(remove, r.intentPrefix()+in.ID)
+			evidence = append(evidence, vaultclient.CancelledEvidence(r.vault(), w)...)
+		}
+	}
+	if len(evidence) == 0 {
+		return nil
+	}
+	if _, err := r.publish(t, o, nil, evidence); err != nil {
+		return nil // not yet: the intents stay for a later open
+	}
+	return r.storage.Update(nil, remove)
 }
 
 // recordHolds reports whether rec's head entry holds slot's heads for its vault (any record

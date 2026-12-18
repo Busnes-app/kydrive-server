@@ -877,6 +877,14 @@ func (g *generator) evidence() error {
 			{Action: ActionOpen, Served: cancel(down), Want: g.shows(listed, b).with(func(w *Want) { w.Intents, w.Held = outcome(IntentKeep), true })},
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), g.recB.served()), Want: cancelled},
 		}})
+	refused := afterCancel
+	refused.SeenPin = g.recB.pin(0, -1) // the record pin the first open saved
+	g.add(Scenario{Name: "evidence/published-when-the-feed-is-refused", Spec: "§10 A's evidence append fails; the cancelled write then reaches the feed: A refuses it and publishes the evidence, and B refuses it from the record",
+		Stored: held, Second: g.peer(plain), Steps: []Step{
+			{Action: ActionOpen, Served: cancel(down), Want: g.shows(listed, b).with(func(w *Want) { w.Intents, w.Held = outcome(IntentKeep), true })},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), g.recB.served()), Want: refusal(CancelledSaved, &b).with(func(w *Want) { w.Stored, w.Appends = &refused, 1 })},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full), Want: refusal(CancelledSaved, &b)},
+		}})
 	full := make([]vaultclient.SeenEvidence, vaultclient.MaxSeenVaultEvidence)
 	for i := range full {
 		full[i] = vaultclient.SeenEvidence{Vault: g.vaultID(), Kind: vaultclient.EvidenceRecord, Digest: digest("cancelled")}
@@ -888,6 +896,13 @@ func (g *generator) evidence() error {
 	g.add(Scenario{Name: "evidence/257th-item-keeps-the-vault-held", Spec: "§4.4 a cancellation past the record's 256 items per vault is not recorded there; the intent stays and writes are held",
 		Stored: held, Steps: g.open(cancel(capped.served()),
 			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = TooManyCancelled, outcome(IntentKeep), true }))})
+	unslotted, err := g.newRecordWith(nil, full, false)
+	if err != nil {
+		return err
+	}
+	g.add(Scenario{Name: "evidence/257th-item-records-the-head-alone", Spec: "§4.4 the same when the record does not yet hold the head: it records the head without the evidence, and writes are held",
+		Stored: held, Steps: g.open(cancel(unslotted.served()),
+			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = TooManyCancelled, outcome(IntentKeep), true, 1 }))})
 
 	// An intermediate entry drops an evidence item and a later one restores it.
 	items := []vaultclient.SeenEvidence{{Vault: g.vaultID(), Kind: vaultclient.EvidenceHead, Digest: digest("head")}}

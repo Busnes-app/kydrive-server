@@ -71,7 +71,7 @@ func TestScenarioCoverage(t *testing.T) {
 		"cancelled/damaged-zero-bytes",
 		"publish/outage-with-the-recorded-head", "publish/joint-rollback-during-record-outage",
 		"evidence/two-devices-refuse-a-cancelled-write", "evidence/two-devices-refuse-it-at-another-position",
-		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/257th-item-keeps-the-vault-held",
+		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/published-when-the-feed-is-refused", "evidence/257th-item-records-the-head-alone", "evidence/257th-item-keeps-the-vault-held",
 		"record/intermediate-entry-drops-evidence", "intent/record-unavailable-waits",
 	} {
 		if !names[want] {
@@ -158,6 +158,8 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"record evidence":                 {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/two-devices-refuse-a-cancelled-write"},
 		"record evidence at launch":       {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/cleared-profile-refuses"},
 		"evidence before the intent":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/two-devices-refuse-it-at-another-position"},
+		"evidence on a refused feed":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/published-when-the-feed-is-refused"},
+		"head alone past the cap":         {ref(func(r *Reference) { r.skipCapFallback = true }), "evidence/257th-item-records-the-head-alone"},
 		"record read at an equal pin":     {ref(func(r *Reference) { r.openOnEqualPin = true }), "launch/publish/outage-with-the-recorded-head"},
 		"record read in a joint rollback": {ref(func(r *Reference) { r.openOnEqualPin = true }), "publish/joint-rollback-during-record-outage"},
 		"stop without the record":         {ref(func(r *Reference) { r.openOnEqualPin = true }), "intent/record-unavailable-waits"},
