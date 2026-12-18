@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
@@ -98,11 +99,15 @@ func (s *Server) storeSeenTokens(ctx context.Context, session string, t sso.Toke
 	return s.store.Drive().SetLoginTokens(ctx, session, sealed)
 }
 
-// loadSeenTokens opens the tokens of the live sign-in device was linked from.
+// loadSeenTokens opens the tokens of the live sign-in device was linked from: a refresh's that the
+// store refused, else the row's.
 func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (string, sso.Tokens, error) {
 	session, sealed, err := s.store.Drive().BrowserLoginTokens(ctx, user, device)
 	if err != nil {
 		return "", sso.Tokens{}, err
+	}
+	if kept, ok := seenUnstored.Load(session); ok {
+		return session, kept.(sso.Tokens), nil
 	}
 	if sealed == "" {
 		return "", sso.Tokens{}, errSeenNoToken
@@ -122,15 +127,22 @@ func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (strin
 	return session, t, err
 }
 
-var seenRefreshes singleflight.Group
+var (
+	seenRefreshes singleflight.Group
+	// seenUnstored holds, by sign-in, tokens a refresh returned that the store refused: KyIdentity
+	// already rotated the refresh token, so the old one in the row must not be used again. Only a
+	// seenRefreshes call writes it or the row.
+	seenUnstored sync.Map
+)
 
 // freshSeenTokens returns the sign-in's tokens, first refreshing an access token near its expiry.
-// One refresh per sign-in runs at a time on this replica; it rereads the row so a refresh
+// One refresh per sign-in runs at a time on this replica; it rereads the tokens so a refresh
 // another request finished is used rather than repeated (KyIdentity treats reuse of a rotated
-// refresh token as theft).
+// refresh token as theft), and stores tokens the store refused before.
 func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.Tokens, error) {
 	session, t, err := s.loadSeenTokens(ctx, user, device)
-	if err != nil || time.Until(t.Expiry) > seenRefreshMargin || t.Expiry.IsZero() || t.Refresh == "" {
+	_, unstored := seenUnstored.Load(session)
+	if err != nil || !unstored && !seenStale(t) {
 		return t, err
 	}
 	v, err, _ := seenRefreshes.Do(session, func() (any, error) {
@@ -139,19 +151,29 @@ func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), seenHeadsClient.Timeout)
 		defer cancel()
 		_, t, err := s.loadSeenTokens(ctx, user, device)
-		if err != nil || time.Until(t.Expiry) > seenRefreshMargin {
+		if err != nil {
 			return t, err
 		}
-		next, err := s.kysignon.Refresh(ctx, t.Refresh)
-		if err != nil {
-			return sso.Tokens{}, err
+		if seenStale(t) {
+			if t, err = s.kysignon.Refresh(ctx, t.Refresh); err != nil {
+				return sso.Tokens{}, err
+			}
+			seenUnstored.Store(session, t)
 		}
-		return next, s.storeSeenTokens(ctx, session, next)
+		if _, ok := seenUnstored.Load(session); ok && s.storeSeenTokens(ctx, session, t) == nil {
+			seenUnstored.Delete(session)
+		}
+		return t, nil
 	})
 	if err != nil {
 		return sso.Tokens{}, err
 	}
 	return v.(sso.Tokens), nil
+}
+
+// seenStale: the access token is near its expiry and a refresh token can renew it.
+func seenStale(t sso.Tokens) bool {
+	return !t.Expiry.IsZero() && t.Refresh != "" && time.Until(t.Expiry) <= seenRefreshMargin
 }
 
 // seenToken gives a vault browser the hex SHA-256 of the access token the relay attaches, which
