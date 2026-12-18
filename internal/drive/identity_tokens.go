@@ -43,6 +43,24 @@ func (s *Store) SetLoginTokens(ctx context.Context, session, sealed string) erro
 	return err
 }
 
+// ErrRefreshNotStored is a refresh whose new tokens the store could not keep. KyIdentity had
+// already rotated the refresh token, so the pair still in the row is spent: RefreshLoginTokens
+// marked the sign-in LoginTokensReauth instead, unless ErrRefreshUnmarked is joined to it.
+var ErrRefreshNotStored = errors.New("refreshed identity tokens not stored")
+
+// ErrRefreshUnmarked comes with ErrRefreshNotStored when the LoginTokensReauth mark could not be
+// written either: the database is refusing writes to the row. The caller refuses the sign-in on
+// its own replica too.
+var ErrRefreshUnmarked = errors.New("sign-in not marked for re-authentication")
+
+// Storing a refresh's result: refreshStoreBackoff is the pause before each attempt (its length
+// is the number of attempts), and refreshMarkTimeout bounds the mark written after the refresh's
+// transaction is gone. Variables for tests.
+var (
+	refreshStoreBackoff = []time.Duration{0, 50 * time.Millisecond, 200 * time.Millisecond, 500 * time.Millisecond}
+	refreshMarkTimeout  = 5 * time.Second
+)
+
 // RefreshLoginTokens runs refresh holding the sign-in's refresh lock, the only lock a token
 // refresh may run under, so one refresh per sign-in runs at a time across every replica (KyIdentity
 // rotates refresh tokens and revokes the family when a spent one comes back). refresh gets the
@@ -51,11 +69,26 @@ func (s *Store) SetLoginTokens(ctx context.Context, session, sealed string) erro
 // sessions row is ErrDenied.
 //
 // The lock waits at most wait, then gives ErrRefreshBusy without calling refresh. ctx bounds
-// everything else, refresh's network call included, so the lock is never held past its deadline.
+// everything else, refresh's network call included, so the lock is never held past its deadline;
+// it must leave time for the store after refresh returns.
+//
+// A returned value that cannot be stored fails closed. The store is tried again with backoff
+// (refreshStoreBackoff), still under the lock. If it still fails, the row is marked
+// LoginTokensReauth under the lock, the same way, so no replica reads the spent pair again; the
+// error is ErrRefreshNotStored, and the caller must not use what refresh returned. On PostgreSQL,
+// if neither commits (the transaction ended, for instance because the connection dropped), the
+// mark is tried once more after the transaction, so without the lock, and only over the pair
+// read under it; another replica's refresh in that gap presents a spent token and ends the family,
+// which leads to the same new sign-in. If no mark could be
+// written, ErrRefreshUnmarked is joined: the database refuses the row's writes, so its reads, and
+// any other replica's refresh, are failing as well; a replica that reads the spent pair once it
+// recovers presents it, KyIdentity revokes the family, and that sign-in is marked for
+// re-authentication all the same. Neither path ever refreshes from a pair that was not stored.
 //
 //   - PostgreSQL: a transaction-scoped advisory lock keyed by the session token hash, under
-//     lock_timeout, in a READ COMMITTED transaction that rereads and writes the row. The lock is
-//     not the row's, so the sign-in's other session updates do not wait for a refresh.
+//     lock_timeout, in a READ COMMITTED transaction that rereads and writes the row (each write
+//     attempt under a savepoint). The lock is not the row's, so the sign-in's other session
+//     updates do not wait for a refresh.
 //   - SQLite: a process-wide lock keyed by the session token hash. A SQLite install is one
 //     KyDrive process (replicas share PostgreSQL), and its one connection is never held across
 //     refresh's network call.
@@ -79,7 +112,14 @@ func (s *Store) RefreshLoginTokens(ctx context.Context, session string, wait tim
 	if err != nil || next == "" || next == sealed {
 		return err
 	}
-	return s.SetLoginTokens(ctx, session, next)
+	// Still under the lock: the store, then the mark, on a context that outlives ctx.
+	store, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshMarkTimeout)
+	defer cancel()
+	stored := retryRefreshStore(store, func() error { return s.SetLoginTokens(store, session, next) })
+	if stored == nil {
+		return nil
+	}
+	return s.markRefreshLost(store, session, sealed, next, stored)
 }
 
 func (s *Store) refreshLoginTokensPG(ctx context.Context, session string, wait time.Duration, refresh func(context.Context, string) (string, error)) error {
@@ -109,12 +149,89 @@ func (s *Store) refreshLoginTokensPG(ctx context.Context, session string, wait t
 	if err != nil {
 		return err
 	}
-	if next != "" && next != sealed {
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET identity_tokens=? WHERE token_hash=?`, next, session); err != nil {
+	if next == "" || next == sealed {
+		return tx.Commit()
+	}
+	// Each attempt under a savepoint, so a refused UPDATE leaves the transaction, and the lock,
+	// usable for the next one.
+	write := func(value string) error {
+		return retryRefreshStore(ctx, func() error {
+			if _, err := tx.ExecContext(ctx, `SAVEPOINT refresh_store`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE sessions SET identity_tokens=? WHERE token_hash=?`, value, session); err != nil {
+				if _, rerr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT refresh_store`); rerr != nil {
+					return errors.Join(err, rerr)
+				}
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT refresh_store`)
 			return err
+		})
+	}
+	stored := write(next)
+	if stored == nil {
+		if stored = tx.Commit(); stored == nil {
+			return nil
+		}
+	} else if mark := write(LoginTokensReauth); mark == nil {
+		if mark = tx.Commit(); mark == nil {
+			return errors.Join(ErrRefreshNotStored, stored)
 		}
 	}
-	return tx.Commit()
+	// Neither write committed under the lock: the transaction ended (and the lock with it), or the
+	// row refused both. End it, so the mark does not wait on a second pool connection while this
+	// one is held, and mark the row without the lock. refresh's pair may be committed after all.
+	_ = tx.Rollback()
+	store, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshMarkTimeout)
+	defer cancel()
+	return s.markRefreshLost(store, session, sealed, next, stored)
+}
+
+// markRefreshLost marks a sign-in whose refreshed pair (next) was not stored, over the spent pair
+// read under the lock (spent) only. A row holding next after all (a commit whose answer was lost)
+// is left as it is; a row holding anything else was changed by another refresh, which can only
+// have found the family revoked. Either way the caller gets an error and uses nothing.
+func (s *Store) markRefreshLost(ctx context.Context, session, spent, next string, cause error) error {
+	var changed int64
+	mark := retryRefreshStore(ctx, func() error {
+		res, err := s.db.ExecContext(ctx, `UPDATE sessions SET identity_tokens=? WHERE token_hash=? AND identity_tokens=?`, LoginTokensReauth, session, spent)
+		if err == nil {
+			changed, err = res.RowsAffected()
+		}
+		return err
+	})
+	if mark != nil {
+		return errors.Join(ErrRefreshNotStored, ErrRefreshUnmarked, cause, mark)
+	}
+	if changed == 0 {
+		var now string
+		if err := s.db.QueryRowContext(ctx, `SELECT identity_tokens FROM sessions WHERE token_hash=?`, session).Scan(&now); err == nil && now == next {
+			return nil // committed after all
+		}
+	}
+	return errors.Join(ErrRefreshNotStored, cause)
+}
+
+// retryRefreshStore runs write once per refreshStoreBackoff entry, after its pause, until it
+// succeeds or ctx ends, and returns the last error.
+func retryRefreshStore(ctx context.Context, write func() error) error {
+	var err error
+	for _, pause := range refreshStoreBackoff {
+		if pause > 0 {
+			t := time.NewTimer(pause)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return errors.Join(err, ctx.Err())
+			}
+		}
+		if err = write(); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // sqliteRefreshLocks is SQLite's per-sign-in refresh lock (RefreshLoginTokens).

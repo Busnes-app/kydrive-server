@@ -99,6 +99,28 @@ describe('seen-heads record', () => {
     expect(hashes).toBe(1);
   });
 
+  it('forgets the record it read once the sign-in ends: no stale heads, receipts or checkpoint', async () => {
+    let ended = false;
+    serve(() => ended ? json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403) : json(page(0, [1, 2, 3], false, 3)));
+    const r = record();
+    expect(JSON.parse(await r.heads('null'))).toMatchObject({ available: true });
+    ended = true;
+    // The next read ends the sign-in; nothing read before it is answered from memory.
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    // The witness gets none of the earlier read's receipts, and no checkpoint vouches for it.
+    witnessHead = 1;
+    expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-0')))).toEqual({ available: false });
+    expect(witness).toEqual([]);
+    // Nothing is appended against the head read before.
+    const before = sent.length;
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(4), sealed: 's4' } })))).toEqual({ answer: '' });
+    await r.reportPin('0123456789abcdef0123456789abcdef', 1, { log: 0, head: { log: 'seen-0', sequence: 3, hash: 'h3' } });
+    expect(sent.length).toBe(before);
+    expect(calls.filter(c => c.action === 'seenOp')).toEqual([]);
+  });
+
   it('keeps an ordinary 403 apart from sign_in_again', async () => {
     const r = record(null);
     expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });

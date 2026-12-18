@@ -661,6 +661,37 @@ describe('vault client', () => {
     } finally { ended.mockRestore(); }
   });
 
+  it('reads the record afresh on every check while a vault is held for a new sign-in, carrying nothing over', async () => {
+    const { s, vault } = await readyVault({ ...config, identity_origin: 'https://id.example' });
+    const readers = new Set<SeenRecord>();
+    let ended = true;
+    const heads = vi.spyOn(SeenRecord.prototype, 'heads').mockImplementation(async function (this: SeenRecord) {
+      readers.add(this);
+      if (ended) { this.signInAgain = true; return JSON.stringify({ available: false }); }
+      return JSON.stringify({ available: true, logs: [] });
+    });
+    try {
+      fake.readSeen = true;
+      const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };
+      fake.outcomes.push({ code: 'ok', shown, not_recorded: true });
+      await s.loadTree();
+      expect(s.assurance()).toMatchObject({ held: true, signIn: true, notRecorded: true });
+      // Held read-only: the next check asks the record again and stays held; a write is refused.
+      fake.outcomes.push({ code: 'ok', shown, not_recorded: true });
+      await s.loadTree();
+      expect(s.assurance()).toMatchObject({ held: true, signIn: true });
+      await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'held' }, vault)).rejects.toThrow('Sign in again');
+      // Once the record reads again, nothing of the ended sign-in is carried into the check.
+      ended = false;
+      fake.outcomes.push({ code: 'ok', shown });
+      await s.loadTree();
+      expect(s.assurance()).toMatchObject({ held: false, signIn: false, notRecorded: false });
+      // Every read came from a reader of its own check: no check reused an earlier one's record.
+      expect(heads.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(readers.size).toBe(heads.mock.calls.length);
+    } finally { heads.mockRestore(); }
+  });
+
   it('offers the restored copy only with a notice the device accepts, and posts the restart it signed', async () => {
     const { s, vault } = await readyVault();
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});

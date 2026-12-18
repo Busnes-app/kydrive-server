@@ -93,8 +93,8 @@ func (s *Server) storeSeenTokens(ctx context.Context, session string, t sso.Toke
 	return s.store.Drive().SetLoginTokens(ctx, session, sealed)
 }
 
-// loadSeenTokens opens the tokens of the live sign-in device was linked from: a refresh's that the
-// store refused, else the row's. A sign-in whose refresh family ended is errSeenReauth.
+// loadSeenTokens opens the stored tokens of the live sign-in device was linked from. A sign-in
+// whose refresh family ended, or whose refreshed tokens could not be stored, is errSeenReauth.
 func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (string, sso.Tokens, error) {
 	session, sealed, err := s.store.Drive().BrowserLoginTokens(ctx, user, device)
 	if err != nil {
@@ -102,9 +102,6 @@ func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (strin
 	}
 	if _, ok := s.seen.reauth.Load(session); ok {
 		return session, sso.Tokens{}, errSeenReauth
-	}
-	if kept, ok := s.seen.unstored.Load(session); ok {
-		return session, kept.(sso.Tokens), nil
 	}
 	t, err := s.openSeenTokens(session, sealed)
 	return session, t, err
@@ -146,16 +143,16 @@ func (s *Server) sealSeenTokens(session string, t sso.Tokens) (string, error) {
 	return crypto.EncryptAESGCMAAD(plain, key, []byte(session))
 }
 
-// seenState is this replica's refresh state, by sign-in (session token hash).
+// seenState is this replica's refresh state, by sign-in (session token hash). Tokens live only in
+// the sessions row: a refreshed pair the store could not keep is never used from memory, because
+// every other replica would still read the spent pair from the row.
 type seenState struct {
 	// refreshes coalesces this replica's refreshes of one sign-in into one call; the store's
 	// refresh lock (drive.Store.RefreshLoginTokens) serializes them across replicas.
 	refreshes singleflight.Group
-	// unstored holds tokens a refresh returned that the store then refused: KyIdentity already
-	// rotated the refresh token, so the old one in the row must not be used again. Only a refresh,
-	// under the store's lock, writes it or the row.
-	unstored sync.Map
-	// reauth holds a sign-in whose refresh family ended but whose row could not be marked.
+	// reauth holds a sign-in that must sign in again but whose row could not be marked
+	// drive.LoginTokensReauth (its refresh family ended, or its refreshed pair was lost). It only
+	// refuses: the row's mark is what every replica reads.
 	reauth sync.Map
 }
 
@@ -180,8 +177,7 @@ var (
 // otherwise) marks the sign-in for re-authentication: errSeenReauth, and no refresh is tried again.
 func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.Tokens, error) {
 	session, t, err := s.loadSeenTokens(ctx, user, device)
-	_, unstored := s.seen.unstored.Load(session)
-	if err != nil || !unstored && !seenStale(t) {
+	if err != nil || !seenStale(t) {
 		return t, err
 	}
 	v, err, _ := s.seen.refreshes.Do(session, func() (any, error) {
@@ -199,56 +195,55 @@ func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.
 	return v.(sso.Tokens), nil
 }
 
-// refreshSeenTokens is one refresh of session's tokens under the store's lock. Tokens it got that
-// the store then refused are still returned, and kept on this replica (seenState.unstored) for
-// the next refresh to store.
+// refreshSeenTokens is one refresh of session's tokens under the store's lock. It returns tokens
+// only once they are stored. A pair KyIdentity rotated that the store then could not keep fails
+// closed (drive.ErrRefreshNotStored): the sign-in is marked for re-authentication, durably where
+// the store allows, and the request gets errSeenReauth.
 func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tokens, error) {
 	var out sso.Tokens
-	var pending, revoked bool
+	var ended bool // the sign-in must sign in again
 	err := s.store.Drive().RefreshLoginTokens(ctx, session, seenRefreshWait, func(ctx context.Context, sealed string) (string, error) {
 		t, err := s.openSeenTokens(session, sealed)
-		kept, unstored := s.seen.unstored.Load(session)
-		if unstored {
-			t, err = kept.(sso.Tokens), nil
+		if err != nil {
+			return sealed, err
+		}
+		if !seenStale(t) {
+			out = t // another request or replica refreshed first: use its pair
+			return sealed, nil
+		}
+		call, cancel := context.WithTimeout(ctx, seenRefreshTimeout)
+		t, err = s.kysignon.Refresh(call, t.Refresh)
+		cancel()
+		if sso.RefreshRevoked(err) {
+			ended = true
+			return drive.LoginTokensReauth, nil
 		}
 		if err != nil {
 			return sealed, err
 		}
-		if !unstored && !seenStale(t) {
-			out = t // another request or replica refreshed first: use its pair
-			return sealed, nil
+		next, err := s.sealSeenTokens(session, t)
+		if err != nil {
+			// The refresh token in the row is spent now: mark the sign-in rather than keep it.
+			log.Printf("seen-heads tokens not sealed: %v", err)
+			ended = true
+			return drive.LoginTokensReauth, nil
 		}
-		if seenStale(t) {
-			call, cancel := context.WithTimeout(ctx, seenRefreshTimeout)
-			t, err = s.kysignon.Refresh(call, t.Refresh)
-			cancel()
-			if sso.RefreshRevoked(err) {
-				revoked = true
-				return drive.LoginTokensReauth, nil
-			}
-			if err != nil {
-				return sealed, err
-			}
-			s.seen.unstored.Store(session, t)
-		}
-		out, pending = t, true
-		return s.sealSeenTokens(session, t)
+		out = t
+		return next, nil
 	})
 	switch {
-	case revoked && err == nil:
-		s.seen.unstored.Delete(session)
+	case errors.Is(err, drive.ErrRefreshNotStored):
+		log.Printf("seen-heads tokens not stored; the sign-in must sign in again: %v", err)
+		if errors.Is(err, drive.ErrRefreshUnmarked) {
+			s.seen.reauth.Store(session, true) // the row still holds the spent pair
+		}
 		return sso.Tokens{}, errSeenReauth
-	case revoked:
-		s.seen.reauth.Store(session, true) // the row still holds the ended family's token
+	case err != nil:
+		return sso.Tokens{}, err
+	case ended:
 		return sso.Tokens{}, errSeenReauth
-	case err == nil:
-		s.seen.unstored.Delete(session)
-		return out, nil
-	case pending:
-		log.Printf("seen-heads tokens not stored: %v", err)
-		return out, nil
 	}
-	return sso.Tokens{}, err
+	return out, nil
 }
 
 // seenStale: the access token is near its expiry and a refresh token can renew it.

@@ -41,7 +41,9 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   stored. A request waits at most 15 seconds for that lock, then gets 503 and retries; KyIdentity
   gets 10 seconds to answer. When KyIdentity answers `invalid_grant`, KyDrive marks the sign-in,
   stops refreshing it and answers `sign_in_again`; the vault stays held and the page offers Sign
-  in again.
+  in again. A refreshed pair the database will not store (after retries) is never used: KyDrive
+  marks the sign-in the same way, so no replica presents the spent token, and the user signs in
+  again.
 - `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (set together) are
   optional: they name the seen-heads witness, a second witness that signs the record (row 5,
   after launch). Unset, the record works without them: the web client reads it live on every

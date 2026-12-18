@@ -77,10 +77,20 @@ export class SeenRecord {
   }
 
   // ended notes KyDrive's sign_in_again answer (internal/api seenUnavailable): true when r is one.
+  // It forgets everything an earlier read cached (receipts, head, key state, token hash), so no
+  // later call in this check answers from a record this sign-in can no longer read.
   private async ended(r: Response): Promise<boolean> {
     if (r.status !== 403) return false;
     const v: unknown = await r.clone().json().catch(() => null);
-    if (record(v) && v.code === 'sign_in_again') this.signInAgain = true;
+    if (record(v) && v.code === 'sign_in_again') {
+      this.signInAgain = true;
+      this.receipts = [];
+      this.head = EMPTY;
+      this.generation = 0;
+      this.pinned = false;
+      this.tokenSHA256 = '';
+      this.sub = '';
+    }
     return this.signInAgain;
   }
 
@@ -101,6 +111,7 @@ export class SeenRecord {
   // in its log, or from the start of the newest log, through the head. A pinned device served a
   // gap gets no logs, which it refuses.
   async heads(arg: string): Promise<string> {
+    if (this.signInAgain) return unavailable;
     const pin = JSON.parse(arg) as SeenPin | null;
     let index = pin ? pin.log : 0, after = pin ? pin.head.sequence - 1 : 0;
     let first = await this.page(index, after);
@@ -132,7 +143,8 @@ export class SeenRecord {
   // response was lost), then returns the witness's checkpoint of it.
   async checkpoint(arg: string): Promise<string> {
     const log = JSON.parse(arg) as string;
-    if (!this.witness) return unavailable;
+    // After sign_in_again the record is unreadable: no checkpoint vouches for what it last showed.
+    if (!this.witness || this.signInAgain) return unavailable;
     try {
       let current = await this.witness('GET', log);
       const seen = current.ok ? (await current.clone().json() as { head?: { sequence?: number } }).head?.sequence ?? 0 : 0;
@@ -151,6 +163,7 @@ export class SeenRecord {
   // (offered as record_key while KyIdentity has none pinned), and forwards its receipt.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write, l = w.link.link;
+    if (this.signInAgain) return JSON.stringify({ answer: '' });
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,
       Fields: [String(w.log), String(l.sequence), l.previous || '-', l.record] });

@@ -152,10 +152,12 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   there and uses a pair another request or replica already stored instead of refreshing. The
   call is detached from the request (counted in `detached`, so shutdown waits) and bounded:
   `seenRefreshWait` (15 s) for the lock, then 503 `Retry-After: 1` with nothing refreshed;
-  `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. A
-  refreshed pair the store refuses is still answered and stays in memory on that replica
-  (`Server.seen.unstored`), used by the token route and the relay and written by the next
-  refresh, under the lock. KyIdentity's `invalid_grant` (`sso.RefreshRevoked`) writes
+  `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. Tokens
+  are used only once stored: a refreshed pair is never kept in memory, since every other replica
+  would still read the spent pair from the row. When the store cannot keep it (retried under the
+  lock, then the row marked `reauth`; `drive.ErrRefreshNotStored`), the request gets 403
+  `sign_in_again`, and if even the mark failed (`drive.ErrRefreshUnmarked`) this replica refuses
+  the sign-in from memory (`Server.seen.reauth`). KyIdentity's `invalid_grant` (`sso.RefreshRevoked`) writes
   `drive.LoginTokensReauth` to the row (or, if that write fails, `Server.seen.reauth`), and from
   then on the token route and the relay answer 403 `{"code":"sign_in_again"}` without contacting
   KyIdentity; nothing refreshes that sign-in again (`TestSeenHeadsRefresh*`, two replicas on two

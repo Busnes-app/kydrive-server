@@ -12,8 +12,10 @@ Interface and behaviour changes, newest first.
   the lock (then 503 `Retry-After: 1`) and KyIdentity at most 10 s. KyIdentity's `invalid_grant`
   marks the sign-in (`sessions.identity_tokens = 'reauth'`); the token route and relay then
   answer 403 `{"code":"sign_in_again"}` and never refresh it again, and the web client holds the
-  vault and shows Sign in again instead of an error. Before, two replicas could refresh one
-  sign-in at once, and KyIdentity revoked the family.
+  vault and shows Sign in again instead of an error. A refreshed pair the store refuses is
+  retried under the lock, then fails closed: the row is marked `reauth` and the request gets
+  `sign_in_again`; the pair is never kept in memory (the unstored-pair map is gone). Before, two
+  replicas could refresh one sign-in at once, and KyIdentity revoked the family.
 
 - **Refused vault writes spend no cancellation evidence** (rollback protection spec §4.4,
   proposed "Refused writes"): a web vault write the server refuses before commit (a 4xx other

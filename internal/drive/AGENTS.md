@@ -61,6 +61,17 @@ Own drive schema and domain operations over the application's database and blob 
   a SQLite install is one process and its one connection must not be held across a network call.
   `LoginTokensReauth` (`'reauth'`) marks a sign-in whose refresh family KyIdentity ended: no
   token, never refreshed again.
+- A refreshed pair the store cannot keep fails closed, because KyIdentity already spent the pair
+  in the row: `RefreshLoginTokens` retries the write under the lock (`refreshStoreBackoff`, each
+  PostgreSQL attempt under a savepoint), then writes `LoginTokensReauth` under the lock the same
+  way, and returns `ErrRefreshNotStored`; the caller uses nothing. If neither commits under the
+  lock, the mark is tried once more without it, only over the pair read under the lock (a row
+  holding the new pair after all, from a commit whose answer was lost, is success). If no mark is
+  written, `ErrRefreshUnmarked` is joined: the database is refusing the row's writes, so the
+  replicas' reads and refreshes fail too; one that reads the spent pair after it recovers presents
+  it, KyIdentity revokes the family (`invalid_grant`), and the sign-in is marked all the same. A
+  crash between KyIdentity's answer and the store ends the same way. No path refreshes from, or
+  answers with, a pair that was not stored.
 
 ## Work Guidance
 
