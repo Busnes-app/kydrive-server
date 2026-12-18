@@ -251,6 +251,11 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 	return sso.Tokens{}, err
 }
 
+// seenStale: the access token is near its expiry and a refresh token can renew it.
+func seenStale(t sso.Tokens) bool {
+	return !t.Expiry.IsZero() && t.Refresh != "" && time.Until(t.Expiry) <= seenRefreshMargin
+}
+
 // seenToken gives a vault browser the hex SHA-256 of the access token the relay attaches, which
 // its KyIdentity request signature covers, and the account's KyIdentity subject, which its record
 // operations name. The token itself never leaves the server.
