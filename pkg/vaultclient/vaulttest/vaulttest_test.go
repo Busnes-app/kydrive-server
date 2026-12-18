@@ -68,9 +68,23 @@ func TestScenarioCoverage(t *testing.T) {
 		"intent/crash-after-commit", "intent/crash-after-publish", "intent/cancelled-write-in-the-same-feed", "intent/own-write-not-yet-recorded", "intent/id-format",
 		"cancelled/kept-for-the-vault-lifetime", "cancelled/record-at-another-position", "cancelled/257th-keeps-the-vault-held",
 		"cancelled/damaged-zero-bytes",
+		"publish/outage-with-the-recorded-head", "publish/joint-rollback-during-record-outage",
+		"evidence/two-devices-refuse-a-cancelled-write", "evidence/two-devices-refuse-it-at-another-position",
+		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/257th-item-keeps-the-vault-held",
+		"record/intermediate-entry-drops-evidence", "intent/record-unavailable-waits",
 	} {
 		if !names[want] {
 			t.Errorf("missing scenario %s", want)
+		}
+	}
+	// Every scenario that opens or restores also runs in the launch configuration (§4.2).
+	for _, sc := range exported(t) {
+		if !strings.HasPrefix(sc.Name, "launch/") && slices.ContainsFunc(sc.Steps, func(s Step) bool { return s.Action != ActionIntentID }) &&
+			!names["launch/"+sc.Name] {
+			t.Errorf("%s has no launch copy", sc.Name)
+		}
+		if strings.HasPrefix(sc.Name, "launch/") && (sc.Config.SeenWitnessKey != "" || sc.Second != nil && sc.Second.Config.SeenWitnessKey != "") {
+			t.Errorf("%s is configured with a seen-heads witness", sc.Name)
 		}
 	}
 }
@@ -107,7 +121,11 @@ func (m mutant) Restore(t Transport) (Result, error) {
 func failures(scenarios []Scenario, device func(Config) Device) []string {
 	var failed []string
 	for _, sc := range scenarios {
-		if Play(sc, device(sc.Config)) != nil {
+		devices := []Device{device(sc.Config)}
+		if sc.Second != nil {
+			devices = append(devices, device(sc.Second.Config))
+		}
+		if Play(sc, devices...) != nil {
 			failed = append(failed, sc.Name)
 		}
 	}
@@ -133,12 +151,19 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		device  func(Config) Device
 		mustHit string
 	}{
-		"cancelled list":                {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
-		"seen record":                   {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
-		"local pin":                     {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
-		"publish":                       {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
-		"cancellation in the same open": {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
-		"acknowledgement":               {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"cancelled list":                  {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
+		"seen record":                     {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
+		"seen record at launch":           {ref(func(r *Reference) { r.skipRecord = true }), "launch/record/slot-past-the-feed"},
+		"record evidence":                 {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/two-devices-refuse-a-cancelled-write"},
+		"record evidence at launch":       {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/cleared-profile-refuses"},
+		"evidence before the intent":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/two-devices-refuse-it-at-another-position"},
+		"record read at an equal pin":     {ref(func(r *Reference) { r.openOnEqualPin = true }), "launch/publish/outage-with-the-recorded-head"},
+		"record read in a joint rollback": {ref(func(r *Reference) { r.openOnEqualPin = true }), "publish/joint-rollback-during-record-outage"},
+		"stop without the record":         {ref(func(r *Reference) { r.openOnEqualPin = true }), "intent/record-unavailable-waits"},
+		"local pin":                       {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
+		"publish":                         {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
+		"cancellation in the same open":   {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
+		"acknowledgement":                 {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
 		"restart signature": {wrap(mutant{restore: func(r Result) Result {
 			if r.Restart != nil {
 				r.Restart.Signature = slices.Clone(r.Restart.Signature)
@@ -193,8 +218,8 @@ type forgetful struct{ *Reference }
 
 func (f forgetful) Seed(State) error { return nil }
 
-// A device holding a record pin, or none, never opens a newer head while the record is
-// unavailable; only its own recorded head opens.
+// A device holding a record pin, or none, opens nothing while the record is unavailable, not
+// even the head it recorded before (§4.4: no equal-pin exception).
 func TestPinnedSeenRecordUnavailable(t *testing.T) {
 	var picked []Scenario
 	for _, sc := range exported(t) {
@@ -202,6 +227,16 @@ func TestPinnedSeenRecordUnavailable(t *testing.T) {
 		case "feed/first-open-record-unavailable", "publish/unrecorded-head-never-pinned", "publish/outage-with-the-recorded-head",
 			"publish/outage-without-a-floor", "restore/record-unavailable":
 			picked = append(picked, sc)
+		}
+	}
+	if len(picked) != 5 {
+		t.Fatalf("%d unavailable-record scenarios", len(picked))
+	}
+	for _, sc := range picked {
+		for _, step := range sc.Steps {
+			if step.Served.Seen == nil && (step.Want.Code != Unrecorded || step.Want.Shown != nil) {
+				t.Errorf("%s: a step without the record wants %+v", sc.Name, step.Want)
+			}
 		}
 	}
 	if len(picked) != 5 {
@@ -218,11 +253,14 @@ func TestForgeMatchesWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	slot := w.slot(vault.Head{Log: vault.FeedLog(w.mlog(), 0), Sequence: 2, Hash: vault.Digest([]byte("h"))}, 0, "")
-	c, err := w.recordAt(slot.Feed, 0, "")
+	items := []vaultclient.SeenEvidence{{Vault: slot.Vault, Kind: vaultclient.EvidenceHead, Digest: digest("h")},
+		{Vault: slot.Vault, Kind: vaultclient.EvidenceRecord, Digest: digest("r")}}
+	c, err := w.newRecordWith([]vaultclient.SeenSlot{slot}, items, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e := c.entryAfter([]vaultclient.SeenSlot{slot})
+	e.Evidence = c.rec.Entry.Evidence
 	if err := c.forge(e, 0); err != nil {
 		t.Fatal(err)
 	}

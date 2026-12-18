@@ -14,26 +14,48 @@ import (
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
 
-// Run plays every scenario against a new device from newDevice, one subtest each.
+// Run plays every scenario against new devices from newDevice (one per device the scenario
+// has, each over its own storage), one subtest each.
 func Run(t *testing.T, scenarios []Scenario, newDevice func(t *testing.T, cfg Config) Device) {
 	t.Helper()
 	for _, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {
 			t.Parallel()
-			if err := Play(sc, newDevice(t, sc.Config)); err != nil {
+			devices := []Device{newDevice(t, sc.Config)}
+			if sc.Second != nil {
+				devices = append(devices, newDevice(t, sc.Second.Config))
+			}
+			if err := Play(sc, devices...); err != nil {
 				t.Errorf("%s (%s): %v", sc.Name, sc.Spec, err)
 			}
 		})
 	}
 }
 
-// Play seeds d with the scenario's stored state and plays each step, returning the first
-// difference from the wanted outcome.
-func Play(sc Scenario, d Device) error {
-	if err := d.Seed(sc.Stored); err != nil {
+// Play seeds each device with its stored state (devices[1] is Second's) and plays each step on
+// the device it names, returning the first difference from the wanted outcome.
+func Play(sc Scenario, devices ...Device) error {
+	want := 1
+	if sc.Second != nil {
+		want = 2
+	}
+	if len(devices) != want {
+		return fmt.Errorf("%d devices for a scenario of %d", len(devices), want)
+	}
+	if err := devices[0].Seed(sc.Stored); err != nil {
 		return fmt.Errorf("seed: %w", err)
 	}
+	if sc.Second != nil {
+		if err := devices[1].Seed(sc.Second.Stored); err != nil {
+			return fmt.Errorf("seed the second device: %w", err)
+		}
+	}
+	var last *ServedTransport // the last step that served a record
 	for i, step := range sc.Steps {
+		if step.Device < 0 || step.Device >= len(devices) {
+			return fmt.Errorf("step %d: no device %d", i+1, step.Device)
+		}
+		d := devices[step.Device]
 		before, err := d.Snapshot()
 		if err != nil {
 			return fmt.Errorf("step %d: snapshot: %w", i+1, err)
@@ -41,6 +63,14 @@ func Play(sc Scenario, d Device) error {
 		tr, err := NewServedTransport(step.Served)
 		if err != nil {
 			return fmt.Errorf("step %d: %w", i+1, err)
+		}
+		if seen := step.Served.Seen; seen != nil && seen.FromPrevious {
+			if err := tr.continueFrom(last); err != nil {
+				return fmt.Errorf("step %d: %w", i+1, err)
+			}
+		}
+		if step.Served.Seen != nil {
+			last = tr
 		}
 		got, err := Do(d, step, tr)
 		if err != nil {

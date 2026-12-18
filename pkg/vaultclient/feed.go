@@ -44,6 +44,9 @@ type FeedCheck struct {
 	// Cancelled is this device's cancelled list for the vault (DecodeCancelled), which every
 	// check needs: a feed holding a cancelled head or a listed entry record is refused.
 	Cancelled *Cancelled
+	// Evidence is the verified seen-heads record head's cancellation evidence for the vault
+	// (SeenRecord.Evidence): another device of the account cancelled these heads and records.
+	Evidence []SeenEvidence
 	// Record is the vault's slot in the verified seen-heads record head (VerifySeen), if any.
 	// Its feed head is a floor too, and a non-zero Via must be a restart the served feed holds,
 	// starting the slot's epoch.
@@ -167,7 +170,7 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	if len(floors) == 0 && !in.FirstOpen {
 		return vault.Head{}, errors.New("Pass the feed head this device saw last, or FirstOpen")
 	}
-	if err := t.checkCancelled(in.Cancelled); err != nil {
+	if err := t.checkCancelled(in.Cancelled, in.Evidence); err != nil {
 		return vault.Head{}, err
 	}
 	if floor, floored := b.feedFloor[t.vault]; floored {

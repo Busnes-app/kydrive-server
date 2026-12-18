@@ -2,6 +2,7 @@ package vaulttest
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -80,6 +81,20 @@ func NewServedTransport(s Served) (*ServedTransport, error) {
 		}
 	}
 	return t, nil
+}
+
+// continueFrom starts KyIdentity and the witness where prev left them (SeenServed.FromPrevious).
+func (s *ServedTransport) continueFrom(prev *ServedTransport) error {
+	seen := s.Served.Seen
+	if prev == nil || len(seen.Logs) != 0 || len(seen.LogIDs) != 0 || len(seen.Witness) != 0 {
+		return errors.New("vaulttest: a record from the previous step needs one and serves no logs of its own")
+	}
+	for _, l := range prev.logs {
+		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
+	}
+	s.ids = slices.Clone(prev.ids)
+	maps.Copy(s.witness, prev.witness)
+	return nil
 }
 
 func (s *ServedTransport) Membership() ([]vault.Record, vault.Checkpoint, error) {

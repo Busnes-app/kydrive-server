@@ -251,8 +251,13 @@ type seenChain struct {
 }
 
 func (w *world) newRecord(slots []vaultclient.SeenSlot, noContinuity bool) (*seenChain, error) {
+	return w.newRecordWith(slots, nil, noContinuity)
+}
+
+// newRecordWith starts a record holding slots and cancellation evidence.
+func (w *world) newRecordWith(slots []vaultclient.SeenSlot, evidence []vaultclient.SeenEvidence, noContinuity bool) (*seenChain, error) {
 	c := &seenChain{w: w, device: uuid.NewString()}
-	write, err := vaultclient.StartSeen(w.edID, w.org, editorUser, c.device, slots, 0, noContinuity)
+	write, err := vaultclient.StartSeen(w.edID, w.org, editorUser, c.device, slots, evidence, 0, noContinuity)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +283,7 @@ func (c *seenChain) clone() *seenChain {
 // append writes slots after the head as a device of the account would, restoredMS being the
 // seen-heads witness stamp it verified, and returns the writes.
 func (c *seenChain) append(slots []vaultclient.SeenSlot, restoredMS int64) ([]vaultclient.SeenWrite, error) {
-	writes, err := c.rec.Append(c.w.edID, uuid.NewString(), slots, restoredMS)
+	writes, err := c.rec.Append(c.w.edID, uuid.NewString(), slots, nil, restoredMS)
 	if err != nil {
 		return nil, err
 	}
