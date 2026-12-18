@@ -71,7 +71,7 @@ func TestScenarioCoverage(t *testing.T) {
 		"cancelled/damaged-zero-bytes",
 		"publish/outage-with-the-recorded-head", "publish/joint-rollback-during-record-outage",
 		"evidence/two-devices-refuse-a-cancelled-write", "evidence/two-devices-refuse-it-at-another-position",
-		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/published-when-the-feed-is-refused", "evidence/257th-item-records-the-head-alone", "evidence/257th-item-keeps-the-vault-held",
+		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/published-when-the-feed-is-refused", "evidence/257th-item-records-the-head-alone", "evidence/257th-item-keeps-the-vault-held", "evidence/412-another-device-cancelled-it",
 		"record/intermediate-entry-drops-evidence", "intent/record-unavailable-waits",
 	} {
 		if !names[want] {

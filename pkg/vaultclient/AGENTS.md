@@ -128,7 +128,8 @@ and the WebAssembly adapter.
   list, publishes the evidence to the record and only then deletes the intent (evidence alone,
   slots unchanged, when the feed already holds the write, on that open or a later one that
   refuses the feed for it), records the head alone when the record cannot take the evidence
-  (`TooManyCancelled`, writes held), re-anchors after a seen-heads witness
+  (`TooManyCancelled`, writes held), checks the feed again against every record it re-reads
+  while publishing a head (another device's entry may hold newer heads or evidence), re-anchors after a seen-heads witness
   restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not
   hold. An empty `Config.SeenWitnessKey` is the launch configuration (`SeenRead.Launch`). A
   scenario may have a `Second` device of the same account; each `Step.Device` names who starts,

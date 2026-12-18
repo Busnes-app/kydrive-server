@@ -885,6 +885,17 @@ func (g *generator) evidence() error {
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), g.recB.served()), Want: refusal(CancelledSaved, &b).with(func(w *Want) { w.Stored, w.Appends = &refused, 1 })},
 			{Action: ActionOpen, Device: 1, Served: g.carried(g.full), Want: refusal(CancelledSaved, &b)},
 		}})
+	// A and B open at once: B's entry, which A's append loses to, holds A's slot and B's
+	// evidence against the write A's feed holds. A refuses the feed rather than show it.
+	raced := g.recB.clone()
+	against, err := raced.rec.Append(g.edID, uuid.NewString(), []vaultclient.SeenSlot{g.slot(p, 0, "")}, vaultclient.CancelledEvidence(g.vaultID(), list.Writes[0]), 0)
+	if err != nil {
+		return err
+	}
+	race := g.recB.served()
+	race.Put, race.Concurrent = []string{PutConflict}, against
+	g.add(Scenario{Name: "evidence/412-another-device-cancelled-it", Spec: "§10 a 412 re-read holds this device's slot and another device's evidence against the feed: the feed is refused",
+		Stored: plain, Steps: g.open(withSeen(g.honest(g.full), race), refusal(CancelledSaved, &p))})
 	full := make([]vaultclient.SeenEvidence, vaultclient.MaxSeenVaultEvidence)
 	for i := range full {
 		full[i] = vaultclient.SeenEvidence{Vault: g.vaultID(), Kind: vaultclient.EvidenceRecord, Digest: digest("cancelled")}

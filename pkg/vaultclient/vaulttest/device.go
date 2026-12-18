@@ -797,6 +797,14 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		if err != nil || !available {
 			return holding(rec), errUnrecorded // a stalled witness, a withheld entry or an outage
 		}
+		// §4.3 again against the record just read: another device's entry may hold newer heads or
+		// evidence against this feed. Evidence alone is published for a feed already refused.
+		o.record = next
+		if slot != nil {
+			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
+				return nil, errors.Join(refusal, err)
+			}
+		}
 		if recordHolds(next, slot) && next.HoldsEvidence(evidence) {
 			return next, nil
 		}
@@ -805,11 +813,6 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		}
 		if conflicts++; conflicts == 3 {
 			return holding(next), errUnrecorded
-		}
-		// §4.3 again against the record another device just wrote.
-		o.record = next
-		if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
-			return nil, errors.Join(refusal, err)
 		}
 		rec = next
 	}
