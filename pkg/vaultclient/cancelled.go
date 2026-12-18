@@ -29,6 +29,9 @@ const MaxCancelled = 256
 // MaxIntentRecords bounds the feed entries one write carries.
 const MaxIntentRecords = 64
 
+// MaxIntentBytes bounds a stored intent, checked before it is parsed: a full one is under 6 KiB.
+const MaxIntentBytes = 16 << 10
+
 var (
 	// ErrFeedCancelledSaved: the served feed holds a write this device cancelled. Nothing from
 	// it is shown or published.
@@ -37,6 +40,8 @@ var (
 	ErrTooManyCancelled = errors.New("This device has too many cancelled changes for this workspace. Ask a manager to move it to a new workspace.")
 	// ErrCancelledDamaged: the stored list does not parse or verify; the vault stays closed.
 	ErrCancelledDamaged = errors.New("This device's record of cancelled changes for this workspace is damaged. The workspace stays closed; tell your administrator.")
+	// ErrIntentDamaged: a stored write intent does not parse or verify; the vault stays closed.
+	ErrIntentDamaged = errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
 )
 
 // CancelledWrite is one cancelled write: the head it would have produced and the record digest
@@ -157,6 +162,27 @@ func (in WriteIntent) valid() bool {
 	return true
 }
 
+// Encode is what the device stores under the intent's own key.
+func (in WriteIntent) Encode() []byte {
+	data, _ := json.Marshal(in)
+	return data
+}
+
+// DecodeIntent reads an intent stored under its own key for vaultID and id. Anything that does
+// not parse exactly, verify, name this vault or carry this ID is ErrIntentDamaged.
+func DecodeIntent(vaultID, id string, data []byte) (WriteIntent, error) {
+	if len(data) > MaxIntentBytes {
+		return WriteIntent{}, ErrIntentDamaged
+	}
+	var in WriteIntent
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&in) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || !in.valid() || in.Vault != vaultID || in.ID != id {
+		return WriteIntent{}, ErrIntentDamaged
+	}
+	return in, nil
+}
+
 // IntentOutcome is what reconciliation does with an intent.
 type IntentOutcome int
 
@@ -178,6 +204,9 @@ const (
 	CancelExpired   = "expired"
 )
 
+// Holds reports whether the verified feed holds exactly h, not merely a restart covering it.
+func (t *Tree) Holds(h vault.Head) bool { return t.holdsHead(h) }
+
 // holdsHead reports whether the verified feed holds exactly h.
 func (t *Tree) holdsHead(h vault.Head) bool {
 	hash, ok := t.links[feedPos{h.Log, h.Sequence}]
@@ -187,14 +216,17 @@ func (t *Tree) holdsHead(h vault.Head) bool {
 // SettleIntent reconciles one intent against a verified feed (CheckFeed accepted t) and
 // KyDrive's cancel answer ("" when none was asked or none came). A feed holding H publishes it,
 // whatever the answer. Otherwise a cancelled or expired write is added to c, unless c is full
-// (ErrTooManyCancelled, and the intent is kept); any other answer keeps the intent. The caller
+// (ErrTooManyCancelled, and the intent is kept); any other answer keeps the intent. When the
+// feed holds one of the cancelled write's entries at another position, the write is still added
+// (IntentCancelled) and ErrFeedCancelledSaved unconfirms the tree: store c, delete the intent
+// and show nothing. The caller
 // runs this under the per-vault lock and stores c before deleting the intent.
 func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancelled) (IntentOutcome, error) {
 	if !t.Confirmed() {
 		return IntentKeep, errors.New("Check the vault feed before settling its writes")
 	}
 	if !in.valid() || in.Vault != t.vault {
-		return IntentKeep, errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
+		return IntentKeep, ErrIntentDamaged
 	}
 	if c == nil || c.check(t.vault) != nil {
 		return IntentKeep, ErrCancelledDamaged
@@ -209,6 +241,14 @@ func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancel
 		return IntentKeep, ErrTooManyCancelled
 	}
 	c.Writes = append(c.Writes, CancelledWrite{Head: in.Head, Records: append([]string(nil), in.Records...)})
+	// The feed this settles against may already hold the cancelled entries at another position:
+	// the write is recorded as cancelled all the same, and nothing from this feed is shown.
+	for _, r := range in.Records {
+		if t.records[r] {
+			t.confirmed = false
+			return IntentCancelled, ErrFeedCancelledSaved
+		}
+	}
 	return IntentCancelled, nil
 }
 

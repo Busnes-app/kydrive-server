@@ -476,6 +476,26 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	}
 	check("after a reload", late, &reloaded)
 
+	// The cancel answer arrives while the served feed already holds the write after other
+	// entries, so its head is not H: the write is recorded, and the tree is not shown.
+	// A new witness: the one above already holds the late commit at that position.
+	sameTree, _, err := newFeedWitness(t, v).open(t, v.ed, replayed, &pin)
+	if err != nil || !sameTree.Confirmed() {
+		t.Fatalf("the replayed feed before the cancel answer: %v", err)
+	}
+	same := must(DecodeCancelled(intent.Vault, nil, 0))
+	if out, err := v.ed.SettleIntent(sameTree, intent, CancelCancelled, &same); !errors.Is(err, ErrFeedCancelledSaved) || out != IntentCancelled ||
+		len(same.Writes) != 1 || sameTree.Confirmed() {
+		t.Fatalf("a cancelled write in the same feed: %v %v, %d listed, confirmed %v", out, err, len(same.Writes), sameTree.Confirmed())
+	}
+	// A stored intent is bounded before it is parsed.
+	if _, err := DecodeIntent(intent.Vault, intent.ID, append(intent.Encode(), make([]byte, MaxIntentBytes)...)); !errors.Is(err, ErrIntentDamaged) {
+		t.Fatalf("an oversized intent: %v", err)
+	}
+	if got, err := DecodeIntent(intent.Vault, intent.ID, intent.Encode()); err != nil || got.ID != intent.ID {
+		t.Fatalf("a stored intent: %v", err)
+	}
+
 	// The list never prunes and is capped: the 257th cancellation keeps the intent.
 	full := reloaded
 	for i := len(full.Writes); i < MaxCancelled; i++ {
