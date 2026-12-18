@@ -108,10 +108,18 @@ func TestHostedBuildMode(t *testing.T) {
 func TestHostedBuildCommands(t *testing.T) {
 	setMultiEnv(t, "https://id.krotri.app")
 	for _, args := range [][]string{nil, {"healthcheck"}, {"version"}, {"accept-replica-config"}, {"storage-seq", "-h"},
-		{"backup-drill"}, {"export-capsule"}, {"deposit"}, {"restore"}, {"restore-reset"}, {"bulk-restore"}} {
+		{"backup-drill"}, {"export-capsule"}, {"deposit"}, {"restore"}, {"restore-reset"}} {
 		if err := HostedCommand(args); err != nil {
 			t.Errorf("%v: %v", args, err)
 		}
+	}
+	// Hosted bulk restore is off by default, and on only when explicitly enabled.
+	if err := HostedCommand([]string{"bulk-restore"}); err == nil || !strings.Contains(err.Error(), "off in this hosted build") {
+		t.Errorf("bulk-restore ran by default: %v", err)
+	}
+	t.Setenv("KYDRIVE_HOSTED_BULK_RESTORE", "on")
+	if err := HostedCommand([]string{"bulk-restore"}); err != nil {
+		t.Errorf("bulk-restore enabled: %v", err)
 	}
 	for _, cmd := range []string{"apply-setup", "init-admin", "rename-local-admin", "set-directory-role", "bulk-init",
 		"migrate-postgres", "-addr", "unknown"} {

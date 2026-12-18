@@ -105,7 +105,7 @@ func checks(ctx context.Context, dir string, opened capsule.Manifest, s3 objects
 	}
 	if pinned, err := Pinned(dir); members[BulkManifestPath] && (pinned || err != nil) {
 		if err == nil {
-			err = RestorePinned(ctx, dir, s3, true)
+			err = RestorePinned(ctx, dir, s3, nil, true)
 		}
 		check := recoveryclient.Check{Name: "Drive bulk restore", Passed: err == nil, Message: "Every referenced blob's pinned version is in the bucket"}
 		if err != nil {

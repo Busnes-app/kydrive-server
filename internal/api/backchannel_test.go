@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,11 +32,12 @@ type fakeKySignOn struct {
 	polls      int    // /api/suite/orgs calls
 	groupFeed  http.HandlerFunc
 
-	erased  string   // the /api/suite/erased answer, else none
-	asked   []string // each /api/suite/erased call's since
-	down    bool     // /api/suite/erased fails
-	stored  int      // reports in /api/suite/storage calls, each answered ok
-	storage http.HandlerFunc
+	erased     string                          // the /api/suite/erased answer (its entries after since), else none
+	erasedFeed func(since, limit int64) string // the /api/suite/erased answer, when set
+	asked      []string                        // each /api/suite/erased call's since
+	down       bool                            // /api/suite/erased fails
+	stored     int                             // reports in /api/suite/storage calls, each answered ok
+	storage    http.HandlerFunc
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -67,9 +69,13 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			_, _ = w.Write([]byte(`{"groups":[]}`))
 		case "/api/suite/erased":
 			f.asked = append(f.asked, r.URL.Query().Get("since"))
-			body := f.erased
-			if body == "" {
-				body = `{"subjects":[]}`
+			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+			limit, _ := strconv.ParseInt(r.URL.Query().Get("limit"), 10, 64)
+			body := `{"subjects":[]}`
+			if f.erasedFeed != nil {
+				body = f.erasedFeed(since, limit)
+			} else if f.erased != "" {
+				body = after(f.erased, "subjects", since)
 			}
 			if f.down {
 				w.WriteHeader(http.StatusBadGateway)
@@ -98,7 +104,8 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": out})
 		case "/api/suite/orgs":
 			f.polls++
-			_, _ = w.Write([]byte(f.orgs))
+			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+			_, _ = w.Write([]byte(after(f.orgs, "orgs", since)))
 		case "/token":
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "a", "token_type": "Bearer", "id_token": f.idToken})
 		default:
@@ -353,4 +360,29 @@ func TestBackchannelLogoutTokenActsOnce(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("%d logout audit rows, want 1", n)
 	}
+}
+
+// after is a feed answer with only the entries of list after revision since, as KyIdentity
+// answers a read from since.
+func after(body, list string, since int64) string {
+	var page map[string]json.RawMessage
+	if body == "" || json.Unmarshal([]byte(body), &page) != nil {
+		return body
+	}
+	var entries []map[string]any
+	if json.Unmarshal(page[list], &entries) != nil {
+		return body
+	}
+	kept := []map[string]any{}
+	for _, e := range entries {
+		if rev, _ := e["revision"].(float64); int64(rev) > since {
+			kept = append(kept, e)
+		}
+	}
+	page[list], _ = json.Marshal(kept)
+	if len(kept) == 0 {
+		delete(page, "next")
+	}
+	out, _ := json.Marshal(page)
+	return string(out)
 }

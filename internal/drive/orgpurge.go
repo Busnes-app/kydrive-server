@@ -102,6 +102,9 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
 	}
+	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
+		return nil, err // a bulk restore holds the fence: purge after it (restorefence.go)
+	}
 	orgs, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=0 AND seeded=0 ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -460,6 +463,9 @@ e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&l
 func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
+	}
+	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
+		return nil, err // a bulk restore holds the fence: erase after it (restorefence.go)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
 JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 ORDER BY e.revision`)
