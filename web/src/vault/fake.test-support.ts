@@ -165,7 +165,7 @@ export class FakeVault {
       try { if ((JSON.parse(localStorage.getItem(key)!) as { intent_id: string }).intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
       if (entries.some(e => e.intent === id)) { localStorage.removeItem(key); continue; }
       const answer = JSON.parse(await t.cancel(JSON.stringify(id))) as { state?: string };
-      if (answer.state === 'cancelled') { localStorage.setItem(cancelledKey, JSON.stringify([...cancelled, id])); localStorage.removeItem(key); } else held = true;
+      if (answer.state === 'cancelled') { cancelled.push(id); localStorage.setItem(cancelledKey, JSON.stringify(cancelled)); localStorage.removeItem(key); } else held = true;
     }
     if (!cp || cp.head.sequence > at) return { code: 'behind' };
     if (pin && pin.log === log && pin.sequence > at) return { code: 'rolled_back' };
