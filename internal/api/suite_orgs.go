@@ -105,6 +105,13 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 
 // pollOrgs applies KyIdentity's erasures, then the orgs changed since the last poll. A failed
 // call changes nothing. Erasures come first, so a fresh org mirror means they are applied.
+//
+// A routine poll of a live cell reads each feed once (the client returns up to its page cap,
+// and the next poll goes on from there) and renews the mirror's freshness, so a slow or
+// failing KyIdentity tail never takes a healthy cell's orgs out of service. A restored cell
+// (drive.RestoreReplaySetting) instead replays both feeds to their head, saving progress per
+// batch, and serves no customer org until it has: only then does ApplyOrgs make the mirror
+// fresh and end the replay.
 func (s *Server) pollOrgs(ctx context.Context) error {
 	client, ok := s.suiteClient()
 	if !ok {
@@ -112,59 +119,118 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	}
 	s.orgsMu.Lock()
 	defer s.orgsMu.Unlock()
-	if err := s.applyErased(ctx, &client); err != nil {
-		return err
-	}
 	d := s.store.Drive()
-	since, err := d.OrgsSince(ctx)
+	started, replaying, err := d.RestoreReplay(ctx)
 	if err != nil {
 		return err
 	}
-	orgs, next, err := client.Orgs(ctx, since)
-	if err != nil {
+	if err := s.applyErased(ctx, &client, replaying, started); err != nil {
 		return err
 	}
-	staffNotActive, err := d.ApplyOrgs(ctx, orgs, next)
-	if err == nil {
-		s.orgsOK = time.Now()
+	var staffNotActive bool
+	for {
+		since, err := d.OrgsSince(ctx)
+		if err != nil {
+			return err
+		}
+		orgs, next, err := client.Orgs(ctx, since)
+		if err != nil {
+			return err
+		}
+		if !replaying || len(orgs) == 0 || next <= since {
+			// A routine poll, or the replay at the feed's head: the mirror is fresh.
+			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since))
+			if err != nil {
+				return err
+			}
+			staffNotActive = staffNotActive || notActive
+			break
+		}
+		notActive, err := d.ApplyOrgPage(ctx, orgs, next)
+		if err != nil {
+			return err
+		}
+		staffNotActive = staffNotActive || notActive
+		replayProgress(started, "orgs", next)
+	}
+	s.orgsOK = time.Now()
+	if replaying {
+		log.Printf("restore replay: done after %s; customer orgs are served again", time.Since(started).Round(time.Second))
 	}
 	if staffNotActive {
 		log.Printf("ALERT suite orgs: KyIdentity lists the staff org as not active; KyDrive keeps it active")
 	}
-	return err
+	return nil
+}
+
+// replayAlertAfter is how long a restore's replay may run before each batch raises an alert.
+const replayAlertAfter = 30 * time.Minute
+
+// replayProgress logs a restore replay's progress through feed, alerting once it runs long.
+func replayProgress(started time.Time, feed string, revision int64) {
+	if took := time.Since(started); took > replayAlertAfter {
+		log.Printf("ALERT restore replay: running for %s, %s through revision %d; customer orgs stay unserved until it reaches the head", took.Round(time.Second), feed, revision)
+		return
+	}
+	log.Printf("restore replay: %s through revision %d", feed, revision)
 }
 
 // applyErased applies the erasures KyIdentity listed after the last read (all of them after a
-// restore, which deletes store.ErasedSince).
-func (s *Server) applyErased(ctx context.Context, client *suitedir.Client) error {
-	since := int64(0)
-	v, err := s.store.Settings().GetSetting(ctx, store.ErasedSince)
-	switch {
-	case err == nil:
-		if since, err = strconv.ParseInt(v, 10, 64); err != nil {
-			return fmt.Errorf("%s: %w", store.ErasedSince, err)
+// restore, which deletes store.ErasedSince): one read on a routine poll, every read to the
+// feed's head while replaying, saving progress after each.
+func (s *Server) applyErased(ctx context.Context, client *suitedir.Client, replaying bool, started time.Time) error {
+	for {
+		since := int64(0)
+		v, err := s.store.Settings().GetSetting(ctx, store.ErasedSince)
+		switch {
+		case err == nil:
+			if since, err = strconv.ParseInt(v, 10, 64); err != nil {
+				return fmt.Errorf("%s: %w", store.ErasedSince, err)
+			}
+		case !errors.Is(err, store.ErrNotFound):
+			return err
 		}
-	case !errors.Is(err, store.ErrNotFound):
-		return err
-	}
-	subjects, next, err := client.Erased(ctx, since)
-	if err != nil {
-		return err
-	}
-	for _, e := range subjects {
-		err := s.store.Users().EraseDirectoryUser(ctx, e.Sub, e.OrgID, e.Revision)
-		if errors.Is(err, store.ErrOtherOrg) {
-			log.Printf("ALERT suite erased: an erasure at revision %d names an account in another org; not applied", e.Revision)
-			continue
-		}
+		subjects, next, err := client.Erased(ctx, since)
 		if err != nil {
 			return err
 		}
+		if len(subjects) == 0 || next <= since {
+			return nil // the head
+		}
+		held := false
+		for _, e := range subjects {
+			err := s.store.Users().EraseDirectoryUser(ctx, e.Sub, e.OrgID, e.Revision)
+			if errors.Is(err, drive.ErrRestoreFenced) {
+				// A bulk restore holds the fence: the account is closed (and held closed) at once,
+				// but the erasure stays with KyIdentity. Every account in the batch is closed.
+				held = true
+				continue
+			}
+			if errors.Is(err, store.ErrOtherOrg) {
+				log.Printf("ALERT suite erased: an erasure at revision %d names an account in another org; not applied", e.Revision)
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if held {
+			// The cursor stays until the fence lifts, so the held erasures are read again. A
+			// replay cannot finish past them, so its cell stays unserved.
+			log.Printf("suite erased: a bulk restore holds the erasure fence; erasures wait")
+			if replaying {
+				return drive.ErrRestoreFenced
+			}
+			return nil
+		}
+		if err := s.store.Settings().SetSetting(ctx, store.ErasedSince, strconv.FormatInt(next, 10)); err != nil {
+			return err
+		}
+		if !replaying {
+			return nil // the next poll goes on from here
+		}
+		replayProgress(started, "erasures", next)
 	}
-	if next == since {
-		return nil
-	}
-	return s.store.Settings().SetSetting(ctx, store.ErasedSince, strconv.FormatInt(next, 10))
 }
 
 // orgActive reports whether org is registered, active and enabled, polling once for an org not

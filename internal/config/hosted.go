@@ -19,6 +19,9 @@ var hostedIssuerHosts = []string{"id.krotri.app", "id.staging.krotri.app"}
 var hostedCommands = []string{"healthcheck", "version", "accept-replica-config", "storage-seq",
 	"backup-drill", "export-capsule", "deposit", "restore", "restore-reset", "bulk-restore"}
 
+// hostedBulkRestoreEnv turns hosted bulk-restore on; it is off unless set to "on".
+const hostedBulkRestoreEnv = "KYDRIVE_HOSTED_BULK_RESTORE"
+
 // errHostedMode: a hosted build has no single-tenant mode to fall back to.
 var errHostedMode = errors.New("this is a hosted build: KYDRIVE_TENANCY=multi is required")
 
@@ -42,6 +45,10 @@ func HostedCommand(args []string) error {
 	}
 	if len(args) > 0 && !slices.Contains(hostedCommands, args[0]) {
 		return fmt.Errorf("%s: not available in this hosted build", args[0])
+	}
+	// Hosted bulk restore is off until it is qualified: KYDRIVE_HOSTED_BULK_RESTORE=on turns it on.
+	if len(args) > 0 && args[0] == "bulk-restore" && os.Getenv(hostedBulkRestoreEnv) != "on" {
+		return fmt.Errorf("bulk-restore: off in this hosted build until it is qualified; set %s=on to enable it", hostedBulkRestoreEnv)
 	}
 	if os.Getenv("KYDRIVE_TENANCY") != "multi" {
 		return errHostedMode
