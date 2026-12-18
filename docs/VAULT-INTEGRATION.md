@@ -32,8 +32,18 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   (`/api/vault-seen-heads`). KyDrive keeps each SSO sign-in's KyIdentity access and refresh
   tokens, sealed under the deployment key, and attaches the access token; the page never sees it.
   Enable refresh tokens for the `kydrive` client in KyIdentity, or the record becomes unreadable
-  15 minutes after sign-in until the user signs in again. Without KySignOn, or for a local
-  sign-in, the record is unavailable and the web vault stays closed.
+  15 minutes after sign-in until the user signs in again. Without KySignOn, `GET /api/vault/config`
+  has no `identity_origin`, and the web client treats that as a configuration error: no
+  encrypted workspace opens, even one this browser opened before, and every user sees "Encrypted
+  workspaces can't open on this server: it has no KyIdentity sign-in configured". A local
+  sign-in on a KySignOn deployment has no KyIdentity token, so the record is unavailable and the
+  web vault stays closed for that user.
+- Every write KyDrive refuses is cancelled and kept as cancellation evidence. A workspace holds up to 4096
+  evidence items (about 2048 refused or cancelled writes) and an account 12288. Past either, the
+  workspace is read-only, and the recovery is a reseed: a manager moves its files to a new
+  workspace. Each seen-heads entry carries all the evidence, so KyIdentity's per-account
+  retention quota must hold a full log at the largest buckets (about 982 MB;
+  `TestSeenSizesAgainstKyIdentityLimits` logs the figure).
 - `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (set together) are
   optional: they name the seen-heads witness, a second witness that signs the record (row 5,
   after launch). Unset, the record works without them: the web client reads it live on every

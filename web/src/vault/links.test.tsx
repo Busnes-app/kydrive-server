@@ -22,7 +22,7 @@ const { PublicLinkDialog } = await import('./PublicLinkDialog');
 const { PublicLinks } = await import('./PublicLinks');
 const { SharePage, ReportSlot } = await import('../pages/SharePage');
 
-const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin };
+const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const PASSPHRASE = 'correct horse battery staple';
 const enc = new TextEncoder();
 let saved: { name: string; url: string }[];

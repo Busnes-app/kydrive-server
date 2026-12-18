@@ -688,7 +688,8 @@ func (s *seenServer) readLaunch(ids []*Identity, pin *SeenPin, logs []SeenLogLin
 
 // Shared cancellation evidence (§4.2, §4.4): Append adds items to the head's, rollovers and
 // rotations carry them, an entry that drops one is refused even when a later one restores it,
-// and the caps refuse a cancellation past 256 items per vault or 4096 per account.
+// and the caps refuse a cancellation past MaxSeenVaultEvidence items per vault or MaxSeenEvidence
+// per account.
 func TestSeenHeadsEvidence(t *testing.T) {
 	t.Parallel()
 	old, replacement := must(GenerateIdentity()), must(GenerateIdentity())
@@ -750,7 +751,7 @@ func TestSeenHeadsEvidence(t *testing.T) {
 		t.Fatalf("entries without the first entry's evidence: %v", err)
 	}
 
-	// Caps: 256 items per vault, 4096 per account.
+	// Caps: MaxSeenVaultEvidence items per vault, MaxSeenEvidence per account.
 	many := func(vaultID string, n int) []SeenEvidence {
 		out := make([]SeenEvidence, n)
 		for i := range out {
@@ -761,17 +762,17 @@ func TestSeenHeadsEvidence(t *testing.T) {
 	c := newSeenServer(t, old)
 	c.put(must(StartSeen(old, c.org, c.user, c.device, slots, many(a, MaxSeenVaultEvidence), 0, false)))
 	if _, err := c.head(old).Append(old, c.device, slots, many(a, MaxSeenVaultEvidence+1)[MaxSeenVaultEvidence:], 0); !errors.Is(err, ErrTooManyCancelled) {
-		t.Fatalf("the 257th item for a vault: %v", err)
+		t.Fatalf("one item past the vault cap: %v", err)
 	}
 	var account []SeenEvidence
 	for range MaxSeenEvidence / MaxSeenVaultEvidence {
 		account = append(account, many(uuid.NewString(), MaxSeenVaultEvidence)...)
 	}
 	if _, err := StartSeen(old, c.org, c.user, c.device, slots, account, 0, false); err != nil {
-		t.Fatalf("4096 items: %v", err)
+		t.Fatalf("MaxSeenEvidence items: %v", err)
 	}
 	if _, err := StartSeen(old, c.org, c.user, c.device, slots, append(account, item(b, EvidenceHead, "one more")), 0, false); !errors.Is(err, ErrTooManyCancelled) {
-		t.Fatalf("4097 items: %v", err)
+		t.Fatalf("one item past the account cap: %v", err)
 	}
 	// An unsorted, duplicated or invalid item cannot be encoded.
 	e := c.head(old).Entry

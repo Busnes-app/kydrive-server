@@ -62,7 +62,7 @@ func forgeHead(w *bytes.Buffer, h vault.Head) {
 // forgeEncode is SeenEntry's fixed-width encoding without the writer's rules.
 func forgeEncode(e vaultclient.SeenEntry) ([]byte, error) {
 	bucket := forgeBucket(len(e.Slots), 16, 64, 256, 1024, vaultclient.MaxSeenVaults)
-	evidence := forgeBucket(len(e.Evidence), 64, 256, 1024, vaultclient.MaxSeenEvidence)
+	evidence := forgeBucket(len(e.Evidence), 64, 256, 1024, 4096, vaultclient.MaxSeenEvidence)
 	if bucket == 0 || evidence == 0 || len(e.User) > forgeUserBytes {
 		return nil, errForge
 	}

@@ -813,12 +813,12 @@ func (g *generator) cancelled() error {
 		s.Cancel = map[string]string{id: vaultclient.CancelCancelled}
 		return s
 	}
-	almost := fake(255)
-	g.add(Scenario{Name: "cancelled/255-then-one-more", Spec: "§4.4 the cap is 256 per vault per device",
+	almost := fake(vaultclient.MaxCancelled - 1)
+	g.add(Scenario{Name: "cancelled/one-under-the-cap-then-one-more", Spec: "§4.4 the cap is 4096 per vault per device (MaxCancelled)",
 		Stored: stored(almost, true), Steps: g.open(answer(recB(g.full[:4])),
 			g.shows(stored(append(almost, mine), false), b).with(func(w *Want) { w.Intents, w.Appends = map[string]string{id: IntentCancelled}, 1 }))})
-	full := stored(fake(256), true)
-	g.add(Scenario{Name: "cancelled/257th-keeps-the-vault-held", Spec: "§4.4 overflow keeps the intent and holds writes",
+	full := stored(fake(vaultclient.MaxCancelled), true)
+	g.add(Scenario{Name: "cancelled/past-the-cap-keeps-the-vault-held", Spec: "§4.4 overflow keeps the intent, the list and the pins, and holds writes: the vault is read-only until it is reseeded",
 		Stored: full, Steps: g.open(answer(recB(g.full[:4])),
 			g.shows(full, b).with(func(w *Want) { w.Code, w.Held, w.Intents = TooManyCancelled, true, map[string]string{id: IntentKeep} }))})
 
@@ -834,8 +834,8 @@ func (g *generator) cancelled() error {
 			return State{Cancelled: text(c.Encode()), CancelledRecorded: 1}
 		}(),
 		"cancelled/damaged-over-the-cap": func() State {
-			c := vaultclient.Cancelled{Vault: g.vaultID(), Writes: fake(257)}
-			return State{Cancelled: text(c.Encode()), CancelledRecorded: 257}
+			c := vaultclient.Cancelled{Vault: g.vaultID(), Writes: fake(vaultclient.MaxCancelled + 1)}
+			return State{Cancelled: text(c.Encode()), CancelledRecorded: vaultclient.MaxCancelled + 1}
 		}(),
 	}
 	for _, name := range sortedKeys(damaged) {
@@ -886,6 +886,9 @@ func (g *generator) evidence() error {
 			{Action: ActionOpen, Device: 1, Served: g.carried(c.entries), Want: refusal(CancelledSaved, &b)},
 		}})
 	}
+	if err := g.refusedReplay(held, afterCancel, outcome); err != nil {
+		return err
+	}
 	down := g.recB.served()
 	down.Put = []string{PutDown}
 	g.add(Scenario{Name: "evidence/kept-until-the-record-holds-it", Spec: "§10 the record cannot take A's evidence when its cancel answer arrives: A keeps the intent and the hold, and deletes it once the evidence counts",
@@ -920,14 +923,14 @@ func (g *generator) evidence() error {
 	if err != nil {
 		return err
 	}
-	g.add(Scenario{Name: "evidence/257th-item-keeps-the-vault-held", Spec: "§4.4 a cancellation past the record's 256 items per vault is not recorded there; the intent stays and writes are held",
+	g.add(Scenario{Name: "evidence/past-the-cap-keeps-the-vault-held", Spec: "§4.4 a cancellation past the record's 4096 items per vault (MaxSeenVaultEvidence) is not recorded there; the intent stays and writes are held",
 		Stored: held, Steps: g.open(cancel(capped.served()),
 			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = TooManyCancelled, outcome(IntentKeep), true }))})
 	unslotted, err := g.newRecordWith(nil, full, false)
 	if err != nil {
 		return err
 	}
-	g.add(Scenario{Name: "evidence/257th-item-records-the-head-alone", Spec: "§4.4 the same when the record does not yet hold the head: it records the head without the evidence, and writes are held",
+	g.add(Scenario{Name: "evidence/past-the-cap-records-the-head-alone", Spec: "§4.4 the same when the record does not yet hold the head: it records the head without the evidence, and writes are held",
 		Stored: held, Steps: g.open(cancel(unslotted.served()),
 			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = TooManyCancelled, outcome(IntentKeep), true, 1 }))})
 
@@ -950,6 +953,47 @@ func (g *generator) evidence() error {
 	g.add(Scenario{Name: "record/evidence-drop-after-the-pin", Spec: "§10 a device pinned before the evidence drop refuses",
 		Stored: State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: pin},
 		Steps:  g.open(withSeen(g.honest(g.full), drop.served()), refusal(SeenRefused, &p))})
+	return nil
+}
+
+// refusedReplay is the council's attack on a write KyDrive refused (a crafted 409): device A's
+// intent is for the version 2 write on B, but the feed A verifies holds another version 2 there
+// (the fork), so the write's place is taken. A still cancels it and publishes its evidence: a
+// place taken in the feed one device verified is not proof across restores and fresh devices.
+// KyDrive then restores from a backup to before that place, restarts into a new epoch, and serves
+// the refused write there to a fresh profile, whose user accepts the restored copy. That device
+// refuses the feed from the record's evidence alone. The control runs the same fresh open
+// against a record without the evidence and shows the write, so the evidence is what refuses it.
+func (g *generator) refusedReplay(held, afterCancel State, outcome func(string) map[string]string) error {
+	forkHead := g.headOf(g.fork)
+	restart, err := g.restart(g.restored, forkHead, 1, nil)
+	if err != nil {
+		return err
+	}
+	rewound := join(g.restored, []vault.FeedEntry{restart, g.write})
+	witness := g.witnessed(rewound, map[int64]vault.Head{0: forkHead})
+	ackHash := restartLink(g.mlog(), *restart.Restart)
+	cancel := withSeen(g.honest(g.fork), g.recB.served())
+	cancel.Cancel = map[string]string{g.intent.ID: vaultclient.CancelCancelled}
+	replay := func(seen *SeenServed) Served { return withSeen(g.served(rewound, witness), seen) }
+	carried := g.noRecord()
+	carried.FromPrevious = true
+	g.add(Scenario{Name: "evidence/refused-write-replayed-after-a-rewind", Spec: "§4.4 a write refused with a 409 whose place the verified feed took is still cancelled with evidence; KyDrive rewinds past that place and serves it to a fresh profile, which refuses it from the record",
+		Stored: held, Second: g.peer(State{}), Steps: []Step{
+			{Action: ActionOpen, Served: cancel, Want: g.shows(afterCancel, forkHead).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentCancelled), 1 })},
+			{Action: ActionOpen, Device: 1, Acknowledge: true, Served: replay(carried), Want: refusal(CancelledSaved, &forkHead)},
+		}})
+	noEvidence, err := g.recordAt(forkHead, 0, "")
+	if err != nil {
+		return err
+	}
+	shown := g.headOf(rewound)
+	g.add(Scenario{Name: "evidence/control-rewound-replay-without-evidence", Spec: "§4.4 control for the scenario above: without the evidence, the fresh profile that accepts the restored copy shows the replayed write",
+		Steps: []Step{
+			{Action: ActionOpen, Served: replay(noEvidence.served()), Want: refusal(AckRequired, &forkHead).with(func(w *Want) { w.Ack = ackHash })},
+			{Action: ActionOpen, Acknowledge: true, Served: replay(noEvidence.served()),
+				Want: g.shows(State{Acks: []string{ackHash}}, shown).with(func(w *Want) { w.Appends = 1 })},
+		}})
 	return nil
 }
 

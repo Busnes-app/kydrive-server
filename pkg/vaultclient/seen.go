@@ -34,9 +34,13 @@ const (
 	// MaxSeenVaults bounds an entry's slots; an account with more vaults is refused.
 	MaxSeenVaults = 4096
 	// MaxSeenEvidence bounds an entry's cancellation evidence items, and MaxSeenVaultEvidence
-	// one vault's: a cancellation past either is not recorded (ErrTooManyCancelled).
-	MaxSeenEvidence      = 4096
-	MaxSeenVaultEvidence = 256
+	// one vault's: a cancellation past either is not recorded (ErrTooManyCancelled). Every write
+	// KyDrive refuses is cancelled with evidence (a refusal is not proof it can never land), so
+	// a vault spends two items on each ordinary conflict: 4096 per vault is 2048 of them. The
+	// account cap keeps the largest entry, 4096 slots and 12288 items, under KyIdentity's 2 MiB
+	// as base64 (TestSeenSizesAgainstKyIdentityLimits).
+	MaxSeenEvidence      = 12288
+	MaxSeenVaultEvidence = 4096
 	// seenVersion is the encoding's version: 2 adds the evidence section.
 	seenVersion = 2
 )
@@ -45,7 +49,7 @@ const (
 // entry's size depends on its two buckets alone. The evidence section is always present.
 var (
 	seenBuckets         = []int{16, 64, 256, 1024, MaxSeenVaults}
-	seenEvidenceBuckets = []int{64, 256, 1024, MaxSeenEvidence}
+	seenEvidenceBuckets = []int{64, 256, 1024, 4096, MaxSeenEvidence}
 )
 
 // SeenKind is an entry's role in its log.
