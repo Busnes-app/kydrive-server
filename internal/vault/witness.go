@@ -393,10 +393,7 @@ func checkWitnessSchema(ctx context.Context, db *sql.DB, signing, publisher *hyb
 func (w *Witness) Close() error { return errors.Join(w.db.Close(), w.lock.Close()) }
 
 func (w *Witness) sign(head Head, at time.Time, restored int64) (Checkpoint, error) {
-	cp := Checkpoint{Head: head, IssuedMS: at.UnixMilli(), RestoredMS: restored}
-	var err error
-	cp.Signature, err = w.key.Sign(checkpointDomain, cp.message())
-	return cp, err
+	return SignCheckpoint(w.key, head, at, restored)
 }
 
 func (w *Witness) Current(ctx context.Context, log string) (Checkpoint, error) {

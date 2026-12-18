@@ -60,7 +60,8 @@ and the WebAssembly adapter.
   without one it signs the discard restart (`vault.NoNotice`). A restart verifies only from a
   manager at a verified membership head, with `From` equal to the computed head, within the
   epoch caps. `CheckRestartNotice` is a reader's check of a feed restart against its notice
-  (issued and bound; freshness was the acceptance check).
+  (issued and bound; freshness was the acceptance check). Restart refusals are the sentinels
+  `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`.
 - `cancelled.go` (§4.4 cancelled list): `SettleIntent` settles a stored `WriteIntent` (ID: 12
   hex digits of Unix-ms time, then 80 random bits) against a feed `CheckFeed` accepted and the
   cancel answer: the feed holding H publishes; `cancelled` or `expired` without H adds H and
@@ -71,7 +72,12 @@ and the WebAssembly adapter.
   list closes the vault (`ErrCancelledDamaged`): `DecodeCancelled` takes the
   recorded count the device stores with the pins (`Cancelled.Recorded`), so a zero-byte, absent
   or shortened list after a cancellation is damaged; only a device that never cancelled may have
-  no list.
+  no list. A cancel answer for a write whose entries the settled feed already holds at another
+  position still records the write, and returns `ErrFeedCancelledSaved` with the tree
+  unconfirmed: store the list, delete the intent, show nothing. `DecodeIntent` reads an intent
+  stored under its own key (at most `MaxIntentBytes`, checked before parsing); anything else is
+  `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
+  a restart only covers (the acknowledgement check, §5.2).
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding
   (slots padded to 16/64/256/1024/4096 vaults; more is refused) signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
@@ -94,10 +100,27 @@ and the WebAssembly adapter.
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
   rotates the key as `vault.VerifyRecord` requires.
+- `vaulttest/` is the rollback-protection conformance suite (spec §8). `Generate` builds the
+  scenarios from this package's own signing API with checkpoints signed at that moment
+  (`vault.SignCheckpoint`). Each scenario is the device's stored `State`, what the servers serve
+  per step (`Served`) and exactly what the device must show, send and store (`Want`): `Check`
+  compares the result, KyIdentity's record after the step and the whole stored state, and a
+  refusal must leave storage unchanged. Returned restarts must verify as the served feed's next
+  entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
+  `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
+  outages) and the seen-heads witness, which it signs for with the fixture's test key.
+  `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the browser
+  key names: it publishes before display (§4.4), re-anchors after a seen-heads witness restore,
+  asks for per-device acknowledgements (§5.2), and never pins a head the record does not hold.
+  `forge.go` is a test-only record signer for entries the writer refuses (floor drops, early
+  rollovers); `TestForgeMatchesWriter` keeps its encoding in step. `cmd/vault-conformance`
+  exports the fixtures as JSON for clients outside Go; they expire with the checkpoints
+  (5 minutes) and hold throwaway private keys. Add a scenario for every new refusal or floor;
+  `TestSuiteCatchesMissingChecks` must fail a named scenario when a check is dropped.
 - Keep crypto portable between native Go and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 
 ## Verification
 
-- `go test -race -count=1 ./pkg/vaultclient`
-- CI runs the same tests through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.
+- `go test -race -count=1 ./pkg/vaultclient/... ./cmd/vault-conformance`
+- CI runs `./pkg/vaultclient/...` through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.

@@ -4,6 +4,18 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback-protection conformance suite** (rollback protection spec §8):
+  `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a
+  stale, forked, gapped or floor-dropping seen-heads record, rollover, publish before display
+  (lost PUT responses, 412s, outages, a stalled witness), per-device acknowledgements, restore
+  notices with signed restarts, epoch caps, the write-intent lifecycle and the cancelled list.
+  Clients plug in their storage and request layer; `pkg/vaultclient` passes through an
+  in-memory adapter. `cmd/vault-conformance` exports the fixtures as JSON.
+  `SettleIntent` now refuses a feed that already holds a write it is recording as cancelled
+  (`ErrFeedCancelledSaved`). `pkg/vaultclient` adds `Tree.Holds`, `DecodeIntent` (bounded by
+  `MaxIntentBytes`), `WriteIntent.Encode` and the sentinel errors
+  `ErrIntentDamaged`, `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`
+  (same messages as before); `internal/vault` exports `SignCheckpoint`.
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
