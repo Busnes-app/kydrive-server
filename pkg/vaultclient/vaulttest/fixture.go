@@ -120,7 +120,9 @@ type Config struct {
 	Keys     map[string]vaultclient.MemberKey `json:"keys"`
 	// WitnessKey is the feed witness's public key, base64 (as HistoryInput.WitnessKey).
 	WitnessKey string `json:"witness_key"`
-	// SeenWitnessKey is the seen-heads witness's public key, base64.
+	// SeenWitnessKey is the seen-heads witness's public key, base64. Empty is the launch
+	// configuration (no seen-heads witness, §4.2 launch read rule): the record is read live from
+	// KyIdentity on every open and checked against the record pin only.
 	SeenWitnessKey string `json:"seen_witness_key"`
 	// Deployment and NoticeKeys (base64) are the restore-notice trust (vault.NoticeTrust).
 	Deployment string   `json:"deployment"`
@@ -179,6 +181,10 @@ type SeenServed struct {
 	Concurrent []vaultclient.SeenWrite `json:"concurrent,omitempty"`
 	// Stalled: the witness does not advance past the heads in Witness.
 	Stalled bool `json:"stalled,omitempty"`
+	// FromPrevious: KyIdentity and the witness hold what they held after the scenario's last
+	// step that served a record, the other device's appends included; Logs, LogIDs and Witness
+	// are empty. The other fields apply as written.
+	FromPrevious bool `json:"from_previous,omitempty"`
 }
 
 // Served is what the servers answer during one step.
@@ -237,7 +243,10 @@ type Step struct {
 	Acknowledge bool `json:"acknowledge,omitempty"`
 	// NowMS is the time an intent_id step makes an ID at.
 	NowMS int64 `json:"now_ms,omitempty"`
-	Want  Want  `json:"want"`
+	// Device is the device that starts: 0 is Scenario.Config's, 1 is Second's. Want.Stored is
+	// that device's state.
+	Device int  `json:"device,omitempty"`
+	Want   Want `json:"want"`
 }
 
 // Scenario is one conformance case.
@@ -247,7 +256,16 @@ type Scenario struct {
 	Spec   string `json:"spec"`
 	Config Config `json:"config"`
 	Stored State  `json:"stored"`
+	// Second is another device of the same account, with its own Config.Device and stored
+	// state, for the cross-device cases; nil for one device.
+	Second *Peer  `json:"second,omitempty"`
 	Steps  []Step `json:"steps"`
+}
+
+// Peer is a second device's configuration and stored state.
+type Peer struct {
+	Config Config `json:"config"`
+	Stored State  `json:"stored"`
 }
 
 // Fixtures are a whole export.
@@ -258,7 +276,7 @@ type Fixtures struct {
 }
 
 // FixturesVersion is the export format's version.
-const FixturesVersion = 2
+const FixturesVersion = 3
 
 func encodeKey(raw []byte) string { return base64.StdEncoding.EncodeToString(raw) }
 

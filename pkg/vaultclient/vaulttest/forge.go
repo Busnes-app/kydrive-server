@@ -23,13 +23,14 @@ const (
 	forgeUserBytes      = 128
 	forgeRecipientBytes = 2048
 	forgeSlotBytes      = 16 + 2*(32+8+32) + 8 + 32
+	forgeEvidenceBytes  = 16 + 1 + 32
 	seenDomain          = "kydrive-seen-heads-v1"
 )
 
 var errForge = errors.New("vaulttest: entry cannot be encoded")
 
-func forgeBucket(n int) int {
-	for _, b := range []int{16, 64, 256, 1024, vaultclient.MaxSeenVaults} {
+func forgeBucket(n int, buckets ...int) int {
+	for _, b := range buckets {
 		if n <= b {
 			return b
 		}
@@ -60,13 +61,14 @@ func forgeHead(w *bytes.Buffer, h vault.Head) {
 
 // forgeEncode is SeenEntry's fixed-width encoding without the writer's rules.
 func forgeEncode(e vaultclient.SeenEntry) ([]byte, error) {
-	bucket := forgeBucket(len(e.Slots))
-	if bucket == 0 || len(e.User) > forgeUserBytes {
+	bucket := forgeBucket(len(e.Slots), 16, 64, 256, 1024, vaultclient.MaxSeenVaults)
+	evidence := forgeBucket(len(e.Evidence), 64, 256, 1024, vaultclient.MaxSeenEvidence)
+	if bucket == 0 || evidence == 0 || len(e.User) > forgeUserBytes {
 		return nil, errForge
 	}
 	var w bytes.Buffer
 	w.WriteString("KYSH")
-	w.WriteByte(1)
+	w.WriteByte(2)
 	w.WriteByte(byte(e.Kind))
 	if e.NoContinuity {
 		w.WriteByte(1)
@@ -99,6 +101,14 @@ func forgeEncode(e vaultclient.SeenEntry) ([]byte, error) {
 		w.Write(forgeDigest(s.Via))
 	}
 	w.Write(make([]byte, (bucket-len(e.Slots))*forgeSlotBytes))
+	w.Write(binary.BigEndian.AppendUint16(nil, uint16(evidence)))
+	w.Write(binary.BigEndian.AppendUint16(nil, uint16(len(e.Evidence))))
+	for _, v := range e.Evidence {
+		w.Write(forgeID(v.Vault))
+		w.WriteByte(byte(v.Kind))
+		w.Write(forgeDigest(v.Digest))
+	}
+	w.Write(make([]byte, (evidence-len(e.Evidence))*forgeEvidenceBytes))
 	return w.Bytes(), nil
 }
 

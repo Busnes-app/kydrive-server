@@ -4,6 +4,18 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback protection, launch configuration and shared cancellation evidence** (rollback
+  protection spec, 18 Dec revision, row 2b): seen-heads entries move to encoding version 2 with
+  a padded cancellation-evidence section (version 1 entries are refused). `SeenRecord.Append`
+  and `StartSeen` take evidence to add, `Rotate` and rollovers carry it, `CheckSeenFloors` keeps
+  it, and `FeedCheck.Evidence` makes `CheckFeed` refuse a feed holding a head or entry another
+  device of the account cancelled (`ErrFeedCancelledElsewhere`). `SeenEntrySize` takes the
+  slot and evidence buckets. `SeenRead.Launch` verifies the record without a seen-heads witness;
+  `SeenRecord.Witnessed` says which. The conformance suite runs every scenario without the
+  witness too, keeps the vault closed whenever the record cannot be read (no equal-pin
+  exception), and gains a second device, evidence publishing before an intent is deleted, and
+  a joint KyDrive and feed-witness rollback during a record outage. Fixtures are version 3.
+
 - **Vault rollback-protection conformance suite** (rollback protection spec §8):
   `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a
   stale, forked, gapped or floor-dropping seen-heads record, rollover, publish before display

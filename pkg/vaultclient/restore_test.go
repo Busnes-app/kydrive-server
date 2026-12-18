@@ -440,7 +440,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	}
 	stored := c.Encode()
 
-	check := func(name string, entries []vault.FeedEntry, list *Cancelled) {
+	checkIn := func(name string, entries []vault.FeedEntry, in FeedCheck, want error) {
 		t.Helper()
 		v.ed.feedFloor = nil
 		tr := NewTree(v.records[0].Vault)
@@ -448,16 +448,19 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 			t.Fatalf("%s: the served feed itself verifies: %v", name, err)
 		}
 		f.forward(t, entries, tr.Epochs())
-		in := FeedCheck{Pin: &pin, Cancelled: list}
 		logs := must(v.ed.FeedLogs(tr))
 		for _, log := range logs[:len(logs)-1] {
 			in.Checkpoints = append(in.Checkpoints, must(f.witness.Current(t.Context(), log)))
 		}
 		_, err := f.witness.Current(t.Context(), logs[len(logs)-1])
 		in.NextUnknown = errors.Is(err, vault.ErrMissing)
-		if _, err := v.ed.CheckFeed(tr, in); !errors.Is(err, ErrFeedCancelledSaved) || tr.Confirmed() {
+		if _, err := v.ed.CheckFeed(tr, in); !errors.Is(err, want) || tr.Confirmed() {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+	check := func(name string, entries []vault.FeedEntry, list *Cancelled) {
+		t.Helper()
+		checkIn(name, entries, FeedCheck{Pin: &pin, Cancelled: list}, ErrFeedCancelledSaved)
 	}
 	// Saved anyway at its original position.
 	check("original position", late, &c)
@@ -475,6 +478,23 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("after a reload", late, &reloaded)
+	// Another device of the account, with no list of its own, refuses from the record's shared
+	// evidence (§4.4): by the head alone, by the record alone, at any position.
+	evidence := CancelledEvidence(intent.Vault, c.Writes[0])
+	for name, items := range map[string][]SeenEvidence{"evidence": evidence, "evidence head": evidence[:1], "evidence record": evidence[1:]} {
+		checkIn(name, late, FeedCheck{Pin: &pin, Evidence: items}, ErrFeedCancelledElsewhere)
+	}
+	checkIn("evidence after other entries", replayed, FeedCheck{Pin: &pin, Evidence: evidence[1:]}, ErrFeedCancelledSaved)
+	foreign := slices.Clone(evidence)
+	foreign[0].Vault = uuid.NewString()
+	checkIn("evidence for another vault", late, FeedCheck{Pin: &pin, Evidence: foreign}, ErrSeenRefused)
+	// A list already holding the write settles it as cancelled again without a second entry,
+	// whatever the answer: its evidence may still be waiting to count in the record.
+	again := c
+	again.Writes = slices.Clone(c.Writes)
+	if out, err := v.ed.SettleIntent(tree, intent, "", &again); err != nil || out != IntentCancelled || len(again.Writes) != 1 {
+		t.Fatalf("a listed write settled again: %v %v, %d listed", out, err, len(again.Writes))
+	}
 
 	// The cancel answer arrives while the served feed already holds the write after other
 	// entries, so its head is not H: the write is recorded, and the tree is not shown.

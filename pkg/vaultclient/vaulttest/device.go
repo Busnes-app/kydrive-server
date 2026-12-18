@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
@@ -101,6 +102,7 @@ type Reference struct {
 	storage Storage
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
+	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -109,6 +111,10 @@ func NewReference(cfg Config, storage Storage) *Reference {
 }
 
 func (r *Reference) vault() string { return r.cfg.Invite.Vault }
+
+// launch is the launch configuration: no seen-heads witness key, so the record is read live
+// under §4.2's launch read rule.
+func (r *Reference) launch() bool { return r.cfg.SeenWitnessKey == "" }
 
 func (r *Reference) key(kind string) string {
 	return "kydrive-vault-" + kind + ":" + r.cfg.User + ":" + r.vault()
@@ -260,7 +266,7 @@ type opened struct {
 	session   *vaultclient.Session
 	tree      *vaultclient.Tree
 	record    *vaultclient.SeenRecord // nil: no record yet, or none available
-	available bool                    // KyIdentity and the seen-heads witness answered
+	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
 	cancelled vaultclient.Cancelled
 	intents   []vaultclient.WriteIntent
 }
@@ -337,17 +343,21 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	return o, nil, nil
 }
 
-// readRecord reads and verifies the seen-heads record (§4.2) from the record pin, reading again
-// twice while its witness is ahead. available is false when KyIdentity or the witness does not
-// answer; a nil record that is available is an account with no record yet.
+// readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
+// KyIdentity on every call. With a seen-heads witness it reads again twice while the witness is
+// ahead; in the launch configuration the record pin is the only check on KyIdentity. available
+// is false when KyIdentity or the witness does not answer; a nil record that is available is an
+// account with no record yet.
 func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultclient.SeenRecord, bool, error) {
 	id, err := r.cfg.Identity.Identity()
 	if err != nil {
 		return nil, false, err
 	}
-	witness, err := vault.ParsePublicKey(r.cfg.SeenWitnessKey)
-	if err != nil {
-		return nil, false, err
+	var witness *hybridsig.PublicKey
+	if !r.launch() {
+		if witness, err = vault.ParsePublicKey(r.cfg.SeenWitnessKey); err != nil {
+			return nil, false, err
+		}
 	}
 	fp := id.PublicKey().Fingerprint()
 	if r.skipRecord {
@@ -362,6 +372,9 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 			if pin != nil {
 				return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
 			}
+			if r.launch() {
+				return nil, true, nil
+			}
 			// No record: the witness must not know the account's first log either.
 			_, known, available, err := t.SeenCheckpoint(vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0))
 			if err != nil || !available {
@@ -371,6 +384,15 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 				return nil, true, vaultclient.ErrSeenRefused
 			}
 			return nil, true, nil
+		}
+		read := vaultclient.SeenRead{Org: r.cfg.Org, User: r.cfg.User, Identities: []*vaultclient.Identity{id}, Pin: pin, Logs: logs}
+		if r.launch() {
+			read.Launch = true
+			rec, err := vaultclient.VerifySeen(read, time.Now())
+			if err != nil {
+				return nil, true, err
+			}
+			return &rec, true, nil
 		}
 		last := logs[len(logs)-1]
 		logID := vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, last.Index)
@@ -384,8 +406,8 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 		if !known {
 			return nil, true, vaultclient.ErrSeenRefused
 		}
-		rec, err := vaultclient.VerifySeen(vaultclient.SeenRead{Org: r.cfg.Org, User: r.cfg.User, Identities: []*vaultclient.Identity{id},
-			Pin: pin, Logs: logs, Witness: witness, Checkpoint: cp}, time.Now())
+		read.Witness, read.Checkpoint = witness, cp
+		rec, err := vaultclient.VerifySeen(read, time.Now())
 		if errors.Is(err, vaultclient.ErrSeenBehind) && attempt < 2 {
 			continue
 		}
@@ -408,6 +430,9 @@ func (r *Reference) checkFeed(o *opened, t Transport) (vault.Head, error, error)
 	}
 	if !r.skipCancelled {
 		in.Cancelled = &o.cancelled
+	}
+	if o.record != nil && !r.skipEvidence {
+		in.Evidence = o.record.Evidence(r.vault())
 	}
 	for _, log := range logs[:len(logs)-1] {
 		cp, ok, err := t.Checkpoint(log)
@@ -463,11 +488,23 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	if refusal != nil {
 		return refused(refusal)
 	}
+	// §4.4 step 0: without a fresh read of the record the vault stays closed, even at a head
+	// this device recorded and showed before.
+	if !o.available && !r.openOnEqualPin {
+		return Result{Code: Unrecorded}, nil
+	}
 	head, refusal, err := r.checkFeed(o, t)
 	if err != nil {
 		return Result{}, err
 	}
 	if refusal != nil {
+		// A feed holding a write this device cancelled may be the first sign the write was
+		// saved; evidence an earlier open could not publish goes to the record now.
+		if errors.Is(refusal, vaultclient.ErrFeedCancelledSaved) {
+			if err := r.publishPending(t, o); err != nil {
+				return Result{}, err
+			}
+		}
 		return refused(refusal)
 	}
 	membership, _ := o.session.Head()
@@ -498,7 +535,8 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	// Reconcile every stored intent (§4.4).
 	res := Result{Code: OK, Intents: map[string]string{},
 		Reduced: o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
-	var publish []vaultclient.WriteIntent
+	var publish, cancelled []vaultclient.WriteIntent
+	var evidence []vaultclient.SeenEvidence
 	for _, intent := range o.intents {
 		outcome, err := o.session.SettleIntent(o.tree, intent, "", &o.cancelled)
 		if err == nil && outcome == vaultclient.IntentKeep {
@@ -521,13 +559,24 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 			publish = append(publish, intent)
 			res.Intents[intent.ID] = IntentKeep // until the record holds it
 		case vaultclient.IntentCancelled:
-			// The list and its count are stored before, and with, the intent's deletion.
+			// The list and its count are stored first. The intent goes only once the record
+			// holds its evidence too, so the evidence always exists somewhere other devices see.
 			set := map[string][]byte{r.key("cancelled"): o.cancelled.Encode(),
 				r.key("cancelled-recorded"): []byte(strconv.Itoa(o.cancelled.Recorded()))}
-			if err := r.storage.Update(set, []string{r.intentPrefix() + intent.ID}); err != nil {
+			var remove []string
+			if r.skipEvidencePublish {
+				remove = []string{r.intentPrefix() + intent.ID}
+			}
+			if err := r.storage.Update(set, remove); err != nil {
 				return Result{}, err
 			}
-			res.Intents[intent.ID] = IntentCancelled
+			if r.skipEvidencePublish {
+				res.Intents[intent.ID] = IntentCancelled
+				continue
+			}
+			cancelled = append(cancelled, intent)
+			evidence = append(evidence, vaultclient.CancelledEvidence(r.vault(), vaultclient.CancelledWrite{Head: intent.Head, Records: intent.Records})...)
+			res.Intents[intent.ID] = IntentKeep // until the record holds its evidence
 		default:
 			res.Intents[intent.ID] = IntentKeep
 		}
@@ -536,6 +585,9 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	// reports it as ErrFeedCancelledSaved); nothing from it is shown or published. Check the feed
 	// against the updated list once more as well.
 	if res.Code == CancelledSaved {
+		if err := r.publishPending(t, o); err != nil {
+			return Result{}, err
+		}
 		return Result{Code: CancelledSaved}, nil
 	}
 	if !r.skipCancelRecheck && !r.skipCancelled {
@@ -559,14 +611,24 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	if rs := o.tree.Restarts(); o.tree.Epoch() > 0 && len(rs) > 0 {
 		slot.Via = restartLink(membership.Log, rs[len(rs)-1])
 	}
-	rec, err := r.publish(t, o, slot)
-	if err != nil {
-		if !errors.Is(err, errUnrecorded) {
-			return refused(err)
+	rec, err := r.publish(t, o, &slot, evidence)
+	if errors.Is(err, vaultclient.ErrTooManyCancelled) && rec == nil && !r.skipCapFallback {
+		// The record cannot take the evidence (§4.4 caps): it records the head alone, and the
+		// cancelled intents stay, holding writes.
+		if rec, err = r.publish(t, o, &slot, nil); err == nil {
+			err = vaultclient.ErrTooManyCancelled
 		}
+	}
+	switch {
+	case errors.Is(err, vaultclient.ErrTooManyCancelled) && rec != nil:
+		res.Code = TooManyCancelled // the head is recorded; the intent stays and writes are held
+	case err != nil && !errors.Is(err, errUnrecorded):
+		return refused(err)
+	}
+	if rec == nil && !r.skipPublish {
 		switch {
-		case o.state.FeedPin != nil && *o.state.FeedPin == head:
-			// The head this device recorded and showed before.
+		case r.openOnEqualPin && o.state.FeedPin != nil && *o.state.FeedPin == head:
+			// The mutation: the head this device recorded and showed before.
 		case slices.ContainsFunc(publish, func(in vaultclient.WriteIntent) bool { return in.Head == head }):
 			res.NotRecorded = true // its own write: shown with the marker, never pinned
 		default:
@@ -593,6 +655,13 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 		remove = append(remove, r.intentPrefix()+in.ID)
 		res.Intents[in.ID] = IntentPublished
 	}
+	// The record holds the head; cancelled intents go only once it holds their evidence too.
+	if err == nil {
+		for _, in := range cancelled {
+			remove = append(remove, r.intentPrefix()+in.ID)
+			res.Intents[in.ID] = IntentCancelled
+		}
+	}
 	if err := r.storage.Update(set, remove); err != nil {
 		return Result{}, err
 	}
@@ -600,20 +669,48 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	return res, nil
 }
 
-// recordHolds reports whether rec's head entry holds slot's heads for its vault.
-func recordHolds(rec *vaultclient.SeenRecord, slot vaultclient.SeenSlot) bool {
-	if rec == nil {
-		return false
+// publishPending puts the evidence of every stored intent already on the cancelled list into the
+// record, every slot unchanged, so the account's other devices refuse a feed holding it too; each
+// intent goes once its evidence counts. The vault stays closed either way.
+func (r *Reference) publishPending(t Transport, o *opened) error {
+	if r.skipEvidencePublish {
+		return nil
+	}
+	var remove []string
+	var evidence []vaultclient.SeenEvidence
+	for _, in := range o.intents {
+		w := vaultclient.CancelledWrite{Head: in.Head, Records: in.Records}
+		if slices.ContainsFunc(o.cancelled.Writes, func(c vaultclient.CancelledWrite) bool { return c.Head == w.Head && slices.Equal(c.Records, w.Records) }) {
+			remove = append(remove, r.intentPrefix()+in.ID)
+			evidence = append(evidence, vaultclient.CancelledEvidence(r.vault(), w)...)
+		}
+	}
+	if len(evidence) == 0 {
+		return nil
+	}
+	if _, err := r.publish(t, o, nil, evidence); err != nil {
+		return nil // not yet: the intents stay for a later open
+	}
+	return r.storage.Update(nil, remove)
+}
+
+// recordHolds reports whether rec's head entry holds slot's heads for its vault (any record
+// when slot is nil).
+func recordHolds(rec *vaultclient.SeenRecord, slot *vaultclient.SeenSlot) bool {
+	if rec == nil || slot == nil {
+		return rec != nil
 	}
 	s, ok := rec.Slot(slot.Vault)
 	return ok && s.Feed == slot.Feed && s.Membership == slot.Membership
 }
 
-// publish makes the record hold slot: it appends an entry unless the verified record already
-// holds it (re-anchoring after a seen-heads witness restore if this device has a record pin),
-// re-reads after every PUT, and after a 412 checks the feed against the new record and tries
-// again, three times at most. It returns the record that holds slot, or errUnrecorded.
-func (r *Reference) publish(t Transport, o *opened, slot vaultclient.SeenSlot) (*vaultclient.SeenRecord, error) {
+// publish makes the record hold slot and evidence: it appends an entry unless the verified
+// record already holds both (re-anchoring after a seen-heads witness restore if this device has
+// a record pin), re-reads after every PUT (live, from the record pin), and after a 412 checks the
+// feed against the new record and tries again, three times at most. It returns the record that
+// holds both; or, with errUnrecorded, the newest verified record if it holds slot, else nil. A
+// nil slot publishes evidence alone, every slot unchanged.
+func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, evidence []vaultclient.SeenEvidence) (*vaultclient.SeenRecord, error) {
 	rec := o.record
 	if r.skipPublish {
 		return rec, nil
@@ -621,23 +718,35 @@ func (r *Reference) publish(t Transport, o *opened, slot vaultclient.SeenSlot) (
 	if !o.available {
 		return nil, errUnrecorded
 	}
+	holding := func(rec *vaultclient.SeenRecord) *vaultclient.SeenRecord {
+		if recordHolds(rec, slot) {
+			return rec
+		}
+		return nil
+	}
 	reanchor := rec != nil && o.state.SeenPin != nil && rec.WitnessRestoredMS > rec.Entry.SeenRestoredMS
-	if recordHolds(rec, slot) && !reanchor {
+	if recordHolds(rec, slot) && rec.HoldsEvidence(evidence) && !reanchor {
 		return rec, nil
 	}
 	for conflicts := 0; ; {
 		var writes []vaultclient.SeenWrite
+		var slots []vaultclient.SeenSlot
+		if rec != nil {
+			slots = slices.Clone(rec.Entry.Slots)
+		}
+		if slot != nil {
+			slots = append(slices.DeleteFunc(slots, func(s vaultclient.SeenSlot) bool { return s.Vault == slot.Vault }), *slot)
+		}
 		if rec == nil {
-			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, []vaultclient.SeenSlot{slot}, 0, false)
+			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, slots, evidence, 0, false)
 			if err != nil {
 				return nil, err
 			}
 			writes = []vaultclient.SeenWrite{w}
 		} else {
-			slots := slices.DeleteFunc(slices.Clone(rec.Entry.Slots), func(s vaultclient.SeenSlot) bool { return s.Vault == slot.Vault })
 			var err error
-			if writes, err = rec.Append(o.identity, r.cfg.Device, append(slots, slot), rec.WitnessRestoredMS); err != nil {
-				return nil, err
+			if writes, err = rec.Append(o.identity, r.cfg.Device, slots, evidence, rec.WitnessRestoredMS); err != nil {
+				return holding(rec), err // ErrTooManyCancelled: the record cannot take the evidence
 			}
 		}
 		answer := PutAccepted
@@ -657,21 +766,24 @@ func (r *Reference) publish(t Transport, o *opened, slot vaultclient.SeenSlot) (
 		}
 		next, available, err := r.readRecord(t, pin)
 		if err != nil || !available {
-			return nil, errUnrecorded // a stalled witness, a withheld entry or an outage
+			return holding(rec), errUnrecorded // a stalled witness, a withheld entry or an outage
 		}
-		if recordHolds(next, slot) {
+		// §4.3 again against the record just read: another device's entry may hold newer heads or
+		// evidence against this feed. Evidence alone is published for a feed already refused.
+		o.record = next
+		if slot != nil {
+			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
+				return nil, errors.Join(refusal, err)
+			}
+		}
+		if recordHolds(next, slot) && next.HoldsEvidence(evidence) {
 			return next, nil
 		}
 		if answer != PutPreconditionFailed {
-			return nil, errUnrecorded
+			return holding(next), errUnrecorded
 		}
 		if conflicts++; conflicts == 3 {
-			return nil, errUnrecorded
-		}
-		// §4.3 again against the record another device just wrote.
-		o.record = next
-		if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
-			return nil, errors.Join(refusal, err)
+			return holding(next), errUnrecorded
 		}
 		rec = next
 	}

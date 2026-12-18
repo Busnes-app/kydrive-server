@@ -19,7 +19,7 @@ func Generate(now time.Time) (Fixtures, error) {
 	if err != nil {
 		return Fixtures{}, err
 	}
-	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.cancelled} {
+	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.cancelled, g.evidence} {
 		if err := add(); err != nil {
 			return Fixtures{}, err
 		}
@@ -128,11 +128,51 @@ func newGenerator(now time.Time) (*generator, error) {
 	return g, nil
 }
 
-func (g *generator) add(sc Scenario) {
+// add emits sc, configured with the seen-heads witness, and for every scenario that opens or
+// restores its launch copy "launch/<name>": the same steps with no seen-heads witness key (§4.2
+// launch read rule), adjusted by launch where the witness changes the outcome.
+func (g *generator) add(sc Scenario, launch ...func(*Scenario)) {
 	if sc.Config.User == "" {
 		sc.Config = g.config(editorUser)
 	}
 	g.out = append(g.out, sc)
+	if !slices.ContainsFunc(sc.Steps, func(s Step) bool { return s.Action != ActionIntentID }) {
+		return
+	}
+	l := sc
+	l.Name, l.Steps = "launch/"+sc.Name, slices.Clone(sc.Steps)
+	l.Config.SeenWitnessKey = ""
+	if sc.Second != nil {
+		second := *sc.Second
+		second.Config.SeenWitnessKey = ""
+		l.Second = &second
+	}
+	for _, f := range launch {
+		f(&l)
+	}
+	g.out = append(g.out, l)
+}
+
+// launchWants replaces the launch copy's wanted outcomes, step by step.
+func launchWants(wants ...Want) func(*Scenario) {
+	return func(sc *Scenario) {
+		for i, w := range wants {
+			sc.Steps[i].Want = w
+		}
+	}
+}
+
+// peer is a second device of the editor's account with stored state.
+func (g *generator) peer(stored State) *Peer {
+	return &Peer{Config: g.config(editorUser), Stored: stored}
+}
+
+// carried serves entries with KyIdentity and its witness as the last step that served a record
+// left them.
+func (g *generator) carried(entries []vault.FeedEntry) Served {
+	seen := g.noRecord()
+	seen.FromPrevious = true
+	return withSeen(g.honest(entries), seen)
 }
 
 func (g *generator) open(served Served, want Want) []Step {
@@ -233,8 +273,8 @@ func (g *generator) record() error {
 		Steps: g.open(withSeen(g.honest(g.full[:4]), all), refusal(RolledBack, &p))})
 	replay := chain.served()
 	replay.Logs[0].Links = replay.Logs[0].Links[:2]
-	g.add(Scenario{Name: "record/replayed-older-entry", Spec: "§10 KyIdentity replays an older entry; the witness head does not match",
-		Steps: g.open(withSeen(g.honest(g.full), replay), refusal(SeenBehind, &p))})
+	g.add(Scenario{Name: "record/replayed-older-entry", Spec: "§10 KyIdentity replays an older entry; the witness head does not match (at launch, the residual: a device with no record pin accepts it)",
+		Steps: g.open(withSeen(g.honest(g.full), replay), refusal(SeenBehind, &p))}, launchWants(g.shows(State{}, p)))
 	both := chain.served()
 	both.Logs[0].Links = both.Logs[0].Links[:2]
 	both.Witness = []vault.Head{chain.headOf(0, 1)}
@@ -296,11 +336,11 @@ func (g *generator) record() error {
 	hour := g.now.Add(-time.Hour).UnixMilli()
 	restored := chain.served()
 	restored.RestoredMS = hour
-	g.add(Scenario{Name: "record/witness-restored", Spec: "§4.5 reduced assurance: the seen-heads witness restored after the head",
-		Steps: g.open(withSeen(g.honest(g.full), restored), g.shows(State{}, p).with(func(w *Want) { w.Reduced = true }))})
+	g.add(Scenario{Name: "record/witness-restored", Spec: "§4.5 reduced assurance: the seen-heads witness restored after the head (no witness at launch)",
+		Steps: g.open(withSeen(g.honest(g.full), restored), g.shows(State{}, p).with(func(w *Want) { w.Reduced = true }))}, launchWants(g.shows(State{}, p)))
 	pinned := State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: chain.pin(0, 2)}
 	g.add(Scenario{Name: "record/re-anchor-after-witness-restore", Spec: "§4.5 a device with a record pin re-anchors the chain", Stored: pinned,
-		Steps: g.open(withSeen(g.honest(g.full), restored), g.shows(pinned, p).with(func(w *Want) { w.Appends = 1 }))})
+		Steps: g.open(withSeen(g.honest(g.full), restored), g.shows(pinned, p).with(func(w *Want) { w.Appends = 1 }))}, launchWants(g.shows(pinned, p)))
 	anchored := chain.clone()
 	if _, err := anchored.append([]vaultclient.SeenSlot{g.slot(p, 0, "")}, hour); err != nil {
 		return err
@@ -418,8 +458,9 @@ func (g *generator) publish() error {
 		Steps: g.open(withSeen(g.honest(g.full), script([]string{PutLost}, nil, false)), g.shows(pre, p).with(func(w *Want) { w.Appends = 1 }))})
 	g.add(Scenario{Name: "publish/kyidentity-down", Spec: "§4.4 the append fails: nothing newer than the recorded head is shown", Stored: pre,
 		Steps: g.open(withSeen(g.honest(g.full), script([]string{PutDown}, nil, false)), refusal(Unrecorded, &b))})
-	g.add(Scenario{Name: "publish/witness-stalled", Spec: "§4.4 the seen-heads witness never names the append", Stored: pre,
-		Steps: g.open(withSeen(g.honest(g.full), script(nil, nil, true)), refusal(Unrecorded, &p).with(func(w *Want) { w.Appends = 1 }))})
+	g.add(Scenario{Name: "publish/witness-stalled", Spec: "§4.4 the seen-heads witness never names the append (at launch the live re-read counts)", Stored: pre,
+		Steps: g.open(withSeen(g.honest(g.full), script(nil, nil, true)), refusal(Unrecorded, &p).with(func(w *Want) { w.Appends = 1 }))},
+		launchWants(g.shows(pre, p).with(func(w *Want) { w.Appends = 1 })))
 	one, err := concurrent(1, nil)
 	if err != nil {
 		return err
@@ -461,16 +502,25 @@ func (g *generator) publish() error {
 	g.add(Scenario{Name: "publish/412-another-device-saw-newer", Spec: "§10 B never shows a head the record does not hold", Stored: behind,
 		Steps: g.open(withSeen(g.honest(g.full[:4]), race), refusal(RolledBack, &p))})
 
-	// An unrecorded head never becomes the recorded pin: after a failed append, an outage
-	// opens only the head recorded before it.
+	// An unrecorded head never becomes the recorded pin, and an outage opens nothing, not even
+	// the head recorded before it.
 	g.add(Scenario{Name: "publish/unrecorded-head-never-pinned", Spec: "§4.4 a failed publish, then an outage", Stored: pre,
 		Steps: []Step{
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), script([]string{PutDown}, nil, false)), Want: refusal(Unrecorded, &b)},
 			{Action: ActionOpen, Served: g.honest(g.full), Want: refusal(Unrecorded, nil)},
-			{Action: ActionOpen, Served: g.honest(g.full[:4]), Want: Want{Code: OK, Shown: &b}},
+			{Action: ActionOpen, Served: g.honest(g.full[:4]), Want: refusal(Unrecorded, nil)},
 		}})
-	g.add(Scenario{Name: "publish/outage-with-the-recorded-head", Spec: "§4.4 an outage with an equal recorded pin opens", Stored: g.pinned,
-		Steps: g.open(g.honest(g.full), Want{Code: OK, Shown: &p})})
+	g.add(Scenario{Name: "publish/outage-with-the-recorded-head", Spec: "§4.4 no equal-pin exception: an outage with an equal recorded pin stays closed", Stored: g.pinned,
+		Steps: g.open(g.honest(g.full), refusal(Unrecorded, nil))})
+	// §10 joint rollback during a record outage: A and B both recorded B; A then records P.
+	// KyDrive and the feed witness roll back to B together while the record is down: B, whose
+	// pin equals the served head, stays closed, and refuses once the record holds A's slot.
+	g.add(Scenario{Name: "publish/joint-rollback-during-record-outage", Spec: "§10 joint rollback of KyDrive and the feed witness during a record outage (two devices)",
+		Stored: pre, Second: g.peer(pre), Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), g.recB.served()), Want: g.shows(pre, p).with(func(w *Want) { w.Appends = 1 })},
+			{Action: ActionOpen, Device: 1, Served: g.honest(g.full[:4]), Want: refusal(Unrecorded, nil)},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full[:4]), Want: refusal(RolledBack, &p)},
+		}})
 	g.add(Scenario{Name: "publish/outage-without-a-floor", Spec: "§4.4 an outage without a floor stays closed",
 		Steps: g.open(g.served(g.full, g.heads(g.full)), refusal(Unrecorded, nil))})
 	return nil
@@ -630,7 +680,7 @@ func (g *generator) intents() error {
 	list := vaultclient.Cancelled{Vault: g.vaultID(), Writes: []vaultclient.CancelledWrite{{Head: p, Records: g.intent.Records}}}
 	afterCancel := State{MembershipPin: &g.membership, FeedPin: &b, Cancelled: text(list.Encode()), CancelledRecorded: 1}
 	outcome := func(o string) map[string]string { return map[string]string{id: o} }
-	cancelled := g.shows(afterCancel, b).with(func(w *Want) { w.Intents = outcome(IntentCancelled) })
+	cancelled := g.shows(afterCancel, b).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentCancelled), 1 })
 	published := g.shows(State{MembershipPin: &g.membership, FeedPin: &b}, p).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentPublished), 1 })
 	kept := g.shows(held, b).with(func(w *Want) { w.Intents, w.Held = outcome(IntentKeep), true })
 
@@ -642,15 +692,16 @@ func (g *generator) intents() error {
 		Stored: held, Steps: []Step{
 			{Action: ActionOpen, Served: served(g.full[:4], vaultclient.CancelCancelled), Want: cancelled},
 			// The released write commits anyway, at its own position, then after another entry.
-			{Action: ActionOpen, Served: served(g.full, ""), Want: refusal(CancelledSaved, &b)},
-			{Action: ActionOpen, Served: served(g.moved, ""), Want: refusal(CancelledSaved, &b)},
+			// The record is the one the cancel published its evidence to.
+			{Action: ActionOpen, Served: g.carried(g.full), Want: refusal(CancelledSaved, &b)},
+			{Action: ActionOpen, Served: g.carried(g.moved), Want: refusal(CancelledSaved, &b)},
 			// Other writes on B still open.
-			{Action: ActionOpen, Served: served(g.legit, ""), Want: g.shows(afterCancel, legit).with(func(w *Want) { w.Appends = 1 })},
+			{Action: ActionOpen, Served: g.carried(g.legit), Want: g.shows(afterCancel, legit).with(func(w *Want) { w.Appends = 1 })},
 		}})
 	// The cancel answer arrives while the served feed already holds the write after another
 	// entry, so H is not its head: the write is recorded as cancelled, and this feed is refused.
 	g.add(Scenario{Name: "intent/cancelled-write-in-the-same-feed", Spec: "§4.4 a cancelled entry record at any position is never shown, in the open that cancels it",
-		Stored: held, Steps: g.open(served(g.moved, vaultclient.CancelCancelled), refusal(CancelledSaved, &b).with(func(w *Want) { w.Stored = &afterCancel }))})
+		Stored: held, Steps: g.open(served(g.moved, vaultclient.CancelCancelled), refusal(CancelledSaved, &b).with(func(w *Want) { w.Stored, w.Appends = &afterCancel, 1 }))})
 	g.add(Scenario{Name: "intent/committed-before-cancel", Spec: "§10 TestVaultWriteIntentDelayedCommit (b): H is published before the intent is deleted",
 		Stored: held, Steps: g.open(served(g.full, vaultclient.CancelCommitted), published)})
 	g.add(Scenario{Name: "intent/committed-not-yet-served", Spec: "§4.4 a committed answer with a feed still at B keeps the intent",
@@ -670,6 +721,14 @@ func (g *generator) intents() error {
 	down.Seen.Put = []string{PutDown}
 	g.add(Scenario{Name: "intent/own-write-not-yet-recorded", Spec: "§4.4 the device's own write before publication: marker shown, next write held, not pinned",
 		Stored: held, Steps: g.open(down, Want{Code: OK, Shown: &p, NotRecorded: true, Held: true, Intents: outcome(IntentKeep), Recorded: &b})})
+
+	unavailable := g.honest(g.full[:4])
+	unavailable.Cancel = map[string]string{id: vaultclient.CancelCancelled}
+	g.add(Scenario{Name: "intent/record-unavailable-waits", Spec: "§4.4 step 0: while the record cannot be read, no intent is reconciled and nothing is shown, the device's own write included",
+		Stored: held, Steps: []Step{
+			{Action: ActionOpen, Served: unavailable, Want: refusal(Unrecorded, nil)},
+			{Action: ActionOpen, Served: g.honest(g.full), Want: refusal(Unrecorded, nil)},
+		}})
 
 	damaged := map[string]map[string]string{
 		"intent/damaged-truncated":   {id: encoded[:len(encoded)-7]},
@@ -741,7 +800,7 @@ func (g *generator) cancelled() error {
 	almost := fake(255)
 	g.add(Scenario{Name: "cancelled/255-then-one-more", Spec: "§4.4 the cap is 256 per vault per device",
 		Stored: stored(almost, true), Steps: g.open(answer(recB(g.full[:4])),
-			g.shows(stored(append(almost, mine), false), b).with(func(w *Want) { w.Intents = map[string]string{id: IntentCancelled} }))})
+			g.shows(stored(append(almost, mine), false), b).with(func(w *Want) { w.Intents, w.Appends = map[string]string{id: IntentCancelled}, 1 }))})
 	full := stored(fake(256), true)
 	g.add(Scenario{Name: "cancelled/257th-keeps-the-vault-held", Spec: "§4.4 overflow keeps the intent and holds writes",
 		Stored: full, Steps: g.open(answer(recB(g.full[:4])),
@@ -772,6 +831,109 @@ func (g *generator) cancelled() error {
 	plain := State{MembershipPin: &g.membership, FeedPin: &b}
 	g.add(Scenario{Name: "cancelled/absent-never-cancelled", Spec: "§4.4 only a device that never cancelled may have no list",
 		Stored: plain, Steps: g.open(recB(g.full[:4]), g.shows(plain, b))})
+	return nil
+}
+
+// evidence covers shared cancellation evidence (§4.4): device A cancels a write and publishes
+// the evidence before it deletes the intent; KyDrive then saves the write anyway and both
+// devices refuse it, B from the record alone.
+func (g *generator) evidence() error {
+	p, b := g.p, g.b
+	id := g.intent.ID
+	plain := State{MembershipPin: &g.membership, FeedPin: &b}
+	held := plain
+	held.Intents = map[string]string{id: string(g.intent.Encode())}
+	list := vaultclient.Cancelled{Vault: g.vaultID(), Writes: []vaultclient.CancelledWrite{{Head: p, Records: g.intent.Records}}}
+	afterCancel := plain
+	afterCancel.Cancelled, afterCancel.CancelledRecorded = text(list.Encode()), 1
+	listed := afterCancel
+	listed.Intents = held.Intents
+	outcome := func(o string) map[string]string { return map[string]string{id: o} }
+	cancel := func(seen *SeenServed) Served {
+		s := withSeen(g.honest(g.full[:4]), seen)
+		s.Cancel = map[string]string{id: vaultclient.CancelCancelled}
+		return s
+	}
+	cancelled := g.shows(afterCancel, b).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentCancelled), 1 })
+	for _, c := range []struct {
+		name, spec string
+		entries    []vault.FeedEntry
+		second     State
+	}{
+		{"evidence/two-devices-refuse-a-cancelled-write", "§10 A cancels and publishes; the write reaches the witnessed feed; A refuses from its list, B from the record", g.full, plain},
+		{"evidence/two-devices-refuse-it-at-another-position", "§10 the same with the records replayed at a later position", g.moved, plain},
+		{"evidence/cleared-profile-refuses", "§10 B with a cleared profile and no floor refuses from the record's evidence", g.full, State{}},
+	} {
+		g.add(Scenario{Name: c.name, Spec: c.spec, Stored: held, Second: g.peer(c.second), Steps: []Step{
+			{Action: ActionOpen, Served: cancel(g.recB.served()), Want: cancelled},
+			{Action: ActionOpen, Served: g.carried(c.entries), Want: refusal(CancelledSaved, &b)},
+			{Action: ActionOpen, Device: 1, Served: g.carried(c.entries), Want: refusal(CancelledSaved, &b)},
+		}})
+	}
+	down := g.recB.served()
+	down.Put = []string{PutDown}
+	g.add(Scenario{Name: "evidence/kept-until-the-record-holds-it", Spec: "§10 the record cannot take A's evidence when its cancel answer arrives: A keeps the intent and the hold, and deletes it once the evidence counts",
+		Stored: held, Steps: []Step{
+			{Action: ActionOpen, Served: cancel(down), Want: g.shows(listed, b).with(func(w *Want) { w.Intents, w.Held = outcome(IntentKeep), true })},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), g.recB.served()), Want: cancelled},
+		}})
+	refused := afterCancel
+	refused.SeenPin = g.recB.pin(0, -1) // the record pin the first open saved
+	g.add(Scenario{Name: "evidence/published-when-the-feed-is-refused", Spec: "§10 A's evidence append fails; the cancelled write then reaches the feed: A refuses it and publishes the evidence, and B refuses it from the record",
+		Stored: held, Second: g.peer(plain), Steps: []Step{
+			{Action: ActionOpen, Served: cancel(down), Want: g.shows(listed, b).with(func(w *Want) { w.Intents, w.Held = outcome(IntentKeep), true })},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), g.recB.served()), Want: refusal(CancelledSaved, &b).with(func(w *Want) { w.Stored, w.Appends = &refused, 1 })},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full), Want: refusal(CancelledSaved, &b)},
+		}})
+	// A and B open at once: B's entry, which A's append loses to, holds A's slot and B's
+	// evidence against the write A's feed holds. A refuses the feed rather than show it.
+	raced := g.recB.clone()
+	against, err := raced.rec.Append(g.edID, uuid.NewString(), []vaultclient.SeenSlot{g.slot(p, 0, "")}, vaultclient.CancelledEvidence(g.vaultID(), list.Writes[0]), 0)
+	if err != nil {
+		return err
+	}
+	race := g.recB.served()
+	race.Put, race.Concurrent = []string{PutConflict}, against
+	g.add(Scenario{Name: "evidence/412-another-device-cancelled-it", Spec: "§10 a 412 re-read holds this device's slot and another device's evidence against the feed: the feed is refused",
+		Stored: plain, Steps: g.open(withSeen(g.honest(g.full), race), refusal(CancelledSaved, &p))})
+	full := make([]vaultclient.SeenEvidence, vaultclient.MaxSeenVaultEvidence)
+	for i := range full {
+		full[i] = vaultclient.SeenEvidence{Vault: g.vaultID(), Kind: vaultclient.EvidenceRecord, Digest: digest("cancelled")}
+	}
+	capped, err := g.newRecordWith([]vaultclient.SeenSlot{g.slot(b, 0, "")}, full, false)
+	if err != nil {
+		return err
+	}
+	g.add(Scenario{Name: "evidence/257th-item-keeps-the-vault-held", Spec: "§4.4 a cancellation past the record's 256 items per vault is not recorded there; the intent stays and writes are held",
+		Stored: held, Steps: g.open(cancel(capped.served()),
+			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = TooManyCancelled, outcome(IntentKeep), true }))})
+	unslotted, err := g.newRecordWith(nil, full, false)
+	if err != nil {
+		return err
+	}
+	g.add(Scenario{Name: "evidence/257th-item-records-the-head-alone", Spec: "§4.4 the same when the record does not yet hold the head: it records the head without the evidence, and writes are held",
+		Stored: held, Steps: g.open(cancel(unslotted.served()),
+			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = TooManyCancelled, outcome(IntentKeep), true, 1 }))})
+
+	// An intermediate entry drops an evidence item and a later one restores it.
+	items := []vaultclient.SeenEvidence{{Vault: g.vaultID(), Kind: vaultclient.EvidenceHead, Digest: digest("head")}}
+	drop, err := g.newRecordWith([]vaultclient.SeenSlot{g.slot(p, 0, "")}, items, false)
+	if err != nil {
+		return err
+	}
+	pin := drop.pin(0, 0)
+	for _, keep := range [][]vaultclient.SeenEvidence{nil, items} {
+		e := drop.entryAfter([]vaultclient.SeenSlot{g.slot(p, 0, "")})
+		e.Evidence = keep
+		if err := drop.forge(e, 0); err != nil {
+			return err
+		}
+	}
+	g.add(Scenario{Name: "record/intermediate-entry-drops-evidence", Spec: "§10 an intermediate entry drops an evidence item and a later one restores it",
+		Steps: g.open(withSeen(g.honest(g.full), drop.served()), refusal(SeenRefused, &p))})
+	g.add(Scenario{Name: "record/evidence-drop-after-the-pin", Spec: "§10 a device pinned before the evidence drop refuses",
+		Stored: State{MembershipPin: &g.membership, FeedPin: &p, SeenPin: pin},
+		Steps:  g.open(withSeen(g.honest(g.full), drop.served()), refusal(SeenRefused, &p))})
 	return nil
 }
 
