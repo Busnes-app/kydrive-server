@@ -230,7 +230,15 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 	})
 	switch {
 	case errors.Is(err, drive.ErrSignInEnded):
-		log.Printf("seen-heads refresh not completed; the sign-in must sign in again: %v", err)
+		// Only the reason: the cause can quote KyIdentity's answer or a database error.
+		reason := drive.ErrSignInEnded
+		for _, e := range []error{drive.ErrRefreshClaimed, drive.ErrRefreshNotStored, drive.ErrRefreshUnknown} {
+			if errors.Is(err, e) {
+				reason = e
+				break
+			}
+		}
+		log.Printf("seen-heads refresh not completed: %v", reason)
 		return sso.Tokens{}, errSeenReauth
 	case err != nil:
 		return sso.Tokens{}, err
