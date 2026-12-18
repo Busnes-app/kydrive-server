@@ -7,15 +7,20 @@ Interface and behaviour changes, newest first.
 - **One seen-heads token refresh per sign-in across replicas** (pairs with KyIdentity #472,
   which turns on refresh tokens for hosted `kydrive` with no reuse grace window): the relay's
   refresh runs under `drive.Store.RefreshLoginTokens`, a per-sign-in lock in the shared database
-  (PostgreSQL `pg_advisory_xact_lock` under `lock_timeout`; SQLite an in-process lock), rereads
-  the tokens under it and uses a pair another replica stored. A request waits at most 15 s for
-  the lock (then 503 `Retry-After: 1`) and KyIdentity at most 10 s. KyIdentity's `invalid_grant`
-  marks the sign-in (`sessions.identity_tokens = 'reauth'`); the token route and relay then
-  answer 403 `{"code":"sign_in_again"}` and never refresh it again, and the web client holds the
-  vault and shows Sign in again instead of an error. A refreshed pair the store refuses is
-  retried under the lock, then fails closed: the row is marked `reauth` and the request gets
-  `sign_in_again`; the pair is never kept in memory (the unstored-pair map is gone). Before, two
-  replicas could refresh one sign-in at once, and KyIdentity revoked the family.
+  (PostgreSQL a session-level `pg_advisory_lock` under `lock_timeout`; SQLite an in-process
+  lock), rereads the tokens under it and uses a pair another replica stored. A request waits at
+  most 15 s for the lock (then 503 `Retry-After: 1`) and KyIdentity at most 10 s. Before the
+  refresh token is presented, a claim is committed on the row (migration 22,
+  `sessions.identity_refresh_state = 'in_flight'` with an attempt number and time); a refused
+  claim refreshes nothing (503). The result and the cleared claim are stored in one write,
+  retried under the lock. A claim never completed (the store refused the result, or the replica
+  crashed or lost its connection) ends the sign-in on every replica, with no timeout.
+  KyIdentity's `invalid_grant`, or a failure that may have spent the token, marks the sign-in
+  (`sessions.identity_tokens = 'reauth'`). Either way the token route and relay answer 403
+  `{"code":"sign_in_again"}` and never present that token again, and the web client holds the
+  vault and shows Sign in again instead of an error; a new sign-in works as usual. Nothing about
+  a sign-in is kept in memory. Before, two replicas could refresh one sign-in at once, and
+  KyIdentity revoked the family.
 
 - **Vault record caps at the owner's option C; a full record holds the vault** (rollback
   protection spec §4.2, §4.4; docs/VAULT-INTEGRATION.md "Record caps"): `MaxSeenVaults` goes from

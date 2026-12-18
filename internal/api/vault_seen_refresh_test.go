@@ -2,10 +2,13 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -235,11 +238,11 @@ func TestSeenHeadsRefreshLockTimeout(t *testing.T) {
 	t.Cleanup(func() { _ = holder.Close() })
 	held, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		done <- holder.Drive().RefreshLoginTokens(context.Background(), session, time.Second, func(_ context.Context, sealed string) (string, error) {
+		done <- holder.Drive().RefreshLoginTokens(context.Background(), session, time.Second, func(string) (bool, error) {
 			close(held)
 			<-release
-			return sealed, nil
-		})
+			return false, nil
+		}, nil)
 	}()
 	<-held
 	start := time.Now()
@@ -265,61 +268,73 @@ func TestSeenHeadsRefreshLockTimeout(t *testing.T) {
 	}
 }
 
-// refuseTokenWrites makes the database refuse updates of sessions.identity_tokens: the first n
-// (n > 0), every one but the re-authentication mark (n == 0), or every one (n < 0). It undoes
-// itself at the test's end.
-func refuseTokenWrites(t *testing.T, cfg config.DatabaseConfig, n int) {
+// refuseSessionWrites makes the database refuse updates of sessions that set column, while
+// reads go on: the first n (n > 0), or every one (n < 0). It undoes itself at the test's end, and
+// liftRefusal undoes it earlier. Refusing identity_refresh_state refuses a refresh's claim (and
+// its completion); refusing identity_tokens lets the claim through and refuses the completion.
+func refuseSessionWrites(t *testing.T, cfg config.DatabaseConfig, column string, n int) {
 	t.Helper()
 	db := testdb.Open(t, cfg)
-	var setup, cleanup []string
+	var setup []string
 	if testdb.Postgres() {
 		cond := "true"
-		switch {
-		case n > 0:
+		if n > 0 {
 			setup = append(setup, `CREATE SEQUENCE seen_fail_seq`) // nextval survives the rollback
 			cond = fmt.Sprintf("nextval('seen_fail_seq') <= %d", n)
-			cleanup = append(cleanup, `DROP SEQUENCE seen_fail_seq`)
-		case n == 0:
-			cond = "NEW.identity_tokens <> 'reauth'"
 		}
 		setup = append(setup, `CREATE FUNCTION seen_fail() RETURNS trigger AS $$ BEGIN IF `+cond+` THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`,
-			`CREATE TRIGGER seen_fail BEFORE UPDATE OF identity_tokens ON sessions FOR EACH ROW EXECUTE FUNCTION seen_fail()`)
-		cleanup = append([]string{`DROP TRIGGER seen_fail ON sessions`, `DROP FUNCTION seen_fail()`}, cleanup...)
+			`CREATE TRIGGER seen_fail BEFORE UPDATE OF `+column+` ON sessions FOR EACH ROW EXECUTE FUNCTION seen_fail()`)
 	} else {
 		body := `SELECT RAISE(FAIL, 'refused');`
 		when := ""
-		switch {
-		case n > 0:
+		if n > 0 {
 			// RAISE(FAIL) keeps what the statement already changed, so the count goes down.
 			setup = append(setup, `CREATE TABLE seen_fail_left (n INTEGER)`, fmt.Sprintf(`INSERT INTO seen_fail_left VALUES (%d)`, n))
 			when = ` WHEN (SELECT n FROM seen_fail_left) > 0`
 			body = `UPDATE seen_fail_left SET n = n - 1; ` + body
-			cleanup = append(cleanup, `DROP TABLE seen_fail_left`)
-		case n == 0:
-			when = ` WHEN NEW.identity_tokens <> 'reauth'`
 		}
-		setup = append(setup, `CREATE TRIGGER seen_fail BEFORE UPDATE OF identity_tokens ON sessions`+when+` BEGIN `+body+` END`)
-		cleanup = append([]string{`DROP TRIGGER seen_fail`}, cleanup...)
+		setup = append(setup, `CREATE TRIGGER seen_fail BEFORE UPDATE OF `+column+` ON sessions`+when+` BEGIN `+body+` END`)
 	}
 	for _, q := range setup {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	t.Cleanup(func() {
-		for _, q := range cleanup {
-			_, _ = db.Exec(q)
+	t.Cleanup(func() { lift(t, db) })
+}
+
+// liftRefusal makes the database writable again (refuseSessionWrites).
+func liftRefusal(t *testing.T, cfg config.DatabaseConfig) { lift(t, testdb.Open(t, cfg)) }
+
+func lift(t *testing.T, db *sql.DB) {
+	for _, q := range map[bool][]string{
+		true:  {`DROP TRIGGER IF EXISTS seen_fail ON sessions`, `DROP FUNCTION IF EXISTS seen_fail()`, `DROP SEQUENCE IF EXISTS seen_fail_seq`},
+		false: {`DROP TRIGGER IF EXISTS seen_fail`, `DROP TABLE IF EXISTS seen_fail_left`},
+	}[testdb.Postgres()] {
+		if _, err := db.Exec(q); err != nil {
+			t.Errorf("%s: %v", q, err)
 		}
-	})
+	}
+}
+
+// loginRow is a sign-in's sessions row as a refresh leaves it.
+type loginRow struct {
+	tokens, state string
+	attempt       int64
+}
+
+func (x *seenRelay) loginRow(session string) loginRow {
+	x.t.Helper()
+	var r loginRow
+	if err := testdb.Open(x.t, x.cfg.Database).QueryRow(`SELECT identity_tokens, identity_refresh_state, identity_refresh_attempt FROM sessions WHERE token_hash=?`, session).Scan(&r.tokens, &r.state, &r.attempt); err != nil {
+		x.t.Fatal(err)
+	}
+	return r
 }
 
 func (x *seenRelay) storedTokens() string {
 	x.t.Helper()
-	var v string
-	if err := testdb.Open(x.t, x.cfg.Database).QueryRow(`SELECT identity_tokens FROM sessions WHERE identity_tokens<>''`).Scan(&v); err != nil {
-		x.t.Fatal(err)
-	}
-	return v
+	return x.loginRow(x.sessionHash()).tokens
 }
 
 func isSignInAgain(code int, body string) bool {
@@ -327,21 +342,66 @@ func isSignInAgain(code int, body string) bool {
 	return code == http.StatusForbidden && json.Unmarshal([]byte(body), &v) == nil && v.Code == "sign_in_again"
 }
 
+// refusesEverywhere checks that the token route on each server, and the relay, answer
+// sign_in_again and that nothing reached KyIdentity's seen-heads routes.
+func (x *seenRelay) refusesEverywhere(servers ...*api.Server) {
+	x.t.Helper()
+	for i, srv := range servers {
+		if w := serve(srv, x.tokenRequest()); !isSignInAgain(w.Code, w.Body.String()) || strings.Contains(w.Body.String(), "token_sha256") {
+			x.t.Fatalf("token on server %d: %d %s", i, w.Code, w.Body)
+		}
+		headers := []string{"Origin", x.app, "KyIdentity-Device-Key", "key", "KyIdentity-Date", "1", "KyIdentity-Nonce", "nonce", "KyIdentity-Signature", "sig"}
+		if w := serve(srv, x.d.request("GET", "/api/vault-seen-heads?log=0&after=0", nil, headers...)); !isSignInAgain(w.Code, w.Body.String()) {
+			x.t.Fatalf("relay on server %d: %d %s", i, w.Code, w.Body)
+		}
+	}
+	if hits := x.taken(); len(hits) != 0 {
+		x.t.Fatalf("an ended sign-in reached KyIdentity: %v", hits)
+	}
+}
+
+// newSignInWorks signs the user in again (a new sessions row, its own refresh family), links a
+// vault browser from it, and checks that its stale token refreshes once and is answered.
+func (x *seenRelay) newSignInWorks(servers ...*api.Server) {
+	x.t.Helper()
+	x.f.tokens = []map[string]any{{"access_token": "access-new", "refresh_token": "refresh-new", "expires_in": 30}}
+	cookie := sessionCookie(ssoLogin(x.t, x.srv, x.f, "seen-user", "sid-seen-again"))
+	if cookie == nil {
+		x.t.Fatal("the new SSO login issued no session")
+	}
+	stepUpSession(x.t, x.st, cookie, "approve")
+	d := linkBrowserStepped(x.t, x.srv, cookie, x.app)
+	p := newRotatingRefresh("refresh-new")
+	x.f.refresh = p.serve
+	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
+	for i, srv := range servers {
+		w := serve(srv, d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app))
+		if got := fmt.Sprintf("%d %s", w.Code, strings.TrimSpace(w.Body.String())); got != want {
+			x.t.Fatalf("new sign-in on server %d: %s", i, got)
+		}
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		x.t.Fatalf("new sign-in: %d refreshes (revoked %v), want 1", calls, revoked)
+	}
+	x.refusesEverywhere(servers...) // the old sign-in stays ended
+}
+
 // TestSeenHeadsRefreshStoreIsRetried: the store refuses a refreshed pair twice. The refresh tries
-// again under the same lock, stores it, and every replica then uses it; KyIdentity sees one
-// refresh and never a spent token.
+// again under the same lock, stores it with the claim cleared, and every replica then uses it;
+// KyIdentity sees one refresh and never a spent token.
 func TestSeenHeadsRefreshStoreIsRetried(t *testing.T) {
 	x := newSeenRelay(t, staleLogin)
 	p := newRotatingRefresh("refresh-1")
 	x.f.refresh = p.serve
-	before := x.storedTokens()
-	refuseTokenWrites(t, x.cfg.Database, 2)
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	refuseSessionWrites(t, x.cfg.Database, "identity_tokens", 2)
 	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
 	if got := x.tokens([]*api.Server{x.srv}, 1); got[0] != want {
 		t.Fatalf("token: %s", got[0])
 	}
-	if after := x.storedTokens(); after == before || after == "reauth" {
-		t.Fatalf("the refreshed pair was not stored: %q", after)
+	if after := x.loginRow(session); after.tokens == before.tokens || after.tokens == "reauth" || after.state != "idle" || after.attempt != before.attempt+1 {
+		t.Fatalf("the refreshed pair was not stored: %+v", after)
 	}
 	if got := x.tokens([]*api.Server{x.srv, x.replica()}, 4); got[0] != want || got[1] != want || got[2] != want || got[3] != want {
 		t.Fatalf("after the retried store: %v", got)
@@ -351,67 +411,156 @@ func TestSeenHeadsRefreshStoreIsRetried(t *testing.T) {
 	}
 }
 
-// TestSeenHeadsRefreshStoreLostFailsClosed: the store refuses a refreshed pair on every attempt.
-// The request gets sign_in_again, never the unstored pair, and the sign-in is marked in the
-// row under the lock, so every replica refuses it without presenting the spent refresh token.
-// A crash between KyIdentity's answer and the store cannot be simulated in-process: then the row
-// keeps the spent pair, the next refresh presents it, KyIdentity revokes the family and answers
-// invalid_grant, and the sign-in is marked the same way (TestSeenHeadsRefreshRevokedFamily). The
-// mark is durable: a replica started afterwards refuses too.
+// TestSeenHeadsRefreshClaimRefused: a database that serves reads but refuses writes refuses the
+// claim, so no replica calls KyIdentity: each answers 503 with Retry-After, and the row is
+// unchanged. Once the database takes writes again, the same refresh token refreshes once,
+// because it was never presented.
+func TestSeenHeadsRefreshClaimRefused(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	x.f.refresh = p.serve
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	refuseSessionWrites(t, x.cfg.Database, "identity_refresh_state", -1)
+	servers := []*api.Server{x.srv, x.replica()}
+	for i := range 4 {
+		w := serve(servers[i%2], x.tokenRequest())
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("token %d with the claim refused: %d %s", i, w.Code, w.Body)
+		}
+	}
+	if calls, _ := p.count(); calls != 0 || len(p.arrived) != 0 {
+		t.Fatalf("KyIdentity was called %d times without a claim", calls)
+	}
+	if after := x.loginRow(session); after != before {
+		t.Fatalf("row changed: %+v, was %+v", after, before)
+	}
+	liftRefusal(t, x.cfg.Database)
+	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
+	if got := x.tokens(servers, 2); got[0] != want || got[1] != want {
+		t.Fatalf("once writable: %v", got)
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+	}
+}
+
+// TestSeenHeadsRefreshStoreLostFailsClosed: the claim commits, KyIdentity rotates the pair, and
+// then the database refuses the completion on every attempt (it still serves reads). The
+// refreshing replica answers sign_in_again, never the unstored pair. The row keeps the spent pair
+// under the uncompleted claim, so the other replica (its own store handle) refuses too without
+// presenting the spent token, and so does a replica started after the database recovers. A new
+// sign-in then works as usual.
 func TestSeenHeadsRefreshStoreLostFailsClosed(t *testing.T) {
 	x := newSeenRelay(t, staleLogin)
 	p := newRotatingRefresh("refresh-1")
 	x.f.refresh = p.serve
-	refuseTokenWrites(t, x.cfg.Database, 0)
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	refuseSessionWrites(t, x.cfg.Database, "identity_tokens", -1)
 	other := x.replica()
-	for i, srv := range []*api.Server{x.srv, other, x.srv} {
-		if w := serve(srv, x.tokenRequest()); !isSignInAgain(w.Code, w.Body.String()) || strings.Contains(w.Body.String(), "token_sha256") {
-			t.Fatalf("token %d: %d %s", i, w.Code, w.Body)
-		}
-	}
-	if code, body := x.send(x.d, "GET", "/api/vault-seen-heads?log=0&after=0", nil); !isSignInAgain(code, body) || len(x.taken()) != 0 {
-		t.Fatalf("relay with a lost refresh: %d %s", code, body)
-	}
-	if got := x.storedTokens(); got != "reauth" {
-		t.Fatalf("sign-in marked %q", got)
-	}
-	// A restart: a new replica on a new store handle, the database writable again.
-	if _, err := testdb.Open(t, x.cfg.Database).Exec(map[bool]string{true: `DROP TRIGGER seen_fail ON sessions`, false: `DROP TRIGGER seen_fail`}[testdb.Postgres()]); err != nil {
-		t.Fatal(err)
-	}
-	restarted := x.replica()
-	if w := serve(restarted, x.tokenRequest()); !isSignInAgain(w.Code, w.Body.String()) {
-		t.Fatalf("after a restart: %d %s", w.Code, w.Body)
+	if w := serve(x.srv, x.tokenRequest()); !isSignInAgain(w.Code, w.Body.String()) {
+		t.Fatalf("refreshing replica: %d %s", w.Code, w.Body)
 	}
 	if calls, revoked := p.count(); calls != 1 || revoked {
-		t.Fatalf("%d refreshes (revoked %v): want 1, and no spent token presented", calls, revoked)
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
 	}
+	if got := x.loginRow(session); got.tokens != before.tokens || got.state != "in_flight" || got.attempt != before.attempt+1 {
+		t.Fatalf("row after the lost completion: %+v", got)
+	}
+	x.refusesEverywhere(other, x.srv)
+	liftRefusal(t, x.cfg.Database)
+	restarted := x.replica()
+	x.refusesEverywhere(restarted, other)
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v): a spent refresh token was presented", calls, revoked)
+	}
+	x.newSignInWorks(restarted, other)
 }
 
-// TestSeenHeadsRefreshStoreAndMarkRefused: the database refuses every write of the row, the
-// mark included. The replica that refreshed refuses the sign-in from then on and never uses the
-// unstored pair. (Other replicas are not covered: a database that refuses these writes is down,
-// and once it is back a replica that reads the spent pair gets invalid_grant, which also ends in
-// sign_in_again; RefreshLoginTokens documents this.)
-func TestSeenHeadsRefreshStoreAndMarkRefused(t *testing.T) {
+// TestSeenHeadsRefreshCrashAfterClaim: a replica claims the refresh, KyIdentity rotates the pair,
+// and the replica dies before storing it (its goroutine exits, its store closes, its lock goes).
+// A restarted replica, and any other, refuses the sign-in without presenting the spent token. A
+// new sign-in then works as usual.
+func TestSeenHeadsRefreshCrashAfterClaim(t *testing.T) {
 	x := newSeenRelay(t, staleLogin)
 	p := newRotatingRefresh("refresh-1")
 	x.f.refresh = p.serve
-	before := x.storedTokens()
-	refuseTokenWrites(t, x.cfg.Database, -1)
-	for i := range 2 {
-		if w := serve(x.srv, x.tokenRequest()); !isSignInAgain(w.Code, w.Body.String()) {
-			t.Fatalf("token %d: %d %s", i, w.Code, w.Body)
-		}
+	session := x.sessionHash()
+	crashed, err := store.Open(context.Background(), x.cfg.Database, x.cfg.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code, body := x.send(x.d, "GET", "/api/vault-seen-heads?log=0&after=0", nil); !isSignInAgain(code, body) || len(x.taken()) != 0 {
-		t.Fatalf("relay: %d %s", code, body)
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		_ = crashed.Drive().RefreshLoginTokens(context.Background(), session, time.Second, func(string) (bool, error) { return true, nil },
+			func(context.Context, string) (string, error) {
+				p.mu.Lock()
+				p.calls, p.live = p.calls+1, "refresh-2" // KyIdentity spent refresh-1
+				p.mu.Unlock()
+				runtime.Goexit() // the crash: nothing after the call runs
+				return "", nil
+			})
+	}()
+	<-gone
+	_ = crashed.Close()
+	if got := x.loginRow(session); got.state != "in_flight" {
+		t.Fatalf("row after the crash: %+v", got)
 	}
-	if got := x.storedTokens(); got != before {
-		t.Fatal("the row changed although every write was refused")
+	restarted := x.replica()
+	x.refusesEverywhere(restarted, x.srv)
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v): a spent refresh token was presented", calls, revoked)
 	}
-	if calls, _ := p.count(); calls != 1 {
-		t.Fatalf("%d refreshes, want 1", calls)
+	x.newSignInWorks(restarted, x.srv)
+}
+
+// TestSeenHeadsRefreshOutcomeUnknown: KyIdentity answers a refresh with a server error, so the
+// refresh token may be spent. The sign-in is marked reauth, and no replica presents it again.
+func TestSeenHeadsRefreshOutcomeUnknown(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	x.f.refresh = func(w http.ResponseWriter, r *http.Request) {
+		p.serve(httptest.NewRecorder(), r) // KyIdentity rotated, then its answer was lost
+		w.WriteHeader(http.StatusBadGateway)
+	}
+	session := x.sessionHash()
+	x.refusesEverywhere(x.srv, x.replica())
+	if got := x.loginRow(session); got.tokens != "reauth" || got.state != "idle" {
+		t.Fatalf("row: %+v", got)
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+	}
+}
+
+// TestSeenHeadsRefreshNotPresented: KyIdentity refuses a refresh with an OAuth error other than
+// invalid_grant, issuing nothing. The claim is released with the pair kept, the request gets 502,
+// and the next refresh presents the same, unspent token.
+func TestSeenHeadsRefreshNotPresented(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_request"}`)
+	}
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusBadGateway {
+		t.Fatalf("refused refresh: %d %s", w.Code, w.Body)
+	}
+	if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
+		t.Fatalf("row after a refused refresh: %+v", got)
+	}
+	x.f.refresh = p.serve
+	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
+	if got := x.tokens([]*api.Server{x.replica()}, 1); got[0] != want {
+		t.Fatalf("next refresh: %s", got[0])
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
 	}
 }
 

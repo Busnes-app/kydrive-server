@@ -152,16 +152,21 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   there and uses a pair another request or replica already stored instead of refreshing. The
   call is detached from the request (counted in `detached`, so shutdown waits) and bounded:
   `seenRefreshWait` (15 s) for the lock, then 503 `Retry-After: 1` with nothing refreshed;
-  `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. Tokens
-  are used only once stored: a refreshed pair is never kept in memory, since every other replica
-  would still read the spent pair from the row. When the store cannot keep it (retried under the
-  lock, then the row marked `reauth`; `drive.ErrRefreshNotStored`), the request gets 403
-  `sign_in_again`, and if even the mark failed (`drive.ErrRefreshUnmarked`) this replica refuses
-  the sign-in from memory (`Server.seen.reauth`). KyIdentity's `invalid_grant` (`sso.RefreshRevoked`) writes
-  `drive.LoginTokensReauth` to the row (or, if that write fails, `Server.seen.reauth`), and from
-  then on the token route and the relay answer 403 `{"code":"sign_in_again"}` without contacting
-  KyIdentity; nothing refreshes that sign-in again (`TestSeenHeadsRefresh*`, two replicas on two
-  store handles; PostgreSQL in CI). Only the exact URI,
+  `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. The
+  store commits a claim on the row before KyIdentity sees the refresh token
+  (`drive.Store.RefreshLoginTokens`); a claim it refuses refreshes nothing and answers 503
+  `Retry-After: 1`. Tokens are used only once stored, and nothing about a sign-in is kept in
+  memory: the row is what every replica reads. A row read with a claim goes through the lock
+  (`seenTokens`, the relay too): a claim never completed (a crash, a lost connection, a result
+  the store refused after retries; `drive.ErrSignInEnded`) answers 403 `sign_in_again` on every
+  replica and never presents the token again. KyIdentity's `invalid_grant`
+  (`sso.RefreshRevoked`), or a failure that leaves its side unknown (anything
+  `sso.RefreshNotPresented` does not prove unspent: a timeout after sending, a 5xx, an
+  unreadable answer), writes `drive.LoginTokensReauth`; a 4xx OAuth error or a failed dial
+  releases the claim, keeps the pair and answers 502. From then on the token route and the relay
+  answer 403 `{"code":"sign_in_again"}` without contacting KyIdentity; nothing refreshes that
+  sign-in again, and a new sign-in (a new row) works as usual (`TestSeenHeadsRefresh*`, two
+  replicas on two store handles; PostgreSQL in CI). Only the exact URI,
   the four `KyIdentity-*` headers (once each), `If-Match` on an append and the body (at most
   `seenRequestLimit`, also the ServeHTTP cap for these PUTs) cross; answers are capped at
   `seenResponseLimit`; nothing about a body, account or address is logged

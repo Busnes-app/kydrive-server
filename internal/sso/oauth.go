@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/fips140"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -167,7 +168,7 @@ func (f *oauthFlow) exchange(ctx context.Context, code, verifier, redirectURI, e
 func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error) {
 	config, _, err := f.config(ctx, "")
 	if err != nil {
-		return Tokens{}, err
+		return Tokens{}, errors.Join(errRefreshNotSent, err)
 	}
 	// A refresh token is presented once. When the provider advertises both client
 	// authentication methods (KyIdentity does), oauth2 detects the style by sending a refused
@@ -190,6 +191,36 @@ func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error)
 func RefreshRevoked(err error) bool {
 	var re *oauth2.RetrieveError
 	return errors.As(err, &re) && re.ErrorCode == "invalid_grant"
+}
+
+// errRefreshNotSent: the refresh failed before its token request was sent.
+var errRefreshNotSent = errors.New("refresh token request not sent")
+
+// RefreshNotPresented reports whether a refresh's err proves the provider did not spend the
+// refresh token, so presenting it again is safe: the token request was never sent (discovery
+// failed, or no connection to the token endpoint could be made), or the provider answered it
+// with an OAuth error other than invalid_grant (RFC 6749 §5.2, a 4xx: it refused the request
+// and issued nothing), or with 429. Anything else (a timeout or a dropped connection after the
+// request was sent, a 5xx, an unreadable answer) leaves the outcome unknown: the provider may
+// have rotated the token, and the caller must not present it again.
+func RefreshNotPresented(err error) bool {
+	if err == nil || RefreshRevoked(err) {
+		return false
+	}
+	if errors.Is(err, errRefreshNotSent) {
+		return true
+	}
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		code := 0
+		if re.Response != nil {
+			code = re.Response.StatusCode
+		}
+		return code == http.StatusTooManyRequests || code >= 400 && code < 500 && re.ErrorCode != ""
+	}
+	var op *net.OpError
+	var dns *net.DNSError
+	return errors.As(err, &dns) || errors.As(err, &op) && op.Op == "dial"
 }
 
 func contextClient(ctx context.Context) *http.Client {
