@@ -7,7 +7,37 @@ import { test, expect } from '@playwright/test';
 test.use({ baseURL: 'http://127.0.0.1:5394' });
 
 const PASSPHRASE = 'browser vault passphrase 42';
+// keyed is the browser state of the test that set up the key and the vault, for the tests after it.
+let keyed;
 const NOTICE = "Code not verified: you're trusting Ky's server for this page.";
+
+// withRecord serves the account's seen-heads record as KyDrive's relay would (the test server has
+// no KyIdentity): /api/vault/config names an identity origin, and one log, kept across this file's
+// browser contexts, answers reads and appends. It checks only If-Match; the device verifies every
+// entry it reads and signs every append.
+const seen = [];
+async function withRecord(context) {
+  const head = () => seen.length ? { log_index: 0, log: 'seen-0', sequence: seen.length, hash: `h${seen.length}` } : null;
+  await context.route('**/api/vault/config', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), identity_origin: 'https://identity.test' } });
+  });
+  await context.route('**/api/vault-seen-heads**', async route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.pathname.endsWith('/token')) return route.fulfill({ json: { token_sha256: 'ab'.repeat(32), sub: 'browser-sub' } });
+    if (url.pathname.includes('/pins/')) return route.fulfill({ json: {} });
+    if (req.method() === 'GET') {
+      if (url.searchParams.get('log') !== '0') return route.fulfill({ status: 404, json: { error: 'no log' } });
+      const after = Number(url.searchParams.get('after'));
+      return route.fulfill({ json: { log_index: 0, log: 'seen-0', entries: seen.filter(e => e.link.sequence > after), more: false, head: head(),
+        record_key: { fingerprint: seen.length ? 'fp' : '', generation: 1 }, reserve: ['evidence', 'hold'] } });
+    }
+    if (req.headers()['if-match'] !== (head()?.hash ?? '0'.repeat(64))) return route.fulfill({ status: 412, json: { error: 'moved' } });
+    const put = JSON.parse(req.postData());
+    seen.push({ link: put.link, sealed: put.sealed });
+    return route.fulfill({ json: { receipt: { log: 'seen-0', link: put.link, signature: 'r' }, head: head() } });
+  });
+}
 
 async function signIn(page) {
   const api = page.request;
@@ -25,6 +55,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   test.setTimeout(120000);
   const sent = [];
   page.on('request', r => sent.push({ method: r.method(), url: r.url(), headers: r.headers(), body: r.postDataBuffer() ?? Buffer.alloc(0) }));
+  await withRecord(page.context());
   await signIn(page);
   const marker = `PLAINTEXT-${randomBytes(8).toString('hex')}`;
   const content = Buffer.concat([Buffer.from(marker), randomBytes(300000), Buffer.from(marker)]);
@@ -48,6 +79,10 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(recovery.length).toBeGreaterThan(20);
   await expect(page.getByText(/nobody can open your personal files again/)).toBeVisible();
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
+  // The record holds nothing earlier for the new vault, so the first open asks first.
+  const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
+  await expect(reduced).toBeVisible({ timeout: 20000 });
+  await reduced.getByRole('button', { name: 'Open' }).click();
   await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
   await expect(page.getByText(recovery)).toHaveCount(0);
   const mine = (await (await page.request.get('/api/drive/workspaces')).json()).find(w => w.kind === 'personal');
@@ -138,4 +173,116 @@ test('set up a key, see the recovery key once, create My files vault, upload and
     const seen = [r.url, ...Object.values(r.headers), r.body.toString('latin1')].join('\n');
     for (const f of forms) expect(seen.includes(f), `${r.method} ${r.url} carries a secret`).toBe(false);
   }
+  keyed = await page.context().storageState({ indexedDB: true });
+});
+
+// Two tabs of one browser share the vault's storage and its Web Lock (rollback spec §4.4).
+async function unlockedTab(context) {
+  const tab = await context.newPage();
+  await tab.goto('/');
+  await tab.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await tab.getByRole('button', { name: 'Unlock' }).click();
+  await expect(tab.getByRole('button', { name: 'New', exact: true })).toBeVisible({ timeout: 20000 });
+  // Storage events reach a tab only for changes another tab made.
+  await tab.evaluate(() => { globalThis.otherTabChanges = []; addEventListener('storage', e => globalThis.otherTabChanges.push({ key: e.key, value: e.newValue })); });
+  return tab;
+}
+async function newFolder(tab, name) {
+  await tab.getByRole('button', { name: 'New', exact: true }).click();
+  await tab.getByRole('menuitem', { name: 'New folder' }).click();
+  const dialog = tab.getByRole('dialog', { name: 'New folder' });
+  await dialog.getByLabel('Folder name').fill(name);
+  await dialog.getByRole('button', { name: 'Create' }).click();
+}
+const ITEM = /\/api\/vaults\/[^/]+\/items\/[^/]+$/;
+const intents = tab => tab.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:')));
+
+test('two tabs write the same vault', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const events = [];
+  const tab1 = await unlockedTab(context), tab2 = await unlockedTab(context);
+  for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) {
+    tab.on('request', r => events.push(`${name} ${r.method()} ${new URL(r.url()).pathname}`));
+    tab.on('requestfinished', r => events.push(`${name} done ${r.method()} ${new URL(r.url()).pathname}`));
+  }
+  let release, sending;
+  const held = new Promise(r => { release = r; }), sent = new Promise(r => { sending = r; });
+  let key1, key2;
+  await tab1.route(ITEM, async route => { key1 = await intents(tab1); sending(); await held; await route.continue(); });
+  await tab2.route(ITEM, async route => { key2 = await intents(tab2); await route.continue(); });
+  const one = `one-${randomBytes(3).toString('hex')}`, two = `two-${randomBytes(3).toString('hex')}`;
+
+  // Both start a write; tab1 holds the lock while its write is in flight.
+  await newFolder(tab1, one);
+  await sent;
+  await newFolder(tab2, two);
+  await tab2.waitForTimeout(1500);
+  const items = () => events.filter(e => / POST /.test(e) && !e.includes(' done ') && ITEM.test(e.split(' ').at(-1)));
+  expect(items().map(e => e.split(' ')[0])).toEqual(['tab1']); // exactly one sent first
+  expect(key1).toHaveLength(1);
+
+  // tab2 sends only after tab1's write was reconciled and the lock was free.
+  release();
+  await expect(tab1.getByRole('button', { name: one, exact: true })).toBeVisible({ timeout: 20000 });
+  await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
+  expect(items().map(e => e.split(' ')[0])).toEqual(['tab1', 'tab2']);
+  const at = e => events.indexOf(e);
+  const tab1Done = events.findIndex(e => e.startsWith('tab1 done POST') && ITEM.test(e.split(' ').at(-1)));
+  const tab1Reconciled = events.findIndex((e, i) => i > tab1Done && e.startsWith('tab1 done GET') && e.endsWith('/feed'));
+  expect(tab1Reconciled).toBeGreaterThan(tab1Done);
+  expect(at(items()[1])).toBeGreaterThan(tab1Reconciled);
+  // tab2 stored its own intent under its own key; neither tab overwrote or removed the other's.
+  expect(key2).toHaveLength(1);
+  expect(key2[0]).not.toBe(key1[0]);
+  expect((await tab1.evaluate(() => globalThis.otherTabChanges)).map(c => c.key)).not.toContain(key1[0]);
+  expect((await tab2.evaluate(() => globalThis.otherTabChanges)).map(c => c.key)).not.toContain(key2[0]);
+  expect(await intents(tab2)).toEqual([]);
+  await context.close();
+});
+
+test('two tabs write the same vault: the first tab closes mid-write and the second reconciles its intent', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab1 = await unlockedTab(context), tab2 = await unlockedTab(context);
+  let sending;
+  const sent = new Promise(r => { sending = r; });
+  let drop;
+  const dropped = new Promise(r => { drop = r; });
+  // Never sent: aborted once tab1 is frozen (a request left pending is sent when the page closes).
+  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); });
+  const cancels = [], items = [];
+  for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) tab.on('request', r => {
+    const path = new URL(r.url()).pathname;
+    if (path.includes('/intents/')) cancels.push(`${name} ${path}`);
+    if (name === 'tab2' && ITEM.test(path)) items.push(path);
+  });
+  await newFolder(tab1, `lost-${randomBytes(3).toString('hex')}`);
+  await sent;
+  const [key1] = await intents(tab1);
+  const intent = JSON.parse(await tab1.evaluate(k => localStorage.getItem(k), key1));
+  const two = `after-${randomBytes(3).toString('hex')}`;
+  await newFolder(tab2, two);
+  await tab2.waitForTimeout(1000);
+  expect(items).toEqual([]); // waiting for tab1's lock
+  // tab1 closes mid-write, holding the lock and its intent; the browser frees the lock. It is
+  // frozen first, so its aborted request cannot run any more of its script.
+  const cdp = await context.newCDPSession(tab1);
+  await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+  drop();
+  await tab1.close();
+  await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
+  expect(cancels).toEqual([`tab2 ${new URL(`http://x/api/vaults/${intent.vault}/intents/${intent.intent_id}/cancel`).pathname}`]);
+  expect(items).toHaveLength(1);
+  expect(await intents(tab2)).toEqual([]);
+  // The cancelled write is kept for the vault's lifetime.
+  const cancelled = JSON.parse(await tab2.evaluate(k => localStorage.getItem(k), key1.replace('kydrive-vault-intent:', 'kydrive-vault-cancelled:').replace(/:[0-9a-f]{32}$/, '')));
+  expect(cancelled.writes).toContainEqual(expect.objectContaining({ head: intent.head }));
+  await context.close();
 });

@@ -775,6 +775,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.URL.Path == "/api/vault-relay/checkpoint") {
 			limit = vault.MaxDocumentBytes + 1
 		}
+		if r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/vault-seen-heads") {
+			limit = seenRequestLimit
+		}
 		if r.Method == "POST" && r.URL.Path == "/api/public/links/upload" {
 			limit = uploadLimit + 1
 		}

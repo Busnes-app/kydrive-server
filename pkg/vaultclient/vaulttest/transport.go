@@ -1,6 +1,7 @@
 package vaulttest
 
 import (
+	"encoding/base64"
 	"errors"
 	"maps"
 	"slices"
@@ -18,6 +19,24 @@ const (
 	PutPreconditionFailed = "precondition_failed"
 	// PutNoAnswer: no response came; the entry may or may not have been appended.
 	PutNoAnswer = ""
+	// PutFull is 409 seen_heads_full: KyIdentity's retained bytes, and with a reserve claim its
+	// tier too, are used up (its live-pin and device-row limits never refuse an append). Nothing
+	// was appended; retrying will not help until space is freed.
+	PutFull = "full"
+)
+
+// Reserve tiers a seen-heads PUT may claim (KyIdentity's cancellation reserve, SeenQuota). A
+// device claims one only after a 409 seen_heads_full to an append that records a cancellation,
+// and the record key signs the claim with the append.
+const (
+	// ReserveNone is an ordinary append.
+	ReserveNone = ""
+	// ReserveEvidence is an append that adds cancellation evidence, every slot unchanged, or
+	// holds the cancelling vault when the evidence passes a cap.
+	ReserveEvidence = "evidence"
+	// ReserveHold is an append that holds every vault of the account. A hold moves no head but
+	// the cancelling vault's, to the head the device verified in the same open.
+	ReserveHold = "hold"
 )
 
 // Transport is the client's request layer.
@@ -32,14 +51,18 @@ type Transport interface {
 	Cancel(intentID string) (answer string, ok bool, err error)
 	// SeenHeads is KyIdentity's GET, all pages: from the pin's entry in the pin's log, or from
 	// the start of the newest log, through the head. available is false when KyIdentity does
-	// not answer; an answer with no logs is an account without a record.
-	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, available bool, err error)
+	// not answer; an answer with no logs is an account without a record. reserve is whether the
+	// pages read name both cancellation reserve tiers (KyIdentity's "reserve" field).
+	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, available, reserve bool, err error)
 	// SeenCheckpoint is the seen-heads witness's fresh checkpoint of a log: known is false when
 	// it has no such log, available false when it does not answer.
 	SeenCheckpoint(log string) (cp vault.Checkpoint, known, available bool, err error)
-	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous):
-	// PutAccepted, PutPreconditionFailed or PutNoAnswer. KyIdentity forwards the receipt.
-	PutSeen(w vaultclient.SeenWrite) (answer string, err error)
+	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous), claiming
+	// reserve (ReserveNone, ReserveEvidence or ReserveHold): PutAccepted, PutPreconditionFailed,
+	// PutFull or PutNoAnswer. A KyIdentity without the reserve refuses a claim (400), which is
+	// PutNoAnswer; a device never opens against one (ReserveMissing). KyIdentity forwards the
+	// receipt.
+	PutSeen(w vaultclient.SeenWrite, reserve string) (answer string, err error)
 	// Notice is the restore notice KyDrive serves, or nil.
 	Notice() (*vault.RestoreNotice, error)
 }
@@ -50,8 +73,10 @@ type ServedTransport struct {
 	Served Served
 	// Cancels lists the intent IDs a device asked to cancel.
 	Cancels []string
-	// Appended counts the device's entries KyIdentity appended.
+	// Appended counts the device's entries KyIdentity appended, and Reserved the reserve tier
+	// each of them claimed, in order (ReserveNone for an ordinary append).
 	Appended int
+	Reserved []string
 
 	logs       []vaultclient.SeenLogLinks
 	ids        []string
@@ -116,12 +141,13 @@ func (s *ServedTransport) Cancel(id string) (string, bool, error) {
 
 func (s *ServedTransport) Notice() (*vault.RestoreNotice, error) { return s.Served.Notice, nil }
 
-func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, error) {
+func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, bool, error) {
 	if s.Served.Seen == nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
+	reserve := !s.Served.Seen.NoReserve
 	if len(s.logs) == 0 {
-		return nil, true, nil
+		return nil, true, reserve, nil
 	}
 	from, after := s.logs[len(s.logs)-1].Index, int64(1)
 	if pin != nil {
@@ -140,7 +166,7 @@ func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.See
 		}
 		out = append(out, vaultclient.SeenLogLinks{Index: l.Index, Links: links})
 	}
-	return out, true, nil
+	return out, true, reserve, nil
 }
 
 func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
@@ -180,10 +206,18 @@ func (s *ServedTransport) apply(w vaultclient.SeenWrite) bool {
 	return true
 }
 
-func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
+func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, reserve string) (string, error) {
 	seen := s.Served.Seen
 	if seen == nil {
 		return PutNoAnswer, nil
+	}
+	switch reserve {
+	case ReserveNone, ReserveEvidence, ReserveHold:
+	default:
+		return "", errors.New("vaulttest: unknown reserve tier " + reserve)
+	}
+	if reserve != ReserveNone && seen.NoReserve {
+		return PutNoAnswer, nil // KyIdentity without the reserve: 400 invalid_request, nothing appended
 	}
 	outcome := PutOK
 	if s.put < len(seen.Put) {
@@ -193,25 +227,84 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 	switch outcome {
 	case PutDown:
 		return PutNoAnswer, nil
+	case PutQuotaFull:
+		return PutFull, nil
 	case PutConflict:
 		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra]) {
 			return "", errors.New("vaulttest: the scenario's concurrent entry does not chain")
 		}
 		s.extra++
 	}
+	if s.overQuota(w, reserve) {
+		return PutFull, nil
+	}
 	if !s.apply(w) {
 		return PutPreconditionFailed, nil
 	}
 	s.Appended++
+	s.Reserved = append(s.Reserved, reserve)
 	if outcome == PutLost {
 		return PutNoAnswer, nil
 	}
 	return PutAccepted, nil
 }
 
+// stored is an entry as KyIdentity counts it: its sealed base64 text and its receipt's.
+func stored(l vaultclient.SeenLink) int64 {
+	return int64(base64.StdEncoding.EncodedLen(len(l.Sealed)) + base64.StdEncoding.EncodedLen(hybridsig.SignatureBytes))
+}
+
+// Retained is the bytes KyIdentity keeps for the account: the logs it serves and the earlier logs
+// a live pin keeps (SeenQuota.Pinned).
+func (s *ServedTransport) Retained() int64 {
+	var n int64
+	if q := s.Served.Seen.Quota; q != nil {
+		n = q.Pinned
+	}
+	for _, l := range s.logs {
+		for _, link := range l.Links {
+			n += stored(link)
+		}
+	}
+	return n
+}
+
+// overQuota reports whether appending w, claiming reserve, would take the retained bytes past
+// the quota and the reserve the claim may use. The served logs are what compaction leaves (the
+// device under test pins the newest), so an append releases nothing but what Pinned already
+// excludes.
+func (s *ServedTransport) overQuota(w vaultclient.SeenWrite, reserve string) bool {
+	q := s.Served.Seen.Quota
+	if q == nil {
+		return false
+	}
+	limit := q.Bytes
+	switch reserve {
+	case ReserveEvidence:
+		limit += q.Reserve
+	case ReserveHold:
+		limit += q.Reserve + q.HoldReserve
+	}
+	return s.Retained()+stored(w.Link) > limit
+}
+
 // Recorded is the feed head the record's head entry holds for the vault, or nil, read as
 // KyIdentity holds it, with the account's keys.
 func (s *ServedTransport) Recorded(cfg Config) (*vault.Head, error) {
+	rec, err := s.HeadEntry(cfg)
+	if rec == nil || err != nil {
+		return nil, err
+	}
+	slot, ok := rec.Slot(cfg.Invite.Vault)
+	if !ok {
+		return nil, nil
+	}
+	return &slot.Feed, nil
+}
+
+// HeadEntry is KyIdentity's head entry, verified alone with the account's keys, or nil when
+// there is none or the keys do not verify it.
+func (s *ServedTransport) HeadEntry(cfg Config) (*vaultclient.SeenRecord, error) {
 	if len(s.logs) == 0 {
 		return nil, nil
 	}
@@ -234,9 +327,5 @@ func (s *ServedTransport) Recorded(cfg Config) (*vault.Head, error) {
 	if err != nil {
 		return nil, nil // a head the account's keys do not verify holds nothing for it
 	}
-	slot, ok := rec.Slot(cfg.Invite.Vault)
-	if !ok {
-		return nil, nil
-	}
-	return &slot.Feed, nil
+	return &rec, nil
 }

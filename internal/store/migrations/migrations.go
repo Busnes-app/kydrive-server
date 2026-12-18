@@ -419,6 +419,14 @@ CREATE INDEX idx_users_sso_subject ON users(sso_subject);`,
 CREATE INDEX IF NOT EXISTS idx_sso_subject_logouts_expires ON sso_subject_logouts(expires_at);
 CREATE INDEX IF NOT EXISTS idx_users_sso_subject ON users(sso_subject);`,
 	},
+	{
+		// identity_tokens is the KyIdentity access and refresh token of an SSO sign-in, sealed
+		// under the deployment key (internal/api seenTokens), for the seen-heads relay.
+		Version:  21,
+		Name:     "session_identity_tokens",
+		SQLite:   `ALTER TABLE sessions ADD COLUMN identity_tokens TEXT NOT NULL DEFAULT '';`,
+		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_tokens TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

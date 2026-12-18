@@ -24,7 +24,20 @@ func (s *Server) vaultWebConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	enabled := v.WitnessURL != "" && origin != "" && s.vaultOrigin() == origin
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false})
+	// The rollback-protection trust the web client takes from this page's own server (spec §7:
+	// the hosted page is trusted as KyDrive serves it): the restore notice trust, KyIdentity's origin
+	// when the seen-heads relay is deployed, and the seen-heads witness key when one is set.
+	notices := []string{}
+	for _, k := range v.RestoreKeys {
+		notices = append(notices, base64.StdEncoding.EncodeToString(k.Bytes()))
+	}
+	seen := ""
+	if v.SeenWitness != nil {
+		seen = base64.StdEncoding.EncodeToString(v.SeenWitness.Bytes())
+	}
+	identity := s.seenHeadsOrigin()
+	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false,
+		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity})
 }
 
 func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user string) {
@@ -79,6 +92,16 @@ func validLog(log string) bool {
 // witness key, so the relay can withhold one but not forge it. Only the body and its
 // Content-Type cross, each way, at most 1 MiB, within 10 s.
 func (s *Server) vaultWitness(w http.ResponseWriter, r *http.Request, _ string) {
+	s.relayWitness(w, r, s.config.Vault.WitnessURL)
+}
+
+// vaultSeenWitness relays the same way to the seen-heads witness, whose checkpoints of an
+// account's record the client verifies with the seen-heads witness key.
+func (s *Server) vaultSeenWitness(w http.ResponseWriter, r *http.Request, _ string) {
+	s.relayWitness(w, r, s.config.Vault.SeenWitnessURL)
+}
+
+func (s *Server) relayWitness(w http.ResponseWriter, r *http.Request, base string) {
 	log := r.PathValue("log")
 	if !validLog(log) {
 		s.vaultError(w, vault.ErrInvalid)
@@ -95,7 +118,7 @@ func (s *Server) vaultWitness(w http.ResponseWriter, r *http.Request, _ string) 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), witnessClient.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, r.Method, s.config.Vault.WitnessURL+"/v1/logs/"+log, body)
+	req, err := http.NewRequestWithContext(ctx, r.Method, base+"/v1/logs/"+log, body)
 	if err != nil {
 		s.writeError(w, http.StatusBadGateway, "Witness unavailable")
 		return

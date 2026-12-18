@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"cmp"
 	"context"
 	"crypto/fips140"
 	"errors"
@@ -153,7 +154,26 @@ func (f *oauthFlow) exchange(ctx context.Context, code, verifier, redirectURI, e
 	if err != nil || expectedNonce == "" || idToken.Nonce != expectedNonce {
 		return nil, ErrInvalidIDToken
 	}
-	return claimsFromIDToken(idToken)
+	claims, err := claimsFromIDToken(idToken)
+	if err != nil {
+		return nil, err
+	}
+	claims.Tokens = Tokens{Access: token.AccessToken, Refresh: token.RefreshToken, Expiry: token.Expiry}
+	return claims, nil
+}
+
+// refresh redeems a refresh token for new tokens. The provider rotates refresh tokens, so the
+// caller keeps the returned one; one it omits keeps the old.
+func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error) {
+	config, _, err := f.config(ctx, "")
+	if err != nil {
+		return Tokens{}, err
+	}
+	token, err := config.TokenSource(strongOIDCContext(ctx), &oauth2.Token{RefreshToken: refresh}).Token()
+	if err != nil {
+		return Tokens{}, err
+	}
+	return Tokens{Access: token.AccessToken, Refresh: cmp.Or(token.RefreshToken, refresh), Expiry: token.Expiry}, nil
 }
 
 func contextClient(ctx context.Context) *http.Client {

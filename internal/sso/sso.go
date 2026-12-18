@@ -38,6 +38,16 @@ type IdentityClaims struct {
 	// Keyring is the keyring_handoff claim, present only when the authorization carried keyring_pk
 	// and a member went through the handoff.
 	Keyring *KeyringClaim `json:"-"`
+	// Tokens is the provider's access and refresh token from the code exchange.
+	Tokens Tokens `json:"-"`
+}
+
+// Tokens is an access token for this client, its expiry, and a refresh token ("" when the
+// provider issued none).
+type Tokens struct {
+	Access  string    `json:"access"`
+	Refresh string    `json:"refresh,omitempty"`
+	Expiry  time.Time `json:"expiry"`
 }
 
 // KeyringClaim is KyIdentity's keyring_handoff ID-token claim. Delivered is KyIdentity's own

@@ -4,6 +4,75 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
+  protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a
+  KyIdentity would refuse the claim, leaving a cancellation on the cancelling device only, so
+  another device could accept the cancelled write once space is freed. The device reads the
+  tiers from KyIdentity's seen-heads reads (`reserve`) and otherwise refuses with
+  `reserve_missing` (`NO_RESERVE_CONFIG`, for the administrator). Deploy KyIdentity first.
+  Evidence published after the feed is refused now falls back to the vault's hold past a cap,
+  as at cancel time. `vaulttest`: `Transport.SeenHeads` returns `reserve`, `SeenServed` gains
+  `NoReserve`, a zero `SeenQuota` reserve is a spent one (409), outcome `reserve_missing`;
+  scenarios `full/without-the-reserve-no-device-opens` and
+  `evidence/pending-past-the-cap-holds-the-vault`, and
+  `full/without-the-reserve-the-cancelling-device-stays-held` is renamed
+  `full/reserve-spent-the-cancelling-device-stays-held`.
+
+- **A full record still learns of a cancellation** (rollback protection spec §4.4;
+  docs/VAULT-INTEGRATION.md "A full record and a cancellation"): when KyIdentity answers
+  `409 seen_heads_full` to an append recording a cancellation, the device claims KyIdentity's
+  cancellation reserve, first for the evidence alone (or the vault's hold past a cap), then for
+  one entry holding every vault (its own at the head it verified), so another device refuses the cancelled
+  write after space is freed. A KyIdentity without the reserve refuses the claim and the device
+  stays held as before. `vaulttest`: `Transport.PutSeen` takes the reserve tier
+  (`ReserveEvidence`, `ReserveHold`), `SeenQuota` gains `Reserve` and `HoldReserve`, `Want`
+  gains `Reserved`, `ServedTransport.HeadEntry` reads the head entry; scenarios
+  `full/reserve-records-the-evidence-two-devices` and
+  `full/past-the-evidence-reserve-every-vault-is-held`, and
+  `full/cancellation-evidence-held-until-space` is renamed
+  `full/without-the-reserve-the-cancelling-device-stays-held`. The web client sends the claim as
+  `reserve`, signed as the append's fifth field. The read-only messages after a vault's cap say
+  the reseed works once per account (`RESEED_ONCE`).
+
+- **A cancellation the record cannot take holds the vault on every device** (rollback protection
+  spec §4.4; docs/VAULT-INTEGRATION.md "Record caps"): past an evidence cap or a full cancelled
+  list, the device records the vault's hold (`SeenSlot.Held`, one byte per slot) instead of the
+  head alone. `CheckFeed` refuses any feed but the held head (`ErrFeedPastHold`), and the floor
+  rule keeps the hold, its feed head, epoch and Via in every later entry; only the reseed or the
+  record reset (K1 to K4) ends it. Version 2 entries gain the byte, so the largest entry is
+  455,752 bytes counted and two full logs 468,513,056. `vaulttest`: outcomes `vault_held` and
+  `past_hold`, scenarios `evidence/held-at-the-cap-two-devices` and
+  `evidence/held-at-the-cap-cleared-profile`.
+
+- **Vault record caps at the owner's option C; a full record holds the vault** (rollback
+  protection spec §4.2, §4.4; docs/VAULT-INTEGRATION.md "Record caps"): `MaxSeenVaults` goes from
+  4096 to 256 (slot buckets 16, 64 and 256), `MaxSeenEvidence` from 12288 to 5632 (evidence
+  buckets 64, 256, 1024, 4096 and 5632); `MaxSeenVaultEvidence` and `MaxCancelled` stay 4096. Two
+  full logs at the largest buckets are 468,513,056 bytes, under KyIdentity's 512 MiB quota.
+  Entries at the removed buckets (1024 or 4096 slots, 12288 items) no longer decode; no record
+  was written outside tests. New `ErrTooManyVaults` (the 257th vault is refused before it is
+  created and never opens), `ErrAccountTooManyCancelled` (an `ErrTooManyCancelled` past the
+  account's lifetime cap, which a reseed does not clear) and `vaultclient.Limits`, which the
+  WebAssembly serves as `seenLimits`. `vaulttest`: outcomes `too_many_vaults`,
+  `account_too_many_cancelled` and `record_full` (KyIdentity's `409 seen_heads_full`, `PutFull`);
+  `SeenServed.Quota` models KyIdentity's retained bytes with an older log a stale pin keeps;
+  `Reference.Usage` (WebAssembly `rollbackUsage`) reads the record before a vault is created;
+  `LargestRecord` is the cost fixture. New scenarios `vaults/…`, `full/…`,
+  `evidence/account-cap-survives-a-reseed`, `cancelled/held-vault-reads-check-the-feed-and-record`
+  and `launch/cost/largest-record`. The web conformance run reads every listed file after each
+  open, and `TestWebSeenCost` holds an open of the largest record to 500 ms and 200 MB in Chromium.
+
+- **Vault cancellation caps raised; refused writes always leave evidence** (rollback protection
+  spec §4.2, §4.4): `vaultclient.MaxCancelled` and `MaxSeenVaultEvidence` go from 256 to 4096
+  and `MaxSeenEvidence` from 4096 to 12288, with a new 12288-item evidence bucket. The largest
+  seen-heads entry is 1.91 MB as base64, under KyIdentity's 2 MiB. Every write KyDrive refuses
+  (a 409 included) is cancelled and published as evidence, as before: a feed position another
+  entry took is not proof the write can never land. `ErrTooManyCancelled` and
+  `ErrCancelledDamaged` now name the recovery step. Without `identity_origin` the web client
+  refuses every vault with an administrator-facing configuration error (`NO_RECORD_CONFIG`). New
+  conformance scenarios: `evidence/refused-write-replayed-after-a-rewind` and its control;
+  `cancelled/257th-…` and `evidence/257th-…` are renamed `…/past-the-cap-…`.
+
 - **Vault rollback protection, launch configuration and shared cancellation evidence** (rollback
   protection spec, 18 Dec revision, row 2b): seen-heads entries move to encoding version 2 with
   a padded cancellation-evidence section (version 1 entries are refused). `SeenRecord.Append`
@@ -16,6 +85,26 @@ Interface and behaviour changes, newest first.
   exception), and gains a second device, evidence publishing before an intent is deleted, and
   a joint KyDrive and feed-witness rollback during a record outage. Fixtures are version 3.
 
+- **Vault rollback protection in the web client** (rollback protection spec §4.4, §5): the web
+  client opens and writes encrypted workspaces through the conformance suite's reference device,
+  compiled into the vault WebAssembly and storing in the page's `localStorage`
+  (`kyDriveVaultAsync`: `rollbackOpen`, `rollbackRestore`; `intentCreate`, `seenSign`, `seenOp`).
+  Every check and write holds the vault's Web Lock; browsers without Web Locks do not open
+  encrypted files. Each feed write stores its intent first and carries `KyDrive-Vault-Intent`.
+  New: the lifetime cancelled list, per-device acknowledgements of a restored copy, a "Not yet
+  recorded for your other devices" marker, Accept the restored copy only with an operator notice,
+  and Discard newer changes… behind the typed workspace name. New settings
+  `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` with the relay
+  `GET`/`POST /api/vault-seen-witness/{log}`, both optional; `GET /api/vault/config` adds
+  `deployment`, `notice_keys`, `identity_origin` (with KySignOn) and `seen_witness_key` (with the
+  seen-heads witness), and the page now passes them to the vault client. The seen-heads record is
+  read through KyDrive's relay (`/api/vault-seen-heads`): KyDrive keeps each SSO sign-in's
+  KyIdentity tokens sealed in the new `sessions.identity_tokens` column (migration 21), refreshes
+  them, and attaches the access token; the page signs over its hash. Without KySignOn the web
+  vault stays closed.
+  `vaulttest` adds `Config.Recovery`, `Result.Session`/`Tree`, `RestartByLink`, `OpenAcknowledging`; with no
+  seen-heads witness key the suite runs row 2b's launch mode (record read live, no witness). The web vault's old browser-side feed check and
+  restored-copy flow are removed.
 - **Vault rollback-protection conformance suite** (rollback protection spec §8):
   `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a
   stale, forked, gapped or floor-dropping seen-heads record, rollover, publish before display

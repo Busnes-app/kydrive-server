@@ -38,6 +38,11 @@ type fakeKySignOn struct {
 	down       bool                            // /api/suite/erased fails
 	stored     int                             // reports in /api/suite/storage calls, each answered ok
 	storage    http.HandlerFunc
+
+	tokens []map[string]any // fields the next /token answers add, in turn; else only access token "a"
+	grants []string         // each /token call's grant_type and refresh_token
+	seen   http.HandlerFunc // the /api/v1/drive/seen-heads routes
+	token  func()           // run as a /token call arrives, before its answer
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -49,6 +54,10 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 	f := &fakeKySignOn{key: key}
 	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if f.seen != nil && strings.HasPrefix(r.URL.Path, "/api/v1/drive/seen-heads") {
+			f.seen(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -107,7 +116,19 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 			_, _ = w.Write([]byte(after(f.orgs, "orgs", since)))
 		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "a", "token_type": "Bearer", "id_token": f.idToken})
+			_ = r.ParseForm()
+			f.grants = append(f.grants, r.PostForm.Get("grant_type")+" "+r.PostForm.Get("refresh_token"))
+			if f.token != nil {
+				f.token()
+			}
+			answer := map[string]any{"access_token": "a", "token_type": "Bearer", "id_token": f.idToken}
+			if len(f.tokens) > 0 {
+				for k, v := range f.tokens[0] {
+					answer[k] = v
+				}
+				f.tokens = f.tokens[1:]
+			}
+			_ = json.NewEncoder(w).Encode(answer)
 		default:
 			http.NotFound(w, r)
 		}

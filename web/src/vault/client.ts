@@ -1,7 +1,9 @@
-import { record, response } from '../pages/drive/client';
+import { HttpError, record, response } from '../pages/drive/client';
 import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
-import type { Bridge } from './bridge';
+import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
+import { SeenRecord } from './seen';
+import type { SeenPin } from './seen';
 
 // The browser's vault client: every vault request is signed by the browser's linked device key
 // inside the WebAssembly, every name and byte is sealed or opened there, and every membership
@@ -9,7 +11,19 @@ import type { Wrap } from './keyring';
 // from /api/vault/config. Nothing here sends a plaintext name or byte, the passphrase, the
 // recovery key or key material: the WebAssembly keeps those.
 
-export type VaultConfig = { enabled: boolean; witness_key: string; origin: string };
+// The rollback trust (rollback protection spec §4.2, §5.1) comes from the page's own server too:
+// the restore notice trust, KyIdentity's origin (the record, through KyDrive's relay) and the
+// optional seen-heads witness key.
+export type VaultConfig = { enabled: boolean; witness_key: string; origin: string; deployment?: string; notice_keys?: string[]; seen_witness_key?: string; identity_origin?: string };
+// vaultConfigFrom reads GET /api/vault/config: null unless the web vault is on; each rollback trust
+// field is kept only when well formed.
+export function vaultConfigFrom(v: unknown): VaultConfig | null {
+  if (!record(v) || v.enabled !== true || typeof v.witness_key !== 'string' || !v.witness_key || typeof v.origin !== 'string') return null;
+  const text = (x: unknown) => typeof x === 'string' && x ? x : undefined;
+  const keys = Array.isArray(v.notice_keys) && v.notice_keys.every(k => typeof k === 'string') ? v.notice_keys as string[] : undefined;
+  return { enabled: true, witness_key: v.witness_key, origin: v.origin, deployment: text(v.deployment), notice_keys: keys,
+    seen_witness_key: text(v.seen_witness_key), identity_origin: text(v.identity_origin) };
+}
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
 export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; name: string; name_error?: boolean };
 export type Entitled = { user_id: string; name: string; role: string };
@@ -26,6 +40,21 @@ type Receipt = { log: string; link: { sequence: number } };
 type State = { generation: number; members: Member[] };
 type Manifest = { number: number; size: number };
 type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
+type Restart = { signer: string; from: Head; lost: Head; epoch: number; notice?: string };
+// noticed is internal/vault FeedRestart.Noticed: a discard restart names no notice, or NoNotice.
+const NO_NOTICE = '0'.repeat(64);
+const noticed = (r: Restart | undefined) => !!r?.notice && r.notice !== NO_NOTICE;
+// Outcome is the rollback device's answer (pkg/vaultclient/vaulttest Result): a code, the feed
+// head it shows, and the marks the view shows with it.
+type Outcome = { code: string; shown?: Head; reduced?: boolean; not_recorded?: boolean; held?: boolean; ack?: string; restart?: unknown; acknowledge?: Restart };
+type Intent = { id: string; key: string; intent: string; header: string };
+type Notice = { restore_id: string; from: Head; lost: Head; epoch: number; checkpoint: Checkpoint; expires_ms: number };
+// Assurance is what the view shows with the files (§4.4, §4.5).
+export type Assurance = { notRecorded: boolean; held: boolean; reduced: boolean; warning: string };
+// RestoreOffer is a restart the device signed for a manager: bound to an operator notice (the
+// routine Accept the restored copy), or the discard restart (notice null). It is posted only
+// after the manager confirms what it shows.
+export type RestoreOffer = { restart: Restart; notice: Notice | null; checkpoint: Checkpoint };
 
 export const CHUNK = 8 << 20; // each chunk is signed whole, so keep it well under the 64 MiB limit
 const SLICE = 1 << 20;
@@ -41,6 +70,17 @@ const damaged = () => new Error('This browser\'s saved encryption state is damag
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
 const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
+// Rollback protection state (spec §4.4, §5.2), written by the WebAssembly's device over this
+// storage: intents, the cancelled list and its count, acknowledgements and the record pin.
+// deviceName is this browser's random device ID in record entries and KyIdentity pins.
+const deviceName = (user: string) => `kydrive-vault-device:${user}`;
+const counterName = (user: string) => `kydrive-vault-seen-counter:${user}`;
+const seenName = (user: string) => `kydrive-vault-seen:${user}`;
+const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
+const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
+// recordLock serialises the account's seen record across vaults and tabs: one device run reads
+// it, then saves and reports its pin, and another vault's run must not save an older pin over it.
+const recordLock = (user: string) => `kydrive-vault-seen-lock:${user}`;
 // archiveName holds a sealed key replaced while the server held no key for the account (relinkHosted):
 // kept, never read by the app, in case it was the only copy.
 export const archiveName = (user: string, at: number) => `kydrive-vault-archive:${user}:${at}`;
@@ -59,17 +99,92 @@ class Stale extends Error { constructor() { super('The encrypted workspace chang
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
 
-// The adapter's feed refusals (pkg/vaultclient ErrFeedRolledBack, ErrFeedBehind), by their start.
-const ROLLED_BACK = 'This workspace\'s files are older', BEHIND = 'The workspace\'s files changed on the witness';
 const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup. A device that saw those changes must replay them before the restore can be finished. Tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
-// MAX_EPOCH_SKIP is how far past the feed's epoch a restart may start (pkg/vaultclient maxEpochSkip).
-const MAX_EPOCH_SKIP = 64;
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
+// TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
+// §4.4 caps). The files still show, read-only, so a manager can move them to a new workspace
+// (reseed, §5.3); the stored intent, the list and the evidence are kept, as the old vault stays.
+// The reseed works once per account: the full vault keeps its 4096 items of the account's 5632
+// for the account's lifetime, so every workspace then shares the other 1536, about 768 refused
+// writes, and past the account's cap there is no recovery yet (ACCOUNT_TOO_MANY).
+export const RESEED_ONCE = 'Moving a workspace\'s files for this reason works only once per account: afterwards all its workspaces share about 768 more cancelled changes.';
+export const TOO_MANY = `This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. ${RESEED_ONCE} Keep this browser's data until then.`;
+// ACCOUNT_TOO_MANY: the record's evidence is full for the whole account (5632 items for its
+// lifetime, §4.4 caps). Held as TOO_MANY, but moving the files to a new workspace does not help:
+// the new one's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
+export const ACCOUNT_TOO_MANY = 'This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won\'t help. Keep this browser\'s data and tell your administrator.';
+// VAULT_HELD: the account's record holds this vault (a device's cancellation met a cap, or a full
+// record, §4.4), so every device shows its files only at the held point, read-only. PAST_HOLD: the
+// files changed after that point, so nothing is shown. A reseed or the record reset ends the hold;
+// a hold from the vault's cap carries TOO_MANY's once-per-account caveat.
+const HOLD_RESEED = 'If it reached its limit of cancelled changes, that works only once per account.';
+export const VAULT_HELD = `This workspace is read-only on all your devices, because one of them could not record a cancelled change. To keep working, a manager must move its files to a new workspace. ${HOLD_RESEED}`;
+const PAST_HOLD = `This workspace is read-only on all your devices because one of them could not record a cancelled change, and its files have changed since then, so they are not shown. To keep working, a manager must move its files to a new workspace. ${HOLD_RESEED} Tell your administrator.`;
+// tooManyVaults: the account's record holds its limit of vaults (MaxSeenVaults, from the
+// WebAssembly), so another can't be recorded: none is created, and one past it never opens.
+export const tooManyVaults = (max: number) => `This account has reached its limit of ${max} encrypted workspaces.`;
+// recordFull: KyIdentity refused an append with 409 seen_heads_full (KyIdentity #473 §8.6). The
+// vault is held, not broken: the intent and the cancelled list stay, and once space is freed (a
+// device you no longer use is removed, another device moves its pin on, or the 90-day idle unlink)
+// the next open records what is held. shown: the record already held the head, so the files show
+// read-only; otherwise nothing is shown.
+export const recordFull = (scope: string, shown: boolean) => (scope === 'org' || scope === 'instance'
+  ? 'Your organisation\'s device records are full. '
+  : 'This account\'s device record is full. ') +
+  (shown ? 'This workspace is read-only and changes are paused until there is room; nothing is lost. ' : 'This workspace can\'t be checked against your other devices until there is room, so it stays closed; nothing is lost. ') +
+  (scope === 'org' || scope === 'instance' ? 'Tell your administrator.' : 'Remove devices you no longer use, or ask your administrator.');
+// CANCELLED_DAMAGED: the list is kept as it is; another device, or a reseed, is the way back.
+export const CANCELLED_DAMAGED = 'This device\'s record of cancelled changes for this workspace is damaged, so the workspace stays closed here. Open it on another of your devices, or ask a manager to move its files to a new workspace. Keep this browser\'s data and tell your administrator.';
+// NO_RECORD_CONFIG: the server's /api/vault/config names no identity_origin (no KySignOn), so
+// no device can check a workspace against the account's other devices (rollback spec §4.4).
+// It names no product, so it reads the same in every brand build.
+export const NO_RECORD_CONFIG = 'Encrypted workspaces can\'t open on this server: single sign-on is not configured (identity_origin is missing from /api/vault/config), so workspaces can\'t be checked against your other devices. Tell your administrator to set up single sign-on (KY_KYSIGNON_ISSUER).';
+// NO_RESERVE_CONFIG: the sign-on server's device records name no cancellation reserve
+// (reserve_missing), so a change cancelled while an account's record is full could be accepted
+// by another device. No workspace opens; the administrator updates the sign-on server.
+export const NO_RESERVE_CONFIG = 'Encrypted workspaces can\'t open on this server: its single sign-on server is too old to record cancelled changes when an account\'s device record is full, so workspaces can\'t be checked safely against your other devices. Tell your administrator to update single sign-on.';
+
+// SHOWN are the outcomes that show the head they name: 'ok', and the held ones, read-only.
+const SHOWN = new Set(['ok', 'too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held']);
+// Limits are the record's caps and buckets (pkg/vaultclient SeenLimits).
+export type Limits = { max_vaults: number; max_vault_evidence: number; max_evidence: number; max_cancelled: number; slot_buckets: number[]; evidence_buckets: number[] };
+
+// The device's refusals, by outcome code (pkg/vaultclient/vaulttest).
+const UNRECORDED = 'Can\'t record this workspace for your other devices right now. Try again shortly.';
+const REFUSALS: Record<string, string> = {
+  forked: 'This workspace\'s files differ from what this device or your other devices saw. The server may have been changed. Do not add files; tell your administrator.',
+  cancelled_saved: 'A change this device cancelled was saved anyway. Tell your administrator.',
+  past_hold: PAST_HOLD,
+  cancelled_damaged: CANCELLED_DAMAGED,
+  intent_damaged: 'A change this device stored for this workspace is damaged. The workspace stays closed; tell your administrator.',
+  seen_refused: 'Can\'t check this workspace against your other devices. Tell your administrator.',
+  seen_behind: UNRECORDED,
+  unrecorded: UNRECORDED,
+  reserve_missing: NO_RESERVE_CONFIG,
+};
+const REFUSED = 'This workspace\'s encrypted history could not be checked. Do not add files; tell your administrator.';
+const HELD = 'An earlier change to this workspace is not yet recorded for your other devices. Try again shortly.';
+const NO_LOCKS = 'This browser can\'t keep two tabs from changing this workspace\'s records at once, so encrypted files don\'t open here. Use a current browser.';
+// MEMBERS_MOVED: the membership head moved during a check; the vault is opened again first.
+const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
+
+// VaultRefused is a vault the rollback check closed: nothing is shown.
+export class VaultRefused extends Error {}
+
+// AckRequired is a restart that covers this device's floor: the user chooses before it opens (§5.2).
+export class AckRequired extends Error {
+  // ack is the restart's hash, which acknowledge passes back: only this restart opens.
+  constructor(readonly restart: Restart | undefined, readonly ack: string) {
+    const lost = restart ? `, sequences ${restart.from.sequence + 1} to ${restart.lost.sequence}` : '';
+    super(`${restart?.signer ?? 'A manager'} accepted the loss of changes made to this workspace${lost} (${noticed(restart) ? 'restored from a backup' : 'no restore was announced'}).`);
+  }
+}
+
 // FeedRolledBack is a workspace whose files are older than this browser or the witness has seen.
-// canAccept: this user manages the vault and the witness holds newer files, so after a known
-// restore from a backup they may accept the restored copy (acceptRestoredCopy).
+// canAccept: this user manages the vault, so they may accept the restored copy once an operator
+// notice announces the restore (restoreOffer, acceptRestart), or discard newer changes.
 export class FeedRolledBack extends Error { constructor(message: string, readonly canAccept: boolean) { super(message); } }
 
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
@@ -91,12 +206,25 @@ export async function fingerprint(k: Key): Promise<string> {
 
 export class VaultSession {
   private unlocked = false;
-  private active?: { vault: string; checkpoint: Checkpoint; state: State };
-  private cursor = 0;
+  private active?: { vault: string; checkpoint: Checkpoint; state: State; records: VaultRecord[]; keys: Record<string, Key>; recovery: Record<string, unknown[]>; owner: Pin };
   // restore: what the server still holds back after a restore from a backup (GET .../feed): the
   // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
   private pending = { feed: false, membership: false };
   private notice = '';
+  // The rollback device's marks for the open vault, and what one check saw: the feed witness
+  // checkpoints by log, the request error that failed it, the notice a restore signs with.
+  private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '' };
+  private checkpoints = new Map<string, Checkpoint>();
+  private failure: unknown = null;
+  private offered: Notice | null = null;
+  // acked: the covering restarts (hashes) the user chose to open in a row of prompts, for one
+  // vault; posted: the restart this manager just posted, which opens without asking only if the
+  // device names that very restart. holding: the vault whose Web Lock this page holds, so a
+  // check or open inside a write does not ask for it again. It trusts that this page makes one
+  // session call at a time (EncryptedDrive's serial queue); a second concurrent call would skip it.
+  private acked: { vault: string; hashes: string[] } | null = null;
+  private posted: { vault: string; restart: string } | null = null;
+  private holding = '';
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -105,6 +233,7 @@ export class VaultSession {
   useKeyring(keys: Wrap) { this.keys = keys; }
 
   hasKey(): boolean { return localStorage.getItem(keyName(this.user)) !== null; }
+  assurance(): Assurance { return this.assured; }
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
@@ -113,7 +242,7 @@ export class VaultSession {
     if (this.isWiped()) throw new DeviceWiped();
     const binary = ArrayBuffer.isView(body);
     const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
-    const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => name.toLowerCase() === 'content-range'));
+    const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => ['content-range', 'if-match', 'kydrive-vault-intent'].includes(name.toLowerCase())));
     const headers = this.b.call<Record<string, string>>('sign', { Origin: this.origin, Method: method, Path: path, Body: toBase64(bytes), Headers: signed });
     if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
     const r = await fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
@@ -134,8 +263,8 @@ export class VaultSession {
   private wipeLocal() {
     wipedAccounts.add(this.user);
     this.lock();
-    const exact = [keyName, localName, pendingName, pinName, verifiedName].map(name => name(this.user));
-    const prefixes = [headName(this.user, ''), feedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, '')];
+    const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName].map(name => name(this.user));
+    const prefixes = [headName(this.user, ''), feedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
       if (k !== null && (exact.includes(k) || prefixes.some(p => k.startsWith(p)))) localStorage.removeItem(k);
@@ -356,15 +485,6 @@ export class VaultSession {
     if (record(v) && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string') return v as Head;
     throw damaged();
   }
-  // feedPin is the newest feed head this browser confirmed for the vault, null before its first open.
-  private feedPin(vault: string): Head | null {
-    const raw = localStorage.getItem(feedName(this.user, vault));
-    if (raw === null) return null;
-    let v: unknown;
-    try { v = JSON.parse(raw); } catch { throw damaged(); }
-    if (record(v) && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string') return v as Head;
-    throw damaged();
-  }
   private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
   private pinKey(user: string, fp: string) {
     const p = this.pins();
@@ -422,10 +542,13 @@ export class VaultSession {
   }
 
   // createWorkspaceVault creates a vault this account manages and binds it to the empty workspace.
+  // Before anything is created it reads the account's record live: one already holding its limit
+  // of vaults refuses, since the new vault could never be recorded or opened.
   async createWorkspaceVault(workspace: string): Promise<string> {
     this.close();
     const rec = this.b.call<VaultRecord>('createVault');
     const owner = this.b.call<Pin>('identity');
+    await this.roomForVault(rec.vault, owner);
     await this.commit(rec.vault, rec);
     const p = this.pins();
     p.vaults[rec.vault] = owner;
@@ -434,11 +557,38 @@ export class VaultSession {
     return rec.vault;
   }
 
+  // limits are the record's caps and buckets (pkg/vaultclient Limits) from the WebAssembly.
+  limits(): Limits { return this.b.call<Limits>('seenLimits'); }
+
+  // roomForVault refuses a new vault when the account's record cannot take another (rollback spec
+  // §4.2, MaxSeenVaults) or cannot be read; it stores nothing. Two tabs creating at once can both
+  // pass, and the device then refuses to open the one past the limit (too_many_vaults).
+  private async roomForVault(vault: string, owner: Pin) {
+    this.identityOrigin();
+    const seen = this.seenRecord();
+    const config = { device: this.deviceId(), invite: { vault, owner }, keys: {}, recovery: {}, witness_key: this.config.witness_key,
+      seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
+    this.failure = null;
+    let u: { code: string; vaults: number; limits: Limits };
+    try {
+      u = await this.recordLocked(() => this.b.wait('rollbackUsage', { Config: config, Acknowledge: [] }, this.transport(vault, seen)));
+    } catch (e) {
+      if (this.isWiped()) throw new DeviceWiped();
+      throw this.failure ?? e;
+    }
+    if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
+    if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
+  }
+
   close() { this.b.call('closeVault'); this.active = undefined; }
 
   // open verifies the vault's whole signed history from its pinned founder, gets the witness
   // a checkpoint of its head and opens it at that checkpoint.
-  async open(vault: string): Promise<State> {
+  // open reads and verifies the vault's history under the vault's Web Lock: it saves the
+  // membership floor the device's checks save too, so another tab never lowers it.
+  async open(vault: string): Promise<State> { this.identityOrigin(); return this.locked(vault, () => this.openHistory(vault)); }
+
+  private async openHistory(vault: string): Promise<State> {
     this.close();
     const records: VaultRecord[] = [], receipts: Receipt[] = [];
     let head: Head;
@@ -483,7 +633,7 @@ export class VaultSession {
     saved.vaults[vault] = owner;
     this.savePins(saved);
     if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
-    this.active = { vault, checkpoint, state };
+    this.active = { vault, checkpoint, state, records, keys, recovery, owner };
     return state;
   }
 
@@ -512,7 +662,7 @@ export class VaultSession {
   }
 
   // lock forgets the account, its keys and the open vault on this page (sign-out).
-  lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; this.cursor = 0; }
+  lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; }
 
   // fresh asks the witness for its newest checkpoint and has the WebAssembly verify it. A
   // checkpoint of a newer membership head (another manager changed the members) reopens the
@@ -567,24 +717,206 @@ export class VaultSession {
   // witness has not seen (a restored witness), which open forwards, or a newer generation.
   private async reopen(vault: string) { await this.open(vault); await this.loadTree(); }
 
-  // loadTree verifies the whole tree feed from the start, then checks it against the witness.
-  async loadTree() { const { vault } = this.need(); this.b.call('treeReset', { Vault: vault }); this.cursor = 0; await this.sync(); }
+  // loadTree and sync check the whole feed against every floor (rollback spec §4.3, §4.4): nothing
+  // is listed or signed on the tree until the device confirmed and published it.
+  async loadTree() { await this.sync(); }
+  async sync() { const { vault } = this.need(); await this.locked(vault, () => this.check()); }
 
-  // sync verifies the feed entries after the last one verified and checks the result: nothing is
-  // listed or signed on the tree until the feed is confirmed.
-  async sync() { await this.read(); await this.confirmFeed(); }
+  // locked runs work inside the vault's Web Lock, which the browser gives one tab at a time and
+  // releases when that tab closes or crashes (§4.4). Without Web Locks nothing opens.
+  private async locked<T>(vault: string, work: () => Promise<T>): Promise<T> {
+    if (this.holding === vault) return work();
+    // Even a read saves floors, and two tabs saving them at once could lower one: no Web Locks,
+    // no encrypted files.
+    if (!navigator.locks) throw new VaultRefused(NO_LOCKS);
+    return navigator.locks.request(lockName(this.user, vault), { mode: 'exclusive' }, async () => {
+      const held = this.holding;
+      this.holding = vault;
+      try { return await work(); } finally { this.holding = held; }
+    });
+  }
 
-  private async read() {
-    const { vault } = this.need();
-    for (;;) {
-      const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${this.cursor}`);
+  // recordLocked runs one device run, from reading the seen record to saving and reporting its pin,
+  // under the account's record lock. It is taken inside a vault's lock, never the other way round.
+  private recordLocked<T>(work: () => Promise<T>): Promise<T> {
+    if (!navigator.locks) throw new VaultRefused(NO_LOCKS);
+    return navigator.locks.request(recordLock(this.user), { mode: 'exclusive' }, work);
+  }
+
+  // deviceId is this browser's random ID in the record's entries and KyIdentity's pins.
+  private deviceId(): string {
+    let id = localStorage.getItem(deviceName(this.user));
+    if (!id) { id = crypto.randomUUID(); localStorage.setItem(deviceName(this.user), id); }
+    return id;
+  }
+
+  // identityOrigin is KyIdentity's origin from the page's own server. Without it no record can be
+  // read, so the vault never opens, even at an equal pin: a configuration error the
+  // administrator fixes (KySignOn), not a state the device works around.
+  private identityOrigin(): string {
+    if (!this.config.identity_origin) throw new VaultRefused(NO_RECORD_CONFIG);
+    return this.config.identity_origin;
+  }
+
+  // seenRecord is the account's record through KyDrive's relay. The seen-heads witness is optional.
+  private seenRecord(): SeenRecord {
+    return new SeenRecord(this.b, this.identityOrigin(), (method, path, body, extra) => this.request(method, path, body, extra),
+      this.config.seen_witness_key ? (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body) : null);
+  }
+
+  // deviceConfig is the device's own configuration (pkg/vaultclient/vaulttest Config); the
+  // WebAssembly adds the account and its keys.
+  private deviceConfig(vault: string) {
+    const a = this.need(vault);
+    return { device: this.deviceId(), invite: { vault, owner: a.owner }, keys: a.keys, recovery: a.recovery, witness_key: this.config.witness_key,
+      seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
+  }
+
+  // transport is the device's request layer (cmd/vault-browser jsTransport). A request error is
+  // kept, so the check passes it on as it is (a wipe, a device the server no longer knows).
+  private transport(vault: string, seen: SeenRecord): Transport {
+    const kept = <T,>(work: (arg: string) => Promise<T>) => async (arg: string) => {
+      try { return JSON.stringify(await work(arg)); } catch (e) { this.failure = e; throw e; }
+    };
+    return {
+      membership: kept(async () => {
+        const a = this.need(vault);
+        const cp = await this.checkpoint(a.checkpoint.head.log);
+        if (cp.head.sequence !== a.checkpoint.head.sequence || cp.head.hash !== a.checkpoint.head.hash) throw new Error(MEMBERS_MOVED);
+        this.b.call('refreshCheckpoint', cp);
+        a.checkpoint = cp;
+        return { records: a.records, checkpoint: cp };
+      }),
+      feed: kept(async () => ({ entries: await this.feed(vault) })),
+      checkpoint: kept(async arg => {
+        const log = JSON.parse(arg) as string;
+        const r = await this.request('GET', this.witnessPath(log));
+        if (r.status === 404) return {};
+        const cp = await response(r);
+        if (!isCheckpoint(cp)) throw invalid();
+        this.checkpoints.set(log, cp);
+        return { checkpoint: cp };
+      }),
+      // No answer keeps the intent (§4.4); only a refused device is passed on.
+      cancel: kept(async arg => {
+        try {
+          const v = await this.api('POST', `/api/vaults/${vault}/intents/${JSON.parse(arg) as string}/cancel`);
+          return record(v) && typeof v.state === 'string' ? { state: v.state } : {};
+        } catch (e) { if (e instanceof DeviceWiped || e instanceof HttpError && e.status === 401) throw e; return {}; }
+      }),
+      seenHeads: arg => seen.heads(arg),
+      seenCheckpoint: arg => seen.checkpoint(arg),
+      putSeen: arg => seen.put(arg),
+      notice: async () => JSON.stringify({ notice: this.offered }),
+    };
+  }
+
+  // feed reads every page of the vault's feed and gives the witness the receipts it lacks for
+  // every epoch up to the newest restart's, skipped ones included.
+  private async feed(vault: string): Promise<unknown[]> {
+    const entries: unknown[] = [];
+    for (let after = 0; ;) {
+      const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`);
       if (!record(page) || !Array.isArray(page.entries)) throw invalid();
       this.pending = { feed: page.restored === true, membership: page.membership_restored === true };
-      if (!page.entries.length) break;
-      const r = this.b.call<{ cursor?: number }>('treeVerify', { Entries: page.entries });
-      this.cursor = typeof r?.cursor === 'number' ? r.cursor : Number(page.next);
-      if (page.more !== true) break;
+      entries.push(...page.entries);
+      const next = Number(page.next);
+      if (!page.entries.length || page.more !== true) break;
+      if (!(next > after)) throw invalid();
+      after = next;
     }
+    const epochs = Math.max(0, ...entries.map(e => record(e) && record(e.restart) && typeof e.restart.epoch === 'number' ? e.restart.epoch : 0));
+    for (let e = 0; e <= epochs; e++) await this.forwardFeed(e, this.b.call<string>('treeFeedLog', { Epoch: e }));
+    return entries;
+  }
+
+  // check runs the WebAssembly's device (rollback spec §4.3–§5.2): every floor, the cancelled list,
+  // reconciliation of every stored intent, publish before display and acknowledgements, over this
+  // browser's storage. A witness ahead may be another device's write: the feed is read again, twice
+  // at most. Run it holding the vault's lock.
+  private async check(): Promise<void> {
+    const { vault } = this.need();
+    for (let attempt = 0; ; attempt++) {
+      this.b.call('treeReset', { Vault: vault });
+      this.checkpoints.clear();
+      this.failure = null;
+      const seen = this.seenRecord();
+      let r: Outcome;
+      try {
+        r = await this.recordLocked(async () => {
+          const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [] }, this.transport(vault, seen));
+          if (SHOWN.has(r.code) && r.shown) await this.reportPin(seen);
+          return r;
+        });
+      } catch (e) {
+        if (this.isWiped()) throw new DeviceWiped();
+        if (this.failure instanceof Error && this.failure.message === MEMBERS_MOVED && attempt < 2) { await this.open(vault); continue; }
+        throw this.failure ?? e;
+      }
+      if (r.code === 'behind' && attempt < 2) continue;
+      const posted = this.posted?.vault === vault ? this.posted.restart : '';
+      this.posted = null;
+      if (r.code === 'ack_required' && r.ack && posted && JSON.stringify(r.acknowledge) === posted) {
+        this.acked = { vault, hashes: [...this.acked?.vault === vault ? this.acked.hashes : [], r.ack] };
+        continue;
+      }
+      if (r.code !== 'ack_required') this.acked = null;
+      await this.settle(vault, r, seen.full);
+      return;
+    }
+  }
+
+  // settle shows what the device answered: files only when it showed a head. A held vault (a
+  // cap, or a full record) shows them read-only with its warning, and every write is refused.
+  // full is the scope of a 409 seen_heads_full this check met.
+  private async settle(vault: string, r: Outcome, full = '') {
+    this.assured = { notRecorded: false, held: false, reduced: false, warning: '' };
+    if (SHOWN.has(r.code) && r.shown) {
+      const warning = r.code === 'too_many_cancelled' ? TOO_MANY : r.code === 'account_too_many_cancelled' ? ACCOUNT_TOO_MANY : r.code === 'record_full' ? recordFull(full, true) : r.code === 'vault_held' ? VAULT_HELD : '';
+      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok', reduced: r.reduced === true, warning };
+      const cp = this.checkpoints.get(r.shown.log);
+      if (cp) await this.finishRestore(cp);
+      return;
+    }
+    if (r.code === 'ack_required') throw new AckRequired(r.acknowledge, r.ack ?? '');
+    if (r.code === 'rolled_back' || r.code === 'behind') throw new FeedRolledBack(ROLLED_BACK_MESSAGE, this.role() === 'manager');
+    if (r.code === 'record_full') throw new VaultRefused(recordFull(full, false));
+    if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
+    void vault;
+    throw new VaultRefused(REFUSALS[r.code] ?? REFUSED);
+  }
+
+  // reportPin tells KyIdentity the record pin the device just saved (KyIdentity docs/SEEN-HEADS.md,
+  // pins): the counter is saved before it is sent, so it only rises.
+  private async reportPin(seen: SeenRecord) {
+    const raw = localStorage.getItem(seenName(this.user));
+    if (!raw) return;
+    const counter = Number(localStorage.getItem(counterName(this.user)) ?? '0') + 1;
+    localStorage.setItem(counterName(this.user), String(counter));
+    await seen.reportPin(this.deviceId(), counter, JSON.parse(raw) as SeenPin).catch(() => {});
+  }
+
+  // acknowledge opens the vault after the user chose to open the restored copy they were shown
+  // (§5.2), named by its hash (AckRequired.ack): the choice is stored on this device only, for that
+  // restart. Another restart, even one served in its place, asks again.
+  async acknowledge(ack: string) {
+    const { vault } = this.need();
+    this.acked = { vault, hashes: [...this.acked?.vault === vault ? this.acked.hashes : [], ack] };
+    await this.sync();
+  }
+
+  // write sends one feed write under the vault's lock (§4.4): reconcile every stored intent first
+  // (an intent left over holds the write), store this write's intent under its own key (a failed
+  // save sends nothing), send it with the intent, then reconcile again, which publishes its head
+  // or records its cancellation.
+  private async write<T>(vault: string, entry: () => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>): Promise<T> {
+    return this.locked(vault, async () => {
+      await this.check();
+      if (this.assured.held) throw new Error(this.assured.warning || HELD);
+      const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry() });
+      localStorage.setItem(intent.key, intent.intent);
+      try { return await send(intent.header); } finally { await this.check(); }
+    });
   }
 
   // forwardFeed gives the witness the receipts of one feed epoch it lacks and returns its checkpoint.
@@ -606,41 +938,6 @@ export class VaultSession {
       after = next;
     }
     return this.checkpoint(log);
-  }
-
-  // confirmFeed forwards the receipts the witness lacks for every epoch of the feed, asks it for
-  // their heads and has the WebAssembly check the feed against them and this browser's feed pin.
-  // A witness ahead may be another device's write: the feed is read again, twice at most. Only
-  // the check's rollback refusals become FeedRolledBack; any other error (a checkpoint that did
-  // not verify, the witness unavailable) is passed on as it is.
-  private async confirmFeed() {
-    const { vault } = this.need();
-    for (let attempt = 0; ; attempt++) {
-      const feed = this.treeFeed();
-      const checkpoints: Checkpoint[] = [];
-      for (let i = 0; i < feed.epochs.length; i++) checkpoints.push(await this.forwardFeed(feed.epochs[i], feed.logs[i]));
-      const next = await this.request('GET', this.witnessPath(feed.logs[feed.logs.length - 1]));
-      if (next.status !== 404) await response(next);
-      const last = checkpoints[checkpoints.length - 1];
-      const behind = last.head.sequence > feed.head.sequence;
-      if (behind && attempt < 2) { await this.read(); continue; }
-      // From the pin's read to the save nothing awaits, so another tab's newer pin is checked too.
-      const pin = this.feedPin(vault);
-      let confirmed: Head;
-      try {
-        confirmed = this.b.call<Head>('treeCheckFeed', { Pin: pin, FirstOpen: pin === null, Checkpoints: checkpoints, NextUnknown: next.status === 404 });
-      } catch (e) {
-        const message = e instanceof Error ? e.message : '';
-        if (!message.startsWith(ROLLED_BACK) && !message.startsWith(BEHIND)) throw e;
-        // A manager may accept a restored copy when the witness holds newer files of this epoch, a
-        // later epoch, or (the witness itself restored with loss) when this browser saw newer ones.
-        const witnessRestored = (last.restored_ms ?? 0) > 0 && pin !== null && pin.log === feed.head.log && pin.sequence > feed.head.sequence;
-        throw new FeedRolledBack(message.startsWith(BEHIND) ? ROLLED_BACK_MESSAGE : message, this.role() === 'manager' && (behind || next.status !== 404 || witnessRestored));
-      }
-      localStorage.setItem(feedName(this.user, vault), JSON.stringify(confirmed));
-      await this.finishRestore(last);
-      return;
-    }
   }
 
   // finishRestore lifts what a restore that lost nothing the witness saw still holds back, once
@@ -670,33 +967,57 @@ export class VaultSession {
   // restoreNotice is shown above the files while a restore waits for a manager ('' when none).
   restoreNotice(): string { return this.notice; }
 
-  private treeFeed() {
-    const feed = this.b.call<{ head: Head; logs: string[]; epoch: number; epochs: number[] }>('treeFeed');
-    if (!record(feed) || !Array.isArray(feed.logs) || !Array.isArray(feed.epochs) || feed.logs.length !== feed.epochs.length + 1 || typeof feed.epoch !== 'number') throw invalid();
-    return feed;
+  // offer has the device sign a manager's restart (§5.1, §5.3): bound to notice, or, with none,
+  // the discard restart. null when the device refuses it. It keeps the feed witness checkpoint
+  // the device used, which the server checks too.
+  private async offer(notice: Notice | null): Promise<RestoreOffer | null> {
+    const { vault } = this.need();
+    this.b.call('treeReset', { Vault: vault });
+    this.checkpoints.clear();
+    this.failure = null;
+    this.offered = notice;
+    let r: Outcome;
+    try { r = await this.recordLocked(() => this.b.wait<Outcome>('rollbackRestore', { Config: this.deviceConfig(vault) }, this.transport(vault, this.seenRecord()))); }
+    catch (e) { if (this.isWiped()) throw new DeviceWiped(); throw this.failure ?? e; }
+    finally { this.offered = null; }
+    const restart = r.restart as Restart | undefined;
+    const checkpoint = restart && this.checkpoints.get(restart.from.log);
+    return r.code === 'ok' && restart && checkpoint ? { restart, notice, checkpoint } : null;
   }
 
-  // acceptRestoredCopy, run by a manager after a known restore from a backup, signs a restart that
-  // acknowledges the files the witness (or this browser) saw past this copy as lost, into the first
-  // epoch the witness does not know, posts it and confirms the feed. The restore reset leaves the
-  // vault read-only until its members are replayed: when they did not change since the backup, an
+  // restoreOffer is the routine acceptance a manager sees only with an operator notice the device
+  // accepts for this vault (§5.1); null shows "No restore was announced".
+  async restoreOffer(): Promise<RestoreOffer | null> {
+    const { vault } = this.need();
+    if (this.role() !== 'manager') return null;
+    const v = await this.api('GET', `/api/vaults/${vault}/notices`);
+    const notices = record(v) && Array.isArray(v.notices) ? v.notices as Notice[] : [];
+    for (const notice of [...notices].reverse()) {
+      const signed = await this.offer(notice);
+      if (signed) return signed;
+    }
+    return null;
+  }
+
+  // discardOffer is the restart that discards newer changes without a notice (§5.2), for a
+  // manager to confirm with the range it loses.
+  async discardOffer(): Promise<RestoreOffer> {
+    const signed = this.role() === 'manager' ? await this.offer(null) : null;
+    if (!signed) throw new Error('This device can\'t discard newer changes in this workspace. Tell your administrator.');
+    return signed;
+  }
+
+  // acceptRestart posts a restart the manager confirmed. The restore reset leaves the vault
+  // read-only until its members are replayed: when they did not change since the backup, an
   // empty replay at the witness's head clears that here; otherwise a device holding the lost
-  // membership records must replay them first.
-  async acceptRestoredCopy(): Promise<void> {
+  // membership records must replay them first. The manager's own floor is covered by the restart
+  // they chose, so this device opens it without asking again, if it is exactly that restart.
+  async acceptRestart(offer: RestoreOffer): Promise<void> {
     const { vault } = this.need();
     const membership = await this.fresh();
-    const feed = this.treeFeed();
-    const checkpoint = await this.forwardFeed(feed.epoch, feed.logs[feed.logs.length - 2]);
-    let epoch = 0;
-    for (let e = feed.epoch + 1; e <= feed.epoch + MAX_EPOCH_SKIP; e++) {
-      const known = await this.request('GET', this.witnessPath(this.b.call<string>('treeFeedLog', { Epoch: e })));
-      if (known.status === 404) { epoch = e; break; }
-      await response(known);
-    }
-    if (!epoch) throw new Error(`The witness holds the next ${MAX_EPOCH_SKIP} restore epochs of this workspace, so this copy cannot be accepted here. Tell your administrator.`);
-    const restart = this.b.call('treeRestart', { Checkpoint: checkpoint, Pin: this.feedPin(vault), Epoch: epoch });
     if (this.pending.membership) await this.replayUnchanged(membership);
-    await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart, checkpoint: membership, feed_checkpoint: checkpoint });
+    await this.api('POST', `/api/vaults/${vault}/feed/restart`, { restart: offer.restart, checkpoint: membership, feed_checkpoint: offer.checkpoint });
+    this.posted = { vault, restart: JSON.stringify(offer.restart) };
     await this.sync();
   }
 
@@ -713,19 +1034,22 @@ export class VaultSession {
     return out;
   }
 
-  // change signs a tree statement on the verified head and posts it; a stale head is re-read.
+  // change signs a tree statement on the verified head and posts it as a write with its intent
+  // (write); a stale head is re-read.
   async change(input: TreeChange, expect?: string): Promise<void> {
     const { vault } = this.need(expect);
     for (let attempt = 0; ; attempt++) {
-      // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
-      const checkpoint = await this.fresh();
-      const op = this.b.call('treeChange', input);
-      const r = await this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint });
+      let checkpoint: Checkpoint | undefined, op: unknown;
+      const r = await this.write(vault, async () => {
+        // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
+        checkpoint = await this.fresh();
+        op = this.b.call('treeChange', input);
+        return { Op: op };
+      }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
       if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
       await response(r);
-      break;
+      return;
     }
-    await this.sync();
   }
 
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
@@ -757,8 +1081,7 @@ export class VaultSession {
     const sealed = new Blob(parts);
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
     await this.send(vault, id, end.manifest, sealed, done => progress(0.5 + done / sealed.size / 2));
-    if (replace) await this.sync();
-    else await this.change({ Action: 'create', Kind: 'file', Item: id, Parent: parent, Name: name }, vault);
+    if (!replace) await this.change({ Action: 'create', Kind: 'file', Item: id, Parent: parent, Name: name }, vault);
   }
 
   private async send(vault: string, id: string, manifest: Manifest, sealed: Blob, progress: (done: number) => void) {
@@ -787,7 +1110,10 @@ export class VaultSession {
       offset = end; failures = 0;
       progress(offset);
     }
-    await this.api('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+    // The completion is the version's feed write: it carries the version's intent.
+    const done = await this.write(vault, async () => ({ Revision: manifest }),
+      async header => this.request('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()), 'KyDrive-Vault-Intent': header }));
+    await response(done);
   }
 
   // download streams the version the verified tree names through the WebAssembly, which opens

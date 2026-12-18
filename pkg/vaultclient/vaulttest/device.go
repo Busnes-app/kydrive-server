@@ -26,6 +26,10 @@ type Result struct {
 	Ack         string             `json:"ack,omitempty"`
 	Restart     *vault.FeedRestart `json:"restart,omitempty"`
 	IntentID    string             `json:"intent_id,omitempty"`
+	// Session and Tree are what an open showed: the membership and the feed every floor
+	// confirmed. A client lists and writes from exactly these.
+	Session *vaultclient.Session `json:"-"`
+	Tree    *vaultclient.Tree    `json:"-"`
 }
 
 // Device is the client under test. Each call is a new start of the app over the same storage.
@@ -103,6 +107,8 @@ type Reference struct {
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
+	skipFullHold, skipHold, skipReserve, skipReserveHold, skipReserveGate       bool
+	skipPendingHold                                                             bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -230,11 +236,16 @@ var codes = []struct {
 	{vaultclient.ErrFeedRolledBack, RolledBack},
 	{vaultclient.ErrFeedBehind, Behind},
 	{vaultclient.ErrFeedCancelledSaved, CancelledSaved},
+	{vaultclient.ErrFeedPastHold, PastHold},
 	{vaultclient.ErrCancelledDamaged, CancelledDamaged},
+	{vaultclient.ErrAccountTooManyCancelled, AccountTooManyCancelled},
 	{vaultclient.ErrTooManyCancelled, TooManyCancelled},
+	{vaultclient.ErrTooManyVaults, TooManyVaults},
 	{vaultclient.ErrIntentDamaged, IntentDamaged},
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
+	{errRecordFull, RecordFull},
+	{errReserveMissing, ReserveMissing},
 	{errUnrecorded, Unrecorded},
 	{vaultclient.ErrRestoreNotCovered, RestoreNotCovered},
 	{vaultclient.ErrRestoreNotice, RestoreNotice},
@@ -243,6 +254,27 @@ var codes = []struct {
 
 // errUnrecorded: §4.4's "Can't record this workspace for your other devices right now".
 var errUnrecorded = errors.New("Can't record this workspace for your other devices right now. Try again shortly.")
+
+// errReserveMissing: KyIdentity's reads name no cancellation reserve (ReserveMissing). Such a
+// KyIdentity would refuse the claim that records a cancellation in a full record, so the
+// cancellation would stay on the cancelling device alone and another device could accept the
+// cancelled write once space is freed. No vault opens; it is a configuration the administrator
+// fixes, not a state a device works around.
+var errReserveMissing = errors.New("Encrypted workspaces can't open on this server: its sign-on server is too old to record cancelled changes in a full device record. Tell your administrator to update it.")
+
+// errRecordFull: KyIdentity answered 409 seen_heads_full. It is an errUnrecorded: nothing new is
+// recorded, the intents stay and writes are held. Retrying does not help until space is freed:
+// another device moves its pin forward, a device is unlinked (90 days idle at the latest), or the
+// quota is raised.
+var errRecordFull error = recordFull{}
+
+type recordFull struct{}
+
+func (recordFull) Error() string {
+	return "This account's device record is full, so changes can't be recorded for your other devices."
+}
+
+func (recordFull) Is(target error) bool { return target == errUnrecorded }
 
 // Code is the outcome code of a vaultclient error.
 func Code(err error) string {
@@ -267,8 +299,15 @@ type opened struct {
 	tree      *vaultclient.Tree
 	record    *vaultclient.SeenRecord // nil: no record yet, or none available
 	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
-	cancelled vaultclient.Cancelled
-	intents   []vaultclient.WriteIntent
+	// feedRefused: the feed holds a cancelled write, so publish records evidence or a hold
+	// for it without checking it again.
+	feedRefused bool
+	cancelled   vaultclient.Cancelled
+	intents     []vaultclient.WriteIntent
+	// acknowledge says whether the user chose to open past a covering restart (§5.2); acks are
+	// the ones this open accepted, saved with its pins.
+	acknowledge func(hash string) bool
+	acks        []string
 }
 
 func (o *opened) slot(vaultID string) *vaultclient.SeenSlot {
@@ -324,7 +363,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	in := vaultclient.HistoryInput{Invite: r.cfg.Invite, Records: records, Keys: r.cfg.Keys, Checkpoint: cp,
+	in := vaultclient.HistoryInput{Invite: r.cfg.Invite, Records: records, Keys: r.cfg.Keys, Recovery: r.cfg.Recovery, Checkpoint: cp,
 		WitnessKey: r.cfg.WitnessKey, Pin: st.MembershipPin, FirstOpen: st.MembershipPin == nil}
 	if slot := o.slot(r.vault()); slot != nil {
 		in.Pins = []vault.Head{slot.Membership}
@@ -364,14 +403,17 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 		return nil, true, nil
 	}
 	for attempt := 0; ; attempt++ {
-		logs, available, err := t.SeenHeads(pin)
+		logs, available, reserve, err := t.SeenHeads(pin)
 		if err != nil || !available {
 			return nil, false, err
 		}
+		if len(logs) == 0 && pin != nil {
+			return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
+		}
+		if !reserve && !r.skipReserveGate {
+			return nil, true, errReserveMissing
+		}
 		if len(logs) == 0 {
-			if pin != nil {
-				return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
-			}
 			if r.launch() {
 				return nil, true, nil
 			}
@@ -458,6 +500,21 @@ func restartLink(membership string, r vault.FeedRestart) string {
 	return vault.Link{Sequence: 2, Previous: vault.FeedLog(membership, r.Epoch), Record: vault.FeedEntry{Restart: &r}.Record()}.Hash()
 }
 
+// RestartByLink is the restart of tree whose link hash is hash (Result.Ack), for the
+// acknowledgement a device shows.
+func RestartByLink(s *vaultclient.Session, tree *vaultclient.Tree, hash string) (vault.FeedRestart, bool) {
+	membership, ok := s.Head()
+	if !ok {
+		return vault.FeedRestart{}, false
+	}
+	for _, r := range tree.Restarts() {
+		if restartLink(membership.Log, r) == hash {
+			return r, true
+		}
+	}
+	return vault.FeedRestart{}, false
+}
+
 // coveringRestart is the restart of the verified feed that covers floor f without the feed
 // holding it: f is in From's epoch past From, or in an epoch the restart skipped.
 func coveringRestart(o *opened, f vault.Head) (string, bool) {
@@ -481,6 +538,16 @@ func coveringRestart(o *opened, f vault.Head) (string, bool) {
 }
 
 func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
+	return r.openWith(t, func(string) bool { return acknowledge })
+}
+
+// OpenAcknowledging opens like Open, acknowledging only the covering restarts whose hashes the
+// user was shown and accepted (Result.Ack of earlier opens); any other still asks (§5.2).
+func (r *Reference) OpenAcknowledging(t Transport, acks []string) (Result, error) {
+	return r.openWith(t, func(hash string) bool { return slices.Contains(acks, hash) })
+}
+
+func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (Result, error) {
 	o, refusal, err := r.open(t)
 	if err != nil {
 		return Result{}, err
@@ -508,28 +575,9 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 		return refused(refusal)
 	}
 	membership, _ := o.session.Head()
-
-	// §5.2: a restart covering one of this device's floors opens only once its user chose to.
-	var acks []string
-	floors := []vault.Head{}
-	if o.state.FeedPin != nil {
-		floors = append(floors, *o.state.FeedPin)
-	}
-	if s := o.slot(r.vault()); s != nil {
-		floors = append(floors, s.Feed)
-	}
-	for _, f := range floors {
-		if o.tree.Holds(f) || r.skipAck {
-			continue
-		}
-		hash, ok := coveringRestart(o, f)
-		if !ok || slices.Contains(o.state.Acks, hash) || slices.Contains(acks, hash) {
-			continue
-		}
-		if !acknowledge {
-			return Result{Code: AckRequired, Ack: hash}, nil
-		}
-		acks = append(acks, hash)
+	o.acknowledge = acknowledge
+	if hash, ok := r.unacknowledged(o); ok {
+		return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
 	}
 
 	// Reconcile every stored intent (§4.4).
@@ -611,19 +659,53 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	if rs := o.tree.Restarts(); o.tree.Epoch() > 0 && len(rs) > 0 {
 		slot.Via = restartLink(membership.Log, rs[len(rs)-1])
 	}
-	rec, err := r.publish(t, o, &slot, evidence)
-	if errors.Is(err, vaultclient.ErrTooManyCancelled) && rec == nil && !r.skipCapFallback {
-		// The record cannot take the evidence (§4.4 caps): it records the head alone, and the
-		// cancelled intents stay, holding writes.
-		if rec, err = r.publish(t, o, &slot, nil); err == nil {
-			err = vaultclient.ErrTooManyCancelled
+	// A hold the record carries is kept (CheckFeed admitted only its head); a write this device's
+	// full list could not take is held here too, so the other devices stop where this one does.
+	if s := o.slot(r.vault()); s != nil && s.Held || slices.Contains([]string{TooManyCancelled, AccountTooManyCancelled}, res.Code) && !r.skipHold {
+		slot.Held = true
+	}
+	rec, err := r.publish(t, o, &slot, evidence, ReserveNone)
+	var capped error
+	if errors.Is(err, vaultclient.ErrTooManyCancelled) && (rec == nil || !slot.Held) && !r.skipCapFallback {
+		// The record cannot take the evidence (§4.4 caps): it records the head with the vault's
+		// hold instead, which every device then honours, and the cancelled intents stay. Never
+		// the head alone: another device, with neither the intent nor the evidence, would
+		// accept the cancelled write if it landed later.
+		capped, evidence = err, nil
+		slot.Held = !r.skipHold
+		if rec, err = r.publish(t, o, &slot, nil, ReserveNone); err == nil {
+			err = capped
 		}
+	}
+	// A full record (409 seen_heads_full) must still learn of a cancellation before this device
+	// treats it as held: once space is freed, another device would otherwise accept the
+	// cancelled write if it reached the feed first. KyIdentity's reserve takes the evidence, or
+	// a hold (reserve).
+	if errors.Is(err, errRecordFull) && (len(evidence) > 0 || slot.Held) && r.reserve(t, o, &slot, evidence) {
+		if s := o.slot(r.vault()); s != nil && s.Held {
+			if s.Feed != head {
+				return Result{Code: PastHold}, nil // the hold the record now carries is at another head
+			}
+			slot, evidence = *s, nil
+		}
+		if rec, err = r.publish(t, o, &slot, evidence, ReserveNone); err == nil && capped != nil {
+			err = capped
+		}
+	}
+	var ack errAckRequired
+	if errors.As(err, &ack) {
+		return Result{Code: AckRequired, Ack: string(ack), Session: o.session, Tree: o.tree}, nil
 	}
 	switch {
 	case errors.Is(err, vaultclient.ErrTooManyCancelled) && rec != nil:
-		res.Code = TooManyCancelled // the head is recorded; the intent stays and writes are held
+		res.Code = Code(err) // the head is recorded; the intent stays and writes are held
 	case err != nil && !errors.Is(err, errUnrecorded):
-		return refused(err)
+		return refused(err) // ErrTooManyVaults among them: a vault past the cap never opens
+	}
+	// A full record (409 seen_heads_full) is held, not broken: what the record already holds is
+	// shown read-only, every intent stays, and nothing else is shown.
+	if errors.Is(err, errRecordFull) && !r.skipFullHold {
+		res.Code = RecordFull
 	}
 	if rec == nil && !r.skipPublish {
 		switch {
@@ -631,10 +713,12 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 			// The mutation: the head this device recorded and showed before.
 		case slices.ContainsFunc(publish, func(in vaultclient.WriteIntent) bool { return in.Head == head }):
 			res.NotRecorded = true // its own write: shown with the marker, never pinned
+		case errors.Is(err, errRecordFull):
+			return Result{Code: RecordFull}, nil
 		default:
 			return Result{Code: Unrecorded}, nil
 		}
-		res.Shown, res.Held = &head, remaining()
+		res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || slot.Held, o.session, o.tree
 		return res, nil
 	}
 	set := map[string][]byte{}
@@ -647,7 +731,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	if rec != nil {
 		put(r.seenKey(), rec.Pin())
 	}
-	for _, a := range acks {
+	for _, a := range o.acks {
 		set[r.ackPrefix()+a] = []byte("1")
 	}
 	var remove []string
@@ -656,7 +740,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 		res.Intents[in.ID] = IntentPublished
 	}
 	// The record holds the head; cancelled intents go only once it holds their evidence too.
-	if err == nil {
+	if rec != nil && len(evidence) > 0 && rec.HoldsEvidence(evidence) {
 		for _, in := range cancelled {
 			remove = append(remove, r.intentPrefix()+in.ID)
 			res.Intents[in.ID] = IntentCancelled
@@ -665,13 +749,49 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 	if err := r.storage.Update(set, remove); err != nil {
 		return Result{}, err
 	}
-	res.Shown, res.Held = &head, remaining()
+	if slot.Held && res.Code == OK {
+		res.Code = VaultHeld // held by another device's cap: read-only here as well
+	}
+	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull || slot.Held, o.session, o.tree
 	return res, nil
 }
 
+// unacknowledged is a restart covering a floor of this device, its feed pin or the record's
+// slot, that its user has not chosen to open (§5.2); those the user chose join o.acks.
+func (r *Reference) unacknowledged(o *opened) (string, bool) {
+	floors := []vault.Head{}
+	if o.state.FeedPin != nil {
+		floors = append(floors, *o.state.FeedPin)
+	}
+	if s := o.slot(r.vault()); s != nil {
+		floors = append(floors, s.Feed)
+	}
+	for _, f := range floors {
+		if o.tree.Holds(f) || r.skipAck {
+			continue
+		}
+		hash, ok := coveringRestart(o, f)
+		if !ok || slices.Contains(o.state.Acks, hash) || slices.Contains(o.acks, hash) {
+			continue
+		}
+		if o.acknowledge == nil || !o.acknowledge(hash) {
+			return hash, true
+		}
+		o.acks = append(o.acks, hash)
+	}
+	return "", false
+}
+
+// errAckRequired is a restart a re-read record's floor needs acknowledged before anything is shown.
+type errAckRequired string
+
+func (e errAckRequired) Error() string { return "the restored copy must be accepted first" }
+
 // publishPending puts the evidence of every stored intent already on the cancelled list into the
 // record, every slot unchanged, so the account's other devices refuse a feed holding it too; each
-// intent goes once its evidence counts. The vault stays closed either way.
+// intent goes once its evidence counts. Past a cap it holds the vault at the heads the record
+// holds instead, and a full record takes either from the reserve, as at cancel time. The vault
+// stays closed either way.
 func (r *Reference) publishPending(t Transport, o *opened) error {
 	if r.skipEvidencePublish {
 		return nil
@@ -688,10 +808,86 @@ func (r *Reference) publishPending(t Transport, o *opened) error {
 	if len(evidence) == 0 {
 		return nil
 	}
-	if _, err := r.publish(t, o, nil, evidence); err != nil {
-		return nil // not yet: the intents stay for a later open
+	o.feedRefused = true
+	_, err := r.publish(t, o, nil, evidence, ReserveNone)
+	// Past a cap the record cannot take the evidence: it holds the vault at the heads it records
+	// instead, exactly as at cancel time, and a full record takes either from the reserve. Never
+	// neither: another device, with neither the intent nor the evidence, would accept the
+	// cancelled write this feed holds.
+	var hold *vaultclient.SeenSlot
+	if s := o.slot(r.vault()); s != nil && errors.Is(err, vaultclient.ErrTooManyCancelled) && !r.skipPendingHold {
+		h := *s
+		h.Held = true
+		hold = &h
+		_, err = r.publish(t, o, hold, nil, ReserveNone)
+	}
+	if errors.Is(err, errRecordFull) {
+		if hold != nil {
+			r.reserve(t, o, hold, nil)
+		} else {
+			r.reserve(t, o, nil, evidence)
+		}
+	}
+	if o.record == nil || !o.record.HoldsEvidence(evidence) {
+		return nil // not yet, or the record holds the vault instead: the intents stay
 	}
 	return r.storage.Update(nil, remove)
+}
+
+// reserve records a cancellation KyIdentity refused for space (409 seen_heads_full): its
+// evidence, or for a held slot (a cap, or this device's full list) the vault's hold. Until the
+// record has one or the other, a device that never saw the cancellation accepts the cancelled
+// write once space is freed, so the device spends KyIdentity's cancellation reserve on it:
+//
+//  1. ReserveEvidence: the evidence alone, every slot unchanged; or for a held slot, the vault's
+//     hold.
+//  2. If that does not fit either, ReserveHold: one entry holding every vault of the account.
+//     After it no cancellation needs space (each hold refuses every cancelled write of its
+//     vault), so KyIdentity's hold tier, kept for this one entry, always takes it.
+//
+// A hold puts the cancelling vault's slot at slot, the head this open verified against every
+// floor, the record and the cancelled list, as an ordinary publish would; every other head is
+// unchanged. With no slot (a refused feed) the vault is held at the heads the record holds.
+//
+// It reports whether the record now refuses the cancelled write on every device: it holds the
+// evidence, or holds the vault. Otherwise (a KyIdentity without the reserve refuses the claim,
+// an outage) nothing is recorded and the caller stays held (RecordFull): the intent and the list
+// stay, and the next open tries again.
+func (r *Reference) reserve(t Transport, o *opened, slot *vaultclient.SeenSlot, evidence []vaultclient.SeenEvidence) bool {
+	covered := func() bool {
+		if s := o.slot(r.vault()); s != nil && s.Held {
+			return true
+		}
+		return len(evidence) > 0 && o.record != nil && o.record.HoldsEvidence(evidence)
+	}
+	if r.skipReserve || covered() {
+		return covered()
+	}
+	var hold *vaultclient.SeenSlot
+	if slot != nil {
+		h := *slot
+		h.Held = true
+		hold = &h
+	}
+	var err error
+	if slot != nil && slot.Held {
+		_, err = r.publish(t, o, hold, nil, ReserveEvidence)
+	} else {
+		_, err = r.publish(t, o, nil, evidence, ReserveEvidence)
+	}
+	if covered() {
+		return true
+	}
+	if !errors.Is(err, errRecordFull) && !errors.Is(err, vaultclient.ErrTooManyCancelled) || r.skipReserveHold {
+		return false
+	}
+	r.publish(t, o, hold, nil, ReserveHold)
+	return covered()
+}
+
+// everyVaultHeld reports whether every slot of rec's head entry is held.
+func everyVaultHeld(rec *vaultclient.SeenRecord) bool {
+	return rec != nil && !slices.ContainsFunc(rec.Entry.Slots, func(s vaultclient.SeenSlot) bool { return !s.Held })
 }
 
 // recordHolds reports whether rec's head entry holds slot's heads for its vault (any record
@@ -701,7 +897,7 @@ func recordHolds(rec *vaultclient.SeenRecord, slot *vaultclient.SeenSlot) bool {
 		return rec != nil
 	}
 	s, ok := rec.Slot(slot.Vault)
-	return ok && s.Feed == slot.Feed && s.Membership == slot.Membership
+	return ok && s.Feed == slot.Feed && s.Membership == slot.Membership && s.Held == slot.Held
 }
 
 // publish makes the record hold slot and evidence: it appends an entry unless the verified
@@ -709,8 +905,9 @@ func recordHolds(rec *vaultclient.SeenRecord, slot *vaultclient.SeenSlot) bool {
 // a record pin), re-reads after every PUT (live, from the record pin), and after a 412 checks the
 // feed against the new record and tries again, three times at most. It returns the record that
 // holds both; or, with errUnrecorded, the newest verified record if it holds slot, else nil. A
-// nil slot publishes evidence alone, every slot unchanged.
-func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, evidence []vaultclient.SeenEvidence) (*vaultclient.SeenRecord, error) {
+// nil slot publishes evidence alone, every slot unchanged. reserve is the KyIdentity reserve tier
+// the appends claim; with ReserveHold every slot is held as well (reserve).
+func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, evidence []vaultclient.SeenEvidence, reserve string) (*vaultclient.SeenRecord, error) {
 	rec := o.record
 	if r.skipPublish {
 		return rec, nil
@@ -718,14 +915,18 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 	if !o.available {
 		return nil, errUnrecorded
 	}
+	holdAll := reserve == ReserveHold
 	holding := func(rec *vaultclient.SeenRecord) *vaultclient.SeenRecord {
 		if recordHolds(rec, slot) {
 			return rec
 		}
 		return nil
 	}
+	done := func(rec *vaultclient.SeenRecord) bool {
+		return recordHolds(rec, slot) && rec.HoldsEvidence(evidence) && (!holdAll || everyVaultHeld(rec))
+	}
 	reanchor := rec != nil && o.state.SeenPin != nil && rec.WitnessRestoredMS > rec.Entry.SeenRestoredMS
-	if recordHolds(rec, slot) && rec.HoldsEvidence(evidence) && !reanchor {
+	if done(rec) && !reanchor {
 		return rec, nil
 	}
 	for conflicts := 0; ; {
@@ -736,6 +937,11 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		}
 		if slot != nil {
 			slots = append(slices.DeleteFunc(slots, func(s vaultclient.SeenSlot) bool { return s.Vault == slot.Vault }), *slot)
+		}
+		if holdAll {
+			for i := range slots {
+				slots[i].Held = true
+			}
 		}
 		if rec == nil {
 			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, slots, evidence, 0, false)
@@ -752,7 +958,7 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		answer := PutAccepted
 		for _, w := range writes {
 			var err error
-			if answer, err = t.PutSeen(w); err != nil {
+			if answer, err = t.PutSeen(w, reserve); err != nil {
 				return nil, err
 			}
 			if answer != PutAccepted {
@@ -771,13 +977,19 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		// §4.3 again against the record just read: another device's entry may hold newer heads or
 		// evidence against this feed. Evidence alone is published for a feed already refused.
 		o.record = next
-		if slot != nil {
+		if slot != nil && !o.feedRefused {
 			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
 				return nil, errors.Join(refusal, err)
 			}
+			if hash, ok := r.unacknowledged(o); ok {
+				return nil, errAckRequired(hash)
+			}
 		}
-		if recordHolds(next, slot) && next.HoldsEvidence(evidence) {
+		if done(next) {
 			return next, nil
+		}
+		if answer == PutFull {
+			return holding(next), errRecordFull // checked against the record just read
 		}
 		if answer != PutPreconditionFailed {
 			return holding(next), errUnrecorded
@@ -845,3 +1057,45 @@ func (r *Reference) Restore(t Transport) (Result, error) {
 }
 
 func (r *Reference) NewIntentID(now time.Time) (string, error) { return vaultclient.NewIntentID(now) }
+
+// Usage is what the account's record holds against its caps.
+type Usage struct {
+	Code string `json:"code"`
+	// Vaults and Evidence are the record head's slot and evidence counts (0 with no record yet).
+	Vaults   int                    `json:"vaults"`
+	Evidence int                    `json:"evidence"`
+	Limits   vaultclient.SeenLimits `json:"limits"`
+}
+
+// Usage reads the account's record live from the record pin (§4.2), as an open does, and counts
+// what its head holds. A client checks it before it creates a vault: with MaxSeenVaults vaults
+// recorded it refuses (TooManyVaults), since the new vault could never open. A record that is
+// unavailable or does not verify is Unrecorded or its refusal, and nothing is created. Usage
+// stores nothing; the open that follows is still the check (two clients creating at once both
+// pass here, and the open of the 257th is refused).
+func (r *Reference) Usage(t Transport) (Usage, error) {
+	u := Usage{Code: OK, Limits: vaultclient.Limits()}
+	pin, err := getJSON[vaultclient.SeenPin](r.storage, r.seenKey())
+	if err != nil {
+		return Usage{}, err
+	}
+	rec, available, err := r.readRecord(t, pin)
+	switch {
+	case err != nil && Code(err) == Refused:
+		return Usage{}, err
+	case err != nil:
+		u.Code = Code(err)
+		return u, nil
+	case !available:
+		u.Code = Unrecorded
+		return u, nil
+	}
+	if rec == nil {
+		return u, nil
+	}
+	u.Vaults, u.Evidence = len(rec.Entry.Slots), len(rec.Entry.Evidence)
+	if _, recorded := rec.Slot(r.vault()); u.Vaults >= vaultclient.MaxSeenVaults && !recorded {
+		u.Code = TooManyVaults
+	}
+	return u, nil
+}
