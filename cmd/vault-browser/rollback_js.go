@@ -276,13 +276,17 @@ func (b *browser) intentCreate(input json.RawMessage) (any, error) {
 // seenSign signs a KyIdentity seen-heads request with this browser's device key
 // (KyIdentity docs/SEEN-HEADS.md, request authentication): P-256 over SHA-256 of
 // kyidentity-seen-heads-request-v1|origin|method|URI|date|nonce|If-Match or -|SHA-256(body)|SHA-256(token).
+// The token stays at KyDrive, which relays the request; the page has only its hex SHA-256.
 func (b *browser) seenSign(input json.RawMessage) (any, error) {
 	var in struct {
-		Origin, Method, Path, IfMatch, Token string
-		Body                                 []byte
+		Origin, Method, Path, IfMatch, TokenSHA256 string
+		Body                                       []byte
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return nil, err
+	}
+	if sum, err := hex.DecodeString(in.TokenSHA256); err != nil || len(sum) != sha256.Size || hex.EncodeToString(sum) != in.TokenSHA256 {
+		return nil, errors.New("Invalid record request")
 	}
 	if b.device == nil {
 		return nil, errors.New("Link this browser first")
@@ -295,7 +299,7 @@ func (b *browser) seenSign(input json.RawMessage) (any, error) {
 		return nil, err
 	}
 	date := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	fields := []string{in.Origin, in.Method, in.Path, date, base64.RawURLEncoding.EncodeToString(nonce), in.IfMatch, hexSum([]byte(in.Body)), hexSum([]byte(in.Token))}
+	fields := []string{in.Origin, in.Method, in.Path, date, base64.RawURLEncoding.EncodeToString(nonce), in.IfMatch, hexSum([]byte(in.Body)), in.TokenSHA256}
 	for _, f := range fields {
 		if f == "" || strings.ContainsAny(f, "|\r\n") {
 			return nil, errors.New("Invalid record request")

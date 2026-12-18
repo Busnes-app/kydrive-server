@@ -25,16 +25,17 @@ func (s *Server) vaultWebConfig(w http.ResponseWriter, r *http.Request) {
 	enabled := v.WitnessURL != "" && origin != "" && s.vaultOrigin() == origin
 	w.Header().Set("Cache-Control", "no-store")
 	// The rollback-protection trust the web client takes from this page's own server (spec §7:
-	// the hosted page is trusted as KyDrive serves it): the restore notice trust and, when the
-	// seen-heads record is deployed, its witness key and KyIdentity's origin.
+	// the hosted page is trusted as KyDrive serves it): the restore notice trust, KyIdentity's origin
+	// when the seen-heads relay is deployed, and the seen-heads witness key when one is set.
 	notices := []string{}
 	for _, k := range v.RestoreKeys {
 		notices = append(notices, base64.StdEncoding.EncodeToString(k.Bytes()))
 	}
-	seen, identity := "", ""
+	seen := ""
 	if v.SeenWitness != nil {
-		seen, identity = base64.StdEncoding.EncodeToString(v.SeenWitness.Bytes()), canonicalOrigin(s.config.SSO.KySignOnIssuer)
+		seen = base64.StdEncoding.EncodeToString(v.SeenWitness.Bytes())
 	}
+	identity := s.seenHeadsOrigin()
 	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false,
 		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity})
 }

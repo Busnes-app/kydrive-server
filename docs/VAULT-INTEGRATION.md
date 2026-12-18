@@ -27,12 +27,17 @@ witness signing key, accounts and storage should be independent of the KyDrive d
 - Set `KYDRIVE_VAULT_WITNESS_URL` to the witness's HTTPS origin (loopback HTTP in
   development) to turn on the web vault ("Workspace vaults" below). Without it the web vault
   is off.
-- `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (set together) name the
-  seen-heads witness, a second witness that signs the account's seen-heads record at KyIdentity
-  (rollback protection spec §4.2), for the web client. Leave them unset for now: the web page
-  has no KyIdentity token for the record yet, so with them set the web client keeps every new
-  head closed. Unset, the web client checks the files against its own floors and the feed
-  witness only, with nothing recorded across the account's devices.
+- The web vault needs KySignOn (`KY_KYSIGNON_ISSUER`): every open reads the account's seen-heads
+  record at KyIdentity (rollback protection spec §4.2, §4.4) through KyDrive's relay
+  (`/api/vault-seen-heads`). KyDrive keeps each SSO sign-in's KyIdentity access and refresh
+  tokens, sealed under the deployment key, and attaches the access token; the page never sees it.
+  Enable refresh tokens for the `kydrive` client in KyIdentity, or the record becomes unreadable
+  15 minutes after sign-in until the user signs in again. Without KySignOn, or for a local
+  sign-in, the record is unavailable and the web vault stays closed.
+- `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (set together) are
+  optional: they name the seen-heads witness, a second witness that signs the record (row 5,
+  after launch). Unset, the record works without them: the web client reads it live on every
+  open and its record pin is the only check on KyIdentity (the launch read rule).
 - Set `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` together (with both vault
   keys) to CryptPad's two distinct HTTPS origins (matching `KY_VAULT_RELAY_ORIGIN` and
   `KY_VAULT_SANDBOX_ORIGIN`, separate from `KY_APP_URL`; loopback HTTP in development only). When

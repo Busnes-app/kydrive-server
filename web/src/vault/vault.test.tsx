@@ -44,6 +44,14 @@ async function readyVault(): Promise<{ s: VaultSession; vault: string; recovery:
 }
 
 describe('vault client', () => {
+  it('signs If-Match with the device key and passes the seen-heads relay its KyIdentity headers', async () => {
+    const { s } = await readyVault();
+    const sign = vi.spyOn(fake.bridge, 'call');
+    await s.request('PUT', '/api/vault-seen-heads', new Uint8Array([1]), { 'If-Match': 'h1', 'KyIdentity-Nonce': 'n1' });
+    expect(sign.mock.calls.find(([action]) => action === 'sign')?.[1]).toMatchObject({ Method: 'PUT', Path: '/api/vault-seen-heads', Headers: { 'If-Match': 'h1' } });
+    expect(fake.requests.at(-1)?.headers).toMatchObject({ 'if-match': 'h1', 'kyidentity-nonce': 'n1' });
+  });
+
   it('never sends the plaintext, names, passphrase, recovery key or key material in an upload, rename and download', async () => {
     const { s, vault, recovery } = await readyVault();
     expect(recovery).toBe(RECOVERY);

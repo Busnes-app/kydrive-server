@@ -1,10 +1,9 @@
 import { HttpError, record, response } from '../pages/drive/client';
 import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
-import { keyringScope } from './keyring';
 import type { Wrap } from './keyring';
 import { SeenRecord } from './seen';
-import type { SeenPin, SeenToken } from './seen';
+import type { SeenPin } from './seen';
 
 // The browser's vault client: every vault request is signed by the browser's linked device key
 // inside the WebAssembly, every name and byte is sealed or opened there, and every membership
@@ -13,9 +12,18 @@ import type { SeenPin, SeenToken } from './seen';
 // recovery key or key material: the WebAssembly keeps those.
 
 // The rollback trust (rollback protection spec §4.2, §5.1) comes from the page's own server too:
-// the restore notice trust, and the seen-heads witness key and KyIdentity origin while the
-// cross-device record is deployed.
+// the restore notice trust, KyIdentity's origin (the record, through KyDrive's relay) and the
+// optional seen-heads witness key.
 export type VaultConfig = { enabled: boolean; witness_key: string; origin: string; deployment?: string; notice_keys?: string[]; seen_witness_key?: string; identity_origin?: string };
+// vaultConfigFrom reads GET /api/vault/config: null unless the web vault is on; each rollback trust
+// field is kept only when well formed.
+export function vaultConfigFrom(v: unknown): VaultConfig | null {
+  if (!record(v) || v.enabled !== true || typeof v.witness_key !== 'string' || !v.witness_key || typeof v.origin !== 'string') return null;
+  const text = (x: unknown) => typeof x === 'string' && x ? x : undefined;
+  const keys = Array.isArray(v.notice_keys) && v.notice_keys.every(k => typeof k === 'string') ? v.notice_keys as string[] : undefined;
+  return { enabled: true, witness_key: v.witness_key, origin: v.origin, deployment: text(v.deployment), notice_keys: keys,
+    seen_witness_key: text(v.seen_witness_key), identity_origin: text(v.identity_origin) };
+}
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
 export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; name: string; name_error?: boolean };
 export type Entitled = { user_id: string; name: string; role: string };
@@ -164,7 +172,6 @@ export class VaultSession {
   private acked: { vault: string; hashes: string[] } | null = null;
   private posted: { vault: string; restart: string } | null = null;
   private holding = '';
-  private seenToken: SeenToken = async () => null;
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -173,9 +180,6 @@ export class VaultSession {
   useKeyring(keys: Wrap) { this.keys = keys; }
 
   hasKey(): boolean { return localStorage.getItem(keyName(this.user)) !== null; }
-  // useSeenToken gives the record its KyIdentity access token; without one the record is
-  // unavailable, so a new head stays closed while the record is deployed.
-  useSeenToken(token: SeenToken) { this.seenToken = token; }
   assurance(): Assurance { return this.assured; }
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
@@ -185,7 +189,7 @@ export class VaultSession {
     if (this.isWiped()) throw new DeviceWiped();
     const binary = ArrayBuffer.isView(body);
     const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
-    const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => ['content-range', 'kydrive-vault-intent'].includes(name.toLowerCase())));
+    const signed = Object.fromEntries(Object.entries(extra).filter(([name]) => ['content-range', 'if-match', 'kydrive-vault-intent'].includes(name.toLowerCase())));
     const headers = this.b.call<Record<string, string>>('sign', { Origin: this.origin, Method: method, Path: path, Body: toBase64(bytes), Headers: signed });
     if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
     const r = await fetch(path, { method, headers: { ...headers, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error' });
@@ -660,11 +664,12 @@ export class VaultSession {
     return id;
   }
 
+  // seenRecord is the account's record through KyDrive's relay, or null without KyIdentity: the
+  // record is then unavailable and a new head stays closed. The seen-heads witness is optional.
   private seenRecord(): SeenRecord | null {
-    const scope = keyringScope();
-    if (!this.config.seen_witness_key || !this.config.identity_origin || !scope) return null;
-    return new SeenRecord(this.b, this.config.identity_origin, scope[2], this.seenToken,
-      (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body));
+    if (!this.config.identity_origin) return null;
+    return new SeenRecord(this.b, this.config.identity_origin, (method, path, body, extra) => this.request(method, path, body, extra),
+      this.config.seen_witness_key ? (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body) : null);
   }
 
   // deviceConfig is the device's own configuration (pkg/vaultclient/vaulttest Config); the

@@ -26,8 +26,13 @@ Interface and behaviour changes, newest first.
   recorded for your other devices" marker, Accept the restored copy only with an operator notice,
   and Discard newer changes… behind the typed workspace name. New settings
   `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` with the relay
-  `GET`/`POST /api/vault-seen-witness/{log}`; `GET /api/vault/config` adds `deployment`,
-  `notice_keys` and, with the seen-heads witness, `seen_witness_key` and `identity_origin`.
+  `GET`/`POST /api/vault-seen-witness/{log}`, both optional; `GET /api/vault/config` adds
+  `deployment`, `notice_keys`, `identity_origin` (with KySignOn) and `seen_witness_key` (with the
+  seen-heads witness), and the page now passes them to the vault client. The seen-heads record is
+  read through KyDrive's relay (`/api/vault-seen-heads`): KyDrive keeps each SSO sign-in's
+  KyIdentity tokens sealed in the new `sessions.identity_tokens` column (migration 21), refreshes
+  them, and attaches the access token; the page signs over its hash. Without KySignOn the web
+  vault stays closed.
   `vaulttest` adds `Config.Recovery`, `Result.Session`/`Tree`, `RestartByLink`, `OpenAcknowledging`; with no
   seen-heads witness key the suite runs row 2b's launch mode (record read live, no witness). The web vault's old browser-side feed check and
   restored-copy flow are removed.

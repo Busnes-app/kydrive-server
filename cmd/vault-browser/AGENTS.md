@@ -41,12 +41,15 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   void. `intentCreate` makes a write intent on the shown head (refused while one is stored) and
   returns its storage key, stored form and `KyDrive-Vault-Intent` header; the page saves it
   before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
-  device key and `seenOp` an append or pin with the record key (KyIdentity `docs/SEEN-HEADS.md`).
+  device key over `TokenSHA256`, the hex SHA-256 of the access token KyDrive's relay attaches
+  (the page never holds the token; `TestSeenSign`), and `seenOp` an append or pin with the record
+  key (KyIdentity `docs/SEEN-HEADS.md`).
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.
 `TestWebConformance` plays every conformance scenario through `kyDriveVaultAsync` and real
-`localStorage`: Node has none, so it skips there and `web/browser/vault-conformance.spec.mjs`
+`localStorage`, a two-device scenario with one `webDevice` per device, each with its own storage
+swapped into the page for each call: Node has none, so it skips there and `web/browser/vault-conformance.spec.mjs`
 runs it in Chromium (`KYDRIVE_REQUIRE_BROWSER_STORAGE=1` makes a missing `localStorage` fail).
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.

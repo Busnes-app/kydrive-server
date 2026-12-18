@@ -59,6 +59,7 @@ func (s *Server) vaultRoutes() {
 			s.mux.HandleFunc("POST /api/vault-seen-witness/{log}", s.vaultDevice(s.vaultSeenWitness))
 		}
 	}
+	s.seenRoutes()
 	s.mux.HandleFunc("POST /api/vault-relay/check", s.vaultRelayCheck)
 	s.mux.HandleFunc("POST /api/vault-relay/gateway", s.vaultGatewaySync)
 	s.mux.HandleFunc("PUT /api/vault-relay/checkpoint", s.vaultRelayCheckpoint)

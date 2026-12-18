@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { SeenRecord } from './seen';
+import { vaultConfigFrom } from './client';
 import type { Bridge } from './bridge';
 
-// A fake KyIdentity seen-heads API (KyIdentity docs/SEEN-HEADS.md) and seen-heads witness relay.
+// A fake KyDrive relay to KyIdentity's seen-heads API (KyIdentity docs/SEEN-HEADS.md) and to the
+// seen-heads witness.
 const ORIGIN = 'https://id.example.test';
 const link = (sequence: number) => ({ sequence, previous: sequence > 1 ? 'p' + (sequence - 1) : '', record: 'r' + sequence });
 const page = (log_index: number, sequences: number[], more: boolean, head: number | null, pinned = false) => ({
@@ -13,7 +15,9 @@ const page = (log_index: number, sequences: number[], more: boolean, head: numbe
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 
 let calls: { action: string; input: Record<string, unknown> }[];
-let sent: { url: string; init: RequestInit }[];
+type Sent = { url: string; init: { method: string; headers: Record<string, string>; body?: Uint8Array } };
+let sent: Sent[];
+let hashes: number;
 let witness: { method: string; log: string; body?: unknown }[];
 let witnessHead: number | null;
 const bridge = { call: (action: string, input: Record<string, unknown>) => {
@@ -25,20 +29,28 @@ const relay = async (method: 'GET' | 'POST', log: string, body?: unknown) => {
   if (method === 'POST') { witnessHead = Math.max(witnessHead ?? 0, ...(body as { link: { sequence: number } }[]).map(r => r.link.sequence)); return json({}); }
   return witnessHead === null ? json({ error: 'Not found' }, 404) : json({ head: { log, sequence: witnessHead, hash: 'h' } });
 };
-const serve = (answer: (url: URL, init: RequestInit) => Response) => vi.stubGlobal('fetch', async (u: string, init: RequestInit) => { sent.push({ url: u, init }); return answer(new URL(u), init); });
-const record = (token: string | null = 'tok') => new SeenRecord(bridge, ORIGIN, 'sub-1', async () => token, relay);
+// answer serves the relayed requests; the token route answers the token hash (403 without one).
+let answer: (url: URL, init: Sent['init']) => Response = () => json({});
+const serve = (a: typeof answer) => { answer = a; };
+const request = (token: string | null) => async (method: string, path: string, body?: unknown, extra: Record<string, string> = {}) => {
+  if (path === '/api/vault-seen-heads/token') { hashes++; return token ? json({ token_sha256: `${token}-hash`, sub: 'sub-1' }) : json({ error: 'Sign in again' }, 403); }
+  const init = { method, headers: extra, body: body as Uint8Array | undefined };
+  sent.push({ url: path, init });
+  return answer(new URL(path, 'https://drive.example.test'), init);
+};
+const record = (token: string | null = 'tok', seenWitness = true) => new SeenRecord(bridge, ORIGIN, request(token), seenWitness ? relay : null);
+const RELAY = '/api/vault-seen-heads';
 
-beforeEach(() => { calls = []; sent = []; witness = []; witnessHead = null; });
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => { calls = []; sent = []; witness = []; witnessHead = null; hashes = 0; answer = () => json({}); });
 
 describe('seen-heads record', () => {
-  it('is unavailable without a KyIdentity token, and sends nothing', async () => {
+  it('is unavailable when KyDrive keeps no KyIdentity token, and relays nothing', async () => {
     serve(() => json({}));
     expect(JSON.parse(await record(null).heads('null'))).toEqual({ available: false });
     expect(sent).toEqual([]);
   });
 
-  it('reads the newest log page by page with the bearer token and the device signature, never cookies', async () => {
+  it('reads the newest log page by page through the relay, signed over the token hash', async () => {
     serve(url => {
       const log = Number(url.searchParams.get('log')), after = Number(url.searchParams.get('after'));
       if (log === 0) return json({ error: 'compacted' }, 410);
@@ -47,18 +59,33 @@ describe('seen-heads record', () => {
     });
     const got = JSON.parse(await record().heads('null'));
     expect(got).toEqual({ available: true, logs: [{ log: 2, links: [1, 2, 3].map(n => ({ link: link(n), sealed: 's' + n })) }] });
-    expect(sent.map(s => s.url.replace(ORIGIN, ''))).toEqual([0, '1&after=0', '2&after=0', '2&after=2'].map(q => typeof q === 'number' ? '/api/v1/drive/seen-heads?log=0&after=0' : `/api/v1/drive/seen-heads?log=${q}`));
-    for (const s of sent) {
-      expect(s.init.credentials).toBe('omit');
-      expect(s.init.headers).toMatchObject({ Authorization: 'Bearer tok', 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' });
-    }
-    expect(calls[0]).toMatchObject({ action: 'seenSign', input: { Origin: ORIGIN, Method: 'GET', Token: 'tok', IfMatch: '' } });
+    expect(sent.map(s => s.url)).toEqual(['0&after=0', '1&after=0', '2&after=0', '2&after=2'].map(q => `${RELAY}?log=${q}`));
+    for (const s of sent) expect(s.init.headers).toEqual({ 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' });
+    // The page signs KyIdentity's URI over the hash KyDrive gave it, asked for once.
+    expect(calls[0]).toMatchObject({ action: 'seenSign', input: { Origin: ORIGIN, Method: 'GET', Path: '/api/v1/drive/seen-heads?log=0&after=0', TokenSHA256: 'tok-hash', IfMatch: '' } });
+    expect(calls[0].input).not.toHaveProperty('Token');
+    expect(hashes).toBe(1);
+  });
+
+  it('hashes the token again and retries once when KyIdentity refuses it', async () => {
+    serve(() => json({ error: 'invalid_token' }, 401));
+    expect(JSON.parse(await record().heads('null'))).toEqual({ available: false });
+    expect(sent.length).toBe(2);
+    expect(hashes).toBe(2);
+  });
+
+  it('reads without a seen-heads witness, whose checkpoint is then unavailable', async () => {
+    serve(() => json(page(0, [1], false, 1)));
+    const r = record('tok', false);
+    expect(JSON.parse(await r.heads('null'))).toMatchObject({ available: true });
+    expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-0')))).toEqual({ available: false });
+    expect(witness).toEqual([]);
   });
 
   it('gives a pinned device served a gap no logs, which the device refuses', async () => {
     serve(() => json({ error: 'gone' }, 410));
     expect(JSON.parse(await record().heads(JSON.stringify({ log: 4, head: { log: 'seen-4', sequence: 7, hash: 'h7' } })))).toEqual({ available: true, logs: [] });
-    expect(sent[0].url).toBe(`${ORIGIN}/api/v1/drive/seen-heads?log=4&after=6`);
+    expect(sent[0].url).toBe(`${RELAY}?log=4&after=6`);
   });
 
   it('forwards the receipts the seen-heads witness lacks before asking for its checkpoint', async () => {
@@ -83,21 +110,35 @@ describe('seen-heads record', () => {
     status = 200;
     expect(JSON.parse(await r.put(write(2)))).toEqual({ answer: 'ok' });
     const puts = sent.filter(s => s.init.method === 'PUT');
-    expect((puts[1].init.headers as Record<string, string>)['If-Match']).toBe('h1');
-    expect(JSON.parse(new TextDecoder().decode(puts[1].init.body as Uint8Array))).toMatchObject({ log_index: 0, signature: 'opsig', record_key: 'rk' });
+    expect(puts[1].init.headers['If-Match']).toBe('h1');
+    expect(JSON.parse(new TextDecoder().decode(puts[1].init.body!))).toMatchObject({ log_index: 0, signature: 'opsig', record_key: 'rk' });
     expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'append', Origin: ORIGIN, Sub: 'sub-1', Generation: 3, Fields: ['0', '2', 'p1', 'r2'] } });
     expect(witness.at(-1)).toMatchObject({ method: 'POST', log: 'seen-0' });
     await r.put(write(3));
     const third = sent.filter(s => s.init.method === 'PUT')[2];
-    expect((third.init.headers as Record<string, string>)['If-Match']).toBe('h2');
-    expect(JSON.parse(new TextDecoder().decode(third.init.body as Uint8Array))).not.toHaveProperty('record_key');
+    expect(third.init.headers['If-Match']).toBe('h2');
+    expect(JSON.parse(new TextDecoder().decode(third.init.body!))).not.toHaveProperty('record_key');
   });
 
   it('reports a pin under the device ID with its counter', async () => {
     serve(() => json({}));
     await record().reportPin('0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', 5, { log: 2, head: { log: 'seen-2', sequence: 9, hash: 'h9' } });
-    expect(sent[0].url).toBe(`${ORIGIN}/api/v1/drive/seen-heads/pins/0f1e2d3c4b5a69788796a5b4c3d2e1f0`);
-    expect(JSON.parse(new TextDecoder().decode(sent[0].init.body as Uint8Array))).toEqual({ counter: 5, log_index: 2, sequence: 9, signature: 'opsig' });
+    expect(sent[0].url).toBe(`${RELAY}/pins/0f1e2d3c4b5a69788796a5b4c3d2e1f0`);
+    expect(calls[0]).toMatchObject({ action: 'seenOp' });
+    expect(calls[1]).toMatchObject({ action: 'seenSign', input: { Method: 'PUT', Path: '/api/v1/drive/seen-heads/pins/0f1e2d3c4b5a69788796a5b4c3d2e1f0' } });
+    expect(JSON.parse(new TextDecoder().decode(sent[0].init.body!))).toEqual({ counter: 5, log_index: 2, sequence: 9, signature: 'opsig' });
     expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'pin', Fields: ['0f1e2d3c4b5a69788796a5b4c3d2e1f0', '5', '2', '9'] } });
+  });
+});
+
+describe('vault config', () => {
+  it('keeps the rollback trust the server sends, and only well-formed fields', () => {
+    const base = { enabled: true, witness_key: 'wk', origin: 'https://drive.example.test' };
+    expect(vaultConfigFrom({ ...base, deployment: 'd1', notice_keys: ['nk'], seen_witness_key: 'sk', identity_origin: ORIGIN }))
+      .toEqual({ ...base, deployment: 'd1', notice_keys: ['nk'], seen_witness_key: 'sk', identity_origin: ORIGIN });
+    expect(vaultConfigFrom({ ...base, deployment: 1, notice_keys: [1], seen_witness_key: '', identity_origin: null }))
+      .toEqual({ ...base, deployment: undefined, notice_keys: undefined, seen_witness_key: undefined, identity_origin: undefined });
+    expect(vaultConfigFrom({ ...base, enabled: false })).toBeNull();
+    expect(vaultConfigFrom({ ...base, witness_key: '' })).toBeNull();
   });
 });

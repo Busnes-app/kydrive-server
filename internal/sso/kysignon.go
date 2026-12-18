@@ -57,6 +57,11 @@ func (k *KySignOnClient) ExchangeCode(ctx context.Context, code, verifier, redir
 	return claims, nil
 }
 
+// Refresh redeems a KySignOn refresh token for new tokens.
+func (k *KySignOnClient) Refresh(ctx context.Context, refresh string) (Tokens, error) {
+	return k.flow.refresh(ctx, refresh)
+}
+
 // VerifyLogoutToken verifies a back-channel logout token signed by KySignOn for this client.
 func (k *KySignOnClient) VerifyLogoutToken(ctx context.Context, raw string) (*LogoutClaims, error) {
 	return k.flow.verifyLogout(ctx, raw)

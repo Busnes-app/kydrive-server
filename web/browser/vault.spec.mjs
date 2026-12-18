@@ -11,6 +11,34 @@ const PASSPHRASE = 'browser vault passphrase 42';
 let keyed;
 const NOTICE = "Code not verified: you're trusting Ky's server for this page.";
 
+// withRecord serves the account's seen-heads record as KyDrive's relay would (the test server has
+// no KyIdentity): /api/vault/config names an identity origin, and one log, kept across this file's
+// browser contexts, answers reads and appends. It checks only If-Match; the device verifies every
+// entry it reads and signs every append.
+const seen = [];
+async function withRecord(context) {
+  const head = () => seen.length ? { log_index: 0, log: 'seen-0', sequence: seen.length, hash: `h${seen.length}` } : null;
+  await context.route('**/api/vault/config', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), identity_origin: 'https://identity.test' } });
+  });
+  await context.route('**/api/vault-seen-heads**', async route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.pathname.endsWith('/token')) return route.fulfill({ json: { token_sha256: 'ab'.repeat(32), sub: 'browser-sub' } });
+    if (url.pathname.includes('/pins/')) return route.fulfill({ json: {} });
+    if (req.method() === 'GET') {
+      if (url.searchParams.get('log') !== '0') return route.fulfill({ status: 404, json: { error: 'no log' } });
+      const after = Number(url.searchParams.get('after'));
+      return route.fulfill({ json: { log_index: 0, log: 'seen-0', entries: seen.filter(e => e.link.sequence > after), more: false, head: head(),
+        record_key: { fingerprint: seen.length ? 'fp' : '', generation: 1 } } });
+    }
+    if (req.headers()['if-match'] !== (head()?.hash ?? '0'.repeat(64))) return route.fulfill({ status: 412, json: { error: 'moved' } });
+    const put = JSON.parse(req.postData());
+    seen.push({ link: put.link, sealed: put.sealed });
+    return route.fulfill({ json: { receipt: { log: 'seen-0', link: put.link, signature: 'r' }, head: head() } });
+  });
+}
+
 async function signIn(page) {
   const api = page.request;
   await page.goto('/');
@@ -27,6 +55,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   test.setTimeout(120000);
   const sent = [];
   page.on('request', r => sent.push({ method: r.method(), url: r.url(), headers: r.headers(), body: r.postDataBuffer() ?? Buffer.alloc(0) }));
+  await withRecord(page.context());
   await signIn(page);
   const marker = `PLAINTEXT-${randomBytes(8).toString('hex')}`;
   const content = Buffer.concat([Buffer.from(marker), randomBytes(300000), Buffer.from(marker)]);
@@ -50,6 +79,10 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(recovery.length).toBeGreaterThan(20);
   await expect(page.getByText(/nobody can open your personal files again/)).toBeVisible();
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
+  // The record holds nothing earlier for the new vault, so the first open asks first.
+  const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
+  await expect(reduced).toBeVisible({ timeout: 20000 });
+  await reduced.getByRole('button', { name: 'Open' }).click();
   await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
   await expect(page.getByText(recovery)).toHaveCount(0);
   const mine = (await (await page.request.get('/api/drive/workspaces')).json()).find(w => w.kind === 'personal');
@@ -169,6 +202,7 @@ test('two tabs write the same vault', async ({ browser }, info) => {
   test.setTimeout(120000);
   expect(keyed, 'the vault test above ran').toBeTruthy();
   const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
   const events = [];
   const tab1 = await unlockedTab(context), tab2 = await unlockedTab(context);
   for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) {
@@ -215,6 +249,7 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   test.setTimeout(120000);
   expect(keyed, 'the vault test above ran').toBeTruthy();
   const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
   const tab1 = await unlockedTab(context), tab2 = await unlockedTab(context);
   let sending;
   const sent = new Promise(r => { sending = r; });

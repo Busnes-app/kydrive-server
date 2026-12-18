@@ -15,10 +15,37 @@ import (
 
 // webDevice is the web client as the conformance suite's Device: every open and restore goes
 // through the kyDriveVaultAsync global with a JavaScript transport, and everything it stores
-// goes to the page's real localStorage under the browser key names.
+// goes to the page's real localStorage under the browser key names. Each device is its own
+// browser: its storage is put in the page's localStorage for each call and taken out after.
 type webDevice struct {
-	b   *browser
-	cfg vaulttest.Config
+	b     *browser
+	cfg   vaulttest.Config
+	saved map[string]string
+}
+
+// current is the device whose browser the page's globals serve.
+var current *webDevice
+
+// use runs f with this device's browser behind the page's globals and its storage in the page's
+// localStorage.
+func (d *webDevice) use(f func() error) error {
+	if current != d {
+		register(d.b)
+		current = d
+	}
+	ls := js.Global().Get("localStorage")
+	ls.Call("clear")
+	for k, v := range d.saved {
+		ls.Call("setItem", k, v)
+	}
+	err := f()
+	d.saved = map[string]string{}
+	for i := range ls.Get("length").Int() {
+		k := ls.Call("key", i).String()
+		d.saved[k] = ls.Call("getItem", k).String()
+	}
+	ls.Call("clear")
+	return err
 }
 
 func newWebDevice(t *testing.T, cfg vaulttest.Config) *webDevice {
@@ -32,8 +59,7 @@ func newWebDevice(t *testing.T, cfg vaulttest.Config) *webDevice {
 		t.Fatal(err)
 	}
 	b := &browser{account: account{Token: "kyd_conformance", User: cfg.User, Org: cfg.Org}, identity: id, vault: session}
-	register(b)
-	return &webDevice{b: b, cfg: cfg}
+	return &webDevice{b: b, cfg: cfg, saved: map[string]string{}}
 }
 
 func (d *webDevice) storage() vaulttest.Device {
@@ -44,9 +70,12 @@ func (d *webDevice) storage() vaulttest.Device {
 	return vaulttest.NewReference(d.cfg, s)
 }
 
-func (d *webDevice) Seed(s vaulttest.State) error { return d.storage().Seed(s) }
-func (d *webDevice) Snapshot() (vaulttest.State, error) {
-	return d.storage().(*vaulttest.Reference).Snapshot()
+func (d *webDevice) Seed(s vaulttest.State) error {
+	return d.use(func() error { return d.storage().Seed(s) })
+}
+func (d *webDevice) Snapshot() (state vaulttest.State, err error) {
+	err = d.use(func() (err error) { state, err = d.storage().(*vaulttest.Reference).Snapshot(); return err })
+	return state, err
 }
 func (d *webDevice) NewIntentID(now time.Time) (string, error) { return vaultclient.NewIntentID(now) }
 
@@ -153,18 +182,22 @@ func (d *webDevice) async(action string, t vaulttest.Transport, ack []string) (v
 
 // Open is the page's flow: an open that asks for an acknowledgement stores nothing, and a user
 // who chooses to open the restored copy opens again acknowledging the restart it named.
-func (d *webDevice) Open(t vaulttest.Transport, ack bool) (vaulttest.Result, error) {
-	var acks []string
-	res, err := d.async("rollbackOpen", t, nil)
-	for err == nil && ack && res.Code == vaulttest.AckRequired && !slices.Contains(acks, res.Ack) {
-		acks = append(acks, res.Ack)
-		res, err = d.async("rollbackOpen", t, acks)
-	}
+func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result, err error) {
+	err = d.use(func() error {
+		var acks []string
+		res, err = d.async("rollbackOpen", t, nil)
+		for err == nil && ack && res.Code == vaulttest.AckRequired && !slices.Contains(acks, res.Ack) {
+			acks = append(acks, res.Ack)
+			res, err = d.async("rollbackOpen", t, acks)
+		}
+		return err
+	})
 	return res, err
 }
 
-func (d *webDevice) Restore(t vaulttest.Transport) (vaulttest.Result, error) {
-	return d.async("rollbackRestore", t, nil)
+func (d *webDevice) Restore(t vaulttest.Transport) (res vaulttest.Result, err error) {
+	err = d.use(func() (err error) { res, err = d.async("rollbackRestore", t, nil); return err })
+	return res, err
 }
 
 // The web client passes the rollback-protection conformance suite through the WebAssembly
@@ -180,18 +213,25 @@ func TestWebConformance(t *testing.T) {
 		}
 		t.Skip("needs browser storage")
 	}
+	current = nil
 	f, err := vaulttest.Generate(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	pairs := 0
 	for _, sc := range f.Scenarios {
 		ls.Call("clear")
-		if err := vaulttest.Play(sc, newWebDevice(t, sc.Config)); err != nil {
+		devices := []vaulttest.Device{newWebDevice(t, sc.Config)}
+		if sc.Second != nil {
+			devices = append(devices, newWebDevice(t, sc.Second.Config))
+			pairs++
+		}
+		if err := vaulttest.Play(sc, devices...); err != nil {
 			t.Errorf("%s (%s): %v", sc.Name, sc.Spec, err)
 		}
 	}
-	if len(f.Scenarios) < 40 {
-		t.Fatalf("only %d scenarios", len(f.Scenarios))
+	if len(f.Scenarios) < 40 || pairs < 2 {
+		t.Fatalf("only %d scenarios, %d with two devices", len(f.Scenarios), pairs)
 	}
 	ls.Call("clear")
 }

@@ -4,14 +4,17 @@ import type { Bridge } from './bridge';
 
 // The account's seen-heads record at KyIdentity (KyIdentity docs/SEEN-HEADS.md; rollback spec
 // §4.2) as the rollback device's record transport (cmd/vault-browser jsTransport). Every request
-// carries the KyIdentity access token for KyDrive and this browser's device signature (seenSign);
-// every append and pin is signed with the account's record key, its vault signing key (seenOp).
-// The seen-heads witness is reached through KyDrive's relay; its checkpoints are verified in the
-// WebAssembly. Nothing here logs a body, an entry or its size.
+// goes through KyDrive's relay (/api/vault-seen-heads), which attaches the KyIdentity access token
+// this page never sees; the page signs each request with its device key over the token's SHA-256
+// (seenSign), and every append and pin with the account's record key, its vault signing key
+// (seenOp), which KyDrive never holds. The optional seen-heads witness is reached through
+// KyDrive's other relay; its checkpoints are verified in the WebAssembly. Nothing here logs a
+// body, an entry or its size.
 
-// SeenToken is the KyIdentity access token for KyDrive, or null when this page has none: the
-// record is then unavailable and a new head stays closed (§4.4).
-export type SeenToken = () => Promise<string | null>;
+// Request is VaultSession.request: a device-signed request to KyDrive.
+export type Request = (method: string, path: string, body?: unknown, extra?: Record<string, string>) => Promise<Response>;
+// Witness relays to the seen-heads witness (GET or POST /api/vault-seen-witness/{log}).
+export type Witness = (method: 'GET' | 'POST', log: string, body?: unknown) => Promise<Response>;
 type Head = { log: string; sequence: number; hash: string };
 export type SeenPin = { log: number; head: Head };
 type Link = { sequence: number; previous: string; record: string };
@@ -21,6 +24,7 @@ type Receipt = { log: string; link: Link; signature: string };
 type Write = { log: number; link: { link: Link; sealed: string } };
 
 const API = '/api/v1/drive/seen-heads';
+const RELAY = '/api/vault-seen-heads';
 const EMPTY = '0'.repeat(64);
 // MAX_LOGS bounds the logs one read walks: a log rolls over at 512 entries.
 const MAX_LOGS = 4096;
@@ -33,22 +37,36 @@ export class SeenRecord {
   private pinned = false;
   private head = EMPTY;
   private receipts: Receipt[] = [];
+  private tokenSHA256 = '';
+  private sub = '';
 
-  // witness relays to the seen-heads witness (GET or POST /api/vault-seen-witness/{log}).
-  constructor(private readonly b: Bridge, private readonly origin: string, private readonly sub: string, private readonly token: SeenToken,
-    private readonly witness: (method: 'GET' | 'POST', log: string, body?: unknown) => Promise<Response>) {}
+  // witness is null without a seen-heads witness: the record is then read live on every open.
+  constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null) {}
 
+  // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
+  // account's KyIdentity subject; false when this sign-in has none.
+  private async identify(): Promise<boolean> {
+    const r = await this.request('GET', `${RELAY}/token`).catch(() => null);
+    const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
+    const ok = record(v) && typeof v.token_sha256 === 'string' && typeof v.sub === 'string' && v.sub !== '';
+    this.tokenSHA256 = ok ? v.token_sha256 as string : '';
+    this.sub = ok ? v.sub as string : '';
+    return ok;
+  }
+
+  // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
+  // refresh) since this page hashed it, so it hashes the token again and retries once.
   private async send(method: string, path: string, body?: unknown, ifMatch?: string): Promise<Response | null> {
-    const token = await this.token();
-    if (!token) return null;
-    const bytes = body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
-    const headers = this.b.call<Record<string, string>>('seenSign', { Origin: this.origin, Method: method, Path: path, IfMatch: ifMatch ?? '', Token: token, Body: toBase64(bytes) });
-    try {
-      return await fetch(this.origin + path, {
-        method, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error',
-        headers: { ...headers, Authorization: `Bearer ${token}`, ...(body !== undefined && { 'Content-Type': 'application/json' }), ...(ifMatch && { 'If-Match': ifMatch }) },
-      });
-    } catch { return null; }
+    const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if ((!this.tokenSHA256 || attempt) && !await this.identify()) return null;
+      const headers = this.b.call<Record<string, string>>('seenSign', { Origin: this.origin, Method: method, Path: path, IfMatch: ifMatch ?? '',
+        TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
+      let r: Response;
+      try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
+      if (r.status !== 401) return r;
+    }
+    return null;
   }
 
   // page reads one page; 'gap' is a compacted or missing log, null no answer.
@@ -99,6 +117,7 @@ export class SeenRecord {
   // response was lost), then returns the witness's checkpoint of it.
   async checkpoint(arg: string): Promise<string> {
     const log = JSON.parse(arg) as string;
+    if (!this.witness) return unavailable;
     try {
       let current = await this.witness('GET', log);
       const seen = current.ok ? (await current.clone().json() as { head?: { sequence?: number } }).head?.sequence ?? 0 : 0;
@@ -117,6 +136,7 @@ export class SeenRecord {
   // (offered as record_key while KyIdentity has none pinned), and forwards its receipt.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write, l = w.link.link;
+    if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,
       Fields: [String(w.log), String(l.sequence), l.previous || '-', l.record] });
     const r = await this.send('PUT', API, { log_index: w.log, link: l, sealed: w.link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }) }, this.head);
@@ -125,7 +145,7 @@ export class SeenRecord {
     if (!record(v) || !record(v.receipt) || !record(v.head) || typeof v.head.hash !== 'string') return JSON.stringify({ answer: '' });
     this.head = v.head.hash;
     this.pinned = true;
-    await this.witness('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
+    await this.witness?.('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
     return JSON.stringify({ answer: 'ok' });
   }
 
@@ -133,6 +153,7 @@ export class SeenRecord {
   // compaction keeps every entry from it. A failure keeps the server's older pin, which keeps
   // more entries, never fewer.
   async reportPin(device: string, counter: number, pin: SeenPin): Promise<void> {
+    if (!this.sub && !await this.identify()) return;
     const id = device.replace(/-/g, '');
     const op = this.b.call<{ signature: string }>('seenOp', { Op: 'pin', Origin: this.origin, Sub: this.sub, Generation: this.generation,
       Fields: [id, String(counter), String(pin.log), String(pin.head.sequence)] });
