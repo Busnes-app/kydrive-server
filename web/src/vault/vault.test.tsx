@@ -492,6 +492,17 @@ describe('vault client', () => {
     await expect(s.acceptRestart(other)).rejects.toBeInstanceOf(AckRequired);
   });
 
+  it('names a discard as no restore announced, with or without the protocol\'s no-notice value', async () => {
+    const { s, vault } = await readyVault();
+    const restart = { from: { log: `feed-${vault}`, sequence: 3 }, lost: { log: `feed-${vault}`, sequence: 5 }, epoch: 1, signer: 'u2' };
+    for (const notice of [undefined, '0'.repeat(64)]) {
+      fake.outcomes.push({ code: 'ack_required', ack: 'h', acknowledge: { ...restart, notice } });
+      await expect(s.loadTree()).rejects.toThrow('(no restore was announced)');
+    }
+    fake.outcomes.push({ code: 'ack_required', ack: 'h', acknowledge: { ...restart, notice: 'ab'.repeat(32) } });
+    await expect(s.loadTree()).rejects.toThrow('(restored from a backup)');
+  });
+
   it('shows what the device answered with the files: not recorded, held, reduced, too many cancelled', async () => {
     const { s, vault } = await readyVault();
     const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };

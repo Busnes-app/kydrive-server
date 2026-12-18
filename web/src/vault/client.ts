@@ -33,6 +33,9 @@ type State = { generation: number; members: Member[] };
 type Manifest = { number: number; size: number };
 type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
 type Restart = { signer: string; from: Head; lost: Head; epoch: number; notice?: string };
+// noticed is internal/vault FeedRestart.Noticed: a discard restart names no notice, or NoNotice.
+const NO_NOTICE = '0'.repeat(64);
+const noticed = (r: Restart | undefined) => !!r?.notice && r.notice !== NO_NOTICE;
 // Outcome is the rollback device's answer (pkg/vaultclient/vaulttest Result): a code, the feed
 // head it shows, and the marks the view shows with it.
 type Outcome = { code: string; shown?: Head; reduced?: boolean; not_recorded?: boolean; held?: boolean; ack?: string; restart?: unknown; acknowledge?: Restart };
@@ -115,13 +118,13 @@ export class AckRequired extends Error {
   // ack is the restart's hash, which acknowledge passes back: only this restart opens.
   constructor(readonly restart: Restart | undefined, readonly ack: string) {
     const lost = restart ? `, sequences ${restart.from.sequence + 1} to ${restart.lost.sequence}` : '';
-    super(`${restart?.signer ?? 'A manager'} accepted the loss of changes made to this workspace${lost} (${restart?.notice ? 'restored from a backup' : 'no restore was announced'}).`);
+    super(`${restart?.signer ?? 'A manager'} accepted the loss of changes made to this workspace${lost} (${noticed(restart) ? 'restored from a backup' : 'no restore was announced'}).`);
   }
 }
 
 // FeedRolledBack is a workspace whose files are older than this browser or the witness has seen.
 // canAccept: this user manages the vault, so they may accept the restored copy once an operator
-// notice announces the restore (restoreOffer, acceptRestoredCopy), or discard newer changes.
+// notice announces the restore (restoreOffer, acceptRestart), or discard newer changes.
 export class FeedRolledBack extends Error { constructor(message: string, readonly canAccept: boolean) { super(message); } }
 
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
