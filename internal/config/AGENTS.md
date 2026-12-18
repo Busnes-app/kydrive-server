@@ -62,6 +62,11 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   relay: HTTPS, loopback HTTP only in development, no path, query or credentials
   (`httpsOrigin`, shared with the browser origin; `TestVaultWitnessURL`). It joins the replica
   fingerprint only when set, so existing records stay unchanged.
+- `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (both or neither; need
+  `KYDRIVE_VAULT_WITNESS_URL`) are the seen-heads witness (rollback spec §4.2) for the web
+  client: a hybrid public key other than the feed witness's, and an origin checked like the
+  witness URL and different from it (`TestVaultSeenWitness`). Unset, the web client runs
+  recordless (feed floors only).
 - `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` (needs both vault keys, and both
   must be set together) name CryptPad's exact main and sandbox origins (`ValidOrigin` /
   `CryptPadOrigins`: canonical HTTPS or loopback HTTP in development, host normalized to compressed

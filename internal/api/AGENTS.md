@@ -133,7 +133,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the app origin as vault origin), `witness_key`, `origin`, `steward: false`.
   `GET`/`POST /api/vault-witness/{log}` (signed device, only with `KYDRIVE_VAULT_WITNESS_URL`)
   relays to `<witness>/v1/logs/{log}`: 64 lowercase hex, 1 MiB each way, 10 s, no redirects,
-  only Content-Type crosses (`TestVaultWitnessRelay`). `PUT /api/vaults/{id}/workspace` and
+  only Content-Type crosses (`TestVaultWitnessRelay`). With `KYDRIVE_VAULT_SEEN_WITNESS_URL`,
+  `GET`/`POST /api/vault-seen-witness/{log}` relays the same way to the seen-heads witness
+  (`TestVaultSeenWitnessRelay`), and the config adds `seen_witness_key` and `identity_origin`
+  (the KyIdentity issuer's origin); it always adds `deployment` and `notice_keys`. `PUT /api/vaults/{id}/workspace` and
   `GET .../workspace-members` call the drive store (`drive/vault_workspace.go`). `driveError`
   answers `drive.ErrEncrypted` 409 "This workspace is end-to-end encrypted"; the new-document
   route and guest uploads do not take it for a name clash.

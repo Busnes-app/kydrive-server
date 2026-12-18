@@ -1,7 +1,7 @@
 # Vault browser WebAssembly
 
 ## Purpose
-Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`). Under D13's 29 Nov
+Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`). Under D13's 29 Nov
 amendment it also ships inside the main web app, which shows the persistent unverified-code
 notice. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
 actions are the contract in `docs/superpowers/specs/2026-12-04-workspace-vaults.md` (Browser
@@ -28,9 +28,24 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
   restart into the given epoch. `treeList`, `treeChange` and `openBegin` refuse a
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`.
+- Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
+  json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
+  run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every
+  `Update` all or nothing, rolled back on a JavaScript exception) and `jsTransport` (the page's
+  promise-returning methods, awaited from a goroutine). The account, org and keys come from the
+  linked account and unlocked identity, never from the page. An open that shows a head installs
+  its session and confirmed tree as the open vault; anything else leaves an unconfirmed tree.
+  One call at a time; `closeVault`, `lock`, `unlock` and `treeReset` make a running one's result
+  void. `intentCreate` makes a write intent on the shown head (refused while one is stored) and
+  returns its storage key, stored form and `KyDrive-Vault-Intent` header; the page saves it
+  before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
+  device key and `seenOp` an append or pin with the record key (KyIdentity `docs/SEEN-HEADS.md`).
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.
+`TestWebConformance` plays every conformance scenario through `kyDriveVaultAsync` and real
+`localStorage`: Node has none, so it skips there and `web/browser/vault-conformance.spec.mjs`
+runs it in Chromium (`KYDRIVE_REQUIRE_BROWSER_STORAGE=1` makes a missing `localStorage` fail).
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

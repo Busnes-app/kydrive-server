@@ -112,6 +112,12 @@ and the WebAssembly adapter.
   `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the browser
   key names: it publishes before display (§4.4), re-anchors after a seen-heads witness restore,
   asks for per-device acknowledgements (§5.2), and never pins a head the record does not hold.
+  It is also the web client's device: `cmd/vault-browser` runs it over the page's `localStorage`.
+  `Config.Recovery` passes members' recovery chains to history verification; `Result.Session`
+  and `Result.Tree` (not serialised) are what an open showed. With no `SeenWitnessKey` the
+  deployment is recordless: feed floors only, nothing published, never `Reduced`, and a device
+  that already holds a record pin refuses (`seen_refused`) rather than drop the record
+  (`TestRecordlessDeployment`). `RestartByLink` finds the restart an `ack_required` names.
   `forge.go` is a test-only record signer for entries the writer refuses (floor drops, early
   rollovers); `TestForgeMatchesWriter` keeps its encoding in step. `cmd/vault-conformance`
   exports the fixtures as JSON for clients outside Go; they expire with the checkpoints
