@@ -81,9 +81,15 @@ and the WebAssembly adapter.
   stored under its own key (at most `MaxIntentBytes`, checked before parsing); anything else is
   `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
   a restart only covers (the acknowledgement check, §5.2).
+- `refused.go`: `Tree.Excludes` reports that no feed a device accepts after a confirmed tree can
+  hold an entry: the tree lacks it and its tree position (statement) or version number (version,
+  S1 purge) is taken. The web client drops a write KyDrive refused before commit without
+  cancellation evidence only then, against a tree it pinned as its floor; a restart is never
+  excluded. The one way back is a covering restart (§5), as for every lost write.
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding,
   version 2 only (slots padded to 16/64/256/1024/4096 vaults, more refused; then the shared
-  cancellation evidence, `SeenEvidence` items sorted and unique, padded to 64/256/1024/4096 items
+  cancellation evidence, `SeenEvidence` items sorted and unique (a decode re-encodes and compares,
+  so unsorted, duplicate or unknown-kind items are refused), padded to 64/256/1024/4096 items
   and always present, at most 256 per vault and 4096 per account, `ErrTooManyCancelled` past
   either), signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
