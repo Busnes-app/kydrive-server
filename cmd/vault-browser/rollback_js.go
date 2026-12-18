@@ -151,7 +151,7 @@ func (j jsTransport) Notice() (*vault.RestoreNotice, error) {
 }
 
 // rollbackConfig is what the page sends for an open or restore: vaulttest.Config without the
-// identity, which comes from this unlocked account only.
+// account and identity, which come from this unlocked account only.
 type rollbackConfig struct {
 	Config      vaulttest.Config
 	Acknowledge bool
@@ -164,9 +164,10 @@ func (b *browser) reference(input json.RawMessage) (*vaulttest.Reference, rollba
 		return nil, in, err
 	}
 	c := &in.Config
-	if c.User != b.account.User || c.Org != b.account.Org || !vault.ID(c.Device) || !vault.ID(c.Invite.Vault) {
+	if !vault.ID(c.Device) || !vault.ID(c.Invite.Vault) {
 		return nil, in, errors.New("Invalid vault device configuration")
 	}
+	c.User, c.Org = b.account.User, b.account.Org
 	recipient, ml, ed := b.identity.Secrets()
 	c.Identity = vaulttest.Secrets{Recipient: recipient, ML: ml, Ed: ed}
 	storage, err := newBrowserStorage()
@@ -200,6 +201,14 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 		if b.generation != generation {
 			return nil, errors.New("The vault was closed during the check")
 		}
+		// The acknowledgement names the restart's manager, the range it lost and whether it was
+		// announced (§5.2).
+		var acknowledge *vault.FeedRestart
+		if res.Code == vaulttest.AckRequired && res.Tree != nil {
+			if r, ok := vaulttest.RestartByLink(res.Session, res.Tree, res.Ack); ok {
+				acknowledge = &r
+			}
+		}
 		// Only what this open showed is listed and signed on; anything else lists nothing.
 		if res.Code == vaulttest.OK && res.Shown != nil && res.Tree != nil {
 			b.vault, b.tree = res.Session, res.Tree
@@ -207,7 +216,10 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 			b.tree = vaultclient.NewTree(in.Config.Invite.Vault)
 		}
 		b.treeVault = in.Config.Invite.Vault
-		return res, nil
+		return struct {
+			vaulttest.Result
+			Acknowledge *vault.FeedRestart `json:"acknowledge,omitempty"`
+		}{res, acknowledge}, nil
 	case "rollbackRestore":
 		return d.Restore(jsTransport{t})
 	}

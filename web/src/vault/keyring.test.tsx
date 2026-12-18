@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { FakeVault, RECOVERY, seal, sealedFor } from './fake.test-support';
+import { FakeVault, RECOVERY, installLocks, seal, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
@@ -79,6 +79,7 @@ async function beginReturn(opts: { fragment?: boolean; kh_pk?: string; claim?: n
 }
 
 beforeEach(() => {
+  installLocks();
   fake = new FakeVault(); bridgeWithXWing();
   spy = []; mem.seeds.clear(); mem.kek = undefined;
   localStorage.clear(); sessionStorage.clear(); resetVaultSession(); keyring.setKeyringScope(null); keyring.setLanding(null);

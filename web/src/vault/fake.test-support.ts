@@ -1,7 +1,7 @@
 // A stand-in for the vault WebAssembly and the server's vault routes, for the vault tests.
 // "Sealing" XORs bytes and reverses names, so a plaintext leak shows up in a request.
 import { fromBase64, toBase64 } from './bridge';
-import type { Bridge } from './bridge';
+import type { Bridge, Transport } from './bridge';
 
 export const SECRET_KEY = 'SECRET-KEY-MATERIAL';
 export const RECOVERY = 'KYDRIVE-RECOVERY-1-ABCDEFGHIJKLMNOP';
@@ -19,7 +19,9 @@ type Member = { user: string; fingerprint: string; role: string };
 type Rec = { vault: string; sequence: number; signer: string; change?: string; state: { members: Member[] } };
 type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
 // A feed entry is a tree statement or a manager's restart into a later epoch.
-type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number } };
+// intent is the write's intent ID, which the fake server keeps with the entry it committed.
+type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number }; intent?: string };
+type Head = { log: string; sequence: number };
 export const feedLog = (vault: string, epoch: number) => epoch === 0 ? 'feed-' + vault : `feed-${vault}-${epoch}`;
 type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
 
@@ -56,13 +58,12 @@ export class FakeVault {
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
-  // confirmed: as the adapter, nothing is listed or signed until treeCheckFeed accepts the feed.
+  // confirmed: as the adapter, nothing is listed or signed until the device showed the feed.
   private confirmed = false;
   // The feed's epochs as the adapter tracks them: restarts move to a later epoch's log.
   private epoch = 0;
   private epochStart = 0;
   private epochs = [0];
-  feedChecks: { pin: unknown; first: unknown; next: unknown }[] = [];
   restarts: Record<string, unknown>[] = [];
   // restored: vaults the restore reset marked; a restart is refused until a replay clears it.
   restored = new Set<string>();
@@ -87,6 +88,7 @@ export class FakeVault {
 
   bridge: Bridge = {
     call: <T,>(action: string, input: unknown = null): T => this.call(action, input as Record<string, unknown>) as T,
+    wait: async <T,>(action: string, input: unknown, t: Transport): Promise<T> => await this.device(action, input as Record<string, unknown>, t) as T,
     bytes: (action, handle, data) => {
       const h = this.handles.get(handle);
       if (!h) throw new Error('bad handle');
@@ -112,6 +114,58 @@ export class FakeVault {
     if (!pin && input.FirstOpen !== true) throw new Error('Pass the vault head this device saw last, or FirstOpen if it never opened the vault');
     if (pin && pin.sequence > recs.length) throw new Error('The vault log is older than one this device has seen: it was rolled back or forked');
     return recs;
+  }
+
+  // outcomes script the device's next answers (pkg/vaultclient/vaulttest Result), in order; with
+  // none the fake device below answers.
+  outcomes: Record<string, unknown>[] = [];
+  runs: { action: string; input: Record<string, unknown> }[] = [];
+  // cancelAnswer is the server's answer to an intent cancel; null is no answer.
+  cancelAnswer: string | null = 'cancelled';
+  cancels: string[] = [];
+  notices: Record<string, unknown>[] = [];
+  notRecorded = false;
+
+  // device stands in for cmd/vault-browser's rollbackOpen and rollbackRestore (the real one,
+  // vaulttest.Reference, runs the conformance suite): it reads through the page's transport,
+  // reconciles this browser's stored intents with the feed and the cancel route, keeps the feed
+  // floor and asks before opening past a restart.
+  private async device(action: string, input: Record<string, unknown>, t: Transport): Promise<unknown> {
+    this.runs.push({ action, input });
+    const v = (input.Config as { invite: { vault: string } }).invite.vault;
+    await t.membership('');
+    const entries = (JSON.parse(await t.feed('')) as { entries: FeedEntry[] }).entries;
+    this.call('treeReset', {});
+    this.call('treeVerify', { Entries: entries });
+    const at = this.cursor - this.epochStart + 1, log = feedLog(v, this.epoch);
+    const cp = (JSON.parse(await t.checkpoint(JSON.stringify(log))) as { checkpoint?: { head: Head } }).checkpoint;
+    const pinKey = `kydrive-vault-feed:${this.user}:${v}`, pin = JSON.parse(localStorage.getItem(pinKey) ?? 'null') as Head | null;
+    if (action === 'rollbackRestore') {
+      const notice = (JSON.parse(await t.notice('')) as { notice: { restore_id: string } | null }).notice;
+      if (notice?.restore_id === 'refused') return { code: 'restore_notice' };
+      return { code: 'ok', restart: { from: { log, sequence: at }, lost: pin ?? cp?.head, epoch: this.epoch + 1, signer: this.user, ...notice ? { notice: notice.restore_id } : {} } };
+    }
+    const scripted = this.outcomes.shift();
+    if (scripted) { this.confirmed = scripted.code === 'ok'; return scripted; }
+    const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
+    const cancelled = JSON.parse(localStorage.getItem(cancelledKey) ?? '[]') as string[];
+    if (entries.some(e => e.intent && cancelled.includes(e.intent))) return { code: 'cancelled_saved' };
+    let held = false;
+    for (const key of Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
+      const id = key.split(':').at(-1)!;
+      try { if ((JSON.parse(localStorage.getItem(key)!) as { intent_id: string }).intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
+      if (entries.some(e => e.intent === id)) { localStorage.removeItem(key); continue; }
+      const answer = JSON.parse(await t.cancel(JSON.stringify(id))) as { state?: string };
+      if (answer.state === 'cancelled') { localStorage.setItem(cancelledKey, JSON.stringify([...cancelled, id])); localStorage.removeItem(key); } else held = true;
+    }
+    if (!cp || cp.head.sequence > at) return { code: 'behind' };
+    if (pin && pin.log === log && pin.sequence > at) return { code: 'rolled_back' };
+    if (pin && pin.log !== log && input.Acknowledge !== true) {
+      return { code: 'ack_required', ack: 'h', acknowledge: { from: pin, lost: pin, epoch: this.epoch, signer: 'u2' } };
+    }
+    localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
+    this.confirmed = true;
+    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded };
   }
 
   private call(action: string, input: Record<string, unknown>): unknown {
@@ -154,39 +208,21 @@ export class FakeVault {
         return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
       }
       case 'treeReset': this.tree.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
-      // The feed log's head: link 1 is each epoch's anchor, a restart its link 2.
-      case 'treeFeed': {
-        const v = this.active!.vault, at = this.cursor - this.epochStart + 1;
-        // Every epoch up to the current one, skipped ones included, as the adapter lists them.
-        const epochs = Array.from({ length: this.epoch + 1 }, (_, e) => e);
-        return { head: { log: feedLog(v, this.epoch), sequence: at, hash: 'f' + at }, logs: [...epochs, this.epoch + 1].map(e => feedLog(v, e)), epoch: this.epoch, epochs };
+      // As the adapter: an intent only on a confirmed tree, and none while one is stored.
+      case 'intentCreate': {
+        if (!this.confirmed) throw new Error('unconfirmed tree');
+        const v = String(input.Vault), id = Date.now().toString(16).padStart(12, '0') + crypto.randomUUID().replaceAll('-', '').slice(0, 20);
+        if (Object.keys(localStorage).some(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) throw new Error('An earlier change is still being checked. Try again shortly.');
+        return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
       }
       case 'treeFeedLog': return feedLog(this.active!.vault, Number(input.Epoch));
-      case 'treeCheckFeed': {
-        const v = this.active!.vault, pin = input.Pin as { log: string; sequence: number } | null, cps = input.Checkpoints as { head: { log: string; sequence: number } }[];
-        const at = this.cursor - this.epochStart + 1, log = feedLog(v, this.epoch);
-        this.feedChecks.push({ pin, first: input.FirstOpen, next: input.NextUnknown });
-        if (!pin && input.FirstOpen !== true) throw new Error('Pass the feed head this device saw last, or FirstOpen');
-        if (cps.length !== this.epoch + 1 || cps.some((cp, i) => cp.head.log !== feedLog(v, i))) throw new Error('Ask the witness about every epoch of the feed');
-        // A pin in an earlier epoch is one a restart acknowledged (the adapter checks Lost exactly).
-        const pinHeld = !pin || (pin.log === log ? pin.sequence <= at : this.epochs.length > 1);
-        if (cps.at(-1)!.head.sequence > at) throw new Error('The workspace\'s files changed on the witness after they were read');
-        if (!pinHeld || cps.at(-1)!.head.sequence !== at || input.NextUnknown !== true) throw new Error('This workspace\'s files are older than this device or the witness has seen.');
-        this.confirmed = true;
-        return { log, sequence: at, hash: 'f' + at };
-      }
-      // As the adapter: Lost is the witness's head, or this browser's pin past it when the witness says it lost heads.
-      case 'treeRestart': {
-        const cp = input.Checkpoint as { head: { log: string; sequence: number }; restored_ms?: number }, pin = input.Pin as { log: string; sequence: number } | null;
-        const lost = cp.restored_ms && pin && pin.log === cp.head.log && pin.sequence > cp.head.sequence ? pin : cp.head;
-        return { from: { log: feedLog(this.active!.vault, this.epoch), sequence: this.cursor - this.epochStart + 1 }, lost, epoch: input.Epoch };
-      }
       case 'treeVerify': {
         for (const e of input.Entries as FeedEntry[]) {
           this.cursor = e.seq;
           this.confirmed = false;
           if (e.restart) { this.epoch = e.restart.epoch; this.epochStart = e.seq - 1; this.epochs.push(this.epoch); continue; }
-          const op = e.op!, node = this.tree.get(op.file);
+          if (!e.op) continue; // a version's revision entry
+          const op = e.op, node = this.tree.get(op.file);
           if (op.action === 'create') this.tree.set(op.file, { id: op.file, kind: op.kind, parent: op.parent ?? '', state: 'live', latest: 1, sealed: op.name! });
           else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
           else if (op.action === 'trash' && node) node.state = 'trashed';
@@ -217,6 +253,15 @@ export class FakeVault {
       }
       default: throw new Error('unexpected action ' + action);
     }
+  }
+
+  // commit appends a write to the vault's feed. loseReply: the server commits the next write,
+  // then the reply is lost (a crash after commit).
+  loseReply = false;
+  private commit(vault: string, e: Omit<FeedEntry, 'seq'>) {
+    const list = this.feed.get(vault) ?? [];
+    this.feed.set(vault, [...list, { seq: list.length + 1, ...e }]);
+    if (this.loseReply) { this.loseReply = false; throw new TypeError('network'); }
   }
 
   // fetch is the server: it records every request as sent.
@@ -332,7 +377,9 @@ export class FakeVault {
       }
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault) }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
-      if ((m = rest.match(/^items\/(.+)$/))) { const list = this.feed.get(vault) ?? []; this.feed.set(vault, [...list, { seq: list.length + 1, op: text().op }]); return json(null, 204); }
+      if ((m = rest.match(/^items\/(.+)$/))) { this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }
+      if ((m = rest.match(/^intents\/([^/]+)\/cancel$/))) { this.cancels.push(m[1]); return this.cancelAnswer === null ? json({ error: 'Try again' }, 503) : json({ state: this.cancelAnswer }); }
+      if (rest === 'notices') return json({ notices: this.notices });
       if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {
         const manifest = header('KyDrive-Vault-Revision'), sid = crypto.randomUUID();
         this.uploads.set(sid, { vault, file: m[1], manifest, parts: [] });
@@ -343,10 +390,30 @@ export class FakeVault {
     }
     if ((m = path.match(/^\/api\/vault-uploads\/([^/]+)(\/complete)?$/))) {
       const u = this.uploads.get(m[1])!;
-      if (m[2]) { const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
+      if (m[2]) { this.commit(u.vault, { intent: header('KyDrive-Vault-Intent').id }); const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
       u.parts.push(body);
       return json(null, 204, { 'Upload-Offset': String(u.parts.reduce((n, p) => n + p.length, 0)) });
     }
     return json({ error: 'unexpected ' + method + ' ' + url }, 500);
   };
+}
+
+// FakeLocks is navigator.locks for one origin: an exclusive lock runs its callbacks one at a
+// time, in the order asked, and is free again once a callback settles (a closed tab's too).
+export class FakeLocks {
+  private tails = new Map<string, Promise<unknown>>();
+  asked: string[] = [];
+  request<T>(name: string, _options: unknown, callback: () => Promise<T>): Promise<T> {
+    this.asked.push(name);
+    const run = (this.tails.get(name) ?? Promise.resolve()).then(() => callback());
+    this.tails.set(name, run.catch(() => {}));
+    return run;
+  }
+}
+
+// installLocks gives the page's navigator a FakeLocks.
+export function installLocks(): FakeLocks {
+  const locks = new FakeLocks();
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
+  return locks;
 }

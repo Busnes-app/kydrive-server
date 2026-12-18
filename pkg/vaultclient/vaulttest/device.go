@@ -449,6 +449,21 @@ func restartLink(membership string, r vault.FeedRestart) string {
 	return vault.Link{Sequence: 2, Previous: vault.FeedLog(membership, r.Epoch), Record: vault.FeedEntry{Restart: &r}.Record()}.Hash()
 }
 
+// RestartByLink is the restart of tree whose link hash is hash (Result.Ack), for the
+// acknowledgement a device shows.
+func RestartByLink(s *vaultclient.Session, tree *vaultclient.Tree, hash string) (vault.FeedRestart, bool) {
+	membership, ok := s.Head()
+	if !ok {
+		return vault.FeedRestart{}, false
+	}
+	for _, r := range tree.Restarts() {
+		if restartLink(membership.Log, r) == hash {
+			return r, true
+		}
+	}
+	return vault.FeedRestart{}, false
+}
+
 // coveringRestart is the restart of the verified feed that covers floor f without the feed
 // holding it: f is in From's epoch past From, or in an epoch the restart skipped.
 func coveringRestart(o *opened, f vault.Head) (string, bool) {
@@ -506,7 +521,7 @@ func (r *Reference) Open(t Transport, acknowledge bool) (Result, error) {
 			continue
 		}
 		if !acknowledge {
-			return Result{Code: AckRequired, Ack: hash}, nil
+			return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
 		}
 		acks = append(acks, hash)
 	}

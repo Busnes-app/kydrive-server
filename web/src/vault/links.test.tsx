@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { FakeVault, LINK_KEY } from './fake.test-support';
+import { FakeVault, LINK_KEY, installLocks } from './fake.test-support';
 import { VaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { linkURL, openLink, parseFragment, sealLink, takeShareFragment } from './links';
@@ -28,6 +28,7 @@ const enc = new TextEncoder();
 let saved: { name: string; url: string }[];
 
 beforeEach(() => {
+  installLocks();
   fake = new FakeVault(); localStorage.clear(); resetVaultSession(); vi.stubGlobal('fetch', fake.fetch);
   saved = [];
   URL.createObjectURL = vi.fn(() => 'blob:saved');
