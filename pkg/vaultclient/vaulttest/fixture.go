@@ -237,7 +237,24 @@ type SeenQuota struct {
 	// compaction deletes only logs before the earliest live pin's, so they stay retained until
 	// that device moves its pin or is unlinked (by itself, or after 90 days idle).
 	Pinned int64 `json:"pinned"`
+	// Reserve and HoldReserve are KyIdentity's cancellation reserve past Bytes (SeenReserveBytes
+	// and SeenHoldReserveBytes). An append claiming ReserveEvidence is accepted while the
+	// retained bytes after it stay within Bytes + Reserve, one claiming ReserveHold within
+	// Bytes + Reserve + HoldReserve; neither is refused for the org or instance budgets. Both
+	// zero is a KyIdentity without the reserve: it refuses a claim (400) and appends nothing.
+	Reserve     int64 `json:"reserve,omitempty"`
+	HoldReserve int64 `json:"hold_reserve,omitempty"`
 }
+
+// KyIdentity's cancellation reserve (docs/VAULT-INTEGRATION.md, "A full record"). A device spends
+// it only to record a cancellation KyIdentity refused for space. The evidence tier is 4 MiB:
+// nine entries at KyDrive's largest buckets (455,752 bytes each). The hold tier is kept for one entry that holds every
+// vault, after which no cancellation needs space: two entries (a rollover and the next log's
+// first) of KyIdentity's largest sealed entry, 2 MiB, with an 8 KiB margin each for the receipt.
+const (
+	SeenReserveBytes     = 4 << 20
+	SeenHoldReserveBytes = 2 * (2<<20 + 8<<10)
+)
 
 // Served is what the servers answer during one step.
 type Served struct {
@@ -280,6 +297,9 @@ type Want struct {
 	// whenever the step serves a record.
 	Recorded *vault.Head `json:"recorded,omitempty"`
 	Appends  int         `json:"appends"`
+	// Reserved are the KyIdentity reserve tiers the appended entries claimed, in order, ordinary
+	// appends left out (ReserveEvidence, ReserveHold); empty when none did.
+	Reserved []string `json:"reserved,omitempty"`
 	// Stored is the whole state after the step; nil means unchanged. With StoredSeenPinAtHead,
 	// Stored.SeenPin is ignored and the stored record pin must be KyIdentity's head after the
 	// step (its hash depends on the device's own signature).

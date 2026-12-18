@@ -152,12 +152,13 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 	method("putSeen", func(arg json.RawMessage) (any, error) {
 		var w struct {
 			vaultclient.SeenWrite
-			Generation int64 `json:"generation"`
+			Generation int64  `json:"generation"`
+			Reserve    string `json:"reserve"`
 		}
 		if err := json.Unmarshal(arg, &w); err != nil {
 			return nil, err
 		}
-		answer, err := t.PutSeen(w.SeenWrite, w.Generation)
+		answer, err := t.PutSeen(w.SeenWrite, w.Generation, w.Reserve)
 		return map[string]any{"answer": answer}, err
 	})
 	method("notice", func(json.RawMessage) (any, error) {

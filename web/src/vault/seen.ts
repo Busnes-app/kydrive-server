@@ -27,9 +27,12 @@ type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; h
 type Gone = { gone: true; head: ServedHead | null; record_key: RecordKey | null };
 type Receipt = { log: string; link: Link; signature: string };
 type SeenLinkJSON = { link: Link; sealed: string };
+type Reserve = 'evidence' | 'hold';
 // Write is vaultclient.SeenWrite with the generation this open signs with: anchor is sequence 1 of
-// a log the write starts (KyIdentity starts a log only there).
-type Write = { log: number; link: SeenLinkJSON; anchor?: SeenLinkJSON; generation: number };
+// a log the write starts (KyIdentity starts a log only there). reserve is KyIdentity's
+// cancellation reserve tier the append claims (vaulttest.ReserveEvidence or ReserveHold), absent
+// for an ordinary append.
+type Write = { log: number; link: SeenLinkJSON; anchor?: SeenLinkJSON; generation: number; reserve?: Reserve };
 
 const API = '/api/v1/drive/seen-heads';
 const RELAY = '/api/vault-seen-heads';
@@ -174,22 +177,27 @@ export class SeenRecord {
   // at the generation this open was served (offered as record_key while KyIdentity has none
   // pinned), and forwards its receipt. A write that starts a log appends its anchor first, unless
   // the head already is that anchor (an earlier start stopped after it). 403 is KyIdentity
-  // refusing the record key's signature, here a generation it no longer serves.
+  // refusing the record key's signature, here a generation it no longer serves. An append
+  // claiming the cancellation reserve sends its tier as reserve, and the record key signs it as
+  // the fifth field; the anchor of a log it starts claims the same tier. A KyIdentity without the
+  // reserve refuses the field (400): no answer.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write;
+    const reserve = w.reserve === 'evidence' || w.reserve === 'hold' ? w.reserve : undefined;
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
     if (w.anchor && this.head !== w.link.link.previous) {
-      const a = await this.append(w.log, w.anchor, w.generation);
+      const a = await this.append(w.log, w.anchor, w.generation, reserve);
       if (a !== 'ok') return JSON.stringify({ answer: a });
     }
-    return JSON.stringify({ answer: await this.append(w.log, w.link, w.generation) });
+    return JSON.stringify({ answer: await this.append(w.log, w.link, w.generation, reserve) });
   }
 
-  private async append(log: number, link: SeenLinkJSON, generation: number): Promise<string> {
+  private async append(log: number, link: SeenLinkJSON, generation: number, reserve: Reserve | undefined): Promise<string> {
     const l = link.link;
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: generation,
-      Fields: [String(log), String(l.sequence), l.previous || '-', l.record] });
-    const r = await this.send('PUT', API, { log_index: log, link: l, sealed: link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }) }, this.head);
+      Fields: [String(log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
+    const r = await this.send('PUT', API, { log_index: log, link: l, sealed: link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
+      ...(reserve && { reserve }) }, this.head);
     if (r?.status === 412) return 'precondition_failed';
     if (r?.status === 403) {
       const v: unknown = await r.json().catch(() => null);

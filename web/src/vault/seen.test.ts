@@ -214,6 +214,44 @@ describe('seen-heads record', () => {
     expect(JSON.parse(await r.put(write))).toEqual({ answer: '' });
   });
 
+  it('claims the cancellation reserve only when asked, signing its tier, and reads a refused claim as no answer', async () => {
+    let status = 400;
+    serve((_url, init) => {
+      if (init.method !== 'PUT') return json(page(0, [2], false, 2));
+      return status === 400 ? json({ error: 'invalid_request' }, 400) : status === 409 ? json({ error: 'seen_heads_full', scope: 'account' }, 409)
+        : json({ receipt: { log: 'seen-0', link: link(3), signature: 'rs' }, head: headOf(0, 3) });
+    });
+    const r = record(), write = (reserve?: string) => JSON.stringify({ log: 0, link: { link: link(3), sealed: 's3' }, generation: 3, ...(reserve && { reserve }) });
+    await r.heads(read());
+    // A KyIdentity without the reserve refuses the field: nothing was appended.
+    expect(JSON.parse(await r.put(write('evidence')))).toEqual({ answer: '' });
+    status = 409;
+    expect(JSON.parse(await r.put(write('evidence')))).toEqual({ answer: 'full' });
+    status = 200;
+    expect(JSON.parse(await r.put(write('hold')))).toEqual({ answer: 'ok' });
+    await r.put(write('bogus'));
+    const bodies = sent.filter(s => s.init.method === 'PUT').map(s => JSON.parse(new TextDecoder().decode(s.init.body!)) as Record<string, unknown>);
+    expect(bodies.map(b => b.reserve)).toEqual(['evidence', 'evidence', 'hold', undefined]);
+    const ops = calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields);
+    expect(ops).toEqual([['0', '3', 'h2', 'r3', 'evidence'], ['0', '3', 'h2', 'r3', 'evidence'], ['0', '3', 'h2', 'r3', 'hold'], ['0', '3', 'h2', 'r3']]);
+  });
+
+  it('claims the same reserve tier for the anchor of a log the write starts', async () => {
+    const anchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
+    const first = { link: { sequence: 2, previous: 'h1', record: 'r2' }, sealed: 's2' };
+    serve((_url, init) => {
+      if (init.method !== 'PUT') return json(page(0, [512], false, 513));
+      const body = JSON.parse(new TextDecoder().decode(init.body!)) as { link: { sequence: number } };
+      return json({ receipt: { log: 'seen-1', link: body.link, signature: 'rs' }, head: headOf(1, body.link.sequence) });
+    });
+    const r = record();
+    await r.heads(read());
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 1, link: first, anchor, generation: 3, reserve: 'hold' })))).toEqual({ answer: 'ok' });
+    const bodies = sent.filter(s => s.init.method === 'PUT').map(s => JSON.parse(new TextDecoder().decode(s.init.body!)) as { reserve?: string; link: { sequence: number } });
+    expect(bodies.map(b => [b.link.sequence, b.reserve])).toEqual([[1, 'hold'], [2, 'hold']]);
+    expect(calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields.at(-1))).toEqual(['hold', 'hold']);
+  });
+
   it('reports a pin under the device ID with its counter, at the served generation', async () => {
     serve(url => url.searchParams.has('log') ? json(page(2, [9], false, 9)) : json({}));
     const r = record();

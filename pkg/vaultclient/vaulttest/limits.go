@@ -150,26 +150,48 @@ func (g *generator) accountCap() error {
 
 // fullQuota is KyIdentity's 512 MiB quota with an older log, pinned by a stale device, keeping
 // enough retained that c's next entry of the same bucket does not fit: compaction cannot release
-// that log while the pin stays.
+// that log while the pin stays. It is a KyIdentity without the cancellation reserve.
 func fullQuota(c *seenChain) *SeenQuota {
-	var retained int64
+	retained, next := chainBytes(c)
+	const quota = 512 << 20
+	return &SeenQuota{Bytes: quota, Pinned: quota - retained - next/2}
+}
+
+// chainBytes are c's retained bytes as KyIdentity counts them, and its head entry's.
+func chainBytes(c *seenChain) (retained, next int64) {
 	for _, l := range c.logs {
 		for _, link := range l.Links {
 			retained += stored(link)
 		}
 	}
 	last := c.logs[len(c.logs)-1].Links
-	next := stored(last[len(last)-1])
-	const quota = 512 << 20
-	return &SeenQuota{Bytes: quota, Pinned: quota - retained - next/2}
+	return retained, stored(last[len(last)-1])
+}
+
+// reserved is q at a KyIdentity with the cancellation reserve.
+func reserved(q *SeenQuota) *SeenQuota {
+	out := *q
+	out.Reserve, out.HoldReserve = SeenReserveBytes, SeenHoldReserveBytes
+	return &out
+}
+
+// pastEvidenceReserve is a full quota whose evidence tier is spent too: c's next entry of the
+// same bucket passes the quota and the evidence reserve, and fits the hold tier.
+func pastEvidenceReserve(c *seenChain) *SeenQuota {
+	retained, next := chainBytes(c)
+	q := reserved(&SeenQuota{Bytes: 512 << 20})
+	q.Pinned = q.Bytes + q.Reserve - retained - next/2
+	return q
 }
 
 // recordFull: KyIdentity refuses a cancellation's evidence append with 409 seen_heads_full, its
-// quota held by a stale device's pin in an older log. The device keeps the intent and the list,
-// which it stored before the append, shows only what the record already holds, read-only, and
-// holds writes; reads still check the feed against a fresh record. A fresh device shows nothing
-// the record does not hold. Once the pin is released the evidence is published and both devices
-// refuse the write.
+// quota held by a stale device's pin in an older log. Until the record holds the evidence or a
+// hold, a device that never saw the cancellation would accept the cancelled write once space is
+// freed, so the cancelling device spends KyIdentity's cancellation reserve: the evidence first,
+// and past that reserve a hold of every vault. A KyIdentity without the reserve records neither:
+// the cancelling device keeps the intent and the list, shows only what the record already holds,
+// read-only, and holds writes; a fresh device shows nothing the record does not hold while it
+// stays full. Reads still check the feed against a fresh record.
 func (g *generator) recordFull() error {
 	b := g.b
 	id := g.intent.ID
@@ -194,9 +216,45 @@ func (g *generator) recordFull() error {
 		return s
 	}
 	q := fullQuota(g.recB)
-	heldFull := g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = RecordFull, outcome(IntentKeep), true })
 	cancelled := g.shows(afterCancel, b).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentCancelled), 1 })
-	g.add(Scenario{Name: "full/cancellation-evidence-held-until-space", Spec: "§4.4 KyIdentity answers 409 seen_heads_full to A's evidence append (a stale pin keeps an older log): A keeps the intent and the list, shows the recorded head read-only and holds writes; a fresh device B shows nothing the record does not hold; once the pin is released A publishes and B refuses the write",
+
+	// With the reserve: the evidence is recorded although the record is full, so B refuses the
+	// cancelled write whether or not space has been freed since.
+	g.add(Scenario{Name: "full/reserve-records-the-evidence-two-devices", Spec: "§4.4 KyIdentity answers 409 seen_heads_full to A's evidence append: A claims the cancellation reserve and records the evidence, every head unchanged, then deletes the intent; B refuses the cancelled write while the record is full and after space is freed",
+		Stored: held, Second: g.peer(State{}), Steps: []Step{
+			{Action: ActionOpen, Served: cancel(g.full[:4], withQuota(g.recB.served(), reserved(q))),
+				Want: cancelled.with(func(w *Want) { w.Reserved = []string{ReserveEvidence} })},
+			{Action: ActionOpen, Device: 1, Served: carried(g.full, reserved(q)), Want: refusal(CancelledSaved, &b)},
+			// The stale device is unlinked: compaction releases the older log, and the cancelled
+			// write reaches the feed before A opens again.
+			{Action: ActionOpen, Device: 1, Served: carried(g.full, nil), Want: refusal(CancelledSaved, &b)},
+			{Action: ActionOpen, Device: 1, Served: carried(g.full[:4], nil), Want: g.shows(State{}, b)},
+		}})
+
+	// Past the evidence reserve: one entry holds every vault of the account, so no later
+	// cancellation needs space. The record holds this vault at H3, behind the head A verified (the
+	// full record could not take B), and another vault: the hold moves this vault's slot to B and
+	// leaves the other's heads as they are.
+	other := g.otherSlots(1)[0]
+	two, err := g.newRecord([]vaultclient.SeenSlot{g.slot(g.h3, 0, ""), other}, false)
+	if err != nil {
+		return err
+	}
+	everyHeld := g.shows(listed, b).with(func(w *Want) {
+		w.Code, w.Intents, w.Held, w.Appends, w.Reserved = VaultHeld, outcome(IntentKeep), true, 1, []string{ReserveHold}
+	})
+	g.add(Scenario{Name: "full/past-the-evidence-reserve-every-vault-is-held", Spec: "§4.4 KyIdentity answers 409 seen_heads_full to A's evidence append and to its evidence reserve claim: A holds every vault of the account in one entry from the hold reserve, its own at the head it verified and the others at their recorded heads; B refuses the cancelled write after space is freed and shows the held head read-only; A publishes the evidence once there is room, and the vault stays held",
+		Stored: held, Second: g.peer(State{}), Steps: []Step{
+			{Action: ActionOpen, Served: cancel(g.full[:4], withQuota(two.served(), pastEvidenceReserve(two))), Want: everyHeld},
+			{Action: ActionOpen, Device: 1, Served: carried(g.full, nil), Want: refusal(PastHold, &b)},
+			{Action: ActionOpen, Device: 1, Served: carried(g.full[:4], nil), Want: g.shows(State{}, b).with(func(w *Want) { w.Code, w.Held = VaultHeld, true })},
+			{Action: ActionOpen, Served: carried(g.full[:4], nil),
+				Want: g.shows(afterCancel, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = VaultHeld, outcome(IntentCancelled), true, 1 })},
+		}})
+
+	// Without the reserve (a KyIdentity that refuses the claim) nothing is recorded: A stays held.
+	heldFull := g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held = RecordFull, outcome(IntentKeep), true })
+	g.add(Scenario{Name: "full/without-the-reserve-the-cancelling-device-stays-held", Spec: "§4.4 KyIdentity answers 409 seen_heads_full to A's evidence append and refuses the reserve claim: A keeps the intent and the list, shows the recorded head read-only and holds writes; a fresh device B shows nothing the record does not hold while it is full; once the pin is released A publishes and B refuses the write",
 		Stored: held, Second: g.peer(State{}), Steps: []Step{
 			{Action: ActionOpen, Served: cancel(g.full[:4], withQuota(g.recB.served(), q)), Want: heldFull},
 			// Still full: a fresh device served the cancelled write cannot record it, so shows nothing.
@@ -209,8 +267,8 @@ func (g *generator) recordFull() error {
 			{Action: ActionOpen, Served: carried(g.full[:4], &SeenQuota{Bytes: q.Bytes}), Want: cancelled},
 			{Action: ActionOpen, Device: 1, Served: carried(g.full, nil), Want: refusal(CancelledSaved, &b)},
 		}})
-	g.add(Scenario{Name: "full/control-released-pin-records-the-evidence", Spec: "§4.4 control for the scenario above: with the older log released, the same append fits the quota and the write is cancelled",
-		Stored: held, Steps: g.open(cancel(g.full[:4], withQuota(g.recB.served(), &SeenQuota{Bytes: q.Bytes})), cancelled)})
+	g.add(Scenario{Name: "full/control-released-pin-records-the-evidence", Spec: "§4.4 control for the scenarios above: with the older log released, the same append fits the quota and the write is cancelled without the reserve",
+		Stored: held, Steps: g.open(cancel(g.full[:4], withQuota(g.recB.served(), reserved(&SeenQuota{Bytes: q.Bytes}))), cancelled)})
 
 	// Reads while full still check a fresh record: another device recorded a newer head L before
 	// the record filled. A stale feed is refused from the record alone, and the honest feed is
@@ -224,7 +282,7 @@ func (g *generator) recordFull() error {
 	pinned.SeenPin = recL.pin(0, 0)
 	shownL := pinned
 	shownL.FeedPin = &legit
-	ql := fullQuota(recL)
+	ql := fullQuota(recL) // without the reserve, so the evidence stays unrecorded
 	g.add(Scenario{Name: "full/reads-check-a-fresh-record", Spec: "§4.2 a full record is still read live on every open: a feed older than its slot is refused, and the honest feed is shown read-only at the head it holds",
 		Stored: pinned, Steps: []Step{
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), withQuota(recL.served(), ql)), Want: refusal(RolledBack, &legit)},

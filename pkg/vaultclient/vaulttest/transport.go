@@ -57,6 +57,20 @@ type SeenAnswer struct {
 	Key  SeenKey   `json:"record_key"`
 }
 
+// Reserve tiers a seen-heads PUT may claim (KyIdentity's cancellation reserve, SeenQuota). A
+// device claims one only after a 409 seen_heads_full to an append that records a cancellation,
+// and the record key signs the claim with the append.
+const (
+	// ReserveNone is an ordinary append.
+	ReserveNone = ""
+	// ReserveEvidence is an append that adds cancellation evidence, every slot unchanged, or
+	// holds the cancelling vault when the evidence passes a cap.
+	ReserveEvidence = "evidence"
+	// ReserveHold is an append that holds every vault of the account. A hold moves no head but
+	// the cancelling vault's, to the head the device verified in the same open.
+	ReserveHold = "hold"
+)
+
 // Transport is the client's request layer.
 type Transport interface {
 	// Membership is the vault's membership log and the witness's checkpoint of its head.
@@ -76,9 +90,11 @@ type Transport interface {
 	// it has no such log, available false when it does not answer.
 	SeenCheckpoint(log string) (cp vault.Checkpoint, known, available bool, err error)
 	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous), its
-	// anchor first when it starts a log, signed by the record key at generation: PutAccepted,
-	// PutPreconditionFailed, PutFull, PutRefused or PutNoAnswer. KyIdentity forwards the receipt.
-	PutSeen(w vaultclient.SeenWrite, generation int64) (answer string, err error)
+	// anchor first when it starts a log, signed by the record key at generation, claiming
+	// reserve (ReserveNone, ReserveEvidence or ReserveHold): PutAccepted, PutPreconditionFailed,
+	// PutFull, PutRefused or PutNoAnswer. A KyIdentity without the reserve refuses a claim (400),
+	// which is PutNoAnswer. KyIdentity forwards the receipt.
+	PutSeen(w vaultclient.SeenWrite, generation int64, reserve string) (answer string, err error)
 	// Notice is the restore notice KyDrive serves, or nil.
 	Notice() (*vault.RestoreNotice, error)
 }
@@ -89,8 +105,10 @@ type ServedTransport struct {
 	Served Served
 	// Cancels lists the intent IDs a device asked to cancel.
 	Cancels []string
-	// Appended counts the device's entries KyIdentity appended (anchors are not entries).
+	// Appended counts the device's entries KyIdentity appended (anchors are not entries), and
+	// Reserved the reserve tier each of them claimed, in order (ReserveNone for an ordinary append).
 	Appended int
+	Reserved []string
 	// Floors are the generation floors the device's reads sent, in order.
 	Floors []int64
 
@@ -270,13 +288,21 @@ func (s *ServedTransport) apply(w vaultclient.SeenWrite, anchorOnly bool) bool {
 	return true
 }
 
-func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64) (string, error) {
+func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64, reserve string) (string, error) {
 	seen := s.Served.Seen
 	if seen == nil {
 		return PutNoAnswer, nil
 	}
 	if generation != seen.Generation {
 		return PutRefused, nil
+	}
+	switch reserve {
+	case ReserveNone, ReserveEvidence, ReserveHold:
+	default:
+		return "", errors.New("vaulttest: unknown reserve tier " + reserve)
+	}
+	if q := seen.Quota; reserve != ReserveNone && q != nil && q.Reserve == 0 && q.HoldReserve == 0 {
+		return PutNoAnswer, nil // KyIdentity without the reserve: 400 invalid_request, nothing appended
 	}
 	outcome := PutOK
 	if s.put < len(seen.Put) {
@@ -294,7 +320,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64) (st
 		}
 		s.extra++
 	}
-	if s.overQuota(w) {
+	if s.overQuota(w, reserve) {
 		return PutFull, nil
 	}
 	if !s.apply(w, outcome == PutAnchorOnly) {
@@ -304,6 +330,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64) (st
 		return PutNoAnswer, nil
 	}
 	s.Appended++
+	s.Reserved = append(s.Reserved, reserve)
 	if outcome == PutLost {
 		return PutNoAnswer, nil
 	}
@@ -330,17 +357,42 @@ func (s *ServedTransport) Retained() int64 {
 	return n
 }
 
-// overQuota reports whether appending w would take the retained bytes past the quota. The served
-// logs are what compaction leaves (the device under test pins the newest), so an append releases
-// nothing but what Pinned already excludes.
-func (s *ServedTransport) overQuota(w vaultclient.SeenWrite) bool {
+// overQuota reports whether appending w, claiming reserve, would take the retained bytes past
+// the quota and the reserve the claim may use. The served logs are what compaction leaves (the
+// device under test pins the newest), so an append releases nothing but what Pinned already
+// excludes.
+func (s *ServedTransport) overQuota(w vaultclient.SeenWrite, reserve string) bool {
 	q := s.Served.Seen.Quota
-	return q != nil && s.Retained()+stored(w.Link) > q.Bytes
+	if q == nil {
+		return false
+	}
+	limit := q.Bytes
+	switch reserve {
+	case ReserveEvidence:
+		limit += q.Reserve
+	case ReserveHold:
+		limit += q.Reserve + q.HoldReserve
+	}
+	return s.Retained()+stored(w.Link) > limit
 }
 
 // Recorded is the feed head the record's head entry holds for the vault, or nil, read as
 // KyIdentity holds it, with the account's keys.
 func (s *ServedTransport) Recorded(cfg Config) (*vault.Head, error) {
+	rec, err := s.HeadEntry(cfg)
+	if rec == nil || err != nil {
+		return nil, err
+	}
+	slot, ok := rec.Slot(cfg.Invite.Vault)
+	if !ok {
+		return nil, nil
+	}
+	return &slot.Feed, nil
+}
+
+// HeadEntry is KyIdentity's head entry, verified alone with the account's keys, or nil when
+// there is none or the keys do not verify it.
+func (s *ServedTransport) HeadEntry(cfg Config) (*vaultclient.SeenRecord, error) {
 	if len(s.logs) == 0 {
 		return nil, nil
 	}
@@ -366,9 +418,5 @@ func (s *ServedTransport) Recorded(cfg Config) (*vault.Head, error) {
 	if err != nil {
 		return nil, nil // a head the account's keys do not verify holds nothing for it
 	}
-	slot, ok := rec.Slot(cfg.Invite.Vault)
-	if !ok {
-		return nil, nil
-	}
-	return &slot.Feed, nil
+	return &rec, nil
 }

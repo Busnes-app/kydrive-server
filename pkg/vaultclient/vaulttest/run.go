@@ -161,6 +161,9 @@ func Check(sc Scenario, step Step, got Result, tr *ServedTransport, before, afte
 			return fmt.Errorf("a read sent generation floor %d, want %d", f, before.SeenGeneration)
 		}
 	}
+	if claimed := slices.DeleteFunc(slices.Clone(tr.Reserved), func(r string) bool { return r == ReserveNone }); !slices.Equal(claimed, want.Reserved) {
+		return fmt.Errorf("appends claimed the reserve %v, want %v", claimed, want.Reserved)
+	}
 	wantState, headPin := before, false
 	if want.Stored != nil {
 		wantState, headPin = *want.Stored, want.StoredSeenPinAtHead

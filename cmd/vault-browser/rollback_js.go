@@ -129,14 +129,15 @@ func (j jsTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, e
 	return *out.Checkpoint, true, out.Available, nil
 }
 
-func (j jsTransport) PutSeen(w vaultclient.SeenWrite, generation int64) (string, error) {
+func (j jsTransport) PutSeen(w vaultclient.SeenWrite, generation int64, reserve string) (string, error) {
 	var out struct {
 		Answer string `json:"answer"`
 	}
 	err := j.call("putSeen", struct {
 		vaultclient.SeenWrite
-		Generation int64 `json:"generation"`
-	}{w, generation}, &out)
+		Generation int64  `json:"generation"`
+		Reserve    string `json:"reserve,omitempty"`
+	}{w, generation, reserve}, &out)
 	switch out.Answer {
 	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutRefused, vaulttest.PutNoAnswer:
 		return out.Answer, err
@@ -335,8 +336,9 @@ func (b *browser) seenSign(input json.RawMessage) (any, error) {
 
 // seenOp signs a record operation with the account's record key, its vault signing key, under
 // kydrive-seen-heads-op-v1: the domain, the operation, origin, sub, generation and its fields,
-// joined by "|". Only append and pin are signed here. It returns the key too, which the first
-// append offers as record_key.
+// joined by "|". Only append and pin are signed here: four fields each, or five for an append
+// claiming KyIdentity's cancellation reserve, whose fifth is the tier (evidence or hold). It
+// returns the key too, which the first append offers as record_key.
 func (b *browser) seenOp(input json.RawMessage) (any, error) {
 	var in struct {
 		Op, Origin, Sub string
@@ -349,7 +351,8 @@ func (b *browser) seenOp(input json.RawMessage) (any, error) {
 	if b.identity == nil {
 		return nil, errors.New("Unlock your vault key first")
 	}
-	if in.Op != "append" && in.Op != "pin" || len(in.Fields) != 4 || in.Generation < 0 {
+	reserve := in.Op == "append" && len(in.Fields) == 5 && (in.Fields[4] == vaulttest.ReserveEvidence || in.Fields[4] == vaulttest.ReserveHold)
+	if in.Op != "append" && in.Op != "pin" || len(in.Fields) != 4 && !reserve || in.Generation < 0 {
 		return nil, errors.New("Invalid record operation")
 	}
 	const domain = "kydrive-seen-heads-op-v1"
