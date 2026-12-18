@@ -64,7 +64,20 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `KYDRIVE_VAULT_RESTART_REPORT_KEY_FILE` or is derived from the deployment key. The log is an
   advisory trail: restarts are accepted without it, reports wait in KyDrive and are
   retried, and reports a restore lost while the restart stayed are sent again. Set it on hosted
-  installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. After a restore, `kydrive-server vault restore-notices list -out
+  installs (startup warns without it) and alert on `[VAULT] ALERT` log lines. The divergence
+  self-check (every 10 minutes) needs `KYDRIVE_VAULT_WITNESS_URL`; set
+  `KYDRIVE_VAULT_WITNESS_PINS` (base64 SHA-256 of the witness TLS leaf's SubjectPublicKeyInfo,
+  comma separated for rotation): the hosted build refuses to start without it. The pinned key
+  must survive certificate renewal: renew with the same key (for lego, `renew --reuse-key`), or
+  add the next key's pin before rotating. Install
+  `docs/fleet-monitor/kydrive-vault-selfcheck.sql` on the cell's KyDrive database for the fleet
+  monitor's collector, with the two pg_hba lines its header names (the role's peer allow for
+  this database, then its reject for all others), and check on each DB node that the role
+  cannot log in to another database or over TCP. Alert on `[VAULT] ALERT self-check:` lines and on a completion time older
+  than 30 minutes; a sweep that is incomplete (it did not probe every fenced vault's future
+  epochs), times out, fails or cannot poll the witness never moves it. The
+  check is advisory: the witness signs heads, not absence, so it cannot catch a witness that
+  lies about an unknown log, nor a KyDrive that lies to itself. After a restore, `kydrive-server vault restore-notices list -out
   drafts.json` drafts a notice for each fenced vault that lost heads or whole later epochs the
   witness holds, and marks a vault whose witness head diverges (`DIVERGED`) for investigation
   instead; sign it offline with
