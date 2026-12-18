@@ -32,8 +32,8 @@ var ErrRefreshBusy = errors.New("identity token refresh busy")
 var ErrRefreshUnclaimed = errors.New("identity token refresh not claimed")
 
 // ErrRefreshNotPresented, returned (wrapped) by a refresh, says the refresh token provably never
-// reached KyIdentity, or KyIdentity refused it without spending it. RefreshLoginTokens then
-// releases the claim and keeps the pair.
+// left KyDrive: its token request was never sent. RefreshLoginTokens then releases the claim and
+// keeps the pair. Any answer from KyIdentity, whatever its status, does not qualify.
 var ErrRefreshNotPresented = errors.New("refresh token not presented")
 
 // ErrSignInEnded is a sign-in that must sign in again: its refresh token is, or may be, spent.

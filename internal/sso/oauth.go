@@ -5,11 +5,12 @@ import (
 	"context"
 	"crypto/fips140"
 	"errors"
-	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -177,11 +178,30 @@ func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error)
 	if config.Endpoint.AuthStyle == oauth2.AuthStyleAutoDetect {
 		config.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
 	}
-	token, err := config.TokenSource(strongOIDCContext(ctx), &oauth2.Token{RefreshToken: refresh}).Token()
+	token, err := presentRefresh(strongOIDCContext(ctx), config, refresh)
 	if err != nil {
 		return Tokens{}, err
 	}
 	return Tokens{Access: token.AccessToken, Refresh: cmp.Or(token.RefreshToken, refresh), Expiry: token.Expiry}, nil
+}
+
+// presentRefresh sends the refresh grant once. A failure is marked errRefreshNotSent only when
+// net/http's trace shows the transport started to get a connection for the token request and
+// never got one (a failed lookup, dial, proxy tunnel or TLS handshake): no byte of the request
+// was written. Once a connection is handed over, the request may have reached the provider, and
+// every outcome after that (any status, an unreadable body, a reset) leaves the token's fate
+// unknown. A transport that does not report the trace is never marked.
+func presentRefresh(ctx context.Context, config *oauth2.Config, refresh string) (*oauth2.Token, error) {
+	var getting, got atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { getting.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { got.Store(true) },
+	})
+	token, err := config.TokenSource(ctx, &oauth2.Token{RefreshToken: refresh}).Token()
+	if err != nil && getting.Load() && !got.Load() {
+		return nil, errors.Join(errRefreshNotSent, err)
+	}
+	return token, err
 }
 
 // RefreshRevoked reports whether err is the provider's OAuth invalid_grant answer to a refresh
@@ -193,34 +213,17 @@ func RefreshRevoked(err error) bool {
 	return errors.As(err, &re) && re.ErrorCode == "invalid_grant"
 }
 
-// errRefreshNotSent: the refresh failed before its token request was sent.
+// errRefreshNotSent: the refresh failed before any byte of its token request was sent.
 var errRefreshNotSent = errors.New("refresh token request not sent")
 
-// RefreshNotPresented reports whether a refresh's err proves the provider did not spend the
-// refresh token, so presenting it again is safe: the token request was never sent (discovery
-// failed, or no connection to the token endpoint could be made), or the provider answered it
-// with an OAuth error other than invalid_grant (RFC 6749 §5.2, a 4xx: it refused the request
-// and issued nothing), or with 429. Anything else (a timeout or a dropped connection after the
-// request was sent, a 5xx, an unreadable answer) leaves the outcome unknown: the provider may
-// have rotated the token, and the caller must not present it again.
+// RefreshNotPresented reports whether a refresh's err proves the provider never received the
+// refresh token, so presenting it again is safe: discovery failed, or no connection to the token
+// endpoint was established (see presentRefresh). An answer from the token endpoint proves
+// nothing: a proxy or the provider may have spent the token and then answered 429, a 4xx OAuth
+// error or a 5xx, so every failure after the request may have been sent leaves the outcome
+// unknown, and the caller must not present the token again.
 func RefreshNotPresented(err error) bool {
-	if err == nil || RefreshRevoked(err) {
-		return false
-	}
-	if errors.Is(err, errRefreshNotSent) {
-		return true
-	}
-	var re *oauth2.RetrieveError
-	if errors.As(err, &re) {
-		code := 0
-		if re.Response != nil {
-			code = re.Response.StatusCode
-		}
-		return code == http.StatusTooManyRequests || code >= 400 && code < 500 && re.ErrorCode != ""
-	}
-	var op *net.OpError
-	var dns *net.DNSError
-	return errors.As(err, &dns) || errors.As(err, &op) && op.Op == "dial"
+	return errors.Is(err, errRefreshNotSent) && !RefreshRevoked(err)
 }
 
 func contextClient(ctx context.Context) *http.Client {

@@ -161,9 +161,11 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the store refused after retries; `drive.ErrSignInEnded`) answers 403 `sign_in_again` on every
   replica and never presents the token again. KyIdentity's `invalid_grant`
   (`sso.RefreshRevoked`), or a failure that leaves its side unknown (anything
-  `sso.RefreshNotPresented` does not prove unspent: a timeout after sending, a 5xx, an
-  unreadable answer), writes `drive.LoginTokensReauth`; a 4xx OAuth error or a failed dial
-  releases the claim, keeps the pair and answers 502. From then on the token route and the relay
+  `sso.RefreshNotPresented` does not prove unsent: any answer from the token endpoint,
+  429 and 4xx OAuth errors included, a timeout or reset after a connection, an unreadable
+  answer), writes `drive.LoginTokensReauth`; only a refresh whose request was never sent
+  (discovery, or no connection to the token endpoint) releases the claim, keeps the pair and
+  answers 502. From then on the token route and the relay
   answer 403 `{"code":"sign_in_again"}` without contacting KyIdentity; nothing refreshes that
   sign-in again, and a new sign-in (a new row) works as usual (`TestSeenHeadsRefresh*`, two
   replicas on two store handles; PostgreSQL in CI). Only the exact URI,

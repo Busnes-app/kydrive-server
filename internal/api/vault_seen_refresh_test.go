@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -535,26 +537,65 @@ func TestSeenHeadsRefreshOutcomeUnknown(t *testing.T) {
 	}
 }
 
-// TestSeenHeadsRefreshNotPresented: KyIdentity refuses a refresh with an OAuth error other than
-// invalid_grant, issuing nothing. The claim is released with the pair kept, the request gets 502,
-// and the next refresh presents the same, unspent token.
-func TestSeenHeadsRefreshNotPresented(t *testing.T) {
+// TestSeenHeadsRefreshRefusalIsUnknown: KyIdentity (or a proxy in front of it) receives the
+// refresh, spends the token, then answers 429 or an OAuth error other than invalid_grant. A status
+// does not prove the token unspent, so the sign-in is marked reauth, and no replica presents the
+// token again.
+func TestSeenHeadsRefreshRefusalIsUnknown(t *testing.T) {
+	for name, c := range map[string]struct {
+		status int
+		body   string
+	}{
+		"rate limited":    {http.StatusTooManyRequests, `{"error":"slow_down"}`},
+		"invalid_request": {http.StatusBadRequest, `{"error":"invalid_request"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newSeenRelay(t, staleLogin)
+			p := newRotatingRefresh("refresh-1")
+			x.f.refresh = func(w http.ResponseWriter, r *http.Request) {
+				p.serve(httptest.NewRecorder(), r) // the token was spent before the refusal
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			}
+			session := x.sessionHash()
+			x.refusesEverywhere(x.srv, x.replica())
+			if got := x.loginRow(session); got.tokens != "reauth" || got.state != "idle" {
+				t.Fatalf("row: %+v", got)
+			}
+			if calls, revoked := p.count(); calls != 1 || revoked {
+				t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+			}
+		})
+	}
+}
+
+// TestSeenHeadsRefreshNotSent: no connection to KyIdentity's token endpoint can be made, so the
+// refresh token never left KyDrive. The claim is released with the pair kept, the request gets
+// 502, and the next refresh presents the same, unspent token.
+func TestSeenHeadsRefreshNotSent(t *testing.T) {
 	x := newSeenRelay(t, staleLogin)
 	p := newRotatingRefresh("refresh-1")
-	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":"invalid_request"}`)
+	x.f.refresh = p.serve
+	reachable := http.DefaultTransport
+	refusing := reachable.(*http.Transport).Clone()
+	refusing.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 	}
+	http.DefaultTransport = refusing
 	session := x.sessionHash()
 	before := x.loginRow(session)
-	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusBadGateway {
-		t.Fatalf("refused refresh: %d %s", w.Code, w.Body)
+	w := serve(x.srv, x.tokenRequest())
+	http.DefaultTransport = reachable
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("unreachable token endpoint: %d %s", w.Code, w.Body)
 	}
 	if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
-		t.Fatalf("row after a refused refresh: %+v", got)
+		t.Fatalf("row after a refresh never sent: %+v", got)
 	}
-	x.f.refresh = p.serve
+	if calls, _ := p.count(); calls != 0 {
+		t.Fatalf("%d refreshes reached KyIdentity", calls)
+	}
 	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
 	if got := x.tokens([]*api.Server{x.replica()}, 1); got[0] != want {
 		t.Fatalf("next refresh: %s", got[0])

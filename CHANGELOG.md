@@ -16,11 +16,15 @@ Interface and behaviour changes, newest first.
   retried under the lock. A claim never completed (the store refused the result, or the replica
   crashed or lost its connection) ends the sign-in on every replica, with no timeout.
   KyIdentity's `invalid_grant`, or a failure that may have spent the token, marks the sign-in
-  (`sessions.identity_tokens = 'reauth'`). Either way the token route and relay answer 403
+  (`sessions.identity_tokens = 'reauth'`). Any answer from the token endpoint (429 and 4xx
+  OAuth errors included) counts as possibly spent; only a refresh whose request was never sent
+  (discovery failed, or net/http's trace shows no connection was made) releases the claim. Either way the token route and relay answer 403
   `{"code":"sign_in_again"}` and never present that token again, and the web client holds the
   vault and shows Sign in again instead of an error; a new sign-in works as usual. Nothing about
   a sign-in is kept in memory. Before, two replicas could refresh one sign-in at once, and
-  KyIdentity revoked the family.
+  KyIdentity revoked the family. **Deploy step:** an older replica ignores claims, so deploy
+  this release with one replica or the `Recreate` strategy, never side by side with an older
+  one (docs/DEPLOYMENT.md).
 
 - **A cancellation the record cannot take holds the vault on every device** (rollback protection
   spec §4.4; docs/VAULT-INTEGRATION.md "Record caps"): past an evidence cap or a full cancelled
