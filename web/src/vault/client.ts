@@ -156,11 +156,11 @@ export class VaultSession {
   private offered: Notice | null = null;
   // acked: the covering restarts (hashes) the user chose to open in a row of prompts, for one
   // vault; posted: the restart this manager just posted, which opens without asking only if the
-  // device names that very restart. holding: this page holds the vault's Web Lock, so a check
-  // inside a write does not ask for it again.
+  // device names that very restart. holding: the vault whose Web Lock this page holds, so a
+  // check or open inside a write does not ask for it again.
   private acked: { vault: string; hashes: string[] } | null = null;
   private posted: { vault: string; restart: string } | null = null;
-  private holding = false;
+  private holding = '';
   private seenToken: SeenToken = async () => null;
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
 
@@ -498,7 +498,11 @@ export class VaultSession {
 
   // open verifies the vault's whole signed history from its pinned founder, gets the witness
   // a checkpoint of its head and opens it at that checkpoint.
-  async open(vault: string): Promise<State> {
+  // open reads and verifies the vault's history under the vault's Web Lock: it saves the
+  // membership floor the device's checks save too, so another tab never lowers it.
+  async open(vault: string): Promise<State> { return this.locked(vault, () => this.openHistory(vault)); }
+
+  private async openHistory(vault: string): Promise<State> {
     this.close();
     const records: VaultRecord[] = [], receipts: Receipt[] = [];
     let head: Head;
@@ -635,13 +639,14 @@ export class VaultSession {
   // locked runs work inside the vault's Web Lock, which the browser gives one tab at a time and
   // releases when that tab closes or crashes (§4.4). Without Web Locks nothing opens.
   private async locked<T>(vault: string, work: () => Promise<T>): Promise<T> {
-    if (this.holding) return work();
+    if (this.holding === vault) return work();
     // Even a read saves floors, and two tabs saving them at once could lower one: no Web Locks,
     // no encrypted files.
     if (!navigator.locks) throw new VaultRefused(NO_LOCKS);
     return navigator.locks.request(lockName(this.user, vault), { mode: 'exclusive' }, async () => {
-      this.holding = true;
-      try { return await work(); } finally { this.holding = false; }
+      const held = this.holding;
+      this.holding = vault;
+      try { return await work(); } finally { this.holding = held; }
     });
   }
 

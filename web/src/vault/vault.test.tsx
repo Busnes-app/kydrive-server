@@ -426,6 +426,35 @@ describe('vault client', () => {
     });
   }
 
+  it('opens the membership history under the vault\'s Web Lock, so a check in flight never saves an older floor after it', async () => {
+    const { s, vault } = await readyVault();
+    const recs = fake.records.get(vault)!, first = recs.length, last = recs[recs.length - 1];
+    const pin = () => JSON.parse(localStorage.getItem(`kydrive-vault-head:u1:${vault}`)!).sequence;
+    let release!: () => void, reached!: () => void;
+    const gate = new Promise<void>(r => { release = r; }), at = new Promise<void>(r => { reached = r; });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/feed\?/.test(String(input))) { reached(); await gate; }
+      return fake.fetch(input, init);
+    });
+    const checking = s.loadTree(); // this tab's check, holding the lock
+    await at;
+    // Another manager's membership change, which the other tab opens.
+    recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    const other = new VaultSession('u1', config, fake.bridge);
+    await other.unlock(PASSPHRASE);
+    const reads = fake.requests.filter(r => r.url.includes('/records')).length;
+    const opening = other.open(vault);
+    await new Promise(r => setTimeout(r, 20));
+    expect(fake.requests.filter(r => r.url.includes('/records')).length).toBe(reads); // waits for the lock
+    release();
+    vi.stubGlobal('fetch', fake.fetch);
+    await checking.catch(() => {});
+    await opening;
+    expect(pin()).toBe(first + 1);
+  });
+
   it('asks before opening past a restart that covers what this device saw, and acknowledges only that restart', async () => {
     const { s, vault } = await readyVault();
     const restart = { from: { log: `feed-${vault}`, sequence: 3 }, lost: { log: `feed-${vault}`, sequence: 5 }, epoch: 1, signer: 'u2', notice: 'r1' };
