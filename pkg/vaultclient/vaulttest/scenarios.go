@@ -545,6 +545,22 @@ func (g *generator) acks() error {
 	acked.Acks = []string{g.coverHash}
 	g.add(Scenario{Name: "ack/stored-choice-opens", Spec: "§5.2 the choice is stored on this device", Stored: acked,
 		Steps: g.open(withSeen(g.served(g.covered, witness), published.served()), g.shows(acked, covered))})
+	// A 412 re-read holds another device's floor that the restart covers: this device asks too,
+	// and saves nothing.
+	otherLog := digest("membership")
+	other := vaultclient.SeenSlot{Vault: "00000000-0000-4000-8000-000000000001", Membership: vault.Head{Log: otherLog, Sequence: 2, Hash: digest("m")},
+		Feed: vault.Head{Log: vault.FeedLog(otherLog, 0), Sequence: 2, Hash: digest("f")}}
+	start, err := g.newRecord([]vaultclient.SeenSlot{other}, false)
+	if err != nil {
+		return err
+	}
+	race := start.served()
+	if race.Concurrent, err = start.clone().append([]vaultclient.SeenSlot{other, g.slot(p, 0, "")}, 0); err != nil {
+		return err
+	}
+	race.Put = []string{PutConflict}
+	g.add(Scenario{Name: "ack/412-reveals-a-covered-floor", Spec: "§5.2 a 412 re-read holds a floor the restart covers: the device asks before showing or saving anything",
+		Steps: g.open(withSeen(g.served(g.covered, witness), race), refusal(AckRequired, &p).with(func(w *Want) { w.Ack = g.coverHash }))})
 	fresh := State{Acks: []string{g.coverHash}}
 	g.add(Scenario{Name: "ack/new-profile-asks-again", Spec: "§5.2 a new profile asks again for a restart covering a floor from the record",
 		Steps: []Step{

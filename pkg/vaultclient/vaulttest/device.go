@@ -273,6 +273,10 @@ type opened struct {
 	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
 	cancelled vaultclient.Cancelled
 	intents   []vaultclient.WriteIntent
+	// acknowledge says whether the user chose to open past a covering restart (§5.2); acks are
+	// the ones this open accepted, saved with its pins.
+	acknowledge func(hash string) bool
+	acks        []string
 }
 
 func (o *opened) slot(vaultID string) *vaultclient.SeenSlot {
@@ -537,28 +541,9 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 		return refused(refusal)
 	}
 	membership, _ := o.session.Head()
-
-	// §5.2: a restart covering one of this device's floors opens only once its user chose to.
-	var acks []string
-	floors := []vault.Head{}
-	if o.state.FeedPin != nil {
-		floors = append(floors, *o.state.FeedPin)
-	}
-	if s := o.slot(r.vault()); s != nil {
-		floors = append(floors, s.Feed)
-	}
-	for _, f := range floors {
-		if o.tree.Holds(f) || r.skipAck {
-			continue
-		}
-		hash, ok := coveringRestart(o, f)
-		if !ok || slices.Contains(o.state.Acks, hash) || slices.Contains(acks, hash) {
-			continue
-		}
-		if !acknowledge(hash) {
-			return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
-		}
-		acks = append(acks, hash)
+	o.acknowledge = acknowledge
+	if hash, ok := r.unacknowledged(o); ok {
+		return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
 	}
 
 	// Reconcile every stored intent (§4.4).
@@ -648,6 +633,10 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 			err = vaultclient.ErrTooManyCancelled
 		}
 	}
+	var ack errAckRequired
+	if errors.As(err, &ack) {
+		return Result{Code: AckRequired, Ack: string(ack), Session: o.session, Tree: o.tree}, nil
+	}
 	switch {
 	case errors.Is(err, vaultclient.ErrTooManyCancelled) && rec != nil:
 		res.Code = TooManyCancelled // the head is recorded; the intent stays and writes are held
@@ -676,7 +665,7 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	if rec != nil {
 		put(r.seenKey(), rec.Pin())
 	}
-	for _, a := range acks {
+	for _, a := range o.acks {
 		set[r.ackPrefix()+a] = []byte("1")
 	}
 	var remove []string
@@ -697,6 +686,37 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	res.Shown, res.Held, res.Session, res.Tree = &head, remaining(), o.session, o.tree
 	return res, nil
 }
+
+// unacknowledged is a restart covering a floor of this device, its feed pin or the record's
+// slot, that its user has not chosen to open (§5.2); those the user chose join o.acks.
+func (r *Reference) unacknowledged(o *opened) (string, bool) {
+	floors := []vault.Head{}
+	if o.state.FeedPin != nil {
+		floors = append(floors, *o.state.FeedPin)
+	}
+	if s := o.slot(r.vault()); s != nil {
+		floors = append(floors, s.Feed)
+	}
+	for _, f := range floors {
+		if o.tree.Holds(f) || r.skipAck {
+			continue
+		}
+		hash, ok := coveringRestart(o, f)
+		if !ok || slices.Contains(o.state.Acks, hash) || slices.Contains(o.acks, hash) {
+			continue
+		}
+		if o.acknowledge == nil || !o.acknowledge(hash) {
+			return hash, true
+		}
+		o.acks = append(o.acks, hash)
+	}
+	return "", false
+}
+
+// errAckRequired is a restart a re-read record's floor needs acknowledged before anything is shown.
+type errAckRequired string
+
+func (e errAckRequired) Error() string { return "the restored copy must be accepted first" }
 
 // publishPending puts the evidence of every stored intent already on the cancelled list into the
 // record, every slot unchanged, so the account's other devices refuse a feed holding it too; each
@@ -803,6 +823,9 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		if slot != nil {
 			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
 				return nil, errors.Join(refusal, err)
+			}
+			if hash, ok := r.unacknowledged(o); ok {
+				return nil, errAckRequired(hash)
 			}
 		}
 		if recordHolds(next, slot) && next.HoldsEvidence(evidence) {
