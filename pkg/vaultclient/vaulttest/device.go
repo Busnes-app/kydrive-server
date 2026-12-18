@@ -107,6 +107,7 @@ type Reference struct {
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
+	skipFullHold                                                                bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -235,10 +236,13 @@ var codes = []struct {
 	{vaultclient.ErrFeedBehind, Behind},
 	{vaultclient.ErrFeedCancelledSaved, CancelledSaved},
 	{vaultclient.ErrCancelledDamaged, CancelledDamaged},
+	{vaultclient.ErrAccountTooManyCancelled, AccountTooManyCancelled},
 	{vaultclient.ErrTooManyCancelled, TooManyCancelled},
+	{vaultclient.ErrTooManyVaults, TooManyVaults},
 	{vaultclient.ErrIntentDamaged, IntentDamaged},
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
+	{errRecordFull, RecordFull},
 	{errUnrecorded, Unrecorded},
 	{vaultclient.ErrRestoreNotCovered, RestoreNotCovered},
 	{vaultclient.ErrRestoreNotice, RestoreNotice},
@@ -247,6 +251,20 @@ var codes = []struct {
 
 // errUnrecorded: §4.4's "Can't record this workspace for your other devices right now".
 var errUnrecorded = errors.New("Can't record this workspace for your other devices right now. Try again shortly.")
+
+// errRecordFull: KyIdentity answered 409 seen_heads_full. It is an errUnrecorded: nothing new is
+// recorded, the intents stay and writes are held. Retrying does not help until space is freed:
+// another device moves its pin forward, a device is unlinked (90 days idle at the latest), or the
+// quota is raised.
+var errRecordFull error = recordFull{}
+
+type recordFull struct{}
+
+func (recordFull) Error() string {
+	return "This account's device record is full, so changes can't be recorded for your other devices."
+}
+
+func (recordFull) Is(target error) bool { return target == errUnrecorded }
 
 // Code is the outcome code of a vaultclient error.
 func Code(err error) string {
@@ -626,11 +644,11 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 		slot.Via = restartLink(membership.Log, rs[len(rs)-1])
 	}
 	rec, err := r.publish(t, o, &slot, evidence)
-	if errors.Is(err, vaultclient.ErrTooManyCancelled) && rec == nil && !r.skipCapFallback {
+	if capped := err; errors.Is(capped, vaultclient.ErrTooManyCancelled) && rec == nil && !r.skipCapFallback {
 		// The record cannot take the evidence (§4.4 caps): it records the head alone, and the
 		// cancelled intents stay, holding writes.
 		if rec, err = r.publish(t, o, &slot, nil); err == nil {
-			err = vaultclient.ErrTooManyCancelled
+			err = capped
 		}
 	}
 	var ack errAckRequired
@@ -639,9 +657,14 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	}
 	switch {
 	case errors.Is(err, vaultclient.ErrTooManyCancelled) && rec != nil:
-		res.Code = TooManyCancelled // the head is recorded; the intent stays and writes are held
+		res.Code = Code(err) // the head is recorded; the intent stays and writes are held
 	case err != nil && !errors.Is(err, errUnrecorded):
-		return refused(err)
+		return refused(err) // ErrTooManyVaults among them: a vault past the cap never opens
+	}
+	// A full record (409 seen_heads_full) is held, not broken: what the record already holds is
+	// shown read-only, every intent stays, and nothing else is shown.
+	if errors.Is(err, errRecordFull) && !r.skipFullHold {
+		res.Code = RecordFull
 	}
 	if rec == nil && !r.skipPublish {
 		switch {
@@ -649,6 +672,8 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 			// The mutation: the head this device recorded and showed before.
 		case slices.ContainsFunc(publish, func(in vaultclient.WriteIntent) bool { return in.Head == head }):
 			res.NotRecorded = true // its own write: shown with the marker, never pinned
+		case errors.Is(err, errRecordFull):
+			return Result{Code: RecordFull}, nil
 		default:
 			return Result{Code: Unrecorded}, nil
 		}
@@ -683,7 +708,7 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	if err := r.storage.Update(set, remove); err != nil {
 		return Result{}, err
 	}
-	res.Shown, res.Held, res.Session, res.Tree = &head, remaining(), o.session, o.tree
+	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull, o.session, o.tree
 	return res, nil
 }
 
@@ -831,6 +856,9 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		if recordHolds(next, slot) && next.HoldsEvidence(evidence) {
 			return next, nil
 		}
+		if answer == PutFull {
+			return holding(next), errRecordFull // checked against the record just read
+		}
 		if answer != PutPreconditionFailed {
 			return holding(next), errUnrecorded
 		}
@@ -897,3 +925,45 @@ func (r *Reference) Restore(t Transport) (Result, error) {
 }
 
 func (r *Reference) NewIntentID(now time.Time) (string, error) { return vaultclient.NewIntentID(now) }
+
+// Usage is what the account's record holds against its caps.
+type Usage struct {
+	Code string `json:"code"`
+	// Vaults and Evidence are the record head's slot and evidence counts (0 with no record yet).
+	Vaults   int                    `json:"vaults"`
+	Evidence int                    `json:"evidence"`
+	Limits   vaultclient.SeenLimits `json:"limits"`
+}
+
+// Usage reads the account's record live from the record pin (§4.2), as an open does, and counts
+// what its head holds. A client checks it before it creates a vault: with MaxSeenVaults vaults
+// recorded it refuses (TooManyVaults), since the new vault could never open. A record that is
+// unavailable or does not verify is Unrecorded or its refusal, and nothing is created. Usage
+// stores nothing; the open that follows is still the check (two clients creating at once both
+// pass here, and the open of the 257th is refused).
+func (r *Reference) Usage(t Transport) (Usage, error) {
+	u := Usage{Code: OK, Limits: vaultclient.Limits()}
+	pin, err := getJSON[vaultclient.SeenPin](r.storage, r.seenKey())
+	if err != nil {
+		return Usage{}, err
+	}
+	rec, available, err := r.readRecord(t, pin)
+	switch {
+	case err != nil && Code(err) == Refused:
+		return Usage{}, err
+	case err != nil:
+		u.Code = Code(err)
+		return u, nil
+	case !available:
+		u.Code = Unrecorded
+		return u, nil
+	}
+	if rec == nil {
+		return u, nil
+	}
+	u.Vaults, u.Evidence = len(rec.Entry.Slots), len(rec.Entry.Evidence)
+	if _, recorded := rec.Slot(r.vault()); u.Vaults >= vaultclient.MaxSeenVaults && !recorded {
+		u.Code = TooManyVaults
+	}
+	return u, nil
+}

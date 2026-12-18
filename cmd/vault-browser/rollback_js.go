@@ -136,7 +136,7 @@ func (j jsTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 	}
 	err := j.call("putSeen", w, &out)
 	switch out.Answer {
-	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutNoAnswer:
+	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutNoAnswer:
 		return out.Answer, err
 	}
 	return vaulttest.PutNoAnswer, err
@@ -225,6 +225,10 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 		}{res, acknowledge}, nil
 	case "rollbackRestore":
 		return d.Restore(jsTransport{t})
+	case "rollbackUsage":
+		// The record against its caps, read live before the page creates a vault (Config.Invite
+		// names the new vault); it stores nothing.
+		return d.Usage(jsTransport{t})
 	}
 	return nil, errors.New("Invalid vault browser operation")
 }
@@ -272,25 +276,6 @@ func (b *browser) intentCreate(input json.RawMessage) (any, error) {
 	header, _ := json.Marshal(map[string]any{"id": id, "base": base})
 	return map[string]any{"id": id, "key": prefix + id, "intent": string(intent.Encode()),
 		"header": base64.RawURLEncoding.EncodeToString(header)}, nil
-}
-
-// intentExcluded reports whether a write KyDrive refused before commit can never be in a feed
-// this device accepts (vaultclient.Tree.Excludes on the tree the last open confirmed), so the
-// page drops its intent without cancellation evidence (rollback spec §4.4, refused writes). The
-// page asks only after an open that pinned that tree as its floor; anything else is false.
-func (b *browser) intentExcluded(input json.RawMessage) (any, error) {
-	var in struct {
-		Vault    string
-		Op       *vault.Deletion
-		Revision *vault.Revision
-	}
-	if err := json.Unmarshal(input, &in); err != nil {
-		return nil, err
-	}
-	if b.tree == nil || in.Vault != b.treeVault {
-		return false, nil
-	}
-	return b.tree.Excludes(vault.FeedEntry{Op: in.Op, Revision: in.Revision}), nil
 }
 
 // seenSign signs a KyIdentity seen-heads request with this browser's device key

@@ -17,14 +17,34 @@ Interface and behaviour changes, newest first.
   `sign_in_again`; the pair is never kept in memory (the unstored-pair map is gone). Before, two
   replicas could refresh one sign-in at once, and KyIdentity revoked the family.
 
-- **Refused vault writes spend no cancellation evidence** (rollback protection spec §4.4,
-  proposed "Refused writes"): a web vault write the server refuses before commit (a 4xx other
-  than 408 and 429) is set aside under `kydrive-vault-refused:<user>:<vault>:<id>` and dropped
-  without a cancel once the tree the device pinned excludes it (`vaultclient.Tree.Excludes`, the
-  WebAssembly's `intentExcluded`: its tree position or version number taken by another entry).
-  Anything else, and every ambiguous failure, still cancels and records evidence. Before, every
-  ordinary 409 added at least two of the vault's 256 evidence items, so about 128 conflicts
-  closed the vault (`TooManyCancelled`).
+- **Vault record caps at the owner's option C; a full record holds the vault** (rollback
+  protection spec §4.2, §4.4; docs/VAULT-INTEGRATION.md "Record caps"): `MaxSeenVaults` goes from
+  4096 to 256 (slot buckets 16, 64 and 256), `MaxSeenEvidence` from 12288 to 5632 (evidence
+  buckets 64, 256, 1024, 4096 and 5632); `MaxSeenVaultEvidence` and `MaxCancelled` stay 4096. Two
+  full logs at the largest buckets are 468,163,536 bytes, under KyIdentity's 512 MiB quota.
+  Entries at the removed buckets (1024 or 4096 slots, 12288 items) no longer decode; no record
+  was written outside tests. New `ErrTooManyVaults` (the 257th vault is refused before it is
+  created and never opens), `ErrAccountTooManyCancelled` (an `ErrTooManyCancelled` past the
+  account's lifetime cap, which a reseed does not clear) and `vaultclient.Limits`, which the
+  WebAssembly serves as `seenLimits`. `vaulttest`: outcomes `too_many_vaults`,
+  `account_too_many_cancelled` and `record_full` (KyIdentity's `409 seen_heads_full`, `PutFull`);
+  `SeenServed.Quota` models KyIdentity's retained bytes with an older log a stale pin keeps;
+  `Reference.Usage` (WebAssembly `rollbackUsage`) reads the record before a vault is created;
+  `LargestRecord` is the cost fixture. New scenarios `vaults/…`, `full/…`,
+  `evidence/account-cap-survives-a-reseed`, `cancelled/held-vault-reads-check-the-feed-and-record`
+  and `launch/cost/largest-record`. The web conformance run reads every listed file after each
+  open, and `TestWebSeenCost` holds an open of the largest record to 500 ms and 200 MB in Chromium.
+
+- **Vault cancellation caps raised; refused writes always leave evidence** (rollback protection
+  spec §4.2, §4.4): `vaultclient.MaxCancelled` and `MaxSeenVaultEvidence` go from 256 to 4096
+  and `MaxSeenEvidence` from 4096 to 12288, with a new 12288-item evidence bucket. The largest
+  seen-heads entry is 1.91 MB as base64, under KyIdentity's 2 MiB. Every write KyDrive refuses
+  (a 409 included) is cancelled and published as evidence, as before: a feed position another
+  entry took is not proof the write can never land. `ErrTooManyCancelled` and
+  `ErrCancelledDamaged` now name the recovery step. Without `identity_origin` the web client
+  refuses every vault with an administrator-facing configuration error (`NO_RECORD_CONFIG`). New
+  conformance scenarios: `evidence/refused-write-replayed-after-a-rewind` and its control;
+  `cancelled/257th-…` and `evidence/257th-…` are renamed `…/past-the-cap-…`.
 
 - **Vault rollback protection, launch configuration and shared cancellation evidence** (rollback
   protection spec, 18 Dec revision, row 2b): seen-heads entries move to encoding version 2 with

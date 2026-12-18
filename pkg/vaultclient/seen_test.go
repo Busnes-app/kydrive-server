@@ -285,8 +285,37 @@ func TestSeenHeadsRecord(t *testing.T) {
 	if size(1) != size(16) || size(16) >= size(17) || size(17) != size(64) {
 		t.Errorf("sizes %d %d %d %d", size(1), size(16), size(17), size(64))
 	}
-	if _, err := StartSeen(id, s.org, s.user, s.device, make([]SeenSlot, MaxSeenVaults+1), nil, 0, false); err == nil {
-		t.Error("an entry above the vault limit")
+	if _, err := StartSeen(id, s.org, s.user, s.device, make([]SeenSlot, MaxSeenVaults+1), nil, 0, false); !errors.Is(err, ErrTooManyVaults) {
+		t.Errorf("an entry above the vault limit: %v", err)
+	}
+}
+
+// The vault cap (MaxSeenVaults, 256): a record at the cap takes its own vaults' heads, and an
+// append that adds one more vault is ErrTooManyVaults, with the message the user sees.
+func TestSeenVaultCap(t *testing.T) {
+	t.Parallel()
+	id := must(GenerateIdentity())
+	s := newSeenServer(t, id)
+	slots := make([]SeenSlot, MaxSeenVaults)
+	for i := range slots {
+		slots[i] = slot(uuid.NewString(), 1, 2, 0, "")
+	}
+	s.put(must(StartSeen(id, s.org, s.user, s.device, slots, nil, 0, false)))
+	moved := slices.Clone(s.head(id).Entry.Slots)
+	moved[0].Feed.Sequence, moved[0].Feed.Hash = 3, vault.Digest([]byte("next"))
+	if _, err := s.head(id).Append(id, s.device, moved, nil, 0); err != nil {
+		t.Fatalf("a recorded vault at the cap: %v", err)
+	}
+	more := append(slices.Clone(moved), slot(uuid.NewString(), 1, 2, 0, ""))
+	if _, err := s.head(id).Append(id, s.device, more, nil, 0); !errors.Is(err, ErrTooManyVaults) {
+		t.Fatalf("a 257th vault: %v", err)
+	}
+	if got := ErrTooManyVaults.Error(); got != "This account has reached its limit of 256 encrypted workspaces" {
+		t.Errorf("message %q", got)
+	}
+	if l := Limits(); l.MaxVaults != 256 || !slices.Equal(l.SlotBuckets, []int{16, 64, 256}) || !slices.Equal(l.EvidenceBuckets, []int{64, 256, 1024, 4096, 5632}) ||
+		l.MaxEvidence != 5632 || l.MaxVaultEvidence != 4096 || l.MaxCancelled != 4096 {
+		t.Errorf("limits %+v", l)
 	}
 }
 
@@ -688,7 +717,8 @@ func (s *seenServer) readLaunch(ids []*Identity, pin *SeenPin, logs []SeenLogLin
 
 // Shared cancellation evidence (§4.2, §4.4): Append adds items to the head's, rollovers and
 // rotations carry them, an entry that drops one is refused even when a later one restores it,
-// and the caps refuse a cancellation past 256 items per vault or 4096 per account.
+// and the caps refuse a cancellation past MaxSeenVaultEvidence items per vault or MaxSeenEvidence
+// per account.
 func TestSeenHeadsEvidence(t *testing.T) {
 	t.Parallel()
 	old, replacement := must(GenerateIdentity()), must(GenerateIdentity())
@@ -750,7 +780,7 @@ func TestSeenHeadsEvidence(t *testing.T) {
 		t.Fatalf("entries without the first entry's evidence: %v", err)
 	}
 
-	// Caps: 256 items per vault, 4096 per account.
+	// Caps: MaxSeenVaultEvidence items per vault, MaxSeenEvidence per account.
 	many := func(vaultID string, n int) []SeenEvidence {
 		out := make([]SeenEvidence, n)
 		for i := range out {
@@ -760,18 +790,22 @@ func TestSeenHeadsEvidence(t *testing.T) {
 	}
 	c := newSeenServer(t, old)
 	c.put(must(StartSeen(old, c.org, c.user, c.device, slots, many(a, MaxSeenVaultEvidence), 0, false)))
-	if _, err := c.head(old).Append(old, c.device, slots, many(a, MaxSeenVaultEvidence+1)[MaxSeenVaultEvidence:], 0); !errors.Is(err, ErrTooManyCancelled) {
-		t.Fatalf("the 257th item for a vault: %v", err)
+	if _, err := c.head(old).Append(old, c.device, slots, many(a, MaxSeenVaultEvidence+1)[MaxSeenVaultEvidence:], 0); !errors.Is(err, ErrTooManyCancelled) || errors.Is(err, ErrAccountTooManyCancelled) {
+		t.Fatalf("one item past the vault cap: %v", err)
 	}
-	var account []SeenEvidence
-	for range MaxSeenEvidence / MaxSeenVaultEvidence {
-		account = append(account, many(uuid.NewString(), MaxSeenVaultEvidence)...)
+	// The account cap: one vault at its own cap and the rest in others, then one more anywhere.
+	account := many(a, MaxSeenVaultEvidence)
+	for left := MaxSeenEvidence - len(account); left > 0; left -= min(left, MaxSeenVaultEvidence) {
+		account = append(account, many(uuid.NewString(), min(left, MaxSeenVaultEvidence))...)
+	}
+	if len(account) != MaxSeenEvidence {
+		t.Fatalf("%d items", len(account))
 	}
 	if _, err := StartSeen(old, c.org, c.user, c.device, slots, account, 0, false); err != nil {
-		t.Fatalf("4096 items: %v", err)
+		t.Fatalf("MaxSeenEvidence items: %v", err)
 	}
-	if _, err := StartSeen(old, c.org, c.user, c.device, slots, append(account, item(b, EvidenceHead, "one more")), 0, false); !errors.Is(err, ErrTooManyCancelled) {
-		t.Fatalf("4097 items: %v", err)
+	if _, err := StartSeen(old, c.org, c.user, c.device, slots, append(account, item(b, EvidenceHead, "one more")), 0, false); !errors.Is(err, ErrAccountTooManyCancelled) || !errors.Is(err, ErrTooManyCancelled) {
+		t.Fatalf("one item past the account cap: %v", err)
 	}
 	// An unsorted, duplicated or invalid item cannot be encoded.
 	e := c.head(old).Entry
@@ -864,10 +898,14 @@ func TestVerifySeenLaunch(t *testing.T) {
 	}
 }
 
-// Row 2b's size check (§4.2): the largest entry, at the largest vault and evidence buckets, fits
-// KyIdentity's sealed-entry limit, and the bytes KyIdentity must retain are reported against
-// its per-account quota (docs/SEEN-HEADS.md in KyIdentity-server: 2 MiB per sealed entry as
-// base64, 512 MiB retained per account, 1,024 entries per log).
+// Row 2b's size check (§4.2) at the owner's option C caps: the largest entry, at the largest vault
+// and evidence buckets, fits KyIdentity's sealed-entry limit, and two full logs at that size, what
+// one device pinned in the older log keeps retained, fit its per-account quota
+// (docs/SEEN-HEADS.md in KyIdentity-server: 2 MiB per sealed entry as base64, 512 MiB retained
+// per account, 1,024 entries per log). Each entry is counted as KyIdentity #473 counts it against
+// the quota (§8.1): the sealed entry as base64 text plus the receipt signature, as base64, kept
+// beside it. Today's stored_bytes counts the base64 sealed entry alone, so this is the larger
+// figure.
 func TestSeenSizesAgainstKyIdentityLimits(t *testing.T) {
 	const entryLimit, accountQuota = 2 << 20, 512 << 20
 	id := must(GenerateIdentity())
@@ -875,25 +913,36 @@ func TestSeenSizesAgainstKyIdentityLimits(t *testing.T) {
 	for i := range slots {
 		slots[i] = slot(uuid.NewString(), 1, 2, 0, "")
 	}
+	// The account's items, at most MaxSeenVaultEvidence in any one vault.
 	evidence := make([]SeenEvidence, MaxSeenEvidence)
 	for i := range evidence {
 		evidence[i] = SeenEvidence{Vault: slots[i/MaxSeenVaultEvidence].Vault, Kind: EvidenceRecord, Digest: vault.Digest([]byte(strconv.Itoa(i)))}
 	}
 	w := must(StartSeen(id, uuid.NewString(), "usr_a", uuid.NewString(), slots, evidence, 0, false))
 	sealed := len(w.Link.Sealed)
-	stored := (sealed + 2) / 3 * 4 // KyIdentity stores and counts the base64 text
+	base64 := (sealed + 2) / 3 * 4                    // the sealed entry as KyIdentity stores it
+	receipt := (hybridsig.SignatureBytes + 2) / 3 * 4 // the receipt signature, as base64
+	counted := base64 + receipt                       // what #473 counts against the quota
 	plain := SeenEntrySize(MaxSeenVaults, MaxSeenEvidence)
 	// A full log is 512 entries and its rollover, and the next log's first entry is written
-	// with them; a device pinned in the full log keeps it all retained.
-	full := (SeenLogEntries + 2) * stored
-	t.Logf("largest entry: plaintext %d, sealed %d, stored as base64 %d (limit %d)", plain, sealed, stored, entryLimit)
-	t.Logf("a full log and the next log's first entry: %d bytes stored; two full logs: %d; quota %d (fits %d entries)",
-		full, 2*full, accountQuota, accountQuota/stored)
-	if full > accountQuota {
-		t.Logf("KyIdentity's per-account quota is below one full log at the largest buckets: raise it to at least %d bytes", full)
+	// with them. A device pinned in the older log keeps it retained while the next log fills,
+	// so the worst case is two full logs.
+	full := (SeenLogEntries + 2) * counted
+	t.Logf("largest entry (%d slots, %d items): plaintext %d, sealed %d, base64 %d, receipt %d, counted %d (entry limit %d)",
+		MaxSeenVaults, MaxSeenEvidence, plain, sealed, base64, receipt, counted, entryLimit)
+	t.Logf("a full log and the next log's first entry: %d bytes counted; two full logs: %d, %.1f%% of the quota %d (fits %d entries)",
+		full, 2*full, float64(2*full)*100/accountQuota, accountQuota, accountQuota/counted)
+	if base64 > entryLimit {
+		t.Errorf("the largest entry, %d bytes as base64, is over KyIdentity's %d", base64, entryLimit)
 	}
-	if stored > entryLimit {
-		t.Errorf("the largest entry, %d bytes as base64, is over KyIdentity's %d", stored, entryLimit)
+	if 2*full > accountQuota {
+		t.Errorf("two full logs at the largest buckets, %d bytes, are over KyIdentity's per-account quota %d", 2*full, accountQuota)
+	}
+	// The figures seen.go, docs/VAULT-INTEGRATION.md and the spec state: 338,167 sealed, 450,892
+	// as base64, a 4,520-byte receipt, 455,412 counted, and 2 × 514 × 455,412 = 468,163,536.
+	if sealed != 338167 || base64 != 450892 || receipt != 4520 || counted != 455412 || 2*full != 468163536 {
+		t.Errorf("the size model changed: %d sealed, %d as base64, %d receipt, %d counted per entry, %d for two full logs; update seen.go, docs/VAULT-INTEGRATION.md and the spec",
+			sealed, base64, receipt, counted, 2*full)
 	}
 	if small := len(must(StartSeen(id, uuid.NewString(), "usr_a", uuid.NewString(), slots[:1], nil, 0, false)).Link.Sealed); small >= sealed {
 		t.Errorf("the smallest bucket %d is not below the largest %d", small, sealed)

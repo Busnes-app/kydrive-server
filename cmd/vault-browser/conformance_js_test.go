@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient/vaulttest"
 )
@@ -194,18 +195,110 @@ func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result,
 		if err != nil {
 			return err
 		}
-		// The page lists files exactly when the open showed a head (a held vault too).
-		var listed struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal([]byte(js.Global().Call("kyDriveVault", "treeList", `{"Parent":""}`).String()), &listed)
-		if (listed.Error == "") != (res.Shown != nil) {
-			return fmt.Errorf("%s open: files listed %v, head shown %v", res.Code, listed.Error == "", res.Shown != nil)
-		}
-		return nil
+		// The page lists and reads files exactly when the open showed a head (a held vault too,
+		// read-only): every list and read goes through what this open verified.
+		return readPath(t, res)
 	})
 	return res, err
 }
+
+// vaultCall is the page's kyDriveVault(action, json): its value, or its error.
+func vaultCall(action string, input any) (json.RawMessage, error) {
+	in, _ := json.Marshal(input)
+	var out struct {
+		Value json.RawMessage `json:"value"`
+		Error string          `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(js.Global().Call("kyDriveVault", action, string(in)).String()), &out); err != nil {
+		return nil, err
+	}
+	if out.Error != "" {
+		return nil, errors.New(out.Error)
+	}
+	return out.Value, nil
+}
+
+// readPath is the page's read path after an open, through the WebAssembly: list the verified
+// tree from its root, then begin reading the newest version of every file it lists, with the
+// manifest the server serves for it (openBegin opens only a revision the verified tree records).
+// Both work exactly when the open showed a head, a held vault's included; after an open that
+// showed nothing, nothing lists or opens.
+func readPath(t vaulttest.Transport, res vaulttest.Result) error {
+	shown := res.Shown != nil
+	entries, err := t.Feed()
+	if err != nil {
+		return err
+	}
+	manifest := func(file string, n int64) *vault.Revision {
+		for _, e := range entries {
+			if e.Revision != nil && e.Revision.File == file && e.Revision.Number == n {
+				return e.Revision
+			}
+		}
+		return nil
+	}
+	type item struct {
+		ID     string `json:"id"`
+		Kind   string `json:"kind"`
+		Latest int64  `json:"latest"`
+	}
+	read, folders := 0, []string{""}
+	for len(folders) > 0 {
+		parent := folders[0]
+		folders = folders[1:]
+		raw, err := vaultCall("treeList", map[string]string{"Parent": parent})
+		if (err == nil) != shown {
+			return fmt.Errorf("%s open: files listed %v, head shown %v", res.Code, err == nil, shown)
+		}
+		if err != nil {
+			break
+		}
+		var items []item
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return err
+		}
+		for _, it := range items {
+			if it.Kind == "folder" {
+				folders = append(folders, it.ID)
+				continue
+			}
+			m := manifest(it.ID, it.Latest)
+			if m == nil {
+				continue
+			}
+			h, err := vaultCall("openBegin", map[string]any{"File": it.ID, "Number": it.Latest, "Manifest": m})
+			if err != nil {
+				return fmt.Errorf("%s open: the listed file %s version %d does not open: %v", res.Code, it.ID, it.Latest, err)
+			}
+			if _, err := vaultCall("streamClose", map[string]json.RawMessage{"Handle": h}); err != nil {
+				return err
+			}
+			read++
+		}
+	}
+	// Nothing opens after an open that showed nothing, the newest version included.
+	if !shown {
+		for i := len(entries) - 1; i >= 0; i-- {
+			if m := entries[i].Revision; m != nil {
+				if _, err := vaultCall("openBegin", map[string]any{"File": m.File, "Number": m.Number, "Manifest": m}); err == nil {
+					return fmt.Errorf("%s open: a file opens though no head was shown", res.Code)
+				}
+				break
+			}
+		}
+	}
+	if shown {
+		readsChecked++
+		if res.Held {
+			heldReads += read
+		}
+	}
+	return nil
+}
+
+// readsChecked counts the opens whose read path was checked, and heldReads the files read in a
+// held (read-only) vault, so TestWebConformance knows the read path ran.
+var readsChecked, heldReads int
 
 func (d *webDevice) Restore(t vaulttest.Transport) (res vaulttest.Result, err error) {
 	err = d.use(func() (err error) { res, err = d.async("rollbackRestore", t, nil); return err })
@@ -244,6 +337,9 @@ func TestWebConformance(t *testing.T) {
 	}
 	if len(f.Scenarios) < 40 || pairs < 2 {
 		t.Fatalf("only %d scenarios, %d with two devices", len(f.Scenarios), pairs)
+	}
+	if readsChecked == 0 || heldReads == 0 {
+		t.Fatalf("the read path ran after %d opens, and read %d files in held vaults", readsChecked, heldReads)
 	}
 	ls.Call("clear")
 }

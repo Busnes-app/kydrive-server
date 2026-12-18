@@ -22,10 +22,11 @@ import (
 // a cancelled head or any entry whose record digest is listed, at any position: KyDrive saved a
 // write it said was cancelled, or replayed its entries later.
 
-// MaxCancelled bounds a vault's cancelled list on one device. Past it a cancelled write is not
-// recorded and its intent is kept, so the vault stays held until a manager moves it to a new
-// workspace (reseed, §5.3).
-const MaxCancelled = 256
+// MaxCancelled bounds a vault's cancelled list on one device, matching the record's
+// MaxSeenVaultEvidence. Past it a cancelled write is not recorded and its intent is kept, so the
+// vault stays held (read-only) until a manager moves it to a new workspace (reseed, §5.3); the
+// list, the intent and the record's evidence are kept, as the old vault stays read-only.
+const MaxCancelled = 4096
 
 // MaxIntentRecords bounds the feed entries one write carries.
 const MaxIntentRecords = 64
@@ -40,13 +41,27 @@ var (
 	// ErrFeedCancelledElsewhere: the served feed holds a write another device of the account
 	// cancelled (the seen-heads record's evidence). It is an ErrFeedCancelledSaved.
 	ErrFeedCancelledElsewhere error = cancelledElsewhere{}
-	// ErrTooManyCancelled: the cancelled list is full; the intent stays and the vault is held.
-	ErrTooManyCancelled = errors.New("This device has too many cancelled changes for this workspace. Ask a manager to move it to a new workspace.")
+	// ErrTooManyCancelled: the cancelled list or the record's evidence is full; the intent, the
+	// list and the evidence stay and the vault is held, read-only, until it is reseeded (§5.3).
+	ErrTooManyCancelled = errors.New("This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. Keep this device's data until then.")
+	// ErrAccountTooManyCancelled: the record's evidence is full for the whole account
+	// (MaxSeenEvidence). It is an ErrTooManyCancelled, held the same way, but moving the files to
+	// a new workspace does not help: the record keeps every item for the account's lifetime, so
+	// the new vault's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
+	ErrAccountTooManyCancelled error = accountTooManyCancelled{}
 	// ErrCancelledDamaged: the stored list does not parse or verify; the vault stays closed.
-	ErrCancelledDamaged = errors.New("This device's record of cancelled changes for this workspace is damaged. The workspace stays closed; tell your administrator.")
+	ErrCancelledDamaged = errors.New("This device's record of cancelled changes for this workspace is damaged, so the workspace stays closed here. Open it on another of your devices, or ask a manager to move its files to a new workspace. Keep this device's data and tell your administrator.")
 	// ErrIntentDamaged: a stored write intent does not parse or verify; the vault stays closed.
 	ErrIntentDamaged = errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
 )
+
+type accountTooManyCancelled struct{}
+
+func (accountTooManyCancelled) Error() string {
+	return "This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won't help. Keep this device's data and tell your administrator."
+}
+
+func (accountTooManyCancelled) Is(target error) bool { return target == ErrTooManyCancelled }
 
 type cancelledElsewhere struct{}
 

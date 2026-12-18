@@ -32,8 +32,12 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   (`/api/vault-seen-heads`). KyDrive keeps each SSO sign-in's KyIdentity access and refresh
   tokens, sealed under the deployment key, and attaches the access token; the page never sees it.
   Enable refresh tokens for the `kydrive` client in KyIdentity, or the record becomes unreadable
-  15 minutes after sign-in until the user signs in again. Without KySignOn, or for a local
-  sign-in, the record is unavailable and the web vault stays closed.
+  15 minutes after sign-in until the user signs in again. Without KySignOn, `GET /api/vault/config`
+  has no `identity_origin`, and the web client treats that as a configuration error: no
+  encrypted workspace opens, even one this browser opened before, and every user sees "Encrypted
+  workspaces can't open on this server: single sign-on is not configured". A local
+  sign-in on a KySignOn deployment has no KyIdentity token, so the record is unavailable and the
+  web vault stays closed for that user.
 - KyIdentity rotates refresh tokens with no reuse grace window: a spent one presented again
   revokes the whole family. KyDrive therefore refreshes one sign-in at a time across all
   replicas, under a per-sign-in lock in the shared database (PostgreSQL: a transaction advisory
@@ -44,6 +48,11 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   in again. A refreshed pair the database will not store (after retries) is never used: KyDrive
   marks the sign-in the same way, so no replica presents the spent token, and the user signs in
   again.
+- Every write KyDrive refuses is cancelled and kept as cancellation evidence. The record's caps
+  (the owner's option C, until KyIdentity's quota rises past 512 MiB) are 256 encrypted
+  workspaces per account, 4096 evidence items per workspace (about 2048 refused or cancelled
+  writes) and 5,632 per account for its lifetime. See "Record caps" under "Workspace vaults" for
+  what a user sees at each cap, the recovery paths and `409 seen_heads_full`.
 - `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (set together) are
   optional: they name the seen-heads witness, a second witness that signs the record (row 5,
   after launch). Unset, the record works without them: the web client reads it live on every
@@ -317,6 +326,74 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   vault role above the workspace role, and only a workspace manager signs one. A member who
   loses access keeps only the records. The workspace refuses plaintext with 409.
 - Deleting a bound workspace is always recoverable; purging it deletes the vault.
+
+### Record caps
+
+Every seen-heads entry carries every vault's slot and the account's whole cancellation evidence,
+and nothing is ever removed from it (the floor rule). The caps keep the largest entry and the
+bytes KyIdentity retains in bounds. They are the owner's option C (18 Dec 2026), kept until
+KyIdentity's per-account retention quota rises past 512 MiB (KyIdentity #473):
+
+| Cap | Value | Buckets |
+|---|---|---|
+| Vaults per account (`MaxSeenVaults`) | 256 | slots padded to 16, 64 or 256 |
+| Evidence items per vault (`MaxSeenVaultEvidence`, and the local list's `MaxCancelled`) | 4096, about 2048 refused writes | |
+| Evidence items per account, lifetime (`MaxSeenEvidence`) | 5,632 | items padded to 64, 256, 1024, 4096 or 5632 |
+
+The largest entry (256 slots, 5632 items) is:
+
+| Quantity | Bytes |
+|---|---|
+| Sealed | 338,167 |
+| As base64, as KyIdentity stores it | 450,892 |
+| Receipt (the signature as base64) | 4,520 |
+| Counted against the quota (base64 + receipt, KyIdentity #473's measure) | 455,412 |
+
+Today KyIdentity's `stored_bytes` counts the 450,892 alone, so 455,412 is the upper bound. A
+full log is 512 entries, its rollover and the next log's first entry (514), and a device pinned
+in the older log keeps both logs retained: 2 × 514 × 455,412 = 468,163,536 bytes, 87% of the
+536,870,912-byte (512 MiB) quota.
+The sealed-entry limit (2 MiB as base64) is unchanged. `TestSeenSizesAgainstKyIdentityLimits`
+fails if the model changes. The web client gets the caps from the WebAssembly (`seenLimits`).
+
+- **256 workspaces.** Before it creates a vault the web client reads the record live
+  (`rollbackUsage`); with 256 vaults recorded it creates nothing and says "This account has
+  reached its limit of 256 encrypted workspaces." A vault the full record has no slot for (two
+  tabs racing past the check, or an invitation) never opens, with the same message. Vaults the
+  record holds keep working.
+- **4096 items in one workspace.** The workspace is read-only (`too_many_cancelled`): its files
+  list and download, every open still checks the feed and a fresh record, and writes are refused.
+  The intent, the list and the evidence are kept. The recovery is a reseed: a manager moves the
+  files to a new workspace, which starts with no items of its own.
+- **5,632 items in the account.** The workspace whose cancellation is past it is read-only the
+  same way (`account_too_many_cancelled`), but a reseed does not help: the old workspace's items
+  stay in every entry, so the new workspace's first cancellation is refused too (vaulttest
+  `evidence/account-cap-survives-a-reseed`). Workspaces that need no new cancellation keep
+  working. **Known limitation:** there is no recovery yet. The planned fix is the owner's record
+  reset (KyIdentity `docs/SEEN-HEADS.md`, "Reset"), which starts a new log without continuity,
+  together with KyDrive items K1 to K4 of KyIdentity #473's spec (§7.5, §11): K1 lets a client
+  start a log above 0 (today `StartSeen` writes only log 0), K2 routes the reset's `410`/`404`
+  answers, and K3 and K4 keep the generation floor across it. Which evidence a reset log carries
+  for workspaces already reseeded, so they stay refused, needs a spec decision first.
+- **`409 seen_heads_full`.** KyIdentity refuses an append when the account's retained bytes, live
+  pins (64) or device rows (256) are used up. A device must handle it whatever the caps are: a
+  stale device pinned in an older log keeps that log retained until it moves its pin or is
+  unlinked (by itself, or after 90 days idle), so more than two logs can be retained. The device
+  stores the cancelled list and keeps the intent before the append, so nothing is lost
+  (`record_full`). If the record already holds the head, the files show read-only and writes are
+  refused; otherwise the workspace stays closed. Either way every open reads the record again,
+  and once space is freed (an unused device removed, another device's pin moved on, the idle
+  unlink, or a larger quota) the next open publishes what was held. A fresh device shows only
+  heads the record already holds while it is full. The message is KyIdentity #473's §8.6: "This
+  account's device record is full… Remove devices you no longer use, or ask your
+  administrator", or for an `org` or `instance` scope, "Your organisation's device records are
+  full… Tell your administrator."
+- **Cost.** An open against the largest record, with this device's list full, takes 62 to 81 ms
+  in Chromium and the WebAssembly instance stays at 40 MiB; the launch budget, asserted in CI
+  (`TestWebSeenCost`), is 500 ms and 200 MB. A device pinned far behind verifies every entry
+  from its pin: one KyIdentity page of 64 largest entries takes about 0.65 s and 20 MiB sealed,
+  so a full log behind is about 5.2 s and 165 MiB held at once (`TestWebSeenCatchUp`, reported,
+  not budgeted).
 
 ## Stage the browser sign-in
 

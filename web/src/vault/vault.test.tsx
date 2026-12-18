@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { AckRequired, CHUNK, FeedRolledBack, PinChanged, SignInAgain, VaultChanged, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, PinChanged, SignInAgain, TOO_MANY, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
@@ -20,7 +20,8 @@ function Framed({ children }: { children: ReactNode }) {
   return <CodeNoticeContext.Provider value={setNotice}>{children}<LegalFooter notice={notice} /></CodeNoticeContext.Provider>;
 }
 
-const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin };
+// identity_origin is KyIdentity's origin: without it no vault opens (NO_RECORD_CONFIG).
+const config: { enabled: boolean; witness_key: string; origin: string; identity_origin?: string } = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const enc = new TextEncoder();
 const PASSPHRASE = 'correct horse battery staple';
 
@@ -34,7 +35,7 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-async function readyVault(c: typeof config & { identity_origin?: string } = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
+async function readyVault(c: typeof config = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
   const s = new VaultSession('u1', c, fake.bridge);
   expect(await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()))).toBe('new');
   const recovery = await s.createKey(PASSPHRASE);
@@ -261,7 +262,7 @@ describe('vault client', () => {
   });
 
   it('reads the record and reports its pin under the account\'s record lock, which another vault\'s tab waits for', async () => {
-    const { s } = await readyVault({ ...config, identity_origin: 'https://id.example' });
+    const { s } = await readyVault();
     const inner = locks!, held: string[] = [];
     locks = { asked: [], request: (name: string, o: unknown, work: () => Promise<unknown>) => inner.request(name, o, async () => { held.push(name); try { return await work(); } finally { held.splice(held.indexOf(name), 1); } }) } as unknown as FakeLocks;
     localStorage.setItem('kydrive-vault-seen:u1', '{}');
@@ -385,52 +386,39 @@ describe('vault client', () => {
     expect(s.assurance().held).toBe(false);
   });
 
-  // Refused writes (§4.4, proposed): a write the server refused before commit spends no
-  // cancellation evidence once another statement took its tree position, so ordinary conflicts
-  // never fill the vault's 256 items; one whose place is still free, or any ambiguous failure,
-  // still takes the cancel path.
+  // A write KyDrive refused (a 409) is never dropped on the server's word, nor because another
+  // statement took its place in the feed this browser verified: a restore could free that place
+  // and serve the write to a fresh device. Every refused write is cancelled and its evidence
+  // kept (pkg/vaultclient/vaulttest evidence/refused-write-replayed-after-a-rewind).
   const theirs = async (vault: string) => {
     const list = fake.feed.get(vault) ?? [];
-    const op = { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', name: seal('theirs'), sequence: list.filter(e => e.op).length + 1, nonce: crypto.randomUUID() };
-    fake.feed.set(vault, [...list, { seq: list.length + 1, op }]);
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', name: seal('theirs') } }]);
     await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
   };
   const keysOf = (prefix: string) => Object.keys(localStorage).filter(k => k.startsWith(prefix));
 
-  it('repeated 409s, each behind another member\'s change: no cancellation evidence, nothing left stored', async () => {
+  it('a 409 behind another member\'s change: the refused write is cancelled and kept as evidence, never dropped', async () => {
     const { s, vault } = await readyVault();
-    let conflicts = 0;
+    let conflicts = 2;
+    const refused: string[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
-      // Another member's statement lands first, so the server refuses this one: a stale head.
-      if (/\/items\//.test(String(input)) && init?.method === 'POST' && conflicts-- > 0) { await theirs(vault); return new Response(JSON.stringify({ error: 'Vault state changed' }), { status: 409 }); }
+      // Another member's statement lands first and takes this one's place: a stale head.
+      if (/\/items\//.test(String(input)) && init?.method === 'POST' && conflicts-- > 0) {
+        refused.push((JSON.parse(atob(new Headers(init.headers).get('kydrive-vault-intent')!)) as { id: string }).id);
+        await theirs(vault);
+        return new Response(JSON.stringify({ error: 'Vault state changed' }), { status: 409 });
+      }
       return fake.fetch(input, init);
     });
-    for (let i = 0; i < 5; i++) {
-      conflicts = 2;
-      await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: `mine ${i}` }, vault);
-    }
-    expect(fake.excluded).toHaveLength(10);
-    expect(fake.excluded.every(e => e.excluded)).toBe(true);
-    expect(fake.cancels).toEqual([]);
-    expect(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)).toBeNull();
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'mine' }, vault);
+    expect(refused).toHaveLength(2);
+    expect(fake.cancels).toEqual(refused);
+    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(refused);
     expect(keysOf('kydrive-vault-intent:')).toEqual([]);
-    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
-    expect(s.assurance().held).toBe(false);
-    expect(s.list('').map(i => i.name).filter(n => n.startsWith('mine')).sort()).toEqual(['mine 0', 'mine 1', 'mine 2', 'mine 3', 'mine 4']);
+    expect(s.list('').map(i => i.name).filter(n => n === 'mine')).toEqual(['mine']);
   });
 
-  it('a 409 is not trusted: a refused write whose place is still free is cancelled and recorded as evidence', async () => {
-    const { s, vault } = await readyVault();
-    fake.conflicts = 3; // refused, with nothing taking its place
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('Vault state changed');
-    expect(fake.excluded.map(e => e.excluded)).toEqual([false, false, false]);
-    expect(fake.cancels).toHaveLength(3);
-    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(fake.cancels);
-    expect(keysOf('kydrive-vault-intent:')).toEqual([]);
-    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
-  });
-
-  it('a server that answers 409 but committed the write: the write is published as committed, not dropped', async () => {
+  it('a server that answers 409 but committed the write: the write is published as committed, not cancelled', async () => {
     const { s, vault } = await readyVault();
     let lie = true;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -438,35 +426,128 @@ describe('vault client', () => {
       if (/\/items\//.test(String(input)) && init?.method === 'POST' && lie) { lie = false; return new Response(JSON.stringify({ error: 'Vault state changed' }), { status: 409 }); }
       return r;
     });
-    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
-    expect(fake.excluded.map(e => e.excluded)).toEqual([false]);
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault).catch(() => {});
     expect(fake.cancels).toEqual([]);
     expect(keysOf('kydrive-vault-intent:')).toEqual([]);
-    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+    expect(s.list('').map(i => i.name)).toContain('one');
   });
 
-  it('an ambiguous failure (a 503) still cancels the write and records its evidence', async () => {
+  it('without identity_origin no vault opens, even at an equal feed pin, and nothing is run or sent', async () => {
     const { s, vault } = await readyVault();
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (/\/items\//.test(String(input)) && init?.method === 'POST') { await theirs(vault); return new Response(JSON.stringify({ error: 'Try again' }), { status: 503 }); }
-      return fake.fetch(input, init);
-    });
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow();
-    expect(fake.excluded).toEqual([]);
-    expect(fake.cancels).toHaveLength(1);
-    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(fake.cancels);
-    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
+    const pin = localStorage.getItem(`kydrive-vault-feed:u1:${vault}`);
+    expect(pin).not.toBeNull();
+    const { identity_origin: _, ...unconfigured } = config;
+    const again = new VaultSession('u1', unconfigured, fake.bridge);
+    await again.unlock(PASSPHRASE);
+    const runs = fake.runs.length, sent = fake.requests.length;
+    const err = await again.open(vault).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe(NO_RECORD_CONFIG);
+    // The served feed equals the pin; the vault still stays closed.
+    await expect(again.loadTree()).rejects.toThrow();
+    expect(fake.runs.length).toBe(runs);
+    expect(fake.requests.length).toBe(sent);
+    expect(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)).toBe(pin);
+    // A session already open when the configuration lacks it refuses its next check too.
+    const open = new VaultSession('u1', config, fake.bridge);
+    await open.unlock(PASSPHRASE);
+    await open.open(vault);
+    (open as unknown as { config: typeof config }).config = unconfigured;
+    await expect(open.loadTree()).rejects.toThrow(NO_RECORD_CONFIG);
+    expect(fake.runs.length).toBe(runs);
   });
 
-  it('a refused write a crashed tab left set aside goes back as an intent and is cancelled', async () => {
+  it('past the cancellation cap: read-only with the recovery step, and the intent, list and evidence are kept', async () => {
     const { s, vault } = await readyVault();
+    const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };
+    // As the device past MaxCancelled (vaulttest cancelled/past-the-cap-keeps-the-vault-held):
+    // the intent stays and nothing is discarded.
     const id = Date.now().toString(16).padStart(12, '0') + 'a'.repeat(20);
-    localStorage.setItem(`kydrive-vault-refused:u1:${vault}:${id}`, JSON.stringify({ intent: JSON.stringify({ intent_id: id, vault }), entry: { Op: { vault, file: 'x', action: 'create', kind: 'folder', sequence: 1 } } }));
+    const kept = { [`kydrive-vault-intent:u1:${vault}:${id}`]: JSON.stringify({ intent_id: id, vault }), [`kydrive-vault-cancelled:u1:${vault}`]: JSON.stringify(['earlier']), [`kydrive-vault-cancelled-recorded:u1:${vault}`]: '4096' };
+    for (const [k, v] of Object.entries(kept)) localStorage.setItem(k, v);
+    fake.outcomes.push({ code: 'too_many_cancelled', shown, held: true });
     await s.loadTree();
-    expect(fake.excluded).toEqual([]);
-    expect(fake.cancels).toEqual([id]);
-    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual([id]);
-    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
+    expect(s.assurance()).toMatchObject({ held: true, warning: TOO_MANY });
+    expect(TOO_MANY).toContain('a manager must move its files to a new workspace');
+    fake.outcomes.push({ code: 'too_many_cancelled', shown, held: true });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault)).rejects.toThrow(TOO_MANY);
+    expect(fake.requests.some(r => /\/items\//.test(r.url))).toBe(false);
+    for (const [k, v] of Object.entries(kept)) expect(localStorage.getItem(k)).toBe(v);
+  });
+
+  it('a full device record (409 seen_heads_full): read-only while the record holds the head, closed when it does not, and every write refused with nothing lost', async () => {
+    const { s, vault } = await readyVault();
+    const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };
+    const id = Date.now().toString(16).padStart(12, '0') + 'b'.repeat(20);
+    // The device stored the intent and the cancelled list before the append was refused.
+    const kept = { [`kydrive-vault-intent:u1:${vault}:${id}`]: JSON.stringify({ intent_id: id, vault }), [`kydrive-vault-cancelled:u1:${vault}`]: JSON.stringify([id]), [`kydrive-vault-cancelled-recorded:u1:${vault}`]: '1' };
+    for (const [k, v] of Object.entries(kept)) localStorage.setItem(k, v);
+    fake.outcomes.push({ code: 'record_full', shown, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: true, warning: recordFull('account', true) });
+    expect(recordFull('account', true)).toBe('This account\'s device record is full. This workspace is read-only and changes are paused until there is room; nothing is lost. Remove devices you no longer use, or ask your administrator.');
+    expect(s.list('')).toEqual([]); // read-only: the files list
+    const runs = fake.runs.length;
+    fake.outcomes.push({ code: 'record_full', shown, held: true });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault)).rejects.toThrow(recordFull('account', true));
+    expect(fake.runs.length).toBe(runs + 1); // the write ran the device first, which read the record again
+    expect(fake.requests.some(r => /\/items\//.test(r.url))).toBe(false);
+    // The record does not hold the head this feed needs: nothing is shown.
+    fake.outcomes.push({ code: 'record_full' });
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe(recordFull('account', false));
+    expect(() => s.list('')).toThrow();
+    for (const [k, v] of Object.entries(kept)) expect(localStorage.getItem(k)).toBe(v);
+    // Once there is room the next open records what was held and writes go again.
+    fake.outcomes.push({ code: 'ok', shown });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: false, warning: '' });
+    expect(recordFull('org', false)).toContain('Your organisation\'s device records are full.');
+  });
+
+  it('the account cap: held read-only with a message that a new workspace will not help', async () => {
+    const { s, vault } = await readyVault();
+    fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: true, warning: ACCOUNT_TOO_MANY });
+    expect(ACCOUNT_TOO_MANY).toContain('Moving its files to a new workspace won\'t help');
+  });
+
+  it('refuses to create a 257th encrypted workspace before anything is created, and one past the limit never opens', async () => {
+    const { s } = await readyVault();
+    expect(s.limits()).toMatchObject({ max_vaults: 256, slot_buckets: [16, 64, 256], evidence_buckets: [64, 256, 1024, 4096, 5632] });
+    fake.recordedVaults = 256;
+    const posts = fake.requests.filter(r => r.method === 'POST').length;
+    const err = await s.createWorkspaceVault('w2').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe('This account has reached its limit of 256 encrypted workspaces.');
+    expect(fake.requests.filter(r => r.method === 'POST').length).toBe(posts); // no vault record was posted
+    expect(fake.runs.at(-1)).toMatchObject({ action: 'rollbackUsage' });
+    fake.recordedVaults = 255;
+    const made = await s.createWorkspaceVault('w3');
+    expect(made).toBeTruthy();
+    // A record that can't be read creates nothing either.
+    fake.usageCode = 'unrecorded';
+    await expect(s.createWorkspaceVault('w4')).rejects.toThrow('Can\'t record this workspace for your other devices right now');
+    fake.usageCode = null;
+    // Two tabs racing past the check: the device refuses to open the vault past the limit.
+    await s.open(made);
+    fake.outcomes.push({ code: 'too_many_vaults' });
+    await expect(s.loadTree()).rejects.toThrow(tooManyVaults(256));
+  });
+
+  it('a damaged cancelled list: closed, the recovery step named, and the list left as it is', async () => {
+    const { s, vault } = await readyVault();
+    localStorage.setItem(`kydrive-vault-cancelled:u1:${vault}`, '{"vault":');
+    fake.outcomes.push({ code: 'cancelled_damaged' });
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe(CANCELLED_DAMAGED);
+    expect(CANCELLED_DAMAGED).toContain('Open it on another of your devices, or ask a manager to move its files to a new workspace');
+    expect(() => s.list('')).toThrow();
+    expect(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)).toBe('{"vault":');
   });
 
   it('refuses a vault whose stored intent is damaged', async () => {
@@ -1085,6 +1166,34 @@ describe('EncryptedDrive', () => {
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(/^Not yet recorded for your other devices\./)).toBeTruthy();
+  });
+
+  it('names the recovery step for a workspace past the cancellation cap or with a damaged list, and the missing configuration', async () => {
+    const { vault } = await readyVault();
+    const unlock = async (c: typeof config) => {
+      cleanup(); resetVaultSession();
+      render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={c} onBound={() => {}} onPlaintext={() => {}} />);
+      fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    };
+    fake.outcomes.push({ code: 'too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await unlock(config);
+    expect(await screen.findByText(TOO_MANY)).toBeTruthy();
+    // A full device record: read-only with its recovery step, or closed with it.
+    fake.outcomes.push({ code: 'record_full', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await unlock(config);
+    expect(await screen.findByText(recordFull('', true))).toBeTruthy();
+    fake.outcomes.push({ code: 'record_full' });
+    await unlock(config);
+    expect(await screen.findByText(recordFull('', false))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
+    fake.outcomes.push({ code: 'cancelled_damaged' });
+    await unlock(config);
+    expect(await screen.findByText(CANCELLED_DAMAGED)).toBeTruthy();
+    const { identity_origin: _, ...unconfigured } = config;
+    await unlock(unconfigured);
+    expect(await screen.findByText(NO_RECORD_CONFIG)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
   });
 
   it('shows why encrypted files do not open in a browser without Web Locks', async () => {

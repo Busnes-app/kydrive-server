@@ -66,8 +66,9 @@ and the WebAssembly adapter.
   hex digits of Unix-ms time, then 80 random bits) against a feed `CheckFeed` accepted and the
   cancel answer: the feed holding H publishes; `cancelled` or `expired` without H adds H and
   every entry record to the device's `Cancelled` list (kept with the pins for the vault's
-  lifetime, never pruned); a full list (`MaxCancelled`, 256) keeps the intent
-  (`ErrTooManyCancelled`, reseed); a write already on the list settles as cancelled again, so its
+  lifetime, never pruned); a full list (`MaxCancelled`, 4096, matching
+  `MaxSeenVaultEvidence`) keeps the intent, the list and the evidence (`ErrTooManyCancelled`:
+  read-only until a manager reseeds the vault, §5.3); a write already on the list settles as cancelled again, so its
   intent stays until the record holds its evidence. `FeedCheck.Cancelled` makes `CheckFeed` refuse a feed holding
   a listed head or any listed entry record at any position (`ErrFeedCancelledSaved`), and
   `FeedCheck.Evidence` (the record's items for the vault) does the same for writes another device
@@ -81,17 +82,22 @@ and the WebAssembly adapter.
   stored under its own key (at most `MaxIntentBytes`, checked before parsing); anything else is
   `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
   a restart only covers (the acknowledgement check, §5.2).
-- `refused.go`: `Tree.Excludes` reports that no feed a device accepts after a confirmed tree can
-  hold an entry: the tree lacks it and its tree position (statement) or version number (version,
-  S1 purge) is taken. The web client drops a write KyDrive refused before commit without
-  cancellation evidence only then, against a tree it pinned as its floor; a restart is never
-  excluded. The one way back is a covering restart (§5), as for every lost write.
+- A write KyDrive refused before commit (a 409) is settled like any other intent: cancelled,
+  listed and published as evidence. Neither the refusal nor a feed position another entry took
+  proves it can never land, because a covering restart can free that position for a fresh
+  device; the evidence refuses it at any position (vaulttest
+  `evidence/refused-write-replayed-after-a-rewind`). Each refused write spends a head and a
+  record item, so the caps are sized for ordinary conflicts.
 - `seen.go`: the cross-device seen-heads record (§4). `SeenEntry` is a fixed-width encoding,
-  version 2 only (slots padded to 16/64/256/1024/4096 vaults, more refused; then the shared
+  version 2 only (slots padded to 16/64/256 vaults, more refused with `ErrTooManyVaults`; then the shared
   cancellation evidence, `SeenEvidence` items sorted and unique (a decode re-encodes and compares,
-  so unsorted, duplicate or unknown-kind items are refused), padded to 64/256/1024/4096 items
-  and always present, at most 256 per vault and 4096 per account, `ErrTooManyCancelled` past
-  either), signed with the account key
+  so unsorted, duplicate or unknown-kind items are refused), padded to 64/256/1024/4096/5632 items
+  and always present, at most `MaxSeenVaultEvidence` (4096) per vault and `MaxSeenEvidence`
+  (5632) per account for its lifetime, `ErrTooManyCancelled` past either (`ErrAccountTooManyCancelled`,
+  which is one, past the account's: a reseed does not clear it). These are the owner's option C
+  caps, kept until KyIdentity's quota rises past 512 MiB: the largest entry stays under
+  KyIdentity's 2 MiB as base64 and two full logs (468,163,536 bytes with receipts) under its
+  512 MiB, `TestSeenSizesAgainstKyIdentityLimits`; `Limits` returns them), signed with the account key
   under `kydrive-seen-heads-v1` and sealed with age to the account recipient, always with two
   recipient stanzas (a successor's second is the new key, any other entry's a discarded padding
   key), so the sealed size depends on the bucket alone. `NoContinuity` is a chain flag: the
@@ -134,7 +140,11 @@ and the WebAssembly adapter.
   list, publishes the evidence to the record and only then deletes the intent (evidence alone,
   slots unchanged, when the feed already holds the write, on that open or a later one that
   refuses the feed for it), records the head alone when the record cannot take the evidence
-  (`TooManyCancelled`, writes held), checks the feed again against every record it re-reads
+  (`TooManyCancelled`, or `AccountTooManyCancelled`; writes held), treats KyIdentity's
+  `409 seen_heads_full` (`PutFull`; `SeenServed.Quota` models the retained bytes, an older log a
+  stale pin keeps included) as held, not broken (`RecordFull`: the intent and list stay, the head
+  shows read-only only when the record already holds it), refuses a vault the record has no room
+  for (`TooManyVaults`; `Usage` is the check before creating one), checks the feed again against every record it re-reads
   while publishing a head (another device's entry may hold newer heads or evidence) and asks
   again for any restart that now covers a floor (`AckRequired`, nothing saved), re-anchors after a seen-heads witness
   restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not

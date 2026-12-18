@@ -43,6 +43,16 @@ const (
 	// The cancelled list is full; the intent stays and writes are held (ErrTooManyCancelled).
 	// The vault is still read after publish before display.
 	TooManyCancelled = "too_many_cancelled"
+	// The record's evidence is full for the whole account (ErrAccountTooManyCancelled): held as
+	// TooManyCancelled, but moving the files to a new vault does not help.
+	AccountTooManyCancelled = "account_too_many_cancelled"
+	// The record already holds MaxSeenVaults vaults and not this one (ErrTooManyVaults): nothing
+	// is shown or stored.
+	TooManyVaults = "too_many_vaults"
+	// KyIdentity refused an append with 409 seen_heads_full (its retained-bytes quota, live pins
+	// or device rows). The intent and the cancelled list stay and writes are held. The head is
+	// shown, read-only, only when the record already holds it; otherwise nothing is shown.
+	RecordFull = "record_full"
 	// A stored write intent is damaged (ErrIntentDamaged).
 	IntentDamaged = "intent_damaged"
 	// The seen-heads record could not be checked (ErrSeenRefused).
@@ -94,6 +104,9 @@ const (
 	PutLost = "lost"
 	// PutDown: KyIdentity does not answer and appends nothing.
 	PutDown = "down"
+	// PutQuotaFull: KyIdentity answers 409 seen_heads_full and appends nothing, whatever
+	// SeenServed.Quota holds.
+	PutQuotaFull = "full"
 )
 
 // Secrets is an account identity's private material (vaultclient.Identity.Secrets), test keys
@@ -183,10 +196,24 @@ type SeenServed struct {
 	Concurrent []vaultclient.SeenWrite `json:"concurrent,omitempty"`
 	// Stalled: the witness does not advance past the heads in Witness.
 	Stalled bool `json:"stalled,omitempty"`
+	// Quota is KyIdentity's per-account retention quota, or nil for none.
+	Quota *SeenQuota `json:"quota,omitempty"`
 	// FromPrevious: KyIdentity and the witness hold what they held after the scenario's last
 	// step that served a record, the other device's appends included; Logs, LogIDs and Witness
 	// are empty. The other fields apply as written.
 	FromPrevious bool `json:"from_previous,omitempty"`
+}
+
+// SeenQuota is KyIdentity's retained-bytes quota for the account (KyIdentity docs/SEEN-HEADS.md,
+// limits). Every entry counts as its sealed base64 text and its receipt's, as KyIdentity #473
+// counts them. An append is refused with 409 seen_heads_full, and nothing is appended, when the
+// bytes retained after it and its compaction would pass Bytes.
+type SeenQuota struct {
+	Bytes int64 `json:"bytes"`
+	// Pinned are the bytes of earlier logs, no longer served, that a live device pin still keeps:
+	// compaction deletes only logs before the earliest live pin's, so they stay retained until
+	// that device moves its pin or is unlinked (by itself, or after 90 days idle).
+	Pinned int64 `json:"pinned"`
 }
 
 // Served is what the servers answer during one step.

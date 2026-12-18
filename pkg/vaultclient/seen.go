@@ -31,12 +31,27 @@ const (
 	SeenLogEntries = 512
 	// SeenPageEntries is how many entries KyIdentity serves per GET.
 	SeenPageEntries = 64
-	// MaxSeenVaults bounds an entry's slots; an account with more vaults is refused.
-	MaxSeenVaults = 4096
+	// MaxSeenVaults bounds an entry's slots: an account records at most 256 vaults, and a vault
+	// past it is refused before it is created and never opens (ErrTooManyVaults). Slots are
+	// never removed (the floor rule), so the cap counts every vault the account ever opened.
+	MaxSeenVaults = 256
 	// MaxSeenEvidence bounds an entry's cancellation evidence items, and MaxSeenVaultEvidence
-	// one vault's: a cancellation past either is not recorded (ErrTooManyCancelled).
-	MaxSeenEvidence      = 4096
-	MaxSeenVaultEvidence = 256
+	// one vault's: a cancellation past either is not recorded (ErrTooManyCancelled, or
+	// ErrAccountTooManyCancelled past the account's). Every write KyDrive refuses is cancelled
+	// with evidence (a refusal is not proof it can never land), so a vault spends two items on
+	// each ordinary conflict: 4096 per vault is 2048 of them. Items are never removed either, so
+	// the account cap is for the account's lifetime; moving a held vault's files to a new vault
+	// frees none (docs/VAULT-INTEGRATION.md, "Record caps").
+	//
+	// The caps are the owner's option C (18 Dec), kept until KyIdentity's per-account retention
+	// quota rises past 512 MiB (KyIdentity #473). The largest entry, 256 slots and 5632 items, is
+	// 338,167 bytes sealed and 450,892 as base64; its receipt adds 4,520 (the signature as
+	// base64), so KyIdentity counts 455,412 against the quota (#473's measure, base64 plus
+	// receipt; today's stored_bytes counts the 450,892 alone, so 455,412 is the upper bound). Two
+	// full logs, which one device pinned in the older log keeps retained, are 2 × 514 × 455,412 =
+	// 468,163,536 bytes, 87% of 536,870,912 (TestSeenSizesAgainstKyIdentityLimits).
+	MaxSeenEvidence      = 5632
+	MaxSeenVaultEvidence = 4096
 	// seenVersion is the encoding's version: 2 adds the evidence section.
 	seenVersion = 2
 )
@@ -44,8 +59,8 @@ const (
 // seenBuckets are the padded slot counts and seenEvidenceBuckets the padded evidence counts: an
 // entry's size depends on its two buckets alone. The evidence section is always present.
 var (
-	seenBuckets         = []int{16, 64, 256, 1024, MaxSeenVaults}
-	seenEvidenceBuckets = []int{64, 256, 1024, MaxSeenEvidence}
+	seenBuckets         = []int{16, 64, MaxSeenVaults}
+	seenEvidenceBuckets = []int{64, 256, 1024, 4096, MaxSeenEvidence}
 )
 
 // SeenKind is an entry's role in its log.
@@ -67,7 +82,28 @@ var (
 	// ErrSeenBehind: the seen-heads witness names a later head of the log than KyIdentity
 	// served. Read the record again (another device may have written) up to twice, then refuse.
 	ErrSeenBehind = errors.New("Your other devices recorded a newer state of this workspace after it was read")
+	// ErrTooManyVaults: the account's record already holds MaxSeenVaults vaults, so another
+	// cannot be recorded. A device refuses to create one, and a vault the record has no slot
+	// for does not open.
+	ErrTooManyVaults = errors.New("This account has reached its limit of " + strconv.Itoa(MaxSeenVaults) + " encrypted workspaces")
 )
+
+// SeenLimits are the record's caps and padding buckets, for a client that shows or checks them
+// (the web client gets them through the WebAssembly).
+type SeenLimits struct {
+	MaxVaults        int   `json:"max_vaults"`
+	MaxVaultEvidence int   `json:"max_vault_evidence"`
+	MaxEvidence      int   `json:"max_evidence"`
+	MaxCancelled     int   `json:"max_cancelled"`
+	SlotBuckets      []int `json:"slot_buckets"`
+	EvidenceBuckets  []int `json:"evidence_buckets"`
+}
+
+// Limits returns the caps and buckets.
+func Limits() SeenLimits {
+	return SeenLimits{MaxVaults: MaxSeenVaults, MaxVaultEvidence: MaxSeenVaultEvidence, MaxEvidence: MaxSeenEvidence,
+		MaxCancelled: MaxCancelled, SlotBuckets: slices.Clone(seenBuckets), EvidenceBuckets: slices.Clone(seenEvidenceBuckets)}
+}
 
 // SeenEvidenceKind is what a cancellation evidence item names.
 type SeenEvidenceKind uint8
@@ -106,20 +142,25 @@ func CancelledEvidence(vaultID string, w CancelledWrite) []SeenEvidence {
 	return out
 }
 
-// mergeEvidence is a and b, sorted and unique, or ErrTooManyCancelled past a cap.
+// mergeEvidence is a and b, sorted and unique, or the cap it passes: ErrAccountTooManyCancelled
+// past the account's, else ErrTooManyCancelled past a vault's.
 func mergeEvidence(a, b []SeenEvidence) ([]SeenEvidence, error) {
 	out := slices.Concat(a, b)
 	slices.SortFunc(out, compareEvidence)
 	out = slices.Compact(out)
-	if !evidenceWithinCaps(out) {
-		return nil, ErrTooManyCancelled
+	if err := evidenceCaps(out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-func evidenceWithinCaps(items []SeenEvidence) bool {
+func evidenceWithinCaps(items []SeenEvidence) bool { return evidenceCaps(items) == nil }
+
+// evidenceCaps checks sorted items against the account cap first: past it, moving a vault's
+// files to a new vault cannot help, so that is what the user is told.
+func evidenceCaps(items []SeenEvidence) error {
 	if len(items) > MaxSeenEvidence {
-		return false
+		return ErrAccountTooManyCancelled
 	}
 	run := 0
 	for i := range items {
@@ -129,10 +170,10 @@ func evidenceWithinCaps(items []SeenEvidence) bool {
 			run = 1
 		}
 		if run > MaxSeenVaultEvidence {
-			return false
+			return ErrTooManyCancelled
 		}
 	}
-	return true
+	return nil
 }
 
 // SeenSlot is one vault's floors in an entry.
@@ -872,6 +913,9 @@ func sortSlots(slots []SeenSlot) []SeenSlot {
 // StartSeen is the first entry of a new log 0: the account's first record, or, with
 // noContinuity, a recovery that lost the old key. evidence is cancellation evidence to record.
 func StartSeen(id *Identity, org, user, device string, slots []SeenSlot, evidence []SeenEvidence, restoredMS int64, noContinuity bool) (SeenWrite, error) {
+	if len(slots) > MaxSeenVaults {
+		return SeenWrite{}, ErrTooManyVaults
+	}
 	items, err := mergeEvidence(nil, evidence)
 	if err != nil {
 		return SeenWrite{}, err
@@ -886,10 +930,14 @@ func StartSeen(id *Identity, org, user, device string, slots []SeenSlot, evidenc
 // Append returns the entries that move the record head to slots and add evidence to the head's
 // items, written by device after it verified restoredMS from the seen-heads witness (0 at
 // launch): one entry, or a rollover and the next log's first entry when the log is full. Slots
-// must pass the floor rule against the head; evidence past a cap is ErrTooManyCancelled.
+// must pass the floor rule against the head; more than MaxSeenVaults is ErrTooManyVaults, and
+// evidence past a cap is ErrTooManyCancelled (ErrAccountTooManyCancelled past the account's).
 func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, evidence []SeenEvidence, restoredMS int64) ([]SeenWrite, error) {
 	if id.PublicKey().Fingerprint() != r.Key.Fingerprint() {
 		return nil, errors.New("Append with the key the record is signed with")
+	}
+	if len(slots) > MaxSeenVaults {
+		return nil, ErrTooManyVaults
 	}
 	items, err := mergeEvidence(r.Entry.Evidence, evidence)
 	if err != nil {

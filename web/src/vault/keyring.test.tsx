@@ -30,7 +30,7 @@ const ISSUER = 'https://id.example.test';
 const SCOPE = [ISSUER, 'org-a', 'sub-1', 'client-1'];
 const RING = '0b6f2c6e-1d1a-4f5b-8f55-3d6d6b7d9a11';
 const SUBKEY = Uint8Array.from({ length: 32 }, (_, i) => 0xa0 + i);
-const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin };
+const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const ws = (): Workspace => ({ id: 'w1', name: 'Mine', kind: 'personal', role: 'manager', quota: 1, used: 0, vault: '' } as unknown as Workspace);
 const hex = (b: Uint8Array) => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
 const encodings = (b: Uint8Array) => [toBase64(b), toBase64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), hex(b)];
