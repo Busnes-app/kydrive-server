@@ -30,7 +30,7 @@ async function withRecord(context) {
       if (url.searchParams.get('log') !== '0') return route.fulfill({ status: 404, json: { error: 'no log' } });
       const after = Number(url.searchParams.get('after'));
       return route.fulfill({ json: { log_index: 0, log: 'seen-0', entries: seen.filter(e => e.link.sequence > after), more: false, head: head(),
-        record_key: { fingerprint: seen.length ? 'fp' : '', generation: 1 } } });
+        record_key: { fingerprint: seen.length ? 'fp' : '', generation: 1 }, reserve: ['evidence', 'hold'] } });
     }
     if (req.headers()['if-match'] !== (head()?.hash ?? '0'.repeat(64))) return route.fulfill({ status: 412, json: { error: 'moved' } });
     const put = JSON.parse(req.postData());

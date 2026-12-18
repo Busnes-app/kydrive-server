@@ -21,7 +21,7 @@ type Link = { sequence: number; previous: string; record: string };
 type Entry = { link: Link; sealed: string; receipt_signature?: string };
 type ServedHead = { log_index: number; log: string; sequence: number; hash: string };
 type RecordKey = { fingerprint: string; generation: number; new_log_required: boolean };
-type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: ServedHead | null; record_key: RecordKey };
+type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: ServedHead | null; record_key: RecordKey; reserve?: unknown };
 // Gone is KyIdentity's 410 seen_heads_gap or 404 log_not_found (KyIdentity #473 S1): the account's
 // head and record key, and no entries. A 404 for an account with no record has no head.
 type Gone = { gone: true; head: ServedHead | null; record_key: RecordKey | null };
@@ -47,6 +47,10 @@ const isHead = (v: unknown): v is ServedHead => record(v) && typeof v.log_index 
 const isKey = (v: unknown): v is RecordKey => record(v) && typeof v.fingerprint === 'string' && typeof v.generation === 'number';
 const isPage = (v: unknown): v is Page => record(v) && typeof v.log_index === 'number' && Array.isArray(v.entries) && typeof v.more === 'boolean' &&
   (v.head === null || isHead(v.head)) && isKey(v.record_key);
+// hasReserve: the page names both cancellation reserve tiers (KyIdentity's reserve field). A
+// KyIdentity without them would refuse the claim that records a cancellation in a full record,
+// so the device opens no vault against it (vaulttest.ReserveMissing).
+const hasReserve = (p: Page) => Array.isArray(p.reserve) && p.reserve.includes('evidence') && p.reserve.includes('hold');
 
 export class SeenRecord {
   private generation = 0;
@@ -55,6 +59,10 @@ export class SeenRecord {
   private receipts: Receipt[] = [];
   private tokenSHA256 = '';
   private sub = '';
+  // reserve: every page of the current read named both reserve tiers.
+  private reserve = false;
+  // read: the current read got at least one page (a 410 or 404 is none).
+  private read = false;
   // full is the scope of KyIdentity's last 409 seen_heads_full ('account', 'org' or 'instance';
   // 'account' when it names none), or '' when no append was refused for space.
   full = '';
@@ -102,6 +110,8 @@ export class SeenRecord {
     const v: unknown = await r.json().catch(() => null);
     if (!isPage(v)) return null;
     this.learn(v.head, v.record_key);
+    this.reserve &&= hasReserve(v);
+    this.read = true;
     return v;
   }
 
@@ -121,6 +131,10 @@ export class SeenRecord {
   async heads(arg: string): Promise<string> {
     const { pin, floor } = JSON.parse(arg) as { pin: SeenPin | null; floor: number };
     let index = pin ? pin.log : 0, after = pin ? Math.max(1, pin.head.sequence - 1) : 1;
+    // reserve is true only when a page was read and every page read named both tiers.
+    this.reserve = true;
+    this.read = false;
+    const answer = (v: Record<string, unknown>) => JSON.stringify({ available: true, ...v, reserve: this.read && this.reserve });
     let first = await this.page(index, after, floor);
     // Without a pin the read starts at the head's log, which any answer names.
     const named = first?.head;
@@ -128,18 +142,18 @@ export class SeenRecord {
     if (first === null) return unavailable;
     if ('gone' in first) {
       // A 404 with no head is an account with no record yet.
-      if (!first.head || !first.record_key) return JSON.stringify({ available: true, logs: [] });
-      return JSON.stringify({ available: true, logs: [], gone: true, head: first.head, record_key: first.record_key });
+      if (!first.head || !first.record_key) return answer({ logs: [] });
+      return answer({ logs: [], gone: true, head: first.head, record_key: first.record_key });
     }
     const key = first.record_key;
-    if (first.head === null) return JSON.stringify({ available: true, logs: [], record_key: key });
+    if (first.head === null) return answer({ logs: [], record_key: key });
     let head: ServedHead = first.head;
     const logs: { log: number; links: SeenLinkJSON[] }[] = [];
     this.receipts = [];
     for (let page: Page | Gone | null = first; ;) {
       if (page === null) return unavailable;
       // A later page gone mid-read: the device refuses it as a page that does not reach the head.
-      if ('gone' in page) return JSON.stringify({ available: true, logs: [], gone: true, head: page.head ?? head, record_key: page.record_key ?? key });
+      if ('gone' in page) return answer({ logs: [], gone: true, head: page.head ?? head, record_key: page.record_key ?? key });
       if (page.head) head = page.head;
       if (!logs.length || logs[logs.length - 1].log !== index) logs.push({ log: index, links: [] });
       for (const e of page.entries) {
@@ -151,7 +165,7 @@ export class SeenRecord {
       else if (page.head && page.head.log_index > index && logs.length < MAX_LOGS) { index++; after = 1; page = await this.page(index, 1, floor); }
       else break;
     }
-    return JSON.stringify({ available: true, logs, head, record_key: key });
+    return answer({ logs, head, record_key: key });
   }
 
   // checkpoint forwards the receipts of log the witness lacks (another device's, or one whose
@@ -203,9 +217,10 @@ export class SeenRecord {
       const v: unknown = await r.json().catch(() => null);
       return record(v) && v.error === 'record_key_refused' ? 'refused' : '';
     }
-    // 409 seen_heads_full: the account's retained bytes, live pins or device rows are used up, so
-    // nothing was appended and retrying will not help until space is freed. The device holds the
-    // vault (cmd/vault-browser jsTransport, vaulttest.PutFull).
+    // 409 seen_heads_full: the account's retained bytes (and a claim's tier) are used up, so
+    // nothing was appended and retrying will not help until space is freed. KyIdentity's live-pin
+    // and device-row limits never refuse an append. The device holds the vault (cmd/vault-browser
+    // jsTransport, vaulttest.PutFull).
     if (r?.status === 409) {
       const v: unknown = await r.json().catch(() => null);
       if (record(v) && v.error === 'seen_heads_full') {

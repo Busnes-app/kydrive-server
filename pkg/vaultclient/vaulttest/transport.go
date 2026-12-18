@@ -19,8 +19,9 @@ const (
 	PutPreconditionFailed = "precondition_failed"
 	// PutNoAnswer: no response came; the entry may or may not have been appended.
 	PutNoAnswer = ""
-	// PutFull is 409 seen_heads_full: KyIdentity's quota, live pins or device rows are used up.
-	// Nothing was appended; retrying will not help until space is freed.
+	// PutFull is 409 seen_heads_full: KyIdentity's retained bytes, and with a reserve claim its
+	// tier too, are used up (its live-pin and device-row limits never refuse an append). Nothing
+	// was appended; retrying will not help until space is freed.
 	PutFull = "full"
 	// PutRefused is 403 record_key_refused: the record key's signature did not verify, here
 	// because it named another generation than KyIdentity serves. Nothing was appended.
@@ -55,6 +56,8 @@ type SeenAnswer struct {
 	// Head is the account's head (nil for an empty record) and Key its record key.
 	Head *SeenHead `json:"head,omitempty"`
 	Key  SeenKey   `json:"record_key"`
+	// Reserve: every page read named both cancellation reserve tiers (KyIdentity's "reserve").
+	Reserve bool `json:"reserve,omitempty"`
 }
 
 // Reserve tiers a seen-heads PUT may claim (KyIdentity's cancellation reserve, SeenQuota). A
@@ -85,6 +88,8 @@ type Transport interface {
 	// the start of the newest log (after its anchor, sequence 1), through the head. Every read
 	// sends floor, the device's generation floor, as KyDrive-Seen-Generation-Floor (detection
 	// only). An available answer with no logs and no head is an account without a record.
+	// Reserve is whether the pages read name both cancellation reserve tiers (KyIdentity's
+	// "reserve" field).
 	SeenHeads(pin *vaultclient.SeenPin, floor int64) (SeenAnswer, error)
 	// SeenCheckpoint is the seen-heads witness's fresh checkpoint of a log: known is false when
 	// it has no such log, available false when it does not answer.
@@ -93,7 +98,8 @@ type Transport interface {
 	// anchor first when it starts a log, signed by the record key at generation, claiming
 	// reserve (ReserveNone, ReserveEvidence or ReserveHold): PutAccepted, PutPreconditionFailed,
 	// PutFull, PutRefused or PutNoAnswer. A KyIdentity without the reserve refuses a claim (400),
-	// which is PutNoAnswer. KyIdentity forwards the receipt.
+	// which is PutNoAnswer; a device never opens against one (ReserveMissing). KyIdentity
+	// forwards the receipt.
 	PutSeen(w vaultclient.SeenWrite, generation int64, reserve string) (answer string, err error)
 	// Notice is the restore notice KyDrive serves, or nil.
 	Notice() (*vault.RestoreNotice, error)
@@ -206,7 +212,7 @@ func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin, floor int64) (Seen
 		return SeenAnswer{}, nil
 	}
 	s.Floors = append(s.Floors, floor)
-	out := SeenAnswer{Available: true, Head: s.head(),
+	out := SeenAnswer{Available: true, Head: s.head(), Reserve: !s.Served.Seen.NoReserve,
 		Key: SeenKey{Fingerprint: s.Served.Seen.Fingerprint, Generation: s.Served.Seen.Generation, NewLogRequired: s.newLog}}
 	if out.Head == nil {
 		return out, nil
@@ -215,9 +221,10 @@ func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin, floor int64) (Seen
 	if pin != nil {
 		from, after = pin.Log, pin.Head.Sequence-1
 	}
-	// S1: a compacted or missing log answers 410 or 404 with the head and the key.
+	// S1: a compacted or missing log answers 410 or 404 with the head and the key, and no page,
+	// so it names no reserve.
 	if !slices.ContainsFunc(s.logs, func(l vaultclient.SeenLogLinks) bool { return l.Index == from }) {
-		out.Gone = true
+		out.Gone, out.Reserve = true, false
 		return out, nil
 	}
 	for _, l := range s.logs {
@@ -301,7 +308,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64, res
 	default:
 		return "", errors.New("vaulttest: unknown reserve tier " + reserve)
 	}
-	if q := seen.Quota; reserve != ReserveNone && q != nil && q.Reserve == 0 && q.HoldReserve == 0 {
+	if reserve != ReserveNone && seen.NoReserve {
 		return PutNoAnswer, nil // KyIdentity without the reserve: 400 invalid_request, nothing appended
 	}
 	outcome := PutOK

@@ -12,7 +12,7 @@ const key = (pinned = false, new_log_required = false) => ({ fingerprint: pinned
 const headOf = (log_index: number, sequence: number) => ({ log_index, log: `seen-${log_index}`, sequence, hash: 'h' + sequence });
 const page = (log_index: number, sequences: number[], more: boolean, head: number | null, pinned = false) => ({
   log_index, log: `seen-${log_index}`, more, entries: sequences.map(n => ({ link: link(n), sealed: 's' + n, receipt_signature: 'sig' + n })),
-  head: head === null ? null : headOf(log_index, head), record_key: key(pinned),
+  head: head === null ? null : headOf(log_index, head), record_key: key(pinned), reserve: ['evidence', 'hold'],
 });
 // gone is KyIdentity's S1 body for a 410 or 404: the head and the key, no entries.
 const gone = (status: 404 | 410, head: ReturnType<typeof headOf>, k = key(true, true)) =>
@@ -63,7 +63,7 @@ describe('seen-heads record', () => {
       return json(after === 1 ? page(2, [2, 3], true, 4) : page(2, [4], false, 4));
     });
     const got = JSON.parse(await record().heads(read(null, 7)));
-    expect(got).toEqual({ available: true, logs: [{ log: 2, links: [2, 3, 4].map(n => ({ link: link(n), sealed: 's' + n })) }], head: headOf(2, 4), record_key: key() });
+    expect(got).toEqual({ available: true, logs: [{ log: 2, links: [2, 3, 4].map(n => ({ link: link(n), sealed: 's' + n })) }], head: headOf(2, 4), record_key: key(), reserve: true });
     expect(sent.map(s => s.url)).toEqual(['0&after=1', '2&after=1', '2&after=3'].map(q => `${RELAY}?log=${q}`));
     for (const s of sent) expect(s.init.headers).toEqual({ 'KyDrive-Seen-Generation-Floor': '7', 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' });
     // The page signs KyIdentity's URI over the hash KyDrive gave it, asked for once.
@@ -84,7 +84,7 @@ describe('seen-heads record', () => {
 
   it('reads an empty record and a log holding only its anchor', async () => {
     serve(() => json({ error: 'log_not_found' }, 404));
-    expect(JSON.parse(await record().heads(read()))).toEqual({ available: true, logs: [] });
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: true, logs: [], reserve: false });
     serve(() => json(page(3, [], false, 1)));
     expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [{ log: 3, links: [] }], head: headOf(3, 1) });
   });
@@ -107,13 +107,31 @@ describe('seen-heads record', () => {
   it('gives a device served a gap no logs, with the head and key S1 carries', async () => {
     serve(() => gone(410, headOf(5, 1)));
     const pin = { log: 4, head: { log: 'seen-4', sequence: 7, hash: 'h7' } };
-    expect(JSON.parse(await record().heads(read(pin)))).toEqual({ available: true, logs: [], gone: true, head: headOf(5, 1), record_key: key(true, true) });
+    expect(JSON.parse(await record().heads(read(pin)))).toEqual({ available: true, logs: [], gone: true, head: headOf(5, 1), record_key: key(true, true), reserve: false });
     expect(sent[0].url).toBe(`${RELAY}?log=4&after=6`);
     // Unpinned, the head's log answering 404 is gone too.
     sent = [];
     serve(url => url.searchParams.get('log') === '0' ? gone(410, headOf(2, 9)) : gone(404, headOf(2, 9)));
-    expect(JSON.parse(await record().heads(read()))).toEqual({ available: true, logs: [], gone: true, head: headOf(2, 9), record_key: key(true, true) });
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: true, logs: [], gone: true, head: headOf(2, 9), record_key: key(true, true), reserve: false });
     expect(sent.map(s => s.url)).toEqual(['0&after=1', '2&after=1'].map(q => `${RELAY}?log=${q}`));
+  });
+
+  it('reports the cancellation reserve only when every page read names both tiers', async () => {
+    const without = (p: ReturnType<typeof page>, reserve?: unknown) => { const { reserve: _, ...rest } = p; return reserve === undefined ? rest : { ...rest, reserve }; };
+    serve(() => json(page(0, [2], false, 2)));
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, reserve: true });
+    serve(() => json(page(0, [], false, null)));
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [], reserve: true });
+    // An older KyIdentity names no tiers, or not both: the device opens no vault (reserve_missing).
+    for (const reserve of [undefined, ['evidence'], 'evidence,hold']) {
+      serve(() => json(without(page(0, [2], false, 2), reserve)));
+      expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, reserve: false });
+      serve(() => json(without(page(0, [], false, null), reserve)));
+      expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [], reserve: false });
+    }
+    // One page of two without the tiers is enough to refuse.
+    serve(url => json(Number(url.searchParams.get('after')) === 1 ? page(0, [2], true, 3) : without(page(0, [3], false, 3))));
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, reserve: false });
   });
 
   it('forwards the receipts the seen-heads witness lacks before asking for its checkpoint', async () => {

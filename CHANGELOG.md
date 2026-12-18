@@ -4,6 +4,20 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
+  protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a
+  KyIdentity would refuse the claim, leaving a cancellation on the cancelling device only, so
+  another device could accept the cancelled write once space is freed. The device reads the
+  tiers from KyIdentity's seen-heads reads (`reserve`) and otherwise refuses with
+  `reserve_missing` (`NO_RESERVE_CONFIG`, for the administrator). Deploy KyIdentity first.
+  Evidence published after the feed is refused now falls back to the vault's hold past a cap,
+  as at cancel time. `vaulttest`: `Transport.SeenHeads` returns `reserve`, `SeenServed` gains
+  `NoReserve`, a zero `SeenQuota` reserve is a spent one (409), outcome `reserve_missing`;
+  scenarios `full/without-the-reserve-no-device-opens` and
+  `evidence/pending-past-the-cap-holds-the-vault`, and
+  `full/without-the-reserve-the-cancelling-device-stays-held` is renamed
+  `full/reserve-spent-the-cancelling-device-stays-held`.
+
 - **A full record still learns of a cancellation** (rollback protection spec §4.4;
   docs/VAULT-INTEGRATION.md "A full record and a cancellation"): when KyIdentity answers
   `409 seen_heads_full` to an append recording a cancellation, the device claims KyIdentity's

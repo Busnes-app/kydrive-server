@@ -939,6 +939,14 @@ func (g *generator) evidence() error {
 	if err != nil {
 		return err
 	}
+	// The pending evidence of a write A cancelled meets the cap once the write reaches the feed
+	// (another device filled the vault's items after A's evidence append failed): A holds the
+	// vault at the recorded head instead, and B, with neither the intent nor the evidence, refuses.
+	g.add(Scenario{Name: "evidence/pending-past-the-cap-holds-the-vault", Spec: "§4.4 A's stored evidence for a cancelled write in the feed cannot be published past the cap: the record holds the vault at its recorded head instead, never neither; B refuses the write",
+		Stored: listed, Second: g.peer(plain), Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), capped.served()), Want: refusal(CancelledSaved, &b).with(func(w *Want) { w.Appends = 1 })},
+			{Action: ActionOpen, Device: 1, Served: g.carried(g.full), Want: refusal(PastHold, &b)},
+		}})
 	g.add(Scenario{Name: "evidence/past-the-cap-records-the-head-alone", Spec: "§4.4 the same when the record does not yet hold the head: it records the head without the evidence, and writes are held",
 		Stored: held, Steps: g.open(cancel(unslotted.served()),
 			g.shows(listed, b).with(func(w *Want) { w.Code, w.Intents, w.Held, w.Appends = TooManyCancelled, outcome(IntentKeep), true, 1 }))})

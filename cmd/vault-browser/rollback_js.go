@@ -111,7 +111,7 @@ func (j jsTransport) Cancel(id string) (string, bool, error) {
 }
 
 // SeenHeads sends the pin and the generation floor; the page answers {available, logs, gone,
-// head, record_key} (web/src/vault/seen.ts heads).
+// head, record_key, reserve} (web/src/vault/seen.ts heads).
 func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin, floor int64) (vaulttest.SeenAnswer, error) {
 	var out vaulttest.SeenAnswer
 	err := j.call("seenHeads", map[string]any{"pin": pin, "floor": floor}, &out)

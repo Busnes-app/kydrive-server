@@ -41,8 +41,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   through, with the generation the open signs with, and sends the cancellation reserve tier an
   append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's fifth
   field, only `evidence` or `hold`); `SeenHeads` sends the generation floor and gets the page's
-  `vaulttest.SeenAnswer` (KyIdentity S1's head and key on a `410`/`404`). `rollbackRecheck` runs
-  `Reference.Recheck` (the user's re-check: the record pin only). `rollbackUsage` runs
+  `vaulttest.SeenAnswer` (KyIdentity S1's head and key on a `410`/`404`, and `reserve`: `seen.ts`
+  answers true only when every page read named both tiers, and the device refuses
+  (`reserve_missing`) otherwise). `rollbackRecheck` runs `Reference.Recheck` (the user's
+  re-check: the record pin only). `rollbackUsage` runs
   `Reference.Usage` before the page creates a vault (the record against `MaxSeenVaults`; it stores
   nothing), and the synchronous `seenLimits` returns `vaultclient.Limits`.
   `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a
