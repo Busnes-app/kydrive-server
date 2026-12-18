@@ -39,7 +39,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   confirmed tree as the open vault; anything else leaves an unconfirmed tree. `jsTransport.PutSeen`
   passes `full` (KyIdentity's `409 seen_heads_full`) through, and sends the cancellation reserve
   tier an append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's
-  fifth field, only `evidence` or `hold`). `rollbackUsage` runs
+  fifth field, only `evidence` or `hold`). `jsTransport.SeenHeads` passes `reserve`: `seen.ts`
+  answers true only when every page read named both tiers, and the device refuses
+  (`reserve_missing`) otherwise. `rollbackUsage` runs
   `Reference.Usage` before the page creates a vault (the record against `MaxSeenVaults`; it stores
   nothing), and the synchronous `seenLimits` returns `vaultclient.Limits`.
   `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a

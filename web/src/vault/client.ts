@@ -141,6 +141,10 @@ export const CANCELLED_DAMAGED = 'This device\'s record of cancelled changes for
 // no device can check a workspace against the account's other devices (rollback spec §4.4).
 // It names no product, so it reads the same in every brand build.
 export const NO_RECORD_CONFIG = 'Encrypted workspaces can\'t open on this server: single sign-on is not configured (identity_origin is missing from /api/vault/config), so workspaces can\'t be checked against your other devices. Tell your administrator to set up single sign-on (KY_KYSIGNON_ISSUER).';
+// NO_RESERVE_CONFIG: the sign-on server's device records name no cancellation reserve
+// (reserve_missing), so a change cancelled while an account's record is full could be accepted
+// by another device. No workspace opens; the administrator updates the sign-on server.
+export const NO_RESERVE_CONFIG = 'Encrypted workspaces can\'t open on this server: its single sign-on server is too old to record cancelled changes when an account\'s device record is full, so workspaces can\'t be checked safely against your other devices. Tell your administrator to update single sign-on.';
 
 // SHOWN are the outcomes that show the head they name: 'ok', and the held ones, read-only.
 const SHOWN = new Set(['ok', 'too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held']);
@@ -158,6 +162,7 @@ const REFUSALS: Record<string, string> = {
   seen_refused: 'Can\'t check this workspace against your other devices. Tell your administrator.',
   seen_behind: UNRECORDED,
   unrecorded: UNRECORDED,
+  reserve_missing: NO_RESERVE_CONFIG,
 };
 const REFUSED = 'This workspace\'s encrypted history could not be checked. Do not add files; tell your administrator.';
 const HELD = 'An earlier change to this workspace is not yet recorded for your other devices. Try again shortly.';

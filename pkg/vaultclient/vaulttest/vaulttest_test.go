@@ -76,7 +76,8 @@ func TestScenarioCoverage(t *testing.T) {
 		"evidence/refused-write-replayed-after-a-rewind", "evidence/control-rewound-replay-without-evidence",
 		"record/intermediate-entry-drops-evidence", "intent/record-unavailable-waits",
 		"vaults/a-257th-vault-never-opens", "vaults/the-256th-vault-opens", "vaults/a-recorded-vault-at-the-cap-keeps-working",
-		"evidence/account-cap-survives-a-reseed", "full/without-the-reserve-the-cancelling-device-stays-held",
+		"evidence/account-cap-survives-a-reseed", "full/without-the-reserve-no-device-opens", "full/reserve-spent-the-cancelling-device-stays-held",
+		"evidence/pending-past-the-cap-holds-the-vault",
 		"full/reserve-records-the-evidence-two-devices", "full/past-the-evidence-reserve-every-vault-is-held",
 		"full/control-released-pin-records-the-evidence", "full/reads-check-a-fresh-record",
 		"cancelled/held-vault-reads-check-the-feed-and-record",
@@ -180,7 +181,10 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"publish":                          {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
 		"cancellation in the same open":    {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
 		"acknowledgement":                  {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
-		"hold on a full record":            {ref(func(r *Reference) { r.skipFullHold = true }), "full/without-the-reserve-the-cancelling-device-stays-held"},
+		"hold on a full record":            {ref(func(r *Reference) { r.skipFullHold = true }), "full/reserve-spent-the-cancelling-device-stays-held"},
+		"reserve gate":                     {ref(func(r *Reference) { r.skipReserveGate = true }), "full/without-the-reserve-no-device-opens"},
+		"reserve gate, launch":             {ref(func(r *Reference) { r.skipReserveGate = true }), "launch/full/without-the-reserve-no-device-opens"},
+		"hold for pending evidence":        {ref(func(r *Reference) { r.skipPendingHold = true }), "evidence/pending-past-the-cap-holds-the-vault"},
 		"reserve on a full record":         {ref(func(r *Reference) { r.skipReserve = true }), "full/reserve-records-the-evidence-two-devices"},
 		"reserve on a full record, launch": {ref(func(r *Reference) { r.skipReserve = true }), "launch/full/reserve-records-the-evidence-two-devices"},
 		"hold past the evidence reserve":   {ref(func(r *Reference) { r.skipReserveHold = true }), "full/past-the-evidence-reserve-every-vault-is-held"},
@@ -190,7 +194,7 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 				r.Code, r.Shown = OK, &vault.Head{}
 			}
 			return r
-		}}), "full/without-the-reserve-the-cancelling-device-stays-held"},
+		}}), "full/reserve-spent-the-cancelling-device-stays-held"},
 		"opens a vault past the cap": {wrap(mutant{open: func(r Result) Result {
 			if r.Code == TooManyVaults {
 				r.Code, r.Shown = OK, &vault.Head{}

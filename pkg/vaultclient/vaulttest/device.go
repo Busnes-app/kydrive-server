@@ -107,7 +107,8 @@ type Reference struct {
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
-	skipFullHold, skipHold, skipReserve, skipReserveHold                        bool
+	skipFullHold, skipHold, skipReserve, skipReserveHold, skipReserveGate       bool
+	skipPendingHold                                                             bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -244,6 +245,7 @@ var codes = []struct {
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
 	{errRecordFull, RecordFull},
+	{errReserveMissing, ReserveMissing},
 	{errUnrecorded, Unrecorded},
 	{vaultclient.ErrRestoreNotCovered, RestoreNotCovered},
 	{vaultclient.ErrRestoreNotice, RestoreNotice},
@@ -252,6 +254,13 @@ var codes = []struct {
 
 // errUnrecorded: §4.4's "Can't record this workspace for your other devices right now".
 var errUnrecorded = errors.New("Can't record this workspace for your other devices right now. Try again shortly.")
+
+// errReserveMissing: KyIdentity's reads name no cancellation reserve (ReserveMissing). Such a
+// KyIdentity would refuse the claim that records a cancellation in a full record, so the
+// cancellation would stay on the cancelling device alone and another device could accept the
+// cancelled write once space is freed. No vault opens; it is a configuration the administrator
+// fixes, not a state a device works around.
+var errReserveMissing = errors.New("Encrypted workspaces can't open on this server: its sign-on server is too old to record cancelled changes in a full device record. Tell your administrator to update it.")
 
 // errRecordFull: KyIdentity answered 409 seen_heads_full. It is an errUnrecorded: nothing new is
 // recorded, the intents stay and writes are held. Retrying does not help until space is freed:
@@ -290,8 +299,11 @@ type opened struct {
 	tree      *vaultclient.Tree
 	record    *vaultclient.SeenRecord // nil: no record yet, or none available
 	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
-	cancelled vaultclient.Cancelled
-	intents   []vaultclient.WriteIntent
+	// feedRefused: the feed holds a cancelled write, so publish records evidence or a hold
+	// for it without checking it again.
+	feedRefused bool
+	cancelled   vaultclient.Cancelled
+	intents     []vaultclient.WriteIntent
 	// acknowledge says whether the user chose to open past a covering restart (§5.2); acks are
 	// the ones this open accepted, saved with its pins.
 	acknowledge func(hash string) bool
@@ -391,14 +403,17 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 		return nil, true, nil
 	}
 	for attempt := 0; ; attempt++ {
-		logs, available, err := t.SeenHeads(pin)
+		logs, available, reserve, err := t.SeenHeads(pin)
 		if err != nil || !available {
 			return nil, false, err
 		}
+		if len(logs) == 0 && pin != nil {
+			return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
+		}
+		if !reserve && !r.skipReserveGate {
+			return nil, true, errReserveMissing
+		}
 		if len(logs) == 0 {
-			if pin != nil {
-				return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
-			}
 			if r.launch() {
 				return nil, true, nil
 			}
@@ -774,7 +789,9 @@ func (e errAckRequired) Error() string { return "the restored copy must be accep
 
 // publishPending puts the evidence of every stored intent already on the cancelled list into the
 // record, every slot unchanged, so the account's other devices refuse a feed holding it too; each
-// intent goes once its evidence counts. The vault stays closed either way.
+// intent goes once its evidence counts. Past a cap it holds the vault at the heads the record
+// holds instead, and a full record takes either from the reserve, as at cancel time. The vault
+// stays closed either way.
 func (r *Reference) publishPending(t Transport, o *opened) error {
 	if r.skipEvidencePublish {
 		return nil
@@ -791,8 +808,25 @@ func (r *Reference) publishPending(t Transport, o *opened) error {
 	if len(evidence) == 0 {
 		return nil
 	}
-	if _, err := r.publish(t, o, nil, evidence, ReserveNone); errors.Is(err, errRecordFull) {
-		r.reserve(t, o, nil, evidence)
+	o.feedRefused = true
+	_, err := r.publish(t, o, nil, evidence, ReserveNone)
+	// Past a cap the record cannot take the evidence: it holds the vault at the heads it records
+	// instead, exactly as at cancel time, and a full record takes either from the reserve. Never
+	// neither: another device, with neither the intent nor the evidence, would accept the
+	// cancelled write this feed holds.
+	var hold *vaultclient.SeenSlot
+	if s := o.slot(r.vault()); s != nil && errors.Is(err, vaultclient.ErrTooManyCancelled) && !r.skipPendingHold {
+		h := *s
+		h.Held = true
+		hold = &h
+		_, err = r.publish(t, o, hold, nil, ReserveNone)
+	}
+	if errors.Is(err, errRecordFull) {
+		if hold != nil {
+			r.reserve(t, o, hold, nil)
+		} else {
+			r.reserve(t, o, nil, evidence)
+		}
 	}
 	if o.record == nil || !o.record.HoldsEvidence(evidence) {
 		return nil // not yet, or the record holds the vault instead: the intents stay
@@ -943,7 +977,7 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		// §4.3 again against the record just read: another device's entry may hold newer heads or
 		// evidence against this feed. Evidence alone is published for a feed already refused.
 		o.record = next
-		if slot != nil {
+		if slot != nil && !o.feedRefused {
 			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
 				return nil, errors.Join(refusal, err)
 			}

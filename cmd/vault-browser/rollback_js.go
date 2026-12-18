@@ -110,13 +110,14 @@ func (j jsTransport) Cancel(id string) (string, bool, error) {
 	return out.State, err == nil && out.State != "", err
 }
 
-func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, error) {
+func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, bool, error) {
 	var out struct {
 		Available bool                       `json:"available"`
 		Logs      []vaultclient.SeenLogLinks `json:"logs"`
+		Reserve   bool                       `json:"reserve"`
 	}
 	err := j.call("seenHeads", pin, &out)
-	return out.Logs, out.Available, err
+	return out.Logs, out.Available, out.Reserve, err
 }
 
 func (j jsTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {

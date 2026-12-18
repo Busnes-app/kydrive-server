@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, PinChanged, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
@@ -456,6 +456,22 @@ describe('vault client', () => {
     (open as unknown as { config: typeof config }).config = unconfigured;
     await expect(open.loadTree()).rejects.toThrow(NO_RECORD_CONFIG);
     expect(fake.runs.length).toBe(runs);
+  });
+
+  it('against a sign-on server without the cancellation reserve no vault opens, nothing is shown and nothing stored is lost', async () => {
+    const { s, vault } = await readyVault();
+    const id = Date.now().toString(16).padStart(12, '0') + 'c'.repeat(20);
+    const kept = { [`kydrive-vault-intent:u1:${vault}:${id}`]: JSON.stringify({ intent_id: id, vault }) };
+    for (const [k, v] of Object.entries(kept)) localStorage.setItem(k, v);
+    // As the device (vaulttest full/without-the-reserve-no-device-opens): refused at the record read.
+    fake.outcomes.push({ code: 'reserve_missing' });
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe(NO_RESERVE_CONFIG);
+    expect(NO_RESERVE_CONFIG).toContain('Tell your administrator');
+    expect(() => s.list('')).toThrow();
+    expect(fake.requests.some(r => /\/items\/|\/intents\//.test(r.url))).toBe(false);
+    for (const [k, v] of Object.entries(kept)) expect(localStorage.getItem(k)).toBe(v);
   });
 
   it('past the cancellation cap: read-only with the recovery step, and the intent, list and evidence are kept', async () => {
