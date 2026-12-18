@@ -330,10 +330,19 @@ KyIdentity's per-account retention quota rises past 512 MiB (KyIdentity #473):
 | Evidence items per vault (`MaxSeenVaultEvidence`, and the local list's `MaxCancelled`) | 4096, about 2048 refused writes | |
 | Evidence items per account, lifetime (`MaxSeenEvidence`) | 5,632 | items padded to 64, 256, 1024, 4096 or 5632 |
 
-The largest entry (256 slots, 5632 items) is 338,167 bytes sealed, 450,892 as base64, and
-455,412 with its receipt as KyIdentity #473 counts it. A full log is 512 entries, its rollover
-and the next log's first entry (514), and a device pinned in the older log keeps both logs
-retained: 2 × 514 × 455,412 = 468,163,536 bytes, 87% of the 536,870,912-byte (512 MiB) quota.
+The largest entry (256 slots, 5632 items) is:
+
+| Quantity | Bytes |
+|---|---|
+| Sealed | 338,167 |
+| As base64, as KyIdentity stores it | 450,892 |
+| Receipt (the signature as base64) | 4,520 |
+| Counted against the quota (base64 + receipt, KyIdentity #473's measure) | 455,412 |
+
+Today KyIdentity's `stored_bytes` counts the 450,892 alone, so 455,412 is the upper bound. A
+full log is 512 entries, its rollover and the next log's first entry (514), and a device pinned
+in the older log keeps both logs retained: 2 × 514 × 455,412 = 468,163,536 bytes, 87% of the
+536,870,912-byte (512 MiB) quota.
 The sealed-entry limit (2 MiB as base64) is unchanged. `TestSeenSizesAgainstKyIdentityLimits`
 fails if the model changes. The web client gets the caps from the WebAssembly (`seenLimits`).
 
