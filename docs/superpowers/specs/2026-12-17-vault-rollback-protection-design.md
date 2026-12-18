@@ -4,7 +4,9 @@ Status: **Approved** by the owner, 17 Dec 2026 (revision 5, after council rounds
 amended by the owner's launch decision of 18 Dec (§11, decision 7): the product launches
 **without** the seen-heads witness, which moves to after launch (row 5). Build progress is in
 §9.1. The cross-device record (§4) still blocks the hosted web launch. The owner's decisions
-are in §11.
+are in §11. Revised 18 Dec to match row 7 (#315 at `13bd8b2`): the cancellation caps, the
+too-many-cancelled message, the missing `identity_origin` rule and the KyIdentity quota (see
+"Changes since approval"). If the council's review of #315 changes the caps, this spec follows.
 
 **Launch configuration.** Wherever this spec says the seen-heads witness checks, names or
 restores something, that applies once row 5 ships. Until then §4.2 "Launch read rule" and
@@ -37,8 +39,8 @@ This document does not redesign that work. It maps the launch item to the built 
   - The device keeps its cancellation evidence for the **vault's lifetime**: the cancelled head
     H and the digest of every entry record the cancelled write carried.
   - It refuses any feed that contains one of those records, at any position.
-  - The list is capped at 256 records per vault per device. On overflow the vault closes and
-    the manager reseeds it.
+  - The list is capped at 4096 records per vault per device. On overflow the vault becomes
+    read-only and the manager reseeds it (§4.4).
   - There is no device-side 24-hour check, because `intent_id` travels in a request header and
     is not part of the signed entries.
   - Tests: `TestVaultWriteIntentSurvivesPrune` (server) and `TestCancelledRecordsOutlivePrune`
@@ -54,6 +56,16 @@ This document does not redesign that work. It maps the launch item to the built 
   exception is removed. A vault stays closed whenever the record cannot be read fresh, even
   when the served head equals the local pin (§4.4). This extends decision 3 from writes to
   reads (§11).
+- **18 Dec, row 7 (#315) council round 1: caps, the held vault and configuration.**
+  - Every write KyDrive refuses, a 409 included, is cancelled with evidence. The caps rise to
+    4096 cancelled records and evidence items per vault and 12288 evidence items per account,
+    with a new 12288-item evidence bucket (§4.2, §4.4).
+  - A vault past the cap stays readable and read-only, and keeps its intent, list and evidence
+    (§4.4).
+  - A missing `identity_origin` is a configuration error: no vault opens (§4.4).
+  - A full log at the largest buckets is 981,787,288 bytes as stored base64. KyIdentity's
+    per-account quota stays at 512 MiB at launch; the raise depends on KyIdentity #473 (§4.2
+    "Quota at launch", §9.1).
 
 ## Changes since r4
 
@@ -206,13 +218,32 @@ gone.
 
   The slot count is padded to a bucket of 16, 64, 256, 1024 or 4096 vaults. Accounts above 4096
   vaults are refused, and hosted plans stay well below that. The evidence section is padded on
-  its own to 64, 256, 1024 or 4096 items, and is always present (64 items at least), so an
-  account that never cancelled looks like one that did a few times. More than 4096 items per
-  account, or 256 per vault, is refused (§4.4). The ciphertext size is then a function of the
-  two buckets alone, because the signature has a fixed size. The largest entry must stay under
-  KyIdentity's 2 MiB sealed-entry limit, and one full log at the largest buckets must fit its
-  per-account retention quota; row 2b checks both against `SeenEntrySize` and KyIdentity raises
-  the quota if needed (§9.1).
+  its own to 64, 256, 1024, 4096 or 12288 items, and is always present (64 items at least), so
+  an account that never cancelled looks like one that did a few times. More than 12288 items
+  per account, or 4096 per vault, is refused (§4.4). The ciphertext size is then a function of
+  the two buckets alone, because the signature has a fixed size. The largest entry must stay
+  under KyIdentity's 2 MiB sealed-entry limit; at 4096 slots and 12288 items it is 1,910,092
+  bytes as stored base64. A full log at the largest buckets (512 entries and its rollover) with
+  the next log's first entry is 981,787,288 bytes as stored base64; it was 706,622,528 before
+  the 18 Dec caps. KyIdentity's per-account retention quota must be at least that for such an
+  account. `TestSeenSizesAgainstKyIdentityLimits` checks the entry limit and reports the log
+  size (§9.1).
+
+  **Quota at launch.** KyIdentity's per-account quota stays at 512 MiB at launch. Raising it
+  depends on KyIdentity #473 (the seen-heads backup stream). At the largest buckets, 512 MiB
+  holds 281 entries, about half a log. When an account's retained entries would pass the
+  quota, KyIdentity answers an append with `409 seen_heads_full`. Row 7 (#315 at `13bd8b2`)
+  treats that answer as no answer: the device re-reads the record, finds that it does not hold
+  the new head or evidence, and follows §4.4 "If step 3 fails". So the vault is held:
+  - a vault whose served head the record already holds still opens;
+  - a vault with a newer head stays closed with "Can't record this workspace for your other
+    devices right now. Try again shortly.";
+  - in the session that wrote it, the device's own head is shown marked "Not yet recorded for
+    your other devices", with further writes held;
+  - cancellation evidence is not published, so the intent stays and the vault stays held.
+
+  The device does not tell this apart from an outage. The hold lasts until the account's
+  retained entries fit the quota again (compaction, below) or the quota is raised.
 - **Log.** Entries are `vault.Link`s. The anchor is
   `SHA-256("kydrive-seen-heads-v1" NUL org NUL drive_user NUL key fingerprint NUL log index)`,
   and `Record` is the SHA-256 of the sealed entry.
@@ -319,6 +350,12 @@ account recorded a newer head that KyDrive and the feed witness have since lost 
 - The one exception is unchanged: in the session that wrote it, a device shows its own
   just-written head marked "Not yet recorded for your other devices", with further writes held
   (r2 row 1). It is not pinned, and the next open follows step 0.
+- A missing `identity_origin` in `/api/vault/config` (no KySignOn, `KY_KYSIGNON_ISSUER` unset)
+  is a configuration error, not an outage. No device can read the record, so no vault opens,
+  even at an equal pin or in an already-open session. The device says, for administrators:
+  "Encrypted workspaces can't open on this server: single sign-on is not configured
+  (identity_origin is missing from /api/vault/config), so workspaces can't be checked against
+  your other devices. Tell your administrator to set up single sign-on (KY_KYSIGNON_ISSUER)."
 
 **The device's own writes (durable write intent).** A feed link is determined by its
 predecessor and its record, so the head H a write will produce is known before the write is
@@ -383,11 +420,18 @@ intent:
 - It is written under the per-vault lock, before the intent is deleted.
 - It is kept for the **vault's lifetime** and never pruned. KyDrive's 30-day outcome retention
   does not bound it, because a malicious KyDrive can ignore its own 24-hour window.
-- The cap is 256 cancelled records per vault per device; cancellations are rare.
+- The cap is 4096 cancelled records per vault per device. Every write KyDrive refuses is
+  cancelled with evidence, a 409 included, because a refusal or a taken feed position is not
+  proof that it can never land, so the cap is sized for about 2048 ordinary conflicts per
+  vault.
   - A cancellation that would exceed the cap is not recorded and the intent is kept, so the
     vault stays held.
-  - The device shows "This workspace has too many cancelled changes on this device. Ask a
-    manager to move it to a new workspace" and the manager reseeds it (§5.3).
+  - The device shows "This workspace has too many cancelled changes, so it is read-only. To
+    keep working, a manager must move its files to a new workspace; this one stays read-only.
+    Keep this browser's data until then" and the manager reseeds it (§5.3).
+  - The vault stays readable and read-only: the device shows its files and refuses every
+    write. The intent, the list and the evidence are kept, because the old vault stays
+    read-only after the reseed (§5.3).
 - A damaged or unreadable list closes the vault, as damaged pins do.
 - A cleared profile loses its local list, but not the evidence it already published to the
   record (below). A cancellation whose evidence was not yet published is the same residual as
@@ -405,9 +449,9 @@ every entry's evidence section (§4.2).
 - **Authenticity.** Items are inside the sealed entry, signed by the account key, so neither
   KyIdentity nor KyDrive can add, change or read them. The floor rule (§4.2 step 3) makes
   every item permanent: an entry that drops one is refused, across rollovers and rotations.
-- **Caps.** At most 256 items per vault, matching the local list, and 4096 per account. A
+- **Caps.** At most 4096 items per vault, matching the local list, and 12288 per account. A
   cancellation that would exceed either cap is not recorded, the intent is kept, and the
-  vault stays held (`ErrTooManyCancelled`, reseed, §5.3).
+  vault stays held, readable and read-only as above (`ErrTooManyCancelled`, reseed, §5.3).
 - **Checking.** Every device, on every open, passes the record head's items for the vault to
   `CheckFeed` together with its own list (§4.4 step 1). This happens before it publishes a
   head (step 3) and before it shows one (step 4). A feed holding a listed head or record, at
@@ -651,7 +695,7 @@ app is in the second row (owner decision, 17 Dec; §11).
 | `internal/vault` | `FeedRestart` v2 domain and field; golden vectors |
 | `internal/drive` | `intent_id` on writes, the outcome table (committed or cancelled, kept 30 days) and the cancel route; check `Notice` on a restart; notice storage and route; the exact notice equality checks; the 256-epoch cap; the self-check job and metrics; restart reports to the fleet monitor's event log |
 | `cmd/vault-browser` (WebAssembly) | Bridge the new functions |
-| `web/` | Publish before display; the per-vault Web Lock and per-intent keys, reconciliation, the lifetime cancelled list (H and record digests, cap 256) and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
+| `web/` | Publish before display; the per-vault Web Lock and per-intent keys, reconciliation, the lifetime cancelled list (H and record digests, cap 4096) and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
 | `cmd/vault-witness` | None (a second instance, row 5, after launch) |
 | KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, per-device needed positions, and compaction only past every linked device's needed position, and the publisher key. Entries stay opaque, so the evidence section needs no route or format change; only the size limits are re-checked (§4.2) |
 | Ops (private) | The offline restore key, the notice tool, the drill, and alerts at launch; the second witness host with row 5 |
@@ -665,7 +709,7 @@ app is in the second row (owner decision, 17 Dec; §11).
 | 2 | Client floors, seen-heads record, restore notices (`pkg/vaultclient`) | #309 | Merged | Yes, as row 2b |
 | 2b | Follow-up to rows 2 and 6 for this revision | new | Not started | See below |
 | 3 | Server restore notices, epoch caps, restart reports (§5) | #311 | Merged | None |
-| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change; re-check the size limits (§4.2) |
+| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change. A full log at the largest buckets is 981,787,288 bytes as stored base64; the per-account quota stays at 512 MiB at launch, and its raise depends on KyIdentity #473 (§4.2 "Quota at launch") |
 | 5 | Seen-heads witness deployment and its client checks | — | **After launch** (decision 7) | Its rollout seeds the witness from the record's head at that time; its drill takes the cases §6.1 moves |
 | 6 | `vaulttest` conformance suite (§8) | #313 | Merged | Yes, as row 2b |
 | 7 | Web client (§4.4, §4.5, §5) | #315 | Open | Yes, see below |
