@@ -44,11 +44,24 @@ var (
 	// ErrTooManyCancelled: the cancelled list or the record's evidence is full; the intent, the
 	// list and the evidence stay and the vault is held, read-only, until it is reseeded (§5.3).
 	ErrTooManyCancelled = errors.New("This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. Keep this device's data until then.")
+	// ErrAccountTooManyCancelled: the record's evidence is full for the whole account
+	// (MaxSeenEvidence). It is an ErrTooManyCancelled, held the same way, but moving the files to
+	// a new workspace does not help: the record keeps every item for the account's lifetime, so
+	// the new vault's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
+	ErrAccountTooManyCancelled error = accountTooManyCancelled{}
 	// ErrCancelledDamaged: the stored list does not parse or verify; the vault stays closed.
 	ErrCancelledDamaged = errors.New("This device's record of cancelled changes for this workspace is damaged, so the workspace stays closed here. Open it on another of your devices, or ask a manager to move its files to a new workspace. Keep this device's data and tell your administrator.")
 	// ErrIntentDamaged: a stored write intent does not parse or verify; the vault stays closed.
 	ErrIntentDamaged = errors.New("This stored change is damaged. The workspace stays closed; tell your administrator.")
 )
+
+type accountTooManyCancelled struct{}
+
+func (accountTooManyCancelled) Error() string {
+	return "This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won't help. Keep this device's data and tell your administrator."
+}
+
+func (accountTooManyCancelled) Is(target error) bool { return target == ErrTooManyCancelled }
 
 type cancelledElsewhere struct{}
 

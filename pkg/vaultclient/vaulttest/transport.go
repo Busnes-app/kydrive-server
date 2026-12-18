@@ -1,6 +1,7 @@
 package vaulttest
 
 import (
+	"encoding/base64"
 	"errors"
 	"maps"
 	"slices"
@@ -18,6 +19,9 @@ const (
 	PutPreconditionFailed = "precondition_failed"
 	// PutNoAnswer: no response came; the entry may or may not have been appended.
 	PutNoAnswer = ""
+	// PutFull is 409 seen_heads_full: KyIdentity's quota, live pins or device rows are used up.
+	// Nothing was appended; retrying will not help until space is freed.
+	PutFull = "full"
 )
 
 // Transport is the client's request layer.
@@ -38,7 +42,7 @@ type Transport interface {
 	// it has no such log, available false when it does not answer.
 	SeenCheckpoint(log string) (cp vault.Checkpoint, known, available bool, err error)
 	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous):
-	// PutAccepted, PutPreconditionFailed or PutNoAnswer. KyIdentity forwards the receipt.
+	// PutAccepted, PutPreconditionFailed, PutFull or PutNoAnswer. KyIdentity forwards the receipt.
 	PutSeen(w vaultclient.SeenWrite) (answer string, err error)
 	// Notice is the restore notice KyDrive serves, or nil.
 	Notice() (*vault.RestoreNotice, error)
@@ -193,11 +197,16 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 	switch outcome {
 	case PutDown:
 		return PutNoAnswer, nil
+	case PutQuotaFull:
+		return PutFull, nil
 	case PutConflict:
 		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra]) {
 			return "", errors.New("vaulttest: the scenario's concurrent entry does not chain")
 		}
 		s.extra++
+	}
+	if s.overQuota(w) {
+		return PutFull, nil
 	}
 	if !s.apply(w) {
 		return PutPreconditionFailed, nil
@@ -207,6 +216,34 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 		return PutNoAnswer, nil
 	}
 	return PutAccepted, nil
+}
+
+// stored is an entry as KyIdentity counts it: its sealed base64 text and its receipt's.
+func stored(l vaultclient.SeenLink) int64 {
+	return int64(base64.StdEncoding.EncodedLen(len(l.Sealed)) + base64.StdEncoding.EncodedLen(hybridsig.SignatureBytes))
+}
+
+// Retained is the bytes KyIdentity keeps for the account: the logs it serves and the earlier logs
+// a live pin keeps (SeenQuota.Pinned).
+func (s *ServedTransport) Retained() int64 {
+	var n int64
+	if q := s.Served.Seen.Quota; q != nil {
+		n = q.Pinned
+	}
+	for _, l := range s.logs {
+		for _, link := range l.Links {
+			n += stored(link)
+		}
+	}
+	return n
+}
+
+// overQuota reports whether appending w would take the retained bytes past the quota. The served
+// logs are what compaction leaves (the device under test pins the newest), so an append releases
+// nothing but what Pinned already excludes.
+func (s *ServedTransport) overQuota(w vaultclient.SeenWrite) bool {
+	q := s.Served.Seen.Quota
+	return q != nil && s.Retained()+stored(w.Link) > q.Bytes
 }
 
 // Recorded is the feed head the record's head entry holds for the vault, or nil, read as

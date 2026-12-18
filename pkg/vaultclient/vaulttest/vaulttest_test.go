@@ -74,6 +74,10 @@ func TestScenarioCoverage(t *testing.T) {
 		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/published-when-the-feed-is-refused", "evidence/past-the-cap-records-the-head-alone", "evidence/past-the-cap-keeps-the-vault-held", "evidence/412-another-device-cancelled-it", "ack/412-reveals-a-covered-floor",
 		"evidence/refused-write-replayed-after-a-rewind", "evidence/control-rewound-replay-without-evidence",
 		"record/intermediate-entry-drops-evidence", "intent/record-unavailable-waits",
+		"vaults/a-257th-vault-never-opens", "vaults/the-256th-vault-opens", "vaults/a-recorded-vault-at-the-cap-keeps-working",
+		"evidence/account-cap-survives-a-reseed", "full/cancellation-evidence-held-until-space",
+		"full/control-released-pin-records-the-evidence", "full/reads-check-a-fresh-record",
+		"cancelled/held-vault-reads-check-the-feed-and-record",
 	} {
 		if !names[want] {
 			t.Errorf("missing scenario %s", want)
@@ -170,6 +174,20 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"publish":                         {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
 		"cancellation in the same open":   {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
 		"acknowledgement":                 {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"hold on a full record":           {ref(func(r *Reference) { r.skipFullHold = true }), "full/cancellation-evidence-held-until-space"},
+		"hold on a full record, launch":   {ref(func(r *Reference) { r.skipFullHold = true }), "launch/full/reads-check-a-fresh-record"},
+		"shows what a full record lacks": {wrap(mutant{open: func(r Result) Result {
+			if r.Code == RecordFull && r.Shown == nil {
+				r.Code, r.Shown = OK, &vault.Head{}
+			}
+			return r
+		}}), "full/cancellation-evidence-held-until-space"},
+		"opens a vault past the cap": {wrap(mutant{open: func(r Result) Result {
+			if r.Code == TooManyVaults {
+				r.Code, r.Shown = OK, &vault.Head{}
+			}
+			return r
+		}}), "launch/vaults/a-257th-vault-never-opens"},
 		"restart signature": {wrap(mutant{restore: func(r Result) Result {
 			if r.Restart != nil {
 				r.Restart.Signature = slices.Clone(r.Restart.Signature)
@@ -305,7 +323,7 @@ func TestWebClientHandlesEveryOpenCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, code := range []string{OK, RolledBack, Forked, Behind, CancelledSaved, CancelledDamaged, TooManyCancelled,
-		IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired} {
+		AccountTooManyCancelled, TooManyVaults, RecordFull, IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired} {
 		if !strings.Contains(string(source), "'"+code+"'") && !strings.Contains(string(source), "  "+code+": ") {
 			t.Errorf("client.ts does not handle the %q outcome", code)
 		}
@@ -360,5 +378,53 @@ func TestAcknowledgementIsForTheRestartShown(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Fatal("no scenario asks for an acknowledgement")
+	}
+}
+
+// Usage is the check a client makes before it creates a vault: a record holding MaxSeenVaults
+// other vaults refuses (the new vault could never open), one under it or holding the vault does
+// not, and a record that cannot be read refuses as an open would. It stores nothing.
+func TestUsageBeforeCreatingAVault(t *testing.T) {
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(slots []vaultclient.SeenSlot) *SeenServed {
+		c, err := g.newRecord(slots, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.served()
+	}
+	for _, c := range []struct {
+		name   string
+		seen   *SeenServed
+		code   string
+		vaults int
+	}{
+		{"full", record(g.otherSlots(vaultclient.MaxSeenVaults)), TooManyVaults, vaultclient.MaxSeenVaults},
+		{"one under", record(g.otherSlots(vaultclient.MaxSeenVaults - 1)), OK, vaultclient.MaxSeenVaults - 1},
+		{"full with this vault", record(append(g.otherSlots(vaultclient.MaxSeenVaults-1), g.slot(g.b, 0, ""))), OK, vaultclient.MaxSeenVaults},
+		{"no record", g.noRecord(), OK, 0},
+		{"unavailable", nil, Unrecorded, 0},
+	} {
+		for _, launch := range []bool{false, true} {
+			cfg := g.config(editorUser)
+			if launch {
+				cfg.SeenWitnessKey = ""
+			}
+			tr, err := NewServedTransport(withSeen(g.honest(nil), c.seen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			storage := NewMemoryStorage()
+			u, err := NewReference(cfg, storage).Usage(tr)
+			if err != nil || u.Code != c.code || u.Vaults != c.vaults || u.Limits.MaxVaults != vaultclient.MaxSeenVaults {
+				t.Errorf("%s (launch %v): %+v, %v", c.name, launch, u, err)
+			}
+			if keys, _ := storage.Keys(""); len(keys) != 0 || tr.Appended != 0 {
+				t.Errorf("%s: usage stored %v or appended %d", c.name, keys, tr.Appended)
+			}
+		}
 	}
 }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, PinChanged, TOO_MANY, VaultChanged, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, PinChanged, TOO_MANY, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
@@ -474,6 +474,68 @@ describe('vault client', () => {
     await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault)).rejects.toThrow(TOO_MANY);
     expect(fake.requests.some(r => /\/items\//.test(r.url))).toBe(false);
     for (const [k, v] of Object.entries(kept)) expect(localStorage.getItem(k)).toBe(v);
+  });
+
+  it('a full device record (409 seen_heads_full): read-only while the record holds the head, closed when it does not, and every write refused with nothing lost', async () => {
+    const { s, vault } = await readyVault();
+    const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };
+    const id = Date.now().toString(16).padStart(12, '0') + 'b'.repeat(20);
+    // The device stored the intent and the cancelled list before the append was refused.
+    const kept = { [`kydrive-vault-intent:u1:${vault}:${id}`]: JSON.stringify({ intent_id: id, vault }), [`kydrive-vault-cancelled:u1:${vault}`]: JSON.stringify([id]), [`kydrive-vault-cancelled-recorded:u1:${vault}`]: '1' };
+    for (const [k, v] of Object.entries(kept)) localStorage.setItem(k, v);
+    fake.outcomes.push({ code: 'record_full', shown, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: true, warning: recordFull('account', true) });
+    expect(recordFull('account', true)).toBe('This account\'s device record is full. This workspace is read-only and changes are paused until there is room; nothing is lost. Remove devices you no longer use, or ask your administrator.');
+    expect(s.list('')).toEqual([]); // read-only: the files list
+    const runs = fake.runs.length;
+    fake.outcomes.push({ code: 'record_full', shown, held: true });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault)).rejects.toThrow(recordFull('account', true));
+    expect(fake.runs.length).toBe(runs + 1); // the write ran the device first, which read the record again
+    expect(fake.requests.some(r => /\/items\//.test(r.url))).toBe(false);
+    // The record does not hold the head this feed needs: nothing is shown.
+    fake.outcomes.push({ code: 'record_full' });
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe(recordFull('account', false));
+    expect(() => s.list('')).toThrow();
+    for (const [k, v] of Object.entries(kept)) expect(localStorage.getItem(k)).toBe(v);
+    // Once there is room the next open records what was held and writes go again.
+    fake.outcomes.push({ code: 'ok', shown });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: false, warning: '' });
+    expect(recordFull('org', false)).toContain('Your organisation\'s device records are full.');
+  });
+
+  it('the account cap: held read-only with a message that a new workspace will not help', async () => {
+    const { s, vault } = await readyVault();
+    fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ held: true, warning: ACCOUNT_TOO_MANY });
+    expect(ACCOUNT_TOO_MANY).toContain('Moving its files to a new workspace won\'t help');
+  });
+
+  it('refuses to create a 257th encrypted workspace before anything is created, and one past the limit never opens', async () => {
+    const { s } = await readyVault();
+    expect(s.limits()).toMatchObject({ max_vaults: 256, slot_buckets: [16, 64, 256], evidence_buckets: [64, 256, 1024, 4096, 5632] });
+    fake.recordedVaults = 256;
+    const posts = fake.requests.filter(r => r.method === 'POST').length;
+    const err = await s.createWorkspaceVault('w2').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VaultRefused);
+    expect((err as Error).message).toBe('This account has reached its limit of 256 encrypted workspaces.');
+    expect(fake.requests.filter(r => r.method === 'POST').length).toBe(posts); // no vault record was posted
+    expect(fake.runs.at(-1)).toMatchObject({ action: 'rollbackUsage' });
+    fake.recordedVaults = 255;
+    const made = await s.createWorkspaceVault('w3');
+    expect(made).toBeTruthy();
+    // A record that can't be read creates nothing either.
+    fake.usageCode = 'unrecorded';
+    await expect(s.createWorkspaceVault('w4')).rejects.toThrow('Can\'t record this workspace for your other devices right now');
+    fake.usageCode = null;
+    // Two tabs racing past the check: the device refuses to open the vault past the limit.
+    await s.open(made);
+    fake.outcomes.push({ code: 'too_many_vaults' });
+    await expect(s.loadTree()).rejects.toThrow(tooManyVaults(256));
   });
 
   it('a damaged cancelled list: closed, the recovery step named, and the list left as it is', async () => {
@@ -1062,6 +1124,14 @@ describe('EncryptedDrive', () => {
     fake.outcomes.push({ code: 'too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
     await unlock(config);
     expect(await screen.findByText(TOO_MANY)).toBeTruthy();
+    // A full device record: read-only with its recovery step, or closed with it.
+    fake.outcomes.push({ code: 'record_full', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await unlock(config);
+    expect(await screen.findByText(recordFull('', true))).toBeTruthy();
+    fake.outcomes.push({ code: 'record_full' });
+    await unlock(config);
+    expect(await screen.findByText(recordFull('', false))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
     fake.outcomes.push({ code: 'cancelled_damaged' });
     await unlock(config);
     expect(await screen.findByText(CANCELLED_DAMAGED)).toBeTruthy();

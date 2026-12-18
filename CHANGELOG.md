@@ -4,6 +4,24 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault record caps at the owner's option C; a full record holds the vault** (rollback
+  protection spec §4.2, §4.4; docs/VAULT-INTEGRATION.md "Record caps"): `MaxSeenVaults` goes from
+  4096 to 256 (slot buckets 16, 64 and 256), `MaxSeenEvidence` from 12288 to 5632 (evidence
+  buckets 64, 256, 1024, 4096 and 5632); `MaxSeenVaultEvidence` and `MaxCancelled` stay 4096. Two
+  full logs at the largest buckets are 468,163,536 bytes, under KyIdentity's 512 MiB quota.
+  Entries at the removed buckets (1024 or 4096 slots, 12288 items) no longer decode; no record
+  was written outside tests. New `ErrTooManyVaults` (the 257th vault is refused before it is
+  created and never opens), `ErrAccountTooManyCancelled` (an `ErrTooManyCancelled` past the
+  account's lifetime cap, which a reseed does not clear) and `vaultclient.Limits`, which the
+  WebAssembly serves as `seenLimits`. `vaulttest`: outcomes `too_many_vaults`,
+  `account_too_many_cancelled` and `record_full` (KyIdentity's `409 seen_heads_full`, `PutFull`);
+  `SeenServed.Quota` models KyIdentity's retained bytes with an older log a stale pin keeps;
+  `Reference.Usage` (WebAssembly `rollbackUsage`) reads the record before a vault is created;
+  `LargestRecord` is the cost fixture. New scenarios `vaults/…`, `full/…`,
+  `evidence/account-cap-survives-a-reseed`, `cancelled/held-vault-reads-check-the-feed-and-record`
+  and `launch/cost/largest-record`. The web conformance run reads every listed file after each
+  open, and `TestWebSeenCost` holds an open of the largest record to 500 ms and 200 MB in Chromium.
+
 - **Vault cancellation caps raised; refused writes always leave evidence** (rollback protection
   spec §4.2, §4.4): `vaultclient.MaxCancelled` and `MaxSeenVaultEvidence` go from 256 to 4096
   and `MaxSeenEvidence` from 4096 to 12288, with a new 12288-item evidence bucket. The largest

@@ -287,6 +287,8 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
 	case "intentCreate":
 		return b.intentCreate(input)
+	case "seenLimits":
+		return vaultclient.Limits(), nil
 	case "seenSign":
 		return b.seenSign(input)
 	case "seenOp":

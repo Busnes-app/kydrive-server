@@ -107,12 +107,34 @@ const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device 
 // §4.4 caps). The files still show, read-only, so a manager can move them to a new workspace
 // (reseed, §5.3); the stored intent, the list and the evidence are kept, as the old vault stays.
 export const TOO_MANY = 'This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. Keep this browser\'s data until then.';
+// ACCOUNT_TOO_MANY: the record's evidence is full for the whole account (5632 items for its
+// lifetime, §4.4 caps). Held as TOO_MANY, but moving the files to a new workspace does not help:
+// the new one's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
+export const ACCOUNT_TOO_MANY = 'This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won\'t help. Keep this browser\'s data and tell your administrator.';
+// tooManyVaults: the account's record holds its limit of vaults (MaxSeenVaults, from the
+// WebAssembly), so another can't be recorded: none is created, and one past it never opens.
+export const tooManyVaults = (max: number) => `This account has reached its limit of ${max} encrypted workspaces.`;
+// recordFull: KyIdentity refused an append with 409 seen_heads_full (KyIdentity #473 §8.6). The
+// vault is held, not broken: the intent and the cancelled list stay, and once space is freed (a
+// device you no longer use is removed, another device moves its pin on, or the 90-day idle unlink)
+// the next open records what is held. shown: the record already held the head, so the files show
+// read-only; otherwise nothing is shown.
+export const recordFull = (scope: string, shown: boolean) => (scope === 'org' || scope === 'instance'
+  ? 'Your organisation\'s device records are full. '
+  : 'This account\'s device record is full. ') +
+  (shown ? 'This workspace is read-only and changes are paused until there is room; nothing is lost. ' : 'This workspace can\'t be checked against your other devices until there is room, so it stays closed; nothing is lost. ') +
+  (scope === 'org' || scope === 'instance' ? 'Tell your administrator.' : 'Remove devices you no longer use, or ask your administrator.');
 // CANCELLED_DAMAGED: the list is kept as it is; another device, or a reseed, is the way back.
 export const CANCELLED_DAMAGED = 'This device\'s record of cancelled changes for this workspace is damaged, so the workspace stays closed here. Open it on another of your devices, or ask a manager to move its files to a new workspace. Keep this browser\'s data and tell your administrator.';
 // NO_RECORD_CONFIG: the server's /api/vault/config names no identity_origin (no KySignOn), so
 // no device can check a workspace against the account's other devices (rollback spec §4.4).
 // It names no product, so it reads the same in every brand build.
 export const NO_RECORD_CONFIG = 'Encrypted workspaces can\'t open on this server: single sign-on is not configured (identity_origin is missing from /api/vault/config), so workspaces can\'t be checked against your other devices. Tell your administrator to set up single sign-on (KY_KYSIGNON_ISSUER).';
+
+// SHOWN are the outcomes that show the head they name: 'ok', and the held ones, read-only.
+const SHOWN = new Set(['ok', 'too_many_cancelled', 'account_too_many_cancelled', 'record_full']);
+// Limits are the record's caps and buckets (pkg/vaultclient SeenLimits).
+export type Limits = { max_vaults: number; max_vault_evidence: number; max_evidence: number; max_cancelled: number; slot_buckets: number[]; evidence_buckets: number[] };
 
 // The device's refusals, by outcome code (pkg/vaultclient/vaulttest).
 const UNRECORDED = 'Can\'t record this workspace for your other devices right now. Try again shortly.';
@@ -503,16 +525,42 @@ export class VaultSession {
   }
 
   // createWorkspaceVault creates a vault this account manages and binds it to the empty workspace.
+  // Before anything is created it reads the account's record live: one already holding its limit
+  // of vaults refuses, since the new vault could never be recorded or opened.
   async createWorkspaceVault(workspace: string): Promise<string> {
     this.close();
     const rec = this.b.call<VaultRecord>('createVault');
     const owner = this.b.call<Pin>('identity');
+    await this.roomForVault(rec.vault, owner);
     await this.commit(rec.vault, rec);
     const p = this.pins();
     p.vaults[rec.vault] = owner;
     this.savePins(p);
     await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
     return rec.vault;
+  }
+
+  // limits are the record's caps and buckets (pkg/vaultclient Limits) from the WebAssembly.
+  limits(): Limits { return this.b.call<Limits>('seenLimits'); }
+
+  // roomForVault refuses a new vault when the account's record cannot take another (rollback spec
+  // §4.2, MaxSeenVaults) or cannot be read; it stores nothing. Two tabs creating at once can both
+  // pass, and the device then refuses to open the one past the limit (too_many_vaults).
+  private async roomForVault(vault: string, owner: Pin) {
+    this.identityOrigin();
+    const seen = this.seenRecord();
+    const config = { device: this.deviceId(), invite: { vault, owner }, keys: {}, recovery: {}, witness_key: this.config.witness_key,
+      seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
+    this.failure = null;
+    let u: { code: string; vaults: number; limits: Limits };
+    try {
+      u = await this.recordLocked(() => this.b.wait('rollbackUsage', { Config: config, Acknowledge: [] }, this.transport(vault, seen)));
+    } catch (e) {
+      if (this.isWiped()) throw new DeviceWiped();
+      throw this.failure ?? e;
+    }
+    if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
+    if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
 
   close() { this.b.call('closeVault'); this.active = undefined; }
@@ -780,7 +828,7 @@ export class VaultSession {
       try {
         r = await this.recordLocked(async () => {
           const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [] }, this.transport(vault, seen));
-          if ((r.code === 'ok' || r.code === 'too_many_cancelled') && r.shown) await this.reportPin(seen);
+          if (SHOWN.has(r.code) && r.shown) await this.reportPin(seen);
           return r;
         });
       } catch (e) {
@@ -796,22 +844,27 @@ export class VaultSession {
         continue;
       }
       if (r.code !== 'ack_required') this.acked = null;
-      await this.settle(vault, r);
+      await this.settle(vault, r, seen.full);
       return;
     }
   }
 
-  // settle shows what the device answered: files only when it showed a head.
-  private async settle(vault: string, r: Outcome) {
+  // settle shows what the device answered: files only when it showed a head. A held vault (a
+  // cap, or a full record) shows them read-only with its warning, and every write is refused.
+  // full is the scope of a 409 seen_heads_full this check met.
+  private async settle(vault: string, r: Outcome, full = '') {
     this.assured = { notRecorded: false, held: false, reduced: false, warning: '' };
-    if ((r.code === 'ok' || r.code === 'too_many_cancelled') && r.shown) {
-      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code === 'too_many_cancelled', reduced: r.reduced === true, warning: r.code === 'too_many_cancelled' ? TOO_MANY : '' };
+    if (SHOWN.has(r.code) && r.shown) {
+      const warning = r.code === 'too_many_cancelled' ? TOO_MANY : r.code === 'account_too_many_cancelled' ? ACCOUNT_TOO_MANY : r.code === 'record_full' ? recordFull(full, true) : '';
+      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok', reduced: r.reduced === true, warning };
       const cp = this.checkpoints.get(r.shown.log);
       if (cp) await this.finishRestore(cp);
       return;
     }
     if (r.code === 'ack_required') throw new AckRequired(r.acknowledge, r.ack ?? '');
     if (r.code === 'rolled_back' || r.code === 'behind') throw new FeedRolledBack(ROLLED_BACK_MESSAGE, this.role() === 'manager');
+    if (r.code === 'record_full') throw new VaultRefused(recordFull(full, false));
+    if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
     void vault;
     throw new VaultRefused(REFUSALS[r.code] ?? REFUSED);
   }

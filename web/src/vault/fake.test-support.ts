@@ -13,6 +13,8 @@ export const seal = (name: string) => toBase64(xor(enc.encode(name)).reverse());
 const open = (sealed: string) => dec.decode(xor(fromBase64(sealed).reverse()));
 // sealedFor is the fake's sealed key under a passphrase: unlock opens only the matching pair.
 export const sealedFor = (passphrase: string) => toBase64(enc.encode('sealed-under:' + passphrase));
+// LIMITS are pkg/vaultclient Limits at the owner's option C caps.
+export const LIMITS = { max_vaults: 256, max_vault_evidence: 4096, max_evidence: 5632, max_cancelled: 4096, slot_buckets: [16, 64, 256], evidence_buckets: [64, 256, 1024, 4096, 5632] };
 const json = (v: unknown, status = 200, headers: Record<string, string> = {}) => new Response(v === null ? null : JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 
 type Member = { user: string; fingerprint: string; role: string };
@@ -125,6 +127,10 @@ export class FakeVault {
   cancels: string[] = [];
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
+  // recordedVaults is how many vaults the account's record holds, for rollbackUsage; usageCode
+  // overrides its answer (a record that can't be read).
+  recordedVaults = 0;
+  usageCode: string | null = null;
   // swapRestart is the restart the server keeps for one posted (a dishonest server's swap).
   swapRestart = <T,>(r: T): T => r;
 
@@ -135,6 +141,13 @@ export class FakeVault {
   private async device(action: string, input: Record<string, unknown>, t: Transport): Promise<unknown> {
     this.runs.push({ action, input });
     const v = (input.Config as { invite: { vault: string } }).invite.vault;
+    // As the adapter's rollbackUsage (vaulttest.Reference.Usage, which TestUsageBeforeCreatingAVault
+    // covers): the record's vaults against the limit, or usageCode when the record can't be read.
+    if (action === 'rollbackUsage') {
+      void t;
+      const code = this.usageCode ?? (this.recordedVaults >= LIMITS.max_vaults ? 'too_many_vaults' : 'ok');
+      return { code, vaults: this.recordedVaults, evidence: 0, limits: LIMITS };
+    }
     await t.membership('');
     const entries = (JSON.parse(await t.feed('')) as { entries: FeedEntry[] }).entries;
     this.call('treeReset', {});
@@ -149,7 +162,7 @@ export class FakeVault {
     }
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
-    if (scripted) { this.confirmed = scripted.code === 'ok' || scripted.code === 'too_many_cancelled' && !!scripted.shown; return scripted; }
+    if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
     const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
     const cancelled = JSON.parse(localStorage.getItem(cancelledKey) ?? '[]') as string[];
     if (entries.some(e => e.intent && cancelled.includes(e.intent))) return { code: 'cancelled_saved' };
@@ -196,6 +209,7 @@ export class FakeVault {
         return sealed;
       }
       case 'closeVault': this.active = undefined; return null;
+      case 'seenLimits': return LIMITS;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = this.pinned(action, input); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }

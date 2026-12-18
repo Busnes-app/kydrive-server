@@ -136,7 +136,7 @@ func (j jsTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 	}
 	err := j.call("putSeen", w, &out)
 	switch out.Answer {
-	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutNoAnswer:
+	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutNoAnswer:
 		return out.Answer, err
 	}
 	return vaulttest.PutNoAnswer, err
@@ -225,6 +225,10 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 		}{res, acknowledge}, nil
 	case "rollbackRestore":
 		return d.Restore(jsTransport{t})
+	case "rollbackUsage":
+		// The record against its caps, read live before the page creates a vault (Config.Invite
+		// names the new vault); it stores nothing.
+		return d.Usage(jsTransport{t})
 	}
 	return nil, errors.New("Invalid vault browser operation")
 }

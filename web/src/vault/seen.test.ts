@@ -120,6 +120,22 @@ describe('seen-heads record', () => {
     expect(JSON.parse(new TextDecoder().decode(third.init.body!))).not.toHaveProperty('record_key');
   });
 
+  it('answers full to 409 seen_heads_full, keeping its scope, and no answer to any other 409', async () => {
+    let body: unknown = { error: 'seen_heads_full', message: 'The record has reached its limit.' };
+    serve((_url, init) => init.method !== 'PUT' ? json(page(0, [1], false, 1)) : json(body, 409));
+    const r = record(), write = JSON.stringify({ log: 0, link: { link: link(2), sealed: 's2' } });
+    await r.heads('null');
+    expect(JSON.parse(await r.put(write))).toEqual({ answer: 'full' });
+    expect(r.full).toBe('account');
+    body = { error: 'seen_heads_full', scope: 'instance' };
+    expect(JSON.parse(await r.put(write))).toEqual({ answer: 'full' });
+    expect(r.full).toBe('instance');
+    // Nothing was appended, so the head the next append names is unchanged.
+    expect(sent.filter(s => s.init.method === 'PUT').map(s => s.init.headers['If-Match'])).toEqual(['h1', 'h1']);
+    body = { error: 'conflict' };
+    expect(JSON.parse(await r.put(write))).toEqual({ answer: '' });
+  });
+
   it('reports a pin under the device ID with its counter', async () => {
     serve(() => json({}));
     await record().reportPin('0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', 5, { log: 2, head: { log: 'seen-2', sequence: 9, hash: 'h9' } });

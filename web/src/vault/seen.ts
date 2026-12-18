@@ -39,6 +39,9 @@ export class SeenRecord {
   private receipts: Receipt[] = [];
   private tokenSHA256 = '';
   private sub = '';
+  // full is the scope of KyIdentity's last 409 seen_heads_full ('account', 'org' or 'instance';
+  // 'account' when it names none), or '' when no append was refused for space.
+  full = '';
 
   // witness is null without a seen-heads witness: the record is then read live on every open.
   constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null) {}
@@ -141,6 +144,16 @@ export class SeenRecord {
       Fields: [String(w.log), String(l.sequence), l.previous || '-', l.record] });
     const r = await this.send('PUT', API, { log_index: w.log, link: l, sealed: w.link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }) }, this.head);
     if (r?.status === 412) return JSON.stringify({ answer: 'precondition_failed' });
+    // 409 seen_heads_full: the account's retained bytes, live pins or device rows are used up, so
+    // nothing was appended and retrying will not help until space is freed. The device holds the
+    // vault (cmd/vault-browser jsTransport, vaulttest.PutFull).
+    if (r?.status === 409) {
+      const v: unknown = await r.json().catch(() => null);
+      if (record(v) && v.error === 'seen_heads_full') {
+        this.full = v.scope === 'org' || v.scope === 'instance' ? v.scope : 'account';
+        return JSON.stringify({ answer: 'full' });
+      }
+    }
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
     if (!record(v) || !record(v.receipt) || !record(v.head) || typeof v.head.hash !== 'string') return JSON.stringify({ answer: '' });
     this.head = v.head.hash;
