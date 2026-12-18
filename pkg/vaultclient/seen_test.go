@@ -876,13 +876,15 @@ func TestSeenDecodeRefusesVersion1(t *testing.T) {
 	if _, err := decodeSeen(encoded); err != nil {
 		t.Fatal(err)
 	}
+	// A version 2 entry cut short of its evidence section, version byte untouched: refused for
+	// the missing section, not the version.
+	short := slices.Clone(encoded[:len(encoded)-4-64*seenEvidenceBytes])
+	if _, err := decodeSeen(short); err == nil {
+		t.Fatal("an entry without the evidence section decoded")
+	}
 	encoded[4] = 1
 	if _, err := decodeSeen(encoded); err == nil {
 		t.Fatal("a version 1 entry decoded")
-	}
-	v1 := slices.Clone(encoded[:len(encoded)-4-64*seenEvidenceBytes])
-	if _, err := decodeSeen(v1); err == nil {
-		t.Fatal("an entry without the evidence section decoded")
 	}
 }
 
