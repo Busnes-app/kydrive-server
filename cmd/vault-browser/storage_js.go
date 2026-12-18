@@ -76,7 +76,9 @@ func (s browserStorage) Update(set map[string][]byte, remove []string) (err erro
 		s.ls.Call("setItem", k, string(v))
 	}
 	for _, k := range remove {
-		s.ls.Call("removeItem", k)
+		if _, kept := set[k]; !kept { // a key both set and removed is set, as in MemoryStorage
+			s.ls.Call("removeItem", k)
+		}
 	}
 	return nil
 }

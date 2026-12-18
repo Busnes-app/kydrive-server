@@ -35,6 +35,13 @@ func TestStorageSavesBeforeItRemoves(t *testing.T) {
 	if got := log(); slices.Index(got, "remove intent") != 2 || len(got) != 3 {
 		t.Fatalf("changes in this order: %q", got)
 	}
+	// A key both set and removed is set.
+	if err := s.Update(map[string][]byte{"pin": []byte("2")}, []string{"pin"}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, _ := s.Get("pin"); !ok || string(v) != "2" {
+		t.Fatalf("a key set and removed reads %q, %v", v, ok)
+	}
 }
 
 // A failed save puts every key back as it was, the intent included.
