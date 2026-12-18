@@ -117,6 +117,23 @@ Interface and behaviour changes, newest first.
   `MaxIntentBytes`), `WriteIntent.Encode` and the sentinel errors
   `ErrIntentDamaged`, `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`
   (same messages as before); `internal/vault` exports `SignCheckpoint`.
+- **Vault divergence self-check** (rollback protection spec §6.2): drive schema 56. A job every
+  10 minutes compares each vault's feed with the feed witness, using public data only (no member
+  keys). A witness head past KyDrive's or forked from it, a past epoch's checkpoint the witness
+  lost, or a witness that knows any epoch in the restart cap's window after KyDrive's counts as
+  divergent. E+1 is probed every sweep. The whole window (to E+64) is granted to up to 512 vaults
+  a sweep, fenced vaults first, oldest probe first, so every fenced vault's window is probed
+  within a bounded number of sweeps; a sweep that missed a fenced vault's window or had any check
+  error is `incomplete`. Each sweep has an 8-minute deadline and 5-second witness requests. Only the four
+  approved series are kept (divergent, restore marked, check errors, completion time), in
+  `drive_vault_selfcheck`, which the fleet monitor reads through the scrape role in
+  `docs/fleet-monitor/kydrive-vault-selfcheck.sql`; only a complete sweep moves the completion
+  time. The log carries the same four values with the sweep's duration, and count-free
+  `[VAULT] ALERT self-check:` lines. Without `KYDRIVE_VAULT_WITNESS_URL` each pass records
+  `not_checked` and alerts. New `KYDRIVE_VAULT_WITNESS_PINS` pins the witness TLS key for the
+  server's own witness reads, which now require TLS 1.3; **the hosted build with vault keys
+  refuses to start without it and an https witness URL, whatever `KY_ENV` says**. Pins need an
+  https witness URL in every build.
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
