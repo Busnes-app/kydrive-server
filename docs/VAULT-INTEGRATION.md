@@ -347,14 +347,14 @@ The largest entry (256 slots, 5632 items) is:
 
 | Quantity | Bytes |
 |---|---|
-| Sealed | 338,167 |
-| As base64, as KyIdentity stores it | 450,892 |
+| Sealed | 338,423 |
+| As base64, as KyIdentity stores it | 451,232 |
 | Receipt (the signature as base64) | 4,520 |
-| Counted against the quota (base64 + receipt, KyIdentity #473's measure) | 455,412 |
+| Counted against the quota (base64 + receipt, KyIdentity #473's measure) | 455,752 |
 
-Today KyIdentity's `stored_bytes` counts the 450,892 alone, so 455,412 is the upper bound. A
+Today KyIdentity's `stored_bytes` counts the 451,232 alone, so 455,752 is the upper bound. A
 full log is 512 entries, its rollover and the next log's first entry (514), and a device pinned
-in the older log keeps both logs retained: 2 × 514 × 455,412 = 468,163,536 bytes, 87% of the
+in the older log keeps both logs retained: 2 × 514 × 455,752 = 468,513,056 bytes, 87.3% of the
 536,870,912-byte (512 MiB) quota.
 The sealed-entry limit (2 MiB as base64) is unchanged. `TestSeenSizesAgainstKyIdentityLimits`
 fails if the model changes. The web client gets the caps from the WebAssembly (`seenLimits`).
@@ -368,6 +368,15 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
   list and download, every open still checks the feed and a fresh record, and writes are refused.
   The intent, the list and the evidence are kept. The recovery is a reseed: a manager moves the
   files to a new workspace, which starts with no items of its own.
+- **The hold.** A cancellation the record cannot take (either cap, or this device's full list)
+  is never replaced by the head alone, since another device, with neither the intent nor the
+  evidence, would then accept the cancelled write if it landed later. The device records the
+  workspace's hold instead: one byte in its slot (`SeenSlot.Held`), so it never meets a cap.
+  From then on every device of the account shows the workspace only at the held head, read-only
+  (`vault_held` on a device without a cap of its own), and refuses any other feed
+  (`past_hold`), the cancelled write's included. The floor rule keeps the hold and its feed head
+  in every later entry. Only the reseed or the record reset (K1 to K4, below) ends it: the
+  reseeded workspace's slot starts unheld, and the old workspace stays held.
 - **5,632 items in the account.** The workspace whose cancellation is past it is read-only the
   same way (`account_too_many_cancelled`), but a reseed does not help: the old workspace's items
   stay in every entry, so the new workspace's first cancellation is refused too (vaulttest

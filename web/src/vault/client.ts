@@ -113,6 +113,11 @@ export const TOO_MANY = 'This workspace has too many cancelled changes, so it is
 // lifetime, §4.4 caps). Held as TOO_MANY, but moving the files to a new workspace does not help:
 // the new one's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
 export const ACCOUNT_TOO_MANY = 'This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won\'t help. Keep this browser\'s data and tell your administrator.';
+// VAULT_HELD: the account's record holds this vault (a device's cancellation met a cap, §4.4), so
+// every device shows its files only at the held point, read-only. PAST_HOLD: the files changed
+// after that point, so nothing is shown. A reseed or the record reset ends the hold.
+export const VAULT_HELD = 'This workspace is read-only on all your devices, because one of them could not record a cancelled change. To keep working, a manager must move its files to a new workspace.';
+const PAST_HOLD = 'This workspace is read-only on all your devices because one of them could not record a cancelled change, and its files have changed since then, so they are not shown. To keep working, a manager must move its files to a new workspace. Tell your administrator.';
 // tooManyVaults: the account's record holds its limit of vaults (MaxSeenVaults, from the
 // WebAssembly), so another can't be recorded: none is created, and one past it never opens.
 export const tooManyVaults = (max: number) => `This account has reached its limit of ${max} encrypted workspaces.`;
@@ -134,7 +139,7 @@ export const CANCELLED_DAMAGED = 'This device\'s record of cancelled changes for
 export const NO_RECORD_CONFIG = 'Encrypted workspaces can\'t open on this server: single sign-on is not configured (identity_origin is missing from /api/vault/config), so workspaces can\'t be checked against your other devices. Tell your administrator to set up single sign-on (KY_KYSIGNON_ISSUER).';
 
 // SHOWN are the outcomes that show the head they name: 'ok', and the held ones, read-only.
-const SHOWN = new Set(['ok', 'too_many_cancelled', 'account_too_many_cancelled', 'record_full']);
+const SHOWN = new Set(['ok', 'too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held']);
 // Limits are the record's caps and buckets (pkg/vaultclient SeenLimits).
 export type Limits = { max_vaults: number; max_vault_evidence: number; max_evidence: number; max_cancelled: number; slot_buckets: number[]; evidence_buckets: number[] };
 
@@ -143,6 +148,7 @@ const UNRECORDED = 'Can\'t record this workspace for your other devices right no
 const REFUSALS: Record<string, string> = {
   forked: 'This workspace\'s files differ from what this device or your other devices saw. The server may have been changed. Do not add files; tell your administrator.',
   cancelled_saved: 'A change this device cancelled was saved anyway. Tell your administrator.',
+  past_hold: PAST_HOLD,
   cancelled_damaged: CANCELLED_DAMAGED,
   intent_damaged: 'A change this device stored for this workspace is damaged. The workspace stays closed; tell your administrator.',
   seen_refused: 'Can\'t check this workspace against your other devices. Tell your administrator.',
@@ -865,7 +871,7 @@ export class VaultSession {
   private async settle(vault: string, r: Outcome, full = '', signIn = false) {
     this.assured = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
     if (SHOWN.has(r.code) && r.shown) {
-      const warning = r.code === 'too_many_cancelled' ? TOO_MANY : r.code === 'account_too_many_cancelled' ? ACCOUNT_TOO_MANY : r.code === 'record_full' ? recordFull(full, true) : '';
+      const warning = r.code === 'too_many_cancelled' ? TOO_MANY : r.code === 'account_too_many_cancelled' ? ACCOUNT_TOO_MANY : r.code === 'record_full' ? recordFull(full, true) : r.code === 'vault_held' ? VAULT_HELD : '';
       this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok' || signIn, reduced: r.reduced === true, warning, signIn };
       const cp = this.checkpoints.get(r.shown.log);
       if (cp) await this.finishRestore(cp);

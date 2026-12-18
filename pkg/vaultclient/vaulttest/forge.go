@@ -22,7 +22,7 @@ import (
 const (
 	forgeUserBytes      = 128
 	forgeRecipientBytes = 2048
-	forgeSlotBytes      = 16 + 2*(32+8+32) + 8 + 32
+	forgeSlotBytes      = 16 + 2*(32+8+32) + 8 + 32 + 1
 	forgeEvidenceBytes  = 16 + 1 + 32
 	seenDomain          = "kydrive-seen-heads-v1"
 )
@@ -99,6 +99,11 @@ func forgeEncode(e vaultclient.SeenEntry) ([]byte, error) {
 		forgeHead(&w, s.Feed)
 		forgeU64(&w, s.Epoch)
 		w.Write(forgeDigest(s.Via))
+		if s.Held {
+			w.WriteByte(1)
+		} else {
+			w.WriteByte(0)
+		}
 	}
 	w.Write(make([]byte, (bucket-len(e.Slots))*forgeSlotBytes))
 	w.Write(binary.BigEndian.AppendUint16(nil, uint16(evidence)))
