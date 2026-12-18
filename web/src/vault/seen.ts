@@ -23,7 +23,9 @@ type ServedHead = { log_index: number; log: string; sequence: number; hash: stri
 type RecordKey = { fingerprint: string; generation: number; new_log_required: boolean };
 type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: ServedHead | null; record_key: RecordKey; reserve?: unknown };
 // Gone is KyIdentity's 410 seen_heads_gap or 404 log_not_found (KyIdentity #473 S1): the account's
-// head and record key, and no entries. A 404 for an account with no record has no head.
+// head and record key, and no entries. Without them (a KyIdentity before S1) it is a gap no device
+// can route: the answer has no reserve, so the device opens nothing. An account with no record
+// answers 200 with a null head, not 404.
 type Gone = { gone: true; head: ServedHead | null; record_key: RecordKey | null };
 type Receipt = { log: string; link: Link; signature: string };
 type SeenLinkJSON = { link: Link; sealed: string };
@@ -141,7 +143,8 @@ export class SeenRecord {
     if (!pin && named && named.log_index !== index) { index = named.log_index; first = await this.page(index, 1, floor); }
     if (first === null) return unavailable;
     if ('gone' in first) {
-      // A 404 with no head is an account with no record yet.
+      // No head: a KyIdentity before S1. No page was read, so the answer reports no reserve and
+      // the device refuses (errReserveMissing); KyIdentity answers an empty record with 200.
       if (!first.head || !first.record_key) return answer({ logs: [] });
       return answer({ logs: [], gone: true, head: first.head, record_key: first.record_key });
     }
