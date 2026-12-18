@@ -81,6 +81,12 @@ func (d *webDevice) Snapshot() (state vaulttest.State, err error) {
 }
 func (d *webDevice) NewIntentID(now time.Time) (string, error) { return vaultclient.NewIntentID(now) }
 
+// Recheck is the page's re-check (web/src/vault/client.ts VaultSession.recheck): it removes the
+// record pin from this browser's storage, as the reference does.
+func (d *webDevice) Recheck() error {
+	return d.use(func() error { return d.storage().Recheck() })
+}
+
 // served is t as the page's transport object: each method takes a JSON string and returns a
 // promise of one.
 func served(t vaulttest.Transport) (js.Value, func()) {
@@ -125,12 +131,14 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 		return map[string]any{"state": answer}, err
 	})
 	method("seenHeads", func(arg json.RawMessage) (any, error) {
-		var pin *vaultclient.SeenPin
-		if err := json.Unmarshal(arg, &pin); err != nil {
+		var in struct {
+			Pin   *vaultclient.SeenPin `json:"pin"`
+			Floor int64                `json:"floor"`
+		}
+		if err := json.Unmarshal(arg, &in); err != nil {
 			return nil, err
 		}
-		logs, available, err := t.SeenHeads(pin)
-		return map[string]any{"available": available, "logs": logs}, err
+		return t.SeenHeads(in.Pin, in.Floor)
 	})
 	method("seenCheckpoint", func(arg json.RawMessage) (any, error) {
 		var log string
@@ -142,11 +150,14 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 		return map[string]any{"available": available, "checkpoint": cp}, err
 	})
 	method("putSeen", func(arg json.RawMessage) (any, error) {
-		var w vaultclient.SeenWrite
+		var w struct {
+			vaultclient.SeenWrite
+			Generation int64 `json:"generation"`
+		}
 		if err := json.Unmarshal(arg, &w); err != nil {
 			return nil, err
 		}
-		answer, err := t.PutSeen(w)
+		answer, err := t.PutSeen(w.SeenWrite, w.Generation)
 		return map[string]any{"answer": answer}, err
 	})
 	method("notice", func(json.RawMessage) (any, error) {

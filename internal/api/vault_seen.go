@@ -44,10 +44,13 @@ var (
 		Timeout:       30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errWitnessRedirect },
 	}
-	seenQuery      = regexp.MustCompile(`^log=(0|[1-9][0-9]{0,9})&after=(0|[1-9][0-9]{0,19})$`)
-	seenPinDevice  = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	seenHeaders    = []string{"KyIdentity-Device-Key", "KyIdentity-Date", "KyIdentity-Nonce", "KyIdentity-Signature"}
-	errSeenNoToken = errors.New("no identity token for this sign-in")
+	seenQuery     = regexp.MustCompile(`^log=(0|[1-9][0-9]{0,9})&after=(0|[1-9][0-9]{0,19})$`)
+	seenPinDevice = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	seenHeaders   = []string{"KyIdentity-Device-Key", "KyIdentity-Date", "KyIdentity-Nonce", "KyIdentity-Signature"}
+	// seenFloorHeader carries the device's generation floor on a read, at most 18 digits.
+	seenFloorHeader = "KyDrive-Seen-Generation-Floor"
+	seenFloor       = regexp.MustCompile(`^(0|[1-9][0-9]{0,17})$`)
+	errSeenNoToken  = errors.New("no identity token for this sign-in")
 )
 
 // seenHeadsOrigin is KyIdentity's origin when the web vault and KySignOn are both deployed, else "".
@@ -226,6 +229,13 @@ func (s *Server) relaySeen(w http.ResponseWriter, r *http.Request, user string) 
 		if len(v) == 1 {
 			header.Set(name, v[0])
 		}
+	}
+	// KyDrive-Seen-Generation-Floor is the device's generation floor on a read (KyIdentity #473
+	// §7.2, K3): detection only, so a malformed or misplaced one is refused, not passed on.
+	if g := r.Header.Values(seenFloorHeader); len(g) > 1 || len(g) == 1 && (r.Method != http.MethodGet || !seenFloor.MatchString(g[0])) {
+		ok = false
+	} else if len(g) == 1 {
+		header.Set(seenFloorHeader, g[0])
 	}
 	if m := r.Header.Values("If-Match"); len(m) > 1 || len(m) == 1 && (r.Method != http.MethodPut || r.PathValue("device") != "") {
 		ok = false

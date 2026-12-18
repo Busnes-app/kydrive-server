@@ -22,7 +22,40 @@ const (
 	// PutFull is 409 seen_heads_full: KyIdentity's quota, live pins or device rows are used up.
 	// Nothing was appended; retrying will not help until space is freed.
 	PutFull = "full"
+	// PutRefused is 403 record_key_refused: the record key's signature did not verify, here
+	// because it named another generation than KyIdentity serves. Nothing was appended.
+	PutRefused = "refused"
 )
+
+// SeenHead is the account's newest entry as KyIdentity serves it.
+type SeenHead struct {
+	LogIndex int64  `json:"log_index"`
+	Log      string `json:"log"`
+	Sequence int64  `json:"sequence"`
+	Hash     string `json:"hash"`
+}
+
+// SeenKey is KyIdentity's record_key: the pinned key's fingerprint ("" with none), the generation
+// every signed write names, and whether the next append must start a new log (after a reset or
+// a discard).
+type SeenKey struct {
+	Fingerprint    string `json:"fingerprint"`
+	Generation     int64  `json:"generation"`
+	NewLogRequired bool   `json:"new_log_required"`
+}
+
+// SeenAnswer is KyIdentity's answer to one read (Transport.SeenHeads).
+type SeenAnswer struct {
+	// Available is false when KyIdentity did not answer.
+	Available bool                       `json:"available"`
+	Logs      []vaultclient.SeenLogLinks `json:"logs"`
+	// Gone: the log the read starts at, the pin's or the head's, answered 410 seen_heads_gap or
+	// 404 log_not_found. KyIdentity's S1 body still carries Head and Key.
+	Gone bool `json:"gone,omitempty"`
+	// Head is the account's head (nil for an empty record) and Key its record key.
+	Head *SeenHead `json:"head,omitempty"`
+	Key  SeenKey   `json:"record_key"`
+}
 
 // Transport is the client's request layer.
 type Transport interface {
@@ -35,15 +68,17 @@ type Transport interface {
 	// Cancel asks KyDrive to cancel an intent; ok is false when no answer came.
 	Cancel(intentID string) (answer string, ok bool, err error)
 	// SeenHeads is KyIdentity's GET, all pages: from the pin's entry in the pin's log, or from
-	// the start of the newest log, through the head. available is false when KyIdentity does
-	// not answer; an answer with no logs is an account without a record.
-	SeenHeads(pin *vaultclient.SeenPin) (logs []vaultclient.SeenLogLinks, available bool, err error)
+	// the start of the newest log (after its anchor, sequence 1), through the head. Every read
+	// sends floor, the device's generation floor, as KyDrive-Seen-Generation-Floor (detection
+	// only). An available answer with no logs and no head is an account without a record.
+	SeenHeads(pin *vaultclient.SeenPin, floor int64) (SeenAnswer, error)
 	// SeenCheckpoint is the seen-heads witness's fresh checkpoint of a log: known is false when
 	// it has no such log, available false when it does not answer.
 	SeenCheckpoint(log string) (cp vault.Checkpoint, known, available bool, err error)
-	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous):
-	// PutAccepted, PutPreconditionFailed, PutFull or PutNoAnswer. KyIdentity forwards the receipt.
-	PutSeen(w vaultclient.SeenWrite) (answer string, err error)
+	// PutSeen appends one entry with If-Match on the link before it (w.Link.Previous), its
+	// anchor first when it starts a log, signed by the record key at generation: PutAccepted,
+	// PutPreconditionFailed, PutFull, PutRefused or PutNoAnswer. KyIdentity forwards the receipt.
+	PutSeen(w vaultclient.SeenWrite, generation int64) (answer string, err error)
 	// Notice is the restore notice KyDrive serves, or nil.
 	Notice() (*vault.RestoreNotice, error)
 }
@@ -54,10 +89,14 @@ type ServedTransport struct {
 	Served Served
 	// Cancels lists the intent IDs a device asked to cancel.
 	Cancels []string
-	// Appended counts the device's entries KyIdentity appended.
+	// Appended counts the device's entries KyIdentity appended (anchors are not entries).
 	Appended int
+	// Floors are the generation floors the device's reads sent, in order.
+	Floors []int64
 
 	logs       []vaultclient.SeenLogLinks
+	compacted  []vaultclient.SeenPin
+	newLog     bool
 	ids        []string
 	witness    map[string]vault.Head
 	key        *hybridsig.PrivateKey
@@ -75,6 +114,12 @@ func NewServedTransport(s Served) (*ServedTransport, error) {
 			t.logs = append(t.logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
 		}
 		t.ids = slices.Clone(seen.LogIDs)
+		t.compacted, t.newLog = slices.Clone(seen.Compacted), seen.NewLogRequired
+		for i, c := range t.compacted {
+			if i > 0 && c.Log != t.compacted[i-1].Log+1 || len(t.logs) > 0 && i == len(t.compacted)-1 && t.logs[0].Index <= c.Log {
+				return nil, errors.New("vaulttest: compacted logs come in order, before the served ones")
+			}
+		}
 		t.witness = map[string]vault.Head{}
 		for _, h := range seen.Witness {
 			t.witness[h.Log] = h
@@ -97,6 +142,7 @@ func (s *ServedTransport) continueFrom(prev *ServedTransport) error {
 		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: l.Index, Links: slices.Clone(l.Links)})
 	}
 	s.ids = slices.Clone(prev.ids)
+	s.compacted, s.newLog = slices.Clone(prev.compacted), prev.newLog
 	maps.Copy(s.witness, prev.witness)
 	return nil
 }
@@ -120,18 +166,42 @@ func (s *ServedTransport) Cancel(id string) (string, bool, error) {
 
 func (s *ServedTransport) Notice() (*vault.RestoreNotice, error) { return s.Served.Notice, nil }
 
-func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, error) {
+// head is the account's head: the newest served log's last entry (its anchor when it holds no
+// entry yet), or the newest compacted log's.
+func (s *ServedTransport) head() *SeenHead {
+	if n := len(s.logs); n > 0 {
+		if len(s.logs[n-1].Links) == 0 {
+			return &SeenHead{LogIndex: s.logs[n-1].Index, Log: s.ids[n-1], Sequence: 1, Hash: s.ids[n-1]}
+		}
+		h := s.logs[n-1].Links[len(s.logs[n-1].Links)-1].Link
+		return &SeenHead{LogIndex: s.logs[n-1].Index, Log: s.ids[n-1], Sequence: h.Sequence, Hash: h.Hash()}
+	}
+	if n := len(s.compacted); n > 0 {
+		c := s.compacted[n-1]
+		return &SeenHead{LogIndex: c.Log, Log: c.Head.Log, Sequence: c.Head.Sequence, Hash: c.Head.Hash}
+	}
+	return nil
+}
+
+func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin, floor int64) (SeenAnswer, error) {
 	if s.Served.Seen == nil {
-		return nil, false, nil
+		return SeenAnswer{}, nil
 	}
-	if len(s.logs) == 0 {
-		return nil, true, nil
+	s.Floors = append(s.Floors, floor)
+	out := SeenAnswer{Available: true, Head: s.head(),
+		Key: SeenKey{Fingerprint: s.Served.Seen.Fingerprint, Generation: s.Served.Seen.Generation, NewLogRequired: s.newLog}}
+	if out.Head == nil {
+		return out, nil
 	}
-	from, after := s.logs[len(s.logs)-1].Index, int64(1)
+	from, after := out.Head.LogIndex, int64(1)
 	if pin != nil {
 		from, after = pin.Log, pin.Head.Sequence-1
 	}
-	var out []vaultclient.SeenLogLinks
+	// S1: a compacted or missing log answers 410 or 404 with the head and the key.
+	if !slices.ContainsFunc(s.logs, func(l vaultclient.SeenLogLinks) bool { return l.Index == from }) {
+		out.Gone = true
+		return out, nil
+	}
 	for _, l := range s.logs {
 		if l.Index < from {
 			continue
@@ -142,9 +212,9 @@ func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.See
 				links = append(links, link)
 			}
 		}
-		out = append(out, vaultclient.SeenLogLinks{Index: l.Index, Links: links})
+		out.Logs = append(out.Logs, vaultclient.SeenLogLinks{Index: l.Index, Links: links})
 	}
-	return out, true, nil
+	return out, nil
 }
 
 func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
@@ -159,15 +229,31 @@ func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bo
 	return cp, true, true, err
 }
 
-// apply appends w at its log's exact head, or starts the next log; false is a 412.
-func (s *ServedTransport) apply(w vaultclient.SeenWrite) bool {
+// apply appends w at its log's exact head, or starts the next log after the head (log 0 on an
+// empty record) with its anchor as sequence 1, as KyIdentity does; false is a 412. With
+// anchorOnly the anchor alone is appended.
+func (s *ServedTransport) apply(w vaultclient.SeenWrite, anchorOnly bool) bool {
 	l := w.Link.Link
 	n := len(s.logs)
+	head := s.head()
 	switch {
-	case (n == 0 && w.Log == 0 || n > 0 && w.Log == s.logs[n-1].Index+1) && l.Sequence == 2:
+	case head == nil && w.Log == 0 || head != nil && w.Log == head.LogIndex+1:
+		a := w.Anchor
+		if l.Sequence != 2 || a == nil || a.Link.Sequence != 1 || a.Link.Previous != "" || a.Link.Record != vault.Digest(a.Sealed) || l.Previous != a.Link.Hash() {
+			return false
+		}
 		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: w.Log})
 		s.ids = append(s.ids, l.Previous)
-	case n > 0 && w.Log == s.logs[n-1].Index:
+		s.newLog = false
+		if anchorOnly {
+			return true
+		}
+	case n > 0 && w.Log == s.logs[n-1].Index && len(s.logs[n-1].Links) == 0:
+		// The log holds its anchor alone: the first entry follows it.
+		if l.Sequence != 2 || l.Previous != s.ids[n-1] {
+			return false
+		}
+	case n > 0 && w.Log == s.logs[n-1].Index && !s.newLog:
 		last := s.logs[n-1].Links[len(s.logs[n-1].Links)-1].Link
 		if l.Previous != last.Hash() || l.Sequence != last.Sequence+1 {
 			return false
@@ -184,10 +270,13 @@ func (s *ServedTransport) apply(w vaultclient.SeenWrite) bool {
 	return true
 }
 
-func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
+func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64) (string, error) {
 	seen := s.Served.Seen
 	if seen == nil {
 		return PutNoAnswer, nil
+	}
+	if generation != seen.Generation {
+		return PutRefused, nil
 	}
 	outcome := PutOK
 	if s.put < len(seen.Put) {
@@ -200,7 +289,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 	case PutQuotaFull:
 		return PutFull, nil
 	case PutConflict:
-		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra]) {
+		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra], false) {
 			return "", errors.New("vaulttest: the scenario's concurrent entry does not chain")
 		}
 		s.extra++
@@ -208,8 +297,11 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite) (string, error) {
 	if s.overQuota(w) {
 		return PutFull, nil
 	}
-	if !s.apply(w) {
+	if !s.apply(w, outcome == PutAnchorOnly) {
 		return PutPreconditionFailed, nil
+	}
+	if outcome == PutAnchorOnly {
+		return PutNoAnswer, nil
 	}
 	s.Appended++
 	if outcome == PutLost {
@@ -258,6 +350,9 @@ func (s *ServedTransport) Recorded(cfg Config) (*vault.Head, error) {
 	}
 	last := s.logs[len(s.logs)-1]
 	logID := s.ids[len(s.ids)-1]
+	if len(last.Links) == 0 {
+		return nil, nil // the anchor alone holds nothing
+	}
 	head := last.Links[len(last.Links)-1]
 	headAt := vault.Head{Log: logID, Sequence: head.Link.Sequence, Hash: head.Link.Hash()}
 	cp, err := vault.SignCheckpoint(s.key, headAt, time.Now(), 0)

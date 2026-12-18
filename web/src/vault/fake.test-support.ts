@@ -143,6 +143,9 @@ export class FakeVault {
     const v = (input.Config as { invite: { vault: string } }).invite.vault;
     // As the adapter's rollbackUsage (vaulttest.Reference.Usage, which TestUsageBeforeCreatingAVault
     // covers): the record's vaults against the limit, or usageCode when the record can't be read.
+    // As the adapter's rollbackRecheck (vaulttest.Reference.Recheck, which the conformance suite
+    // covers): only the record pin goes.
+    if (action === 'rollbackRecheck') { localStorage.removeItem(`kydrive-vault-seen:${this.user}`); return {}; }
     if (action === 'rollbackUsage') {
       void t;
       const code = this.usageCode ?? (this.recordedVaults >= LIMITS.max_vaults ? 'too_many_vaults' : 'ok');

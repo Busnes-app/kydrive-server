@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, PinChanged, VaultChanged, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, PinChanged, SeenRefused, VaultChanged, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
 import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
@@ -80,6 +80,9 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [message, setMessage] = useState('');
   const [pin, setPin] = useState<PinChanged | null>(null);
   const [rolled, setRolled] = useState<FeedRolledBack | null>(null);
+  // refused: the account's record refused this device in an existing workspace; the user may
+  // re-check the device (KyIdentity #473 §7.5).
+  const [refused, setRefused] = useState<SeenRefused | null>(null);
   // offer: the notice-bound restart a manager may accept ('none': no restore was announced);
   // discard: the discard restart awaiting the typed workspace name; ack: a restart this device
   // must acknowledge before it opens.
@@ -133,13 +136,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     if (e instanceof PinChanged) { setPin(e); return; }
     if (e instanceof FeedRolledBack) { setRolled(e); return; }
     if (e instanceof AckRequired) { setAck(e); return; }
+    if (e instanceof SeenRefused && shown.current.vault) { setRefused(e); return; }
     // Every confirmed hosted wipe lands here: VaultSession already forgot the key and the open vault,
     // so the view drops everything it showed or was doing (files, folder path, uploads, dialogs).
     if (e instanceof DeviceWiped) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
       setNewFolder(null); setEdit(null); setSharing(null); setPin(null);
-      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setNotice('');
+      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setNotice('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
       return;
@@ -183,7 +187,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setNotice(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setNotice(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -249,6 +253,15 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     if (o.notice && await confirm({ title: 'Accept the restored copy?', confirm: 'Accept the restored copy', danger: true, body: <>
       <p>Your administrator announced this restore from a backup. Everyone will see this copy, and {range(o)} are lost for everyone.</p>
       <p>The backup was checked at {new Date(o.notice.checkpoint.issued_ms).toLocaleString()}. Restore ID: <code>{o.notice.restore_id}</code></p></> })) void accept(o);
+  };
+  // recheck drops this device's record pin only, after the user confirms, and opens again: it keeps
+  // what this device saw of each workspace, so older files are still refused.
+  const recheck = async () => {
+    const vault = shown.current.vault;
+    if (!session || !vault || !await confirm({ title: 'Re-check this device?', confirm: 'Re-check this device', body: <>
+      <p>Do this only if your administrator told you they restored or reset your device record. This device then checks the record again from its current start.</p>
+      <p>It keeps what it saw of each workspace, so files older than that are still refused. Workspaces it never opened may ask you to confirm before they open.</p></> })) return;
+    void run(async () => { await serial(() => session.recheck(vault)); setRefused(null); await open(session); });
   };
   // Discard newer changes… is in the manager's menu, never on the refusal screen (§5.2).
   const startDiscard = () => session && run(async () => setDiscard({ offer: await serial(() => session.discardOffer()), typed: '' }));
@@ -400,6 +413,12 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <p>Your administrator announced a restore from a backup. If you accept the restored copy, {range(offer)} are lost for everyone.</p>
         <div className="button-row"><button className="btn-danger" disabled={busy} onClick={() => void acceptRestored(offer)}>Accept the restored copy</button></div>
       </>}
+    </section>
+    : refused ? <section className="panel" role="alert" aria-labelledby="vault-refused-heading">
+      <h2 id="vault-refused-heading">Can't check this workspace</h2>
+      <p className="alert alert-error">{refused.message}</p>
+      <p>If your administrator restored or reset your device record, re-check this device. If it is still refused after that, don't re-check again; tell your administrator.</p>
+      <div className="button-row"><button disabled={busy} onClick={() => void recheck()}>Re-check this device</button></div>
     </section>
     : phase === 'reduced' ? <section className="panel" role="alert" aria-labelledby="vault-reduced-heading">
       <h2 id="vault-reduced-heading">Nothing earlier to compare with</h2>

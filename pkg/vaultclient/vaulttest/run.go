@@ -97,6 +97,8 @@ func Do(d Device, step Step, tr Transport) (Result, error) {
 	case ActionIntentID:
 		id, err := d.NewIntentID(time.UnixMilli(step.NowMS))
 		return Result{Code: OK, IntentID: id}, err
+	case ActionRecheck:
+		return Result{Code: OK}, d.Recheck()
 	}
 	return Result{}, fmt.Errorf("unknown action %q", step.Action)
 }
@@ -152,6 +154,12 @@ func Check(sc Scenario, step Step, got Result, tr *ServedTransport, before, afte
 	}
 	if tr.Appended != want.Appends {
 		return fmt.Errorf("appended %d record entries, want %d", tr.Appended, want.Appends)
+	}
+	// KyIdentity #473 §7.2: every read sends the generation floor the device held.
+	for _, f := range tr.Floors {
+		if f != before.SeenGeneration {
+			return fmt.Errorf("a read sent generation floor %d, want %d", f, before.SeenGeneration)
+		}
 	}
 	wantState, headPin := before, false
 	if want.Stored != nil {
@@ -231,6 +239,9 @@ func (s *ServedTransport) HeadPin() *vaultclient.SeenPin {
 		return nil
 	}
 	last := s.logs[len(s.logs)-1]
+	if len(last.Links) == 0 {
+		return nil
+	}
 	l := last.Links[len(last.Links)-1].Link
 	return &vaultclient.SeenPin{Log: last.Index, Head: vault.Head{Log: s.ids[len(s.ids)-1], Sequence: l.Sequence, Hash: l.Hash()}}
 }

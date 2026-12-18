@@ -45,6 +45,9 @@ type Device interface {
 	Restore(t Transport) (Result, error)
 	// NewIntentID makes an intent ID at now (ActionIntentID).
 	NewIntentID(now time.Time) (string, error)
+	// Recheck is the user's re-check after a refusal (ActionRecheck): it drops the record pin
+	// only.
+	Recheck() error
 }
 
 // Storage is a client's durable key-value store. Update applies its writes and deletions
@@ -99,8 +102,8 @@ func (m *MemoryStorage) Update(set map[string][]byte, remove []string) error {
 
 // Reference is the pkg/vaultclient client over a Storage, with the browser's key names:
 // kydrive-vault-head, -feed, -cancelled and -intent (spec §4.4); the cancelled count, the
-// record pin and acknowledgements under kydrive-vault-cancelled-recorded, kydrive-vault-seen
-// and kydrive-vault-ack.
+// record pin, the generation floor and acknowledgements under kydrive-vault-cancelled-recorded,
+// kydrive-vault-seen, kydrive-vault-seen-generation and kydrive-vault-ack.
 type Reference struct {
 	cfg     Config
 	storage Storage
@@ -108,6 +111,9 @@ type Reference struct {
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
 	skipFullHold                                                                bool
+	// KyIdentity #473 §7.5 (K2 to K4).
+	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
+	skipAnchorOnly                                                                                         bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -127,6 +133,8 @@ func (r *Reference) key(kind string) string {
 
 func (r *Reference) seenKey() string { return "kydrive-vault-seen:" + r.cfg.User }
 
+func (r *Reference) generationKey() string { return "kydrive-vault-seen-generation:" + r.cfg.User }
+
 func (r *Reference) intentPrefix() string { return r.key("intent") + ":" }
 
 func (r *Reference) ackPrefix() string { return r.key("ack") + ":" }
@@ -140,7 +148,7 @@ func (r *Reference) Seed(s State) error {
 		}
 		remove = append(remove, old...)
 	}
-	remove = append(remove, r.key("head"), r.key("feed"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey())
+	remove = append(remove, r.key("head"), r.key("feed"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey(), r.generationKey())
 	set := map[string][]byte{r.key("cancelled-recorded"): []byte(strconv.Itoa(s.CancelledRecorded))}
 	put := func(k string, v any) {
 		data, _ := json.Marshal(v)
@@ -154,6 +162,9 @@ func (r *Reference) Seed(s State) error {
 	}
 	if s.SeenPin != nil {
 		put(r.seenKey(), s.SeenPin)
+	}
+	if s.SeenGeneration != 0 {
+		put(r.generationKey(), s.SeenGeneration)
 	}
 	if s.Cancelled != nil {
 		set[r.key("cancelled")] = []byte(*s.Cancelled)
@@ -190,6 +201,11 @@ func (r *Reference) Snapshot() (State, error) {
 	}
 	if s.SeenPin, err = getJSON[vaultclient.SeenPin](r.storage, r.seenKey()); err != nil {
 		return State{}, err
+	}
+	if g, err := getJSON[int64](r.storage, r.generationKey()); err != nil || g != nil && *g < 0 {
+		return State{}, errors.Join(err, errors.New("the stored generation floor is damaged"))
+	} else if g != nil {
+		s.SeenGeneration = *g
 	}
 	if data, ok, err := r.storage.Get(r.key("cancelled")); err != nil {
 		return State{}, err
@@ -289,6 +305,11 @@ type opened struct {
 	tree      *vaultclient.Tree
 	record    *vaultclient.SeenRecord // nil: no record yet, or none available
 	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
+	// generation is the record-key generation the latest read served: this open signs with it.
+	generation int64
+	// start is set when KyIdentity reset or discarded the record: the log this device starts,
+	// without continuity, to publish (KyIdentity #473 §7.5 step 6).
+	start     *int64
 	cancelled vaultclient.Cancelled
 	intents   []vaultclient.WriteIntent
 	// acknowledge says whether the user chose to open past a covering restart (§5.2); acks are
@@ -337,7 +358,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if o.identity, err = r.cfg.Identity.Identity(); err != nil {
 		return nil, nil, err
 	}
-	if o.record, o.available, err = r.readRecord(t, st.SeenPin); err != nil {
+	if err = r.readInto(o, t, st.SeenPin); err != nil {
 		if Code(err) == Refused {
 			return nil, nil, err
 		}
@@ -369,56 +390,104 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	return o, nil, nil
 }
 
+// seenRead is one verified read of the record.
+type seenRead struct {
+	record    *vaultclient.SeenRecord
+	available bool
+	// generation is the served record-key generation; start is set when the record was reset or
+	// discarded and this device starts that log (KyIdentity #473 §7.5 step 6).
+	generation int64
+	start      *int64
+}
+
+// readInto reads the record from pin into o.
+func (r *Reference) readInto(o *opened, t Transport, pin *vaultclient.SeenPin) error {
+	read, err := r.readRecord(t, pin, o.state.SeenGeneration)
+	o.record, o.available, o.generation, o.start = read.record, read.available, read.generation, read.start
+	return err
+}
+
 // readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
-// KyIdentity on every call. With a seen-heads witness it reads again twice while the witness is
-// ahead; in the launch configuration the record pin is the only check on KyIdentity. available
-// is false when KyIdentity or the witness does not answer; a nil record that is available is an
-// account with no record yet.
-func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultclient.SeenRecord, bool, error) {
+// KyIdentity on every call, under KyIdentity #473 §7.5: a served generation below the device's
+// floor is refused; a pinned device refuses a 410 or 404; a device with no pin starts the next
+// log only when the 410 or 404 names a new log required under a key it holds. With a seen-heads
+// witness it reads again twice while the witness is ahead; in the launch configuration the record
+// pin is the only check on KyIdentity. available is false when KyIdentity or the witness does not
+// answer; a nil record that is available is an account with no record yet.
+func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int64) (seenRead, error) {
 	id, err := r.cfg.Identity.Identity()
 	if err != nil {
-		return nil, false, err
+		return seenRead{}, err
 	}
 	var witness *hybridsig.PublicKey
 	if !r.launch() {
 		if witness, err = vault.ParsePublicKey(r.cfg.SeenWitnessKey); err != nil {
-			return nil, false, err
+			return seenRead{}, err
 		}
 	}
 	fp := id.PublicKey().Fingerprint()
 	if r.skipRecord {
-		return nil, true, nil
+		return seenRead{available: true}, nil
+	}
+	sent := floor
+	if r.skipFloorHeader {
+		sent = 0
 	}
 	for attempt := 0; ; attempt++ {
-		logs, available, err := t.SeenHeads(pin)
-		if err != nil || !available {
-			return nil, false, err
+		ans, err := t.SeenHeads(pin, sent)
+		if err != nil || !ans.Available {
+			return seenRead{}, err
 		}
-		if len(logs) == 0 {
+		out := seenRead{available: true, generation: ans.Key.Generation}
+		// Step 2: no honest restore, rotation or reset lowers the generation. A jump only sets
+		// the generation this open signs with.
+		if ans.Key.Generation < floor && !r.skipGenerationFloor {
+			return out, vaultclient.ErrSeenRefused
+		}
+		if ans.Gone || len(ans.Logs) == 0 && ans.Head != nil {
+			// Step 3: a gap. Only a device with no pin, served a new log required under a key it
+			// holds, starts the next log; anything else is refused.
+			fresh := ans.Key.NewLogRequired && (ans.Key.Fingerprint == fp || r.startForAnyKey)
+			if ans.Head != nil && ans.Gone && (pin == nil && fresh || r.startOnAnyGap) {
+				out.start = ptr(ans.Head.LogIndex + 1)
+				return out, nil
+			}
+			return out, vaultclient.ErrSeenRefused
+		}
+		// A start cut short after its anchor: the head log holds the anchor of this device's key
+		// alone, and a device with no pin writes that log's first entry.
+		if h := ans.Head; pin == nil && !r.skipAnchorOnly && h != nil && h.Sequence == 1 && h.Log == vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, h.LogIndex) &&
+			!slices.ContainsFunc(ans.Logs, func(l vaultclient.SeenLogLinks) bool { return len(l.Links) > 0 }) {
+			out.start = ptr(h.LogIndex)
+			return out, nil
+		}
+		if len(ans.Logs) == 0 {
 			if pin != nil {
-				return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
+				return out, vaultclient.ErrSeenRefused // the record this device read is gone
 			}
 			if r.launch() {
-				return nil, true, nil
+				return out, nil
 			}
 			// No record: the witness must not know the account's first log either.
 			_, known, available, err := t.SeenCheckpoint(vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0))
 			if err != nil || !available {
-				return nil, false, err
+				return seenRead{}, err
 			}
 			if known {
-				return nil, true, vaultclient.ErrSeenRefused
+				return out, vaultclient.ErrSeenRefused
 			}
-			return nil, true, nil
+			return out, nil
 		}
+		logs := ans.Logs
 		read := vaultclient.SeenRead{Org: r.cfg.Org, User: r.cfg.User, Identities: []*vaultclient.Identity{id}, Pin: pin, Logs: logs}
 		if r.launch() {
 			read.Launch = true
 			rec, err := vaultclient.VerifySeen(read, time.Now())
 			if err != nil {
-				return nil, true, err
+				return out, err
 			}
-			return &rec, true, nil
+			out.record = &rec
+			return out, nil
 		}
 		last := logs[len(logs)-1]
 		logID := vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, last.Index)
@@ -427,10 +496,10 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 		}
 		cp, known, available, err := t.SeenCheckpoint(logID)
 		if err != nil || !available {
-			return nil, false, err
+			return seenRead{}, err
 		}
 		if !known {
-			return nil, true, vaultclient.ErrSeenRefused
+			return out, vaultclient.ErrSeenRefused
 		}
 		read.Witness, read.Checkpoint = witness, cp
 		rec, err := vaultclient.VerifySeen(read, time.Now())
@@ -438,9 +507,10 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 			continue
 		}
 		if err != nil {
-			return nil, true, err
+			return out, err
 		}
-		return &rec, true, nil
+		out.record = &rec
+		return out, nil
 	}
 }
 
@@ -689,6 +759,7 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 	put(r.key("feed"), head)
 	if rec != nil {
 		put(r.seenKey(), rec.Pin())
+		put(r.generationKey(), max(o.state.SeenGeneration, o.generation))
 	}
 	for _, a := range o.acks {
 		set[r.ackPrefix()+a] = []byte("1")
@@ -812,7 +883,16 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 			slots = append(slices.DeleteFunc(slots, func(s vaultclient.SeenSlot) bool { return s.Vault == slot.Vault }), *slot)
 		}
 		if rec == nil {
-			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, slots, evidence, 0, false)
+			index, noContinuity, items := int64(0), false, evidence
+			if o.start != nil && *o.start > 0 {
+				// Step 6 (K1): the next log, without continuity, holding this device's own floors
+				// and cancelled list.
+				index, noContinuity = *o.start, true
+				for _, c := range o.cancelled.Writes {
+					items = append(items, vaultclient.CancelledEvidence(r.vault(), c)...)
+				}
+			}
+			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, index, slots, items, 0, noContinuity)
 			if err != nil {
 				return nil, err
 			}
@@ -824,9 +904,13 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 			}
 		}
 		answer := PutAccepted
+		generation := o.generation
+		if r.signWithFloor {
+			generation = o.state.SeenGeneration
+		}
 		for _, w := range writes {
 			var err error
-			if answer, err = t.PutSeen(w); err != nil {
+			if answer, err = t.PutSeen(w, generation); err != nil {
 				return nil, err
 			}
 			if answer != PutAccepted {
@@ -838,13 +922,14 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 			p := rec.Pin()
 			pin = &p
 		}
-		next, available, err := r.readRecord(t, pin)
-		if err != nil || !available {
+		read, err := r.readRecord(t, pin, o.state.SeenGeneration)
+		if err != nil || !read.available || read.start != nil && rec != nil {
 			return holding(rec), errUnrecorded // a stalled witness, a withheld entry or an outage
 		}
 		// §4.3 again against the record just read: another device's entry may hold newer heads or
 		// evidence against this feed. Evidence alone is published for a feed already refused.
-		o.record = next
+		next := read.record
+		o.record, o.generation, o.start = next, read.generation, read.start
 		if slot != nil {
 			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
 				return nil, errors.Join(refusal, err)
@@ -926,6 +1011,17 @@ func (r *Reference) Restore(t Transport) (Result, error) {
 
 func (r *Reference) NewIntentID(now time.Time) (string, error) { return vaultclient.NewIntentID(now) }
 
+// Recheck drops the record pin only (KyIdentity #473 §7.5, K4): the vault floors, cancelled lists
+// and the generation floor stay, so the next open reads the record from the current log's start
+// and still refuses anything older than this device's own floors.
+func (r *Reference) Recheck() error {
+	remove := []string{r.seenKey()}
+	if r.recheckDropsFloors {
+		remove = append(remove, r.generationKey(), r.key("feed"), r.key("head"))
+	}
+	return r.storage.Update(nil, remove)
+}
+
 // Usage is what the account's record holds against its caps.
 type Usage struct {
 	Code string `json:"code"`
@@ -947,7 +1043,16 @@ func (r *Reference) Usage(t Transport) (Usage, error) {
 	if err != nil {
 		return Usage{}, err
 	}
-	rec, available, err := r.readRecord(t, pin)
+	g, err := getJSON[int64](r.storage, r.generationKey())
+	if err != nil {
+		return Usage{}, err
+	}
+	var floor int64
+	if g != nil {
+		floor = *g
+	}
+	read, err := r.readRecord(t, pin, floor)
+	rec, available := read.record, read.available
 	switch {
 	case err != nil && Code(err) == Refused:
 		return Usage{}, err

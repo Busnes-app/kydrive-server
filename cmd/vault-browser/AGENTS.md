@@ -37,7 +37,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   linked account and unlocked identity, never from the page. An open that shows a head (`ok`, or a
   held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
   confirmed tree as the open vault; anything else leaves an unconfirmed tree. `jsTransport.PutSeen`
-  passes `full` (KyIdentity's `409 seen_heads_full`) through. `rollbackUsage` runs
+  passes `full` (KyIdentity's `409 seen_heads_full`) and `refused` (`403 record_key_refused`)
+  through, with the generation the open signs with; `SeenHeads` sends the generation floor and
+  gets the page's `vaulttest.SeenAnswer` (KyIdentity S1's head and key on a `410`/`404`).
+  `rollbackRecheck` runs `Reference.Recheck` (the user's re-check: the record pin only). `rollbackUsage` runs
   `Reference.Usage` before the page creates a vault (the record against `MaxSeenVaults`; it stores
   nothing), and the synchronous `seenLimits` returns `vaultclient.Limits`.
   `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a

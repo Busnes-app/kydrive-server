@@ -76,6 +76,8 @@ const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 const deviceName = (user: string) => `kydrive-vault-device:${user}`;
 const counterName = (user: string) => `kydrive-vault-seen-counter:${user}`;
 const seenName = (user: string) => `kydrive-vault-seen:${user}`;
+// generationName is the account's seen-heads generation floor (KyIdentity #473 §7.5, K3).
+const generationName = (user: string) => `kydrive-vault-seen-generation:${user}`;
 const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
 const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
 // recordLock serialises the account's seen record across vaults and tabs: one device run reads
@@ -155,6 +157,10 @@ const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
 
 // VaultRefused is a vault the rollback check closed: nothing is shown.
 export class VaultRefused extends Error {}
+// SeenRefused is the account's record refusing this device (seen_refused): a restore or a reset
+// of the record at the identity provider, or a changed server. The user may re-check the device
+// (VaultSession.recheck), which reads the record again from its current log.
+export class SeenRefused extends VaultRefused {}
 
 // AckRequired is a restart that covers this device's floor: the user chooses before it opens (§5.2).
 export class AckRequired extends Error {
@@ -246,7 +252,7 @@ export class VaultSession {
   private wipeLocal() {
     wipedAccounts.add(this.user);
     this.lock();
-    const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName].map(name => name(this.user));
+    const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName, generationName].map(name => name(this.user));
     const prefixes = [headName(this.user, ''), feedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
@@ -560,6 +566,7 @@ export class VaultSession {
       throw this.failure ?? e;
     }
     if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
+    if (u.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
 
@@ -866,7 +873,16 @@ export class VaultSession {
     if (r.code === 'record_full') throw new VaultRefused(recordFull(full, false));
     if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
     void vault;
+    if (r.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     throw new VaultRefused(REFUSALS[r.code] ?? REFUSED);
+  }
+
+  // recheck is the user's re-check after a record refusal (KyIdentity #473 §7.5, K4): this device
+  // forgets its record pin only, under the record lock, and keeps its floors, its cancelled lists
+  // and its generation floor, so the next open reads the record from its current log and still
+  // refuses anything older than this device saw. Open the vault again afterwards.
+  async recheck(vault: string): Promise<void> {
+    await this.recordLocked(() => this.b.wait('rollbackRecheck', { Config: this.deviceConfig(vault) }, this.transport(vault, this.seenRecord())));
   }
 
   // reportPin tells KyIdentity the record pin the device just saved (KyIdentity docs/SEEN-HEADS.md,
