@@ -21,6 +21,8 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   witness with a non-zero `restored_ms` for key rotation alongside a capsule restore.
   `Checkpoint.RestoredMS` is signed and omitted when 0, so an unrestored witness signs the
   bytes it always did.
+  `SignCheckpoint` is the witness's signature; outside the witness only conformance fixtures
+  (`pkg/vaultclient/vaulttest`) call it.
 - Accept only age `mlkem768x25519` hybrid recipients (`ValidRecipient`). Post-quantum marketing
   claims rest on it (`docs/superpowers/specs/2026-11-28-kydrive-pq-status.md`).
 - `WitnessGetter` (`witnessclient.go`) is the one witness reader for server-side callers (the

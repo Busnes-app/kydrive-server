@@ -4,6 +4,18 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Vault rollback-protection conformance suite** (rollback protection spec §8):
+  `pkg/vaultclient/vaulttest` holds table-driven scenarios for tree and file rollback, forks, a
+  stale, forked, gapped or floor-dropping seen-heads record, rollover, publish before display
+  (lost PUT responses, 412s, outages, a stalled witness), per-device acknowledgements, restore
+  notices with signed restarts, epoch caps, the write-intent lifecycle and the cancelled list.
+  Clients plug in their storage and request layer; `pkg/vaultclient` passes through an
+  in-memory adapter. `cmd/vault-conformance` exports the fixtures as JSON.
+  `SettleIntent` now refuses a feed that already holds a write it is recording as cancelled
+  (`ErrFeedCancelledSaved`). `pkg/vaultclient` adds `Tree.Holds`, `DecodeIntent` (bounded by
+  `MaxIntentBytes`), `WriteIntent.Encode` and the sentinel errors
+  `ErrIntentDamaged`, `ErrRestoreNotCovered`, `ErrRestoreNotice` and `ErrRestoreEpochCap`
+  (same messages as before); `internal/vault` exports `SignCheckpoint`.
 - **Vault divergence self-check** (rollback protection spec §6.2): drive schema 56. A job every
   10 minutes compares each vault's feed with the feed witness, using public data only (no member
   keys). A witness head past KyDrive's or forked from it, a past epoch's checkpoint the witness
@@ -21,7 +33,6 @@ Interface and behaviour changes, newest first.
   server's own witness reads, which now require TLS 1.3; **the hosted build with vault keys
   refuses to start without it and an https witness URL, whatever `KY_ENV` says**. Pins need an
   https witness URL in every build.
-
 - **Vault restore notices on the server** (rollback protection spec §5): drive schema 55 stores
   operator restore notices and a restart report outbox. `POST /api/vaults/{id}/feed/restart`
   now takes only v2 restarts, enforces 64 epochs per restart and 256 per vault, and accepts a
