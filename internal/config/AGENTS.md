@@ -62,6 +62,11 @@ Owns environment variable parsing, configuration validation, default fallbacks, 
   relay: HTTPS, loopback HTTP only in development, no path, query or credentials
   (`httpsOrigin`, shared with the browser origin; `TestVaultWitnessURL`). It joins the replica
   fingerprint only when set, so existing records stay unchanged.
+- `KYDRIVE_VAULT_SEEN_WITNESS_KEY` and `KYDRIVE_VAULT_SEEN_WITNESS_URL` (both or neither; need
+  `KYDRIVE_VAULT_WITNESS_URL`) are the seen-heads witness (rollback spec §4.2) for the web
+  client: a hybrid public key other than the feed witness's, and an origin checked like the
+  witness URL and different from it (`TestVaultSeenWitness`). Optional: unset, the web client
+  still reads the record live on every open (launch mode, no witness).
 - `KYDRIVE_VAULT_WITNESS_PINS` (needs the witness URL) lists base64 SHA-256 digests of the witness
   TLS leaf's SubjectPublicKeyInfo for the server's own witness reads (`vault.WitnessGetter`: the
   self-check and the notice tool; `TestVaultWitnessPins`). The hosted build (`kyhosted`) with

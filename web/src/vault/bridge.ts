@@ -5,11 +5,17 @@ import { integrity, url } from 'virtual:vault-wasm';
 export type Bridge = {
   call<T = unknown>(action: string, input?: unknown): T;
   bytes(action: string, handle: number, data: Uint8Array): Uint8Array;
+  // wait runs an action that makes requests through transport (cmd/vault-browser rollback_js.go):
+  // each method takes a JSON string and resolves to one.
+  wait<T = unknown>(action: string, input: unknown, transport: Transport): Promise<T>;
 };
+
+export type Transport = Record<string, (arg: string) => Promise<string>>;
 
 type Exports = {
   kyDriveVault(action: string, json: string): string;
   kyDriveVaultBytes(action: string, handle: number, data: Uint8Array): unknown;
+  kyDriveVaultAsync(action: string, json: string, transport: Transport): Promise<string>;
 };
 
 const unwrap = (raw: string): unknown => {
@@ -21,6 +27,7 @@ const unwrap = (raw: string): unknown => {
 export function wrap(g: Exports): Bridge {
   return {
     call: <T,>(action: string, input: unknown = null) => unwrap(g.kyDriveVault(action, JSON.stringify(input))) as T,
+    wait: async <T,>(action: string, input: unknown, transport: Transport) => unwrap(await g.kyDriveVaultAsync(action, JSON.stringify(input), transport)) as T,
     // Stream bytes cross without JSON: {bytes} or {error}.
     bytes(action, handle, data) {
       const out = g.kyDriveVaultBytes(action, handle, data) as { bytes?: unknown; error?: string } | null;

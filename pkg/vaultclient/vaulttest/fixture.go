@@ -43,6 +43,27 @@ const (
 	// The cancelled list is full; the intent stays and writes are held (ErrTooManyCancelled).
 	// The vault is still read after publish before display.
 	TooManyCancelled = "too_many_cancelled"
+	// The record's evidence is full for the whole account (ErrAccountTooManyCancelled): held as
+	// TooManyCancelled, but moving the files to a new vault does not help.
+	AccountTooManyCancelled = "account_too_many_cancelled"
+	// The record holds the vault (SeenSlot.Held: a device's cancellation met a cap) and this
+	// device has no cap of its own: the held head is shown read-only and writes are held.
+	VaultHeld = "vault_held"
+	// The record holds the vault and the served feed is not its held head (ErrFeedPastHold):
+	// nothing is shown or stored.
+	PastHold = "past_hold"
+	// The record already holds MaxSeenVaults vaults and not this one (ErrTooManyVaults): nothing
+	// is shown or stored.
+	TooManyVaults = "too_many_vaults"
+	// KyIdentity refused an append with 409 seen_heads_full (its retained-bytes quota, live pins
+	// or device rows). The intent and the cancelled list stay and writes are held. The head is
+	// shown, read-only, only when the record already holds it; otherwise nothing is shown.
+	RecordFull = "record_full"
+	// KyIdentity's seen-heads reads name no cancellation reserve (an older KyIdentity, which
+	// would refuse a reserve claim): a cancellation that meets a full record could then stay on
+	// this device only, so no vault opens. Nothing is shown, stored or sent past the record read;
+	// the administrator must update KyIdentity.
+	ReserveMissing = "reserve_missing"
 	// A stored write intent is damaged (ErrIntentDamaged).
 	IntentDamaged = "intent_damaged"
 	// The seen-heads record could not be checked (ErrSeenRefused).
@@ -94,6 +115,9 @@ const (
 	PutLost = "lost"
 	// PutDown: KyIdentity does not answer and appends nothing.
 	PutDown = "down"
+	// PutQuotaFull: KyIdentity answers 409 seen_heads_full and appends nothing, whatever
+	// SeenServed.Quota holds.
+	PutQuotaFull = "full"
 )
 
 // Secrets is an account identity's private material (vaultclient.Identity.Secrets), test keys
@@ -118,6 +142,8 @@ type Config struct {
 	Identity Secrets                          `json:"identity"`
 	Invite   vaultclient.Invitation           `json:"invite"`
 	Keys     map[string]vaultclient.MemberKey `json:"keys"`
+	// Recovery are members' public recovery chains (HistoryInput.Recovery).
+	Recovery map[string][]vaultclient.RecoveryRecord `json:"recovery,omitempty"`
 	// WitnessKey is the feed witness's public key, base64 (as HistoryInput.WitnessKey).
 	WitnessKey string `json:"witness_key"`
 	// SeenWitnessKey is the seen-heads witness's public key, base64. Empty is the launch
@@ -181,11 +207,46 @@ type SeenServed struct {
 	Concurrent []vaultclient.SeenWrite `json:"concurrent,omitempty"`
 	// Stalled: the witness does not advance past the heads in Witness.
 	Stalled bool `json:"stalled,omitempty"`
+	// Quota is KyIdentity's per-account retention quota, or nil for none.
+	Quota *SeenQuota `json:"quota,omitempty"`
+	// NoReserve is a KyIdentity without the cancellation reserve: its reads name no reserve
+	// tiers, and it refuses a claim (400) and appends nothing.
+	NoReserve bool `json:"no_reserve,omitempty"`
 	// FromPrevious: KyIdentity and the witness hold what they held after the scenario's last
 	// step that served a record, the other device's appends included; Logs, LogIDs and Witness
 	// are empty. The other fields apply as written.
 	FromPrevious bool `json:"from_previous,omitempty"`
 }
+
+// SeenQuota is KyIdentity's retained-bytes quota for the account (KyIdentity docs/SEEN-HEADS.md,
+// limits). Every entry counts as its sealed base64 text and its receipt's, as KyIdentity #473
+// counts them. An append is refused with 409 seen_heads_full, and nothing is appended, when the
+// bytes retained after it and its compaction would pass Bytes.
+type SeenQuota struct {
+	Bytes int64 `json:"bytes"`
+	// Pinned are the bytes of earlier logs, no longer served, that a live device pin still keeps:
+	// compaction deletes only logs before the earliest live pin's, so they stay retained until
+	// that device moves its pin or is unlinked (by itself, or after 90 days idle).
+	Pinned int64 `json:"pinned"`
+	// Reserve and HoldReserve are KyIdentity's cancellation reserve past Bytes (SeenReserveBytes
+	// and SeenHoldReserveBytes). An append claiming ReserveEvidence is accepted while the
+	// retained bytes after it stay within Bytes + Reserve, one claiming ReserveHold within
+	// Bytes + Reserve + HoldReserve; neither is refused for the org or instance budgets, or for
+	// KyIdentity's live-pin and device-row limits, which no append is counted against. Both zero
+	// is a reserve already spent: a claim is refused as full (409) like an ordinary append.
+	Reserve     int64 `json:"reserve,omitempty"`
+	HoldReserve int64 `json:"hold_reserve,omitempty"`
+}
+
+// KyIdentity's cancellation reserve (docs/VAULT-INTEGRATION.md, "A full record"). A device spends
+// it only to record a cancellation KyIdentity refused for space. The evidence tier is 4 MiB:
+// nine entries at KyDrive's largest buckets (455,752 bytes each). The hold tier is kept for one entry that holds every
+// vault, after which no cancellation needs space: two entries (a rollover and the next log's
+// first) of KyIdentity's largest sealed entry, 2 MiB, with an 8 KiB margin each for the receipt.
+const (
+	SeenReserveBytes     = 4 << 20
+	SeenHoldReserveBytes = 2 * (2<<20 + 8<<10)
+)
 
 // Served is what the servers answer during one step.
 type Served struct {
@@ -228,6 +289,9 @@ type Want struct {
 	// whenever the step serves a record.
 	Recorded *vault.Head `json:"recorded,omitempty"`
 	Appends  int         `json:"appends"`
+	// Reserved are the KyIdentity reserve tiers the appended entries claimed, in order, ordinary
+	// appends left out (ReserveEvidence, ReserveHold); empty when none did.
+	Reserved []string `json:"reserved,omitempty"`
 	// Stored is the whole state after the step; nil means unchanged. With StoredSeenPinAtHead,
 	// Stored.SeenPin is ignored and the stored record pin must be KyIdentity's head after the
 	// step (its hash depends on the device's own signature).

@@ -22,6 +22,7 @@ import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
 import { names } from '../brand';
 import { EncryptedDrive } from '../vault/EncryptedDrive';
+import { vaultConfigFrom } from '../vault/client';
 import type { VaultConfig } from '../vault/client';
 
 export type { Workspace } from './drive/client';
@@ -156,7 +157,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   useEffect(() => {
     let live = true;
     void fetch('/api/vault/config').then(response).then(v => {
-      if (live) setVaultConfig(record(v) && v.enabled === true && typeof v.witness_key === 'string' && v.witness_key && typeof v.origin === 'string' ? { enabled: true, witness_key: v.witness_key, origin: v.origin } : null);
+      if (live) setVaultConfig(vaultConfigFrom(v));
     }).catch(() => { if (live) setVaultConfig(null); });
     return () => { live = false; };
   }, []);

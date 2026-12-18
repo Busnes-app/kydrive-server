@@ -133,7 +133,23 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the app origin as vault origin), `witness_key`, `origin`, `steward: false`.
   `GET`/`POST /api/vault-witness/{log}` (signed device, only with `KYDRIVE_VAULT_WITNESS_URL`)
   relays to `<witness>/v1/logs/{log}`: 64 lowercase hex, 1 MiB each way, 10 s, no redirects,
-  only Content-Type crosses (`TestVaultWitnessRelay`). `PUT /api/vaults/{id}/workspace` and
+  only Content-Type crosses (`TestVaultWitnessRelay`). With `KYDRIVE_VAULT_SEEN_WITNESS_URL`,
+  `GET`/`POST /api/vault-seen-witness/{log}` relays the same way to the seen-heads witness
+  (`TestVaultSeenWitnessRelay`), and the config adds `seen_witness_key`; it always adds
+  `deployment` and `notice_keys`, and `identity_origin` (the KyIdentity issuer's origin) whenever
+  KySignOn and the web vault are both on. Then `vault_seen.go` relays a vault browser's
+  KyIdentity seen-heads requests (`GET /api/vault-seen-heads?log=N&after=N`, `PUT
+  /api/vault-seen-heads`, `PUT /api/vault-seen-heads/pins/{32 hex}`) to
+  `<issuer origin>/api/v1/drive/seen-heads...` with the sign-in's access token. The SSO callback
+  seals the KyIdentity tokens into the session row (`sessions.identity_tokens`, AES-GCM under
+  `DeriveKey(EncryptionKey, "kydrive:identity-tokens")`, the session token hash as AAD;
+  export-only sign-ins keep none). `GET /api/vault-seen-heads/token` returns only the token's hex
+  SHA-256 and the account's subject, refreshing an access token within a minute of expiry (one
+  refresh per sign-in per replica, `singleflight`, rereading the tokens first, detached from the request with a 30-second limit, so a cancelled request cannot lose the rotated refresh token; tokens the store refuses stay in memory on that replica, `seenUnstored`, used by the token route and the relay and stored again on the next call). Only the exact URI,
+  the four `KyIdentity-*` headers (once each), `If-Match` on an append and the body (at most
+  `seenRequestLimit`, also the ServeHTTP cap for these PUTs) cross; answers are capped at
+  `seenResponseLimit`; nothing about a body, account or address is logged
+  (`TestSeenHeadsRelay*`). `PUT /api/vaults/{id}/workspace` and
   `GET .../workspace-members` call the drive store (`drive/vault_workspace.go`). `driveError`
   answers `drive.ErrEncrypted` 409 "This workspace is end-to-end encrypted"; the new-document
   route and guest uploads do not take it for a name clash.

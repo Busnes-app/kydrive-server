@@ -52,6 +52,14 @@ type VaultConfig struct {
 	// WitnessURL (KYDRIVE_VAULT_WITNESS_URL) is the witness's origin, which the web vault's
 	// relay (/api/vault-witness) forwards to. Empty leaves the web vault off.
 	WitnessURL string
+	// SeenWitness (KYDRIVE_VAULT_SEEN_WITNESS_KEY, std base64) and SeenWitnessURL
+	// (KYDRIVE_VAULT_SEEN_WITNESS_URL) are the seen-heads witness, the second vault-witness
+	// instance that checks KyIdentity's cross-device record (rollback protection spec §4.2,
+	// §6.1), and its origin, which /api/vault-seen-witness relays to. Both or neither; while
+	// set, a web device publishes every head before showing it and keeps a vault closed when it
+	// cannot. Unset, the web vault keeps the feed's own floors only.
+	SeenWitness    *hybridsig.PublicKey
+	SeenWitnessURL string
 	// WitnessPins (KYDRIVE_VAULT_WITNESS_PINS, comma separated std base64 SHA-256 digests of
 	// the witness TLS leaf's SubjectPublicKeyInfo) pin the server's own witness reads (the
 	// divergence self-check and the restore notice tool). Empty uses system trust alone.
@@ -573,6 +581,23 @@ func load(existing bool) (*Config, error) {
 		}
 		if cfg.Vault.WitnessURL, err = httpsOrigin(raw, env == "development"); err != nil {
 			return nil, fmt.Errorf("KYDRIVE_VAULT_WITNESS_URL: %w", err)
+		}
+	}
+	if key, raw := getEnv("KYDRIVE_VAULT_SEEN_WITNESS_KEY", ""), getEnv("KYDRIVE_VAULT_SEEN_WITNESS_URL", ""); key != "" || raw != "" {
+		if key == "" || raw == "" || cfg.Vault.WitnessURL == "" {
+			return nil, errors.New("KYDRIVE_VAULT_SEEN_WITNESS_KEY and KYDRIVE_VAULT_SEEN_WITNESS_URL are set together, with KYDRIVE_VAULT_WITNESS_URL")
+		}
+		if cfg.Vault.SeenWitness, err = vault.ParsePublicKey(key); err != nil {
+			return nil, fmt.Errorf("KYDRIVE_VAULT_SEEN_WITNESS_KEY: %w", err)
+		}
+		if string(cfg.Vault.SeenWitness.Bytes()) == string(cfg.Vault.Witness.Bytes()) {
+			return nil, errors.New("the seen-heads witness requires its own key, not the feed witness's")
+		}
+		if cfg.Vault.SeenWitnessURL, err = httpsOrigin(raw, env == "development"); err != nil {
+			return nil, fmt.Errorf("KYDRIVE_VAULT_SEEN_WITNESS_URL: %w", err)
+		}
+		if cfg.Vault.SeenWitnessURL == cfg.Vault.WitnessURL {
+			return nil, errors.New("the seen-heads witness requires its own host, not the feed witness's")
 		}
 	}
 	if raw := getEnv("KYDRIVE_VAULT_WITNESS_PINS", ""); raw != "" {

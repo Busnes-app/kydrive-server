@@ -46,7 +46,13 @@ type browser struct {
 	identity *vaultclient.Identity
 	vault    *vaultclient.Session
 	tree     *vaultclient.Tree
-	streams  map[int]stream
+	// treeVault is the vault tree is for.
+	treeVault string
+	streams   map[int]stream
+	// busy: an async action (rollback_js.go) is running; generation moves whenever the vault
+	// or tree is closed or replaced, so an async open that finishes after it installs nothing.
+	busy       bool
+	generation int
 }
 
 // stream is a revision or public link sealer or opener behind a small-integer handle.
@@ -70,7 +76,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
-		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin":
+		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -216,7 +222,8 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			b.vault.Close()
 		}
 		b.closeStreams()
-		b.tree = nil
+		b.tree, b.treeVault = nil, ""
+		b.generation++
 		return nil, nil
 	case "lock":
 		// Sign-out: forget the account, the device key, the identity and everything opened.
@@ -224,7 +231,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			b.vault.Close()
 		}
 		b.closeStreams()
-		*b = browser{}
+		*b = browser{generation: b.generation + 1}
 		return nil, nil
 	case "recoveryCreate":
 		var in struct{ Sealed []byte }
@@ -246,7 +253,8 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		if err := json.Unmarshal(input, &in); err != nil || !vaultclient.ValidID(in.Vault) {
 			return nil, errors.New("Choose a vault")
 		}
-		b.tree = vaultclient.NewTree(in.Vault)
+		b.tree, b.treeVault = vaultclient.NewTree(in.Vault), in.Vault
+		b.generation++
 		return nil, nil
 	case "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
@@ -277,6 +285,14 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, errors.New("The file revision does not match the verified tree")
 		}
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
+	case "intentCreate":
+		return b.intentCreate(input)
+	case "seenLimits":
+		return vaultclient.Limits(), nil
+	case "seenSign":
+		return b.seenSign(input)
+	case "seenOp":
+		return b.seenOp(input)
 	case "linkSealBegin":
 		// Public links need no account or vault: the share page has neither.
 		var in struct{ Name string }
@@ -624,6 +640,7 @@ func (b *browser) seal(identity *vaultclient.Identity, passphrase string) ([]byt
 		return nil, err
 	}
 	b.identity, b.vault = identity, session
+	b.generation++
 	return sealed, nil
 }
 
@@ -655,7 +672,7 @@ func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
 		return "", errors.New("Invalid browser device key")
 	}
 	b.closeStreams()
-	*b = browser{account: secret.Account, device: device, identity: key, vault: session}
+	*b = browser{account: secret.Account, device: device, identity: key, vault: session, generation: b.generation + 1}
 	return b.account.User, nil
 }
 
@@ -686,6 +703,19 @@ func decrypt(data []byte, identity age.Identity, limit int64) ([]byte, error) {
 	return opened, nil
 }
 
+// envelope is an action's answer to the page: {"value": ...} or {"error": "..."}.
+func envelope(value any, err error) string {
+	result := struct {
+		Value any    `json:"value"`
+		Error string `json:"error,omitempty"`
+	}{Value: value}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	body, _ := json.Marshal(result)
+	return string(body)
+}
+
 func main() {
 	register(&browser{})
 	select {}
@@ -694,17 +724,9 @@ func main() {
 // register installs the two JavaScript entry points.
 func register(b *browser) {
 	js.Global().Set("kyDriveVault", js.FuncOf(func(_ js.Value, args []js.Value) any {
-		value, err := b.invoke(args[0].String(), json.RawMessage(args[1].String()))
-		result := struct {
-			Value any    `json:"value"`
-			Error string `json:"error,omitempty"`
-		}{Value: value}
-		if err != nil {
-			result.Error = err.Error()
-		}
-		body, _ := json.Marshal(result)
-		return string(body)
+		return envelope(b.invoke(args[0].String(), json.RawMessage(args[1].String())))
 	}))
+	registerAsync(b)
 	// kyDriveVaultBytes(action, handle, Uint8Array) carries stream bytes without JSON:
 	// sealWrite and linkSealWrite return ciphertext, openWrite and linkOpenWrite plaintext,
 	// as {bytes} or {error}.

@@ -403,7 +403,7 @@ func TestCheckFeedSkippedEpochGenesis(t *testing.T) {
 // TestCancelledRecordsOutlivePrune (§4.4 cancelled list): a write KyDrive cancelled is recorded
 // with its head and every entry record, and every later check refuses a feed that saved it
 // anyway, at its original position and replayed after other entries, also after a reload. The
-// list never prunes: the 257th cancellation is not recorded and keeps the vault held, and a
+// list never prunes: the cancellation past MaxCancelled is not recorded and keeps the vault held, and a
 // damaged list closes the vault. An expired answer is settled from the verified feed.
 func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	t.Parallel()
@@ -516,7 +516,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 		t.Fatalf("a stored intent: %v", err)
 	}
 
-	// The list never prunes and is capped: the 257th cancellation keeps the intent.
+	// The list never prunes and is capped: the cancellation past MaxCancelled keeps the intent.
 	full := reloaded
 	for i := len(full.Writes); i < MaxCancelled; i++ {
 		h := vault.Head{Log: pin.Log, Sequence: int64(1000 + i), Hash: vault.Digest([]byte{byte(i), byte(i >> 8)})}
@@ -526,7 +526,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	next.ID, next.Records = must(NewIntentID(time.Now())), []string{vault.Digest([]byte("another write"))}
 	next.Head.Hash = vault.Digest([]byte("another head"))
 	if out, err := v.ed.SettleIntent(tree, next, CancelCancelled, &full); !errors.Is(err, ErrTooManyCancelled) || out != IntentKeep || len(full.Writes) != MaxCancelled {
-		t.Fatalf("the 257th cancellation: %v %v, %d listed", out, err, len(full.Writes))
+		t.Fatalf("the cancellation past the cap: %v %v, %d listed", out, err, len(full.Writes))
 	}
 	if _, err := DecodeCancelled(intent.Vault, full.Encode(), full.Recorded()); err != nil {
 		t.Fatalf("a full list: %v", err)

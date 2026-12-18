@@ -3,7 +3,9 @@ package vaulttest
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -66,12 +68,20 @@ func TestScenarioCoverage(t *testing.T) {
 		"caps/64-epochs-ahead", "caps/65-epochs-ahead", "caps/lifetime-epoch-255", "caps/lifetime-epoch-256",
 		"intent/delayed-commit", "intent/committed-before-cancel", "intent/expired-not-held", "intent/crash-before-save",
 		"intent/crash-after-commit", "intent/crash-after-publish", "intent/cancelled-write-in-the-same-feed", "intent/own-write-not-yet-recorded", "intent/id-format",
-		"cancelled/kept-for-the-vault-lifetime", "cancelled/record-at-another-position", "cancelled/257th-keeps-the-vault-held",
+		"cancelled/kept-for-the-vault-lifetime", "cancelled/record-at-another-position", "cancelled/past-the-cap-keeps-the-vault-held",
 		"cancelled/damaged-zero-bytes",
 		"publish/outage-with-the-recorded-head", "publish/joint-rollback-during-record-outage",
 		"evidence/two-devices-refuse-a-cancelled-write", "evidence/two-devices-refuse-it-at-another-position",
-		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/published-when-the-feed-is-refused", "evidence/257th-item-records-the-head-alone", "evidence/257th-item-keeps-the-vault-held", "evidence/412-another-device-cancelled-it",
+		"evidence/cleared-profile-refuses", "evidence/kept-until-the-record-holds-it", "evidence/published-when-the-feed-is-refused", "evidence/past-the-cap-records-the-head-alone", "evidence/past-the-cap-keeps-the-vault-held", "evidence/412-another-device-cancelled-it", "ack/412-reveals-a-covered-floor",
+		"evidence/refused-write-replayed-after-a-rewind", "evidence/control-rewound-replay-without-evidence",
 		"record/intermediate-entry-drops-evidence", "intent/record-unavailable-waits",
+		"vaults/a-257th-vault-never-opens", "vaults/the-256th-vault-opens", "vaults/a-recorded-vault-at-the-cap-keeps-working",
+		"evidence/account-cap-survives-a-reseed", "full/without-the-reserve-no-device-opens", "full/reserve-spent-the-cancelling-device-stays-held",
+		"evidence/pending-past-the-cap-holds-the-vault",
+		"full/reserve-records-the-evidence-two-devices", "full/past-the-evidence-reserve-every-vault-is-held",
+		"full/control-released-pin-records-the-evidence", "full/reads-check-a-fresh-record",
+		"cancelled/held-vault-reads-check-the-feed-and-record",
+		"evidence/held-at-the-cap-two-devices", "evidence/held-at-the-cap-cleared-profile",
 	} {
 		if !names[want] {
 			t.Errorf("missing scenario %s", want)
@@ -151,21 +161,46 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		device  func(Config) Device
 		mustHit string
 	}{
-		"cancelled list":                  {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
-		"seen record":                     {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
-		"seen record at launch":           {ref(func(r *Reference) { r.skipRecord = true }), "launch/record/slot-past-the-feed"},
-		"record evidence":                 {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/two-devices-refuse-a-cancelled-write"},
-		"record evidence at launch":       {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/cleared-profile-refuses"},
-		"evidence before the intent":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/two-devices-refuse-it-at-another-position"},
-		"evidence on a refused feed":      {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/published-when-the-feed-is-refused"},
-		"head alone past the cap":         {ref(func(r *Reference) { r.skipCapFallback = true }), "evidence/257th-item-records-the-head-alone"},
-		"record read at an equal pin":     {ref(func(r *Reference) { r.openOnEqualPin = true }), "launch/publish/outage-with-the-recorded-head"},
-		"record read in a joint rollback": {ref(func(r *Reference) { r.openOnEqualPin = true }), "publish/joint-rollback-during-record-outage"},
-		"stop without the record":         {ref(func(r *Reference) { r.openOnEqualPin = true }), "intent/record-unavailable-waits"},
-		"local pin":                       {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
-		"publish":                         {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
-		"cancellation in the same open":   {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
-		"acknowledgement":                 {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"cancelled list":                   {ref(func(r *Reference) { r.skipCancelled = true }), "cancelled/kept-for-the-vault-lifetime"},
+		"seen record":                      {ref(func(r *Reference) { r.skipRecord = true }), "record/slot-past-the-feed"},
+		"seen record at launch":            {ref(func(r *Reference) { r.skipRecord = true }), "launch/record/slot-past-the-feed"},
+		"record evidence":                  {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/two-devices-refuse-a-cancelled-write"},
+		"record evidence at launch":        {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/cleared-profile-refuses"},
+		"evidence after a rewind":          {ref(func(r *Reference) { r.skipEvidence = true }), "evidence/refused-write-replayed-after-a-rewind"},
+		"evidence after a rewind, launch":  {ref(func(r *Reference) { r.skipEvidence = true }), "launch/evidence/refused-write-replayed-after-a-rewind"},
+		"evidence before the intent":       {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/two-devices-refuse-it-at-another-position"},
+		"evidence on a refused feed":       {ref(func(r *Reference) { r.skipEvidencePublish = true }), "evidence/published-when-the-feed-is-refused"},
+		"head alone past the cap":          {ref(func(r *Reference) { r.skipCapFallback = true }), "evidence/past-the-cap-records-the-head-alone"},
+		"hold at the evidence cap":         {ref(func(r *Reference) { r.skipHold = true }), "evidence/held-at-the-cap-two-devices"},
+		"hold at the cap, cleared, launch": {ref(func(r *Reference) { r.skipHold = true }), "launch/evidence/held-at-the-cap-cleared-profile"},
+		"hold at the list cap":             {ref(func(r *Reference) { r.skipHold = true }), "cancelled/held-vault-reads-check-the-feed-and-record"},
+		"record read at an equal pin":      {ref(func(r *Reference) { r.openOnEqualPin = true }), "launch/publish/outage-with-the-recorded-head"},
+		"record read in a joint rollback":  {ref(func(r *Reference) { r.openOnEqualPin = true }), "publish/joint-rollback-during-record-outage"},
+		"stop without the record":          {ref(func(r *Reference) { r.openOnEqualPin = true }), "intent/record-unavailable-waits"},
+		"local pin":                        {ref(func(r *Reference) { r.skipPin = true }), "feed/floor-in-unreached-epoch"},
+		"publish":                          {ref(func(r *Reference) { r.skipPublish = true }), "record/older-slot-is-published"},
+		"cancellation in the same open":    {ref(func(r *Reference) { r.skipCancelRecheck = true }), "intent/cancelled-write-in-the-same-feed"},
+		"acknowledgement":                  {ref(func(r *Reference) { r.skipAck = true }), "ack/another-device-still-asks"},
+		"hold on a full record":            {ref(func(r *Reference) { r.skipFullHold = true }), "full/reserve-spent-the-cancelling-device-stays-held"},
+		"reserve gate":                     {ref(func(r *Reference) { r.skipReserveGate = true }), "full/without-the-reserve-no-device-opens"},
+		"reserve gate, launch":             {ref(func(r *Reference) { r.skipReserveGate = true }), "launch/full/without-the-reserve-no-device-opens"},
+		"hold for pending evidence":        {ref(func(r *Reference) { r.skipPendingHold = true }), "evidence/pending-past-the-cap-holds-the-vault"},
+		"reserve on a full record":         {ref(func(r *Reference) { r.skipReserve = true }), "full/reserve-records-the-evidence-two-devices"},
+		"reserve on a full record, launch": {ref(func(r *Reference) { r.skipReserve = true }), "launch/full/reserve-records-the-evidence-two-devices"},
+		"hold past the evidence reserve":   {ref(func(r *Reference) { r.skipReserveHold = true }), "full/past-the-evidence-reserve-every-vault-is-held"},
+		"hold on a full record, launch":    {ref(func(r *Reference) { r.skipFullHold = true }), "launch/full/reads-check-a-fresh-record"},
+		"shows what a full record lacks": {wrap(mutant{open: func(r Result) Result {
+			if r.Code == RecordFull && r.Shown == nil {
+				r.Code, r.Shown = OK, &vault.Head{}
+			}
+			return r
+		}}), "full/reserve-spent-the-cancelling-device-stays-held"},
+		"opens a vault past the cap": {wrap(mutant{open: func(r Result) Result {
+			if r.Code == TooManyVaults {
+				r.Code, r.Shown = OK, &vault.Head{}
+			}
+			return r
+		}}), "launch/vaults/a-257th-vault-never-opens"},
 		"restart signature": {wrap(mutant{restore: func(r Result) Result {
 			if r.Restart != nil {
 				r.Restart.Signature = slices.Clone(r.Restart.Signature)
@@ -290,5 +325,268 @@ func TestIntentIDFormat(t *testing.T) {
 		if checkIntentID(bad, now.UnixMilli()) == nil {
 			t.Errorf("accepted %q", bad)
 		}
+	}
+}
+
+// The web client's read-only message after a vault's cap (TOO_MANY, RESEED_ONCE) says how many
+// refused writes the account has left after one reseed: the items left past one full vault, two
+// per refused write. A second vault can never reach its own cap, so the reseed works once.
+func TestWebClientReseedCaveatMatchesTheCaps(t *testing.T) {
+	source, err := os.ReadFile("../../../web/src/vault/client.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := (vaultclient.MaxSeenEvidence - vaultclient.MaxSeenVaultEvidence) / 2
+	if 2*vaultclient.MaxSeenVaultEvidence <= vaultclient.MaxSeenEvidence || !strings.Contains(string(source), "works only once per account: afterwards all its workspaces share about "+strconv.Itoa(left)+" more cancelled changes") {
+		t.Errorf("client.ts's reseed caveat does not match the caps (%d left after one full vault)", left)
+	}
+}
+
+// The web client (web/src/vault/client.ts settle) shows each outcome of an open by its code:
+// every code an open can give is named there, except Refused, its default message.
+func TestWebClientHandlesEveryOpenCode(t *testing.T) {
+	source, err := os.ReadFile("../../../web/src/vault/client.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{OK, RolledBack, Forked, Behind, CancelledSaved, CancelledDamaged, TooManyCancelled,
+		AccountTooManyCancelled, TooManyVaults, RecordFull, IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired, VaultHeld, PastHold} {
+		if !strings.Contains(string(source), "'"+code+"'") && !strings.Contains(string(source), "  "+code+": ") {
+			t.Errorf("client.ts does not handle the %q outcome", code)
+		}
+	}
+}
+
+// An acknowledgement opens only the restart the user was shown (§5.2): the hash of another,
+// such as one a server swapped in after the prompt, still asks and stores nothing.
+func TestAcknowledgementIsForTheRestartShown(t *testing.T) {
+	checked := 0
+	for _, sc := range exported(t) {
+		// The first acknowledged open, after opens that only asked (and stored nothing).
+		i := slices.IndexFunc(sc.Steps, func(s Step) bool { return s.Action != ActionOpen || s.Want.Code != AckRequired })
+		if i < 0 {
+			continue
+		}
+		step := sc.Steps[i]
+		if step.Action != ActionOpen || !step.Acknowledge || step.Want.Code != OK {
+			continue
+		}
+		d := NewReference(sc.Config, NewMemoryStorage())
+		if err := d.Seed(sc.Stored); err != nil {
+			t.Fatal(err)
+		}
+		open := func(acks []string) Result {
+			tr, err := NewServedTransport(step.Served)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := d.OpenAcknowledging(tr, acks)
+			if err != nil {
+				t.Fatalf("%s: %v", sc.Name, err)
+			}
+			return got
+		}
+		other := strings.Repeat("0", 64)
+		asked := open([]string{other})
+		if asked.Code != AckRequired {
+			continue // nothing for this device to acknowledge here
+		}
+		checked++
+		after, err := d.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if asked.Ack == other || asked.Shown != nil || sameState(sc.Stored, after) != nil {
+			t.Errorf("%s: another restart's acknowledgement changed something: %+v", sc.Name, asked)
+		}
+		if got := open([]string{asked.Ack}); got.Code != OK || !sameHead(got.Shown, step.Want.Shown) {
+			t.Errorf("%s: the restart shown, acknowledged, gave %+v", sc.Name, got)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no scenario asks for an acknowledgement")
+	}
+}
+
+// Usage is the check a client makes before it creates a vault: a record holding MaxSeenVaults
+// other vaults refuses (the new vault could never open), one under it or holding the vault does
+// not, and a record that cannot be read refuses as an open would. It stores nothing.
+func TestUsageBeforeCreatingAVault(t *testing.T) {
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(slots []vaultclient.SeenSlot) *SeenServed {
+		c, err := g.newRecord(slots, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.served()
+	}
+	for _, c := range []struct {
+		name   string
+		seen   *SeenServed
+		code   string
+		vaults int
+	}{
+		{"full", record(g.otherSlots(vaultclient.MaxSeenVaults)), TooManyVaults, vaultclient.MaxSeenVaults},
+		{"one under", record(g.otherSlots(vaultclient.MaxSeenVaults - 1)), OK, vaultclient.MaxSeenVaults - 1},
+		{"full with this vault", record(append(g.otherSlots(vaultclient.MaxSeenVaults-1), g.slot(g.b, 0, ""))), OK, vaultclient.MaxSeenVaults},
+		{"no record", g.noRecord(), OK, 0},
+		{"unavailable", nil, Unrecorded, 0},
+	} {
+		for _, launch := range []bool{false, true} {
+			cfg := g.config(editorUser)
+			if launch {
+				cfg.SeenWitnessKey = ""
+			}
+			tr, err := NewServedTransport(withSeen(g.honest(nil), c.seen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			storage := NewMemoryStorage()
+			u, err := NewReference(cfg, storage).Usage(tr)
+			if err != nil || u.Code != c.code || u.Vaults != c.vaults || u.Limits.MaxVaults != vaultclient.MaxSeenVaults {
+				t.Errorf("%s (launch %v): %+v, %v", c.name, launch, u, err)
+			}
+			if keys, _ := storage.Keys(""); len(keys) != 0 || tr.Appended != 0 {
+				t.Errorf("%s: usage stored %v or appended %d", c.name, keys, tr.Appended)
+			}
+		}
+	}
+}
+
+// The cap scenarios' records reach the true maxima: evidence items are sorted and compacted when
+// an entry is written, so items that collapsed would leave the caps and the largest buckets
+// untested.
+func TestCapRecordsReachTheirMaxima(t *testing.T) {
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultID, other := g.vaultID(), uuid.NewString()
+	items := append(evidenceFor(vaultID, vaultclient.MaxSeenVaultEvidence), evidenceFor(other, vaultclient.MaxSeenEvidence-vaultclient.MaxSeenVaultEvidence)...)
+	slots := append(g.otherSlots(vaultclient.MaxSeenVaults-1), g.slot(g.b, 0, ""))
+	rec, err := g.newRecordWith(slots, items, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, v := len(rec.rec.Entry.Evidence), len(rec.rec.Evidence(vaultID)); n != vaultclient.MaxSeenEvidence || v != vaultclient.MaxSeenVaultEvidence {
+		t.Fatalf("the record holds %d items, %d for the vault; want %d and %d", n, v, vaultclient.MaxSeenEvidence, vaultclient.MaxSeenVaultEvidence)
+	}
+	sc, err := g.largestRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := sc.Steps[0].Served.Seen.Logs
+	id, err := sc.Config.Identity.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	largest, err := vaultclient.VerifySeen(vaultclient.SeenRead{Org: sc.Config.Org, User: sc.Config.User, Identities: []*vaultclient.Identity{id},
+		Pin: sc.Stored.SeenPin, Logs: logs, Launch: true}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, n, v := len(largest.Entry.Slots), len(largest.Entry.Evidence), len(largest.Evidence(vaultID)); s != vaultclient.MaxSeenVaults ||
+		n != vaultclient.MaxSeenEvidence || v != vaultclient.MaxSeenVaultEvidence {
+		t.Fatalf("%s holds %d slots and %d items, %d for the vault", LargestRecordScenario, s, n, v)
+	}
+	cancelled, err := vaultclient.DecodeCancelled(vaultID, []byte(*sc.Stored.Cancelled), sc.Stored.CancelledRecorded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct := map[vault.Head]bool{}
+	for _, w := range cancelled.Writes {
+		distinct[w.Head] = true
+	}
+	if len(distinct) != vaultclient.MaxCancelled {
+		t.Fatalf("the full list holds %d distinct writes, want %d", len(distinct), vaultclient.MaxCancelled)
+	}
+}
+
+// The evidence tier adds the evidence alone, every slot unchanged. The hold tier is claimed only
+// after the evidence tier was refused, and its entry holds every vault of the account, moving no
+// head but the cancelling vault's, to the head the device verified. Both tiers fit KyIdentity's
+// reserve with room to spare at the largest buckets.
+func TestReserveTiers(t *testing.T) {
+	scenarios := exported(t)
+	first := func(name string) (Scenario, *ServedTransport, Result) {
+		t.Helper()
+		i := slices.IndexFunc(scenarios, func(sc Scenario) bool { return sc.Name == name })
+		if i < 0 {
+			t.Fatalf("no scenario %s", name)
+		}
+		sc := scenarios[i]
+		moved := *sc.Steps[0].Want.Shown // the head the device verifies
+		d := NewReference(sc.Config, NewMemoryStorage())
+		if err := d.Seed(sc.Stored); err != nil {
+			t.Fatal(err)
+		}
+		before, err := NewServedTransport(sc.Steps[0].Served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := NewServedTransport(sc.Steps[0].Served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.Open(tr, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		was, err := before.HeadEntry(sc.Config)
+		if err != nil || was == nil {
+			t.Fatalf("%s: the served record does not verify: %v", name, err)
+		}
+		now, err := tr.HeadEntry(sc.Config)
+		if err != nil || now == nil {
+			t.Fatalf("%s: the record after the step does not verify: %v", name, err)
+		}
+		// No reserve append moves a head but the cancelling vault's, to moved.
+		for _, s := range was.Entry.Slots {
+			n, ok := now.Slot(s.Vault)
+			if s.Vault == sc.Config.Invite.Vault {
+				s.Feed = moved
+			}
+			if !ok || n.Feed != s.Feed || n.Membership != s.Membership || n.Epoch != s.Epoch || n.Via != s.Via {
+				t.Errorf("%s: vault %s moved from %+v to %+v", name, s.Vault, s, n)
+			}
+		}
+		if len(now.Entry.Slots) != len(was.Entry.Slots) {
+			t.Errorf("%s: %d slots, want %d", name, len(now.Entry.Slots), len(was.Entry.Slots))
+		}
+		return sc, tr, got
+	}
+
+	sc, tr, _ := first("full/reserve-records-the-evidence-two-devices")
+	rec, _ := tr.HeadEntry(sc.Config)
+	if !slices.Equal(tr.Reserved, []string{ReserveEvidence}) || slices.ContainsFunc(rec.Entry.Slots, func(s vaultclient.SeenSlot) bool { return s.Held }) ||
+		len(rec.Evidence(sc.Config.Invite.Vault)) == 0 {
+		t.Errorf("the evidence tier: claims %v, record %+v", tr.Reserved, rec.Entry)
+	}
+
+	sc, tr, got := first("full/past-the-evidence-reserve-every-vault-is-held")
+	rec, _ = tr.HeadEntry(sc.Config)
+	if !slices.Equal(tr.Reserved, []string{ReserveHold}) || len(rec.Entry.Slots) < 2 || !everyVaultHeld(rec) || len(rec.Entry.Evidence) != 0 {
+		t.Errorf("the hold tier: claims %v, record %+v", tr.Reserved, rec.Entry)
+	}
+	if was, _ := (func() (*vaultclient.SeenRecord, error) {
+		b, err := NewServedTransport(sc.Steps[0].Served)
+		if err != nil {
+			return nil, err
+		}
+		return b.HeadEntry(sc.Config)
+	})(); was == nil || slices.ContainsFunc(was.Entry.Slots, func(s vaultclient.SeenSlot) bool { return s.Feed == *got.Shown }) {
+		t.Error("the hold scenario's record already holds the head the device verified, so the hold moves nothing")
+	}
+	if got.Code != VaultHeld || tr.Retained() <= tr.Served.Seen.Quota.Bytes+tr.Served.Seen.Quota.Reserve {
+		t.Errorf("the hold entry did not need the hold tier: %s, %d retained", got.Code, tr.Retained())
+	}
+
+	// The tiers' sizes against the largest entry, counted as KyIdentity counts it.
+	largest := int64(455_752)
+	if SeenReserveBytes/largest < 9 || SeenHoldReserveBytes < 2*largest || SeenHoldReserveBytes < 2*(2<<20+5000) {
+		t.Errorf("reserve %d and hold reserve %d do not fit the entries they are for", SeenReserveBytes, SeenHoldReserveBytes)
 	}
 }

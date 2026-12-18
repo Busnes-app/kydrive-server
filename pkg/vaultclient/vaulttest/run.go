@@ -153,6 +153,9 @@ func Check(sc Scenario, step Step, got Result, tr *ServedTransport, before, afte
 	if tr.Appended != want.Appends {
 		return fmt.Errorf("appended %d record entries, want %d", tr.Appended, want.Appends)
 	}
+	if claimed := slices.DeleteFunc(slices.Clone(tr.Reserved), func(r string) bool { return r == ReserveNone }); !slices.Equal(claimed, want.Reserved) {
+		return fmt.Errorf("appends claimed the reserve %v, want %v", claimed, want.Reserved)
+	}
 	wantState, headPin := before, false
 	if want.Stored != nil {
 		wantState, headPin = *want.Stored, want.StoredSeenPinAtHead

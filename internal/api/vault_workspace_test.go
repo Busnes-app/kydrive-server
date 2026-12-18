@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -501,10 +503,17 @@ func vaultWebServer(t *testing.T, witness string) (*api.Server, store.Store, *co
 // linkBrowser links a vault-browser device through the PKCE approval from origin.
 func linkBrowser(t *testing.T, srv *api.Server, user *http.Cookie, origin string) *signer {
 	t.Helper()
+	stepUpFor(t, srv, user, "approve")
+	return linkBrowserStepped(t, srv, user, origin)
+}
+
+// linkBrowserStepped is linkBrowser after a step-up the caller made.
+func linkBrowserStepped(t *testing.T, srv *api.Server, user *http.Cookie, origin string) *signer {
+	t.Helper()
 	digest := sha256.Sum256([]byte(linkVerifier))
 	data, _ := json.Marshal(map[string]string{"redirect": origin + "/", "state": "s", "name": "Browser", "platform": "vault-browser",
 		"challenge": base64.RawURLEncoding.EncodeToString(digest[:])})
-	out := sendApprove(t, srv, string(data), user)
+	out := send(t, srv, "POST", "/api/devices/approve", string(data), user, "")
 	var approval struct{ Redirect string }
 	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &approval) != nil {
 		t.Fatalf("approval: %d %s", out.Code, out.Body)
@@ -618,10 +627,84 @@ func TestVaultWebConfig(t *testing.T) {
 	if got := get(srv, user); got["enabled"] != true || got["witness_key"] != base64.StdEncoding.EncodeToString(witness.Public().Bytes()) || got["steward"] != false {
 		t.Fatalf("web vault: %v", got)
 	}
+	if got := get(srv, user); got["seen_witness_key"] != "" || got["identity_origin"] != "" || got["deployment"] != "" || len(got["notice_keys"].([]any)) != 0 {
+		t.Fatalf("no record and no restore trust: %v", got)
+	}
+	// The rollback-protection trust: the seen-heads witness key, KyIdentity's origin and the
+	// restore notice trust.
+	seen, restore := vaultSigningKey(t), vaultSigningKey(t)
+	cfg.Vault.SeenWitness, cfg.Vault.SeenWitnessURL = seen.Public(), "https://seen.example.test"
+	cfg.Vault.Deployment, cfg.Vault.RestoreKeys = "deployment-1", []*hybridsig.PublicKey{restore.Public()}
+	cfg.SSO.KySignOnIssuer = "https://ID.example.test:443/"
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["seen_witness_key"] != base64.StdEncoding.EncodeToString(seen.Public().Bytes()) || got["identity_origin"] != "https://id.example.test" ||
+		got["deployment"] != "deployment-1" || fmt.Sprint(got["notice_keys"]) != fmt.Sprint([]any{base64.StdEncoding.EncodeToString(restore.Public().Bytes())}) {
+		t.Fatalf("rollback trust: %v", got)
+	}
+	// The record needs no seen-heads witness: KyIdentity's origin comes with KySignOn alone.
+	cfg.Vault.SeenWitness, cfg.Vault.SeenWitnessURL = nil, ""
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["seen_witness_key"] != "" || got["identity_origin"] != "https://id.example.test" {
+		t.Fatalf("record without a seen-heads witness: %v", got)
+	}
+	cfg.SSO.Enabled = false
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["identity_origin"] != "" {
+		t.Fatalf("record without KySignOn: %v", got)
+	}
+	cfg.SSO.Enabled = true
 	cfg.Vault.BrowserOrigin = "https://editor.example.test"
 	srv = api.NewServer(cfg, st)
 	if got := get(srv, user); got["enabled"] != false {
 		t.Fatalf("staging origin: the app origin is not the vault origin, yet %v", got)
+	}
+}
+
+// TestVaultSeenWitnessRelay: the seen-heads witness has its own relay, to its own host, only
+// for signed devices, and only when it is configured.
+func TestVaultSeenWitnessRelay(t *testing.T) {
+	hits := map[string]string{}
+	var mu sync.Mutex
+	host := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits[name] = r.Method + " " + r.URL.Path
+			mu.Unlock()
+			io.WriteString(w, name)
+		}))
+	}
+	feed, seen := host("feed"), host("seen")
+	defer feed.Close()
+	defer seen.Close()
+	_, st, cfg := setupTestServer(t)
+	cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), WitnessURL: feed.URL}
+	srv := api.NewServer(cfg, st)
+	user := loginAs(t, srv, st, "seenrelay", "user")
+	d := linkSigned(t, srv, user, api.DeviceOriginForTest(srv))
+	log := strings.Repeat("cd", 32)
+	if out := serve(srv, d.request("GET", "/api/vault-seen-witness/"+log, nil)); out.Code != 404 {
+		t.Fatalf("a seen-heads relay without a seen-heads witness: %d", out.Code)
+	}
+	cfg.Vault.SeenWitness, cfg.Vault.SeenWitnessURL = vaultSigningKey(t).Public(), seen.URL
+	srv = api.NewServer(cfg, st)
+	if out := serve(srv, d.request("POST", "/api/vault-seen-witness/"+log, []byte(`[]`), "Content-Type", "application/json")); out.Code != 200 || out.Body.String() != "seen" {
+		t.Fatalf("seen-heads relay: %d %s", out.Code, out.Body)
+	}
+	if out := serve(srv, d.request("GET", "/api/vault-witness/"+log, nil)); out.Code != 200 || out.Body.String() != "feed" {
+		t.Fatalf("feed relay: %d %s", out.Code, out.Body)
+	}
+	r := httptest.NewRequest("GET", "/api/vault-seen-witness/"+log, nil)
+	r.AddCookie(user)
+	if out := serve(srv, r); out.Code != 401 {
+		t.Errorf("a session cookie reached the seen-heads witness: %d", out.Code)
+	}
+	if out := serve(srv, d.request("GET", "/api/vault-seen-witness/"+strings.ToUpper(log), nil)); out.Code/100 == 2 {
+		t.Errorf("an invalid log reached the seen-heads witness: %d", out.Code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits["seen"] != "POST /v1/logs/"+log || hits["feed"] != "GET /v1/logs/"+log {
+		t.Fatalf("relayed %v", hits)
 	}
 }
 

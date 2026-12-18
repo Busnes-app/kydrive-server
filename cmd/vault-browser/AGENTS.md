@@ -1,7 +1,7 @@
 # Vault browser WebAssembly
 
 ## Purpose
-Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`). Under D13's 29 Nov
+Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`). Under D13's 29 Nov
 amendment it also ships inside the main web app, which shows the persistent unverified-code
 notice. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
 actions are the contract in `docs/superpowers/specs/2026-12-04-workspace-vaults.md` (Browser
@@ -28,9 +28,44 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
   restart into the given epoch. `treeList`, `treeChange` and `openBegin` refuse a
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`.
+- Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
+  json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
+  run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every
+  `Update` all or nothing, rolled back on a JavaScript exception, and saving every value before
+  removing any key, so a page that dies midway keeps an intent and its cancellation both) and `jsTransport` (the page's
+  promise-returning methods, awaited from a goroutine). The account, org and keys come from the
+  linked account and unlocked identity, never from the page. An open that shows a head (`ok`, or a
+  held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
+  confirmed tree as the open vault; anything else leaves an unconfirmed tree. `jsTransport.PutSeen`
+  passes `full` (KyIdentity's `409 seen_heads_full`) through, and sends the cancellation reserve
+  tier an append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's
+  fifth field, only `evidence` or `hold`). `jsTransport.SeenHeads` passes `reserve`: `seen.ts`
+  answers true only when every page read named both tiers, and the device refuses
+  (`reserve_missing`) otherwise. `rollbackUsage` runs
+  `Reference.Usage` before the page creates a vault (the record against `MaxSeenVaults`; it stores
+  nothing), and the synchronous `seenLimits` returns `vaultclient.Limits`.
+  `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a
+  yes for whatever restart is served. One call at a time; `closeVault`, `lock`, `unlock` and `treeReset` make a running one's result
+  void. `intentCreate` makes a write intent on the shown head (refused while one is stored) and
+  returns its storage key, stored form and `KyDrive-Vault-Intent` header; the page saves it
+  before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
+  device key over `TokenSHA256`, the hex SHA-256 of the access token KyDrive's relay attaches
+  (the page never holds the token; `TestSeenSign`), and `seenOp` an append or pin with the record
+  key (KyIdentity `docs/SEEN-HEADS.md`).
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.
+`TestWebConformance` plays every conformance scenario through `kyDriveVaultAsync` and real
+`localStorage`, a two-device scenario with one `webDevice` per device, each with its own storage
+swapped into the page for each call: Node has none, so it skips there and `web/browser/vault-conformance.spec.mjs`
+runs it in Chromium (`KYDRIVE_REQUIRE_BROWSER_STORAGE=1` makes a missing `localStorage` fail).
+After every open it runs the page's read path (`readPath`): the whole tree lists and every
+listed file's newest version opens (`openBegin`) exactly when the open showed a head, a held
+vault's included, and nothing opens otherwise. `TestWebSeenCost` times an open of
+`vaulttest.LargestRecord` (256 vaults, 5632 items, a full local list) through `kyDriveVaultAsync`
+against the launch budget, 500 ms per open and 200 MB for the instance, and the same spec checks
+the instance's linear memory; `TestWebSeenCatchUp` reports what a device pinned far behind pays.
+Both run in Chromium only.
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

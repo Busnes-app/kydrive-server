@@ -1,0 +1,287 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/sso"
+	"golang.org/x/sync/singleflight"
+)
+
+// The seen-heads relay (rollback spec §4.2; KyIdentity docs/SEEN-HEADS.md). KyIdentity's
+// seen-heads routes need an access token issued to KyDrive, which the page never holds: KyDrive
+// keeps the SSO sign-in's tokens sealed in its sessions row and attaches the access token to a
+// vault browser's device-signed request. The page signs each KyIdentity request with its device
+// key over the hex SHA-256 of that token (GET /api/vault-seen-heads/token), and every change
+// with the account's record key, which KyDrive never holds: the relay can withhold or replay a
+// request but cannot forge one. Nothing about a request, its body or its account is logged.
+
+const (
+	seenTokensLabel = "kydrive:identity-tokens"
+	seenHeadsAPI    = "/api/v1/drive/seen-heads"
+	// seenRequestLimit is KyIdentity's 2 MiB sealed entry as stored plus the JSON around it
+	// (link, record-key signature and public key); seenResponseLimit is its 8 MiB GET page.
+	seenRequestLimit  = 2<<20 + 64<<10
+	seenResponseLimit = 8<<20 + 64<<10
+	// seenRefreshMargin refreshes an access token this close to its expiry.
+	seenRefreshMargin = time.Minute
+)
+
+var (
+	seenHeadsClient = &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errWitnessRedirect },
+	}
+	seenQuery      = regexp.MustCompile(`^log=(0|[1-9][0-9]{0,9})&after=(0|[1-9][0-9]{0,19})$`)
+	seenPinDevice  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	seenHeaders    = []string{"KyIdentity-Device-Key", "KyIdentity-Date", "KyIdentity-Nonce", "KyIdentity-Signature"}
+	errSeenNoToken = errors.New("no identity token for this sign-in")
+)
+
+// seenHeadsOrigin is KyIdentity's origin when the web vault and KySignOn are both deployed, else "".
+func (s *Server) seenHeadsOrigin() string {
+	if s.vaultOrigin() == "" || !s.config.SSO.Enabled || s.config.SSO.KySignOnIssuer == "" || s.kysignon == nil {
+		return ""
+	}
+	return canonicalOrigin(s.config.SSO.KySignOnIssuer)
+}
+
+func (s *Server) seenRoutes() {
+	if s.seenHeadsOrigin() == "" {
+		return
+	}
+	s.mux.HandleFunc("GET /api/vault-seen-heads/token", s.vaultDevice(s.seenToken))
+	s.mux.HandleFunc("GET /api/vault-seen-heads", s.vaultDevice(s.relaySeen))
+	s.mux.HandleFunc("PUT /api/vault-seen-heads", s.vaultDevice(s.relaySeen))
+	s.mux.HandleFunc("PUT /api/vault-seen-heads/pins/{device}", s.vaultDevice(s.relaySeen))
+}
+
+func (s *Server) seenKey() ([]byte, error) {
+	return crypto.DeriveKey(s.config.Security.EncryptionKey, seenTokensLabel)
+}
+
+// keepSeenTokens seals a new SSO sign-in's KyIdentity tokens into its sessions row, bound to its
+// session token hash. A failure only leaves the record unavailable to that sign-in's browsers.
+func (s *Server) keepSeenTokens(ctx context.Context, session string, t sso.Tokens) {
+	if s.seenHeadsOrigin() == "" || t.Access == "" {
+		return
+	}
+	if err := s.storeSeenTokens(ctx, session, t); err != nil {
+		log.Printf("seen-heads tokens not kept: %v", err)
+	}
+}
+
+func (s *Server) storeSeenTokens(ctx context.Context, session string, t sso.Tokens) error {
+	key, err := s.seenKey()
+	if err != nil {
+		return err
+	}
+	plain, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	sealed, err := crypto.EncryptAESGCMAAD(plain, key, []byte(session))
+	if err != nil {
+		return err
+	}
+	return s.store.Drive().SetLoginTokens(ctx, session, sealed)
+}
+
+// loadSeenTokens opens the tokens of the live sign-in device was linked from: a refresh's that the
+// store refused, else the row's.
+func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (string, sso.Tokens, error) {
+	session, sealed, err := s.store.Drive().BrowserLoginTokens(ctx, user, device)
+	if err != nil {
+		return "", sso.Tokens{}, err
+	}
+	if kept, ok := seenUnstored.Load(session); ok {
+		return session, kept.(sso.Tokens), nil
+	}
+	if sealed == "" {
+		return "", sso.Tokens{}, errSeenNoToken
+	}
+	key, err := s.seenKey()
+	if err != nil {
+		return "", sso.Tokens{}, err
+	}
+	plain, err := crypto.DecryptAESGCMAAD(sealed, key, []byte(session))
+	var t sso.Tokens
+	if err == nil {
+		err = json.Unmarshal(plain, &t)
+	}
+	if err == nil && t.Access == "" {
+		err = errSeenNoToken
+	}
+	return session, t, err
+}
+
+var (
+	seenRefreshes singleflight.Group
+	// seenUnstored holds, by sign-in, tokens a refresh returned that the store refused: KyIdentity
+	// already rotated the refresh token, so the old one in the row must not be used again. Only a
+	// seenRefreshes call writes it or the row.
+	seenUnstored sync.Map
+)
+
+// freshSeenTokens returns the sign-in's tokens, first refreshing an access token near its expiry.
+// One refresh per sign-in runs at a time on this replica; it rereads the tokens so a refresh
+// another request finished is used rather than repeated (KyIdentity treats reuse of a rotated
+// refresh token as theft), and stores tokens the store refused before.
+func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.Tokens, error) {
+	session, t, err := s.loadSeenTokens(ctx, user, device)
+	_, unstored := seenUnstored.Load(session)
+	if err != nil || !unstored && !seenStale(t) {
+		return t, err
+	}
+	v, err, _ := seenRefreshes.Do(session, func() (any, error) {
+		// KyIdentity rotates the refresh token, so a refresh must reach the store even when the
+		// request that started it is cancelled (another waiter shares it, too).
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), seenHeadsClient.Timeout)
+		defer cancel()
+		_, t, err := s.loadSeenTokens(ctx, user, device)
+		if err != nil {
+			return t, err
+		}
+		if seenStale(t) {
+			if t, err = s.kysignon.Refresh(ctx, t.Refresh); err != nil {
+				return sso.Tokens{}, err
+			}
+			seenUnstored.Store(session, t)
+		}
+		if _, ok := seenUnstored.Load(session); ok && s.storeSeenTokens(ctx, session, t) == nil {
+			seenUnstored.Delete(session)
+		}
+		return t, nil
+	})
+	if err != nil {
+		return sso.Tokens{}, err
+	}
+	return v.(sso.Tokens), nil
+}
+
+// seenStale: the access token is near its expiry and a refresh token can renew it.
+func seenStale(t sso.Tokens) bool {
+	return !t.Expiry.IsZero() && t.Refresh != "" && time.Until(t.Expiry) <= seenRefreshMargin
+}
+
+// seenToken gives a vault browser the hex SHA-256 of the access token the relay attaches, which
+// its KyIdentity request signature covers, and the account's KyIdentity subject, which its record
+// operations name. The token itself never leaves the server.
+func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) {
+	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
+	t, err := s.freshSeenTokens(r.Context(), user, device)
+	if err != nil {
+		s.seenUnavailable(w, err)
+		return
+	}
+	u, err := s.store.Users().GetUserByID(r.Context(), user)
+	if err != nil || u.SSOSubject == "" {
+		s.seenUnavailable(w, errors.Join(drive.ErrDenied, err))
+		return
+	}
+	sum := sha256.Sum256([]byte(t.Access))
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeJSON(w, http.StatusOK, map[string]string{"token_sha256": hex.EncodeToString(sum[:]), "sub": u.SSOSubject})
+}
+
+func (s *Server) seenUnavailable(w http.ResponseWriter, err error) {
+	if errors.Is(err, drive.ErrDenied) || errors.Is(err, errSeenNoToken) {
+		s.writeError(w, http.StatusForbidden, "Sign in again to check this workspace against your other devices")
+		return
+	}
+	s.writeError(w, http.StatusBadGateway, "Identity provider unavailable")
+}
+
+// relaySeen forwards one allowlisted seen-heads request to KyIdentity with the sign-in's access
+// token: the same method, the URI the page signed, its KyIdentity-* headers, If-Match on an
+// append, and its body. The answer's status, Content-Type and body come back.
+func (s *Server) relaySeen(w http.ResponseWriter, r *http.Request, user string) {
+	uri, ok := seenHeadsAPI, true
+	switch {
+	case r.Method == http.MethodGet:
+		ok = seenQuery.MatchString(r.URL.RawQuery)
+		uri += "?" + r.URL.RawQuery
+	case r.PathValue("device") != "":
+		ok = seenPinDevice.MatchString(r.PathValue("device")) && r.URL.RawQuery == ""
+		uri += "/pins/" + r.PathValue("device")
+	default:
+		ok = r.URL.RawQuery == ""
+	}
+	header := http.Header{}
+	for _, name := range seenHeaders {
+		v := r.Header.Values(name)
+		ok = ok && len(v) == 1
+		if len(v) == 1 {
+			header.Set(name, v[0])
+		}
+	}
+	if m := r.Header.Values("If-Match"); len(m) > 1 || len(m) == 1 && (r.Method != http.MethodPut || r.PathValue("device") != "") {
+		ok = false
+	} else if len(m) == 1 {
+		header.Set("If-Match", m[0])
+	}
+	if !ok {
+		s.writeError(w, http.StatusBadRequest, "Invalid seen-heads request")
+		return
+	}
+	var body io.Reader
+	if r.Method == http.MethodPut {
+		// The server caps these bodies at seenRequestLimit (Server.ServeHTTP); a longer declared
+		// length is refused before reading, and a body that is not the signed one fails to read.
+		if r.ContentLength > seenRequestLimit {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return
+		}
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			s.writeError(w, http.StatusUnauthorized, "Invalid device credential")
+			return
+		}
+		body = bytes.NewReader(data)
+		header.Set("Content-Type", "application/json")
+	}
+	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
+	_, t, err := s.loadSeenTokens(r.Context(), user, device)
+	if err != nil {
+		s.seenUnavailable(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), seenHeadsClient.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, r.Method, s.seenHeadsOrigin()+uri, body)
+	if err != nil {
+		s.seenUnavailable(w, err)
+		return
+	}
+	req.Header = header
+	req.Header.Set("Authorization", "Bearer "+t.Access)
+	resp, err := seenHeadsClient.Do(req)
+	if err != nil {
+		s.seenUnavailable(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, seenResponseLimit+1))
+	if err != nil || len(data) > seenResponseLimit {
+		s.seenUnavailable(w, errors.New("seen-heads answer unreadable"))
+		return
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(data)
+}
