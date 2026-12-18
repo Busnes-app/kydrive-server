@@ -106,16 +106,22 @@ const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device 
 // TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
 // §4.4 caps). The files still show, read-only, so a manager can move them to a new workspace
 // (reseed, §5.3); the stored intent, the list and the evidence are kept, as the old vault stays.
-export const TOO_MANY = 'This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. Keep this browser\'s data until then.';
+// The reseed works once per account: the full vault keeps its 4096 items of the account's 5632
+// for the account's lifetime, so every workspace then shares the other 1536, about 768 refused
+// writes, and past the account's cap there is no recovery yet (ACCOUNT_TOO_MANY).
+export const RESEED_ONCE = 'Moving a workspace\'s files for this reason works only once per account: afterwards all its workspaces share about 768 more cancelled changes.';
+export const TOO_MANY = `This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. ${RESEED_ONCE} Keep this browser's data until then.`;
 // ACCOUNT_TOO_MANY: the record's evidence is full for the whole account (5632 items for its
 // lifetime, §4.4 caps). Held as TOO_MANY, but moving the files to a new workspace does not help:
 // the new one's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
 export const ACCOUNT_TOO_MANY = 'This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won\'t help. Keep this browser\'s data and tell your administrator.';
-// VAULT_HELD: the account's record holds this vault (a device's cancellation met a cap, §4.4), so
-// every device shows its files only at the held point, read-only. PAST_HOLD: the files changed
-// after that point, so nothing is shown. A reseed or the record reset ends the hold.
-export const VAULT_HELD = 'This workspace is read-only on all your devices, because one of them could not record a cancelled change. To keep working, a manager must move its files to a new workspace.';
-const PAST_HOLD = 'This workspace is read-only on all your devices because one of them could not record a cancelled change, and its files have changed since then, so they are not shown. To keep working, a manager must move its files to a new workspace. Tell your administrator.';
+// VAULT_HELD: the account's record holds this vault (a device's cancellation met a cap, or a full
+// record, §4.4), so every device shows its files only at the held point, read-only. PAST_HOLD: the
+// files changed after that point, so nothing is shown. A reseed or the record reset ends the hold;
+// a hold from the vault's cap carries TOO_MANY's once-per-account caveat.
+const HOLD_RESEED = 'If it reached its limit of cancelled changes, that works only once per account.';
+export const VAULT_HELD = `This workspace is read-only on all your devices, because one of them could not record a cancelled change. To keep working, a manager must move its files to a new workspace. ${HOLD_RESEED}`;
+const PAST_HOLD = `This workspace is read-only on all your devices because one of them could not record a cancelled change, and its files have changed since then, so they are not shown. To keep working, a manager must move its files to a new workspace. ${HOLD_RESEED} Tell your administrator.`;
 // tooManyVaults: the account's record holds its limit of vaults (MaxSeenVaults, from the
 // WebAssembly), so another can't be recorded: none is created, and one past it never opens.
 export const tooManyVaults = (max: number) => `This account has reached its limit of ${max} encrypted workspaces.`;

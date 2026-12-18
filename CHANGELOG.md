@@ -4,6 +4,22 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A full record still learns of a cancellation** (rollback protection spec §4.4;
+  docs/VAULT-INTEGRATION.md "A full record and a cancellation"): when KyIdentity answers
+  `409 seen_heads_full` to an append recording a cancellation, the device claims KyIdentity's
+  cancellation reserve, first for the evidence alone (or the vault's hold past a cap), then for
+  one entry holding every vault (its own at the head it verified), so another device refuses the cancelled
+  write after space is freed. A KyIdentity without the reserve refuses the claim and the device
+  stays held as before. `vaulttest`: `Transport.PutSeen` takes the reserve tier
+  (`ReserveEvidence`, `ReserveHold`), `SeenQuota` gains `Reserve` and `HoldReserve`, `Want`
+  gains `Reserved`, `ServedTransport.HeadEntry` reads the head entry; scenarios
+  `full/reserve-records-the-evidence-two-devices` and
+  `full/past-the-evidence-reserve-every-vault-is-held`, and
+  `full/cancellation-evidence-held-until-space` is renamed
+  `full/without-the-reserve-the-cancelling-device-stays-held`. The web client sends the claim as
+  `reserve`, signed as the append's fifth field. The read-only messages after a vault's cap say
+  the reseed works once per account (`RESEED_ONCE`).
+
 - **A cancellation the record cannot take holds the vault on every device** (rollback protection
   spec §4.4; docs/VAULT-INTEGRATION.md "Record caps"): past an evidence cap or a full cancelled
   list, the device records the vault's hold (`SeenSlot.Held`, one byte per slot) instead of the

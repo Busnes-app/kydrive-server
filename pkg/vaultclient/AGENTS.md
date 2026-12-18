@@ -144,10 +144,16 @@ and the WebAssembly adapter.
   slots unchanged, when the feed already holds the write, on that open or a later one that
   refuses the feed for it), records the vault's hold, never the head alone, when the record cannot take the evidence or
   its own list is full (`TooManyCancelled`, or `AccountTooManyCancelled`; writes held), keeps a
-  hold the record carries (`VaultHeld` read-only, `PastHold` past it), treats KyIdentity's
-  `409 seen_heads_full` (`PutFull`; `SeenServed.Quota` models the retained bytes, an older log a
-  stale pin keeps included) as held, not broken (`RecordFull`: the intent and list stay, the head
-  shows read-only only when the record already holds it), refuses a vault the record has no room
+  hold the record carries (`VaultHeld` read-only, `PastHold` past it), records a
+  cancellation KyIdentity refuses with `409 seen_heads_full` (`PutFull`; `SeenServed.Quota` models
+  the retained bytes, an older log a stale pin keeps included) before it treats the vault as held,
+  since another device would otherwise accept the cancelled write once space is freed: it claims
+  KyIdentity's cancellation reserve (`PutSeen`'s `reserve`, `SeenQuota.Reserve` and `HoldReserve`),
+  first for the evidence alone (or the vault's hold past a cap, `ReserveEvidence`),
+  then for one entry holding every vault (`ReserveHold`), after which no cancellation needs space;
+  a hold moves no head but the cancelling vault's, to the head the open verified; `Want.Reserved` checks the claims. A KyIdentity without the reserve
+  refuses the claim: nothing is recorded and the device is held, not broken (`RecordFull`: the
+  intent and list stay, the head shows read-only only when the record already holds it), refuses a vault the record has no room
   for (`TooManyVaults`; `Usage` is the check before creating one), checks the feed again against every record it re-reads
   while publishing a head (another device's entry may hold newer heads or evidence) and asks
   again for any restart that now covers a floor (`AckRequired`, nothing saved), re-anchors after a seen-heads witness

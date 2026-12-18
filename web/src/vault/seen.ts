@@ -21,7 +21,9 @@ type Link = { sequence: number; previous: string; record: string };
 type Entry = { link: Link; sealed: string; receipt_signature?: string };
 type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: { log_index: number; log: string; sequence: number; hash: string } | null; record_key: { fingerprint: string; generation: number } };
 type Receipt = { log: string; link: Link; signature: string };
-type Write = { log: number; link: { link: Link; sealed: string } };
+// reserve is KyIdentity's cancellation reserve tier the append claims (vaulttest.ReserveEvidence or
+// ReserveHold), absent for an ordinary append.
+type Write = { log: number; link: { link: Link; sealed: string }; reserve?: 'evidence' | 'hold' };
 
 const API = '/api/v1/drive/seen-heads';
 const RELAY = '/api/vault-seen-heads';
@@ -136,13 +138,17 @@ export class SeenRecord {
   }
 
   // put appends one entry with If-Match on the head this device read, signed with the record key
-  // (offered as record_key while KyIdentity has none pinned), and forwards its receipt.
+  // (offered as record_key while KyIdentity has none pinned), and forwards its receipt. An append
+  // claiming the cancellation reserve sends its tier as reserve, and the record key signs it as
+  // the fifth field. A KyIdentity without the reserve refuses the field (400): no answer.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write, l = w.link.link;
+    const reserve = w.reserve === 'evidence' || w.reserve === 'hold' ? w.reserve : undefined;
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,
-      Fields: [String(w.log), String(l.sequence), l.previous || '-', l.record] });
-    const r = await this.send('PUT', API, { log_index: w.log, link: l, sealed: w.link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }) }, this.head);
+      Fields: [String(w.log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
+    const r = await this.send('PUT', API, { log_index: w.log, link: l, sealed: w.link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
+      ...(reserve && { reserve }) }, this.head);
     if (r?.status === 412) return JSON.stringify({ answer: 'precondition_failed' });
     // 409 seen_heads_full: the account's retained bytes, live pins or device rows are used up, so
     // nothing was appended and retrying will not help until space is freed. The device holds the
