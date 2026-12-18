@@ -78,6 +78,9 @@ const counterName = (user: string) => `kydrive-vault-seen-counter:${user}`;
 const seenName = (user: string) => `kydrive-vault-seen:${user}`;
 const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
 const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
+// recordLock serialises the account's seen record across vaults and tabs: one device run reads
+// it, then saves and reports its pin, and another vault's run must not save an older pin over it.
+const recordLock = (user: string) => `kydrive-vault-seen-lock:${user}`;
 // archiveName holds a sealed key replaced while the server held no key for the account (relinkHosted):
 // kept, never read by the app, in case it was the only copy.
 export const archiveName = (user: string, at: number) => `kydrive-vault-archive:${user}:${at}`;
@@ -168,7 +171,8 @@ export class VaultSession {
   // acked: the covering restarts (hashes) the user chose to open in a row of prompts, for one
   // vault; posted: the restart this manager just posted, which opens without asking only if the
   // device names that very restart. holding: the vault whose Web Lock this page holds, so a
-  // check or open inside a write does not ask for it again.
+  // check or open inside a write does not ask for it again. It trusts that this page makes one
+  // session call at a time (EncryptedDrive's serial queue); a second concurrent call would skip it.
   private acked: { vault: string; hashes: string[] } | null = null;
   private posted: { vault: string; restart: string } | null = null;
   private holding = '';
@@ -657,6 +661,13 @@ export class VaultSession {
     });
   }
 
+  // recordLocked runs one device run, from reading the seen record to saving and reporting its pin,
+  // under the account's record lock. It is taken inside a vault's lock, never the other way round.
+  private recordLocked<T>(work: () => Promise<T>): Promise<T> {
+    if (!navigator.locks) throw new VaultRefused(NO_LOCKS);
+    return navigator.locks.request(recordLock(this.user), { mode: 'exclusive' }, work);
+  }
+
   // deviceId is this browser's random ID in the record's entries and KyIdentity's pins.
   private deviceId(): string {
     let id = localStorage.getItem(deviceName(this.user));
@@ -752,7 +763,11 @@ export class VaultSession {
       const seen = this.seenRecord();
       let r: Outcome;
       try {
-        r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [] }, this.transport(vault, seen));
+        r = await this.recordLocked(async () => {
+          const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [] }, this.transport(vault, seen));
+          if (seen && (r.code === 'ok' || r.code === 'too_many_cancelled') && r.shown) await this.reportPin(seen);
+          return r;
+        });
       } catch (e) {
         if (this.isWiped()) throw new DeviceWiped();
         if (this.failure instanceof Error && this.failure.message === MEMBERS_MOVED && attempt < 2) { await this.open(vault); continue; }
@@ -766,19 +781,18 @@ export class VaultSession {
         continue;
       }
       if (r.code !== 'ack_required') this.acked = null;
-      await this.settle(vault, r, seen);
+      await this.settle(vault, r);
       return;
     }
   }
 
   // settle shows what the device answered: files only when it showed a head.
-  private async settle(vault: string, r: Outcome, seen: SeenRecord | null) {
+  private async settle(vault: string, r: Outcome) {
     this.assured = { notRecorded: false, held: false, reduced: false, warning: '' };
     if ((r.code === 'ok' || r.code === 'too_many_cancelled') && r.shown) {
       this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code === 'too_many_cancelled', reduced: r.reduced === true, warning: r.code === 'too_many_cancelled' ? TOO_MANY : '' };
       const cp = this.checkpoints.get(r.shown.log);
       if (cp) await this.finishRestore(cp);
-      if (seen) await this.reportPin(seen);
       return;
     }
     if (r.code === 'ack_required') throw new AckRequired(r.acknowledge, r.ack ?? '');
@@ -878,7 +892,7 @@ export class VaultSession {
     this.failure = null;
     this.offered = notice;
     let r: Outcome;
-    try { r = await this.b.wait<Outcome>('rollbackRestore', { Config: this.deviceConfig(vault) }, this.transport(vault, this.seenRecord())); }
+    try { r = await this.recordLocked(() => this.b.wait<Outcome>('rollbackRestore', { Config: this.deviceConfig(vault) }, this.transport(vault, this.seenRecord()))); }
     catch (e) { if (this.isWiped()) throw new DeviceWiped(); throw this.failure ?? e; }
     finally { this.offered = null; }
     const restart = r.restart as Restart | undefined;

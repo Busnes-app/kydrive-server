@@ -42,6 +42,7 @@ type fakeKySignOn struct {
 	tokens []map[string]any // fields the next /token answers add, in turn; else only access token "a"
 	grants []string         // each /token call's grant_type and refresh_token
 	seen   http.HandlerFunc // the /api/v1/drive/seen-heads routes
+	token  func()           // run as a /token call arrives, before its answer
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -117,6 +118,9 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 		case "/token":
 			_ = r.ParseForm()
 			f.grants = append(f.grants, r.PostForm.Get("grant_type")+" "+r.PostForm.Get("refresh_token"))
+			if f.token != nil {
+				f.token()
+			}
 			answer := map[string]any{"access_token": "a", "token_type": "Bearer", "id_token": f.idToken}
 			if len(f.tokens) > 0 {
 				for k, v := range f.tokens[0] {

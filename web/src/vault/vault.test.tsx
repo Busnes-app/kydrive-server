@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY } from './fake.test-support';
 import { AckRequired, CHUNK, FeedRolledBack, PinChanged, VaultChanged, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
+import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -33,8 +34,8 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-async function readyVault(): Promise<{ s: VaultSession; vault: string; recovery: string }> {
-  const s = new VaultSession('u1', config, fake.bridge);
+async function readyVault(c: typeof config & { identity_origin?: string } = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
+  const s = new VaultSession('u1', c, fake.bridge);
   expect(await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()))).toBe('new');
   const recovery = await s.createKey(PASSPHRASE);
   const vault = await s.createWorkspaceVault('w1');
@@ -257,6 +258,29 @@ describe('vault client', () => {
     expect(refused).toBeInstanceOf(FeedRolledBack);
     expect((refused as FeedRolledBack).canAccept).toBe(true); // a manager may look for a restore
     expect(() => s.list('')).toThrow();
+  });
+
+  it('reads the record and reports its pin under the account\'s record lock, which another vault\'s tab waits for', async () => {
+    const { s } = await readyVault({ ...config, identity_origin: 'https://id.example' });
+    const inner = locks!, held: string[] = [];
+    locks = { asked: [], request: (name: string, o: unknown, work: () => Promise<unknown>) => inner.request(name, o, async () => { held.push(name); try { return await work(); } finally { held.splice(held.indexOf(name), 1); } }) } as unknown as FakeLocks;
+    localStorage.setItem('kydrive-vault-seen:u1', '{}');
+    const during: string[][] = [];
+    vi.spyOn(SeenRecord.prototype, 'reportPin').mockImplementation(async () => { during.push([...held]); });
+    // Another tab, on another vault, is between reading the record and saving its pin.
+    let release!: () => void;
+    const other = locks.request('kydrive-vault-seen-lock:u1', {}, () => new Promise<void>(r => { release = r; }));
+    const runs = fake.runs.length, sync = s.loadTree();
+    await new Promise(r => setTimeout(r, 20));
+    expect(fake.runs.length).toBe(runs);
+    release(); await other; await sync;
+    expect(fake.runs.length).toBe(runs + 1);
+    expect(during).toHaveLength(1);
+    expect(during[0]).toContain('kydrive-vault-seen-lock:u1');
+    // A manager's restart is signed under it too.
+    inner.asked.length = 0;
+    await s.discardOffer();
+    expect(inner.asked).toEqual(['kydrive-vault-seen-lock:u1']);
   });
 
   it('runs the device under this vault\'s Web Lock and passes it the device\'s configuration', async () => {

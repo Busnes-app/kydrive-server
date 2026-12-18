@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -239,6 +240,24 @@ func TestSeenHeadsRelayRefreshes(t *testing.T) {
 	}
 	if hits := x.taken(); len(hits) != 1 || hits[0].header.Get("Authorization") != "Bearer access-two" {
 		t.Fatalf("relayed %v", hits)
+	}
+}
+
+// TestSeenHeadsRelayKeepsARefreshWhenTheRequestEnds: KyIdentity rotates the refresh token, so a
+// refresh finishes and is stored even when the browser's request is cancelled during it.
+func TestSeenHeadsRelayKeepsARefreshWhenTheRequestEnds(t *testing.T) {
+	x := newSeenRelay(t, map[string]any{"access_token": "access-one", "refresh_token": "refresh-one", "expires_in": 30},
+		map[string]any{"access_token": "access-two", "refresh_token": "refresh-two", "expires_in": 3600})
+	ctx, cancel := context.WithCancel(context.Background())
+	x.f.token = cancel
+	serve(x.srv, x.d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app).WithContext(ctx))
+	x.f.token = nil
+	out := serve(x.srv, x.d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app))
+	if out.Code != 200 || !strings.Contains(out.Body.String(), tokenHash("access-two")) {
+		t.Fatalf("token after a cancelled refresh: %d %s", out.Code, out.Body)
+	}
+	if got := strings.Join(x.f.grants, ","); got != "authorization_code ,refresh_token refresh-one" {
+		t.Fatalf("grants %s", got)
 	}
 }
 

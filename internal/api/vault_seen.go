@@ -134,6 +134,10 @@ func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.
 		return t, err
 	}
 	v, err, _ := seenRefreshes.Do(session, func() (any, error) {
+		// KyIdentity rotates the refresh token, so a refresh must reach the store even when the
+		// request that started it is cancelled (another waiter shares it, too).
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), seenHeadsClient.Timeout)
+		defer cancel()
 		_, t, err := s.loadSeenTokens(ctx, user, device)
 		if err != nil || time.Until(t.Expiry) > seenRefreshMargin {
 			return t, err

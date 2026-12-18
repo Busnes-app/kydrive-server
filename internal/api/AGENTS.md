@@ -145,7 +145,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `DeriveKey(EncryptionKey, "kydrive:identity-tokens")`, the session token hash as AAD;
   export-only sign-ins keep none). `GET /api/vault-seen-heads/token` returns only the token's hex
   SHA-256 and the account's subject, refreshing an access token within a minute of expiry (one
-  refresh per sign-in per replica, `singleflight`, rereading the row first). Only the exact URI,
+  refresh per sign-in per replica, `singleflight`, rereading the row first, detached from the request with a 30-second limit, so a cancelled request cannot lose the rotated refresh token). Only the exact URI,
   the four `KyIdentity-*` headers (once each), `If-Match` on an append and the body (at most
   `seenRequestLimit`, also the ServeHTTP cap for these PUTs) cross; answers are capped at
   `seenResponseLimit`; nothing about a body, account or address is logged
