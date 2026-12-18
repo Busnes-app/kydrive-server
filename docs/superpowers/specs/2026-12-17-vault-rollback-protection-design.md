@@ -1,8 +1,15 @@
 # Vault rollback protection: launch closure
 
-Status: **Approved** by the owner, 17 Dec 2026 (revision 5, after council rounds 1–4). Not
-built yet. The cross-device record (§4) blocks the hosted web launch. The owner's decisions are
-in §11.
+Status: **Approved** by the owner, 17 Dec 2026 (revision 5, after council rounds 1–4), and
+amended by the owner's launch decision of 18 Dec (§11, decision 7): the product launches
+**without** the seen-heads witness, which moves to after launch (row 5). Build progress is in
+§9.1. The cross-device record (§4) still blocks the hosted web launch. The owner's decisions
+are in §11.
+
+**Launch configuration.** Wherever this spec says the seen-heads witness checks, names or
+restores something, that applies once row 5 ships. Until then §4.2 "Launch read rule" and
+§4.4 "Launch publish rule" apply, and the record's freshness rests on a live read from
+KyIdentity, not on a witness (§4.2).
 
 This design covers the launch item "Drive rollback protection". A server that is malicious,
 or restored from a backup, must not silently serve an older encrypted tree or file version to
@@ -36,8 +43,22 @@ This document does not redesign that work. It maps the launch item to the built 
     is not part of the signed entries.
   - Tests: `TestVaultWriteIntentSurvivesPrune` (server) and `TestCancelledRecordsOutlivePrune`
     (`pkg/vaultclient`, row 2).
+- **18 Dec, owner decision 7: launch without the seen-heads witness.** Row 5 moves to after
+  launch. The accepted residual is in §1, the launch read and publish rules in §4.2 and §4.4,
+  the deployment contract and drill in §6.1, and the build rows in §9.1.
+- **18 Dec, Security review: cancellation evidence is shared across devices.** A device that
+  cancels a write also records the evidence in the account's seen-heads record, and every
+  device of the account checks the record's evidence before it publishes or shows a feed head
+  (§4.4 "Shared cancellation evidence"). The entry format gains a bounded evidence section.
+- **18 Dec, Security review: no open without a fresh record read.** The equal-pin outage
+  exception is removed. A vault stays closed whenever the record cannot be read fresh, even
+  when the served head equals the local pin (§4.4). This extends decision 3 from writes to
+  reads (§11).
 
 ## Changes since r4
+
+The revision tables below are history. Where they say an entry or the record is witnessed,
+that holds from row 5; the launch configuration (§4.2, §4.4) replaces it until then.
 
 | r4 blocker | Change | Verification |
 |---|---|---|
@@ -102,13 +123,25 @@ gone.
 | R5 | One account, several devices | None | §4 |
 | R6 | New device, cleared profile, recovered account | `FirstOpen` + witness | §4.5 |
 | R7 | A manager, misled by KyDrive, accepts a "restored copy" | A manager signature only | §5 |
-| R8 | KyIdentity restored or malicious | None (the record is new) | §4.2, §4.5 |
+| R8 | KyIdentity restored or malicious | None (the record is new) | At launch: a device's record pin only (§4.2). Row 5: the seen-heads witness (§4.2, §4.5) |
 | R9 | A native client skips checks | Native hosted rollout blocked (#286 §4.4) | §8 |
 
 **Residuals, stated.**
 
-- KyDrive, the feed witness, KyIdentity and the seen-heads witness all rolled back or all
-  malicious together, against a device with no local floor.
+- **At launch (owner decision 7, 18 Dec):** protection rests on one feed witness, the
+  devices' own floors, the KyIdentity record read live, and the honest-restore runbook. An
+  unannounced KyIdentity rollback, from an accidental restore or from tampering, is not
+  detected by a device with no local floor for the vault and no record pin (a new device or a
+  cleared browser). In the worst case such a device accepts an older vault state, for example
+  an older member list, until the rollback is noticed. A device with a record pin detects a
+  record older than its pin, but not one rolled back to a point at or after its pin. Row 5
+  closes this residual.
+- After row 5: KyDrive, the feed witness, KyIdentity and the seen-heads witness all rolled back
+  or all malicious together, against a device with no local floor.
+- A cancelled write placed in the feed by a KyDrive that breaks its cancel contract, between
+  KyDrive's `cancelled` answer and the moment the account's record holds the evidence, can be
+  accepted by another device of the account that opens in that window. Once the record holds
+  the evidence, every device of the account refuses the vault (§4.4).
 - A device's own write between its commit and its publication (§4.4), shown to that user as
   not yet recorded.
 - Other accounts in the same vault: gossip between members comes after launch.
@@ -166,9 +199,20 @@ gone.
   - one slot per vault: vault ID; membership `Head`; feed `Head` with its epoch; and `via`, the
     link hash of the restart a floor moved through, or zeros.
 
+  - an **evidence section** (encoding version 2, §4.4 "Shared cancellation evidence"): one
+    item per cancelled head or cancelled entry record, each the vault ID, the kind (head or
+    entry record) and the 32-byte digest (the head's link hash, or `FeedEntry.Record`). Items
+    are sorted and unique.
+
   The slot count is padded to a bucket of 16, 64, 256, 1024 or 4096 vaults. Accounts above 4096
-  vaults are refused, and hosted plans stay well below that. The ciphertext size is then a
-  function of the bucket alone, because the signature has a fixed size.
+  vaults are refused, and hosted plans stay well below that. The evidence section is padded on
+  its own to 64, 256, 1024 or 4096 items, and is always present (64 items at least), so an
+  account that never cancelled looks like one that did a few times. More than 4096 items per
+  account, or 256 per vault, is refused (§4.4). The ciphertext size is then a function of the
+  two buckets alone, because the signature has a fixed size. The largest entry must stay under
+  KyIdentity's 2 MiB sealed-entry limit, and one full log at the largest buckets must fit its
+  per-account retention quota; row 2b checks both against `SeenEntrySize` and KyIdentity raises
+  the quota if needed (§9.1).
 - **Log.** Entries are `vault.Link`s. The anchor is
   `SHA-256("kydrive-seen-heads-v1" NUL org NUL drive_user NUL key fingerprint NUL log index)`,
   and `Record` is the SHA-256 of the sealed entry.
@@ -197,17 +241,39 @@ gone.
   - `PUT /api/v1/drive/seen-heads` takes `If-Match: <head hash>`. KyIdentity appends only at
     exactly `seq+1` with `prev = head`, answering 412 otherwise, and returns a receipt signed
     by its seen-heads publisher key.
-- **Seen-heads witness.** A second instance of the unchanged `vault-witness` binary, with its
-  own key, database, marker and host (§6.1). Its publisher is KyIdentity's seen-heads key.
+- **Seen-heads witness (row 5, after launch).** A second instance of the unchanged
+  `vault-witness` binary, with its own key, database, marker and host (§6.1). Its publisher is
+  KyIdentity's seen-heads key. It is not deployed at launch (decision 7).
 - **Read rule.** All of these must pass, or the device refuses:
   1. Fetch every entry from the device's record pin (or from the current log's start) to the
      head.
   2. For each entry, check the digest against its link, the hash continuity, the signature,
      and the decryption.
   3. The **floor rule** between each entry and the one before it: every vault slot is kept,
-     with the same heads or later ones. A slot whose log changed must carry `via`.
-  4. A fresh seen-heads witness checkpoint names exactly the head. When the witness is ahead,
-     re-read twice, then refuse.
+     with the same heads or later ones. A slot whose log changed must carry `via`. Every
+     evidence item is kept.
+  4. *(Row 5.)* A fresh seen-heads witness checkpoint names exactly the head. When the witness
+     is ahead, re-read twice, then refuse.
+- **Launch read rule (no seen-heads witness).** Steps 1–3 apply unchanged; step 4 does not.
+  - **Freshness is a live read, and nothing more.** The record counts as read fresh only when
+    this open fetched it from KyIdentity's authenticated GET (bearer token and device
+    signature over TLS) and steps 1–3 passed on that answer. A copy cached from an earlier
+    open, or an answer from any other origin, is never used. No signature attests the time
+    of the read: the per-entry receipt signatures prove only that KyIdentity accepted each
+    entry once, so the device does not rely on them for freshness.
+  - **The record pin is the only check on KyIdentity.** The device stores its record pin
+    after each verified read and append. A served head older than the pin, a fork from it, or
+    a gap in the entries after it (`410 seen_heads_gap`, `404 log_not_found`) is refused with
+    "Can't check this workspace against your other devices". A device with no record pin
+    accepts whatever head KyIdentity serves. That, and a rollback to a point at or after a
+    device's pin, is the launch residual (§1).
+  - **An announced KyIdentity restore.** A device whose record pin is past the restored head
+    refuses, as above. The honest-restore runbook (row 9) announces the restore, and the user
+    then re-checks the device with the account's other devices: the device drops only its
+    record pin, keeps every local vault floor and its cancelled lists, verifies the record
+    from the current log's start, and appends its slots and evidence again (§4.4). It still
+    refuses any feed older than its own floors.
+  - `seen_restored_ms` is written as 0 until row 5. Receipts are not forwarded anywhere.
 
 ### 4.3 Using the floors (fork-safe)
 
@@ -223,17 +289,36 @@ gone.
 
 ### 4.4 Publish before display
 
-1. `CheckFeed` passes and yields head H.
+0. Read the record fresh (§4.2: the read rule after row 5, the launch read rule before). If it
+   cannot be read fresh, stop: the vault stays closed (below).
+1. `CheckFeed` passes and yields head H. Its floors are the local pin and the record slot
+   (§4.3), and its cancelled evidence is the device's own cancelled list **plus** the record
+   head's evidence items for the vault (below).
 2. If the verified record already holds H (or a head whose feed holds H), go to 4.
-3. Otherwise, append an entry with H, forward the receipt, and wait for a seen-heads checkpoint
-   naming it. On a 412, re-read, verify and run §4.3 again, at most 3 times. A lost response is
-   handled by re-reading: if the record now holds H, the append is done.
+3. Otherwise, append an entry with H. After row 5, forward the receipt and wait for a
+   seen-heads checkpoint naming it. At launch (the **launch publish rule**), the append counts
+   only when a fresh re-read, verified from the device's record pin, holds H; KyIdentity's PUT
+   answer alone is not enough. On a 412, re-read, verify and run §4.3 again, at most 3 times.
+   A lost response is handled by re-reading: if the record now holds H, the append is done.
 4. Save the local pin, then show the files.
 
-If step 3 fails, the device shows nothing newer than its last recorded head. A device whose
-local pin equals the served head, and was recorded, opens normally. Anything else gets "Can't
-record this workspace for your other devices right now. Try again shortly", and the vault
-stays closed.
+**When the record is unavailable, the vault stays closed.** This covers every open, including
+one where the served head equals the device's local pin and that pin was recorded. There is no
+equal-pin exception: a device cannot tell, without the record, whether another device of the
+account recorded a newer head that KyDrive and the feed witness have since lost together.
+
+- If step 0 cannot read the record (KyIdentity unreachable or erroring, no access token, or
+  after row 5 no seen-heads checkpoint), the device shows nothing and says "Can't check this
+  workspace against your other devices right now. Try again shortly." A record that is read
+  but fails verification (a gap, a head older than the record pin, a bad entry) is refused
+  with "Can't check this workspace against your other devices", as in §4.2.
+- If step 3 fails, the device shows nothing newer than its last recorded head and says "Can't
+  record this workspace for your other devices right now. Try again shortly." The vault stays
+  closed.
+- A stored write intent keeps its hold either way; reconciliation waits for the record.
+- The one exception is unchanged: in the session that wrote it, a device shows its own
+  just-written head marked "Not yet recorded for your other devices", with further writes held
+  (r2 row 1). It is not pinned, and the next open follows step 0.
 
 **The device's own writes (durable write intent).** A feed link is determined by its
 predecessor and its record, so the head H a write will produce is known before the write is
@@ -274,15 +359,17 @@ sent.
 intent:
 
 - If the verified feed (`CheckFeed` with the device's floors) holds H, publish H (step 3 above).
-  Delete the intent only once a seen-heads checkpoint names an entry that holds H.
+  Delete the intent only once the record holds H by step 3's rule: a seen-heads checkpoint
+  names an entry that holds H (row 5), or at launch a fresh verified re-read holds H.
 - Otherwise, call `POST /api/vaults/{id}/intents/{intent_id}/cancel`. In one transaction,
   KyDrive answers `committed H` if the write committed, or records `cancelled` and answers that.
   A later write carrying a cancelled `intent_id` is refused in its commit transaction. Repeating
   the call returns the same answer. Outcomes are kept 30 days (wire contract above).
   - On `committed H`: read the feed again and publish H as above.
   - On `cancelled`, if the verified feed does not hold H: add the intent's evidence to the
-    device's **cancelled list**, then delete the intent. The evidence is H and the digests of
-    the entry records the write carried (`FeedEntry.Record`, which is position-independent).
+    device's **cancelled list**, then publish it to the record (below), then delete the
+    intent. The evidence is H and the digests of the entry records the write carried
+    (`FeedEntry.Record`, which is position-independent).
   - On `expired`: treat it as unknown and decide from the verified feed. If the feed holds H,
     publish H as above. If not, the write window has long passed, so treat it as `cancelled`.
   - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
@@ -302,11 +389,40 @@ intent:
   - The device shows "This workspace has too many cancelled changes on this device. Ask a
     manager to move it to a new workspace" and the manager reseeds it (§5.3).
 - A damaged or unreadable list closes the vault, as damaged pins do.
-- A cleared profile loses the list; that is the same residual as a cleared intent (below).
+- A cleared profile loses its local list, but not the evidence it already published to the
+  record (below). A cancellation whose evidence was not yet published is the same residual as
+  a cleared intent (below).
+
+**Shared cancellation evidence.** The local list protects only the device that cancelled. The
+account's other devices learn the evidence from the seen-heads record, which carries it in
+every entry's evidence section (§4.2).
+
+- **Publishing.** Holding the per-vault lock, after the local list is saved and before the
+  intent is deleted, the device appends a record entry whose evidence section adds H and every
+  record digest of the write. It keeps every slot and every existing item. The entry counts by
+  §4.4 step 3's rule. Until it counts, the intent stays and the vault stays held. A 412 is
+  handled as in step 3; an unavailable record keeps the hold.
+- **Authenticity.** Items are inside the sealed entry, signed by the account key, so neither
+  KyIdentity nor KyDrive can add, change or read them. The floor rule (§4.2 step 3) makes
+  every item permanent: an entry that drops one is refused, across rollovers and rotations.
+- **Caps.** At most 256 items per vault, matching the local list, and 4096 per account. A
+  cancellation that would exceed either cap is not recorded, the intent is kept, and the
+  vault stays held (`ErrTooManyCancelled`, reseed, §5.3).
+- **Checking.** Every device, on every open, passes the record head's items for the vault to
+  `CheckFeed` together with its own list (§4.4 step 1). This happens before it publishes a
+  head (step 3) and before it shows one (step 4). A feed holding a listed head or record, at
+  any position, is refused.
+- **Order with the local list.** The local list is written first, so a device never deletes
+  an intent whose evidence exists nowhere. A record item that the local list lacks (another
+  device cancelled) is not copied into the local list. Once a device has pinned an entry that
+  holds the item, every entry it accepts later holds it too, by the floor rule.
+- **Other accounts.** Evidence is per account. A member of the vault in another account does
+  not see it; that is the existing gossip residual (§1).
 
 **Late commit after a clear.** On every `CheckFeed`, a served feed is refused if it holds a head
-on the cancelled list, or an entry whose record digest is on it, at any position. Only a KyDrive
-breaking its cancel contract can produce that.
+on the device's cancelled list or in the record's evidence for the vault, or an entry whose
+record digest is on either, at any position. Only a KyDrive breaking its cancel contract can
+produce that.
 
 - The device refuses the vault: "A change this device cancelled was saved anyway. Tell your
   administrator."
@@ -330,20 +446,23 @@ A device with no local floor for a vault is in **reduced assurance** when any of
 
 - the record has no slot for the vault;
 - the log is `continuity: none`;
-- the seen-heads witness checkpoint's `restored_ms` is newer than the head entry's
+- *(row 5)* the seen-heads witness checkpoint's `restored_ms` is newer than the head entry's
   `seen_restored_ms`. That means no device has re-anchored the chain since the witness's own
   restore.
 
-A device with a record pin re-anchors after such a restore: it checks the chain against its pin
-and appends an entry carrying the new `seen_restored_ms`.
+After row 5, a device with a record pin re-anchors after such a restore: it checks the chain
+against its pin and appends an entry carrying the new `seen_restored_ms`. At launch there is no
+witness restore stamp, so only the first two conditions apply. A device with no local floor and
+a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
+serves; that is the launch residual (§1).
 
 In reduced assurance the device shows: "This device has no earlier record of this workspace to
 compare with. Its files match what the witness holds now, but this can't show whether they are
 the newest." The choices are **Open** and **Cancel**, per vault and per device. The same rule
 replaces a first open with no record.
 
-A device that has a local floor uses it in every case. If the record or its witness is
-unavailable, §4.4 applies.
+A device that has a local floor uses it in every case. If the record (or, after row 5, its
+witness) is unavailable, the vault stays closed (§4.4).
 
 ## 5. Restore acceptance
 
@@ -446,23 +565,36 @@ unavailable, §4.4 applies.
 
 ### 6.1 Deployment contract (private runbook, drilled on staging)
 
-- **Seen-heads witness host.** It runs on a host separate from the feed witness and from the
-  cell, with a different backup set and snapshot policy. Each witness's marker sits on a volume
-  its snapshots exclude. There is no `SameFilesystem` warning at startup.
-- **Connections.** Clients reach both witnesses over TLS 1.3 with pinned keys.
-- **Availability target.** Each witness: 99.9 % monthly, measured by the fleet monitor. If the
-  seen-heads witness or KyIdentity is down, vaults with a new head and devices with no local
-  floor stay closed (§4.4). That is a real new dependency, accepted for the guarantee.
+- **At launch there is one witness, the feed witness** (decision 7). Its marker sits on a
+  volume its snapshots exclude, and there is no `SameFilesystem` warning at startup.
+- **Seen-heads witness host (row 5, after launch).** It will run on a host separate from the
+  feed witness and from the cell, with a different backup set and snapshot policy, and its
+  marker on a volume its snapshots exclude (decision 2).
+- **Connections.** Clients reach the feed witness, and KyIdentity's seen-heads routes, over
+  TLS 1.3; the feed witness with pinned keys. After row 5, the seen-heads witness the same way.
+- **Availability target.** The feed witness and KyIdentity's seen-heads routes: 99.9 % monthly
+  each, measured by the fleet monitor. If KyIdentity's seen-heads routes are down, **every
+  vault stays closed on every device**, including opens where the served head equals the local
+  pin (§4.4). That is a real new dependency, accepted for the guarantee (decisions 3 and 7).
 - **Drill** on `staging.krotri.app`, with two profiles of one account and a second account,
   recorded as dated private evidence. It covers:
   - a KyDrive restore with a notice, and one without;
-  - KyDrive and the feed witness restored together;
-  - KyIdentity and the seen-heads witness restored together;
-  - a seen-heads witness outage;
+  - KyDrive and the feed witness restored together, with the second profile holding a newer
+    recorded head;
+  - a KyIdentity outage, including a profile whose local pin equals the served head: both
+    stay closed;
+  - an announced KyIdentity restore: a profile with a record pin refuses, and re-checks with
+    the account's other devices per the runbook (§4.2);
+  - a write cancelled on one profile: both profiles refuse a feed that holds it;
   - a backup that predates a restart;
   - the time to recover for each case.
-- **Residual.** Shared administration of all four systems by one operator remains. It is a
-  stated residual, not an independent failure domain.
+
+  The cases that need the seen-heads witness (KyIdentity and the seen-heads witness restored
+  together, a seen-heads witness outage, re-anchoring after a witness restore) move to row 5's
+  drill.
+- **Residual.** Shared administration of KyDrive, the feed witness and KyIdentity by one
+  operator remains (and of the seen-heads witness after row 5). It is a stated residual, not an
+  independent failure domain.
 
 ### 6.2 Divergence self-check (advisory)
 
@@ -486,7 +618,7 @@ KyDrive holds no member keys, so the job does not run `CheckFeed`. It checks onl
 | Client state | Protects against |
 |---|---|
 | A signed native app, or a web page **Verified by Krotri Verify** (hash-pinned release, extension verdict per the KyVerify notice contract) | R1–R9 as designed, with the §1 residuals |
-| A web page showing the always-on **"Code not verified: you're trusting Krotri's servers for this page."** | Honest restores and rolled-back witnesses or KyIdentity (R1, R3–R6, R8). **Not** a malicious KyDrive (R2, R7), which can serve code without these checks |
+| A web page showing the always-on **"Code not verified: you're trusting Krotri's servers for this page."** | Honest restores and a rolled-back feed witness (R1, R3–R6). R8 (KyIdentity rolled back) only for a device with a record pin until row 5 (§1). **Not** a malicious KyDrive (R2, R7), which can serve code without these checks |
 
 Product copy and the assurance case claim protection against a malicious server only for the
 first row. Org admins can require the first row for key operations with Krotri Verify's
@@ -500,9 +632,12 @@ app is in the second row (owner decision, 17 Dec; §11).
   - **feed:** a dropped statement, a dropped manifest, a fork at the pin, a missing restart, a
     restart covering the pin, skipped epochs, the witness ahead, a fresh device behind the
     witness;
-  - **record:** a stale or replayed record, an intermediate entry that drops a floor, a fork
-    against the local pin, a 412 race, an outage with and without a floor, reduced assurance,
-    a rollover, a gap in a compacted log, a write intent at each crash point, a cancelled intent;
+  - **record:** a stale or replayed record, an intermediate entry that drops a floor or an
+    evidence item, a fork against the local pin, a 412 race, an outage with and without a
+    floor (both closed), reduced assurance, a rollover, a gap in a compacted log, a write
+    intent at each crash point, a cancelled intent, cancellation evidence published and
+    checked across two devices; each record case in the launch configuration (no seen-heads
+    witness) and, from row 5, with the witness;
   - **restore:** a bound notice, notice reuse, a `Lost` or `restored_ms` mismatch, per-device
     acknowledgement.
 - **Real-path tests.** Native hosted rollout (#286 §4.4) requires each client to pass the
@@ -517,22 +652,81 @@ app is in the second row (owner decision, 17 Dec; §11).
 | `internal/drive` | `intent_id` on writes, the outcome table (committed or cancelled, kept 30 days) and the cancel route; check `Notice` on a restart; notice storage and route; the exact notice equality checks; the 256-epoch cap; the self-check job and metrics; restart reports to the fleet monitor's event log |
 | `cmd/vault-browser` (WebAssembly) | Bridge the new functions |
 | `web/` | Publish before display; the per-vault Web Lock and per-intent keys, reconciliation, the lifetime cancelled list (H and record digests, cap 256) and the "Not yet recorded" marker; reduced assurance; notice-gated acceptance; the discard path; per-device acknowledgements |
-| `cmd/vault-witness` | None (a second instance) |
-| KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, per-device needed positions, and compaction only past every linked device's needed position, and the publisher key |
-| Ops (private) | The second witness host, the offline restore key, the notice tool, the drill, and alerts |
+| `cmd/vault-witness` | None (a second instance, row 5, after launch) |
+| KyIdentity (separate PR) | Seen-heads GET/PUT with an exact `If-Match`, paging, per-device needed positions, and compaction only past every linked device's needed position, and the publisher key. Entries stay opaque, so the evidence section needs no route or format change; only the size limits are re-checked (§4.2) |
+| Ops (private) | The offline restore key, the notice tool, the drill, and alerts at launch; the second witness host with row 5 |
 | Docs | `VAULT-INTEGRATION.md` runbook step 3 (notices), `ASSURANCE-CASE.md` (§7 rows, residuals, metadata), the rollback design's residuals, `CHANGELOG.md`, and the owning AGENTS files |
+
+### 9.1 Build rows (status 18 Dec)
+
+| Row | Scope | PR | Status | Change still needed from the 18 Dec revision |
+|---|---|---|---|---|
+| 1 | Server write intents, outcome table, cancel route (§4.4) | #310 | Merged | None |
+| 2 | Client floors, seen-heads record, restore notices (`pkg/vaultclient`) | #309 | Merged | Yes, as row 2b |
+| 2b | Follow-up to rows 2 and 6 for this revision | new | Not started | See below |
+| 3 | Server restore notices, epoch caps, restart reports (§5) | #311 | Merged | None |
+| 4 | KyIdentity seen-heads routes, record key, pins, compaction | KyIdentity #468 | Merged | No route or format change; re-check the size limits (§4.2) |
+| 5 | Seen-heads witness deployment and its client checks | — | **After launch** (decision 7) | Its rollout seeds the witness from the record's head at that time; its drill takes the cases §6.1 moves |
+| 6 | `vaulttest` conformance suite (§8) | #313 | Merged | Yes, as row 2b |
+| 7 | Web client (§4.4, §4.5, §5) | #315 | Open | Yes, see below |
+| 8 | Divergence self-check (§6.2) | #314 | Open | None: it reads only the feed witness |
+| 9 | Full runbook, assurance case and residual docs | — | Not started | The launch residual (§1), the KyIdentity restore step (§4.2) and the §6.1 drill |
+
+**Row 2b** (`pkg/vaultclient` and `vaulttest`, on top of #309 and #313):
+
+- *Launch read (2(b) of the 18 Dec review).* `VerifySeen` refuses a `SeenRead` with no
+  witness key today. Add the launch mode: with no witness configured, it runs steps 1–3 only,
+  and `SeenRecord` reports that the head was not witnessed. The caller supplies only an answer
+  it fetched in this open.
+- *Equal-pin open.* The `Reference` device opens a vault whose served head equals its recorded
+  pin while the record is unavailable (scenario `publish/outage-with-the-recorded-head`). It
+  must stay closed instead, and the scenario's expected outcome changes to `unrecorded`.
+- *Evidence (2(a)).* `SeenEntry` encoding version 2 with the evidence section and its bucket;
+  `CheckSeenFloors` keeps every item; `SeenRecord.Append` and `Rotate` carry the items;
+  `SeenRecord` exposes the items for a vault; `FeedCheck` takes the record's items beside
+  `Cancelled`; the `Reference` device publishes evidence before deleting an intent and holds
+  the vault until it counts. `vaulttest/forge.go` and `TestForgeMatchesWriter` follow the new
+  encoding.
+- *Two devices.* `Scenario` holds one device today. Add a second device (its own `Config.Device`
+  and stored state, with each step naming the device that starts), bump `FixturesVersion`,
+  and run every record scenario in the launch configuration as well as with a witness.
+
+**Row 7** (#315, open):
+
+- It uses the record only when the seen-heads witness is configured, and otherwise runs
+  without it. At launch it must read the record from KyIdentity with no witness configured,
+  and keep every vault closed when the record cannot be read, including the equal-pin case.
+- That needs the KyIdentity access path for the page, still undecided on that PR: without it,
+  every vault stays closed under this rule.
+- It adopts row 2b's evidence publishing and checking through the WebAssembly adapter, and
+  runs the two-device scenarios in the browser suite.
 
 ## 10. Required tests
 
-- **Record:**
-  - KyIdentity replays an older entry, so the witness head does not match: refused;
+- **Record (launch configuration and, from row 5, with the witness):**
+  - KyIdentity serves a head older than a device's record pin: refused;
   - an intermediate entry drops a floor and a later one restores it: refused, including on a
     fresh device;
+  - an intermediate entry drops an evidence item and a later one restores it: refused;
   - a bad digest, signature, account or vault: refused, never ignored;
   - a rollover: accepted, and a forged rollover refused;
+  - an exact `If-Match`, a lost PUT response, and three 412s;
+  - an announced KyIdentity restore: a device with a record pin refuses, and after the
+    re-check keeps its own floors.
+- **Record, row 5 only:**
+  - KyIdentity replays an older entry, so the witness head does not match: refused;
   - KyIdentity and the seen-heads witness restored, with no local floor: reduced assurance;
-  - after a pinned device re-anchors: normal open;
-  - an exact `If-Match`, a lost PUT response, and three 412s.
+  - after a pinned device re-anchors: normal open.
+- **Shared cancellation evidence (two-device conformance, `vaulttest`):**
+  - devices A and B of one account have both recorded head H0. A cancels a write (KyDrive
+    answers `cancelled`) and publishes the evidence. KyDrive then places the cancelled write
+    in the feed and the feed witness names it. A refuses from its local list; B, which never
+    saw the write, refuses from the record's evidence. Neither publishes nor shows it, and
+    neither pins it;
+  - the same with the records replayed at a later position (a different H): both refuse;
+  - the record unavailable when A's cancel answer arrives: A keeps the intent and the hold,
+    and deletes it only once the evidence counts;
+  - B with a cleared profile and no floor: refuses from the record's evidence.
 - **Write intent:**
   - `TestVaultWriteIntentDelayedCommit` (`internal/api`, real witness): the write is held in
     the server by a test hook and its response dropped, the device reloads, and reconciliation
@@ -567,10 +761,14 @@ app is in the second row (owner decision, 17 Dec; §11).
     the drop is refused. A device served a gap is refused.
   - A rotation across a rollover is accepted.
 - **Publish before display:**
-  - a lost PUT, a stalled witness, and A and B opening at once, at each step of §4.4. B never
-    shows a head the record does not hold;
+  - a lost PUT, a stalled witness (row 5), and A and B opening at once, at each step of §4.4.
+    B never shows a head the record does not hold;
   - a device's own write before publication: marker shown, next write held;
-  - an outage with an equal recorded pin (opens) and without one (closed).
+  - an outage with an equal recorded pin and without one: both closed;
+  - **joint rollback during a record outage (two devices):** A and B both record head H1; A
+    then records H2. KyDrive and the feed witness are rolled back together to H1, and the
+    record is unavailable. B, whose local pin equals the served head H1, stays closed. When the
+    record returns, B refuses H1 against A's slot (`rolled_back`).
 - **Forks:**
   - the same sequence with a different hash;
   - an epoch the served restart chain does not reach;
@@ -588,32 +786,47 @@ app is in the second row (owner decision, 17 Dec; §11).
   - the 256 lifetime cap.
 - **Self-check:** a restore to epoch E while the witness knows E+1; a missing checkpoint; a poll
   failure; no per-vault labels.
-- **Mutation checks:** removing any floor check, the record witness check, the floor rule, or
-  the notice binding fails a test.
+- **Mutation checks:** removing any floor check, the floor rule, the evidence check, the
+  record read on an equal-pin open, or the notice binding fails a test; from row 5, so does
+  removing the record witness check.
 - **KyIdentity:** paging; account isolation; retention; account deletion removes the logs.
 - **Native:** §8 through real storage. **Drill:** §6.1, recorded as evidence.
 
-## 11. Decisions (owner, 17 Dec)
+## 11. Decisions (owner, 17 and 18 Dec)
 
 1. **Web launch claim:** the hosted web app claims the second row of §7 only, protection
    against honest restores, until the Krotri Verify envelope ships. This is recorded in
    `docs/agents/user-preferences.md`.
 2. **Seen-heads witness:** a separate small VM, at another provider or location from the feed
    witness, with its own backups. The exact host is proposed before anything is created.
+   Deferred to after launch by decision 7.
 3. **Vault closed when the record cannot be written:** yes (§4.4), with a 99.9 % availability
-   target.
+   target. The 18 Dec review applies the same choice to reads: a vault also stays closed when
+   the record cannot be read fresh, with no equal-pin exception (§4.4). The two rules agree:
+   both prefer a closed vault to an unchecked one. The new reach is that a KyIdentity outage
+   now closes every vault, including read-only opens at an unchanged head, so the 99.9 %
+   target covers KyIdentity's seen-heads reads too (§6.1).
 4. **Operator restore key:** a new key, escrowed separately from the witness key.
 5. **Lifetime cap of 256 epochs and reseed:** yes (§5.3).
 6. **Member gossip:** after launch.
+7. **Launch without the seen-heads witness (18 Dec):** row 5 moves to after launch. The
+   accepted residual at launch is one feed witness plus the honest-restore runbook: an
+   unannounced KyIdentity rollback, from an accidental restore or tampering, is not detected
+   for devices with no local floor (new devices and cleared browsers). The worst case is that
+   such a device accepts an older vault state, such as an older member list, until it is
+   noticed (§1). At launch the client reads the record live from KyIdentity and checks it
+   against its record pin only (§4.2 "Launch read rule").
 
 ## Trust boundary
 
 - **KyIdentity** holds sealed, fixed-size entries per account. It sees the account, the times
   of appends, sequence numbers, and bucket changes (a coarse vault count). These are metadata
-  in the assurance case. It can withhold or replay entries; replay fails the seen-heads witness
-  check unless that witness is rolled back too.
-- **The seen-heads witness** holds an opaque head per account log, plus its update cadence. It
-  is the existing binary.
+  in the assurance case, as is the evidence-section bucket (a coarse count of cancellations).
+  It can withhold or replay entries. At launch nothing but a device's record pin detects a
+  replay (§1); after row 5, replay fails the seen-heads witness check unless that witness is
+  rolled back too. It cannot read, add or remove cancellation evidence.
+- **The seen-heads witness** (row 5, after launch) holds an opaque head per account log, plus
+  its update cadence. It is the existing binary.
 - **The operator restore key** is offline. A notice opens only the routine acceptance UI, for
   one vault and one epoch; a manager's signature is still required.
 - **KyDrive** stores notices (it can withhold, not forge) and exports four unlabelled
