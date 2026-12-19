@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 )
@@ -24,7 +23,7 @@ func (s *Server) handleSignInRoute(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusNotFound, "Not found")
 		return
 	}
-	if !s.allowAttempt("sso-route:"+s.limiterAddr(r), 20, time.Minute) {
+	if !s.allowSSOStart(r, "sso-route") {
 		s.writeError(w, http.StatusTooManyRequests, "Too many sign-in attempts. Try again in a minute.")
 		return
 	}
