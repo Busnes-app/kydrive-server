@@ -26,17 +26,18 @@ var (
 )
 
 type Store struct {
-	db        *sql.DB
-	pg        bool // opened by qmark: PostgreSQL
-	key       []byte
-	names     names // the deployment key's: single-tenant names
-	tenancy   Tenancy
-	orgKeys   orgKeys
-	storage   ObjectStorage // org purge and member erasure object storage (SetObjectStorage)
-	retention time.Duration // how long hidden objects stay in storage (SetObjectStorage)
-	admission Admission
-	meter     VaultMeter
-	now       func() time.Time
+	db         *sql.DB
+	pg         bool // opened by qmark: PostgreSQL
+	key        []byte
+	names      names // the deployment key's: single-tenant names
+	tenancy    Tenancy
+	orgKeys    orgKeys
+	deviceKeys lruCache[deviceKeyCacheKey, *DeviceKey]
+	storage    ObjectStorage // org purge and member erasure object storage (SetObjectStorage)
+	retention  time.Duration // how long hidden objects stay in storage (SetObjectStorage)
+	admission  Admission
+	meter      VaultMeter
+	now        func() time.Time
 }
 
 // SetClock replaces the store's clock (nil restores time.Now). For tests.
@@ -292,7 +293,42 @@ func (s *Store) attempt(ctx context.Context, tx *sql.Tx, f func() error) error {
 }
 
 func (s *Store) transactionOnce(ctx context.Context, f func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	return s.beginTxOnce(ctx, nil, f)
+}
+
+func (s *Store) beginTxOnce(ctx context.Context, opts *sql.TxOptions, f func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = f(tx); err != nil {
+		return asDenied(err)
+	}
+	return tx.Commit()
+}
+
+// readCommittedTransaction runs f in a READ COMMITTED transaction on PostgreSQL (retried on
+// deadlock via qmark.Retry) and a standard transaction on SQLite. Use only for paths that
+// explicitly lock their target rows (FOR UPDATE / FOR SHARE / advisory locks) and do not rely
+// on PostgreSQL SSI predicate locking.
+func (s *Store) readCommittedTransaction(ctx context.Context, f func(*sql.Tx) error) error {
+	if !s.pg {
+		return s.transaction(ctx, f)
+	}
+	opts := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	return qmark.Retry(ctx, func() error { return s.beginTxOnce(ctx, opts, f) })
+}
+
+// readTransaction runs a pure read-only snapshot transaction. On PostgreSQL it uses
+// REPEATABLE READ READ ONLY so readers see one consistent snapshot without taking
+// SERIALIZABLE SIREAD predicate locks or aborting against concurrent writers.
+func (s *Store) readTransaction(ctx context.Context, f func(*sql.Tx) error) error {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.pg {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -655,6 +691,13 @@ func (s *Store) publish(ctx context.Context, user string, f File, v Version, exp
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		if session != "" {
+			if s.pg && v.Size > 0 {
+				// Acquire the quota advisory lock before deleting the upload reservation so
+				// trigger updates to drive_org_usage_buckets always follow the quota lock.
+				if err := lockWorkspaceQuotaScope(ctx, tx, f.Workspace); err != nil {
+					return err
+				}
+			}
 			// Replace the reservation with retained bytes atomically. The normal authorization
 			// and grant checks still run; any refusal rolls the session and its segments back.
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, session); err != nil {
@@ -816,7 +859,7 @@ func (s *Store) publishTX(ctx context.Context, tx *sql.Tx, user string, f File, 
 	if err := parentOK(ctx, tx, f.Workspace, f.Parent); err != nil {
 		return err
 	}
-	if err := fits(ctx, tx, f.Workspace, v.Size); err != nil {
+	if err := s.fits(ctx, tx, f.Workspace, v.Size); err != nil {
 		return err
 	}
 	if expected == 0 {
@@ -868,20 +911,20 @@ const vaultBytes = `(SELECT COALESCE(SUM(vv.size),0) FROM drive_vault_versions v
 
 // fits returns ErrQuota unless workspace can take extra more bytes of retained versions: its
 // quota, or in multi-tenant mode its org's pool grant (pool.go).
-func fits(ctx context.Context, q execQueryer, workspace string, extra int64) error {
+func (s *Store) fits(ctx context.Context, q execQueryer, workspace string, extra int64) error {
 	if err := plaintextOK(ctx, q, workspace); err != nil {
 		return err
 	}
-	return quotaFits(ctx, q, workspace, extra, true)
+	return quotaFits(ctx, q, workspace, extra, true, s.pg, false, true)
 }
 
 // moveFits checks bytes moving into workspace from another workspace of the same org: its
 // quota in single-tenant mode, nothing in multi-tenant mode (the org's net change is 0).
-func moveFits(ctx context.Context, q execQueryer, workspace string, extra int64) error {
+func (s *Store) moveFits(ctx context.Context, q execQueryer, workspace string, extra int64) error {
 	if err := plaintextOK(ctx, q, workspace); err != nil {
 		return err
 	}
-	return quotaFits(ctx, q, workspace, extra, false)
+	return quotaFits(ctx, q, workspace, extra, false, s.pg, false, true)
 }
 
 func uniqueViolation(err error) bool {

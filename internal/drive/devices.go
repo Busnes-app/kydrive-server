@@ -430,62 +430,98 @@ func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
 	return nil
 }
 
+// deviceKeyCacheCap bounds the per-Store LRU cache of parsed device signing keys.
+const deviceKeyCacheCap = 16384
+
+type deviceKeyCacheKey struct {
+	deviceID   string
+	pubkeyHash [32]byte
+}
+
+// DevicePrincipal is the authenticated identity of a live linked device.
+type DevicePrincipal struct {
+	UserID   string
+	DeviceID string
+	OrgID    string
+}
+
+func (s *Store) cachedDeviceKey(id, pubkey string) (*DeviceKey, error) {
+	ck := deviceKeyCacheKey{deviceID: id, pubkeyHash: sha256.Sum256([]byte(pubkey))}
+	if key, ok := s.deviceKeys.get(ck); ok {
+		return key, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(pubkey)
+	if err != nil {
+		return nil, err
+	}
+	key, err := ParseDeviceKey(raw)
+	if err != nil {
+		return nil, err
+	}
+	s.deviceKeys.put(ck, key, deviceKeyCacheCap)
+	return key, nil
+}
+
 // DeviceUser returns the active principal a live device token belongs to. verify gets the device's
 // ID and enrolled key (nil for an unsigned device) and runs before anything else is revealed or
 // written, so a token without its key learns nothing and keeps nothing alive; its error is
 // returned as is. A token revoked in the last 30 days is ErrDeviceRevoked; anything else
 // unusable is ErrDenied.
 func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id string, key *DeviceKey) error) (string, error) {
+	p, err := s.DeviceAuth(ctx, token, verify)
+	return p.UserID, err
+}
+
+// DeviceAuth authenticates a live linked device token and returns its user, device and org IDs.
+// It shares the exact verification order and revocation semantics of DeviceUser while avoiding
+// follow-up UserOrg lookups on every authenticated request.
+func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id string, key *DeviceKey) error) (DevicePrincipal, error) {
 	if !strings.HasPrefix(token, DevicePrefix) {
-		return "", ErrDenied
+		return DevicePrincipal{}, ErrDenied
 	}
 	t := s.nowTime().UTC()
-	var id, user, status, pubkey, platform, created string
+	var id, user, org, status, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
 	var fenced bool
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrDenied
+		return DevicePrincipal{}, ErrDenied
 	}
 	if err != nil {
-		return "", err
+		return DevicePrincipal{}, err
 	}
 	if (platform == VaultBrowserPlatform) != vaultBrowserDevice(ctx) {
-		return "", ErrDenied
+		return DevicePrincipal{}, ErrDenied
 	}
 	var key *DeviceKey
 	if pubkey != "" {
-		raw, err := base64.StdEncoding.DecodeString(pubkey)
-		if err != nil {
-			return "", err
-		}
-		if key, err = ParseDeviceKey(raw); err != nil {
-			return "", err
+		if key, err = s.cachedDeviceKey(id, pubkey); err != nil {
+			return DevicePrincipal{}, err
 		}
 	}
 	// A keyed device proves its key before anything is revealed. A device linked before signing
 	// has only its token: it is still told it was revoked, so it wipes, and refused after that.
 	if key != nil {
 		if err := verify(id, key); err != nil {
-			return "", err
+			return DevicePrincipal{}, err
 		}
 	}
 	if revokedAt != 0 {
 		if t.Sub(time.Unix(revokedAt, 0)) < deviceRevokedKeep {
-			return "", ErrDeviceRevoked{Wipe: wipe == wipeNow, WipePending: wipe == wipeQueued}
+			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow, WipePending: wipe == wipeQueued}
 		}
-		return "", ErrDenied
+		return DevicePrincipal{}, ErrDenied
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
 	if fenced || status != "active" || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
-		return "", ErrDenied
+		return DevicePrincipal{}, ErrDenied
 	}
 	if hardLimit > 0 {
 		createdAt, err := parseDeviceCreated(created)
 		if err != nil {
-			return "", ErrDenied
+			return DevicePrincipal{}, ErrDenied
 		}
 		absDeadline := createdAt.Add(hardLimit)
 		if hardExpiresAt > 0 {
@@ -494,20 +530,20 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 			}
 		}
 		if !t.Before(absDeadline) {
-			return "", ErrDenied
+			return DevicePrincipal{}, ErrDenied
 		}
 	}
 	if key == nil {
 		if err := verify(id, nil); err != nil {
-			return "", err
+			return DevicePrincipal{}, err
 		}
 	}
 	if t.Sub(time.Unix(lastUsed, 0)) >= deviceTouch {
 		if _, err = s.db.ExecContext(ctx, `UPDATE drive_devices SET last_used=? WHERE id=?`, t.Unix(), id); err != nil {
-			return "", err
+			return DevicePrincipal{}, err
 		}
 	}
-	return user, nil
+	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org}, nil
 }
 
 // Devices lists the user's live (unrevoked and unexpired) devices.

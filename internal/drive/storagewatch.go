@@ -51,6 +51,28 @@ var storageReappeared = expvar.NewInt("kydrive_storage_reappeared")
 // StorageReappeared is how many objects reappeared after their hide (an alert counter).
 func StorageReappeared() int64 { return storageReappeared.Value() }
 
+// readCommittedExec runs one single-row write at READ COMMITTED on PostgreSQL so high-volume
+// pending-write journal rows keyed by UUID never take SERIALIZABLE SIREAD predicate locks or
+// enter 250-attempt retry loops against ReconcileWrites or PurgeOrgs.
+func (s *Store) readCommittedExec(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	if !s.pg {
+		return s.db.ExecContext(ctx, q, args...)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 // RecordPendingWrite records, before any request of it is sent, an S3 publish of key whose
 // last request ends by deadline (objects.WriteJournal.Begin). Until ClearPendingWrite it is
 // unresolved: a failure, a timeout or a crash leaves it recorded, and the dates in its org
@@ -60,7 +82,7 @@ func (s *Store) RecordPendingWrite(ctx context.Context, key string, deadline tim
 	if org == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES(?,?,?,0)
+	_, err := s.readCommittedExec(ctx, `INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES(?,?,?,0)
 ON CONFLICT(key) DO UPDATE SET at=excluded.at,hidden=0`, key, org, deadline.UnixMilli())
 	return err
 }
@@ -72,7 +94,7 @@ func (s *Store) ClearPendingWrite(ctx context.Context, key string) error {
 	if keyOrg(key) == "" {
 		return nil
 	}
-	n, err := rowsAffected(s.db.ExecContext(ctx, `DELETE FROM drive_unresolved_writes WHERE key=? AND hidden=0`, key))
+	n, err := rowsAffected(s.readCommittedExec(ctx, `DELETE FROM drive_unresolved_writes WHERE key=? AND hidden=0`, key))
 	if err == nil && n != 1 {
 		err = fmt.Errorf("%w: the write of %s was already reconciled", ErrConflict, key)
 	}

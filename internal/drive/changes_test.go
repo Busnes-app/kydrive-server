@@ -305,6 +305,7 @@ var noChange = map[string]string{
 	"CreateWorkspace":            "workspace lists carry access (Decision 1)",
 	"DeleteWorkspace":            "an empty one takes its change log with it; a recoverable one only takes access away",
 	"DeletedWorkspaces":          "read",
+	"DeviceAuth":                 "credential check",
 	"DeviceUser":                 "credential check",
 	"Devices":                    "read",
 	"EnsurePersonalWorkspace":    "workspace lists carry access (Decision 1)",

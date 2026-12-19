@@ -13,9 +13,6 @@ import (
 )
 
 const liveCheckpointCharge = `(checkpoint_digest IS NOT NULL OR checkpoint_until>unixepoch())`
-const vaultCheckpointBytes = `SELECT COALESCE(SUM(x.checkpoint_size),0)
-FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
-WHERE b.org_id=?1 AND ` + liveCheckpointCharge
 
 // VaultRelayGrant is the scope of a MAC-verified grant. Only the relay API supplies one.
 type VaultRelayGrant struct {
@@ -58,18 +55,22 @@ WHERE blob=? AND checkpoint_object=? AND checkpoint_digest IS NULL`, blob, objec
 			}
 		}
 	}()
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+	if err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		if err := grant.checkCheckpoint(ctx, tx, blob, true, clock); err != nil {
 			return err
 		}
+		forUpdate := ""
+		if s.pg {
+			forUpdate = " FOR UPDATE"
+		}
 		var taken bool
-		if err := tx.QueryRowContext(ctx, `SELECT `+liveCheckpointCharge+` FROM drive_vault_editor_blobs WHERE blob=?`, blob).Scan(&taken); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT `+liveCheckpointCharge+` FROM drive_vault_editor_blobs WHERE blob=?`+forUpdate, blob).Scan(&taken); err != nil {
 			return err
 		}
 		if taken {
 			return vault.ErrConflict
 		}
-		if err := vaultFits(ctx, tx, grant.Org, grant.Vault, size); err != nil {
+		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, size, s.pg, true); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE drive_vault_editor_blobs
@@ -92,7 +93,7 @@ SET checkpoint_object=?,checkpoint_size=?,checkpoint_until=unixepoch()+60 WHERE 
 	if v.Size != size {
 		return vault.ErrInvalid
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		if err := grant.checkCheckpoint(ctx, tx, blob, true, clock); err != nil {
 			return err
 		}
@@ -114,7 +115,8 @@ WHERE blob=? AND checkpoint_object=? AND checkpoint_until>unixepoch()`, v.Digest
 func (s *Store) ReadVaultCheckpoint(ctx context.Context, st objects.Store, grant VaultRelayGrant, blob string, clock func() time.Time) (io.ReadSeekCloser, error) {
 	var object string
 	var size int64
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		object, size = "", 0
 		if err := grant.checkCheckpoint(ctx, tx, blob, false, clock); err != nil {
 			return err
 		}

@@ -198,6 +198,19 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		ipHasher:  iphash.New(),
 	}
 	s.vaultBudget = defaultVaultBudget
+	if d := st.Drive(); d != nil && (cfg.Drive.CompletionCellLimit > 0 || cfg.Drive.CompletionOrgLimit > 0 || cfg.Drive.CompletionQueueLimit > 0) {
+		a := drive.DefaultAdmission
+		if cfg.Drive.CompletionCellLimit > 0 {
+			a.Cell = cfg.Drive.CompletionCellLimit
+		}
+		if cfg.Drive.CompletionOrgLimit > 0 {
+			a.Org = cfg.Drive.CompletionOrgLimit
+		}
+		if cfg.Drive.CompletionQueueLimit > 0 {
+			a.Queue = cfg.Drive.CompletionQueueLimit
+		}
+		d.SetAdmission(a)
+	}
 	s.csp = defaultCSP
 	if origins, err := config.CryptPadOrigins(cfg.Vault, cfg.Server.AppURL, cfg.Server.Environment == "development"); err == nil && len(origins) == 2 {
 		s.cryptPadOrigins = origins

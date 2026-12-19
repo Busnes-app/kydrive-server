@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -240,10 +241,56 @@ func (s *Store) SweepOrphans(ctx context.Context, st objects.Store, grace time.D
 	return removed, err
 }
 
+const orphanCheckBatch = 500
+
 // sweepOrphans sweeps one namespace, removing each orphan where it was listed.
 func (s *Store) sweepOrphans(ctx context.Context, st objects.Store, grace time.Duration) (int, error) {
 	cutoff := time.Now().Add(-grace)
-	var drafts, orphans []string
+	var drafts, orphans, batch []string
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		var ph strings.Builder
+		args := make([]any, len(batch))
+		for i, name := range batch {
+			if i > 0 {
+				ph.WriteByte(',')
+			}
+			ph.WriteByte('?')
+			ph.WriteString(strconv.Itoa(i + 1))
+			args[i] = name
+		}
+		in := ph.String()
+		q := `SELECT blob FROM drive_versions WHERE blob IN (` + in + `)
+UNION SELECT blob FROM drive_vault_versions WHERE blob IN (` + in + `)
+UNION SELECT checkpoint_object FROM drive_vault_editor_blobs WHERE checkpoint_object IN (` + in + `) AND ` + liveCheckpointCharge + `
+UNION SELECT blob FROM drive_public_links WHERE blob IN (` + in + `) AND released=0`
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		referenced := make(map[string]bool, len(batch))
+		for rows.Next() {
+			var blob string
+			if err := rows.Scan(&blob); err != nil {
+				rows.Close()
+				return err
+			}
+			referenced[blob] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, name := range batch {
+			if !referenced[name] {
+				orphans = append(orphans, name)
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
 	err := st.List(ctx, func(name string, modified time.Time) error {
 		if modified.After(cutoff) {
 			return nil
@@ -255,13 +302,15 @@ func (s *Store) sweepOrphans(ctx context.Context, st objects.Store, grace time.D
 		if _, err := BlobPath("", name); err != nil {
 			return nil
 		}
-		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_versions WHERE blob=?1)+(SELECT COUNT(*) FROM drive_vault_versions WHERE blob=?1)+(SELECT COUNT(*) FROM drive_vault_editor_blobs WHERE checkpoint_object=?1 AND `+liveCheckpointCharge+`)+(SELECT COUNT(*) FROM drive_public_links WHERE blob=?1 AND released=0)`, name).Scan(&n); err != nil || n > 0 {
-			return err
+		batch = append(batch, name)
+		if len(batch) >= orphanCheckBatch {
+			return flushBatch()
 		}
-		orphans = append(orphans, name)
 		return nil
 	})
+	if err == nil {
+		err = flushBatch()
+	}
 	if err != nil {
 		return 0, err
 	}

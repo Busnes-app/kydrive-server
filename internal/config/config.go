@@ -96,9 +96,12 @@ func (v VaultConfig) NoticeTrust() vault.NoticeTrust {
 	return vault.NoticeTrust{Deployment: v.Deployment, Keys: v.RestoreKeys}
 }
 
-// DriveConfig bounds resumable uploads, in bytes.
+// DriveConfig bounds resumable uploads and completion admission.
 type DriveConfig struct {
-	MaxFileSize int64 `json:"max_file_size"`
+	MaxFileSize          int64 `json:"max_file_size"`
+	CompletionCellLimit  int   `json:"completion_cell_limit,omitempty"`
+	CompletionOrgLimit   int   `json:"completion_org_limit,omitempty"`
+	CompletionQueueLimit int   `json:"completion_queue_limit,omitempty"`
 	// KyPostURL (KYDRIVE_KYPOST_URL, https://host) and KyPostSecret (KYDRIVE_KYPOST_SECRET_FILE,
 	// at least 32 bytes) pair KyPost from the environment; empty leaves pairing to KyIdentity.
 	KyPostURL    string `json:"kypost_url,omitempty"`
@@ -438,6 +441,20 @@ func load(existing bool) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	completionCell := envInt("KYDRIVE_COMPLETION_CELL_LIMIT", 64)
+	completionOrg := envInt("KYDRIVE_COMPLETION_ORG_LIMIT", 4)
+	completionQueue := envInt("KYDRIVE_COMPLETION_QUEUE_LIMIT", 32)
+	if len(invalid) == 0 {
+		if completionCell < 1 || completionCell > 10000 {
+			return nil, fmt.Errorf("KYDRIVE_COMPLETION_CELL_LIMIT must be between 1 and 10000")
+		}
+		if completionOrg < 1 || completionOrg > 1000 {
+			return nil, fmt.Errorf("KYDRIVE_COMPLETION_ORG_LIMIT must be between 1 and 1000")
+		}
+		if completionQueue < 1 || completionQueue > 10000 {
+			return nil, fmt.Errorf("KYDRIVE_COMPLETION_QUEUE_LIMIT must be between 1 and 10000")
+		}
+	}
 	issuer := getEnv("KY_KYSIGNON_ISSUER", "")
 	if multi && !multiTenantBuild {
 		return nil, fmt.Errorf("KYDRIVE_TENANCY=multi is not available in this release")
@@ -535,7 +552,12 @@ func load(existing bool) (*Config, error) {
 			SecretKey:     getEnv("KY_CAPTCHA_SECRET_KEY", ""),
 			DifficultyPoW: envInt("KY_CAPTCHA_POW_DIFFICULTY", 100000),
 		},
-		Drive: DriveConfig{MaxFileSize: maxFile},
+		Drive: DriveConfig{
+			MaxFileSize:          maxFile,
+			CompletionCellLimit:  completionCell,
+			CompletionOrgLimit:   completionOrg,
+			CompletionQueueLimit: completionQueue,
+		},
 	}
 
 	if len(invalid) > 0 {

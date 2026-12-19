@@ -115,9 +115,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   and live vault membership. The optional browser origin gets credential-free CORS on vault
   device exchange and vault API routes. Browser approval uses the exact configured callback
   and the existing authenticated session, CSRF and step-up checks.
-- Vault device routes (`vaultDevice`, DB-M1): a per-replica, in-memory per-address ceiling
-  (`VaultBudget.IP`, 6000/min) runs before the signature check; after it, shared budgets per
-  `(org, user, device)` (1200/min) and per org (60000/min). `TestVaultBudgetsArePerDeviceAndOrg`.
+- Vault device routes (`vaultDevice`, DB-M1): authenticate via `drive.DeviceAuth` (single lookup returning user, device and org IDs) and enforce per-replica, in-memory ceilings (`allowLocal`): per client address (`VaultBudget.IP`, 6000/min) before the signature check, and per `(org, user, device)` (1200/min) and per org (60000/min) after it. `TestVaultBudgetsArePerDeviceAndOrg`.
 - Vault replay (`replay.go`) accepts an optional terminal membership record and per-rekey
   public authority proofs under the signed-device JSON limit. Proofs authorize replay only.
 - Vault recovery routes (`vault_recovery.go`) are `vaultDevice` routes: they take the vault
