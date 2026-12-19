@@ -101,6 +101,26 @@ describe('seen-heads record', () => {
     expect(hashes).toBe(2);
   });
 
+  it('shares the token hash across a page\'s records, asks again after a 401 and forgets it at sign_in_again', async () => {
+    serve(() => json(page(0, [1, 2], false, 2)));
+    const token = { tokenSHA256: '', sub: '' };
+    const shared = (t = 'tok') => new SeenRecord(bridge, ORIGIN, request(t), null, token);
+    await shared().heads(read());
+    await shared().heads(read());
+    expect(hashes).toBe(1); // each check builds a new record, but the hash is asked for once
+    expect(token).toEqual({ tokenSHA256: 'tok-hash', sub: 'sub-1' });
+    // A refreshed token: KyIdentity refuses the old hash once, and every later record uses the new one.
+    let refused = false;
+    serve(url => url.pathname === RELAY && !refused ? (refused = true, json({ error: 'invalid_token' }, 401)) : json(page(0, [1, 2], false, 2)));
+    await shared('tok2').heads(read());
+    expect(hashes).toBe(2);
+    expect(token.tokenSHA256).toBe('tok2-hash');
+    // The sign-in ended: the shared hash is forgotten, so no later record signs with it.
+    serve(() => json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403));
+    await shared('tok2').heads(read());
+    expect(token).toEqual({ tokenSHA256: '', sub: '' });
+  });
+
   it('stops asking once KyDrive says the sign-in ended (sign_in_again), and relays nothing', async () => {
     const ended = async (method: string, path: string) => {
       if (path === '/api/vault-seen-heads/token') { hashes++; return json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403); }
