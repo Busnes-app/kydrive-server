@@ -139,6 +139,81 @@ func TestFleetGuessWindowSpansReplicas(t *testing.T) {
 	needsProof("after the owner signed in", code, body, a)
 }
 
+// Each replica keys per-address windows (per-IP and per-account sign-in) under its own iphash
+// key, so they bind per replica. ponytail: an address meets at most replicas x limit; the
+// upgrade path is a replica-shared ephemeral key. Address-free windows stay shared.
+func TestReplicaSignInWindows(t *testing.T) {
+	m, b := twoReplicas(t)
+	for i := 1; i <= 20; i++ {
+		if code := exemptCall(t, m.srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
+			t.Fatalf("attempt %d answered %d, want 400", i, code)
+		}
+	}
+	if code := exemptCall(t, m.srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusTooManyRequests {
+		t.Fatalf("attempt 21 answered %d, want 429", code)
+	}
+	if code := exemptCall(t, b, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
+		t.Fatalf("the other replica answered %d; its own key gives the address its own window", code)
+	}
+	login := func(srv *api.Server, ip, pass string) int {
+		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"staff","password":"`+pass+`"}`, ip, "", nil).Code
+	}
+	for i := 1; i <= 10; i++ {
+		if code := login(m.srv, "198.51.100.21:1", "WrongPass123!"); code != http.StatusUnauthorized {
+			t.Fatalf("guess %d answered %d", i, code)
+		}
+	}
+	if code := login(m.srv, "198.51.100.21:1", "SuperSecretPass123!"); code != http.StatusForbidden {
+		t.Fatalf("the right password without proof passed an exhausted window: %d, want 403 proof_required", code)
+	}
+	if code := login(b, "198.51.100.22:1", "SuperSecretPass123!"); code != http.StatusOK {
+		t.Fatalf("the owner from another client answered %d", code)
+	}
+	if !api.AllowAttemptForTest(m.srv, "password-change-user:x", 1, time.Minute) || api.AllowAttemptForTest(b, "password-change-user:x", 1, time.Minute) {
+		t.Fatal("an address-free window is not shared between replicas")
+	}
+}
+
+// In multi-tenant mode a spent per-client window asks for the same proof as the fleet window
+// instead of refusing, so a guesser who shares the owner's address (an office NAT) cannot keep
+// the owner out: from that same address, the right password without proof gets
+// proof_required, and with a valid proof it signs in.
+func TestSpentClientWindowTakesAProof(t *testing.T) {
+	m, _ := twoReplicas(t)
+	m.cfg.Captcha.DifficultyPoW = 2000 // proofs at 20 000
+	const office = "198.51.100.50:1"
+	login := func(pass, proof string) (int, string, auth.PoWChallenge) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"username": "staff", "password": pass, "proof_token": proof})
+		w := exemptCall(t, m.srv, "POST", "/api/auth/login", string(body), office, "", nil)
+		var a struct {
+			Code      string            `json:"code"`
+			Challenge auth.PoWChallenge `json:"challenge"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &a)
+		if w.Code == http.StatusForbidden && (a.Code != "proof_required" || a.Challenge.MaxNumber != 20000) {
+			t.Fatalf("403 without a proof_required challenge: %s", w.Body)
+		}
+		return w.Code, w.Body.String(), a.Challenge
+	}
+	for i := 1; i <= 10; i++ {
+		if code, body, _ := login("WrongPass123!", ""); code != http.StatusUnauthorized {
+			t.Fatalf("guess %d answered %d %s", i, code, body)
+		}
+	}
+	code, body, challenge := login("SuperSecretPass123!", "")
+	if code != http.StatusForbidden {
+		t.Fatalf("the right password from the spent address without proof: %d %s, want 403 proof_required", code, body)
+	}
+	if code, body, _ := login("SuperSecretPass123!", solveChallenge(t, challenge)); code != http.StatusOK {
+		t.Fatalf("the right password with proof from the same address: %d %s", code, body)
+	}
+	var fleet int
+	if err := m.db.QueryRow(`SELECT hits FROM shared_windows WHERE key = 'login-account:staff'`).Scan(&fleet); err != nil || fleet != 10 {
+		t.Fatalf("the fleet window holds %d (%v), want the 10 guesses", fleet, err)
+	}
+}
+
 // After rate-limited requests in shared mode, no table holds the client's address or its /64:
 // shared_windows carries iphash tokens only, and the limits still bind per address.
 func TestSharedStateHoldsNoClientAddress(t *testing.T) {

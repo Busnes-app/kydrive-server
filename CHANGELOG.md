@@ -13,8 +13,8 @@ Interface and behaviour changes, newest first.
   hashes under its own key, so per-address windows bind per replica. Password guesses there
   (sign-in, step-up and a password change's current password) also meet a new shared window
   keyed on the account alone, 20 per 15 minutes across every client and replica, so spreading
-  guesses over replicas gains nothing. It slows guessing and never locks out: once the window
-  is spent, each attempt on that account needs `proof_token`, a single-use proof-of-work
+  guesses over replicas gains nothing. It slows guessing and never locks out: once that window,
+  or the address's own window of 10, is spent, each attempt needs `proof_token`, a single-use proof-of-work
   solution at ten times the CAPTCHA difficulty. Without one, the attempt is answered
   `403 proof_required` with the challenge to solve. The right password with a proof still signs
   in from anywhere, and a correct password never resets the window. Single-process installs are

@@ -490,8 +490,8 @@ type guessVerdict int
 
 const (
 	guessAllowed    guessVerdict = iota
-	guessRefused                 // the client's own window is spent
-	guessNeedsProof              // the fleet window is spent and no valid proof came with it
+	guessRefused                 // the client's own window is spent (single-process installs)
+	guessNeedsProof              // a window is spent (multi-tenant) and no valid proof came with it
 )
 
 // guessProofDifficulty is the proof-of-work difficulty a guess needs past the fleet window.
@@ -503,17 +503,24 @@ func (s *Server) guessProofDifficulty() int {
 	return base * guessProofFactor
 }
 
-// allowGuess reserves one password guess against username: the client's account window, then
-// the fleet-wide one. Past the fleet window it slows guessing and never locks out: the guess
-// goes ahead only with proof, a single-use proof-of-work solution (spent on every replica) at
-// guessProofDifficulty, so the right password still works for whoever pays it. A refusal hands
-// back what it reserved, since nothing was guessed.
+// allowGuess reserves one password guess against username: the client's account window and,
+// in multi-tenant PostgreSQL, the fleet-wide one. There a spent window, the client's or the
+// fleet's, slows guessing and never locks out: the guess goes ahead only with proof, a
+// single-use proof-of-work solution (spent on every replica) at guessProofDifficulty, so the
+// right password still works for whoever pays it, even from an address a guesser shares. A
+// refusal hands back what it reserved, since nothing was guessed. Single-process installs keep
+// the plain per-client window, which a guess from elsewhere never touches.
 func (s *Server) allowGuess(r *http.Request, username, proof string) guessVerdict {
 	client := s.accountKey("login-user", username, r)
-	if !s.allowAttempt(client, clientGuessLimit, guessWindow) {
-		return guessRefused
+	if s.shared == nil {
+		if !s.allowAttempt(client, clientGuessLimit, guessWindow) {
+			return guessRefused
+		}
+		return guessAllowed
 	}
-	if s.shared != nil && !s.allowAttempt(fleetGuessKey(username), fleetGuessLimit, guessWindow) &&
+	clientOK := s.allowAttempt(client, clientGuessLimit, guessWindow)
+	fleetOK := s.allowAttempt(fleetGuessKey(username), fleetGuessLimit, guessWindow)
+	if (!clientOK || !fleetOK) &&
 		(proof == "" || !s.powSpent.VerifyAtLeast(proof, s.config.Security.SessionSecret, s.guessProofDifficulty())) {
 		s.refundAttempt(client)
 		s.refundAttempt(fleetGuessKey(username))

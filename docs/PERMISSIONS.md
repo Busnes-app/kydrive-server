@@ -41,7 +41,7 @@ This preserves the directory account and revokes its existing sessions; sign in 
 
 ### Break-glass sign-in after `proof_required`
 
-Hosted password guesses for one account share a window across every client and replica: 20 per 15 minutes. Past it, KyDrive slows guessing and never locks the account out. Each further attempt, the right password included, also needs `proof_token`, a single-use solution to a proof-of-work challenge at ten times `KY_CAPTCHA_POW_DIFFICULTY`. A password change's current-password check follows the same rule. Hosted step-up never takes a password. A request without the token gets:
+Hosted password guesses for one account share a window across every client and replica: 20 per 15 minutes. Each address also has its own window of 10 per account. Past either one, KyDrive slows guessing and never locks the account out, even for someone who shares a guesser's address. Each further attempt, the right password included, also needs `proof_token`, a single-use solution to a proof-of-work challenge at ten times `KY_CAPTCHA_POW_DIFFICULTY`. A password change's current-password check follows the same rule. Hosted step-up never takes a password. A request without the token gets:
 
 ```http
 HTTP/1.1 403 Forbidden
@@ -65,7 +65,7 @@ curl -sS -c kydrive.cookies -H 'Content-Type: application/json' \
   https://drive.example.com/api/auth/login
 ```
 
-A challenge expires after five minutes and a token buys exactly one attempt, on any replica. A wrong password with a valid token gets the usual `401 Invalid credentials`, and the next attempt needs a new token. A correct password does not reset the window: it stays spent until 15 minutes after its first guess.
+A challenge expires after five minutes and a token buys exactly one attempt, on any replica. A wrong password with a valid token gets the usual `401 Invalid credentials`, and the next attempt needs a new token. A correct password does not reset the shared window: it stays spent until 15 minutes after its first guess.
 
 ## Sharing
 
