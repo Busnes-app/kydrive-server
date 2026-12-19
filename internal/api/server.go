@@ -308,8 +308,8 @@ func (s *Server) allowAttempt(key string, limit int, window time.Duration) bool 
 	return s.allowLocal(key, limit, window)
 }
 
-// allowLocal is allowAttempt in this replica's memory only: no database round trip, for a
-// ceiling that runs before authentication.
+// allowLocal is allowAttempt in this replica's memory only: no database round trip, used for
+// pre-authentication ceilings and high-frequency signed vault request budgets.
 func (s *Server) allowLocal(key string, limit int, window time.Duration) bool {
 	now := s.now()
 	s.attemptsMu.Lock()
