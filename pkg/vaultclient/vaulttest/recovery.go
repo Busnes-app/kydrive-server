@@ -49,6 +49,15 @@ func withGeneration(s State, generation int64) State {
 	return s
 }
 
+// storedAt is a refusal that changes nothing but the generation floor, which rose when the read
+// verified (§7.5 step 4).
+func storedAt(s State, generation int64) func(*Want) {
+	return func(w *Want) {
+		st := withGeneration(s, generation)
+		w.Stored = &st
+	}
+}
+
 func (g *generator) recovery() error {
 	p, b := g.p, g.b
 	// T is the restored snapshot: the record holding B. After T a device appended P.
@@ -64,7 +73,7 @@ func (g *generator) recovery() error {
 		Stored: pastT, Steps: []Step{
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), at(recT.served(), genA)), Want: refusal(SeenRefused, &b)},
 			{Action: ActionRecheck, Want: Want{Code: OK, Stored: &unpinned}},
-			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), at(recT.served(), genA)), Want: refusal(RolledBack, &b)},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), at(recT.served(), genA)), Want: refusal(RolledBack, &b).with(storedAt(unpinned, genA))},
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), at(recT.served(), genA)),
 				Want: g.shows(withGeneration(unpinned, genA), p).with(func(w *Want) { w.Appends = 1 })},
 		}})
@@ -74,7 +83,7 @@ func (g *generator) recovery() error {
 			g.shows(withGeneration(beforeT, genA), p).with(func(w *Want) { w.Appends = 1 }))})
 	g.add(Scenario{Name: "restore/unpinned-floor", Spec: "KyIdentity #473 §7.6 case 3: no record pin, a local floor: opens on the floor and refuses an older feed",
 		Stored: unpinned, Steps: []Step{
-			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), at(recT.served(), genA)), Want: refusal(RolledBack, &b)},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), at(recT.served(), genA)), Want: refusal(RolledBack, &b).with(storedAt(unpinned, genA))},
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), at(recT.served(), genA)),
 				Want: g.shows(withGeneration(unpinned, genA), p).with(func(w *Want) { w.Appends = 1 })},
 		}})
@@ -147,7 +156,7 @@ func (g *generator) discards() error {
 	cut.Put = []string{PutAnchorOnly}
 	g.add(Scenario{Name: "discard/start-cut-short-after-the-anchor", Spec: "KyIdentity #473 §7.5 step 6: a start whose first entry was lost after its anchor is unrecorded, and the next open writes that log's first entry",
 		Stored: floor, Steps: []Step{
-			{Action: ActionOpen, Served: withSeen(g.honest(g.full), cut), Want: refusal(Unrecorded, nil)},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), cut), Want: refusal(Unrecorded, nil).with(storedAt(floor, 9))},
 			{Action: ActionOpen, Served: g.carriedAt(g.full, 9), Want: g.shows(withGeneration(floor, 9), p).with(func(w *Want) { w.Appends = 1 })},
 		}})
 	// The same cut-short start above log 0, but the witness holds an entry past that log's
@@ -161,6 +170,16 @@ func (g *generator) discards() error {
 	g.add(Scenario{Name: "discard/start-cut-short-witness-past-the-anchor", Spec: "KyIdentity #473 §7.5 step 6 with §4.2: KyIdentity serves a started log holding its anchor alone, but the witness holds more of that log: refused",
 		Stored: floor, Steps: g.open(withSeen(g.honest(g.full), past), refusal(SeenRefused, nil))},
 		launchWants(g.shows(withGeneration(floor, 9), p).with(func(w *Want) { w.Appends = 1 })))
+	// A re-checked device reads the gap at a higher generation and its start gets no answer. The
+	// floor rose with the read, so the record from before the gap, served again at its older
+	// generation, is refused.
+	down := g.gone(g.recB, 9)
+	down.Put = []string{PutDown}
+	g.add(Scenario{Name: "discard/unanswered-start-keeps-the-generation", Spec: "KyIdentity #473 §7.5 steps 3 and 4: the generation of a gap this device may start is its floor before the start is sent; after a start that got no answer, the earlier record at its older generation is refused",
+		Stored: withGeneration(rechecked, 3), Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), down), Want: refusal(Unrecorded, nil).with(storedAt(rechecked, 9))},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), at(g.recB.served(), 3)), Want: refusal(SeenRefused, &b)},
+		}})
 	other := g.gone(g.recB, 9)
 	other.Fingerprint = g.mgrID.PublicKey().Fingerprint()
 	g.add(Scenario{Name: "discard/another-key", Spec: "KyIdentity #473 §7.5 step 3: a 410 naming a key this device does not hold is a gap, refused",
@@ -248,7 +267,7 @@ func (g *generator) recordReset() error {
 		Stored: completed, Second: g.peer(plain), Steps: []Step{
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), raced),
 				Want: g.shows(withGeneration(completed, 1), b).with(func(w *Want) { w.Appends = 1 })},
-			{Action: ActionOpen, Device: 1, Served: g.carriedAt(g.full, 1), Want: refusal(CancelledSaved, &b)},
+			{Action: ActionOpen, Device: 1, Served: g.carriedAt(g.full, 1), Want: refusal(CancelledSaved, &b).with(storedAt(plain, 1))},
 		}})
 	return nil
 }

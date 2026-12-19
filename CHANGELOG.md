@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The seen-heads generation floor also rises from a reset or discard gap** (KyIdentity #473
+  §7.5 steps 3 and 4): a device with no record pin that may start the next log stores the
+  served generation before it sends the start, so a start that gets no answer still keeps it.
+  `vaulttest`: scenario `discard/unanswered-start-keeps-the-generation`, and `Check` compares
+  the stored generation floor with the rest of the stored state.
 - **Owners can recover from the account's cancellation cap** (docs/VAULT-INTEGRATION.md
   "Recovering from the account cap"): at the cap the vault page offers Reset device record….
   The browser signs a reset that keeps the account's vault key, and KyIdentity's

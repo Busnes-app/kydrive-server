@@ -115,7 +115,7 @@ type Reference struct {
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
 	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence, startEvidenceOnce, floorAtEndOnly             bool
-	skipAnchorReduced, anyAnchor                                                                           bool
+	skipAnchorReduced, anyAnchor, floorFromRecordOnly                                                      bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -434,9 +434,12 @@ func (r *Reference) readInto(o *opened, t Transport, pin *vaultclient.SeenPin) e
 
 // raiseFloor stores G = max(G, g) as soon as a read verifies (KyIdentity #473 §7.5 step 4),
 // before any feed is checked: an open refused later still keeps the floor, so a read at an
-// older generation afterwards is refused.
+// older generation afterwards is refused. A read that starts a log (a reset or discard gap this
+// device may start, or a start cut short after its anchor) verified too, so it raises the floor
+// before the start is sent: a start that gets no answer still keeps it.
 func (r *Reference) raiseFloor(o *opened, read seenRead) error {
-	if read.record == nil || read.generation <= o.state.SeenGeneration || r.floorAtEndOnly {
+	verified := read.record != nil || read.start != nil && !r.floorFromRecordOnly
+	if !verified || read.generation <= o.state.SeenGeneration || r.floorAtEndOnly {
 		return nil
 	}
 	data, _ := json.Marshal(read.generation)

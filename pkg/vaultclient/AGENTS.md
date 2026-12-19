@@ -149,8 +149,9 @@ and the WebAssembly adapter.
   scenarios from this package's own signing API with checkpoints signed at that moment
   (`vault.SignCheckpoint`). Each scenario is the device's stored `State`, what the servers serve
   per step (`Served`) and exactly what the device must show, send and store (`Want`): `Check`
-  compares the result, KyIdentity's record after the step and the whole stored state, and a
-  refusal must leave storage unchanged. Returned restarts must verify as the served feed's next
+  compares the result, KyIdentity's record after the step and the whole stored state (the
+  generation floor included), and a refusal must leave storage unchanged but for a floor its
+  verified read raised. Returned restarts must verify as the served feed's next
   entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
   `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
   outages) and the seen-heads witness, which it signs for with the fixture's test key.
@@ -179,7 +180,8 @@ and the WebAssembly adapter.
   restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not
   hold. It keeps KyIdentity #473 §7.5's generation floor (`State.SeenGeneration`): refuses a
   served generation below it, signs writes with the served one, sends it on every read, and
-  stores the higher one as soon as a read verifies, before any feed check (step 4); it
+  stores the higher one as soon as a read verifies, before any feed check (step 4), a gap or
+  cut-short start it may take included, before that start is sent; it
   routes `410`/`404` answers (`SeenAnswer.Gone`, KyIdentity S1) as step 3, starting the next
   log only without a record pin, with `new_log_required` and a key it holds; and `Recheck`
   (`ActionRecheck`) drops the record pin alone. `recovery.go` holds those scenarios (`restore/`,

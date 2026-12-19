@@ -227,6 +227,8 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"a raced start keeps its evidence, launch":     {ref(func(r *Reference) { r.startEvidenceOnce = true }), "launch/reset/a-raced-start-keeps-the-cancellations"},
 		"the floor rises when a read verifies":         {ref(func(r *Reference) { r.floorAtEndOnly = true }), "generation/kept-after-a-refused-feed"},
 		"the floor rises when a read verifies, launch": {ref(func(r *Reference) { r.floorAtEndOnly = true }), "launch/generation/kept-after-a-refused-feed"},
+		"a started gap raises the floor":               {ref(func(r *Reference) { r.floorFromRecordOnly = true }), "discard/unanswered-start-keeps-the-generation"},
+		"a started gap raises the floor, launch":       {ref(func(r *Reference) { r.floorFromRecordOnly = true }), "launch/discard/unanswered-start-keeps-the-generation"},
 		"re-check keeps the floors":                    {ref(func(r *Reference) { r.recheckDropsFloors = true }), "restore/pinned-past-T"},
 		"re-check keeps the floors, launch":            {ref(func(r *Reference) { r.recheckDropsFloors = true }), "launch/restore/pinned-past-T"},
 		"shows what a full record lacks": {wrap(mutant{open: func(r Result) Result {

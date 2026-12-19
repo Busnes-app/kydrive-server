@@ -223,6 +223,8 @@ func sameState(want, got State) error {
 		return fmt.Errorf("record pin %+v, want %+v", got.SeenPin, want.SeenPin)
 	case (got.Cancelled == nil) != (want.Cancelled == nil) || got.Cancelled != nil && !sameJSON(*got.Cancelled, *want.Cancelled):
 		return errors.New("cancelled list differs")
+	case got.SeenGeneration != want.SeenGeneration:
+		return fmt.Errorf("generation floor %d, want %d", got.SeenGeneration, want.SeenGeneration)
 	case got.CancelledRecorded != want.CancelledRecorded:
 		return fmt.Errorf("cancelled count %d, want %d", got.CancelledRecorded, want.CancelledRecorded)
 	case !slices.Equal(slices.Sorted(maps.Keys(got.Intents)), slices.Sorted(maps.Keys(want.Intents))):
