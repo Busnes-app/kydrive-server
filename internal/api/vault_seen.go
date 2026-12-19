@@ -259,13 +259,18 @@ func seenStale(t sso.Tokens) bool {
 func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) {
 	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
 	t, err := s.seenTokens(r.Context(), user, device, true)
+	u, uerr := s.store.Users().GetUserByID(r.Context(), user)
+	if errors.Is(err, errSeenNoToken) && uerr == nil && u.SSOSubject != "" {
+		// An SSO sign-in that kept no tokens (one from before they were kept): signing in again
+		// keeps them.
+		err = errSeenReauth
+	}
 	if err != nil {
 		s.seenUnavailable(w, err)
 		return
 	}
-	u, err := s.store.Users().GetUserByID(r.Context(), user)
-	if err != nil || u.SSOSubject == "" {
-		s.seenUnavailable(w, errors.Join(drive.ErrDenied, err))
+	if uerr != nil || u.SSOSubject == "" {
+		s.seenUnavailable(w, errors.Join(drive.ErrDenied, uerr))
 		return
 	}
 	sum := sha256.Sum256([]byte(t.Access))

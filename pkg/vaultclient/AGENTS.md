@@ -116,7 +116,14 @@ and the WebAssembly adapter.
   (and a witness key needs it unset), runs every check but the witness's on the answer the caller
   fetched live in this open, and returns a record that is not `Witnessed`; the record pin is then
   the only check on KyIdentity. `StartSeen`, `SeenRecord.Append` (rollover included; both add
-  evidence) and `Rotate` (carrying it) write entries; `SeenRecord.Evidence` and `HoldsEvidence`
+  evidence) and `Rotate` (carrying it) write entries; a write that starts a log carries its
+  `Anchor` (sequence 1, sealed bytes = the anchor text, so KyIdentity's log ID is `SeenLog`),
+  which the transport PUTs first unless the head is exactly that anchor (the write's log,
+  sequence 1, the anchor's hash as log ID and hash; a 412 on the anchor re-reads once), since
+  KyIdentity starts a log only at sequence 1. Reads drop the anchor; a log holding only its anchor
+  has no entries. The reference device takes a witness at exactly its key's log 0 anchor as no
+  record yet, always in reduced assurance (floors or not), and refuses any other witness head
+  for that log; `SeenRecord.Evidence` and `HoldsEvidence`
   read it; `SeenRecord.Reduced` is §4.5. `TestSeenSizesAgainstKyIdentityLimits` reports the
   largest entry and a full log against KyIdentity's limits. KyIdentity storage and the web flow
   are separate PRs.

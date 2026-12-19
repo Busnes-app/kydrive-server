@@ -168,7 +168,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   answers 502. From then on the token route and the relay
   answer 403 `{"code":"sign_in_again"}` without contacting KyIdentity; nothing refreshes that
   sign-in again, and a new sign-in (a new row) works as usual (`TestSeenHeadsRefresh*`, two
-  replicas on two store handles; PostgreSQL in CI). Only the exact URI,
+  replicas on two store handles; PostgreSQL in CI). The token route also answers
+  `sign_in_again` to an SSO account's sign-in that kept no tokens (one from before they were
+  kept); a local sign-in gets the plain 403. Only the exact URI,
   the four `KyIdentity-*` headers (once each), `If-Match` on an append and the body (at most
   `seenRequestLimit`, also the ServeHTTP cap for these PUTs) cross; answers are capped at
   `seenResponseLimit`; nothing about a body, account or address is logged

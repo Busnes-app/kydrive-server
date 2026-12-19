@@ -261,6 +261,23 @@ func TestSeenHeadsRelayKeepsARefreshWhenTheRequestEnds(t *testing.T) {
 	}
 }
 
+// TestSeenHeadsSignInWithoutKeptTokens: an SSO sign-in from before KyDrive kept KyIdentity tokens
+// gets sign_in_again (signing in again keeps them), not the generic 403, and reaches nothing.
+func TestSeenHeadsSignInWithoutKeptTokens(t *testing.T) {
+	x := newSeenRelay(t)
+	if _, err := testdb.Open(t, x.cfg.Database).Exec(`UPDATE sessions SET identity_tokens=''`); err != nil {
+		t.Fatal(err)
+	}
+	out := serve(x.srv, x.d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app))
+	var v struct{ Code string }
+	if out.Code != 403 || json.Unmarshal(out.Body.Bytes(), &v) != nil || v.Code != "sign_in_again" {
+		t.Fatalf("token for a sign-in without kept tokens: %d %s", out.Code, out.Body)
+	}
+	if hits := x.taken(); len(hits) != 0 {
+		t.Fatalf("reached KyIdentity: %v", hits)
+	}
+}
+
 // TestSeenHeadsRelayNeedsAnSSOSignIn: a browser linked from a sign-in that kept no KyIdentity
 // token (a local sign-in) gets no token hash and reaches nothing.
 func TestSeenHeadsRelayNeedsAnSSOSignIn(t *testing.T) {

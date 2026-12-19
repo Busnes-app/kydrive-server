@@ -184,6 +184,10 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"hold on a full record":            {ref(func(r *Reference) { r.skipFullHold = true }), "full/reserve-spent-the-cancelling-device-stays-held"},
 		"reserve gate":                     {ref(func(r *Reference) { r.skipReserveGate = true }), "full/without-the-reserve-no-device-opens"},
 		"reserve gate, launch":             {ref(func(r *Reference) { r.skipReserveGate = true }), "launch/full/without-the-reserve-no-device-opens"},
+		"reduced after an anchor alone":    {ref(func(r *Reference) { r.skipAnchorReduced = true }), "feed/floor-after-anchor-only-is-reduced"},
+		"exact first anchor, another key":  {ref(func(r *Reference) { r.anyAnchor = true }), "feed/first-open-witness-holds-another-keys-anchor"},
+		"exact first anchor, another log":  {ref(func(r *Reference) { r.anyAnchor = true }), "feed/first-open-witness-holds-another-logs-anchor"},
+		"exact first anchor, past it":      {ref(func(r *Reference) { r.anyAnchor = true }), "feed/first-open-witness-holds-past-the-anchor"},
 		"hold for pending evidence":        {ref(func(r *Reference) { r.skipPendingHold = true }), "evidence/pending-past-the-cap-holds-the-vault"},
 		"reserve on a full record":         {ref(func(r *Reference) { r.skipReserve = true }), "full/reserve-records-the-evidence-two-devices"},
 		"reserve on a full record, launch": {ref(func(r *Reference) { r.skipReserve = true }), "launch/full/reserve-records-the-evidence-two-devices"},
@@ -589,4 +593,34 @@ func TestReserveTiers(t *testing.T) {
 	if SeenReserveBytes/largest < 9 || SeenHoldReserveBytes < 2*largest || SeenHoldReserveBytes < 2*(2<<20+5000) {
 		t.Errorf("reserve %d and hold reserve %d do not fit the entries they are for", SeenReserveBytes, SeenHoldReserveBytes)
 	}
+}
+
+// With no record, the witness's checkpoint of the first log must be that log's: another log's
+// anchor served in its place is refused, and nothing is appended.
+func TestFirstOpenRefusesAnotherLogsCheckpoint(t *testing.T) {
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	log1 := vaultclient.SeenLog(g.org, editorUser, g.edID.PublicKey().Fingerprint(), 1)
+	seen := g.noRecord()
+	seen.Witness = []vault.Head{{Log: log1, Sequence: 1, Hash: log1}}
+	tr, err := NewServedTransport(withSeen(g.honest(g.full), seen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := NewReference(g.config(editorUser), NewMemoryStorage()).Open(otherLog{tr, log1}, false)
+	if err != nil || got.Code != SeenRefused || tr.Appended != 0 {
+		t.Errorf("another log's checkpoint: %+v, %v, %d appended", got, err, tr.Appended)
+	}
+}
+
+// otherLog answers every seen-heads checkpoint with log's.
+type otherLog struct {
+	*ServedTransport
+	log string
+}
+
+func (o otherLog) SeenCheckpoint(string) (vault.Checkpoint, bool, bool, error) {
+	return o.ServedTransport.SeenCheckpoint(o.log)
 }

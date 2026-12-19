@@ -113,6 +113,9 @@ const (
 	PutConflict = "conflict"
 	// PutLost: the entry is appended but the response is lost.
 	PutLost = "lost"
+	// PutAnchorOnly: a write that starts a log appends its anchor (sequence 1), which the witness
+	// takes, and then gets no answer: the entry is not appended.
+	PutAnchorOnly = "anchor_only"
 	// PutDown: KyIdentity does not answer and appends nothing.
 	PutDown = "down"
 	// PutQuotaFull: KyIdentity answers 409 seen_heads_full and appends nothing, whatever
