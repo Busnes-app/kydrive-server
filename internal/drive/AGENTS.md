@@ -49,6 +49,39 @@ Own drive schema and domain operations over the application's database and blob 
   one transaction. Stage by org until the mirror admits it; materialize only within the
   eligible org and retain only unresolved member subjects after apply. Keep org exclusion,
   erasure, purge and restore cleanup in sync when changing these tables. See `docs/SUITE.md`.
+- Sign-in KyIdentity tokens (`identity_tokens.go`, `sessions.identity_tokens`, sealed by
+  `internal/api`): `BrowserLoginTokens` (the live sign-in a vault browser was linked from, and
+  whether its row carries a refresh claim), `SetLoginTokens` (a new sign-in only), and
+  `RefreshLoginTokens`, the only path a token refresh may take. `LoginTokensReauth` (`'reauth'`)
+  marks a sign-in whose refresh family KyIdentity ended, or whose refresh may have spent the
+  token: no token, never refreshed again. Only a new sign-in (a new row) gets tokens again.
+- `RefreshLoginTokens` is a write-ahead claim under the sign-in's refresh lock (migration 22:
+  `identity_refresh_state` `idle`/`in_flight`, `identity_refresh_attempt`, `identity_refresh_at`
+  in Unix ms). Under the lock it reads the row; a row `in_flight` is `ErrRefreshClaimed`, however
+  old the claim (the holder would still hold the lock, so the refresh that wrote it died or could
+  not store its result, and its token may be spent; no timeout is safe). Otherwise `check` decides
+  on the sealed tokens. To refresh it (1) commits the claim, compare-and-set over what it read,
+  before `refresh` can present the token; a refused claim is `ErrRefreshUnclaimed` and `refresh`
+  is never called; (2) calls `refresh`; (3) stores the result (a sealed pair or `'reauth'`) and
+  clears the claim in one compare-and-set write on the attempt, retried with `refreshStoreBackoff`
+  on `refreshStoreTimeout`, under the lock (a row already holding the result, idle, is an earlier
+  attempt's lost answer). A `refresh` error wrapping `ErrRefreshNotPresented` releases the claim
+  and keeps the pair; any other error writes `'reauth'` (`ErrRefreshUnknown`). A completion that
+  cannot be written is `ErrRefreshNotStored`, and a crash after the claim writes nothing: the
+  claim stays and every replica refuses that sign-in. `ErrRefreshClaimed`, `ErrRefreshNotStored`
+  and `ErrRefreshUnknown` wrap `ErrSignInEnded` (sign in again). `ErrRefreshBusy` is a lock wait
+  that ran out, before anything is read.
+- Refresh lock: PostgreSQL takes a session-level `pg_advisory_lock(hashtextextended('kydrive
+  identity refresh '||token_hash,0))` on one pool connection held for the refresh, under `SET
+  LOCAL lock_timeout` in a short transaction (`55P03` is busy), then runs the read, the claim and
+  the completion on that connection outside any transaction, so each commits on its own;
+  `pg_advisory_unlock` returns the connection, and a release that cannot be confirmed closes it.
+  An advisory lock, not the row's, so the sign-in's other session updates never wait on a
+  refresh; a dropped connection drops the lock and leaves the claim. SQLite: a process-wide keyed
+  lock (`sqliteRefreshLocks`), since a SQLite install is one process and its one connection must
+  not be held across a network call. A refresh costs one more committed write than before (the
+  claim); the lock and connection are held at most the wait, the caller's context (KyIdentity's
+  call) and `refreshStoreTimeout`.
 
 ## Work Guidance
 

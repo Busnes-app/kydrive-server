@@ -45,6 +45,9 @@ export class SeenRecord {
   private receipts: Receipt[] = [];
   private tokenSHA256 = '';
   private sub = '';
+  // signInAgain: KyDrive answered sign_in_again (403). KyIdentity ended this sign-in's refresh
+  // family, so the record stays unreadable until the user signs in again; nothing here retries it.
+  signInAgain = false;
   // reserve: every page of the current read named both reserve tiers.
   private reserve = false;
   // full is the scope of KyIdentity's last 409 seen_heads_full ('account', 'org' or 'instance';
@@ -57,7 +60,9 @@ export class SeenRecord {
   // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
   // account's KyIdentity subject; false when this sign-in has none.
   private async identify(): Promise<boolean> {
+    if (this.signInAgain) return false;
     const r = await this.request('GET', `${RELAY}/token`).catch(() => null);
+    if (r) await this.ended(r);
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
     const ok = record(v) && typeof v.token_sha256 === 'string' && typeof v.sub === 'string' && v.sub !== '';
     this.tokenSHA256 = ok ? v.token_sha256 as string : '';
@@ -68,6 +73,7 @@ export class SeenRecord {
   // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
   // refresh) since this page hashed it, so it hashes the token again and retries once.
   private async send(method: string, path: string, body?: unknown, ifMatch?: string): Promise<Response | null> {
+    if (this.signInAgain) return null;
     const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
     for (let attempt = 0; attempt < 2; attempt++) {
       if ((!this.tokenSHA256 || attempt) && !await this.identify()) return null;
@@ -75,9 +81,28 @@ export class SeenRecord {
         TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
       let r: Response;
       try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
+      if (await this.ended(r)) return null;
       if (r.status !== 401) return r;
     }
     return null;
+  }
+
+  // ended notes KyDrive's sign_in_again answer (internal/api seenUnavailable): true when r is one.
+  // It forgets everything an earlier read cached (receipts, head, key state, token hash), so no
+  // later call in this check answers from a record this sign-in can no longer read.
+  private async ended(r: Response): Promise<boolean> {
+    if (r.status !== 403) return false;
+    const v: unknown = await r.clone().json().catch(() => null);
+    if (record(v) && v.code === 'sign_in_again') {
+      this.signInAgain = true;
+      this.receipts = [];
+      this.head = EMPTY;
+      this.generation = 0;
+      this.pinned = false;
+      this.tokenSHA256 = '';
+      this.sub = '';
+    }
+    return this.signInAgain;
   }
 
   // page reads one page; 'gap' is a compacted or missing log, null no answer.
@@ -98,6 +123,7 @@ export class SeenRecord {
   // in its log, or from the start of the newest log, through the head. A pinned device served a
   // gap gets no logs, which it refuses.
   async heads(arg: string): Promise<string> {
+    if (this.signInAgain) return unavailable;
     const pin = JSON.parse(arg) as SeenPin | null;
     let index = pin ? pin.log : 0, after = pin ? pin.head.sequence - 1 : 0;
     this.reserve = true;
@@ -133,7 +159,8 @@ export class SeenRecord {
   // response was lost), then returns the witness's checkpoint of it.
   async checkpoint(arg: string): Promise<string> {
     const log = JSON.parse(arg) as string;
-    if (!this.witness) return unavailable;
+    // After sign_in_again the record is unreadable: no checkpoint vouches for what it last showed.
+    if (!this.witness || this.signInAgain) return unavailable;
     try {
       let current = await this.witness('GET', log);
       const seen = current.ok ? (await current.clone().json() as { head?: { sequence?: number } }).head?.sequence ?? 0 : 0;
@@ -154,6 +181,7 @@ export class SeenRecord {
   // the fifth field. A KyIdentity without the reserve refuses the field (400): no answer.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write, l = w.link.link;
+    if (this.signInAgain) return JSON.stringify({ answer: '' });
     const reserve = w.reserve === 'evidence' || w.reserve === 'hold' ? w.reserve : undefined;
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,

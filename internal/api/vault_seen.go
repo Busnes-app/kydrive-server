@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	"regexp"
-	"sync"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
@@ -48,6 +47,8 @@ var (
 	seenPinDevice  = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	seenHeaders    = []string{"KyIdentity-Device-Key", "KyIdentity-Date", "KyIdentity-Nonce", "KyIdentity-Signature"}
 	errSeenNoToken = errors.New("no identity token for this sign-in")
+	// errSeenReauth: KyIdentity ended the sign-in's refresh family; the user signs in again.
+	errSeenReauth = errors.New("identity sign-in ended")
 )
 
 // seenHeadsOrigin is KyIdentity's origin when the web vault and KySignOn are both deployed, else "".
@@ -84,37 +85,25 @@ func (s *Server) keepSeenTokens(ctx context.Context, session string, t sso.Token
 }
 
 func (s *Server) storeSeenTokens(ctx context.Context, session string, t sso.Tokens) error {
-	key, err := s.seenKey()
-	if err != nil {
-		return err
-	}
-	plain, err := json.Marshal(t)
-	if err != nil {
-		return err
-	}
-	sealed, err := crypto.EncryptAESGCMAAD(plain, key, []byte(session))
+	sealed, err := s.sealSeenTokens(session, t)
 	if err != nil {
 		return err
 	}
 	return s.store.Drive().SetLoginTokens(ctx, session, sealed)
 }
 
-// loadSeenTokens opens the tokens of the live sign-in device was linked from: a refresh's that the
-// store refused, else the row's.
-func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (string, sso.Tokens, error) {
-	session, sealed, err := s.store.Drive().BrowserLoginTokens(ctx, user, device)
-	if err != nil {
-		return "", sso.Tokens{}, err
-	}
-	if kept, ok := seenUnstored.Load(session); ok {
-		return session, kept.(sso.Tokens), nil
-	}
-	if sealed == "" {
-		return "", sso.Tokens{}, errSeenNoToken
+// openSeenTokens opens a sign-in's sealed tokens: errSeenNoToken when it kept none,
+// errSeenReauth when its refresh family ended.
+func (s *Server) openSeenTokens(session, sealed string) (sso.Tokens, error) {
+	switch sealed {
+	case "":
+		return sso.Tokens{}, errSeenNoToken
+	case drive.LoginTokensReauth:
+		return sso.Tokens{}, errSeenReauth
 	}
 	key, err := s.seenKey()
 	if err != nil {
-		return "", sso.Tokens{}, err
+		return sso.Tokens{}, err
 	}
 	plain, err := crypto.DecryptAESGCMAAD(sealed, key, []byte(session))
 	var t sso.Tokens
@@ -124,51 +113,139 @@ func (s *Server) loadSeenTokens(ctx context.Context, user, device string) (strin
 	if err == nil && t.Access == "" {
 		err = errSeenNoToken
 	}
-	return session, t, err
+	return t, err
 }
 
+func (s *Server) sealSeenTokens(session string, t sso.Tokens) (string, error) {
+	key, err := s.seenKey()
+	if err != nil {
+		return "", err
+	}
+	plain, err := json.Marshal(t)
+	if err != nil {
+		return "", err
+	}
+	return crypto.EncryptAESGCMAAD(plain, key, []byte(session))
+}
+
+// seenState is this replica's refresh state. Tokens, and whether a sign-in must sign in again,
+// live only in the sessions row, which every replica reads: nothing about a sign-in is kept here.
+type seenState struct {
+	// refreshes coalesces this replica's refreshes of one sign-in (by session token hash) into one
+	// call; the store's refresh lock (drive.Store.RefreshLoginTokens) serializes them across
+	// replicas.
+	refreshes singleflight.Group
+}
+
+// Refresh bounds: seenRefreshWait is how long a request waits for another's refresh of the same
+// sign-in, seenRefreshTimeout bounds KyIdentity's answer, and seenStoreTimeout the store's work
+// around it. One refresh call, lock wait included, ends within their sum, so a holder never keeps
+// the lock longer than that; its network call takes at most seenRefreshTimeout of it. Variables
+// for tests (SetSeenRefreshTimingForTest).
 var (
-	seenRefreshes singleflight.Group
-	// seenUnstored holds, by sign-in, tokens a refresh returned that the store refused: KyIdentity
-	// already rotated the refresh token, so the old one in the row must not be used again. Only a
-	// seenRefreshes call writes it or the row.
-	seenUnstored sync.Map
+	seenRefreshWait    = 15 * time.Second
+	seenRefreshTimeout = 10 * time.Second
+	seenStoreTimeout   = 5 * time.Second
 )
 
-// freshSeenTokens returns the sign-in's tokens, first refreshing an access token near its expiry.
-// One refresh per sign-in runs at a time on this replica; it rereads the tokens so a refresh
-// another request finished is used rather than repeated (KyIdentity treats reuse of a rotated
-// refresh token as theft), and stores tokens the store refused before.
-func (s *Server) freshSeenTokens(ctx context.Context, user, device string) (sso.Tokens, error) {
-	session, t, err := s.loadSeenTokens(ctx, user, device)
-	_, unstored := seenUnstored.Load(session)
-	if err != nil || !unstored && !seenStale(t) {
+// seenTokens returns the tokens of the live sign-in device was linked from; with refresh, it
+// first refreshes an access token near its expiry. A sign-in whose refresh family ended, or whose
+// refresh may have spent its refresh token, is errSeenReauth.
+//
+// One refresh per sign-in runs at a time across all replicas: this replica's requests share one
+// call (seenState.refreshes), which takes the store's per-sign-in lock and rereads the tokens
+// under it. A refresh another request or replica finished meanwhile is used rather than repeated,
+// because KyIdentity treats a rotated refresh token presented again as theft and revokes the whole
+// family. KyIdentity's invalid_grant (that revocation, or a family that expired or was revoked
+// otherwise) marks the sign-in for re-authentication: errSeenReauth, and no refresh is tried again.
+//
+// A row read with a refresh claim goes through the lock too, refresh or not: under the lock the
+// claim is either completed (its tokens are used) or was never completed (errSeenReauth).
+func (s *Server) seenTokens(ctx context.Context, user, device string, refresh bool) (sso.Tokens, error) {
+	session, sealed, claimed, err := s.store.Drive().BrowserLoginTokens(ctx, user, device)
+	if err != nil {
+		return sso.Tokens{}, err
+	}
+	t, err := s.openSeenTokens(session, sealed)
+	if err != nil || !claimed && !(refresh && seenStale(t)) {
 		return t, err
 	}
-	v, err, _ := seenRefreshes.Do(session, func() (any, error) {
+	v, err, _ := s.seen.refreshes.Do(session, func() (any, error) {
 		// KyIdentity rotates the refresh token, so a refresh must reach the store even when the
-		// request that started it is cancelled (another waiter shares it, too).
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), seenHeadsClient.Timeout)
+		// request that started it is cancelled (another waiter shares it, too). Shutdown waits.
+		s.detached.add()
+		defer s.detached.done()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), seenRefreshWait+seenRefreshTimeout+seenStoreTimeout)
 		defer cancel()
-		_, t, err := s.loadSeenTokens(ctx, user, device)
-		if err != nil {
-			return t, err
-		}
-		if seenStale(t) {
-			if t, err = s.kysignon.Refresh(ctx, t.Refresh); err != nil {
-				return sso.Tokens{}, err
-			}
-			seenUnstored.Store(session, t)
-		}
-		if _, ok := seenUnstored.Load(session); ok && s.storeSeenTokens(ctx, session, t) == nil {
-			seenUnstored.Delete(session)
-		}
-		return t, nil
+		return s.refreshSeenTokens(ctx, session)
 	})
 	if err != nil {
 		return sso.Tokens{}, err
 	}
 	return v.(sso.Tokens), nil
+}
+
+// refreshSeenTokens is one pass of session's tokens under the store's lock, refreshing them if
+// they are stale. It returns tokens only once they are stored. The store claims the row before
+// KyIdentity sees the refresh token, and a claim that is not completed ends the sign-in for every
+// replica (drive.ErrSignInEnded): the request gets errSeenReauth. A claim the store refuses to
+// write (drive.ErrRefreshUnclaimed) refreshes nothing and gets a 503.
+func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tokens, error) {
+	var out sso.Tokens
+	var ended bool // the sign-in must sign in again
+	check := func(sealed string) (bool, error) {
+		t, err := s.openSeenTokens(session, sealed)
+		if err != nil || !seenStale(t) {
+			out = t // another request or replica refreshed first: use its pair
+			return false, err
+		}
+		return true, nil
+	}
+	err := s.store.Drive().RefreshLoginTokens(ctx, session, seenRefreshWait, check, func(ctx context.Context, sealed string) (string, error) {
+		t, err := s.openSeenTokens(session, sealed)
+		if err != nil {
+			return "", errors.Join(drive.ErrRefreshNotPresented, err)
+		}
+		call, cancel := context.WithTimeout(ctx, seenRefreshTimeout)
+		t, err = s.kysignon.Refresh(call, t.Refresh)
+		cancel()
+		switch {
+		case sso.RefreshRevoked(err):
+			ended = true
+			return drive.LoginTokensReauth, nil
+		case sso.RefreshNotPresented(err):
+			return "", errors.Join(drive.ErrRefreshNotPresented, err)
+		case err != nil:
+			return "", err // KyIdentity's side is unknown: the store marks the sign-in
+		}
+		next, err := s.sealSeenTokens(session, t)
+		if err != nil {
+			// The refresh token in the row is spent now: mark the sign-in rather than keep it.
+			log.Printf("seen-heads tokens not sealed: %v", err)
+			ended = true
+			return drive.LoginTokensReauth, nil
+		}
+		out = t
+		return next, nil
+	})
+	switch {
+	case errors.Is(err, drive.ErrSignInEnded):
+		// Only the reason: the cause can quote KyIdentity's answer or a database error.
+		reason := drive.ErrSignInEnded
+		for _, e := range []error{drive.ErrRefreshClaimed, drive.ErrRefreshNotStored, drive.ErrRefreshUnknown} {
+			if errors.Is(err, e) {
+				reason = e
+				break
+			}
+		}
+		log.Printf("seen-heads refresh not completed: %v", reason)
+		return sso.Tokens{}, errSeenReauth
+	case err != nil:
+		return sso.Tokens{}, err
+	case ended:
+		return sso.Tokens{}, errSeenReauth
+	}
+	return out, nil
 }
 
 // seenStale: the access token is near its expiry and a refresh token can renew it.
@@ -181,7 +258,7 @@ func seenStale(t sso.Tokens) bool {
 // operations name. The token itself never leaves the server.
 func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) {
 	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
-	t, err := s.freshSeenTokens(r.Context(), user, device)
+	t, err := s.seenTokens(r.Context(), user, device, true)
 	if err != nil {
 		s.seenUnavailable(w, err)
 		return
@@ -196,7 +273,21 @@ func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) 
 	s.writeJSON(w, http.StatusOK, map[string]string{"token_sha256": hex.EncodeToString(sum[:]), "sub": u.SSOSubject})
 }
 
+// seenSignInAgain is the error code of a sign-in whose KyIdentity refresh family ended: the page
+// holds the vault and asks the user to sign in again (web/src/vault/seen.ts).
+const seenSignInAgain = "sign_in_again"
+
 func (s *Server) seenUnavailable(w http.ResponseWriter, err error) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch {
+	case errors.Is(err, errSeenReauth):
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Your sign-in ended. Sign in again to check this workspace against your other devices", "code": seenSignInAgain})
+		return
+	case errors.Is(err, drive.ErrRefreshBusy), errors.Is(err, drive.ErrRefreshUnclaimed):
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, http.StatusServiceUnavailable, "Sign-in is being renewed; try again")
+		return
+	}
 	if errors.Is(err, drive.ErrDenied) || errors.Is(err, errSeenNoToken) {
 		s.writeError(w, http.StatusForbidden, "Sign in again to check this workspace against your other devices")
 		return
@@ -253,7 +344,7 @@ func (s *Server) relaySeen(w http.ResponseWriter, r *http.Request, user string) 
 		header.Set("Content-Type", "application/json")
 	}
 	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
-	_, t, err := s.loadSeenTokens(r.Context(), user, device)
+	t, err := s.seenTokens(r.Context(), user, device, false)
 	if err != nil {
 		s.seenUnavailable(w, err)
 		return

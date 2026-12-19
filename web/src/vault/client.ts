@@ -50,7 +50,9 @@ type Outcome = { code: string; shown?: Head; reduced?: boolean; not_recorded?: b
 type Intent = { id: string; key: string; intent: string; header: string };
 type Notice = { restore_id: string; from: Head; lost: Head; epoch: number; checkpoint: Checkpoint; expires_ms: number };
 // Assurance is what the view shows with the files (§4.4, §4.5).
-export type Assurance = { notRecorded: boolean; held: boolean; reduced: boolean; warning: string };
+// signIn: KyIdentity ended the sign-in KyDrive reads the seen-heads record with (sign_in_again),
+// so writes wait until the user signs in again.
+export type Assurance = { notRecorded: boolean; held: boolean; reduced: boolean; warning: string; signIn: boolean };
 // RestoreOffer is a restart the device signed for a manager: bound to an operator notice (the
 // routine Accept the restored copy), or the discard restart (notice null). It is posted only
 // after the manager confirms what it shows.
@@ -187,6 +189,12 @@ export class AckRequired extends Error {
 // notice announces the restore (restoreOffer, acceptRestart), or discard newer changes.
 export class FeedRolledBack extends Error { constructor(message: string, readonly canAccept: boolean) { super(message); } }
 
+// SignInAgain is a vault held closed because its seen-heads record is unreadable until the user
+// signs in again (KyDrive's sign_in_again): KyIdentity ended the sign-in's refresh family. It is
+// not a refusal of the vault's history; nothing retries until the user signs in again.
+export const SIGN_IN_AGAIN = 'Your sign-in ended, so this workspace can\'t be checked against your other devices. Sign in again to open it and make changes.';
+export class SignInAgain extends Error { constructor() { super(SIGN_IN_AGAIN); } }
+
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
 // held for the account (wipeLocal) and refuses every request after it on this page.
 // wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
@@ -213,7 +221,7 @@ export class VaultSession {
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
-  private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '' };
+  private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
   private checkpoints = new Map<string, Checkpoint>();
   private failure: unknown = null;
   private offered: Notice | null = null;
@@ -861,25 +869,28 @@ export class VaultSession {
         continue;
       }
       if (r.code !== 'ack_required') this.acked = null;
-      await this.settle(vault, r, seen.full);
+      await this.settle(vault, r, seen.full, seen.signInAgain);
       return;
     }
   }
 
   // settle shows what the device answered: files only when it showed a head. A held vault (a
-  // cap, or a full record) shows them read-only with its warning, and every write is refused.
-  // full is the scope of a 409 seen_heads_full this check met.
-  private async settle(vault: string, r: Outcome, full = '') {
-    this.assured = { notRecorded: false, held: false, reduced: false, warning: '' };
+  // cap, a full record, or a sign-in that ended) shows them read-only with its warning, and every
+  // write is refused. full is the scope of a 409 seen_heads_full this check met. signIn (the
+  // record answered sign_in_again) holds a shown vault, and closes an unrecorded one with
+  // SignInAgain instead of a refusal.
+  private async settle(vault: string, r: Outcome, full = '', signIn = false) {
+    this.assured = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
     if (SHOWN.has(r.code) && r.shown) {
       const warning = r.code === 'too_many_cancelled' ? TOO_MANY : r.code === 'account_too_many_cancelled' ? ACCOUNT_TOO_MANY : r.code === 'record_full' ? recordFull(full, true) : r.code === 'vault_held' ? VAULT_HELD : '';
-      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok', reduced: r.reduced === true, warning };
+      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok' || signIn, reduced: r.reduced === true, warning, signIn };
       const cp = this.checkpoints.get(r.shown.log);
       if (cp) await this.finishRestore(cp);
       return;
     }
     if (r.code === 'ack_required') throw new AckRequired(r.acknowledge, r.ack ?? '');
     if (r.code === 'rolled_back' || r.code === 'behind') throw new FeedRolledBack(ROLLED_BACK_MESSAGE, this.role() === 'manager');
+    if (signIn && (r.code === 'unrecorded' || r.code === 'seen_behind')) throw new SignInAgain();
     if (r.code === 'record_full') throw new VaultRefused(recordFull(full, false));
     if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
     void vault;
@@ -912,7 +923,7 @@ export class VaultSession {
   private async write<T>(vault: string, entry: () => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>): Promise<T> {
     return this.locked(vault, async () => {
       await this.check();
-      if (this.assured.held) throw new Error(this.assured.warning || HELD);
+      if (this.assured.held) throw new Error(this.assured.warning || (this.assured.signIn ? SIGN_IN_AGAIN : HELD));
       const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry() });
       localStorage.setItem(intent.key, intent.intent);
       try { return await send(intent.header); } finally { await this.check(); }
