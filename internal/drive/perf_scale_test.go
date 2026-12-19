@@ -24,6 +24,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
@@ -726,6 +727,10 @@ func TestPostgresSchema57BackfillsBucketsAndFeedHead(t *testing.T) {
 func TestConcurrentSameOrgVaultWritesNoRetryStorm(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
+	if o.cfg.Driver == "postgres" {
+		o.db.SetMaxOpenConns(8)
+		o.db.SetMaxIdleConns(4)
+	}
 	ctx := o.ctx
 	orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 1<<30) // 1 GiB headroom (>> 16 MiB fast-path threshold)
 
@@ -823,6 +828,10 @@ func TestConcurrentSameOrgVaultWritesNoRetryStorm(t *testing.T) {
 func TestConcurrentSameOrgVaultWritesNearQuotaCeiling(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
+	if o.cfg.Driver == "postgres" {
+		o.db.SetMaxOpenConns(8)
+		o.db.SetMaxIdleConns(4)
+	}
 	ctx := o.ctx
 
 	// Exact body size = len("age-encryption.org/v1\n") + 100 = 122 bytes.
@@ -878,6 +887,10 @@ func TestConcurrentSameOrgVaultWritesNearQuotaCeiling(t *testing.T) {
 func TestConcurrentOrgQuotaOutsideMarginNoOvershoot(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
+	if o.cfg.Driver == "postgres" {
+		o.db.SetMaxOpenConns(8)
+		o.db.SetMaxIdleConns(4)
+	}
 	ctx := o.ctx
 
 	const (
@@ -948,8 +961,26 @@ func TestConcurrentOrgQuotaOutsideMarginNoOvershoot(t *testing.T) {
 // calls on SERIALIZABLE charging the same workspace): exactly 32 succeed with 0-byte overshoot.
 func TestConcurrentSingleTenantWorkspaceQuotaOutsideMarginNoOvershoot(t *testing.T) {
 	t.Parallel()
-	st, _, root := fixture(t)
 	ctx := t.Context()
+	cfg := migrated.Single(t)
+	if cfg.Driver == "postgres" {
+		cfg.MaxOpenConns = 8
+		cfg.MaxIdleConns = 4
+	}
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for _, u := range []*store.User{
+		{ID: "admin", Username: "admin", Email: "admin@local.test", Role: "admin", Status: "active", SSOProvider: "local"},
+		{ID: "worker", Username: "worker", Email: "worker@local.test", Role: "user", Status: "active", SSOProvider: "scim"},
+	} {
+		if err := st.Users().CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
 	d := st.Drive()
 
 	const (
