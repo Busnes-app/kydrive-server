@@ -127,6 +127,8 @@ export class FakeVault {
   cancels: string[] = [];
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
+  // readSeen: the device reads the seen-heads record through the transport before it answers.
+  readSeen = false;
   // recordedVaults is how many vaults the account's record holds, for rollbackUsage; usageCode
   // overrides its answer (a record that can't be read).
   recordedVaults = 0;
@@ -163,6 +165,7 @@ export class FakeVault {
       if (notice?.restore_id === 'refused') return { code: 'restore_notice' };
       return { code: 'ok', restart: { from: { log, sequence: at }, lost: pin ?? cp?.head, epoch: this.epoch + 1, signer: this.user, ...notice ? { notice: notice.restore_id } : {} } };
     }
+    if (this.readSeen) await t.seenHeads('null');
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
     if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }

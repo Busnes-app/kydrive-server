@@ -6,9 +6,11 @@ import (
 	"crypto/fips140"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -167,13 +169,61 @@ func (f *oauthFlow) exchange(ctx context.Context, code, verifier, redirectURI, e
 func (f *oauthFlow) refresh(ctx context.Context, refresh string) (Tokens, error) {
 	config, _, err := f.config(ctx, "")
 	if err != nil {
-		return Tokens{}, err
+		return Tokens{}, errors.Join(errRefreshNotSent, err)
 	}
-	token, err := config.TokenSource(strongOIDCContext(ctx), &oauth2.Token{RefreshToken: refresh}).Token()
+	// A refresh token is presented once. When the provider advertises both client
+	// authentication methods (KyIdentity does), oauth2 detects the style by sending a refused
+	// request again in the other one, which would present the refresh token a second time;
+	// client_secret_basic is the default (RFC 8414 §2).
+	if config.Endpoint.AuthStyle == oauth2.AuthStyleAutoDetect {
+		config.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
+	}
+	token, err := presentRefresh(strongOIDCContext(ctx), config, refresh)
 	if err != nil {
 		return Tokens{}, err
 	}
 	return Tokens{Access: token.AccessToken, Refresh: cmp.Or(token.RefreshToken, refresh), Expiry: token.Expiry}, nil
+}
+
+// presentRefresh sends the refresh grant once. A failure is marked errRefreshNotSent only when
+// net/http's trace shows the transport started to get a connection for the token request and
+// never got one (a failed lookup, dial, proxy tunnel or TLS handshake): no byte of the request
+// was written. Once a connection is handed over, the request may have reached the provider, and
+// every outcome after that (any status, an unreadable body, a reset) leaves the token's fate
+// unknown. A transport that does not report the trace is never marked.
+func presentRefresh(ctx context.Context, config *oauth2.Config, refresh string) (*oauth2.Token, error) {
+	var getting, got atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { getting.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { got.Store(true) },
+	})
+	token, err := config.TokenSource(ctx, &oauth2.Token{RefreshToken: refresh}).Token()
+	if err != nil && getting.Load() && !got.Load() {
+		return nil, errors.Join(errRefreshNotSent, err)
+	}
+	return token, err
+}
+
+// RefreshRevoked reports whether err is the provider's OAuth invalid_grant answer to a refresh
+// (RFC 6749 §5.2): the refresh token is spent, expired or revoked. KyIdentity answers it, without
+// saying which, when a spent token comes back and it has revoked the whole family. Presenting the
+// token again can never succeed; only a new sign-in can.
+func RefreshRevoked(err error) bool {
+	var re *oauth2.RetrieveError
+	return errors.As(err, &re) && re.ErrorCode == "invalid_grant"
+}
+
+// errRefreshNotSent: the refresh failed before any byte of its token request was sent.
+var errRefreshNotSent = errors.New("refresh token request not sent")
+
+// RefreshNotPresented reports whether a refresh's err proves the provider never received the
+// refresh token, so presenting it again is safe: discovery failed, or no connection to the token
+// endpoint was established (see presentRefresh). An answer from the token endpoint proves
+// nothing: a proxy or the provider may have spent the token and then answered 429, a 4xx OAuth
+// error or a 5xx, so every failure after the request may have been sent leaves the outcome
+// unknown, and the caller must not present the token again.
+func RefreshNotPresented(err error) bool {
+	return errors.Is(err, errRefreshNotSent) && !RefreshRevoked(err)
 }
 
 func contextClient(ctx context.Context) *http.Client {

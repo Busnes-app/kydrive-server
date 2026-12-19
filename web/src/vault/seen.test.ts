@@ -96,6 +96,59 @@ describe('seen-heads record', () => {
     expect(hashes).toBe(2);
   });
 
+  it('stops asking once KyDrive says the sign-in ended (sign_in_again), and relays nothing', async () => {
+    const ended = async (method: string, path: string) => {
+      if (path === '/api/vault-seen-heads/token') { hashes++; return json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403); }
+      sent.push({ url: path, init: { method, headers: {} } });
+      return json({});
+    };
+    const r = new SeenRecord(bridge, ORIGIN, ended, relay);
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(1), sealed: 's1' } })))).toEqual({ answer: '' });
+    expect(hashes).toBe(1);
+    expect(sent).toEqual([]);
+  });
+
+  it('takes a relayed sign_in_again as the end of the sign-in: no retry, nothing more sent', async () => {
+    serve(() => json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403));
+    const r = record();
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(sent.length).toBe(1);
+    expect(hashes).toBe(1);
+  });
+
+  it('forgets the record it read once the sign-in ends: no stale heads, receipts or checkpoint', async () => {
+    let ended = false;
+    serve(() => ended ? json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403) : json(page(0, [1, 2, 3], false, 3)));
+    const r = record();
+    expect(JSON.parse(await r.heads(read()))).toMatchObject({ available: true });
+    ended = true;
+    // The next read ends the sign-in; nothing read before it is answered from memory.
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    // The witness gets none of the earlier read's receipts, and no checkpoint vouches for it.
+    witnessHead = 1;
+    expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-0')))).toEqual({ available: false });
+    expect(witness).toEqual([]);
+    // Nothing is appended against the head read before.
+    const before = sent.length;
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(4), sealed: 's4' } })))).toEqual({ answer: '' });
+    await r.reportPin('0123456789abcdef0123456789abcdef', 1, { log: 0, head: { log: 'seen-0', sequence: 3, hash: 'h3' } });
+    expect(sent.length).toBe(before);
+    expect(calls.filter(c => c.action === 'seenOp')).toEqual([]);
+  });
+
+  it('keeps an ordinary 403 apart from sign_in_again', async () => {
+    const r = record(null);
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(false);
+  });
+
   it('reads without a seen-heads witness, whose checkpoint is then unavailable', async () => {
     serve(() => json(page(0, [2], false, 2)));
     const r = record('tok', false);
@@ -204,14 +257,15 @@ describe('seen-heads record', () => {
   it('resumes a start that stopped after its anchor, and stops at a refused anchor', async () => {
     const anchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
     const first = { link: { sequence: 2, previous: 'h1', record: 'r2' }, sealed: 's2' };
-    let put = () => json({ receipt: { log: 'seen-1', link: first.link, signature: 'rs' }, head: headOf(1, 2) });
-    serve((_url, init) => init.method !== 'PUT' ? json(page(1, [], false, 1)) : put());
+    let put = () => json({ receipt: { log: 'h1', link: first.link, signature: 'rs' }, head: { ...headOf(1, 2), log: 'h1' } });
+    // The head is exactly the anchor: log 1, sequence 1, and its hash as both log ID and hash.
+    serve((_url, init) => init.method !== 'PUT' ? json({ ...page(1, [], false, null), log: 'h1', head: { log_index: 1, log: 'h1', sequence: 1, hash: 'h1' } }) : put());
     const r = record();
     await r.heads(read());
     // The head is the anchor (h1): only the first entry is appended.
     expect(JSON.parse(await r.put(JSON.stringify({ log: 1, link: first, anchor, generation: 3 })))).toEqual({ answer: 'ok' });
     expect(sent.filter(s => s.init.method === 'PUT').map(s => s.init.headers['If-Match'])).toEqual(['h1']);
-    // A refused anchor appends nothing more.
+    // A refused anchor whose re-read does not show that exact anchor appends nothing more.
     sent = [];
     put = () => json({ error: 'moved' }, 412);
     serve((_url, init) => init.method !== 'PUT' ? gone(410, headOf(0, 9)) : put());
@@ -229,6 +283,109 @@ describe('seen-heads record', () => {
     expect(JSON.parse(await r.put(write))).toEqual({ answer: 'refused' });
     body = { error: 'Sign in again' };
     expect(JSON.parse(await r.put(write))).toEqual({ answer: '' });
+  });
+
+  // KyIdentity's append rules (internal/store/seen_heads.go SeenHeadsAppend): If-Match is the head's
+  // hash (64 zeros with none), and a log starts only at sequence 1, its anchor, whose hash is the log ID.
+  const kyIdentity = () => {
+    type Link = { sequence: number; previous: string; record: string };
+    const stored: { link: Link; sealed: string }[] = [];
+    const hash = (l: Link) => l.sequence === 1 ? 'A' : 'h' + l.sequence;
+    let drop = 0; // answers to lose after appending
+    const state = { stored, loseNext: () => { drop++; } };
+    serve((_url, init) => {
+      const last = stored.at(-1)?.link, head = last ? { log_index: 0, log: 'A', sequence: last.sequence, hash: hash(last) } : null;
+      if (init.method !== 'PUT') return json({ ...page(0, [], false, null), entries: stored.map(e => ({ ...e, receipt_signature: 'sig' })), head });
+      const b = JSON.parse(new TextDecoder().decode(init.body!)) as { log_index: number; link: Link; sealed: string };
+      const ok = init.headers['If-Match'] === (head?.hash ?? '0'.repeat(64)) && b.log_index === 0 &&
+        (last ? b.link.sequence === last.sequence + 1 && b.link.previous === hash(last) : b.link.sequence === 1 && b.link.previous === '');
+      if (!ok) return json({ error: 'precondition_failed' }, 412);
+      stored.push({ link: b.link, sealed: b.sealed });
+      if (drop) { drop--; return json({ error: 'temporarily_unavailable' }, 503); }
+      return json({ receipt: { log: 'A', link: b.link, signature: 'rs' }, head: { log_index: 0, log: 'A', sequence: b.link.sequence, hash: hash(b.link) } });
+    });
+    return state;
+  };
+  const kyAnchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
+  const first = JSON.stringify({ log: 0, link: { link: { sequence: 2, previous: 'A', record: 'r2' }, sealed: 's2' }, anchor: kyAnchor, generation: 3 });
+
+  it('starts a log with its anchor at sequence 1, then appends the first entry on it', async () => {
+    const k = kyIdentity(), r = record();
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: true, logs: [], record_key: key(), reserve: true });
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'ok' });
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
+    const puts = sent.filter(s => s.init.method === 'PUT');
+    expect(puts.map(p => p.init.headers['If-Match'])).toEqual(['0'.repeat(64), 'A']);
+    // The anchor offers the record key KyIdentity pins; the entry after it does not.
+    expect(puts.map(p => 'record_key' in JSON.parse(new TextDecoder().decode(p.init.body!)))).toEqual([true, false]);
+    expect(calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields)).toEqual([['0', '1', '-', 'ra'], ['0', '2', 'A', 'r2']]);
+    // Both receipts reach the witness, whose log starts at the anchor.
+    expect(witness.filter(w => w.method === 'POST').map(w => (w.body as { link: { sequence: number } }[])[0].link.sequence)).toEqual([1, 2]);
+    // A read from the log's start shows the entry, not the anchor.
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: true, logs: [{ log: 0, links: [{ link: { sequence: 2, previous: 'A', record: 'r2' }, sealed: 's2' }] }],
+      head: { log_index: 0, log: 'A', sequence: 2, hash: 'h2' }, record_key: key(), reserve: true });
+  });
+
+  it('after a start that stopped at its anchor, appends only the entry on it', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads(read());
+    k.loseNext();
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: '' });
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1]);
+    // The anchor alone holds no entry: the log is served empty, the head at its anchor.
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: true, logs: [{ log: 0, links: [] }], head: { log_index: 0, log: 'A', sequence: 1, hash: 'A' },
+      record_key: key(), reserve: true });
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'ok' });
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
+  });
+
+  // Hostile or raced heads around the anchor: each ends in a refusal (precondition_failed) or one
+  // bounded retry, never in an entry appended on an anchor this write did not carry.
+  const puts = () => sent.filter(s => s.init.method === 'PUT').map(p => JSON.parse(new TextDecoder().decode(p.init.body!)) as { log_index: number; link: { sequence: number } });
+
+  it('takes another device\'s exact anchor after a 412, re-reading once, then appends the entry', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads(read());
+    k.stored.push(kyAnchor); // another device started the log since this read
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'ok' });
+    expect(puts().map(p => p.link.sequence)).toEqual([1, 2]);
+    expect(sent.filter(s => s.init.method !== 'PUT').length).toBe(2); // the read, and one re-read
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
+  });
+
+  it('refuses a write whose anchor is not the one the log holds (another key\'s anchor)', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads(read());
+    k.loseNext();
+    await r.put(first); // the log now holds anchor A alone
+    sent = [];
+    const other = JSON.stringify({ log: 0, link: { link: { sequence: 2, previous: 'B', record: 'r2' }, sealed: 's2' }, anchor: kyAnchor, generation: 3 });
+    expect(JSON.parse(await r.put(other))).toEqual({ answer: 'precondition_failed' });
+    expect(puts().map(p => p.link.sequence)).toEqual([1]); // the anchor tried once, the entry never
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1]);
+  });
+
+  it('refuses a write that starts another log than the one at the anchor', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads(read());
+    k.loseNext();
+    await r.put(first);
+    sent = [];
+    const log1 = JSON.stringify({ log: 1, link: { link: { sequence: 2, previous: 'A', record: 'r2' }, sealed: 's2' }, anchor: kyAnchor, generation: 3 });
+    expect(JSON.parse(await r.put(log1))).toEqual({ answer: 'precondition_failed' });
+    expect(puts().map(p => [p.log_index, p.link.sequence])).toEqual([[1, 1]]);
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1]);
+  });
+
+  it('does not take a head past the anchor whose hash names it for the anchor', async () => {
+    // A hostile head: the anchor's hash, but at sequence 2. The bare hash matches; the shortcut must not.
+    serve((_url, init) => init.method === 'PUT' ? json({ error: 'precondition_failed' }, 412)
+      : json({ ...page(0, [], false, null), log: 'A', head: { log_index: 0, log: 'A', sequence: 2, hash: 'A' } }));
+    const r = record();
+    await r.heads(read());
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'precondition_failed' });
+    expect(puts().map(p => p.link.sequence)).toEqual([1]);
+    expect(sent.filter(s => s.init.method !== 'PUT').length).toBe(2); // the read, and one re-read: no loop
   });
 
   it('answers full to 409 seen_heads_full, keeping its scope, and no answer to any other 409', async () => {

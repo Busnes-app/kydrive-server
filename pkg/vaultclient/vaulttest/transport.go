@@ -255,8 +255,9 @@ func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bo
 }
 
 // apply appends w at its log's exact head, or starts the next log after the head (log 0 on an
-// empty record) with its anchor as sequence 1, as KyIdentity does; false is a 412. With
-// anchorOnly the anchor alone is appended.
+// empty record) with its anchor as sequence 1, as KyIdentity does, the entry chaining to the
+// anchor's hash (the log ID); false is a 412. The witness takes the anchor. With anchorOnly the
+// anchor alone is appended.
 func (s *ServedTransport) apply(w vaultclient.SeenWrite, anchorOnly bool) bool {
 	l := w.Link.Link
 	n := len(s.logs)
@@ -270,6 +271,9 @@ func (s *ServedTransport) apply(w vaultclient.SeenWrite, anchorOnly bool) bool {
 		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: w.Log})
 		s.ids = append(s.ids, l.Previous)
 		s.newLog = false
+		if !s.Served.Seen.Stalled {
+			s.witness[l.Previous] = vault.Head{Log: l.Previous, Sequence: 1, Hash: l.Previous}
+		}
 		if anchorOnly {
 			return true
 		}
@@ -333,7 +337,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, generation int64, res
 	if !s.apply(w, outcome == PutAnchorOnly) {
 		return PutPreconditionFailed, nil
 	}
-	if outcome == PutAnchorOnly {
+	if outcome == PutAnchorOnly && len(s.logs[len(s.logs)-1].Links) == 0 {
 		return PutNoAnswer, nil
 	}
 	s.Appended++

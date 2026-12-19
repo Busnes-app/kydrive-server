@@ -150,6 +150,17 @@ func (g *generator) discards() error {
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), cut), Want: refusal(Unrecorded, nil)},
 			{Action: ActionOpen, Served: g.carriedAt(g.full, 9), Want: g.shows(withGeneration(floor, 9), p).with(func(w *Want) { w.Appends = 1 })},
 		}})
+	// The same cut-short start above log 0, but the witness holds an entry past that log's
+	// anchor: KyIdentity withholds it, so the start is refused (the launch configuration has no
+	// witness and starts as above).
+	past := g.gone(g.recB, 9)
+	next := past.Compacted[len(past.Compacted)-1].Log + 1
+	nextID := vaultclient.SeenLog(g.org, editorUser, g.edID.PublicKey().Fingerprint(), next)
+	past.Logs, past.LogIDs, past.NewLogRequired = []vaultclient.SeenLogLinks{{Index: next}}, []string{nextID}, false
+	past.Witness = append(past.Witness, vault.Head{Log: nextID, Sequence: 2, Hash: nextID})
+	g.add(Scenario{Name: "discard/start-cut-short-witness-past-the-anchor", Spec: "KyIdentity #473 §7.5 step 6 with §4.2: KyIdentity serves a started log holding its anchor alone, but the witness holds more of that log: refused",
+		Stored: floor, Steps: g.open(withSeen(g.honest(g.full), past), refusal(SeenRefused, nil))},
+		launchWants(g.shows(withGeneration(floor, 9), p).with(func(w *Want) { w.Appends = 1 })))
 	other := g.gone(g.recB, 9)
 	other.Fingerprint = g.mgrID.PublicKey().Fingerprint()
 	g.add(Scenario{Name: "discard/another-key", Spec: "KyIdentity #473 §7.5 step 3: a 410 naming a key this device does not hold is a gap, refused",

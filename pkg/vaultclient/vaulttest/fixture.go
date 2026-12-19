@@ -121,8 +121,9 @@ const (
 	// PutQuotaFull: KyIdentity answers 409 seen_heads_full and appends nothing, whatever
 	// SeenServed.Quota holds.
 	PutQuotaFull = "full"
-	// PutAnchorOnly: of a write that starts a log, KyIdentity appends the anchor (sequence 1)
-	// and then does not answer, appending nothing more: the log holds its anchor alone.
+	// PutAnchorOnly: of a write that starts a log, KyIdentity appends the anchor (sequence 1),
+	// which the witness takes, and then does not answer, appending nothing more: the log holds its
+	// anchor alone.
 	PutAnchorOnly = "anchor_only"
 )
 

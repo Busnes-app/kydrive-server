@@ -152,6 +152,14 @@ The private `kyhosted` build runs only `KYDRIVE_TENANCY=multi` and accepts only
 `https://id.krotri.app` or `https://id.staging.krotri.app`; no public image carries it.
 Single-tenant installs keep their existing filesystem storage.
 
+**Deploy the release that adds sign-in refresh claims (migration 22) without overlapping
+versions.** An older replica ignores the claim a newer one commits before it presents a
+KyIdentity refresh token, so the two side by side can present one spent token twice, and
+KyIdentity then revokes that sign-in's family. Before that rollout, scale the Drive Deployment
+to one replica (with `maxSurge: 0` the one old pod stops before the new one starts) or set its
+strategy to `Recreate`; restore the replica count and strategy once every pod runs the new
+release. Later releases roll as usual. See [VAULT-INTEGRATION.md](VAULT-INTEGRATION.md).
+
 **Upgrade hosted fixtures to drive schema 45 offline.** Drain and stop every Drive replica
 before starting the new build, and bring all replicas back on the new version. A running
 older replica does not count the new upload reservations and must not share this database.

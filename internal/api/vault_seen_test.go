@@ -275,54 +275,20 @@ func TestSeenHeadsRelayKeepsARefreshWhenTheRequestEnds(t *testing.T) {
 	}
 }
 
-// TestSeenHeadsRelayKeepsAnUnstoredRefresh: when the store refuses a refresh's tokens, the
-// rotated refresh token is kept on this replica and stored later, never refreshed from again.
-func TestSeenHeadsRelayKeepsAnUnstoredRefresh(t *testing.T) {
-	x := newSeenRelay(t, map[string]any{"access_token": "access-one", "refresh_token": "refresh-one", "expires_in": 30},
-		map[string]any{"access_token": "access-two", "refresh_token": "refresh-two", "expires_in": 30},
-		map[string]any{"access_token": "access-three", "refresh_token": "refresh-three", "expires_in": 3600})
-	raw := testdb.Open(t, x.cfg.Database)
-	fail, unfail := `CREATE TRIGGER seen_fail BEFORE UPDATE OF identity_tokens ON sessions BEGIN SELECT RAISE(FAIL, 'refused'); END`, `DROP TRIGGER seen_fail`
-	if testdb.Postgres() {
-		fail = `CREATE FUNCTION seen_fail() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$ LANGUAGE plpgsql;
-			CREATE TRIGGER seen_fail BEFORE UPDATE OF identity_tokens ON sessions FOR EACH ROW EXECUTE FUNCTION seen_fail()`
-		unfail = `DROP TRIGGER seen_fail ON sessions; DROP FUNCTION seen_fail()`
-	}
-	token := func(want string) {
-		t.Helper()
-		if out := serve(x.srv, x.d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app)); out.Code != 200 || !strings.Contains(out.Body.String(), tokenHash(want)) {
-			t.Fatalf("token, want %s: %d %s", want, out.Code, out.Body)
-		}
-	}
-	if _, err := raw.Exec(fail); err != nil {
+// TestSeenHeadsSignInWithoutKeptTokens: an SSO sign-in from before KyDrive kept KyIdentity tokens
+// gets sign_in_again (signing in again keeps them), not the generic 403, and reaches nothing.
+func TestSeenHeadsSignInWithoutKeptTokens(t *testing.T) {
+	x := newSeenRelay(t)
+	if _, err := testdb.Open(t, x.cfg.Database).Exec(`UPDATE sessions SET identity_tokens=''`); err != nil {
 		t.Fatal(err)
 	}
-	token("access-two")
-	if code, _ := x.send(x.d, "GET", "/api/vault-seen-heads?log=0&after=0", nil); code != 200 {
-		t.Fatalf("relay with unstored tokens: %d", code)
+	out := serve(x.srv, x.d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app))
+	var v struct{ Code string }
+	if out.Code != 403 || json.Unmarshal(out.Body.Bytes(), &v) != nil || v.Code != "sign_in_again" {
+		t.Fatalf("token for a sign-in without kept tokens: %d %s", out.Code, out.Body)
 	}
-	if hits := x.taken(); len(hits) != 1 || hits[0].header.Get("Authorization") != "Bearer access-two" {
-		t.Fatalf("relayed %v", hits)
-	}
-	token("access-three") // refreshed again from refresh-two, not refresh-one
-	sealed := func() (v string) {
-		t.Helper()
-		if err := raw.QueryRow(`SELECT identity_tokens FROM sessions WHERE identity_tokens <> ''`).Scan(&v); err != nil {
-			t.Fatal(err)
-		}
-		return v
-	}
-	before := sealed()
-	if _, err := raw.Exec(unfail); err != nil {
-		t.Fatal(err)
-	}
-	token("access-three") // and now stored
-	if sealed() == before {
-		t.Fatal("the kept tokens were not stored")
-	}
-	token("access-three")
-	if got := strings.Join(x.f.grants, ","); got != "authorization_code ,refresh_token refresh-one,refresh_token refresh-two" {
-		t.Fatalf("grants %s", got)
+	if hits := x.taken(); len(hits) != 0 {
+		t.Fatalf("reached KyIdentity: %v", hits)
 	}
 }
 

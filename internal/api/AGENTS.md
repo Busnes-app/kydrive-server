@@ -144,8 +144,33 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   seals the KyIdentity tokens into the session row (`sessions.identity_tokens`, AES-GCM under
   `DeriveKey(EncryptionKey, "kydrive:identity-tokens")`, the session token hash as AAD;
   export-only sign-ins keep none). `GET /api/vault-seen-heads/token` returns only the token's hex
-  SHA-256 and the account's subject, refreshing an access token within a minute of expiry (one
-  refresh per sign-in per replica, `singleflight`, rereading the tokens first, detached from the request with a 30-second limit, so a cancelled request cannot lose the rotated refresh token; tokens the store refuses stay in memory on that replica, `seenUnstored`, used by the token route and the relay and stored again on the next call). Only the exact URI,
+  SHA-256 and the account's subject, refreshing an access token within a minute of expiry.
+  KyIdentity rotates refresh tokens with no reuse grace and revokes the family when a spent one
+  comes back, so one refresh per sign-in runs at a time across all replicas: this replica's
+  requests share one call (`Server.seen.refreshes`, `singleflight` by session token hash), which
+  runs under `drive.Store.RefreshLoginTokens` (the per-sign-in store lock), rereads the tokens
+  there and uses a pair another request or replica already stored instead of refreshing. The
+  call is detached from the request (counted in `detached`, so shutdown waits) and bounded:
+  `seenRefreshWait` (15 s) for the lock, then 503 `Retry-After: 1` with nothing refreshed;
+  `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. The
+  store commits a claim on the row before KyIdentity sees the refresh token
+  (`drive.Store.RefreshLoginTokens`); a claim it refuses refreshes nothing and answers 503
+  `Retry-After: 1`. Tokens are used only once stored, and nothing about a sign-in is kept in
+  memory: the row is what every replica reads. A row read with a claim goes through the lock
+  (`seenTokens`, the relay too): a claim never completed (a crash, a lost connection, a result
+  the store refused after retries; `drive.ErrSignInEnded`) answers 403 `sign_in_again` on every
+  replica and never presents the token again. KyIdentity's `invalid_grant`
+  (`sso.RefreshRevoked`), or a failure that leaves its side unknown (anything
+  `sso.RefreshNotPresented` does not prove unsent: any answer from the token endpoint,
+  429 and 4xx OAuth errors included, a timeout or reset after a connection, an unreadable
+  answer), writes `drive.LoginTokensReauth`; only a refresh whose request was never sent
+  (discovery, or no connection to the token endpoint) releases the claim, keeps the pair and
+  answers 502. From then on the token route and the relay
+  answer 403 `{"code":"sign_in_again"}` without contacting KyIdentity; nothing refreshes that
+  sign-in again, and a new sign-in (a new row) works as usual (`TestSeenHeadsRefresh*`, two
+  replicas on two store handles; PostgreSQL in CI). The token route also answers
+  `sign_in_again` to an SSO account's sign-in that kept no tokens (one from before they were
+  kept); a local sign-in gets the plain 403. Only the exact URI,
   the four `KyIdentity-*` headers (once each), `If-Match` on an append and the body (at most
   `seenRequestLimit`, also the ServeHTTP cap for these PUTs) cross; answers are capped at
   `seenResponseLimit`; nothing about a body, account or address is logged

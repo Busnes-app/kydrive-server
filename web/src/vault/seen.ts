@@ -57,10 +57,16 @@ const hasReserve = (p: Page) => Array.isArray(p.reserve) && p.reserve.includes('
 export class SeenRecord {
   private generation = 0;
   private pinned = false;
-  private head = EMPTY;
+  // at is the head this device last read or appended (null: none, or an empty record).
+  private at: ServedHead | null = null;
+  // floor is the generation floor of the current read, sent again by a re-read in put.
+  private floor = 0;
   private receipts: Receipt[] = [];
   private tokenSHA256 = '';
   private sub = '';
+  // signInAgain: KyDrive answered sign_in_again (403). KyIdentity ended this sign-in's refresh
+  // family, so the record stays unreadable until the user signs in again; nothing here retries it.
+  signInAgain = false;
   // reserve: every page of the current read named both reserve tiers.
   private reserve = false;
   // read: the current read got at least one page (a 410 or 404 is none).
@@ -75,7 +81,9 @@ export class SeenRecord {
   // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
   // account's KyIdentity subject; false when this sign-in has none.
   private async identify(): Promise<boolean> {
+    if (this.signInAgain) return false;
     const r = await this.request('GET', `${RELAY}/token`).catch(() => null);
+    if (r) await this.ended(r);
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
     const ok = record(v) && typeof v.token_sha256 === 'string' && typeof v.sub === 'string' && v.sub !== '';
     this.tokenSHA256 = ok ? v.token_sha256 as string : '';
@@ -86,6 +94,7 @@ export class SeenRecord {
   // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
   // refresh) since this page hashed it, so it hashes the token again and retries once.
   private async send(method: string, path: string, body?: unknown, ifMatch?: string, extra: Record<string, string> = {}): Promise<Response | null> {
+    if (this.signInAgain) return null;
     const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
     for (let attempt = 0; attempt < 2; attempt++) {
       if ((!this.tokenSHA256 || attempt) && !await this.identify()) return null;
@@ -93,9 +102,28 @@ export class SeenRecord {
         TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
       let r: Response;
       try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...extra, ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
+      if (await this.ended(r)) return null;
       if (r.status !== 401) return r;
     }
     return null;
+  }
+
+  // ended notes KyDrive's sign_in_again answer (internal/api seenUnavailable): true when r is one.
+  // It forgets everything an earlier read cached (receipts, head, key state, token hash), so no
+  // later call in this check answers from a record this sign-in can no longer read.
+  private async ended(r: Response): Promise<boolean> {
+    if (r.status !== 403) return false;
+    const v: unknown = await r.clone().json().catch(() => null);
+    if (record(v) && v.code === 'sign_in_again') {
+      this.signInAgain = true;
+      this.receipts = [];
+      this.at = null;
+      this.generation = 0;
+      this.pinned = false;
+      this.tokenSHA256 = '';
+      this.sub = '';
+    }
+    return this.signInAgain;
   }
 
   // page reads one page with the device's generation floor; a 410 or 404 is Gone, with the head
@@ -122,7 +150,7 @@ export class SeenRecord {
   private learn(head: ServedHead | null, key: RecordKey) {
     this.pinned = key.fingerprint !== '';
     this.generation = key.generation;
-    this.head = head?.hash ?? EMPTY;
+    this.at = head;
   }
 
   // heads is the device's read (vaulttest.Transport.SeenHeads): every entry from the pin's entry
@@ -133,7 +161,9 @@ export class SeenRecord {
   // Gone is the pin's log, or the head's, answering 410 or 404 (S1); the device routes it
   // (KyIdentity #473 §7.5 step 3).
   async heads(arg: string): Promise<string> {
+    if (this.signInAgain) return unavailable;
     const { pin, floor } = JSON.parse(arg) as { pin: SeenPin | null; floor: number };
+    this.floor = floor;
     let index = pin ? pin.log : 0, after = pin && pin.head.sequence > 2 ? pin.head.sequence - 1 : 0;
     // reserve is true only when a page was read and every page read named both tiers.
     this.reserve = true;
@@ -177,7 +207,8 @@ export class SeenRecord {
   // response was lost), then returns the witness's checkpoint of it.
   async checkpoint(arg: string): Promise<string> {
     const log = JSON.parse(arg) as string;
-    if (!this.witness) return unavailable;
+    // After sign_in_again the record is unreadable: no checkpoint vouches for what it last showed.
+    if (!this.witness || this.signInAgain) return unavailable;
     try {
       let current = await this.witness('GET', log);
       const seen = current.ok ? (await current.clone().json() as { head?: { sequence?: number } }).head?.sequence ?? 0 : 0;
@@ -195,17 +226,28 @@ export class SeenRecord {
   // put appends one entry with If-Match on the head this device read, signed with the record key
   // at the generation this open was served (offered as record_key while KyIdentity has none
   // pinned), and forwards its receipt. A write that starts a log appends its anchor first, unless
-  // the head already is that anchor (an earlier start stopped after it). 403 is KyIdentity
-  // refusing the record key's signature, here a generation it no longer serves. An append
+  // the head is already exactly that anchor (an earlier start stopped after it): the write's log,
+  // sequence 1, and the anchor's hash as both log ID and hash. An anchor append refused with 412
+  // re-reads the log once: at exactly the anchor the entry follows, otherwise the 412 stands and
+  // the device reconciles. 403 is KyIdentity refusing the record key's signature, here a
+  // generation it no longer serves. An append
   // claiming the cancellation reserve sends its tier as reserve, and the record key signs it as
   // the fifth field; the anchor of a log it starts claims the same tier. A KyIdentity without the
   // reserve refuses the field (400): no answer.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write;
+    if (this.signInAgain) return JSON.stringify({ answer: '' });
     const reserve = w.reserve === 'evidence' || w.reserve === 'hold' ? w.reserve : undefined;
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
-    if (w.anchor && this.head !== w.link.link.previous) {
-      const a = await this.append(w.log, w.anchor, w.generation, reserve);
+    const id = w.link.link.previous;
+    const anchored = () => this.at?.log_index === w.log && this.at.sequence === 1 && this.at.log === id && this.at.hash === id;
+    if (w.anchor && !anchored()) {
+      let a = await this.append(w.log, w.anchor, w.generation, reserve);
+      if (a === 'precondition_failed') {
+        const p = await this.page(w.log, 0, this.floor);
+        if (p === null) return JSON.stringify({ answer: '' });
+        if (anchored()) a = 'ok';
+      }
       if (a !== 'ok') return JSON.stringify({ answer: a });
     }
     return JSON.stringify({ answer: await this.append(w.log, w.link, w.generation, reserve) });
@@ -216,7 +258,7 @@ export class SeenRecord {
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: generation,
       Fields: [String(log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
     const r = await this.send('PUT', API, { log_index: log, link: l, sealed: link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
-      ...(reserve && { reserve }) }, this.head);
+      ...(reserve && { reserve }) }, this.at?.hash ?? EMPTY);
     if (r?.status === 412) return 'precondition_failed';
     if (r?.status === 403) {
       const v: unknown = await r.json().catch(() => null);
@@ -234,8 +276,8 @@ export class SeenRecord {
       }
     }
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
-    if (!record(v) || !record(v.receipt) || !record(v.head) || typeof v.head.hash !== 'string') return '';
-    this.head = v.head.hash;
+    if (!record(v) || !record(v.receipt) || !isHead(v.head)) return '';
+    this.at = v.head;
     this.pinned = true;
     await this.witness?.('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
     return 'ok';

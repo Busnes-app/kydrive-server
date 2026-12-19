@@ -34,6 +34,14 @@ func SignCSRFForTest(s *Server, r *http.Request) {
 	r.Header.Set(auth.HeaderCSRF, s.sessions.CSRFToken(s.sessions.SessionToken(r)))
 }
 
+// SetSeenRefreshTimingForTest sets how long a seen-heads token refresh waits for another's lock
+// and for KyIdentity's answer, until t's cleanup. Test-only; not for parallel tests.
+func SetSeenRefreshTimingForTest(t interface{ Cleanup(func()) }, wait, call time.Duration) {
+	w, c := seenRefreshWait, seenRefreshTimeout
+	seenRefreshWait, seenRefreshTimeout = wait, call
+	t.Cleanup(func() { seenRefreshWait, seenRefreshTimeout = w, c })
+}
+
 // DeviceOriginForTest is the origin devices sign (devicesig.go). Test-only.
 func DeviceOriginForTest(s *Server) string { return canonicalOrigin(s.config.Server.AppURL) }
 

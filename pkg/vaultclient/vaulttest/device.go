@@ -115,6 +115,7 @@ type Reference struct {
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
 	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence, startEvidenceOnce, floorAtEndOnly             bool
+	skipAnchorReduced, anyAnchor                                                                           bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -322,6 +323,10 @@ type opened struct {
 	// start is set when KyIdentity reset or discarded the record: the log this device starts,
 	// without continuity, to publish (KyIdentity #473 §7.5 step 6).
 	start *int64
+	// anchorOnly: no record, and the witness holds exactly this account key's log 0 anchor (a
+	// start that stopped there). The open is then in reduced assurance (§4.5) whatever floors it
+	// has.
+	anchorOnly bool
 	// feedRefused: the feed holds a cancelled write, so publish records evidence or a hold
 	// for it without checking it again.
 	feedRefused bool
@@ -413,12 +418,14 @@ type seenRead struct {
 	// discarded and this device starts that log (KyIdentity #473 §7.5 step 6).
 	generation int64
 	start      *int64
+	// anchorOnly: no record, and the witness holds exactly this key's log 0 anchor.
+	anchorOnly bool
 }
 
 // readInto reads the record from pin into o.
 func (r *Reference) readInto(o *opened, t Transport, pin *vaultclient.SeenPin) error {
 	read, err := r.readRecord(t, pin, o.state.SeenGeneration)
-	o.record, o.available, o.generation, o.start = read.record, read.available, read.generation, read.start
+	o.record, o.available, o.generation, o.start, o.anchorOnly = read.record, read.available, read.generation, read.start, read.anchorOnly
 	if err == nil {
 		err = r.raiseFloor(o, read)
 	}
@@ -438,6 +445,22 @@ func (r *Reference) raiseFloor(o *opened, read seenRead) error {
 	}
 	o.state.SeenGeneration = read.generation
 	return nil
+}
+
+// anchorWitness checks the seen-heads witness for a log this device starts with no record: it may
+// hold nothing for that log, or exactly its anchor (a start whose first entry did not follow,
+// which this start completes). Anything else it holds there, past the anchor or another key's or
+// log's anchor, is refused. known reports that it holds the anchor.
+func (r *Reference) anchorWitness(t Transport, witness *hybridsig.PublicKey, log string) (known, available bool, err error) {
+	cp, known, available, err := t.SeenCheckpoint(log)
+	if err != nil || !available {
+		return false, false, err
+	}
+	anchor := vault.Head{Log: log, Sequence: 1, Hash: log}
+	if known && !r.anyAnchor && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
+		return false, true, vaultclient.ErrSeenRefused
+	}
+	return known, true, nil
 }
 
 // readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
@@ -503,6 +526,15 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int6
 					return out, vaultclient.ErrSeenRefused
 				}
 			}
+			// The witness may hold nothing for that log or exactly its anchor. At log 0 a record
+			// that never got past its anchor is no record yet, so the open is reduced (§4.5).
+			if !r.launch() {
+				known, available, err := r.anchorWitness(t, witness, h.Log)
+				if err != nil || !available {
+					return seenRead{}, err
+				}
+				out.anchorOnly = known && h.LogIndex == 0
+			}
 			out.start = ptr(h.LogIndex)
 			return out, nil
 		}
@@ -516,14 +548,14 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int6
 			if r.launch() {
 				return out, nil
 			}
-			// No record: the witness must not know the account's first log either.
-			_, known, available, err := t.SeenCheckpoint(vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0))
+			// No record: the witness must not know the account's first log either, except at
+			// exactly this key's log 0 anchor (a start whose first entry did not follow, which the
+			// next start completes).
+			known, available, err := r.anchorWitness(t, witness, vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0))
 			if err != nil || !available {
-				return seenRead{}, err
+				return out, err
 			}
-			if known {
-				return out, vaultclient.ErrSeenRefused
-			}
+			out.anchorOnly = known
 			return out, nil
 		}
 		logs := ans.Logs
@@ -684,7 +716,7 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 
 	// Reconcile every stored intent (§4.4).
 	res := Result{Code: OK, Intents: map[string]string{},
-		Reduced: o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
+		Reduced: o.anchorOnly && !r.skipAnchorReduced || o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
 	var publish, cancelled []vaultclient.WriteIntent
 	var evidence []vaultclient.SeenEvidence
 	for _, intent := range o.intents {
