@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Workspace } from '../pages/drive/client';
@@ -523,6 +523,28 @@ describe('vault client', () => {
     await s.loadTree();
     expect(s.assurance()).toMatchObject({ held: false, warning: '' });
     expect(recordFull('org', false)).toContain('Your organisation\'s device records are full.');
+  });
+
+  it('a record refusal offers a re-check, which drops only the record pin under the record lock', async () => {
+    const { s, vault } = await readyVault();
+    fake.outcomes.push({ code: 'seen_refused' });
+    const err = await s.loadTree().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SeenRefused);
+    expect((err as Error).message).toBe('Can\'t check this workspace against your other devices. Tell your administrator.');
+    localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
+    localStorage.setItem('kydrive-vault-seen-generation:u1', '4');
+    const floor = localStorage.getItem(`kydrive-vault-feed:u1:${vault}`);
+    locks!.asked.length = 0;
+    await s.recheck(vault);
+    expect(locks!.asked).toEqual(['kydrive-vault-seen-lock:u1']);
+    expect(fake.runs.at(-1)).toMatchObject({ action: 'rollbackRecheck', input: { Config: { invite: { vault } } } });
+    expect(localStorage.getItem('kydrive-vault-seen:u1')).toBeNull();
+    expect(localStorage.getItem('kydrive-vault-seen-generation:u1')).toBe('4');
+    expect(localStorage.getItem(`kydrive-vault-feed:u1:${vault}`)).toBe(floor);
+    // A refusal while creating a workspace is a refusal too.
+    fake.usageCode = 'seen_refused';
+    await expect(s.createWorkspaceVault('w5')).rejects.toBeInstanceOf(SeenRefused);
+    fake.usageCode = null;
   });
 
   it('the account cap: held read-only with a message that a new workspace will not help', async () => {
@@ -1062,6 +1084,46 @@ describe('EncryptedDrive', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByText(/rolled back/)).toBeTruthy();
     expect(screen.queryByText('Opening encrypted files…')).toBeNull();
+  });
+
+  it('offers a re-check on a record refusal, only after confirmation, and opens again', async () => {
+    const { vault } = await readyVault();
+    localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
+    fake.outcomes.push({ code: 'seen_refused' });
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Can\'t check this workspace' })).toBeTruthy();
+    expect(screen.queryByText('Opening encrypted files…')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Re-check this device' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Re-check this device?' });
+    expect(dialog.textContent).toContain('files older than that are still refused');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(localStorage.getItem('kydrive-vault-seen:u1')).toBe('{"log":0}');
+    fireEvent.click(screen.getByRole('button', { name: 'Re-check this device' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Re-check this device' }));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Can\'t check this workspace' })).toBeNull());
+    expect(fake.runs.map(r => r.action)).toContain('rollbackRecheck');
+    expect(localStorage.getItem('kydrive-vault-seen:u1')).toBeNull();
+    await waitFor(() => expect(fake.runs.at(-1)?.action).toBe('rollbackOpen'));
+  });
+
+  it('a record refusal on refresh takes the files off the screen and offers the re-check', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    fake.outcomes.push({ code: 'seen_refused' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('heading', { name: 'Can\'t check this workspace' })).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Re-check this device' })).toBeTruthy();
   });
 
   // rolledBack serves a feed older than the one this browser saw, with an operator notice when given.

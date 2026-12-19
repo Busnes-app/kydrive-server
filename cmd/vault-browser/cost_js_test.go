@@ -91,10 +91,11 @@ func TestWebSeenCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs, _, _, err := tr.SeenHeads(sc.Stored.SeenPin)
+	answer, err := tr.SeenHeads(sc.Stored.SeenPin, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	logs := answer.Logs
 	id, err := sc.Config.Identity.Identity()
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +195,7 @@ func TestWebSeenCatchUp(t *testing.T) {
 	for i := range items {
 		items[i] = vaultclient.SeenEvidence{Vault: slots[i/vaultclient.MaxSeenVaultEvidence].Vault, Kind: vaultclient.EvidenceRecord, Digest: vault.Digest([]byte(time.Duration(i).String()))}
 	}
-	first, err := vaultclient.StartSeen(id, org, user, device, slots, items, 0, false)
+	first, err := vaultclient.StartSeen(id, org, user, device, 0, slots, items, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,12 +6,18 @@ import type { Bridge } from './bridge';
 // A fake KyDrive relay to KyIdentity's seen-heads API (KyIdentity docs/SEEN-HEADS.md) and to the
 // seen-heads witness.
 const ORIGIN = 'https://id.example.test';
-const link = (sequence: number) => ({ sequence, previous: sequence > 1 ? 'p' + (sequence - 1) : '', record: 'r' + sequence });
+// Sequence 1 of every log is its anchor (previous ''); entries start at 2.
+const link = (sequence: number) => ({ sequence, previous: sequence > 1 ? 'h' + (sequence - 1) : '', record: 'r' + sequence });
+const key = (pinned = false, new_log_required = false) => ({ fingerprint: pinned ? 'fp' : '', generation: 3, new_log_required });
+const headOf = (log_index: number, sequence: number) => ({ log_index, log: `seen-${log_index}`, sequence, hash: 'h' + sequence });
 const page = (log_index: number, sequences: number[], more: boolean, head: number | null, pinned = false) => ({
   log_index, log: `seen-${log_index}`, more, entries: sequences.map(n => ({ link: link(n), sealed: 's' + n, receipt_signature: 'sig' + n })),
-  head: head === null ? null : { log_index, log: `seen-${log_index}`, sequence: head, hash: 'h' + head },
-  record_key: { fingerprint: pinned ? 'fp' : '', generation: 3, new_log_required: false }, reserve: ['evidence', 'hold'],
+  head: head === null ? null : headOf(log_index, head), record_key: key(pinned), reserve: ['evidence', 'hold'],
 });
+// gone is KyIdentity's S1 body for a 410 or 404: the head and the key, no entries.
+const gone = (status: 404 | 410, head: ReturnType<typeof headOf>, k = key(true, true)) =>
+  json({ error: status === 410 ? 'seen_heads_gap' : 'log_not_found', head, record_key: k, restore: null }, status);
+const read = (pin: unknown = null, floor = 2) => JSON.stringify({ pin, floor });
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 
 let calls: { action: string; input: Record<string, unknown> }[];
@@ -46,110 +52,197 @@ beforeEach(() => { calls = []; sent = []; witness = []; witnessHead = null; hash
 describe('seen-heads record', () => {
   it('is unavailable when KyDrive keeps no KyIdentity token, and relays nothing', async () => {
     serve(() => json({}));
-    expect(JSON.parse(await record(null).heads('null'))).toEqual({ available: false });
+    expect(JSON.parse(await record(null).heads(read()))).toEqual({ available: false });
     expect(sent).toEqual([]);
   });
 
-  it('reads the newest log page by page through the relay, signed over the token hash', async () => {
+  it('reads the head\'s log page by page from its anchor, through the relay, signed over the token hash, with the floor', async () => {
     serve(url => {
       const log = Number(url.searchParams.get('log')), after = Number(url.searchParams.get('after'));
-      if (log === 0) return json({ error: 'compacted' }, 410);
-      if (log === 1) return json({ ...page(1, [], false, null), head: { log_index: 2, log: 'seen-2', sequence: 3, hash: 'h3' } }); // names a newer log
-      return json(after === 0 ? page(2, [1, 2], true, 3) : page(2, [3], false, 3));
+      if (log === 0) return gone(410, headOf(2, 4), key()); // names the head's log
+      return json(after === 0 ? page(2, [1, 2, 3], true, 4) : page(2, [4], false, 4));
     });
-    const got = JSON.parse(await record().heads('null'));
-    expect(got).toEqual({ available: true, logs: [{ log: 2, links: [1, 2, 3].map(n => ({ link: link(n), sealed: 's' + n })) }], reserve: true });
-    expect(sent.map(s => s.url)).toEqual(['0&after=0', '1&after=0', '2&after=0', '2&after=2'].map(q => `${RELAY}?log=${q}`));
-    for (const s of sent) expect(s.init.headers).toEqual({ 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' });
+    const got = JSON.parse(await record().heads(read(null, 7)));
+    expect(got).toEqual({ available: true, logs: [{ log: 2, links: [2, 3, 4].map(n => ({ link: link(n), sealed: 's' + n })) }], head: headOf(2, 4), record_key: key(), reserve: true });
+    expect(sent.map(s => s.url)).toEqual(['0&after=0', '2&after=0', '2&after=3'].map(q => `${RELAY}?log=${q}`));
+    for (const s of sent) expect(s.init.headers).toEqual({ 'KyDrive-Seen-Generation-Floor': '7', 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' });
     // The page signs KyIdentity's URI over the hash KyDrive gave it, asked for once.
     expect(calls[0]).toMatchObject({ action: 'seenSign', input: { Origin: ORIGIN, Method: 'GET', Path: '/api/v1/drive/seen-heads?log=0&after=0', TokenSHA256: 'tok-hash', IfMatch: '' } });
     expect(calls[0].input).not.toHaveProperty('Token');
     expect(hashes).toBe(1);
   });
 
+  it('follows a head into the next log, reading each from its anchor', async () => {
+    serve(url => {
+      const log = Number(url.searchParams.get('log'));
+      return json(log === 0 ? { ...page(0, [2], false, null), head: headOf(1, 2) } : page(1, [1, 2], false, 2));
+    });
+    const got = JSON.parse(await record().heads(read({ log: 0, head: { log: 'seen-0', sequence: 2, hash: 'h2' } })));
+    expect(got.logs.map((l: { log: number; links: unknown[] }) => [l.log, l.links.length])).toEqual([[0, 1], [1, 1]]);
+    expect(sent.map(s => s.url)).toEqual(['0&after=0', '1&after=0'].map(q => `${RELAY}?log=${q}`));
+  });
+
+  it('reads an empty record and a log holding only its anchor', async () => {
+    serve(() => json({ error: 'log_not_found' }, 404));
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: true, logs: [], reserve: false });
+    serve(() => json(page(3, [1], false, 1)));
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [{ log: 3, links: [] }], head: headOf(3, 1) });
+  });
+
   it('hashes the token again and retries once when KyIdentity refuses it', async () => {
     serve(() => json({ error: 'invalid_token' }, 401));
-    expect(JSON.parse(await record().heads('null'))).toEqual({ available: false });
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: false });
     expect(sent.length).toBe(2);
     expect(hashes).toBe(2);
   });
 
   it('reads without a seen-heads witness, whose checkpoint is then unavailable', async () => {
-    serve(() => json(page(0, [1], false, 1)));
+    serve(() => json(page(0, [2], false, 2)));
     const r = record('tok', false);
-    expect(JSON.parse(await r.heads('null'))).toMatchObject({ available: true });
+    expect(JSON.parse(await r.heads(read()))).toMatchObject({ available: true });
     expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-0')))).toEqual({ available: false });
     expect(witness).toEqual([]);
   });
 
-  it('gives a pinned device served a gap no logs, which the device refuses', async () => {
-    serve(() => json({ error: 'gone' }, 410));
-    expect(JSON.parse(await record().heads(JSON.stringify({ log: 4, head: { log: 'seen-4', sequence: 7, hash: 'h7' } })))).toEqual({ available: true, logs: [], reserve: false });
+  it('gives a device served a gap no logs, with the head and key S1 carries', async () => {
+    serve(() => gone(410, headOf(5, 1)));
+    const pin = { log: 4, head: { log: 'seen-4', sequence: 7, hash: 'h7' } };
+    expect(JSON.parse(await record().heads(read(pin)))).toEqual({ available: true, logs: [], gone: true, head: headOf(5, 1), record_key: key(true, true), reserve: false });
     expect(sent[0].url).toBe(`${RELAY}?log=4&after=6`);
+    // Unpinned, the head's log answering 404 is gone too.
+    sent = [];
+    serve(url => url.searchParams.get('log') === '0' ? gone(410, headOf(2, 9)) : gone(404, headOf(2, 9)));
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: true, logs: [], gone: true, head: headOf(2, 9), record_key: key(true, true), reserve: false });
+    expect(sent.map(s => s.url)).toEqual(['0&after=0', '2&after=0'].map(q => `${RELAY}?log=${q}`));
   });
 
   it('reports the cancellation reserve only when every page read names both tiers', async () => {
     const without = (p: ReturnType<typeof page>, reserve?: unknown) => { const { reserve: _, ...rest } = p; return reserve === undefined ? rest : { ...rest, reserve }; };
-    serve(() => json(page(0, [1], false, 1)));
-    expect(JSON.parse(await record().heads('null'))).toMatchObject({ available: true, reserve: true });
+    serve(() => json(page(0, [2], false, 2)));
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, reserve: true });
     serve(() => json(page(0, [], false, null)));
-    expect(JSON.parse(await record().heads('null'))).toEqual({ available: true, logs: [], reserve: true });
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [], reserve: true });
     // An older KyIdentity names no tiers, or not both: the device opens no vault (reserve_missing).
     for (const reserve of [undefined, ['evidence'], 'evidence,hold']) {
-      serve(() => json(without(page(0, [1], false, 1), reserve)));
-      expect(JSON.parse(await record().heads('null'))).toMatchObject({ available: true, reserve: false });
+      serve(() => json(without(page(0, [2], false, 2), reserve)));
+      expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, reserve: false });
       serve(() => json(without(page(0, [], false, null), reserve)));
-      expect(JSON.parse(await record().heads('null'))).toEqual({ available: true, logs: [], reserve: false });
+      expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [], reserve: false });
     }
     // One page of two without the tiers is enough to refuse.
-    serve(url => json(Number(url.searchParams.get('after')) === 0 ? page(0, [1], true, 2) : without(page(0, [2], false, 2))));
-    expect(JSON.parse(await record().heads('null'))).toMatchObject({ available: true, reserve: false });
+    serve(url => json(Number(url.searchParams.get('after')) === 0 ? page(0, [1, 2], true, 3) : without(page(0, [3], false, 3))));
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, reserve: false });
+  });
+
+  it('forwards a new log\'s anchor receipt the witness missed, without handing the anchor to the device', async () => {
+    // The witness POST after the anchor's append failed, so the witness has no log yet.
+    serve(() => json(page(1, [1, 2, 3], false, 3)));
+    const r = record();
+    const got = JSON.parse(await r.heads(read()));
+    expect(got.logs).toEqual([{ log: 1, links: [2, 3].map(n => ({ link: link(n), sealed: 's' + n })) }]);
+    expect(sent[0].url).toBe(`${RELAY}?log=0&after=0`);
+    expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-1')))).toMatchObject({ available: true, checkpoint: { head: { sequence: 3 } } });
+    expect(witness.filter(w => w.method === 'POST').map(w => (w.body as { link: { sequence: number } }[]).map(x => x.link.sequence))).toEqual([[1, 2, 3]]);
+    // A device pinned at the log's first entry reads from the anchor too.
+    sent = [];
+    await record().heads(read({ log: 1, head: { log: 'seen-1', sequence: 2, hash: 'h2' } }));
+    expect(sent[0].url).toBe(`${RELAY}?log=1&after=0`);
   });
 
   it('forwards the receipts the seen-heads witness lacks before asking for its checkpoint', async () => {
-    serve(() => json(page(0, [1, 2, 3], false, 3)));
+    serve(() => json(page(0, [2, 3, 4], false, 4)));
     const r = record();
-    await r.heads('null');
-    witnessHead = 1;
+    await r.heads(read());
+    witnessHead = 2;
     const got = JSON.parse(await r.checkpoint(JSON.stringify('seen-0')));
-    expect(witness.filter(w => w.method === 'POST').map(w => (w.body as { link: { sequence: number } }[]).map(x => x.link.sequence))).toEqual([[2, 3]]);
-    expect(got).toMatchObject({ available: true, checkpoint: { head: { sequence: 3 } } });
+    expect(witness.filter(w => w.method === 'POST').map(w => (w.body as { link: { sequence: number } }[]).map(x => x.link.sequence))).toEqual([[3, 4]]);
+    expect(got).toMatchObject({ available: true, checkpoint: { head: { sequence: 4 } } });
   });
 
-  it('appends on the head it read, offering the record key until one is pinned, and forwards the receipt', async () => {
+  it('appends on the head it read at the generation it was given, offering the record key until one is pinned, and forwards the receipt', async () => {
     let status = 412;
     serve((_url, init) => {
-      if (init.method !== 'PUT') return json(page(0, [1], false, 1));
-      return status === 412 ? json({ error: 'moved' }, 412) : json({ receipt: { log: 'seen-0', link: link(2), signature: 'rs' }, head: { log_index: 0, log: 'seen-0', sequence: 2, hash: 'h2' } });
+      if (init.method !== 'PUT') return json(page(0, [2], false, 2));
+      return status === 412 ? json({ error: 'moved' }, 412) : json({ receipt: { log: 'seen-0', link: link(3), signature: 'rs' }, head: headOf(0, 3) });
     });
-    const r = record(), write = (n: number) => JSON.stringify({ log: 0, link: { link: link(n), sealed: 's' + n } });
-    await r.heads('null');
-    expect(JSON.parse(await r.put(write(2)))).toEqual({ answer: 'precondition_failed' });
+    const r = record(), write = (n: number) => JSON.stringify({ log: 0, link: { link: link(n), sealed: 's' + n }, generation: 4 });
+    await r.heads(read());
+    expect(JSON.parse(await r.put(write(3)))).toEqual({ answer: 'precondition_failed' });
     status = 200;
-    expect(JSON.parse(await r.put(write(2)))).toEqual({ answer: 'ok' });
+    expect(JSON.parse(await r.put(write(3)))).toEqual({ answer: 'ok' });
     const puts = sent.filter(s => s.init.method === 'PUT');
-    expect(puts[1].init.headers['If-Match']).toBe('h1');
+    expect(puts[1].init.headers['If-Match']).toBe('h2');
+    expect(puts[1].init.headers).not.toHaveProperty('KyDrive-Seen-Generation-Floor');
     expect(JSON.parse(new TextDecoder().decode(puts[1].init.body!))).toMatchObject({ log_index: 0, signature: 'opsig', record_key: 'rk' });
-    expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'append', Origin: ORIGIN, Sub: 'sub-1', Generation: 3, Fields: ['0', '2', 'p1', 'r2'] } });
+    expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'append', Origin: ORIGIN, Sub: 'sub-1', Generation: 4, Fields: ['0', '3', 'h2', 'r3'] } });
     expect(witness.at(-1)).toMatchObject({ method: 'POST', log: 'seen-0' });
-    await r.put(write(3));
+    await r.put(write(4));
     const third = sent.filter(s => s.init.method === 'PUT')[2];
-    expect(third.init.headers['If-Match']).toBe('h2');
+    expect(third.init.headers['If-Match']).toBe('h3');
     expect(JSON.parse(new TextDecoder().decode(third.init.body!))).not.toHaveProperty('record_key');
+  });
+
+  it('starts a log with its anchor on the served head, then the first entry on the anchor', async () => {
+    const anchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
+    const first = { link: { sequence: 2, previous: 'anchor-hash', record: 'r2' }, sealed: 's2' };
+    serve((_url, init) => {
+      if (init.method !== 'PUT') return gone(410, headOf(0, 9));
+      const body = JSON.parse(new TextDecoder().decode(init.body!)) as { link: { sequence: number } };
+      const head = body.link.sequence === 1 ? { log_index: 1, log: 'seen-1', sequence: 1, hash: 'anchor-hash' } : { log_index: 1, log: 'seen-1', sequence: 2, hash: 'h2' };
+      return json({ receipt: { log: 'seen-1', link: body.link, signature: 'rs' }, head });
+    });
+    const r = record();
+    await r.heads(read());
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 1, link: first, anchor, generation: 3 })))).toEqual({ answer: 'ok' });
+    const puts = sent.filter(s => s.init.method === 'PUT');
+    expect(puts.map(p => p.init.headers['If-Match'])).toEqual(['h9', 'anchor-hash']);
+    expect(puts.map(p => (JSON.parse(new TextDecoder().decode(p.init.body!)) as { link: { sequence: number } }).link.sequence)).toEqual([1, 2]);
+    expect(calls.filter(c => c.action === 'seenOp').map(c => c.input.Fields)).toEqual([['1', '1', '-', 'ra'], ['1', '2', 'anchor-hash', 'r2']]);
+    expect(witness.filter(w => w.method === 'POST').length).toBe(2);
+  });
+
+  it('resumes a start that stopped after its anchor, and stops at a refused anchor', async () => {
+    const anchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
+    const first = { link: { sequence: 2, previous: 'h1', record: 'r2' }, sealed: 's2' };
+    let put = () => json({ receipt: { log: 'seen-1', link: first.link, signature: 'rs' }, head: headOf(1, 2) });
+    serve((_url, init) => init.method !== 'PUT' ? json(page(1, [], false, 1)) : put());
+    const r = record();
+    await r.heads(read());
+    // The head is the anchor (h1): only the first entry is appended.
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 1, link: first, anchor, generation: 3 })))).toEqual({ answer: 'ok' });
+    expect(sent.filter(s => s.init.method === 'PUT').map(s => s.init.headers['If-Match'])).toEqual(['h1']);
+    // A refused anchor appends nothing more.
+    sent = [];
+    put = () => json({ error: 'moved' }, 412);
+    serve((_url, init) => init.method !== 'PUT' ? gone(410, headOf(0, 9)) : put());
+    const s2 = record();
+    await s2.heads(read());
+    expect(JSON.parse(await s2.put(JSON.stringify({ log: 1, link: first, anchor, generation: 3 })))).toEqual({ answer: 'precondition_failed' });
+    expect(sent.filter(s => s.init.method === 'PUT').length).toBe(1);
+  });
+
+  it('answers refused to 403 record_key_refused, and no answer to any other 403', async () => {
+    let body: unknown = { error: 'record_key_refused' };
+    serve((_url, init) => init.method !== 'PUT' ? json(page(0, [2], false, 2)) : json(body, 403));
+    const r = record(), write = JSON.stringify({ log: 0, link: { link: link(3), sealed: 's3' }, generation: 2 });
+    await r.heads(read());
+    expect(JSON.parse(await r.put(write))).toEqual({ answer: 'refused' });
+    body = { error: 'Sign in again' };
+    expect(JSON.parse(await r.put(write))).toEqual({ answer: '' });
   });
 
   it('answers full to 409 seen_heads_full, keeping its scope, and no answer to any other 409', async () => {
     let body: unknown = { error: 'seen_heads_full', message: 'The record has reached its limit.' };
-    serve((_url, init) => init.method !== 'PUT' ? json(page(0, [1], false, 1)) : json(body, 409));
-    const r = record(), write = JSON.stringify({ log: 0, link: { link: link(2), sealed: 's2' } });
-    await r.heads('null');
+    serve((_url, init) => init.method !== 'PUT' ? json(page(0, [2], false, 2)) : json(body, 409));
+    const r = record(), write = JSON.stringify({ log: 0, link: { link: link(3), sealed: 's3' }, generation: 3 });
+    await r.heads(read());
     expect(JSON.parse(await r.put(write))).toEqual({ answer: 'full' });
     expect(r.full).toBe('account');
     body = { error: 'seen_heads_full', scope: 'instance' };
     expect(JSON.parse(await r.put(write))).toEqual({ answer: 'full' });
     expect(r.full).toBe('instance');
     // Nothing was appended, so the head the next append names is unchanged.
-    expect(sent.filter(s => s.init.method === 'PUT').map(s => s.init.headers['If-Match'])).toEqual(['h1', 'h1']);
+    expect(sent.filter(s => s.init.method === 'PUT').map(s => s.init.headers['If-Match'])).toEqual(['h2', 'h2']);
     body = { error: 'conflict' };
     expect(JSON.parse(await r.put(write))).toEqual({ answer: '' });
   });
@@ -157,12 +250,12 @@ describe('seen-heads record', () => {
   it('claims the cancellation reserve only when asked, signing its tier, and reads a refused claim as no answer', async () => {
     let status = 400;
     serve((_url, init) => {
-      if (init.method !== 'PUT') return json(page(0, [1], false, 1));
+      if (init.method !== 'PUT') return json(page(0, [2], false, 2));
       return status === 400 ? json({ error: 'invalid_request' }, 400) : status === 409 ? json({ error: 'seen_heads_full', scope: 'account' }, 409)
-        : json({ receipt: { log: 'seen-0', link: link(2), signature: 'rs' }, head: { log_index: 0, log: 'seen-0', sequence: 2, hash: 'h2' } });
+        : json({ receipt: { log: 'seen-0', link: link(3), signature: 'rs' }, head: headOf(0, 3) });
     });
-    const r = record(), write = (reserve?: string) => JSON.stringify({ log: 0, link: { link: link(2), sealed: 's2' }, ...(reserve && { reserve }) });
-    await r.heads('null');
+    const r = record(), write = (reserve?: string) => JSON.stringify({ log: 0, link: { link: link(3), sealed: 's3' }, generation: 3, ...(reserve && { reserve }) });
+    await r.heads(read());
     // A KyIdentity without the reserve refuses the field: nothing was appended.
     expect(JSON.parse(await r.put(write('evidence')))).toEqual({ answer: '' });
     status = 409;
@@ -173,17 +266,36 @@ describe('seen-heads record', () => {
     const bodies = sent.filter(s => s.init.method === 'PUT').map(s => JSON.parse(new TextDecoder().decode(s.init.body!)) as Record<string, unknown>);
     expect(bodies.map(b => b.reserve)).toEqual(['evidence', 'evidence', 'hold', undefined]);
     const ops = calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields);
-    expect(ops).toEqual([['0', '2', 'p1', 'r2', 'evidence'], ['0', '2', 'p1', 'r2', 'evidence'], ['0', '2', 'p1', 'r2', 'hold'], ['0', '2', 'p1', 'r2']]);
+    expect(ops).toEqual([['0', '3', 'h2', 'r3', 'evidence'], ['0', '3', 'h2', 'r3', 'evidence'], ['0', '3', 'h2', 'r3', 'hold'], ['0', '3', 'h2', 'r3']]);
   });
 
-  it('reports a pin under the device ID with its counter', async () => {
-    serve(() => json({}));
-    await record().reportPin('0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', 5, { log: 2, head: { log: 'seen-2', sequence: 9, hash: 'h9' } });
+  it('claims the same reserve tier for the anchor of a log the write starts', async () => {
+    const anchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
+    const first = { link: { sequence: 2, previous: 'h1', record: 'r2' }, sealed: 's2' };
+    serve((_url, init) => {
+      if (init.method !== 'PUT') return json(page(0, [512], false, 513));
+      const body = JSON.parse(new TextDecoder().decode(init.body!)) as { link: { sequence: number } };
+      return json({ receipt: { log: 'seen-1', link: body.link, signature: 'rs' }, head: headOf(1, body.link.sequence) });
+    });
+    const r = record();
+    await r.heads(read());
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 1, link: first, anchor, generation: 3, reserve: 'hold' })))).toEqual({ answer: 'ok' });
+    const bodies = sent.filter(s => s.init.method === 'PUT').map(s => JSON.parse(new TextDecoder().decode(s.init.body!)) as { reserve?: string; link: { sequence: number } });
+    expect(bodies.map(b => [b.link.sequence, b.reserve])).toEqual([[1, 'hold'], [2, 'hold']]);
+    expect(calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields.at(-1))).toEqual(['hold', 'hold']);
+  });
+
+  it('reports a pin under the device ID with its counter, at the served generation', async () => {
+    serve(url => url.searchParams.has('log') ? json(page(2, [9], false, 9)) : json({}));
+    const r = record();
+    await r.heads(read());
+    sent = []; calls = [];
+    await r.reportPin('0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', 5, { log: 2, head: { log: 'seen-2', sequence: 9, hash: 'h9' } });
     expect(sent[0].url).toBe(`${RELAY}/pins/0f1e2d3c4b5a69788796a5b4c3d2e1f0`);
     expect(calls[0]).toMatchObject({ action: 'seenOp' });
     expect(calls[1]).toMatchObject({ action: 'seenSign', input: { Method: 'PUT', Path: '/api/v1/drive/seen-heads/pins/0f1e2d3c4b5a69788796a5b4c3d2e1f0' } });
     expect(JSON.parse(new TextDecoder().decode(sent[0].init.body!))).toEqual({ counter: 5, log_index: 2, sequence: 9, signature: 'opsig' });
-    expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'pin', Fields: ['0f1e2d3c4b5a69788796a5b4c3d2e1f0', '5', '2', '9'] } });
+    expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'pin', Generation: 3, Fields: ['0f1e2d3c4b5a69788796a5b4c3d2e1f0', '5', '2', '9'] } });
   });
 });
 

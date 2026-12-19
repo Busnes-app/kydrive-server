@@ -110,14 +110,12 @@ func (j jsTransport) Cancel(id string) (string, bool, error) {
 	return out.State, err == nil && out.State != "", err
 }
 
-func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, bool, error) {
-	var out struct {
-		Available bool                       `json:"available"`
-		Logs      []vaultclient.SeenLogLinks `json:"logs"`
-		Reserve   bool                       `json:"reserve"`
-	}
-	err := j.call("seenHeads", pin, &out)
-	return out.Logs, out.Available, out.Reserve, err
+// SeenHeads sends the pin and the generation floor; the page answers {available, logs, gone,
+// head, record_key, reserve} (web/src/vault/seen.ts heads).
+func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin, floor int64) (vaulttest.SeenAnswer, error) {
+	var out vaulttest.SeenAnswer
+	err := j.call("seenHeads", map[string]any{"pin": pin, "floor": floor}, &out)
+	return out, err
 }
 
 func (j jsTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
@@ -131,16 +129,17 @@ func (j jsTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, e
 	return *out.Checkpoint, true, out.Available, nil
 }
 
-func (j jsTransport) PutSeen(w vaultclient.SeenWrite, reserve string) (string, error) {
+func (j jsTransport) PutSeen(w vaultclient.SeenWrite, generation int64, reserve string) (string, error) {
 	var out struct {
 		Answer string `json:"answer"`
 	}
 	err := j.call("putSeen", struct {
 		vaultclient.SeenWrite
-		Reserve string `json:"reserve,omitempty"`
-	}{w, reserve}, &out)
+		Generation int64  `json:"generation"`
+		Reserve    string `json:"reserve,omitempty"`
+	}{w, generation, reserve}, &out)
 	switch out.Answer {
-	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutNoAnswer:
+	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutRefused, vaulttest.PutNoAnswer:
 		return out.Answer, err
 	}
 	return vaulttest.PutNoAnswer, err
@@ -233,6 +232,10 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 		// The record against its caps, read live before the page creates a vault (Config.Invite
 		// names the new vault); it stores nothing.
 		return d.Usage(jsTransport{t})
+	case "rollbackRecheck":
+		// The user's re-check after a record refusal (KyIdentity #473 §7.5, K4): only the record
+		// pin goes; the floors, the cancelled lists and the generation floor stay.
+		return struct{}{}, d.Recheck()
 	}
 	return nil, errors.New("Invalid vault browser operation")
 }

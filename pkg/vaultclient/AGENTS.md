@@ -116,7 +116,10 @@ and the WebAssembly adapter.
   (and a witness key needs it unset), runs every check but the witness's on the answer the caller
   fetched live in this open, and returns a record that is not `Witnessed`; the record pin is then
   the only check on KyIdentity. `StartSeen`, `SeenRecord.Append` (rollover included; both add
-  evidence) and `Rotate` (carrying it) write entries; `SeenRecord.Evidence` and `HoldsEvidence`
+  evidence) and `Rotate` (carrying it) write entries; a write that starts a log carries
+  `SeenWrite.Anchor`, the log's sequence 1, because KyIdentity starts a log only there and names
+  it by that link's hash (`SeenLog`). `StartSeen` writes log 0, or any later log with
+  `noContinuity` after a reset or discard (KyIdentity #473 §7.5 step 6, K1); `SeenRecord.Evidence` and `HoldsEvidence`
   read it; `SeenRecord.Reduced` is §4.5. `TestSeenSizesAgainstKyIdentityLimits` reports the
   largest entry and a full log against KyIdentity's limits. KyIdentity storage and the web flow
   are separate PRs.
@@ -160,7 +163,15 @@ and the WebAssembly adapter.
   while publishing a head (another device's entry may hold newer heads or evidence) and asks
   again for any restart that now covers a floor (`AckRequired`, nothing saved), re-anchors after a seen-heads witness
   restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not
-  hold. An empty `Config.SeenWitnessKey` is the launch configuration (`SeenRead.Launch`). A
+  hold. It keeps KyIdentity #473 §7.5's generation floor (`State.SeenGeneration`): refuses a
+  served generation below it, signs writes with the served one, sends it on every read, and
+  stores the higher one as soon as a read verifies, before any feed check (step 4); it
+  routes `410`/`404` answers (`SeenAnswer.Gone`, KyIdentity S1) as step 3, starting the next
+  log only without a record pin, with `new_log_required` and a key it holds; and `Recheck`
+  (`ActionRecheck`) drops the record pin alone. `recovery.go` holds those scenarios (`restore/`,
+  `discard/`, `generation/`, `reset/account-cap-recovers`); `SeenServed.Compacted` and
+  `NewLogRequired` model KyIdentity after a discard or reset.
+  An empty `Config.SeenWitnessKey` is the launch configuration (`SeenRead.Launch`). A
   scenario may have a `Second` device of the same account; each `Step.Device` names who starts,
   and `SeenServed.FromPrevious` carries KyIdentity's record from the last step that served one.
   `Generate` adds a `launch/` copy of every scenario that opens or restores.
