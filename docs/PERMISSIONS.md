@@ -12,7 +12,7 @@ Self-hosted installs with SSO read the email domains set in KyIdentity under **A
 
 With a usable list, users enter an email first. Matching ignores case, recognizes equivalent Unicode and Punycode domains, and does not match subdomains automatically. A match can continue to KyIdentity with the address as a sign-in hint or choose **Use a password instead**. A nonmatch opens the password form. When the list is empty or unavailable, the password form opens directly with **Continue with single sign-on** still available. The domain is only a routing hint: it neither looks up an account nor changes the OIDC subject binding. Installs without SSO keep their password-only form.
 
-The hosted web flow sends signed-out visitors straight to Krotri Account. A cancelled or failed sign-in, or a second automatic attempt within one minute, needs an explicit **Try again**. Hosted customers cannot sign in with a KyDrive password. If KyIdentity is unavailable, active local staff administrators can use `POST /api/auth/login` with the usual JSON `username`, `password` and, if enabled, `captcha_token`. The web does not offer this route. The normal login limits and password replacement rules still apply, and KyDrive must write `auth.break_glass_login` before issuing the session. Hosted step-ups require KyIdentity with a second factor, so `POST /api/auth/step-up` refuses password step-ups in multi-tenant mode (`403 step_up_mfa_required`) and hosted break-glass accounts cannot approve devices or confirm remote wipes. This flow does not enable multi-tenant startup in release builds.
+The hosted web flow sends signed-out visitors straight to Krotri Account. A cancelled or failed sign-in, or a second automatic attempt within one minute, needs an explicit **Try again**. Hosted customers cannot sign in with a KyDrive password. If KyIdentity is unavailable, active local staff administrators can use `POST /api/auth/login` with the usual JSON `username`, `password` and, if enabled, `captcha_token`, plus `proof_token` once the account's shared guess window is spent ([below](#break-glass-sign-in-after-proof_required)). The web does not offer this route. The normal login limits and password replacement rules still apply, and KyDrive must write `auth.break_glass_login` before issuing the session. Hosted step-ups require KyIdentity with a second factor, so `POST /api/auth/step-up` refuses password step-ups in multi-tenant mode (`403 step_up_mfa_required`) and hosted break-glass accounts cannot approve devices or confirm remote wipes. This flow does not enable multi-tenant startup in release builds.
 
 The upgrade that adds back-channel logout signs KyIdentity users out once: sessions from before it carry no KyIdentity login ID, so no logout could reach them. Local accounts stay signed in.
 
@@ -38,6 +38,34 @@ To make an installation owner an application administrator, run the audited oper
 ```
 
 This preserves the directory account and revokes its existing sessions; sign in with KyIdentity again. Use `-role user` to remove the grant. SCIM roles do not assign application administration, and offboarding still disables administrators. The distinct local `recovery-admin` account is for recovery; deployment credentials belong in an operator-controlled secret location.
+
+### Break-glass sign-in after `proof_required`
+
+Hosted password guesses for one account share a window across every client and replica: 20 per 15 minutes. Past it, KyDrive slows guessing and never locks the account out. Each further attempt, the right password included, also needs `proof_token`, a single-use solution to a proof-of-work challenge at ten times `KY_CAPTCHA_POW_DIFFICULTY`. A password change's current-password check follows the same rule. Hosted step-up never takes a password. A request without the token gets:
+
+```http
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+
+{"error":"Solve the security check to try this account's password again","code":"proof_required",
+ "challenge":{"algorithm":"SHA-256","salt":"…","challenge":"…","maxnumber":1000000,"expires_at":1766160000,"signature":"…"}}
+```
+
+Solve `challenge` with the same solver used for `captcha_token`: find the `number` from 1 to `maxnumber` where the hex SHA-256 of `salt` followed by the decimal `number` equals `challenge`. Base64-encode this JSON as the token:
+
+```json
+{"algorithm":"SHA-256","salt":"…","challenge":"…","number":123456,"maxnumber":1000000,"expires_at":1766160000,"signature":"…"}
+```
+
+Then resend the request with it. A sign-in also needs a fresh `captcha_token` when the CAPTCHA is enabled, because each solution is spent once:
+
+```sh
+curl -sS -c kydrive.cookies -H 'Content-Type: application/json' \
+  -d '{"username":"recovery-admin","password":"…","captcha_token":"<base64 solution of GET /api/auth/pow-challenge>","proof_token":"<base64 solution of the proof_required challenge>"}' \
+  https://drive.example.com/api/auth/login
+```
+
+A challenge expires after five minutes and a token buys exactly one attempt, on any replica. A wrong password with a valid token gets the usual `401 Invalid credentials`, and the next attempt needs a new token. A correct password does not reset the window: it stays spent until 15 minutes after its first guess.
 
 ## Sharing
 
