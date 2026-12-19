@@ -110,14 +110,12 @@ func (j jsTransport) Cancel(id string) (string, bool, error) {
 	return out.State, err == nil && out.State != "", err
 }
 
-func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.SeenLogLinks, bool, bool, error) {
-	var out struct {
-		Available bool                       `json:"available"`
-		Logs      []vaultclient.SeenLogLinks `json:"logs"`
-		Reserve   bool                       `json:"reserve"`
-	}
-	err := j.call("seenHeads", pin, &out)
-	return out.Logs, out.Available, out.Reserve, err
+// SeenHeads sends the pin and the generation floor; the page answers {available, logs, gone,
+// head, record_key, reserve} (web/src/vault/seen.ts heads).
+func (j jsTransport) SeenHeads(pin *vaultclient.SeenPin, floor int64) (vaulttest.SeenAnswer, error) {
+	var out vaulttest.SeenAnswer
+	err := j.call("seenHeads", map[string]any{"pin": pin, "floor": floor}, &out)
+	return out, err
 }
 
 func (j jsTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
@@ -131,16 +129,17 @@ func (j jsTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, e
 	return *out.Checkpoint, true, out.Available, nil
 }
 
-func (j jsTransport) PutSeen(w vaultclient.SeenWrite, reserve string) (string, error) {
+func (j jsTransport) PutSeen(w vaultclient.SeenWrite, generation int64, reserve string) (string, error) {
 	var out struct {
 		Answer string `json:"answer"`
 	}
 	err := j.call("putSeen", struct {
 		vaultclient.SeenWrite
-		Reserve string `json:"reserve,omitempty"`
-	}{w, reserve}, &out)
+		Generation int64  `json:"generation"`
+		Reserve    string `json:"reserve,omitempty"`
+	}{w, generation, reserve}, &out)
 	switch out.Answer {
-	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutNoAnswer:
+	case vaulttest.PutAccepted, vaulttest.PutPreconditionFailed, vaulttest.PutFull, vaulttest.PutRefused, vaulttest.PutNoAnswer:
 		return out.Answer, err
 	}
 	return vaulttest.PutNoAnswer, err
@@ -233,6 +232,10 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 		// The record against its caps, read live before the page creates a vault (Config.Invite
 		// names the new vault); it stores nothing.
 		return d.Usage(jsTransport{t})
+	case "rollbackRecheck":
+		// The user's re-check after a record refusal (KyIdentity #473 §7.5, K4): only the record
+		// pin goes; the floors, the cancelled lists and the generation floor stay.
+		return struct{}{}, d.Recheck()
 	}
 	return nil, errors.New("Invalid vault browser operation")
 }
@@ -333,9 +336,12 @@ func (b *browser) seenSign(input json.RawMessage) (any, error) {
 
 // seenOp signs a record operation with the account's record key, its vault signing key, under
 // kydrive-seen-heads-op-v1: the domain, the operation, origin, sub, generation and its fields,
-// joined by "|". Only append and pin are signed here: four fields each, or five for an append
-// claiming KyIdentity's cancellation reserve, whose fifth is the tier (evidence or hold). It
-// returns the key too, which the first append offers as record_key.
+// joined by "|". Only append, pin and reset are signed here: four fields each for append and
+// pin, or five for an append claiming KyIdentity's cancellation reserve, whose fifth is the tier
+// (evidence or hold). A reset takes no fields: its one field is this key's own fingerprint
+// (vaultclient.SeenResetOp), so the page can sign only the record reset that keeps this key,
+// which KyIdentity's reset page submits under the owner's own session and step-up. It returns
+// the key too, which the first append offers as record_key.
 func (b *browser) seenOp(input json.RawMessage) (any, error) {
 	var in struct {
 		Op, Origin, Sub string
@@ -347,6 +353,16 @@ func (b *browser) seenOp(input json.RawMessage) (any, error) {
 	}
 	if b.identity == nil {
 		return nil, errors.New("Unlock your vault key first")
+	}
+	if in.Op == "reset" {
+		if len(in.Fields) != 0 {
+			return nil, errors.New("Invalid record operation")
+		}
+		key, sig, err := vaultclient.SeenResetOp(b.identity, in.Origin, in.Sub, in.Generation)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"signature": base64.StdEncoding.EncodeToString(sig), "record_key": base64.StdEncoding.EncodeToString(key)}, nil
 	}
 	reserve := in.Op == "append" && len(in.Fields) == 5 && (in.Fields[4] == vaulttest.ReserveEvidence || in.Fields[4] == vaulttest.ReserveHold)
 	if in.Op != "append" && in.Op != "pin" || len(in.Fields) != 4 && !reserve || in.Generation < 0 {

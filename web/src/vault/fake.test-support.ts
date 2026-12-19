@@ -129,6 +129,12 @@ export class FakeVault {
   notRecorded = false;
   // readSeen: the device reads the seen-heads record through the transport before it answers.
   readSeen = false;
+  // reduceUnfloored: as the device with a record that has no slot for the vault (§4.5), a check
+  // of a vault this browser holds no feed floor for answers reduced assurance, after saving the
+  // floor (vaulttest.Reference saves it in the same run). crashAfterFloor: the next such check
+  // stops right after that save, as a page that closes or crashes would.
+  reduceUnfloored = false;
+  crashAfterFloor = false;
   // recordedVaults is how many vaults the account's record holds, for rollbackUsage; usageCode
   // overrides its answer (a record that can't be read).
   recordedVaults = 0;
@@ -145,6 +151,9 @@ export class FakeVault {
     const v = (input.Config as { invite: { vault: string } }).invite.vault;
     // As the adapter's rollbackUsage (vaulttest.Reference.Usage, which TestUsageBeforeCreatingAVault
     // covers): the record's vaults against the limit, or usageCode when the record can't be read.
+    // As the adapter's rollbackRecheck (vaulttest.Reference.Recheck, which the conformance suite
+    // covers): only the record pin goes.
+    if (action === 'rollbackRecheck') { localStorage.removeItem(`kydrive-vault-seen:${this.user}`); return {}; }
     if (action === 'rollbackUsage') {
       void t;
       const code = this.usageCode ?? (this.recordedVaults >= LIMITS.max_vaults ? 'too_many_vaults' : 'ok');
@@ -183,8 +192,9 @@ export class FakeVault {
     const restart = entries.filter(e => e.restart).at(-1)?.restart, ack = 'restart-' + this.epoch;
     if (pin && pin.log !== log && !(input.Acknowledge as string[]).includes(ack)) return { code: 'ack_required', ack, acknowledge: restart };
     localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
+    if (this.crashAfterFloor && !pin) { this.crashAfterFloor = false; throw new Error('the page stopped'); }
     this.confirmed = true;
-    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded };
+    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...this.reduceUnfloored && !pin && { reduced: true } };
   }
 
   private call(action: string, input: Record<string, unknown>): unknown {
