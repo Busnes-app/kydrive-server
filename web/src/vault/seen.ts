@@ -21,9 +21,12 @@ type Link = { sequence: number; previous: string; record: string };
 type Entry = { link: Link; sealed: string; receipt_signature?: string };
 type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: { log_index: number; log: string; sequence: number; hash: string } | null; record_key: { fingerprint: string; generation: number }; reserve?: unknown };
 type Receipt = { log: string; link: Link; signature: string };
-// reserve is KyIdentity's cancellation reserve tier the append claims (vaulttest.ReserveEvidence or
-// ReserveHold), absent for an ordinary append.
-type Write = { log: number; link: { link: Link; sealed: string }; reserve?: 'evidence' | 'hold' };
+type SeenLinkJSON = { link: Link; sealed: string };
+type Reserve = 'evidence' | 'hold';
+// Write is vaultclient.SeenWrite: anchor is sequence 1 of a log the write starts (KyIdentity starts
+// a log only there). reserve is KyIdentity's cancellation reserve tier the append claims
+// (vaulttest.ReserveEvidence or ReserveHold), absent for an ordinary append.
+type Write = { log: number; link: SeenLinkJSON; anchor?: SeenLinkJSON; reserve?: Reserve };
 
 const API = '/api/v1/drive/seen-heads';
 const RELAY = '/api/vault-seen-heads';
@@ -120,8 +123,10 @@ export class SeenRecord {
   }
 
   // heads is the device's read (vaulttest.Transport.SeenHeads): every entry from the pin's entry
-  // in its log, or from the start of the newest log, through the head. A pinned device served a
-  // gap gets no logs, which it refuses.
+  // in its log, or from the start of the newest log, through the head. Sequence 1 of every log is
+  // its anchor, not an entry: its receipt reaches the witness (whose log starts there), but the
+  // device does not verify it as a link. A pinned device served a gap gets no logs, which it
+  // refuses.
   async heads(arg: string): Promise<string> {
     if (this.signInAgain) return unavailable;
     const pin = JSON.parse(arg) as SeenPin | null;
@@ -143,7 +148,7 @@ export class SeenRecord {
       if (page === 'gap') return done([]);
       if (!logs.length || logs[logs.length - 1].log !== index) logs.push({ log: index, links: [] });
       for (const e of page.entries) {
-        logs[logs.length - 1].links.push({ link: e.link, sealed: e.sealed });
+        if (e.link.sequence > 1) logs[logs.length - 1].links.push({ link: e.link, sealed: e.sealed });
         if (e.receipt_signature) this.receipts.push({ log: page.log, link: e.link, signature: e.receipt_signature });
         after = e.link.sequence;
       }
@@ -152,7 +157,8 @@ export class SeenRecord {
       else if (head && head.log_index > index && logs.length < MAX_LOGS) { index++; after = 0; page = await this.page(index, 0); }
       else break;
     }
-    return done(logs);
+    // A log holding its anchor alone (a start that stopped there) has no entries.
+    return done(logs.filter(l => l.links.length));
   }
 
   // checkpoint forwards the receipts of log the witness lacks (another device's, or one whose
@@ -176,19 +182,30 @@ export class SeenRecord {
   }
 
   // put appends one entry with If-Match on the head this device read, signed with the record key
-  // (offered as record_key while KyIdentity has none pinned), and forwards its receipt. An append
-  // claiming the cancellation reserve sends its tier as reserve, and the record key signs it as
-  // the fifth field. A KyIdentity without the reserve refuses the field (400): no answer.
+  // (offered as record_key while KyIdentity has none pinned), and forwards its receipt. A write
+  // that starts a log appends its anchor first, unless the head already is that anchor (an earlier
+  // start stopped after it). An append claiming the cancellation reserve sends its tier as
+  // reserve, and the record key signs it as the fifth field; the anchor of a log it starts claims
+  // the same tier. A KyIdentity without the reserve refuses the field (400): no answer.
   async put(arg: string): Promise<string> {
-    const w = JSON.parse(arg) as Write, l = w.link.link;
+    const w = JSON.parse(arg) as Write;
     if (this.signInAgain) return JSON.stringify({ answer: '' });
     const reserve = w.reserve === 'evidence' || w.reserve === 'hold' ? w.reserve : undefined;
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
+    if (w.anchor && this.head !== w.link.link.previous) {
+      const a = await this.append(w.log, w.anchor, reserve);
+      if (a !== 'ok') return JSON.stringify({ answer: a });
+    }
+    return JSON.stringify({ answer: await this.append(w.log, w.link, reserve) });
+  }
+
+  private async append(log: number, link: SeenLinkJSON, reserve: Reserve | undefined): Promise<string> {
+    const l = link.link;
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,
-      Fields: [String(w.log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
-    const r = await this.send('PUT', API, { log_index: w.log, link: l, sealed: w.link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
+      Fields: [String(log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
+    const r = await this.send('PUT', API, { log_index: log, link: l, sealed: link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
       ...(reserve && { reserve }) }, this.head);
-    if (r?.status === 412) return JSON.stringify({ answer: 'precondition_failed' });
+    if (r?.status === 412) return 'precondition_failed';
     // 409 seen_heads_full: the account's retained bytes (and a claim's tier) are used up, so
     // nothing was appended and retrying will not help until space is freed. KyIdentity's live-pin
     // and device-row limits never refuse an append. The device holds the vault (cmd/vault-browser
@@ -197,15 +214,15 @@ export class SeenRecord {
       const v: unknown = await r.json().catch(() => null);
       if (record(v) && v.error === 'seen_heads_full') {
         this.full = v.scope === 'org' || v.scope === 'instance' ? v.scope : 'account';
-        return JSON.stringify({ answer: 'full' });
+        return 'full';
       }
     }
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
-    if (!record(v) || !record(v.receipt) || !record(v.head) || typeof v.head.hash !== 'string') return JSON.stringify({ answer: '' });
+    if (!record(v) || !record(v.receipt) || !record(v.head) || typeof v.head.hash !== 'string') return '';
     this.head = v.head.hash;
     this.pinned = true;
     await this.witness?.('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
-    return JSON.stringify({ answer: 'ok' });
+    return 'ok';
   }
 
   // reportPin tells KyIdentity this device's saved record pin (after it is stored locally), so

@@ -417,12 +417,15 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 			if r.launch() {
 				return nil, true, nil
 			}
-			// No record: the witness must not know the account's first log either.
-			_, known, available, err := t.SeenCheckpoint(vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0))
+			// No record: the witness must not know the account's first log either, past its anchor
+			// (a start whose first entry did not follow, which the next start completes).
+			log := vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0)
+			cp, known, available, err := t.SeenCheckpoint(log)
 			if err != nil || !available {
 				return nil, false, err
 			}
-			if known {
+			anchor := vault.Head{Log: log, Sequence: 1, Hash: log}
+			if known && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
 				return nil, true, vaultclient.ErrSeenRefused
 			}
 			return nil, true, nil

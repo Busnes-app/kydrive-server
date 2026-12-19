@@ -213,6 +213,13 @@ func (g *generator) feed() error {
 	recP, recB, none := g.recP.served(), g.recB.served(), g.noRecord()
 	g.add(Scenario{Name: "feed/first-open", Spec: "§4.4–§4.5 a first open with no record: reduced assurance, then the first record entry",
 		Steps: g.open(withSeen(g.honest(g.full), none), g.shows(State{}, p).with(func(w *Want) { w.Reduced, w.Appends = true, 1 }))})
+	anchorOnly := g.noRecord()
+	anchorOnly.Put = []string{PutAnchorOnly}
+	g.add(Scenario{Name: "feed/first-open-after-anchor-only", Spec: "§4.4 a first open whose record start stopped after the log's anchor: the next open starts it again after that anchor",
+		Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), anchorOnly), Want: refusal(Unrecorded, nil)},
+			{Action: ActionOpen, Served: g.carried(g.full), Want: g.shows(State{}, p).with(func(w *Want) { w.Reduced, w.Appends = true, 1 })},
+		}})
 	g.add(Scenario{Name: "feed/first-open-record-unavailable", Spec: "§4.4 a device with no floor stays closed while the record cannot be read",
 		Steps: g.open(g.honest(g.full), refusal(Unrecorded, nil))})
 	g.add(Scenario{Name: "feed/pinned-open", Spec: "§2 honest feed, already recorded", Stored: g.pinned,

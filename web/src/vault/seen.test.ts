@@ -58,7 +58,8 @@ describe('seen-heads record', () => {
       return json(after === 0 ? page(2, [1, 2], true, 3) : page(2, [3], false, 3));
     });
     const got = JSON.parse(await record().heads('null'));
-    expect(got).toEqual({ available: true, logs: [{ log: 2, links: [1, 2, 3].map(n => ({ link: link(n), sealed: 's' + n })) }], reserve: true });
+    // Sequence 1 is the log's anchor, not an entry the device verifies.
+    expect(got).toEqual({ available: true, logs: [{ log: 2, links: [2, 3].map(n => ({ link: link(n), sealed: 's' + n })) }], reserve: true });
     expect(sent.map(s => s.url)).toEqual(['0&after=0', '1&after=0', '2&after=0', '2&after=2'].map(q => `${RELAY}?log=${q}`));
     for (const s of sent) expect(s.init.headers).toEqual({ 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' });
     // The page signs KyIdentity's URI over the hash KyDrive gave it, asked for once.
@@ -189,6 +190,58 @@ describe('seen-heads record', () => {
     const third = sent.filter(s => s.init.method === 'PUT')[2];
     expect(third.init.headers['If-Match']).toBe('h2');
     expect(JSON.parse(new TextDecoder().decode(third.init.body!))).not.toHaveProperty('record_key');
+  });
+
+  // KyIdentity's append rules (internal/store/seen_heads.go SeenHeadsAppend): If-Match is the head's
+  // hash (64 zeros with none), and a log starts only at sequence 1, its anchor, whose hash is the log ID.
+  const kyIdentity = () => {
+    type Link = { sequence: number; previous: string; record: string };
+    const stored: { link: Link; sealed: string }[] = [];
+    const hash = (l: Link) => l.sequence === 1 ? 'A' : 'h' + l.sequence;
+    let drop = 0; // answers to lose after appending
+    const state = { stored, loseNext: () => { drop++; } };
+    serve((_url, init) => {
+      const last = stored.at(-1)?.link, head = last ? { log_index: 0, log: 'A', sequence: last.sequence, hash: hash(last) } : null;
+      if (init.method !== 'PUT') return json({ ...page(0, [], false, null), entries: stored.map(e => ({ ...e, receipt_signature: 'sig' })), head });
+      const b = JSON.parse(new TextDecoder().decode(init.body!)) as { log_index: number; link: Link; sealed: string };
+      const ok = init.headers['If-Match'] === (head?.hash ?? '0'.repeat(64)) && b.log_index === 0 &&
+        (last ? b.link.sequence === last.sequence + 1 && b.link.previous === hash(last) : b.link.sequence === 1 && b.link.previous === '');
+      if (!ok) return json({ error: 'precondition_failed' }, 412);
+      stored.push({ link: b.link, sealed: b.sealed });
+      if (drop) { drop--; return json({ error: 'temporarily_unavailable' }, 503); }
+      return json({ receipt: { log: 'A', link: b.link, signature: 'rs' }, head: { log_index: 0, log: 'A', sequence: b.link.sequence, hash: hash(b.link) } });
+    });
+    return state;
+  };
+  const anchor = { link: { sequence: 1, previous: '', record: 'ra' }, sealed: 'sa' };
+  const first = JSON.stringify({ log: 0, link: { link: { sequence: 2, previous: 'A', record: 'r2' }, sealed: 's2' }, anchor });
+
+  it('starts a log with its anchor at sequence 1, then appends the first entry on it', async () => {
+    const k = kyIdentity(), r = record();
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: true, logs: [], reserve: true });
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'ok' });
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
+    const puts = sent.filter(s => s.init.method === 'PUT');
+    expect(puts.map(p => p.init.headers['If-Match'])).toEqual(['0'.repeat(64), 'A']);
+    // The anchor offers the record key KyIdentity pins; the entry after it does not.
+    expect(puts.map(p => 'record_key' in JSON.parse(new TextDecoder().decode(p.init.body!)))).toEqual([true, false]);
+    expect(calls.filter(c => c.action === 'seenOp').map(c => (c.input as { Fields: string[] }).Fields)).toEqual([['0', '1', '-', 'ra'], ['0', '2', 'A', 'r2']]);
+    // Both receipts reach the witness, whose log starts at the anchor.
+    expect(witness.filter(w => w.method === 'POST').map(w => (w.body as { link: { sequence: number } }[])[0].link.sequence)).toEqual([1, 2]);
+    // A read from the log's start shows the entry, not the anchor.
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: true, logs: [{ log: 0, links: [{ link: { sequence: 2, previous: 'A', record: 'r2' }, sealed: 's2' }] }], reserve: true });
+  });
+
+  it('after a start that stopped at its anchor, appends only the entry on it', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads('null');
+    k.loseNext();
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: '' });
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1]);
+    // The anchor alone holds no entry.
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: true, logs: [], reserve: true });
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'ok' });
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
   });
 
   it('answers full to 409 seen_heads_full, keeping its scope, and no answer to any other 409', async () => {
