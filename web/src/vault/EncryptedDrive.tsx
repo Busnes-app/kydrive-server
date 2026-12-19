@@ -109,6 +109,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [newFolder, setNewFolder] = useState<string | null>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
   const [uploads, setUploads] = useState<Upload[]>([]);
+  // saving: the session has a write or an upload under way (VaultSession.isSaving).
+  const [saving, setSaving] = useState(false);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
@@ -123,6 +125,20 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
   const canEdit = (role === 'editor' || role === 'manager') && !assurance.held;
   const canPurge = role === 'manager';
+
+  // While a write or an upload is under way, leaving or reloading the page asks first: an upload
+  // whose version is saved but whose file is not yet placed in its folder would be lost.
+  useEffect(() => {
+    if (!session) return;
+    setSaving(session.isSaving());
+    return session.onSaving(setSaving);
+  }, [session]);
+  useEffect(() => {
+    if (!saving) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [saving]);
 
   // Public link is offered only while the server allows this account to make links.
   useEffect(() => {
@@ -467,13 +483,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); upload(fromDataTransfer(e.dataTransfer)); }}>
     {trash && <div className="drive-trash-banner"><p>Restore deleted items or delete them permanently.</p>
       <div className="drive-toolbar-actions"><button className="btn-secondary" onClick={leaveTrash}><ArrowLeft size={16} aria-hidden="true" />Back to files</button></div></div>}
+    {saving && <p className="drive-saving" role="status">Still saving. Keep this page open until it finishes.</p>}
     {uploads.length > 0 && <section className="drive-uploads" aria-label="Uploads">
       <div className="drive-uploads-head"><span role="status">{finished === uploads.length ? `${finished} ${finished === 1 ? 'file' : 'files'} uploaded` : `Uploading ${finished} of ${uploads.length}`}</span>
         {finished > 0 && <button className="btn-ghost btn-sm" onClick={() => setUploads(us => us.filter(u => !u.done))}>Clear finished</button>}</div>
       <ul>{uploads.map(u => <li key={u.key}>
         <span title={u.name}>{u.name}</span>
         <progress max={1} value={u.fraction} aria-label={`Upload progress for ${u.name}`} />
-        <span>{u.done ? 'Done' : u.error ? '' : `${Math.round(u.fraction * 100)}%`}</span>
+        <span>{u.done ? 'Done' : u.error ? '' : u.fraction >= 1 ? 'Saving…' : `${Math.round(u.fraction * 100)}%`}</span>
         {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => session && show(session), fail)}>Retry</button></div>}
       </li>)}</ul></section>}
     {items.length > 0 ? <div className="drive-table"><table>

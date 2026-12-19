@@ -89,6 +89,81 @@ describe('vault client', () => {
     expect(puts[0].body.every(b => b === 0x5a)).toBe(true);
   });
 
+  it('places a new file in the same hold of the vault lock as its version, with one check between them', async () => {
+    const { s, vault } = await readyVault();
+    const inner = locks!, held: string[] = [];
+    locks = { asked: inner.asked, request: (name: string, o: unknown, work: () => Promise<unknown>) => inner.request(name, o, async () => { held.push(name); try { return await work(); } finally { held.splice(held.indexOf(name), 1); } }) } as unknown as FakeLocks;
+    const vaultLock = `kydrive-vault-write:u1:${vault}`;
+    const at: Record<string, { runs: number; asked: number; held: boolean }[]> = { chunk: [], complete: [], item: [] };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input), method = init?.method ?? 'GET';
+      const kind = method === 'PUT' && url.startsWith('/api/vault-uploads/') ? 'chunk' : method === 'POST' && url.endsWith('/complete') ? 'complete' : method === 'POST' && url.includes('/items/') ? 'item' : '';
+      if (kind) at[kind].push({ runs: fake.runs.length, asked: inner.asked.filter(n => n === vaultLock).length, held: held.includes(vaultLock) });
+      return fake.fetch(input, init);
+    });
+    const runs = fake.runs.length, asked = inner.asked.filter(n => n === vaultLock).length;
+    await s.upload(vault, '', new File([new Uint8Array(CHUNK + 10)], 'two-chunks.bin'), 'two-chunks.bin', () => {});
+    // Every chunk but the last goes before the vault's lock is taken; the last goes under it, while
+    // the completion's check runs.
+    expect(at.chunk.map(c => c.held)).toEqual([false, true]);
+    // One check before the completion, one between it and the item (the one that published the
+    // version), one after the item: the check that published the version is the item's first.
+    expect(at.complete[0].runs - runs).toBe(1);
+    expect(at.item[0].runs - at.complete[0].runs).toBe(1);
+    expect(fake.runs.length - runs).toBe(3);
+    // One hold of the lock, from the last chunk through the item: no other tab writes between them.
+    expect([at.chunk[1], at.complete[0], at.item[0]].map(x => [x.held, x.asked - asked])).toEqual([[true, 1], [true, 1], [true, 1]]);
+    expect(s.list('').map(i => i.name)).toEqual(['two-chunks.bin']);
+  });
+
+  it('checks again before a write made in a later hold of the vault lock', async () => {
+    const { s, vault } = await readyVault();
+    const runs = fake.runs.length;
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault);
+    expect(fake.runs.length - runs).toBe(4); // before and after each: the lock was released in between
+    // A check outside a write vouches for no write either.
+    await s.loadTree();
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'three' }, vault);
+    expect(fake.runs.length - runs).toBe(7);
+  });
+
+  it('sends the record pin without holding up the write, its counter saved under the record lock first', async () => {
+    const { s, vault } = await readyVault();
+    localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
+    const counters: number[] = [];
+    // KyIdentity never answers the pin reports.
+    const report = vi.spyOn(SeenRecord.prototype, 'reportPin').mockImplementation((_device, counter) => { counters.push(counter); return new Promise<void>(() => {}); });
+    try {
+      await s.upload(vault, '', new File(['hello'], 'a.txt'), 'a.txt', () => {});
+      expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
+      expect(counters.length).toBe(3);
+      expect(counters).toEqual([...counters].sort((a, b) => a - b)); // each counter saved before it is sent, so they rise
+      expect(Number(localStorage.getItem('kydrive-vault-seen-counter:u1'))).toBe(counters.at(-1));
+    } finally { report.mockRestore(); }
+  });
+
+  it('says it is saving from an upload\'s start until its item is placed', async () => {
+    const { s, vault } = await readyVault();
+    const heard: boolean[] = [];
+    s.onSaving(v => heard.push(v));
+    let release!: () => void, reached = false;
+    const gate = new Promise<void>(r => { release = r; });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).includes('/items/')) { reached = true; await gate; }
+      return fake.fetch(input, init);
+    });
+    expect(s.isSaving()).toBe(false);
+    const up = s.upload(vault, '', new File(['hello'], 'a.txt'), 'a.txt', () => {});
+    expect(s.isSaving()).toBe(true);
+    await vi.waitFor(() => expect(reached).toBe(true));
+    expect(s.isSaving()).toBe(true); // the version is saved, its item is not
+    release();
+    await up;
+    expect(s.isSaving()).toBe(false);
+    expect(heard).toEqual([true, false]);
+  });
+
   it('resumes from the offset the server reports after a dropped chunk', async () => {
     const { s, vault } = await readyVault();
     let dropped = false;
@@ -1284,5 +1359,32 @@ describe('EncryptedDrive', () => {
     expect(fake.requests.filter(r => r.url.startsWith(`/api/vaults/${team}/files/`) || r.url.startsWith(`/api/vaults/${team}/items/`))).toEqual([]);
     expect([...fake.uploads.values()].map(u => u.vault)).toEqual([vault]);
     expect(fake.feed.get(team) ?? []).toEqual([]);
+  });
+
+  it('asks before the page unloads while an upload is still saving, and says so', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    let release!: () => void, reached = false;
+    const gate = new Promise<void>(r => { release = r; });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).includes('/items/')) { reached = true; await gate; }
+      return fake.fetch(input, init);
+    });
+    const leave = () => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; };
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    expect(leave()).toBe(false);
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
+    await waitFor(() => expect(reached).toBe(true));
+    // The version is saved and its file not yet placed: a reload now would lose it.
+    expect(screen.getByText('Still saving. Keep this page open until it finishes.')).toBeTruthy();
+    expect(screen.getByText('Saving…')).toBeTruthy();
+    expect(leave()).toBe(true);
+    release();
+    expect(await screen.findByRole('button', { name: 'one.txt' })).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText('Still saving. Keep this page open until it finishes.')).toBeNull());
+    expect(leave()).toBe(false);
   });
 });

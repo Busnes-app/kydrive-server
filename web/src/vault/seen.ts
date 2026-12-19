@@ -25,6 +25,11 @@ type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; h
 type Receipt = { log: string; link: Link; signature: string };
 type SeenLinkJSON = { link: Link; sealed: string };
 type Reserve = 'evidence' | 'hold';
+// SeenToken is the hex SHA-256 of the access token KyDrive's relay attaches and the account's
+// KyIdentity subject (GET /api/vault-seen-heads/token). It is not record state: VaultSession keeps
+// one for every SeenRecord of the page, so each check does not ask again. A 401 reads it again
+// and sign_in_again forgets it.
+export type SeenToken = { tokenSHA256: string; sub: string };
 // Write is vaultclient.SeenWrite: anchor is sequence 1 of a log the write starts (KyIdentity starts
 // a log only there). reserve is KyIdentity's cancellation reserve tier the append claims
 // (vaulttest.ReserveEvidence or ReserveHold), absent for an ordinary append.
@@ -50,8 +55,6 @@ export class SeenRecord {
   // at is the head this device last read or appended (null: none, or an empty record).
   private at: At | null = null;
   private receipts: Receipt[] = [];
-  private tokenSHA256 = '';
-  private sub = '';
   // signInAgain: KyDrive answered sign_in_again (403). KyIdentity ended this sign-in's refresh
   // family, so the record stays unreadable until the user signs in again; nothing here retries it.
   signInAgain = false;
@@ -62,7 +65,13 @@ export class SeenRecord {
   full = '';
 
   // witness is null without a seen-heads witness: the record is then read live on every open.
-  constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null) {}
+  constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null,
+    private readonly token: SeenToken = { tokenSHA256: '', sub: '' }) {}
+
+  private get tokenSHA256() { return this.token.tokenSHA256; }
+  private set tokenSHA256(v: string) { this.token.tokenSHA256 = v; }
+  private get sub() { return this.token.sub; }
+  private set sub(v: string) { this.token.sub = v; }
 
   // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
   // account's KyIdentity subject; false when this sign-in has none.

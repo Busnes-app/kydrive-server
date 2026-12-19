@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A vault upload's file lands in its folder sooner, and leaving the page while it saves asks
+  first.** A new file's item is placed in the same hold of the vault's Web Lock as its version,
+  right after the check that published the version, which also serves as the item's first check
+  (a write in a later hold checks again). The last chunk is sent while the completion's first
+  check runs. The seen-heads token hash is kept for the page's checks, and the record pin
+  report is no longer awaited (its counter is still saved first under the record lock). The
+  order holds: anchor first, the seen-heads record publishes the version before the item is
+  sent. At 100 ms per round trip the item lands at 4.2 s instead of 6.6 s, 2.3 s after the version
+  instead of 4.3 s, in 53 requests instead of 68 (`web/browser/vault-timing.spec.mjs`). While a write
+  or an upload is under way the drive says "Still saving" and `beforeunload` asks before a reload.
 - **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
   protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a
   KyIdentity would refuse the claim, leaving a cancellation on the cancelling device only, so
