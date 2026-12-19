@@ -1,0 +1,142 @@
+package sso
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"golang.org/x/oauth2"
+)
+
+// TestRefreshNotPresented: only a refresh whose token request provably never left KyDrive lets
+// a caller present the token again. Any answer from the token endpoint, whatever its status or
+// OAuth error, and any failure after a connection was made leave the outcome unknown.
+func TestRefreshNotPresented(t *testing.T) {
+	answer := func(status int, code string) error {
+		return &oauth2.RetrieveError{Response: &http.Response{StatusCode: status}, ErrorCode: code}
+	}
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"none":             {nil, false},
+		"discovery failed": {errors.Join(errRefreshNotSent, errors.New("no provider")), true},
+		"invalid_grant":    {answer(400, "invalid_grant"), false},
+		// A status alone proves nothing: the provider or a proxy may have spent the token first.
+		"invalid_request":   {answer(400, "invalid_request"), false},
+		"invalid_client":    {answer(401, "invalid_client"), false},
+		"rate limited":      {answer(429, ""), false},
+		"server error":      {answer(500, "server_error"), false},
+		"dial error type":   {&url.Error{Op: "Post", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}, false},
+		"read after a send": {&url.Error{Op: "Post", Err: &net.OpError{Op: "read", Err: errors.New("reset")}}, false},
+		"timeout":           {&url.Error{Op: "Post", Err: context.DeadlineExceeded}, false},
+	} {
+		if got := RefreshNotPresented(c.err); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// refreshAt presents refresh token "r" once to tokenURL through client, as oauthFlow.refresh does.
+func refreshAt(t *testing.T, client *http.Client, tokenURL string) error {
+	t.Helper()
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+	config := &oauth2.Config{ClientID: "c", Endpoint: oauth2.Endpoint{TokenURL: tokenURL, AuthStyle: oauth2.AuthStyleInHeader}}
+	_, err := presentRefresh(ctx, config, "r")
+	if err == nil {
+		t.Fatal("refresh succeeded")
+	}
+	return err
+}
+
+// TestRefreshAnsweredIsUnknown: whatever the token endpoint answers once it has the request, the
+// token may be spent, so the failure is never one that allows presenting it again.
+func TestRefreshAnsweredIsUnknown(t *testing.T) {
+	for name, c := range map[string]struct {
+		status int
+		body   string
+	}{
+		"rate limited":          {http.StatusTooManyRequests, `{"error":"slow_down"}`},
+		"rate limited, no body": {http.StatusTooManyRequests, ``},
+		"invalid_request":       {http.StatusBadRequest, `{"error":"invalid_request"}`},
+		"invalid_client":        {http.StatusUnauthorized, `{"error":"invalid_client"}`},
+		"server error":          {http.StatusInternalServerError, `{"error":"server_error"}`},
+		"unreadable":            {http.StatusOK, `{"token_type":`},
+	} {
+		var calls atomic.Int32
+		idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			calls.Add(1) // the request, refresh token included, arrived
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(c.status)
+			_, _ = io.WriteString(w, c.body)
+		}))
+		err := refreshAt(t, idp.Client(), idp.URL+"/token")
+		idp.Close()
+		if RefreshNotPresented(err) {
+			t.Errorf("%s: %v counted as not presented", name, err)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Errorf("%s: %d requests, want 1", name, n)
+		}
+	}
+
+	// The connection drops after the request arrived, before any answer.
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer idp.Close()
+	if err := refreshAt(t, idp.Client(), idp.URL+"/token"); RefreshNotPresented(err) {
+		t.Errorf("dropped after the request: %v counted as not presented", err)
+	}
+}
+
+// TestRefreshNotSentBeforeConnection: a token endpoint that refuses the connection, or whose TLS
+// handshake fails, never received a byte of the request, so the token is still unspent.
+func TestRefreshNotSentBeforeConnection(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close() // nothing listens there now
+	if err := refreshAt(t, &http.Client{Transport: http.DefaultTransport}, "http://"+addr+"/token"); !RefreshNotPresented(err) {
+		t.Errorf("refused connection: %v", err)
+	}
+
+	var calls atomic.Int32
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer idp.Close()
+	untrusting := &http.Client{Transport: &http.Transport{}} // does not trust the test CA
+	if err := refreshAt(t, untrusting, idp.URL+"/token"); !RefreshNotPresented(err) {
+		t.Errorf("failed TLS handshake: %v", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("%d requests reached the endpoint", n)
+	}
+}
+
+// TestRefreshUntracedTransportIsUnknown: a transport that does not report net/http's connection
+// trace gives no proof the request was not sent, so even a dial error counts as unknown.
+func TestRefreshUntracedTransportIsUnknown(t *testing.T) {
+	dialErr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "dial", Err: errors.New("refused")}
+	})
+	if err := refreshAt(t, &http.Client{Transport: dialErr}, "http://idp.invalid/token"); RefreshNotPresented(err) {
+		t.Errorf("untraced failure: %v counted as not presented", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

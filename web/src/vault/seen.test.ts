@@ -74,6 +74,59 @@ describe('seen-heads record', () => {
     expect(hashes).toBe(2);
   });
 
+  it('stops asking once KyDrive says the sign-in ended (sign_in_again), and relays nothing', async () => {
+    const ended = async (method: string, path: string) => {
+      if (path === '/api/vault-seen-heads/token') { hashes++; return json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403); }
+      sent.push({ url: path, init: { method, headers: {} } });
+      return json({});
+    };
+    const r = new SeenRecord(bridge, ORIGIN, ended, relay);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(1), sealed: 's1' } })))).toEqual({ answer: '' });
+    expect(hashes).toBe(1);
+    expect(sent).toEqual([]);
+  });
+
+  it('takes a relayed sign_in_again as the end of the sign-in: no retry, nothing more sent', async () => {
+    serve(() => json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403));
+    const r = record();
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(sent.length).toBe(1);
+    expect(hashes).toBe(1);
+  });
+
+  it('forgets the record it read once the sign-in ends: no stale heads, receipts or checkpoint', async () => {
+    let ended = false;
+    serve(() => ended ? json({ error: 'Your sign-in ended', code: 'sign_in_again' }, 403) : json(page(0, [1, 2, 3], false, 3)));
+    const r = record();
+    expect(JSON.parse(await r.heads('null'))).toMatchObject({ available: true });
+    ended = true;
+    // The next read ends the sign-in; nothing read before it is answered from memory.
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(true);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    // The witness gets none of the earlier read's receipts, and no checkpoint vouches for it.
+    witnessHead = 1;
+    expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-0')))).toEqual({ available: false });
+    expect(witness).toEqual([]);
+    // Nothing is appended against the head read before.
+    const before = sent.length;
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(4), sealed: 's4' } })))).toEqual({ answer: '' });
+    await r.reportPin('0123456789abcdef0123456789abcdef', 1, { log: 0, head: { log: 'seen-0', sequence: 3, hash: 'h3' } });
+    expect(sent.length).toBe(before);
+    expect(calls.filter(c => c.action === 'seenOp')).toEqual([]);
+  });
+
+  it('keeps an ordinary 403 apart from sign_in_again', async () => {
+    const r = record(null);
+    expect(JSON.parse(await r.heads('null'))).toEqual({ available: false });
+    expect(r.signInAgain).toBe(false);
+  });
+
   it('reads without a seen-heads witness, whose checkpoint is then unavailable', async () => {
     serve(() => json(page(0, [1], false, 1)));
     const r = record('tok', false);

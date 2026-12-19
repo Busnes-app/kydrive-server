@@ -43,6 +43,8 @@ type fakeKySignOn struct {
 	grants []string         // each /token call's grant_type and refresh_token
 	seen   http.HandlerFunc // the /api/v1/drive/seen-heads routes
 	token  func()           // run as a /token call arrives, before its answer
+	// refresh, when set, answers every refresh_token grant instead (and grants does not record it).
+	refresh http.HandlerFunc
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -117,6 +119,10 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			_, _ = w.Write([]byte(after(f.orgs, "orgs", since)))
 		case "/token":
 			_ = r.ParseForm()
+			if f.refresh != nil && r.PostForm.Get("grant_type") == "refresh_token" {
+				f.refresh(w, r)
+				return
+			}
 			f.grants = append(f.grants, r.PostForm.Get("grant_type")+" "+r.PostForm.Get("refresh_token"))
 			if f.token != nil {
 				f.token()
