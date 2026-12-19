@@ -38,6 +38,29 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   workspaces can't open on this server: single sign-on is not configured". A local
   sign-in on a KySignOn deployment has no KyIdentity token, so the record is unavailable and the
   web vault stays closed for that user.
+- KyIdentity rotates refresh tokens with no reuse grace window: a spent one presented again
+  revokes the whole family. KyDrive therefore refreshes one sign-in at a time across all
+  replicas, under a per-sign-in lock in the shared database (PostgreSQL: a session advisory
+  lock; SQLite, always one process: an in-process lock), and uses a pair another replica already
+  stored. A request waits at most 15 seconds for that lock, then gets 503 and retries; KyIdentity
+  gets 10 seconds to answer. Before presenting the refresh token, KyDrive commits a claim on the
+  sign-in's row; if the database refuses it, nothing is refreshed and the request gets 503. When
+  KyIdentity answers `invalid_grant`, or the refresh fails in any way that may have spent the
+  token (any answer from the token endpoint, 429 and 4xx errors included, a timeout, a dropped
+  connection), KyDrive marks the sign-in, stops refreshing it and answers `sign_in_again`; the
+  vault stays held and the page offers Sign in again. A claim that never completes (the database
+  refuses the result after retries, or the replica crashes or loses its connection mid-refresh)
+  ends the sign-in the same way on every replica, with no timeout, because its refresh token may
+  be spent. Only that sign-in is affected; signing in again starts a new one. Only a refresh
+  that never reached the token endpoint (discovery failed, or no connection could be made)
+  keeps the sign-in and its pair.
+- **Required deploy order for the release that adds refresh claims (migration 22).** A replica
+  from before it does not read the claim, so during a rolling update it can present a refresh
+  token that a new replica already spent, and KyIdentity then revokes that sign-in's family. Do
+  not run the two side by side: scale KyDrive to one replica (or switch the Deployment to
+  `Recreate`) for that release, then scale back. Hosted KyDrive renders two replicas with
+  `RollingUpdate` (`maxSurge: 0`, `maxUnavailable: 1`), which overlaps versions, so this step is
+  required there. Releases after it roll as usual. See [DEPLOYMENT.md](DEPLOYMENT.md).
 - Every write KyDrive refuses is cancelled and kept as cancellation evidence. The record's caps
   (the owner's option C, until KyIdentity's quota rises past 512 MiB) are 256 encrypted
   workspaces per account, 4096 evidence items per workspace (about 2048 refused or cancelled

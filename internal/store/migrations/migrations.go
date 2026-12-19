@@ -427,6 +427,20 @@ CREATE INDEX IF NOT EXISTS idx_users_sso_subject ON users(sso_subject);`,
 		SQLite:   `ALTER TABLE sessions ADD COLUMN identity_tokens TEXT NOT NULL DEFAULT '';`,
 		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_tokens TEXT NOT NULL DEFAULT '';`,
 	},
+	{
+		// The write-ahead claim on a sign-in's token refresh (drive.Store.RefreshLoginTokens):
+		// identity_refresh_state is 'in_flight' from before KyIdentity sees the refresh token until
+		// the result is stored, identity_refresh_attempt counts claims, and identity_refresh_at
+		// dates the last one (Unix milliseconds). A claim never completed means a new sign-in.
+		Version: 22,
+		Name:    "session_identity_refresh_claim",
+		SQLite: `ALTER TABLE sessions ADD COLUMN identity_refresh_state TEXT NOT NULL DEFAULT 'idle';
+ALTER TABLE sessions ADD COLUMN identity_refresh_attempt BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN identity_refresh_at BIGINT NOT NULL DEFAULT 0;`,
+		Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_state TEXT NOT NULL DEFAULT 'idle';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_attempt BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_at BIGINT NOT NULL DEFAULT 0;`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

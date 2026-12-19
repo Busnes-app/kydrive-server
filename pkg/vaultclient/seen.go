@@ -481,10 +481,22 @@ func decodeSeen(data []byte) (SeenEntry, error) {
 	return e, nil
 }
 
+// seenAnchorText is what a log's anchor commits to: the org, the account, its signing key's
+// fingerprint and the log's index.
+func seenAnchorText(org, user, fingerprint string, index int64) []byte {
+	return []byte(seenDomain + "\x00" + org + "\x00" + user + "\x00" + fingerprint + "\x00" + strconv.FormatInt(index, 10))
+}
+
 // SeenAnchor is link 1 of a record log: it names the org, the account, its signing key's
 // fingerprint and the log's index.
 func SeenAnchor(org, user, fingerprint string, index int64) vault.Link {
-	return vault.Link{Sequence: 1, Record: vault.Digest([]byte(seenDomain + "\x00" + org + "\x00" + user + "\x00" + fingerprint + "\x00" + strconv.FormatInt(index, 10)))}
+	return vault.Link{Sequence: 1, Record: vault.Digest(seenAnchorText(org, user, fingerprint, index))}
+}
+
+// seenAnchorLink is the anchor as KyIdentity stores it, at the log's sequence 1: its sealed
+// bytes are the anchor's text, so KyIdentity's log ID (its first link's hash) is SeenLog.
+func seenAnchorLink(org, user, fingerprint string, index int64) *SeenLink {
+	return &SeenLink{Link: SeenAnchor(org, user, fingerprint, index), Sealed: seenAnchorText(org, user, fingerprint, index)}
 }
 
 // SeenLog is a record log's ID, its anchor's hash.
@@ -911,10 +923,13 @@ func checkSeenPosition(e SeenEntry, prev *SeenEntry, prevLink vault.Link, keys [
 	return CheckSeenFloors(*prev, e)
 }
 
-// SeenWrite is one entry to PUT, in order, each with If-Match on the link before it.
+// SeenWrite is one entry to PUT, in order, each with If-Match on the link before it. A log's
+// first entry carries its Anchor, PUT first as the log's sequence 1 (KyIdentity starts a log only
+// there) unless the head already is that anchor.
 type SeenWrite struct {
-	Log  int64    `json:"log"`
-	Link SeenLink `json:"link"`
+	Log    int64     `json:"log"`
+	Link   SeenLink  `json:"link"`
+	Anchor *SeenLink `json:"anchor,omitempty"`
 }
 
 func sortSlots(slots []SeenSlot) []SeenSlot {
@@ -933,11 +948,11 @@ func StartSeen(id *Identity, org, user, device string, slots []SeenSlot, evidenc
 	if err != nil {
 		return SeenWrite{}, err
 	}
-	log := SeenLog(org, user, id.PublicKey().Fingerprint(), 0)
+	fp := id.PublicKey().Fingerprint()
 	e := SeenEntry{Org: org, User: user, Device: device, Kind: SeenNormal, NoContinuity: noContinuity, Log: 0, Sequence: 2,
-		Previous: log, SeenRestoredMS: restoredMS, Slots: sortSlots(slots), Evidence: items}
+		Previous: SeenLog(org, user, fp, 0), SeenRestoredMS: restoredMS, Slots: sortSlots(slots), Evidence: items}
 	l, err := sealSeen(id, e)
-	return SeenWrite{Log: 0, Link: l}, err
+	return SeenWrite{Log: 0, Link: l, Anchor: seenAnchorLink(org, user, fp, 0)}, err
 }
 
 // Append returns the entries that move the record head to slots and add evidence to the head's
@@ -963,7 +978,7 @@ func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, eviden
 	}
 	if next.Sequence-1 <= SeenLogEntries {
 		l, err := sealSeen(id, next)
-		return []SeenWrite{{r.Log, l}}, err
+		return []SeenWrite{{Log: r.Log, Link: l}}, err
 	}
 	next.Kind = SeenRollover
 	rollover, err := sealSeen(id, next)
@@ -974,7 +989,7 @@ func (r SeenRecord) Append(id *Identity, device string, slots []SeenSlot, eviden
 		Previous: SeenLog(r.Org, r.User, r.Key.Fingerprint(), r.Log+1), SeenRestoredMS: next.SeenRestoredMS,
 		Cites: rollover.Link.Hash(), Slots: next.Slots, Evidence: next.Evidence}
 	l, err := sealSeen(id, first)
-	return []SeenWrite{{r.Log, rollover}, {r.Log + 1, l}}, err
+	return []SeenWrite{{Log: r.Log, Link: rollover}, {Log: r.Log + 1, Link: l, Anchor: seenAnchorLink(r.Org, r.User, r.Key.Fingerprint(), r.Log+1)}}, err
 }
 
 // Rotate moves the record to a new account key: a successor entry signed with the old key,
@@ -997,5 +1012,5 @@ func (r SeenRecord) Rotate(old, replacement *Identity, device string) ([]SeenWri
 		Previous: SeenLog(r.Org, r.User, newKey.Fingerprint(), r.Log+1), SeenRestoredMS: r.Entry.SeenRestoredMS,
 		Cites: s.Link.Hash(), Key: &oldKey, Slots: r.Entry.Slots, Evidence: r.Entry.Evidence}
 	l, err := sealSeen(replacement, first)
-	return []SeenWrite{{r.Log, s}, {r.Log + 1, l}}, err
+	return []SeenWrite{{Log: r.Log, Link: s}, {Log: r.Log + 1, Link: l, Anchor: seenAnchorLink(r.Org, r.User, newKey.Fingerprint(), r.Log+1)}}, err
 }

@@ -34,6 +34,29 @@ Interface and behaviour changes, newest first.
   `reserve`, signed as the append's fifth field. The read-only messages after a vault's cap say
   the reseed works once per account (`RESEED_ONCE`).
 
+- **One seen-heads token refresh per sign-in across replicas** (pairs with KyIdentity #472,
+  which turns on refresh tokens for hosted `kydrive` with no reuse grace window): the relay's
+  refresh runs under `drive.Store.RefreshLoginTokens`, a per-sign-in lock in the shared database
+  (PostgreSQL a session-level `pg_advisory_lock` under `lock_timeout`; SQLite an in-process
+  lock), rereads the tokens under it and uses a pair another replica stored. A request waits at
+  most 15 s for the lock (then 503 `Retry-After: 1`) and KyIdentity at most 10 s. Before the
+  refresh token is presented, a claim is committed on the row (migration 22,
+  `sessions.identity_refresh_state = 'in_flight'` with an attempt number and time); a refused
+  claim refreshes nothing (503). The result and the cleared claim are stored in one write,
+  retried under the lock. A claim never completed (the store refused the result, or the replica
+  crashed or lost its connection) ends the sign-in on every replica, with no timeout.
+  KyIdentity's `invalid_grant`, or a failure that may have spent the token, marks the sign-in
+  (`sessions.identity_tokens = 'reauth'`). Any answer from the token endpoint (429 and 4xx
+  OAuth errors included) counts as possibly spent; only a refresh whose request was never sent
+  (discovery failed, or net/http's trace shows no connection was made) releases the claim.
+  Either way the token route and relay answer 403
+  `{"code":"sign_in_again"}` and never present that token again, and the web client holds the
+  vault and shows Sign in again instead of an error; a new sign-in works as usual. Nothing about
+  a sign-in is kept in memory. Before, two replicas could refresh one sign-in at once, and
+  KyIdentity revoked the family. **Deploy step:** an older replica ignores claims, so deploy
+  this release with one replica or the `Recreate` strategy, never side by side with an older
+  one (docs/DEPLOYMENT.md).
+
 - **A cancellation the record cannot take holds the vault on every device** (rollback protection
   spec §4.4; docs/VAULT-INTEGRATION.md "Record caps"): past an evidence cap or a full cancelled
   list, the device records the vault's hold (`SeenSlot.Held`, one byte per slot) instead of the

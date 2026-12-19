@@ -224,6 +224,7 @@ var mutators = []mutatorCase{
 var noChange = map[string]string{
 	"BrowserLoginTokens":         "read",
 	"SetLoginTokens":             "a sign-in's KyIdentity tokens are not items",
+	"RefreshLoginTokens":         "a sign-in's KyIdentity tokens are not items",
 	"RecordFirstPayment":         "the org registry is not items",
 	"PublicSharing":              "read",
 	"CreatePublicLink":           "public links hold ciphertext copies, never items",

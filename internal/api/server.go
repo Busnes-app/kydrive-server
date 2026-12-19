@@ -62,6 +62,8 @@ type Server struct {
 	// deviceNonces holds each signing device's replay guard (devicesig.go), by device ID.
 	deviceNonces sync.Map
 	powSpent     auth.PoWSpent
+	// seen is this replica's seen-heads token refresh state (vault_seen.go).
+	seen seenState
 	// exempt is the office-network allowlist: environment plus admin setting.
 	exempt atomic.Pointer[netallow.List]
 	// detached counts the requests running on a context deliberately separated from their

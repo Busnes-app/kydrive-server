@@ -15,10 +15,11 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, PinChanged, VaultChanged, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, PinChanged, SIGN_IN_AGAIN, SignInAgain, VaultChanged, lockVaultSession, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
-import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
+import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
+import { secureFetch } from '../api';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Item, VaultConfig, VaultSession } from './client';
@@ -57,7 +58,7 @@ function deviceMessage(e: unknown): string | null {
 }
 
 const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
-const NONE: Assurance = { notRecorded: false, held: false, reduced: false, warning: '' };
+const NONE: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
 // range is what a restart loses, for the manager's confirmation and the acknowledgement.
 const range = (o: RestoreOffer) => `changes after sequence ${o.restart.from.sequence}, up to sequence ${o.restart.lost.sequence}`;
 
@@ -86,6 +87,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [offer, setOffer] = useState<RestoreOffer | 'none' | null>(null);
   const [discard, setDiscard] = useState<{ offer: RestoreOffer; typed: string } | null>(null);
   const [ack, setAck] = useState<AckRequired | null>(null);
+  // signIn: the vault is held closed until the user signs in again (SignInAgain).
+  const [signIn, setSignIn] = useState(false);
   const [assurance, setAssurance] = useState<Assurance>(NONE);
   const [notice, setNotice] = useState('');
   const [lockedBy, setLockedBy] = useState<KeyringErrorCode | null>(null);
@@ -132,6 +135,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const fail = useCallback((e: unknown) => {
     if (e instanceof PinChanged) { setPin(e); return; }
     if (e instanceof FeedRolledBack) { setRolled(e); return; }
+    if (e instanceof SignInAgain) { setSignIn(true); return; }
     if (e instanceof AckRequired) { setAck(e); return; }
     // Every confirmed hosted wipe lands here: VaultSession already forgot the key and the open vault,
     // so the view drops everything it showed or was doing (files, folder path, uploads, dialogs).
@@ -183,7 +187,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setNotice(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setSignIn(false); setNotice(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -227,6 +231,17 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     // Only a change of workspace or vault reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role]);
 
+  // signInAgain ends this sign-in and goes to sign-in, as signing out does (App handleLogout).
+  // Ending it ends this browser's link to it too, so the browser is linked again to the new
+  // sign-in, whose KyIdentity tokens the seen-heads relay then uses.
+  const signInAgain = async () => {
+    await lockVaultSession();
+    if (keyringScope()) await clearKeyring();
+    const r = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
+    if (!r?.ok) { setMessage('Sign out failed. Try again.'); return; }
+    location.assign('/');
+  };
+  const signInPrompt = <div className="button-row"><button onClick={() => void signInAgain()}>Sign in again</button></div>;
   const unlockWithAccount = () => startSignIn(location.pathname + location.search + location.hash, keyringScope()?.[0] ?? '', true).catch(e => setMessage(e instanceof Error ? e.message : 'Could not start sign-in'));
   async function run(action: () => Promise<unknown>) {
     setBusy(true); setMessage('');
@@ -392,6 +407,11 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       <p>Changes this device saw after that are not in this copy. Your choice is kept on this device only.</p>
       <div className="button-row"><button className="btn-secondary" onClick={() => { setAck(null); setPhase('declined'); }}>Not now</button><button className="btn-danger" disabled={busy} onClick={() => void openRestored(ack)}>Open the restored copy</button></div>
     </section>
+    : signIn ? <section className="panel" role="alert" aria-labelledby="vault-sign-in-heading">
+      <h2 id="vault-sign-in-heading">Sign in again</h2>
+      <p>{SIGN_IN_AGAIN}</p>
+      {signInPrompt}
+    </section>
     : rolled ? <section className="panel" role="alert" aria-labelledby="vault-rolled-heading">
       <h2 id="vault-rolled-heading">These files are older than before</h2>
       <p className="alert alert-error">{rolled.message}</p>
@@ -492,7 +512,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       </li>)}</ul>
     </details>}
     {assurance.notRecorded && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>Not yet recorded for your other devices. Your latest change is saved here; it is recorded for your other devices when this workspace opens again, and further changes wait until then.</p>}
-    {assurance.held && !assurance.notRecorded && !assurance.warning && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>An earlier change from this browser is still being checked, so changes wait. Refresh to check again.</p>}
+    {assurance.signIn && <div className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}><p>{SIGN_IN_AGAIN}</p>{signInPrompt}</div>}
+    {assurance.held && !assurance.notRecorded && !assurance.warning && !assurance.signIn && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>An earlier change from this browser is still being checked, so changes wait. Refresh to check again.</p>}
     {assurance.warning && <div style={{ marginBottom: '1rem' }}><Alert>{assurance.warning}</Alert></div>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">

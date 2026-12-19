@@ -155,7 +155,7 @@ func (s *ServedTransport) SeenHeads(pin *vaultclient.SeenPin) ([]vaultclient.See
 	}
 	var out []vaultclient.SeenLogLinks
 	for _, l := range s.logs {
-		if l.Index < from {
+		if l.Index < from || len(l.Links) == 0 { // a log holding its anchor alone has no entries
 			continue
 		}
 		var links []vaultclient.SeenLink
@@ -181,14 +181,30 @@ func (s *ServedTransport) SeenCheckpoint(log string) (vault.Checkpoint, bool, bo
 	return cp, true, true, err
 }
 
-// apply appends w at its log's exact head, or starts the next log; false is a 412.
-func (s *ServedTransport) apply(w vaultclient.SeenWrite) bool {
+// apply appends w at its log's exact head, or starts the next log; false is a 412. KyIdentity
+// starts a log only at sequence 1, so a log's first entry needs its anchor, whose hash (the log ID)
+// the entry chains to. With anchorOnly the anchor alone is appended.
+func (s *ServedTransport) apply(w vaultclient.SeenWrite, anchorOnly bool) bool {
 	l := w.Link.Link
 	n := len(s.logs)
 	switch {
 	case (n == 0 && w.Log == 0 || n > 0 && w.Log == s.logs[n-1].Index+1) && l.Sequence == 2:
+		if a := w.Anchor; a == nil || a.Link.Sequence != 1 || a.Link.Previous != "" || a.Link.Record != vault.Digest(a.Sealed) || a.Link.Hash() != l.Previous {
+			return false
+		}
 		s.logs = append(s.logs, vaultclient.SeenLogLinks{Index: w.Log})
 		s.ids = append(s.ids, l.Previous)
+		if !s.Served.Seen.Stalled {
+			s.witness[l.Previous] = vault.Head{Log: l.Previous, Sequence: 1, Hash: l.Previous}
+		}
+		if anchorOnly {
+			return true
+		}
+	case n > 0 && w.Log == s.logs[n-1].Index && len(s.logs[n-1].Links) == 0:
+		// The log holds its anchor alone: the first entry follows it.
+		if l.Sequence != 2 || l.Previous != s.ids[n-1] {
+			return false
+		}
 	case n > 0 && w.Log == s.logs[n-1].Index:
 		last := s.logs[n-1].Links[len(s.logs[n-1].Links)-1].Link
 		if l.Previous != last.Hash() || l.Sequence != last.Sequence+1 {
@@ -230,7 +246,7 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, reserve string) (stri
 	case PutQuotaFull:
 		return PutFull, nil
 	case PutConflict:
-		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra]) {
+		if s.extra >= len(seen.Concurrent) || !s.apply(seen.Concurrent[s.extra], false) {
 			return "", errors.New("vaulttest: the scenario's concurrent entry does not chain")
 		}
 		s.extra++
@@ -238,8 +254,11 @@ func (s *ServedTransport) PutSeen(w vaultclient.SeenWrite, reserve string) (stri
 	if s.overQuota(w, reserve) {
 		return PutFull, nil
 	}
-	if !s.apply(w) {
+	if !s.apply(w, outcome == PutAnchorOnly) {
 		return PutPreconditionFailed, nil
+	}
+	if outcome == PutAnchorOnly && len(s.logs[len(s.logs)-1].Links) == 0 {
+		return PutNoAnswer, nil
 	}
 	s.Appended++
 	s.Reserved = append(s.Reserved, reserve)
@@ -314,6 +333,9 @@ func (s *ServedTransport) HeadEntry(cfg Config) (*vaultclient.SeenRecord, error)
 	}
 	last := s.logs[len(s.logs)-1]
 	logID := s.ids[len(s.ids)-1]
+	if len(last.Links) == 0 {
+		return nil, nil // the anchor alone holds nothing
+	}
 	head := last.Links[len(last.Links)-1]
 	headAt := vault.Head{Log: logID, Sequence: head.Link.Sequence, Hash: head.Link.Hash()}
 	cp, err := vault.SignCheckpoint(s.key, headAt, time.Now(), 0)
