@@ -130,14 +130,23 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Password string `json:"password"`
-		Action   string `json:"action"`
+		Password   string `json:"password"`
+		Action     string `json:"action"`
+		ProofToken string `json:"proof_token"`
 	}
 	if decodeDrive(r, &in) != nil || in.Password == "" || !validStepUpAction(in.Action) {
 		s.writeError(w, http.StatusBadRequest, "Password is required")
 		return
 	}
-	if !s.allowPerIP(r, "login", 20, time.Minute) || !s.allowGuess(r, user.Username) {
+	if !s.allowPerIP(r, "login", 20, time.Minute) {
+		s.writeError(w, http.StatusTooManyRequests, "Too many attempts. Wait a few minutes and try again.")
+		return
+	}
+	switch s.allowGuess(r, user.Username, in.ProofToken) {
+	case guessNeedsProof:
+		s.writeProofRequired(w)
+		return
+	case guessRefused:
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts. Wait a few minutes and try again.")
 		return
 	}

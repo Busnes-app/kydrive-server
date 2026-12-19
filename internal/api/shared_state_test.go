@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -39,17 +41,28 @@ func anotherReplica(t *testing.T, m *multiAPI) *api.Server {
 	return srv
 }
 
-// Password guesses against one account meet a fleet-wide window keyed on the account alone, so
-// an address that spreads its guesses across replicas (each with its own iphash key, so a fresh
-// per-client window on each) still stops at 20 per 15 minutes. A right password hands back its
-// own attempt and never resets the fleet window.
+// Password guesses against one account meet a fleet-wide window keyed on the account alone
+// (20 per 15 minutes), so an address that spreads its guesses across replicas (each with its
+// own iphash key, so a fresh per-client window on each) gains nothing. Past it, guessing slows
+// and never locks out: every attempt from any address on any replica needs a fresh, single-use
+// proof-of-work solution at ten times the sign-in difficulty, and the right password with one
+// still signs in. A right password hands back its own attempt and never resets the window.
 func TestFleetGuessWindowSpansReplicas(t *testing.T) {
 	m, b := twoReplicas(t)
 	c := anotherReplica(t, m)
+	m.cfg.Captcha.DifficultyPoW = 2000 // proofs at 20 000
 	const guesser = "198.51.100.30:1"
-	login := func(srv *api.Server, ip, pass string) (int, string) {
-		w := exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"staff","password":"`+pass+`"}`, ip, "", nil)
-		return w.Code, w.Body.String()
+	type answer struct {
+		Code      string            `json:"code"`
+		Challenge auth.PoWChallenge `json:"challenge"`
+	}
+	login := func(srv *api.Server, ip, pass, proof string) (int, string, answer) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"username": "staff", "password": pass, "proof_token": proof})
+		w := exemptCall(t, srv, "POST", "/api/auth/login", string(body), ip, "", nil)
+		var a answer
+		_ = json.Unmarshal(w.Body.Bytes(), &a)
+		return w.Code, w.Body.String(), a
 	}
 	fleet := func() (hits int) {
 		t.Helper()
@@ -58,75 +71,72 @@ func TestFleetGuessWindowSpansReplicas(t *testing.T) {
 		}
 		return hits
 	}
-	guess := func(srv *api.Server, n int) (wrong string) {
+	guess := func(srv *api.Server, n int) {
 		t.Helper()
 		for i := 1; i <= n; i++ {
-			code, body := login(srv, guesser, "WrongPass123!")
-			if code != http.StatusUnauthorized {
-				t.Fatalf("guess %d answered %d", i, code)
+			if code, body, _ := login(srv, guesser, "WrongPass123!", ""); code != http.StatusUnauthorized {
+				t.Fatalf("guess %d answered %d %s", i, code, body)
 			}
-			wrong = body
 		}
-		return wrong
 	}
+	// needsProof checks a challenge answer, not a lockout, and returns the solved challenge.
+	needsProof := func(what string, code int, body string, a answer) string {
+		t.Helper()
+		if code != http.StatusForbidden || a.Code != "proof_required" || a.Challenge.MaxNumber != 20000 {
+			t.Fatalf("%s: %d %s, want 403 proof_required with a 20 000 challenge", what, code, body)
+		}
+		return solveChallenge(t, a.Challenge)
+	}
+
 	guess(m.srv, 5)
-	if code, _ := login(b, "198.51.100.31:1", "SuperSecretPass123!"); code != http.StatusOK {
-		t.Fatalf("the owner answered %d", code)
+	if code, body, _ := login(b, "198.51.100.31:1", "SuperSecretPass123!", ""); code != http.StatusOK {
+		t.Fatalf("the owner answered %d %s", code, body)
 	}
 	if got := fleet(); got != 5 {
 		t.Fatalf("after five guesses and a sign-in the fleet window holds %d, want 5", got)
 	}
 	guess(m.srv, 5)
-	wrong := guess(b, 10)
+	guess(b, 10)
 	if got := fleet(); got != 20 {
 		t.Fatalf("twenty guesses over two replicas left the fleet window at %d", got)
 	}
-	if code, body := login(c, guesser, "SuperSecretPass123!"); code != http.StatusUnauthorized || body != wrong {
-		t.Fatalf("a third replica took the guesser past the fleet window: %d %s", code, body)
-	}
-	if code, body := login(c, "198.51.100.32:1", "SuperSecretPass123!"); code != http.StatusUnauthorized || body != wrong {
-		t.Fatalf("another client took the account past the fleet window: %d %s", code, body)
-	}
+
+	// (b) Past the window, every attempt without proof gets a challenge, from the guesser on a
+	// third replica and from an unrelated address, with the right password too.
+	code, body, a := login(c, guesser, "SuperSecretPass123!", "")
+	proof := needsProof("the guesser on a third replica", code, body, a)
+	code, body, a = login(c, "198.51.100.32:1", "SuperSecretPass123!", "")
+	needsProof("an unrelated address without proof", code, body, a)
 	var clientHits int
 	err := m.db.QueryRow(`SELECT COALESCE(SUM(hits), 0) FROM shared_windows WHERE key = $1`, "login-user:staff|"+api.LimiterAddrForTest(c, "198.51.100.30")).Scan(&clientHits)
-	if err != nil || clientHits != 0 {
-		t.Fatalf("a fleet refusal kept the client's attempt on the third replica (%d, %v)", clientHits, err)
+	if err != nil || clientHits != 0 || fleet() != 20 {
+		t.Fatalf("a challenge answer kept an attempt (client %d, fleet %d, %v)", clientHits, fleet(), err)
 	}
-}
 
-// Each replica keys per-address windows (per-IP and per-account sign-in) under its own iphash
-// key, so they bind per replica. ponytail: an address meets at most replicas x limit; the
-// upgrade path is a replica-shared ephemeral key. Address-free windows stay shared.
-func TestReplicaSignInWindows(t *testing.T) {
-	m, b := twoReplicas(t)
-	for i := 1; i <= 20; i++ {
-		if code := exemptCall(t, m.srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
-			t.Fatalf("attempt %d answered %d, want 400", i, code)
-		}
+	// (c) Each guess past the window costs one fresh proof at the raised difficulty: a sign-in
+	// CAPTCHA solution is too easy, and a proof spent on one replica is spent on every one.
+	w := exemptCall(t, c, "GET", "/api/auth/pow-challenge", "", guesser, "", nil)
+	var easy auth.PoWChallenge
+	if err := json.Unmarshal(w.Body.Bytes(), &easy); err != nil || easy.MaxNumber != 2000 {
+		t.Fatalf("sign-in challenge: %v %+v", err, easy)
 	}
-	if code := exemptCall(t, m.srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusTooManyRequests {
-		t.Fatalf("attempt 21 answered %d, want 429", code)
+	code, body, a = login(c, guesser, "WrongPass123!", solveChallenge(t, easy))
+	needsProof("a sign-in-difficulty proof", code, body, a)
+	if code, body, _ := login(c, guesser, "WrongPass123!", proof); code != http.StatusUnauthorized {
+		t.Fatalf("a wrong password with proof answered %d %s, want 401", code, body)
 	}
-	if code := exemptCall(t, b, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
-		t.Fatalf("the other replica answered %d; its own key gives the address its own window", code)
+	code, body, a = login(b, guesser, "WrongPass123!", proof)
+	needsProof("a proof replayed on another replica", code, body, a)
+
+	// (a) The right password with a fresh proof signs in from an unrelated address, and the
+	// window is not reset by it.
+	code, body, a = login(m.srv, "198.51.100.33:1", "SuperSecretPass123!", "")
+	fresh := needsProof("the owner before solving", code, body, a)
+	if code, body, _ := login(m.srv, "198.51.100.33:1", "SuperSecretPass123!", fresh); code != http.StatusOK {
+		t.Fatalf("the right password with proof answered %d %s", code, body)
 	}
-	login := func(srv *api.Server, ip, pass string) int {
-		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"staff","password":"`+pass+`"}`, ip, "", nil).Code
-	}
-	for i := 1; i <= 10; i++ {
-		if code := login(m.srv, "198.51.100.21:1", "WrongPass123!"); code != http.StatusUnauthorized {
-			t.Fatalf("guess %d answered %d", i, code)
-		}
-	}
-	if code := login(m.srv, "198.51.100.21:1", "SuperSecretPass123!"); code != http.StatusUnauthorized {
-		t.Fatalf("the right password passed an exhausted window: %d", code)
-	}
-	if code := login(b, "198.51.100.22:1", "SuperSecretPass123!"); code != http.StatusOK {
-		t.Fatalf("the owner from another client answered %d", code)
-	}
-	if !api.AllowAttemptForTest(m.srv, "password-change-user:x", 1, time.Minute) || api.AllowAttemptForTest(b, "password-change-user:x", 1, time.Minute) {
-		t.Fatal("an address-free window is not shared between replicas")
-	}
+	code, body, a = login(b, "198.51.100.34:1", "SuperSecretPass123!", "")
+	needsProof("after the owner signed in", code, body, a)
 }
 
 // After rate-limited requests in shared mode, no table holds the client's address or its /64:

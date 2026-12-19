@@ -36,6 +36,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		ProofToken      string `json:"proof_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, http.StatusBadRequest, "Invalid request body")
@@ -55,7 +56,11 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	// Checking the current password is a sign-in guess: it spends the login window too, so a
 	// left-open session cannot guess faster here than at the sign-in page.
-	if !s.allowGuess(r, user.Username) {
+	switch s.allowGuess(r, user.Username, req.ProofToken) {
+	case guessNeedsProof:
+		s.writeProofRequired(w)
+		return
+	case guessRefused:
 		s.writeError(w, http.StatusTooManyRequests, "Too many password change attempts")
 		return
 	}

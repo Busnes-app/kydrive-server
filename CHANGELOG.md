@@ -13,8 +13,12 @@ Interface and behaviour changes, newest first.
   hashes under its own key, so per-address windows bind per replica. Password guesses there
   (sign-in, step-up and a password change's current password) also meet a new shared window
   keyed on the account alone, 20 per 15 minutes across every client and replica, so spreading
-  guesses over replicas gains nothing; a guesser who spends it holds that account's password
-  sign-in until the window ends. Single-process installs are unchanged.
+  guesses over replicas gains nothing. It slows guessing and never locks out: once the window
+  is spent, each attempt on that account needs `proof_token`, a single-use proof-of-work
+  solution at ten times the CAPTCHA difficulty. Without one, the attempt is answered
+  `403 proof_required` with the challenge to solve. The right password with a proof still signs
+  in from anywhere, and a correct password never resets the window. Single-process installs are
+  unchanged.
 
 - **Capacity for shared office addresses on sign-on starts.** The email routing step (`POST /api/sso/route`) and the hosted keyring start (`POST /api/sso/kysignon/start`) were capped at 20 a minute per address, so an office behind one NAT address was refused on a sign-in wave. Both now use `KY_RATE_LIMIT_SSO_START_PER_MINUTE` (default 300 a minute per address, IPv6 grouped by /64); office networks keep their shared budget on top. These starts only redirect to KyIdentity, which checks and throttles credentials, and store nothing on the server (the flow is in the caller's cookies). The count is kept in memory per server process under a keyed hash of the address that rotates every 24 hours, never in the shared database. Password sign-in, step-up, password change and the keyring-binding claim keep their limits. At the default the replica configuration fingerprint is unchanged.
 

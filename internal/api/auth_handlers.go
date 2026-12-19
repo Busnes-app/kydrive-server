@@ -20,6 +20,9 @@ type LoginRequest struct {
 	Username     string `json:"username"`
 	Password     string `json:"password"`
 	CaptchaToken string `json:"captcha_token,omitempty"`
+	// ProofToken is the solved proof_required challenge, needed once the account's fleet-wide
+	// guess window is spent (allowGuess).
+	ProofToken string `json:"proof_token,omitempty"`
 }
 
 // dummyHash is verified for unknown accounts so their timing matches a real one.
@@ -76,11 +79,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// An exhausted account window looks like a wrong password. The client's window keeps a
-	// guesser from keeping the owner out; in multi-tenant PostgreSQL the fleet window also caps
-	// the account's guesses across clients and replicas (allowGuess).
-	if !s.allowGuess(r, req.Username) {
+	// An exhausted client window looks like a wrong password, and only to that client. In
+	// multi-tenant PostgreSQL a spent fleet window asks every client for a costly proof per
+	// guess instead (allowGuess): it slows guessing and never locks the owner out.
+	switch s.allowGuess(r, req.Username, req.ProofToken) {
+	case guessRefused:
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
+		return
+	case guessNeedsProof:
+		s.writeProofRequired(w)
 		return
 	}
 
