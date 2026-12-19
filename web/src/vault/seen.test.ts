@@ -244,6 +244,55 @@ describe('seen-heads record', () => {
     expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
   });
 
+  // Hostile or raced heads around the anchor: each ends in a refusal (precondition_failed) or one
+  // bounded retry, never in an entry appended on an anchor this write did not carry.
+  const puts = () => sent.filter(s => s.init.method === 'PUT').map(p => JSON.parse(new TextDecoder().decode(p.init.body!)) as { log_index: number; link: { sequence: number } });
+
+  it('takes another device\'s exact anchor after a 412, re-reading once, then appends the entry', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads('null');
+    k.stored.push(anchor); // another device started the log since this read
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'ok' });
+    expect(puts().map(p => p.link.sequence)).toEqual([1, 2]);
+    expect(sent.filter(s => s.init.method !== 'PUT').length).toBe(2); // the read, and one re-read
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1, 2]);
+  });
+
+  it('refuses a write whose anchor is not the one the log holds (another key\'s anchor)', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads('null');
+    k.loseNext();
+    await r.put(first); // the log now holds anchor A alone
+    sent = [];
+    const other = JSON.stringify({ log: 0, link: { link: { sequence: 2, previous: 'B', record: 'r2' }, sealed: 's2' }, anchor });
+    expect(JSON.parse(await r.put(other))).toEqual({ answer: 'precondition_failed' });
+    expect(puts().map(p => p.link.sequence)).toEqual([1]); // the anchor tried once, the entry never
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1]);
+  });
+
+  it('refuses a write that starts another log than the one at the anchor', async () => {
+    const k = kyIdentity(), r = record();
+    await r.heads('null');
+    k.loseNext();
+    await r.put(first);
+    sent = [];
+    const log1 = JSON.stringify({ log: 1, link: { link: { sequence: 2, previous: 'A', record: 'r2' }, sealed: 's2' }, anchor });
+    expect(JSON.parse(await r.put(log1))).toEqual({ answer: 'precondition_failed' });
+    expect(puts().map(p => [p.log_index, p.link.sequence])).toEqual([[1, 1]]);
+    expect(k.stored.map(e => e.link.sequence)).toEqual([1]);
+  });
+
+  it('does not take a head past the anchor whose hash names it for the anchor', async () => {
+    // A hostile head: the anchor's hash, but at sequence 2. The bare hash matches; the shortcut must not.
+    serve((_url, init) => init.method === 'PUT' ? json({ error: 'precondition_failed' }, 412)
+      : json({ ...page(0, [], false, null), log: 'A', head: { log_index: 0, log: 'A', sequence: 2, hash: 'A' } }));
+    const r = record();
+    await r.heads('null');
+    expect(JSON.parse(await r.put(first))).toEqual({ answer: 'precondition_failed' });
+    expect(puts().map(p => p.link.sequence)).toEqual([1]);
+    expect(sent.filter(s => s.init.method !== 'PUT').length).toBe(2); // the read, and one re-read: no loop
+  });
+
   it('answers full to 409 seen_heads_full, keeping its scope, and no answer to any other 409', async () => {
     let body: unknown = { error: 'seen_heads_full', message: 'The record has reached its limit.' };
     serve((_url, init) => init.method !== 'PUT' ? json(page(0, [1], false, 1)) : json(body, 409));

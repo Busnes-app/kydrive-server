@@ -220,6 +220,32 @@ func (g *generator) feed() error {
 			{Action: ActionOpen, Served: withSeen(g.honest(g.full), anchorOnly), Want: refusal(Unrecorded, nil)},
 			{Action: ActionOpen, Served: g.carried(g.full), Want: g.shows(State{}, p).with(func(w *Want) { w.Reduced, w.Appends = true, 1 })},
 		}})
+	// The witness at exactly this key's first anchor is "no record yet", and always reduced
+	// assurance (§4.5), floors or not; anything else it holds for that log is refused.
+	fp := g.edID.PublicKey().Fingerprint()
+	log0 := vaultclient.SeenLog(g.org, editorUser, fp, 0)
+	witnessAt := func(h vault.Head) *SeenServed {
+		s := g.noRecord()
+		s.Witness = []vault.Head{h}
+		return s
+	}
+	anchored := witnessAt(vault.Head{Log: log0, Sequence: 1, Hash: log0})
+	anchored.Logs, anchored.LogIDs = []vaultclient.SeenLogLinks{{Index: 0}}, []string{log0}
+	g.add(Scenario{Name: "feed/floor-after-anchor-only-is-reduced", Spec: "§4.5 a device with a floor and no record pin, whose record holds only its first anchor: reduced assurance, then the first entry",
+		Stored: g.pinned, Steps: g.open(withSeen(g.honest(g.full), anchored), g.shows(g.pinned, p).with(func(w *Want) { w.Reduced, w.Appends = true, 1 }))},
+		launchWants(g.shows(g.pinned, p).with(func(w *Want) { w.Appends = 1 }))) // no witness: an empty record, as before
+	for _, c := range []struct {
+		name string
+		head vault.Head
+	}{
+		{"another-keys-anchor", vault.Head{Log: log0, Sequence: 1, Hash: vaultclient.SeenLog(g.org, editorUser, g.mgrID.PublicKey().Fingerprint(), 0)}},
+		{"another-logs-anchor", vault.Head{Log: log0, Sequence: 1, Hash: vaultclient.SeenLog(g.org, editorUser, fp, 1)}},
+		{"past-the-anchor", vault.Head{Log: log0, Sequence: 2, Hash: log0}},
+	} {
+		g.add(Scenario{Name: "feed/first-open-witness-holds-" + c.name, Spec: "§4.2 KyIdentity serves no record, but the witness holds something other than this key's first anchor",
+			Steps: g.open(withSeen(g.honest(g.full), witnessAt(c.head)), refusal(SeenRefused, nil))},
+			launchWants(g.shows(State{}, p).with(func(w *Want) { w.Reduced, w.Appends = true, 1 }))) // no witness to hold anything
+	}
 	g.add(Scenario{Name: "feed/first-open-record-unavailable", Spec: "§4.4 a device with no floor stays closed while the record cannot be read",
 		Steps: g.open(g.honest(g.full), refusal(Unrecorded, nil))})
 	g.add(Scenario{Name: "feed/pinned-open", Spec: "§2 honest feed, already recorded", Stored: g.pinned,

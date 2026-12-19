@@ -19,7 +19,9 @@ type Head = { log: string; sequence: number; hash: string };
 export type SeenPin = { log: number; head: Head };
 type Link = { sequence: number; previous: string; record: string };
 type Entry = { link: Link; sealed: string; receipt_signature?: string };
-type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: { log_index: number; log: string; sequence: number; hash: string } | null; record_key: { fingerprint: string; generation: number }; reserve?: unknown };
+// At is KyIdentity's head: the newest entry's log index, log ID, sequence and hash.
+type At = { log_index: number; log: string; sequence: number; hash: string };
+type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: At | null; record_key: { fingerprint: string; generation: number }; reserve?: unknown };
 type Receipt = { log: string; link: Link; signature: string };
 type SeenLinkJSON = { link: Link; sealed: string };
 type Reserve = 'evidence' | 'hold';
@@ -34,8 +36,9 @@ const EMPTY = '0'.repeat(64);
 // MAX_LOGS bounds the logs one read walks: a log rolls over at 512 entries.
 const MAX_LOGS = 4096;
 const unavailable = JSON.stringify({ available: false });
+const isAt = (v: unknown): v is At => record(v) && typeof v.log_index === 'number' && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string';
 const isPage = (v: unknown): v is Page => record(v) && typeof v.log_index === 'number' && Array.isArray(v.entries) && typeof v.more === 'boolean' &&
-  (v.head === null || record(v.head) && typeof v.head.log_index === 'number' && typeof v.head.hash === 'string') && record(v.record_key) && typeof v.record_key.generation === 'number';
+  (v.head === null || isAt(v.head)) && record(v.record_key) && typeof v.record_key.generation === 'number';
 // hasReserve: the page names both cancellation reserve tiers (KyIdentity's reserve field). A
 // KyIdentity without them would refuse the claim that records a cancellation in a full record,
 // so the device opens no vault against it (vaulttest.ReserveMissing).
@@ -44,7 +47,8 @@ const hasReserve = (p: Page) => Array.isArray(p.reserve) && p.reserve.includes('
 export class SeenRecord {
   private generation = 0;
   private pinned = false;
-  private head = EMPTY;
+  // at is the head this device last read or appended (null: none, or an empty record).
+  private at: At | null = null;
   private receipts: Receipt[] = [];
   private tokenSHA256 = '';
   private sub = '';
@@ -99,7 +103,7 @@ export class SeenRecord {
     if (record(v) && v.code === 'sign_in_again') {
       this.signInAgain = true;
       this.receipts = [];
-      this.head = EMPTY;
+      this.at = null;
       this.generation = 0;
       this.pinned = false;
       this.tokenSHA256 = '';
@@ -117,7 +121,7 @@ export class SeenRecord {
     if (!isPage(v)) return null;
     this.generation = v.record_key.generation;
     this.pinned = v.record_key.fingerprint !== '';
-    this.head = v.head?.hash ?? EMPTY;
+    this.at = v.head;
     this.reserve &&= hasReserve(v);
     return v;
   }
@@ -183,17 +187,27 @@ export class SeenRecord {
 
   // put appends one entry with If-Match on the head this device read, signed with the record key
   // (offered as record_key while KyIdentity has none pinned), and forwards its receipt. A write
-  // that starts a log appends its anchor first, unless the head already is that anchor (an earlier
-  // start stopped after it). An append claiming the cancellation reserve sends its tier as
-  // reserve, and the record key signs it as the fifth field; the anchor of a log it starts claims
-  // the same tier. A KyIdentity without the reserve refuses the field (400): no answer.
+  // that starts a log appends its anchor first, unless the head is already exactly that anchor
+  // (an earlier start stopped after it): the write's log, sequence 1, and the anchor's hash as
+  // both log ID and hash. An anchor append refused with 412 re-reads the log once: at exactly the
+  // anchor the entry follows, otherwise the 412 stands and the device reconciles. An append
+  // claiming the cancellation reserve sends its tier as reserve, and the record key signs it as
+  // the fifth field; the anchor of a log it starts claims the same tier. A KyIdentity without the
+  // reserve refuses the field (400): no answer.
   async put(arg: string): Promise<string> {
     const w = JSON.parse(arg) as Write;
     if (this.signInAgain) return JSON.stringify({ answer: '' });
     const reserve = w.reserve === 'evidence' || w.reserve === 'hold' ? w.reserve : undefined;
     if (!this.sub && !await this.identify()) return JSON.stringify({ answer: '' });
-    if (w.anchor && this.head !== w.link.link.previous) {
-      const a = await this.append(w.log, w.anchor, reserve);
+    const id = w.link.link.previous;
+    const anchored = () => this.at?.log_index === w.log && this.at.sequence === 1 && this.at.log === id && this.at.hash === id;
+    if (w.anchor && !anchored()) {
+      let a = await this.append(w.log, w.anchor, reserve);
+      if (a === 'precondition_failed') {
+        const p = await this.page(w.log, 0);
+        if (p === null) return JSON.stringify({ answer: '' });
+        if (anchored()) a = 'ok';
+      }
       if (a !== 'ok') return JSON.stringify({ answer: a });
     }
     return JSON.stringify({ answer: await this.append(w.log, w.link, reserve) });
@@ -204,7 +218,7 @@ export class SeenRecord {
     const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,
       Fields: [String(log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
     const r = await this.send('PUT', API, { log_index: log, link: l, sealed: link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
-      ...(reserve && { reserve }) }, this.head);
+      ...(reserve && { reserve }) }, this.at?.hash ?? EMPTY);
     if (r?.status === 412) return 'precondition_failed';
     // 409 seen_heads_full: the account's retained bytes (and a claim's tier) are used up, so
     // nothing was appended and retrying will not help until space is freed. KyIdentity's live-pin
@@ -218,8 +232,8 @@ export class SeenRecord {
       }
     }
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
-    if (!record(v) || !record(v.receipt) || !record(v.head) || typeof v.head.hash !== 'string') return '';
-    this.head = v.head.hash;
+    if (!record(v) || !record(v.receipt) || !isAt(v.head)) return '';
+    this.at = v.head;
     this.pinned = true;
     await this.witness?.('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
     return 'ok';

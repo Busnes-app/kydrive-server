@@ -108,7 +108,7 @@ type Reference struct {
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
 	skipFullHold, skipHold, skipReserve, skipReserveHold, skipReserveGate       bool
-	skipPendingHold                                                             bool
+	skipPendingHold, skipAnchorReduced, anyAnchor                               bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -293,12 +293,15 @@ func refused(err error) (Result, error) { return Result{Code: Code(err)}, nil }
 
 // opened is the verified state an open or restore works from.
 type opened struct {
-	state     State
-	identity  *vaultclient.Identity
-	session   *vaultclient.Session
-	tree      *vaultclient.Tree
-	record    *vaultclient.SeenRecord // nil: no record yet, or none available
-	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
+	state    State
+	identity *vaultclient.Identity
+	session  *vaultclient.Session
+	tree     *vaultclient.Tree
+	record   *vaultclient.SeenRecord // nil: no record yet, or none available
+	// anchorOnly: no record, and the witness holds exactly this account key's first anchor (a
+	// start that stopped there). The open is then in reduced assurance (§4.5) whatever floors it has.
+	anchorOnly bool
+	available  bool // KyIdentity (and the seen-heads witness, if any) answered
 	// feedRefused: the feed holds a cancelled write, so publish records evidence or a hold
 	// for it without checking it again.
 	feedRefused bool
@@ -350,7 +353,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if o.identity, err = r.cfg.Identity.Identity(); err != nil {
 		return nil, nil, err
 	}
-	if o.record, o.available, err = r.readRecord(t, st.SeenPin); err != nil {
+	if o.record, o.available, o.anchorOnly, err = r.readRecord(t, st.SeenPin); err != nil {
 		if Code(err) == Refused {
 			return nil, nil, err
 		}
@@ -386,58 +389,61 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 // KyIdentity on every call. With a seen-heads witness it reads again twice while the witness is
 // ahead; in the launch configuration the record pin is the only check on KyIdentity. available
 // is false when KyIdentity or the witness does not answer; a nil record that is available is an
-// account with no record yet.
-func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultclient.SeenRecord, bool, error) {
+// account with no record yet. anchorOnly is such an account whose witness holds exactly its first
+// log's anchor.
+func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (rec *vaultclient.SeenRecord, available, anchorOnly bool, err error) {
 	id, err := r.cfg.Identity.Identity()
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	var witness *hybridsig.PublicKey
 	if !r.launch() {
 		if witness, err = vault.ParsePublicKey(r.cfg.SeenWitnessKey); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
 	fp := id.PublicKey().Fingerprint()
 	if r.skipRecord {
-		return nil, true, nil
+		return nil, true, false, nil
 	}
 	for attempt := 0; ; attempt++ {
 		logs, available, reserve, err := t.SeenHeads(pin)
 		if err != nil || !available {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if len(logs) == 0 && pin != nil {
-			return nil, true, vaultclient.ErrSeenRefused // the record this device read is gone
+			return nil, true, false, vaultclient.ErrSeenRefused // the record this device read is gone
 		}
 		if !reserve && !r.skipReserveGate {
-			return nil, true, errReserveMissing
+			return nil, true, false, errReserveMissing
 		}
 		if len(logs) == 0 {
 			if r.launch() {
-				return nil, true, nil
+				return nil, true, false, nil
 			}
-			// No record: the witness must not know the account's first log either, past its anchor
-			// (a start whose first entry did not follow, which the next start completes).
+			// No record: the witness must not know the account's first log either, except at
+			// exactly this key's log 0 anchor (a start whose first entry did not follow, which the
+			// next start completes). Anything else it holds there, past the anchor or another
+			// key's or log's, is refused.
 			log := vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, 0)
 			cp, known, available, err := t.SeenCheckpoint(log)
 			if err != nil || !available {
-				return nil, false, err
+				return nil, false, false, err
 			}
 			anchor := vault.Head{Log: log, Sequence: 1, Hash: log}
-			if known && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
-				return nil, true, vaultclient.ErrSeenRefused
+			if known && !r.anyAnchor && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
+				return nil, true, false, vaultclient.ErrSeenRefused
 			}
-			return nil, true, nil
+			return nil, true, known, nil
 		}
 		read := vaultclient.SeenRead{Org: r.cfg.Org, User: r.cfg.User, Identities: []*vaultclient.Identity{id}, Pin: pin, Logs: logs}
 		if r.launch() {
 			read.Launch = true
 			rec, err := vaultclient.VerifySeen(read, time.Now())
 			if err != nil {
-				return nil, true, err
+				return nil, true, false, err
 			}
-			return &rec, true, nil
+			return &rec, true, false, nil
 		}
 		last := logs[len(logs)-1]
 		logID := vaultclient.SeenLog(r.cfg.Org, r.cfg.User, fp, last.Index)
@@ -446,10 +452,10 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 		}
 		cp, known, available, err := t.SeenCheckpoint(logID)
 		if err != nil || !available {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if !known {
-			return nil, true, vaultclient.ErrSeenRefused
+			return nil, true, false, vaultclient.ErrSeenRefused
 		}
 		read.Witness, read.Checkpoint = witness, cp
 		rec, err := vaultclient.VerifySeen(read, time.Now())
@@ -457,9 +463,9 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin) (*vaultcli
 			continue
 		}
 		if err != nil {
-			return nil, true, err
+			return nil, true, false, err
 		}
-		return &rec, true, nil
+		return &rec, true, false, nil
 	}
 }
 
@@ -585,7 +591,7 @@ func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (R
 
 	// Reconcile every stored intent (§4.4).
 	res := Result{Code: OK, Intents: map[string]string{},
-		Reduced: o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
+		Reduced: o.anchorOnly && !r.skipAnchorReduced || o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
 	var publish, cancelled []vaultclient.WriteIntent
 	var evidence []vaultclient.SeenEvidence
 	for _, intent := range o.intents {
@@ -973,7 +979,7 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 			p := rec.Pin()
 			pin = &p
 		}
-		next, available, err := r.readRecord(t, pin)
+		next, available, _, err := r.readRecord(t, pin)
 		if err != nil || !available {
 			return holding(rec), errUnrecorded // a stalled witness, a withheld entry or an outage
 		}
@@ -1082,7 +1088,7 @@ func (r *Reference) Usage(t Transport) (Usage, error) {
 	if err != nil {
 		return Usage{}, err
 	}
-	rec, available, err := r.readRecord(t, pin)
+	rec, available, _, err := r.readRecord(t, pin)
 	switch {
 	case err != nil && Code(err) == Refused:
 		return Usage{}, err
