@@ -938,21 +938,26 @@ func sortSlots(slots []SeenSlot) []SeenSlot {
 	return out
 }
 
-// StartSeen is the first entry of a new log 0: the account's first record, or, with
-// noContinuity, a recovery that lost the old key. evidence is cancellation evidence to record.
-func StartSeen(id *Identity, org, user, device string, slots []SeenSlot, evidence []SeenEvidence, restoredMS int64, noContinuity bool) (SeenWrite, error) {
+// StartSeen is the first entry of a new chain in log index: log 0 for the account's first
+// record, or, with noContinuity, a recovery that lost the old key. A log above 0 starts only with
+// noContinuity, after KyIdentity reset or discarded the record (KyIdentity #473 §7.5 step 6, K1).
+// evidence is cancellation evidence to record.
+func StartSeen(id *Identity, org, user, device string, index int64, slots []SeenSlot, evidence []SeenEvidence, restoredMS int64, noContinuity bool) (SeenWrite, error) {
 	if len(slots) > MaxSeenVaults {
 		return SeenWrite{}, ErrTooManyVaults
+	}
+	if index < 0 || index > 0 && !noContinuity {
+		return SeenWrite{}, errors.New("A record log above 0 starts only without continuity")
 	}
 	items, err := mergeEvidence(nil, evidence)
 	if err != nil {
 		return SeenWrite{}, err
 	}
 	fp := id.PublicKey().Fingerprint()
-	e := SeenEntry{Org: org, User: user, Device: device, Kind: SeenNormal, NoContinuity: noContinuity, Log: 0, Sequence: 2,
-		Previous: SeenLog(org, user, fp, 0), SeenRestoredMS: restoredMS, Slots: sortSlots(slots), Evidence: items}
+	e := SeenEntry{Org: org, User: user, Device: device, Kind: SeenNormal, NoContinuity: noContinuity, Log: index, Sequence: 2,
+		Previous: SeenLog(org, user, fp, index), SeenRestoredMS: restoredMS, Slots: sortSlots(slots), Evidence: items}
 	l, err := sealSeen(id, e)
-	return SeenWrite{Log: 0, Link: l, Anchor: seenAnchorLink(org, user, fp, 0)}, err
+	return SeenWrite{Log: index, Link: l, Anchor: seenAnchorLink(org, user, fp, index)}, err
 }
 
 // Append returns the entries that move the record head to slots and add evidence to the head's

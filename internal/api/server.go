@@ -436,6 +436,21 @@ func (s *Server) allowPerIP(r *http.Request, bucket string, limit int, window ti
 	return s.allowAttempt(bucket+":"+s.requestIP(r), limit, window)
 }
 
+// allowSSOStart is the per-address ceiling for a pure sign-on start (the hosted keyring start, the
+// email routing step): KY_RATE_LIMIT_SSO_START_PER_MINUTE, sized for an office behind one NAT
+// address, since KyIdentity checks and throttles the credentials. These starts store nothing here
+// (the flow lives in the caller's cookies), so only the request rate needs a ceiling. The window
+// is keyed by an iphash token (IPv6 by /64; keyed, rotating every 24 h) and held in this replica's
+// memory only, never in shared_windows. ponytail: per replica; upgrade path is a shared keyed counter.
+// Office networks still draw on the shared office budget first.
+func (s *Server) allowSSOStart(r *http.Request, bucket string) bool {
+	if s.officeDraw(r, bucket) {
+		s.countExempt(r)
+		return true
+	}
+	return s.allowLocal(bucket+":"+s.ipHasher.HashBucket(s.requestIP(r)), s.config.Security.SSOStartPerMinute, time.Minute)
+}
+
 // accountKey is a per-account failure window for one client (an IPv6 address by its /64, which
 // one host holds whole), so guessing from elsewhere never locks the account's owner out.
 func (s *Server) accountKey(kind, username string, r *http.Request) string {

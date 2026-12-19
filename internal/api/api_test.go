@@ -111,11 +111,12 @@ func newDefaultTestConfig(t testing.TB, dir string, db config.DatabaseConfig) *c
 		},
 		Database: db,
 		Security: config.SecurityConfig{
-			SessionSecret: randomHex(t, 32),
-			EncryptionKey: key,
-			KeyInDataDir:  db.Driver == "sqlite",
-			IdentityKey:   ed25519.NewKeyFromSeed(seed),
-			SessionTTL:    7 * 24 * time.Hour,
+			SessionSecret:     randomHex(t, 32),
+			EncryptionKey:     key,
+			KeyInDataDir:      db.Driver == "sqlite",
+			IdentityKey:       ed25519.NewKeyFromSeed(seed),
+			SessionTTL:        7 * 24 * time.Hour,
+			SSOStartPerMinute: config.DefaultSSOStartPerMinute,
 		},
 		SSO: config.SSOConfig{
 			Enabled: true,

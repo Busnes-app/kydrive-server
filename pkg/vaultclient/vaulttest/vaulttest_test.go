@@ -82,6 +82,11 @@ func TestScenarioCoverage(t *testing.T) {
 		"full/control-released-pin-records-the-evidence", "full/reads-check-a-fresh-record",
 		"cancelled/held-vault-reads-check-the-feed-and-record",
 		"evidence/held-at-the-cap-two-devices", "evidence/held-at-the-cap-cleared-profile",
+		// KyIdentity #473 §7.6 (K7) and the record reset.
+		"restore/pinned-past-T", "restore/pinned-before-T", "restore/unpinned-floor", "restore/unpinned-no-floor",
+		"discard/pinned", "discard/unpinned-floor", "discard/unpinned-no-floor", "discard/another-key", "discard/gap-without-a-new-log",
+		"generation/lower", "generation/jump-relaxes-nothing", "generation/jump-signs-with-the-served-generation",
+		"generation/restore-older-after-newer", "reset/account-cap-recovers", "discard/start-cut-short-after-the-anchor", "record/rollover-cut-short-after-the-anchor", "reset/devices-put-their-cancellations-back", "reset/a-raced-start-keeps-the-cancellations", "generation/kept-after-a-refused-feed",
 	} {
 		if !names[want] {
 			t.Errorf("missing scenario %s", want)
@@ -157,6 +162,17 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 			return m
 		}
 	}
+	// fresh reuses one export for up to a minute: generating every fixture per mutation is most
+	// of this test's time under -race, and a checkpoint lives 5 minutes, so one under a minute
+	// old cannot expire while a mutant runs.
+	var cached []Scenario
+	var made time.Time
+	fresh := func() []Scenario {
+		if cached == nil || time.Since(made) > time.Minute {
+			made, cached = time.Now(), exported(t)
+		}
+		return cached
+	}
 	for name, c := range map[string]struct {
 		device  func(Config) Device
 		mustHit string
@@ -188,11 +204,33 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 		"exact first anchor, another key":  {ref(func(r *Reference) { r.anyAnchor = true }), "feed/first-open-witness-holds-another-keys-anchor"},
 		"exact first anchor, another log":  {ref(func(r *Reference) { r.anyAnchor = true }), "feed/first-open-witness-holds-another-logs-anchor"},
 		"exact first anchor, past it":      {ref(func(r *Reference) { r.anyAnchor = true }), "feed/first-open-witness-holds-past-the-anchor"},
+		"exact new log anchor, past it":    {ref(func(r *Reference) { r.anyAnchor = true }), "discard/start-cut-short-witness-past-the-anchor"},
 		"hold for pending evidence":        {ref(func(r *Reference) { r.skipPendingHold = true }), "evidence/pending-past-the-cap-holds-the-vault"},
 		"reserve on a full record":         {ref(func(r *Reference) { r.skipReserve = true }), "full/reserve-records-the-evidence-two-devices"},
 		"reserve on a full record, launch": {ref(func(r *Reference) { r.skipReserve = true }), "launch/full/reserve-records-the-evidence-two-devices"},
 		"hold past the evidence reserve":   {ref(func(r *Reference) { r.skipReserveHold = true }), "full/past-the-evidence-reserve-every-vault-is-held"},
 		"hold on a full record, launch":    {ref(func(r *Reference) { r.skipFullHold = true }), "launch/full/reads-check-a-fresh-record"},
+		// KyIdentity #473 §7.5 (K1 to K4).
+		"generation floor":                             {ref(func(r *Reference) { r.skipGenerationFloor = true }), "generation/lower"},
+		"generation floor, launch":                     {ref(func(r *Reference) { r.skipGenerationFloor = true }), "launch/generation/lower"},
+		"generation floor sent":                        {ref(func(r *Reference) { r.skipFloorHeader = true }), "launch/generation/lower"},
+		"signs with the served generation":             {ref(func(r *Reference) { r.signWithFloor = true }), "generation/jump-signs-with-the-served-generation"},
+		"pinned device never starts a log":             {ref(func(r *Reference) { r.startOnAnyGap = true }), "discard/pinned"},
+		"pinned device, launch":                        {ref(func(r *Reference) { r.startOnAnyGap = true }), "launch/discard/pinned"},
+		"a new log needs new_log_required":             {ref(func(r *Reference) { r.startOnAnyGap = true }), "launch/discard/gap-without-a-new-log"},
+		"a new log only under a held key":              {ref(func(r *Reference) { r.startForAnyKey = true }), "discard/another-key"},
+		"a start cut short after its anchor":           {ref(func(r *Reference) { r.skipAnchorOnly = true }), "launch/discard/start-cut-short-after-the-anchor"},
+		"an anchor after a live log is no reset":       {ref(func(r *Reference) { r.anchorAfterLiveLog = true }), "launch/record/rollover-cut-short-after-the-anchor"},
+		"cancellations put back after a reset":         {ref(func(r *Reference) { r.skipRestoreEvidence = true }), "reset/devices-put-their-cancellations-back"},
+		"cancellations put back, launch":               {ref(func(r *Reference) { r.skipRestoreEvidence = true }), "launch/reset/devices-put-their-cancellations-back"},
+		"a raced start keeps its evidence":             {ref(func(r *Reference) { r.startEvidenceOnce = true }), "reset/a-raced-start-keeps-the-cancellations"},
+		"a raced start keeps its evidence, launch":     {ref(func(r *Reference) { r.startEvidenceOnce = true }), "launch/reset/a-raced-start-keeps-the-cancellations"},
+		"the floor rises when a read verifies":         {ref(func(r *Reference) { r.floorAtEndOnly = true }), "generation/kept-after-a-refused-feed"},
+		"the floor rises when a read verifies, launch": {ref(func(r *Reference) { r.floorAtEndOnly = true }), "launch/generation/kept-after-a-refused-feed"},
+		"a started gap raises the floor":               {ref(func(r *Reference) { r.floorFromRecordOnly = true }), "discard/unanswered-start-keeps-the-generation"},
+		"a started gap raises the floor, launch":       {ref(func(r *Reference) { r.floorFromRecordOnly = true }), "launch/discard/unanswered-start-keeps-the-generation"},
+		"re-check keeps the floors":                    {ref(func(r *Reference) { r.recheckDropsFloors = true }), "restore/pinned-past-T"},
+		"re-check keeps the floors, launch":            {ref(func(r *Reference) { r.recheckDropsFloors = true }), "launch/restore/pinned-past-T"},
 		"shows what a full record lacks": {wrap(mutant{open: func(r Result) Result {
 			if r.Code == RecordFull && r.Shown == nil {
 				r.Code, r.Shown = OK, &vault.Head{}
@@ -228,7 +266,7 @@ func TestSuiteCatchesMissingChecks(t *testing.T) {
 	} {
 		// The named scenario from fresh fixtures: the reference passes it, the mutant fails it,
 		// so an expired checkpoint can never make a mutant look caught.
-		scenarios := exported(t)
+		scenarios := fresh()
 		i := slices.IndexFunc(scenarios, func(sc Scenario) bool { return sc.Name == c.mustHit })
 		if i < 0 {
 			t.Fatalf("no scenario %s", c.mustHit)

@@ -121,12 +121,22 @@ and the WebAssembly adapter.
   which the transport PUTs first unless the head is exactly that anchor (the write's log,
   sequence 1, the anchor's hash as log ID and hash; a 412 on the anchor re-reads once), since
   KyIdentity starts a log only at sequence 1. Reads drop the anchor; a log holding only its anchor
-  has no entries. The reference device takes a witness at exactly its key's log 0 anchor as no
-  record yet, always in reduced assurance (floors or not), and refuses any other witness head
-  for that log; `SeenRecord.Evidence` and `HoldsEvidence`
+  has no entries. `StartSeen` writes log 0, or any later log with `noContinuity` after a reset or
+  discard (KyIdentity #473 §7.5 step 6, K1), anchor first in either case. The reference device
+  takes a witness at exactly its key's log 0 anchor as no record yet, always in reduced assurance
+  (floors or not), and refuses any other witness head for that log; a start that completes a
+  log holding its anchor alone (log 0, or a log after a reset or discard) likewise refuses a
+  witness holding anything but that anchor; `SeenRecord.Evidence` and `HoldsEvidence`
   read it; `SeenRecord.Reduced` is §4.5. `TestSeenSizesAgainstKyIdentityLimits` reports the
   largest entry and a full log against KyIdentity's limits. KyIdentity storage and the web flow
   are separate PRs.
+- `seenop.go`: KyIdentity seen-heads record operations. `SeenOpMessage` builds
+  `domain|op|origin|sub|generation|fields…` (no empty part, `|` or line break; generation
+  ≥ 0) and `SeenResetOp` signs `reset` at a generation ≥ 1 over the hex SHA-256 of the
+  identity's own signing key, under `SeenOpDomain`. `testdata/seen-reset-op.json` is the golden
+  vector KyIdentity's `TestKyDriveSeenResetOpVerifies` reads too; regenerate it with
+  `KYDRIVE_UPDATE_SEEN_RESET=1` and copy it to KyIdentity `internal/api/testdata/` in the same
+  change (`TestSeenResetOpVector`).
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
   `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is
@@ -139,8 +149,9 @@ and the WebAssembly adapter.
   scenarios from this package's own signing API with checkpoints signed at that moment
   (`vault.SignCheckpoint`). Each scenario is the device's stored `State`, what the servers serve
   per step (`Served`) and exactly what the device must show, send and store (`Want`): `Check`
-  compares the result, KyIdentity's record after the step and the whole stored state, and a
-  refusal must leave storage unchanged. Returned restarts must verify as the served feed's next
+  compares the result, KyIdentity's record after the step and the whole stored state (the
+  generation floor included), and a refusal must leave storage unchanged but for a floor its
+  verified read raised. Returned restarts must verify as the served feed's next
   entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
   `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
   outages) and the seen-heads witness, which it signs for with the fixture's test key.
@@ -167,7 +178,16 @@ and the WebAssembly adapter.
   while publishing a head (another device's entry may hold newer heads or evidence) and asks
   again for any restart that now covers a floor (`AckRequired`, nothing saved), re-anchors after a seen-heads witness
   restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not
-  hold. An empty `Config.SeenWitnessKey` is the launch configuration (`SeenRead.Launch`). A
+  hold. It keeps KyIdentity #473 §7.5's generation floor (`State.SeenGeneration`): refuses a
+  served generation below it, signs writes with the served one, sends it on every read, and
+  stores the higher one as soon as a read verifies, before any feed check (step 4), a gap or
+  cut-short start it may take included, before that start is sent; it
+  routes `410`/`404` answers (`SeenAnswer.Gone`, KyIdentity S1) as step 3, starting the next
+  log only without a record pin, with `new_log_required` and a key it holds; and `Recheck`
+  (`ActionRecheck`) drops the record pin alone. `recovery.go` holds those scenarios (`restore/`,
+  `discard/`, `generation/`, `reset/account-cap-recovers`); `SeenServed.Compacted` and
+  `NewLogRequired` model KyIdentity after a discard or reset.
+  An empty `Config.SeenWitnessKey` is the launch configuration (`SeenRead.Launch`). A
   scenario may have a `Second` device of the same account; each `Step.Device` names who starts,
   and `SeenServed.FromPrevious` carries KyIdentity's record from the last step that served one.
   `Generate` adds a `launch/` copy of every scenario that opens or restores.

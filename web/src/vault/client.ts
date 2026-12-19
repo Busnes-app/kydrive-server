@@ -52,7 +52,9 @@ type Notice = { restore_id: string; from: Head; lost: Head; epoch: number; check
 // Assurance is what the view shows with the files (§4.4, §4.5).
 // signIn: KyIdentity ended the sign-in KyDrive reads the seen-heads record with (sign_in_again),
 // so writes wait until the user signs in again.
-export type Assurance = { notRecorded: boolean; held: boolean; reduced: boolean; warning: string; signIn: boolean };
+// accountCap: the account's lifetime cancellation cap is reached (ACCOUNT_TOO_MANY); the owner's
+// way out is the record reset (recordResetURL).
+export type Assurance = { notRecorded: boolean; held: boolean; reduced: boolean; warning: string; signIn: boolean; accountCap: boolean };
 // RestoreOffer is a restart the device signed for a manager: bound to an operator notice (the
 // routine Accept the restored copy), or the discard restart (notice null). It is posted only
 // after the manager confirms what it shows.
@@ -68,6 +70,13 @@ const headName = (user: string, vault: string) => `kydrive-vault-head:${user}:${
 // feedName holds the newest feed head this browser confirmed for one vault: a feed (files and
 // versions) older than it, or than the witness's, is refused (rollback spec, the feed log).
 const feedName = (user: string, vault: string) => `kydrive-vault-feed:${user}:${vault}`;
+// reducedName marks a vault whose reduced assurance (§4.5) the user has not yet answered with
+// Open. The device saves its feed floor during the very check that reports reduced assurance, so
+// the next check, with that floor, no longer reports it: without this mark, Cancel, a reload, a
+// crash or leaving the workspace before Open would let the next open show the files unasked.
+// 'first' is set before a check of a vault with no floor (so a crash after the device's save
+// still asks), 'reduced' once a check reported it; only confirmReduced removes it.
+const reducedName = (user: string, vault: string) => `kydrive-vault-reduced:${user}:${vault}`;
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
@@ -78,6 +87,8 @@ const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 const deviceName = (user: string) => `kydrive-vault-device:${user}`;
 const counterName = (user: string) => `kydrive-vault-seen-counter:${user}`;
 const seenName = (user: string) => `kydrive-vault-seen:${user}`;
+// generationName is the account's seen-heads generation floor (KyIdentity #473 §7.5, K3).
+const generationName = (user: string) => `kydrive-vault-seen-generation:${user}`;
 const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
 const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
 // recordLock serialises the account's seen record across vaults and tabs: one device run reads
@@ -110,13 +121,13 @@ const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device 
 // (reseed, §5.3); the stored intent, the list and the evidence are kept, as the old vault stays.
 // The reseed works once per account: the full vault keeps its 4096 items of the account's 5632
 // for the account's lifetime, so every workspace then shares the other 1536, about 768 refused
-// writes, and past the account's cap there is no recovery yet (ACCOUNT_TOO_MANY).
+// writes, and past the account's cap the way out is the record reset (ACCOUNT_TOO_MANY).
 export const RESEED_ONCE = 'Moving a workspace\'s files for this reason works only once per account: afterwards all its workspaces share about 768 more cancelled changes.';
 export const TOO_MANY = `This workspace has too many cancelled changes, so it is read-only. To keep working, a manager must move its files to a new workspace; this one stays read-only. ${RESEED_ONCE} Keep this browser's data until then.`;
 // ACCOUNT_TOO_MANY: the record's evidence is full for the whole account (5632 items for its
 // lifetime, §4.4 caps). Held as TOO_MANY, but moving the files to a new workspace does not help:
 // the new one's first cancellation is refused too (docs/VAULT-INTEGRATION.md, "Record caps").
-export const ACCOUNT_TOO_MANY = 'This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won\'t help. Keep this browser\'s data and tell your administrator.';
+export const ACCOUNT_TOO_MANY = 'This account has too many cancelled changes across its encrypted workspaces, so this workspace is read-only. Moving its files to a new workspace won\'t help. Keep this browser\'s data. You can reset your device record to keep working.';
 // VAULT_HELD: the account's record holds this vault (a device's cancellation met a cap, or a full
 // record, §4.4), so every device shows its files only at the held point, read-only. PAST_HOLD: the
 // files changed after that point, so nothing is shown. A reseed or the record reset ends the hold;
@@ -174,6 +185,10 @@ const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
 
 // VaultRefused is a vault the rollback check closed: nothing is shown.
 export class VaultRefused extends Error {}
+// SeenRefused is the account's record refusing this device (seen_refused): a restore or a reset
+// of the record at the identity provider, or a changed server. The user may re-check the device
+// (VaultSession.recheck), which reads the record again from its current log.
+export class SeenRefused extends VaultRefused {}
 
 // AckRequired is a restart that covers this device's floor: the user chooses before it opens (§5.2).
 export class AckRequired extends Error {
@@ -221,7 +236,7 @@ export class VaultSession {
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
-  private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
+  private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
   private checkpoints = new Map<string, Checkpoint>();
   private failure: unknown = null;
   private offered: Notice | null = null;
@@ -252,6 +267,13 @@ export class VaultSession {
 
   hasKey(): boolean { return localStorage.getItem(keyName(this.user)) !== null; }
   assurance(): Assurance { return this.assured; }
+  // confirmReduced is the user's Open on the reduced-assurance prompt for the open vault: only
+  // this ends it, on this device, for that vault.
+  confirmReduced() {
+    if (!this.active) return;
+    localStorage.removeItem(reducedName(this.user, this.active.vault));
+    this.assured = { ...this.assured, reduced: false };
+  }
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
@@ -281,8 +303,8 @@ export class VaultSession {
   private wipeLocal() {
     wipedAccounts.add(this.user);
     this.lock();
-    const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName].map(name => name(this.user));
-    const prefixes = [headName(this.user, ''), feedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
+    const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName, generationName].map(name => name(this.user));
+    const prefixes = [headName(this.user, ''), feedName(this.user, ''), reducedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
       if (k !== null && (exact.includes(k) || prefixes.some(p => k.startsWith(p)))) localStorage.removeItem(k);
@@ -595,6 +617,7 @@ export class VaultSession {
       throw this.failure ?? e;
     }
     if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
+    if (u.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
 
@@ -865,6 +888,10 @@ export class VaultSession {
   // at most. Run it holding the vault's lock.
   private async check(): Promise<void> {
     const { vault } = this.need();
+    // A vault this device holds no feed floor for is a first open: mark it before the device
+    // saves one, so the prompt survives a crash between that save and the answer.
+    const mark = reducedName(this.user, vault), first = localStorage.getItem(feedName(this.user, vault)) === null;
+    if (first && localStorage.getItem(mark) === null) localStorage.setItem(mark, 'first');
     for (let attempt = 0; ; attempt++) {
       this.verified = '';
       this.b.call('treeReset', { Vault: vault });
@@ -892,6 +919,8 @@ export class VaultSession {
       }
       if (r.code !== 'ack_required') this.acked = null;
       await this.settle(vault, r, seen.full, seen.signInAgain);
+      this.markReduced(vault, r, first);
+      // Set last: a write in this hold that skips its first check relies on everything this one set.
       this.verified = vault;
       return;
     }
@@ -903,10 +932,10 @@ export class VaultSession {
   // record answered sign_in_again) holds a shown vault, and closes an unrecorded one with
   // SignInAgain instead of a refusal.
   private async settle(vault: string, r: Outcome, full = '', signIn = false) {
-    this.assured = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
+    this.assured = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
     if (SHOWN.has(r.code) && r.shown) {
       const warning = r.code === 'too_many_cancelled' ? TOO_MANY : r.code === 'account_too_many_cancelled' ? ACCOUNT_TOO_MANY : r.code === 'record_full' ? recordFull(full, true) : r.code === 'vault_held' ? VAULT_HELD : '';
-      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok' || signIn, reduced: r.reduced === true, warning, signIn };
+      this.assured = { notRecorded: r.not_recorded === true, held: r.held === true || r.code !== 'ok' || signIn, reduced: r.reduced === true, warning, signIn, accountCap: r.code === 'account_too_many_cancelled' };
       const cp = this.checkpoints.get(r.shown.log);
       if (cp) await this.finishRestore(cp);
       return;
@@ -917,7 +946,39 @@ export class VaultSession {
     if (r.code === 'record_full') throw new VaultRefused(recordFull(full, false));
     if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
     void vault;
+    if (r.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     throw new VaultRefused(REFUSALS[r.code] ?? REFUSED);
+  }
+
+  // markReduced keeps reduced assurance until the user opens: a shown head the device called
+  // reduced is marked; a first open's own mark goes only when that open shows a head without it
+  // (§7.6 case 4); any other mark, from an unanswered prompt or a check that stopped, still asks.
+  private markReduced(vault: string, r: Outcome, first: boolean) {
+    const mark = reducedName(this.user, vault);
+    if (!(SHOWN.has(r.code) && r.shown)) return;
+    if (r.reduced === true) localStorage.setItem(mark, 'reduced');
+    else if (first && localStorage.getItem(mark) === 'first') localStorage.removeItem(mark);
+    if (localStorage.getItem(mark) !== null) this.assured = { ...this.assured, reduced: true };
+  }
+
+  // recordResetURL signs the record reset that keeps this account's key (SeenRecord.resetOp, under
+  // the record lock) and returns KyIdentity's reset page with it in the fragment, which no server
+  // receives. That page needs the owner's own KyIdentity session and step-up before it submits
+  // anything; this page never calls KyIdentity's reset itself, and a KyDrive token cannot.
+  async recordResetURL(): Promise<string> {
+    const origin = this.identityOrigin();
+    const floor = Number(localStorage.getItem(generationName(this.user)) ?? '0') || 0;
+    const op = await this.recordLocked(() => this.seenRecord().resetOp(floor));
+    return `${origin}/seen-heads-reset#key=${b64url(fromBase64(op.new_key))}&sig=${b64url(fromBase64(op.signature))}`;
+  }
+
+  // recheck is the user's re-check after a record refusal (KyIdentity #473 §7.5, K4): this device
+  // forgets its record pin only, under the record lock, and keeps its floors, its cancelled lists
+  // and its generation floor, so the next open reads the record from its current log and still
+  // refuses anything older than this device saw. Open the vault again afterwards.
+  async recheck(vault: string): Promise<void> {
+    this.verified = ''; // the record pin it forgets is state the last check vouched for
+    await this.recordLocked(() => this.b.wait('rollbackRecheck', { Config: this.deviceConfig(vault) }, this.transport(vault, this.seenRecord())));
   }
 
   // reportPin tells KyIdentity the record pin the device just saved (KyIdentity docs/SEEN-HEADS.md,
