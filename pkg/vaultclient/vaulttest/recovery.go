@@ -99,6 +99,15 @@ func (g *generator) recovery() error {
 	g.add(Scenario{Name: "generation/jump-signs-with-the-served-generation", Spec: "KyIdentity #473 §7.6 case 10: after a jump the device signs its writes with the served generation and raises its floor",
 		Stored: floorP, Steps: g.open(withSeen(g.honest(g.full), at(g.recB.served(), 50)),
 			g.shows(withGeneration(floorP, 50), p).with(func(w *Want) { w.Appends = 1 }))})
+	// §7.5 step 4: G rises as soon as a read verifies, so an open refused afterwards (here a
+	// rolled-back feed) keeps it, and a later read at an older generation is refused.
+	raised := withGeneration(floorP, 50)
+	g.add(Scenario{Name: "generation/kept-after-a-refused-feed", Spec: "KyIdentity #473 §7.5 step 4: the floor rises when a read verifies, before the feed is checked; after an open refused for its feed, an older generation is still refused",
+		Stored: floorP, Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), at(g.recB.served(), 50)),
+				Want: refusal(RolledBack, &b).with(func(w *Want) { w.Stored = &raised })},
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full), at(g.recB.served(), 10)), Want: refusal(SeenRefused, &b)},
+		}})
 	readA := State{MembershipPin: &g.membership, FeedPin: &p, SeenGeneration: genA + 1}
 	g.add(Scenario{Name: "generation/restore-older-after-newer", Spec: "KyIdentity #473 §7.6 case 11: a device that read and rotated on a newer restore's copy meets an older restore's higher generation: never a generation refusal",
 		Stored: readA, Steps: g.open(withSeen(g.honest(g.full), at(recT.served(), genB)),

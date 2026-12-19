@@ -164,7 +164,8 @@ and the WebAssembly adapter.
   again for any restart that now covers a floor (`AckRequired`, nothing saved), re-anchors after a seen-heads witness
   restore, asks for per-device acknowledgements (§5.2), and never pins a head the record does not
   hold. It keeps KyIdentity #473 §7.5's generation floor (`State.SeenGeneration`): refuses a
-  served generation below it, signs writes with the served one, and sends it on every read; it
+  served generation below it, signs writes with the served one, sends it on every read, and
+  stores the higher one as soon as a read verifies, before any feed check (step 4); it
   routes `410`/`404` answers (`SeenAnswer.Gone`, KyIdentity S1) as step 3, starting the next
   log only without a record pin, with `new_log_required` and a key it holds; and `Recheck`
   (`ActionRecheck`) drops the record pin alone. `recovery.go` holds those scenarios (`restore/`,

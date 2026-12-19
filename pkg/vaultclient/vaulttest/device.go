@@ -114,7 +114,7 @@ type Reference struct {
 	skipPendingHold                                                             bool
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
-	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence, startEvidenceOnce                             bool
+	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence, startEvidenceOnce, floorAtEndOnly             bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -317,6 +317,8 @@ type opened struct {
 	available bool                    // KyIdentity (and the seen-heads witness, if any) answered
 	// generation is the record-key generation the latest read served: this open signs with it.
 	generation int64
+	// floorAtOpen is G as stored when the open began (state.SeenGeneration rises as reads verify).
+	floorAtOpen int64
 	// start is set when KyIdentity reset or discarded the record: the log this device starts,
 	// without continuity, to publish (KyIdentity #473 §7.5 step 6).
 	start *int64
@@ -348,7 +350,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	o := &opened{state: st}
+	o := &opened{state: st, floorAtOpen: st.SeenGeneration}
 	var data []byte
 	if st.Cancelled != nil {
 		data = []byte(*st.Cancelled)
@@ -417,7 +419,25 @@ type seenRead struct {
 func (r *Reference) readInto(o *opened, t Transport, pin *vaultclient.SeenPin) error {
 	read, err := r.readRecord(t, pin, o.state.SeenGeneration)
 	o.record, o.available, o.generation, o.start = read.record, read.available, read.generation, read.start
+	if err == nil {
+		err = r.raiseFloor(o, read)
+	}
 	return err
+}
+
+// raiseFloor stores G = max(G, g) as soon as a read verifies (KyIdentity #473 §7.5 step 4),
+// before any feed is checked: an open refused later still keeps the floor, so a read at an
+// older generation afterwards is refused.
+func (r *Reference) raiseFloor(o *opened, read seenRead) error {
+	if read.record == nil || read.generation <= o.state.SeenGeneration || r.floorAtEndOnly {
+		return nil
+	}
+	data, _ := json.Marshal(read.generation)
+	if err := r.storage.Update(map[string][]byte{r.generationKey(): data}, nil); err != nil {
+		return err
+	}
+	o.state.SeenGeneration = read.generation
+	return nil
 }
 
 // readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
@@ -1072,7 +1092,7 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		answer := PutAccepted
 		generation := o.generation
 		if r.signWithFloor {
-			generation = o.state.SeenGeneration
+			generation = o.floorAtOpen
 		}
 		for _, w := range writes {
 			var err error
@@ -1096,6 +1116,9 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 		// evidence against this feed. Evidence alone is published for a feed already refused.
 		next := read.record
 		o.record, o.generation, o.start = next, read.generation, read.start
+		if err := r.raiseFloor(o, read); err != nil {
+			return nil, err
+		}
 		if slot != nil && !o.feedRefused {
 			if _, refusal, err := r.checkFeed(o, t); err != nil || refusal != nil {
 				return nil, errors.Join(refusal, err)
