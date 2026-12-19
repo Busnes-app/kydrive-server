@@ -212,5 +212,23 @@ func (g *generator) recordReset() error {
 				Want: g.shows(withGeneration(completed, 1), b).with(func(w *Want) { w.Appends = 1 })},
 			{Action: ActionOpen, Served: g.carriedAt(g.full, 1), Want: refusal(CancelledSaved, &b)},
 		}})
+	// B, holding the completed cancellation, starts the new log at the same time as another
+	// device whose start (another vault's slot only) lands first: B's PUT gets 412, and its
+	// append on that log must still put the cancellation back.
+	rivalLog := digest("membership")
+	rival := vaultclient.SeenSlot{Vault: "00000000-0000-4000-8000-000000000001", Membership: vault.Head{Log: rivalLog, Sequence: 2, Hash: digest("m")},
+		Feed: vault.Head{Log: vault.FeedLog(rivalLog, 0), Sequence: 2, Hash: digest("f")}}
+	first, err := vaultclient.StartSeen(g.edID, g.org, editorUser, uuid.NewString(), 1, []vaultclient.SeenSlot{rival}, nil, 0, true)
+	if err != nil {
+		return err
+	}
+	raced := g.gone(filled, 1)
+	raced.Put, raced.Concurrent = []string{PutConflict}, []vaultclient.SeenWrite{first}
+	g.add(Scenario{Name: "reset/a-raced-start-keeps-the-cancellations", Spec: "KyIdentity #473 §7.5 step 6: a device whose start loses to another device's (412) appends on that log with the same evidence, so its completed cancellations are put back and another device refuses the cancelled write",
+		Stored: completed, Second: g.peer(plain), Steps: []Step{
+			{Action: ActionOpen, Served: withSeen(g.honest(g.full[:4]), raced),
+				Want: g.shows(withGeneration(completed, 1), b).with(func(w *Want) { w.Appends = 1 })},
+			{Action: ActionOpen, Device: 1, Served: g.carriedAt(g.full, 1), Want: refusal(CancelledSaved, &b)},
+		}})
 	return nil
 }

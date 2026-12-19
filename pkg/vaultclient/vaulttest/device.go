@@ -114,7 +114,7 @@ type Reference struct {
 	skipPendingHold                                                             bool
 	// KyIdentity #473 §7.5 (K2 to K4).
 	skipGenerationFloor, signWithFloor, skipFloorHeader, startOnAnyGap, startForAnyKey, recheckDropsFloors bool
-	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence                                                bool
+	skipAnchorOnly, anchorAfterLiveLog, skipRestoreEvidence, startEvidenceOnce                             bool
 }
 
 // NewReference is the reference device for cfg over storage.
@@ -1044,8 +1044,18 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 				// Step 6 (K1): the next log, without continuity, holding this device's own floors
 				// and cancelled list.
 				index, noContinuity = *o.start, true
+				items = slices.Clone(evidence)
 				for _, c := range o.cancelled.Writes {
-					items = append(items, vaultclient.CancelledEvidence(r.vault(), c)...)
+					for _, e := range vaultclient.CancelledEvidence(r.vault(), c) {
+						if !slices.Contains(items, e) {
+							items = append(items, e)
+						}
+					}
+				}
+				// Another device may start the log first (412): the retry on its log, and done,
+				// need the same evidence, or this device's cancellations stay out of it.
+				if !r.startEvidenceOnce {
+					evidence = items
 				}
 			}
 			w, err := vaultclient.StartSeen(o.identity, r.cfg.Org, r.cfg.User, r.cfg.Device, index, slots, items, 0, noContinuity)
