@@ -1,5 +1,5 @@
 import { record } from '../pages/drive/client';
-import { toBase64 } from './bridge';
+import { fromBase64, toBase64 } from './bridge';
 import type { Bridge } from './bridge';
 
 // The account's seen-heads record at KyIdentity (KyIdentity docs/SEEN-HEADS.md; rollback spec
@@ -35,6 +35,11 @@ type Reserve = 'evidence' | 'hold';
 // cancellation reserve tier the append claims (vaulttest.ReserveEvidence or ReserveHold), absent
 // for an ordinary append.
 type Write = { log: number; link: SeenLinkJSON; anchor?: SeenLinkJSON; generation: number; reserve?: Reserve };
+
+// What a reset that could not be signed says (resetOp).
+export const RESET_UNREADABLE = 'Your device record could not be read just now, so nothing was signed. Try again in a moment.';
+export const RESET_NOTHING = 'Your device record is empty, so there is nothing to reset.';
+export const RESET_OTHER_KEY = 'Your device record is held by an encryption key this browser does not have, so it cannot reset it. Tell your administrator.';
 
 const API = '/api/v1/drive/seen-heads';
 const RELAY = '/api/vault-seen-heads';
@@ -281,6 +286,26 @@ export class SeenRecord {
     this.pinned = true;
     await this.witness?.('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
     return 'ok';
+  }
+
+  // resetOp signs the record reset that keeps this device's key (KyIdentity docs/SEEN-HEADS.md,
+  // "Reset"; the account-cap recovery in docs/VAULT-INTEGRATION.md) after a live read: "reset" at
+  // the served generation plus one over the key's own fingerprint (the WebAssembly names it, so
+  // no other key's reset can be signed here). It refuses a record it cannot read, one with no key
+  // pinned (nothing to reset), one pinned to another key (not this page's reset to sign) and a
+  // served generation below this device's floor (§7.5 step 2). KyIdentity's reset page submits
+  // the result only under the owner's own KyIdentity session and step-up.
+  async resetOp(floor: number): Promise<{ new_key: string; signature: string }> {
+    if (!this.sub && !await this.identify()) throw new Error(RESET_UNREADABLE);
+    const p = await this.page(0, 0, floor);
+    const key = p?.record_key ?? null;
+    if (!key) throw new Error(RESET_UNREADABLE);
+    if (key.fingerprint === '') throw new Error(RESET_NOTHING);
+    if (key.generation < floor) throw new Error(RESET_UNREADABLE);
+    const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'reset', Origin: this.origin, Sub: this.sub, Generation: key.generation + 1, Fields: [] });
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', fromBase64(op.record_key)));
+    if ([...digest].map(b => b.toString(16).padStart(2, '0')).join('') !== key.fingerprint) throw new Error(RESET_OTHER_KEY);
+    return { new_key: op.record_key, signature: op.signature };
   }
 
   // reportPin tells KyIdentity this device's saved record pin (after it is stored locally), so

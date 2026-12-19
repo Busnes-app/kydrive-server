@@ -420,19 +420,27 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
      "Nothing earlier to compare with" until that device has opened it once, and the record no
      longer holds the cancellations only other devices knew. Each device still refuses files
      older than it saw itself.
-  3. **Reset.** The owner, signed in to KyIdentity with a step-up grant for this operation,
-     sends `DELETE /api/user/keyring/seen-heads/record-key` with `{new_key, signature}`:
-     `new_key` is the pinned key itself (the account's vault signing key) and `signature` is that
-     key's signature over `reset` at the next generation and its own fingerprint (KyIdentity
-     `docs/SEEN-HEADS.md`). KyIdentity compacts every log (the rows are kept, their entries
-     dropped), clears every device pin, raises the record's generation and sets
-     `new_log_required`. The reset also revokes the account's KyDrive identity tokens, so the
-     user signs in to KyDrive again. **Not yet usable by an owner:** no screen sends this request
-     today. The vault signing key lives only in the owner's KyDrive browser, and a KyDrive token
-     cannot reach the endpoint, so the screen needs a design decision first (a KyIdentity page
-     that holds the vault key, or KyDrive signing the reset for KyIdentity to send). Until then
-     this step is proven only by KyIdentity's tests (`TestSeenHeadsGapBodyCarriesHead`), and the
-     account stays read-only for new cancellations.
+  3. **Reset.** On the workspace that shows the cap message, the user chooses **Reset device
+     record…**. The dialog repeats the cost from step 2; **Sign the reset** has this browser sign
+     the reset with the account's vault signing key, which never leaves the browser (WASM
+     `seenOp` with `Op: "reset"`, `vaultclient.SeenResetOp`). The signature is over `reset`, the
+     next generation and the pinned key's own fingerprint (KyIdentity `docs/SEEN-HEADS.md`,
+     format pinned by `pkg/vaultclient/testdata/seen-reset-op.json`, which KyIdentity verifies
+     too). The browser refuses to sign when the record is unreadable, empty, pinned to another
+     key, or at a generation below this device's floor. **Continue to KyIdentity** then opens
+     KyIdentity's `/seen-heads-reset` page with the key and signature in the URL fragment, which
+     no server receives. There the owner signs in to KyIdentity if needed, confirms and passes
+     step-up for this operation, and the page sends `DELETE
+     /api/user/keyring/seen-heads/record-key` with `{new_key, signature, keep_key: true}`.
+     KyIdentity refuses `keep_key` unless `new_key` is the pinned key, so the link resets only the
+     record its own key signed, and a KyDrive token cannot reach the endpoint. KyIdentity
+     compacts every log (the rows are kept, their entries dropped), clears every device pin,
+     raises the record's generation and sets `new_log_required`. The reset also revokes the
+     account's KyDrive identity tokens, so the user signs in to KyDrive again. A signed link stops
+     working once anything changes the record's generation; sign a fresh one. Tests: KyIdentity
+     `TestSeenHeadsRecordResetFromKyDrivePage` (session, step-up, key binding, refusals, new log,
+     old-log replay refused), vitest `record reset` in `web/src/vault/seen.test.ts` and "offers
+     the owner the record reset at the account cap" in `web/src/vault/vault.test.tsx`.
   4. **Re-check each device.** Every device that opened a workspace before is now refused ("Can't
      check this workspace against your other devices"): its record pin names a compacted log.
      On each device the user chooses **Re-check this device** and confirms. The device forgets

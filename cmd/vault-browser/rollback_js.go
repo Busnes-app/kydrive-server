@@ -336,9 +336,12 @@ func (b *browser) seenSign(input json.RawMessage) (any, error) {
 
 // seenOp signs a record operation with the account's record key, its vault signing key, under
 // kydrive-seen-heads-op-v1: the domain, the operation, origin, sub, generation and its fields,
-// joined by "|". Only append and pin are signed here: four fields each, or five for an append
-// claiming KyIdentity's cancellation reserve, whose fifth is the tier (evidence or hold). It
-// returns the key too, which the first append offers as record_key.
+// joined by "|". Only append, pin and reset are signed here: four fields each for append and
+// pin, or five for an append claiming KyIdentity's cancellation reserve, whose fifth is the tier
+// (evidence or hold). A reset takes no fields: its one field is this key's own fingerprint
+// (vaultclient.SeenResetOp), so the page can sign only the record reset that keeps this key,
+// which KyIdentity's reset page submits under the owner's own session and step-up. It returns
+// the key too, which the first append offers as record_key.
 func (b *browser) seenOp(input json.RawMessage) (any, error) {
 	var in struct {
 		Op, Origin, Sub string
@@ -350,6 +353,16 @@ func (b *browser) seenOp(input json.RawMessage) (any, error) {
 	}
 	if b.identity == nil {
 		return nil, errors.New("Unlock your vault key first")
+	}
+	if in.Op == "reset" {
+		if len(in.Fields) != 0 {
+			return nil, errors.New("Invalid record operation")
+		}
+		key, sig, err := vaultclient.SeenResetOp(b.identity, in.Origin, in.Sub, in.Generation)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"signature": base64.StdEncoding.EncodeToString(sig), "record_key": base64.StdEncoding.EncodeToString(key)}, nil
 	}
 	reserve := in.Op == "append" && len(in.Fields) == 5 && (in.Fields[4] == vaulttest.ReserveEvidence || in.Fields[4] == vaulttest.ReserveHold)
 	if in.Op != "append" && in.Op != "pin" || len(in.Fields) != 4 && !reserve || in.Generation < 0 {

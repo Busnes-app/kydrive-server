@@ -54,7 +54,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
   device key over `TokenSHA256`, the hex SHA-256 of the access token KyDrive's relay attaches
   (the page never holds the token; `TestSeenSign`), and `seenOp` an append or pin with the record
-  key (KyIdentity `docs/SEEN-HEADS.md`).
+  key (KyIdentity `docs/SEEN-HEADS.md`). `seenOp` with `Op: "reset"` and no fields signs the record
+  reset that keeps this browser's key (`vaultclient.SeenResetOp`) and returns that key as
+  `record_key`, for KyIdentity's `/seen-heads-reset` page (`TestSeenOpReset`).
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.

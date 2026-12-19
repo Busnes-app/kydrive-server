@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { SeenRecord } from './seen';
+import { RESET_NOTHING, RESET_OTHER_KEY, RESET_UNREADABLE, SeenRecord } from './seen';
 import { vaultConfigFrom } from './client';
 import type { Bridge } from './bridge';
 
@@ -20,6 +20,10 @@ const gone = (status: 404 | 410, head: ReturnType<typeof headOf>, k = key(true, 
 const read = (pin: unknown = null, floor = 2) => JSON.stringify({ pin, floor });
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 
+// RESET_KEY is the key the fake WebAssembly signs a reset with ("record-key"), and RESET_FP its
+// hex SHA-256 as KyIdentity serves a pinned key's fingerprint.
+const RESET_KEY = 'cmVjb3JkLWtleQ==';
+const RESET_FP = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('record-key'))), b => b.toString(16).padStart(2, '0')).join('');
 let calls: { action: string; input: Record<string, unknown> }[];
 type Sent = { url: string; init: { method: string; headers: Record<string, string>; body?: Uint8Array } };
 let sent: Sent[];
@@ -28,6 +32,7 @@ let witness: { method: string; log: string; body?: unknown }[];
 let witnessHead: number | null;
 const bridge = { call: (action: string, input: Record<string, unknown>) => {
   calls.push({ action, input });
+  if (input.Op === 'reset') return { signature: 'cmVzZXQtc2ln', record_key: RESET_KEY };
   return action === 'seenSign' ? { 'KyIdentity-Device-Key': 'dk', 'KyIdentity-Signature': 'ds' } : { signature: 'opsig', record_key: 'rk' };
 } } as unknown as Bridge;
 const relay = async (method: 'GET' | 'POST', log: string, body?: unknown) => {
@@ -453,6 +458,41 @@ describe('seen-heads record', () => {
     expect(calls[1]).toMatchObject({ action: 'seenSign', input: { Method: 'PUT', Path: '/api/v1/drive/seen-heads/pins/0f1e2d3c4b5a69788796a5b4c3d2e1f0' } });
     expect(JSON.parse(new TextDecoder().decode(sent[0].init.body!))).toEqual({ counter: 5, log_index: 2, sequence: 9, signature: 'opsig' });
     expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'pin', Generation: 3, Fields: ['0f1e2d3c4b5a69788796a5b4c3d2e1f0', '5', '2', '9'] } });
+  });
+});
+
+describe('record reset', () => {
+  const served = (fingerprint: string, generation: number) => ({ ...page(0, [], false, null), record_key: { fingerprint, generation, new_log_required: false } });
+
+  it('signs the reset that keeps this key after a live read, at the served generation plus one, with the floor sent', async () => {
+    serve(() => json(served(RESET_FP, 7)));
+    expect(await record().resetOp(5)).toEqual({ new_key: RESET_KEY, signature: 'cmVzZXQtc2ln' });
+    expect(sent.map(s => s.url)).toEqual([`${RELAY}?log=0&after=0`]);
+    expect(sent[0].init.headers['KyDrive-Seen-Generation-Floor']).toBe('5');
+    // No field from the page: the WebAssembly names the key's own fingerprint.
+    expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'reset', Origin: ORIGIN, Sub: 'sub-1', Generation: 8, Fields: [] } });
+    // Nothing is sent to KyIdentity's reset: only its page, under the owner's session, may.
+    expect(sent.some(s => s.init.method !== 'GET')).toBe(false);
+  });
+
+  it('reads the key from a compacted log\'s answer too (S1)', async () => {
+    serve(() => gone(410, headOf(3, 1), { fingerprint: RESET_FP, generation: 9, new_log_required: true }));
+    await record().resetOp(0);
+    expect(calls.find(c => c.action === 'seenOp')).toMatchObject({ input: { Op: 'reset', Generation: 10 } });
+  });
+
+  it('refuses a record held by another key, an empty record, one it cannot read and a generation below the floor', async () => {
+    serve(() => json(served('0'.repeat(64), 7)));
+    await expect(record().resetOp(0)).rejects.toThrow(RESET_OTHER_KEY);
+    serve(() => json(served('', 1)));
+    await expect(record().resetOp(0)).rejects.toThrow(RESET_NOTHING);
+    serve(() => json({}, 503));
+    await expect(record().resetOp(0)).rejects.toThrow(RESET_UNREADABLE);
+    await expect(record(null).resetOp(0)).rejects.toThrow(RESET_UNREADABLE);
+    calls = [];
+    serve(() => json(served(RESET_FP, 4)));
+    await expect(record().resetOp(6)).rejects.toThrow(RESET_UNREADABLE);
+    expect(calls.filter(c => c.action === 'seenOp')).toEqual([]);
   });
 });
 

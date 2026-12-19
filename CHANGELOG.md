@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Owners can recover from the account's cancellation cap** (docs/VAULT-INTEGRATION.md
+  "Recovering from the account cap"): at the cap the vault page offers Reset device record….
+  The browser signs a reset that keeps the account's vault key, and KyIdentity's
+  `/seen-heads-reset` page sends it after the owner's own sign-in and step-up (KyIdentity
+  `keep_key`). New `vaultclient.SeenOpMessage`/`SeenResetOp` and the WASM `seenOp` `reset`.
+- **"Nothing earlier to compare with" is asked until the user chooses Open**: the browser keeps
+  the reduced state per workspace, so Cancel, a reload, a crash or a workspace switch no longer
+  clears it.
+
 - **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
   protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a
   KyIdentity would refuse the claim, leaving a cancellation on the cancelling device only, so

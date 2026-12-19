@@ -130,6 +130,13 @@ and the WebAssembly adapter.
   read it; `SeenRecord.Reduced` is §4.5. `TestSeenSizesAgainstKyIdentityLimits` reports the
   largest entry and a full log against KyIdentity's limits. KyIdentity storage and the web flow
   are separate PRs.
+- `seenop.go`: KyIdentity seen-heads record operations. `SeenOpMessage` builds
+  `domain|op|origin|sub|generation|fields…` (no empty part, `|` or line break; generation
+  ≥ 0) and `SeenResetOp` signs `reset` at a generation ≥ 1 over the hex SHA-256 of the
+  identity's own signing key, under `SeenOpDomain`. `testdata/seen-reset-op.json` is the golden
+  vector KyIdentity's `TestKyDriveSeenResetOpVerifies` reads too; regenerate it with
+  `KYDRIVE_UPDATE_SEEN_RESET=1` and copy it to KyIdentity `internal/api/testdata/` in the same
+  change (`TestSeenResetOpVector`).
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
   `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is

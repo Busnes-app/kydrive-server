@@ -58,7 +58,7 @@ function deviceMessage(e: unknown): string | null {
 }
 
 const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
-const NONE: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false };
+const NONE: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
 // range is what a restart loses, for the manager's confirmation and the acknowledgement.
 const range = (o: RestoreOffer) => `changes after sequence ${o.restart.from.sequence}, up to sequence ${o.restart.lost.sequence}`;
 
@@ -94,6 +94,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [signIn, setSignIn] = useState(false);
   const [assurance, setAssurance] = useState<Assurance>(NONE);
   const [notice, setNotice] = useState('');
+  // resetLink: KyIdentity's reset page with the record reset this browser signed (account cap).
+  const [resetLink, setResetLink] = useState('');
   const [lockedBy, setLockedBy] = useState<KeyringErrorCode | null>(null);
   const [busy, setBusy] = useState(false);
   const [passphrase, setPassphrase] = useState('');
@@ -167,7 +169,11 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
     setItems(inTrash ? all.filter(i => i.state === 'trashed') : s.list(place).filter(i => i.state === 'live'));
     setPeople(s.members());
-    setAssurance(s.assurance());
+    const a = s.assurance();
+    setAssurance(a);
+    // Reduced assurance is asked before use on every path: a refresh or a write whose check
+    // reports it (or finds it still unanswered) takes the files off the screen until Open.
+    if (a.reduced) setPhase(p => p === 'ready' ? 'reduced' : p);
   }, [parent, trash]);
 
   // open creates and binds the vault (a manager, for an empty workspace) or verifies and opens it.
@@ -198,7 +204,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -284,6 +290,17 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       <p>Do this only if your administrator told you they restored or reset your device record. This device then checks the record again from its current start.</p>
       <p>It keeps what it saw of each workspace, so files older than that are still refused. Workspaces it never opened may ask you to confirm before they open.</p></> })) return;
     void run(async () => { await serial(() => session.recheck(vault)); setRefused(null); await open(session); });
+  };
+  // resetRecord is the owner's way out of the account's cancellation cap (docs/VAULT-INTEGRATION.md,
+  // "Recovering from the account cap"): after they confirm what it costs, this browser signs the
+  // record reset that keeps its key and shows a link to KyIdentity, which asks them to sign in and
+  // confirm it is them before it resets anything.
+  const resetRecord = async () => {
+    if (!session || !await confirm({ title: 'Reset your device record?', confirm: 'Sign the reset', danger: true, body: <>
+      <p>Your device record is how your devices check each other's encrypted workspaces. Resetting it clears its history so cancelled changes fit again.</p>
+      <p>What you lose: every device must re-check, and every workspace then opens once on each device with "Nothing earlier to compare with" until that device has opened it again. Changes only another device knew to refuse are no longer shared. Each device still refuses files older than it saw itself. You will sign in to {names.drive} again.</p>
+      <p>Next, {names.account} asks you to sign in and confirm it is you.</p></> })) return;
+    void run(async () => setResetLink(await serial(() => session.recordResetURL())));
   };
   // Discard newer changes… is in the manager's menu, never on the refusal screen (§5.2).
   const startDiscard = () => session && run(async () => setDiscard({ offer: await serial(() => session.discardOffer()), typed: '' }));
@@ -450,7 +467,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     : phase === 'reduced' ? <section className="panel" role="alert" aria-labelledby="vault-reduced-heading">
       <h2 id="vault-reduced-heading">Nothing earlier to compare with</h2>
       <p>This device has no earlier record of this workspace to compare with. Its files match what the witness holds now, but this can't show whether they are the newest.</p>
-      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => setPhase('ready')}>Open</button></div>
+      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); }}>Open</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>This workspace was not opened on this device. Open it again from the workspace list when you are ready.</p></div>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)
@@ -541,6 +558,16 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     {assurance.signIn && <div className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}><p>{SIGN_IN_AGAIN}</p>{signInPrompt}</div>}
     {assurance.held && !assurance.notRecorded && !assurance.warning && !assurance.signIn && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>An earlier change from this browser is still being checked, so changes wait. Refresh to check again.</p>}
     {assurance.warning && <div style={{ marginBottom: '1rem' }}><Alert>{assurance.warning}</Alert></div>}
+    {assurance.accountCap && <section className="panel" aria-labelledby="vault-reset-heading" style={{ marginBottom: '1rem' }}>
+      <h2 id="vault-reset-heading">Reset your device record</h2>
+      {resetLink ? <>
+        <p>Signed by this browser. Continue to {names.account} to confirm it is you; nothing changes until you do. Then sign in to {names.drive} again and re-check each device.</p>
+        <div className="button-row"><a className="btn" href={resetLink} target="_blank" rel="noopener noreferrer" onClick={() => setResetLink('')}>Continue to {names.account}</a></div>
+      </> : <>
+        <p>Only the owner of this account can do this, with their own {names.account} sign-in.</p>
+        <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => void resetRecord()}>Reset device record…</button></div>
+      </>}
+    </section>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">
       {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}

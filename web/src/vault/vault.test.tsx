@@ -555,6 +555,57 @@ describe('vault client', () => {
     expect(ACCOUNT_TOO_MANY).toContain('Moving its files to a new workspace won\'t help');
   });
 
+  it('the account cap offers the owner the record reset: signed under the record lock, handed to KyIdentity\'s page in the fragment', async () => {
+    const { s, vault } = await readyVault();
+    fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ accountCap: true });
+    fake.outcomes.push({ code: 'too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ accountCap: false });
+    localStorage.setItem('kydrive-vault-seen-generation:u1', '6');
+    const op = vi.spyOn(SeenRecord.prototype, 'resetOp').mockResolvedValue({ new_key: 'A+/B', signature: 'C/+D' });
+    const before = fake.requests.length;
+    expect(await s.recordResetURL()).toBe('https://id.example/seen-heads-reset#key=A-_B&sig=C_-D');
+    expect(op).toHaveBeenCalledWith(6);
+    expect(fake.requests.length).toBe(before);
+    op.mockRestore();
+  });
+
+  it('keeps reduced assurance until the user opens: through a later check, a stop right after the floor\'s save, and a re-open', async () => {
+    const { s, vault } = await readyVault();
+    const floor = `kydrive-vault-feed:u1:${vault}`, mark = `kydrive-vault-reduced:u1:${vault}`;
+    expect(localStorage.getItem(mark)).toBeNull(); // the creator's first open, with a continuous record
+    fake.reduceUnfloored = true;
+    localStorage.removeItem(floor);
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: true });
+    expect(localStorage.getItem(floor)).not.toBeNull();
+    // The device has its floor now and no longer reports reduced assurance; the prompt stays.
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: true });
+    await s.open(vault); await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: true });
+    s.confirmReduced();
+    expect(s.assurance()).toMatchObject({ reduced: false });
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: false });
+    // A check that stopped right after the device saved its floor still asks next time.
+    localStorage.removeItem(floor);
+    fake.crashAfterFloor = true;
+    await expect(s.loadTree()).rejects.toThrow('the page stopped');
+    expect(localStorage.getItem(floor)).not.toBeNull();
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: true });
+    s.confirmReduced();
+    // A first open with a continuous record (§7.6 case 4) asks nothing, and leaves no mark.
+    fake.reduceUnfloored = false;
+    localStorage.removeItem(floor);
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: false });
+    expect(localStorage.getItem(mark)).toBeNull();
+  });
+
   it('a vault another device held: read-only at the held point, and refused past it', async () => {
     const { s, vault } = await readyVault();
     const shown = { log: `feed-${vault}`, sequence: 1, hash: 'f1' };
@@ -1250,6 +1301,96 @@ describe('EncryptedDrive', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open the restored copy' }));
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'This workspace was restored' })).toBeNull());
     expect(fake.runs.at(-1)!.input.Acknowledge).toEqual(['h']);
+  });
+
+  // Every way a vault opens in the web client shows "Nothing earlier to compare with" before any
+  // file when this device has nothing earlier to compare with, and only Open ends it: the first
+  // open; a reload, a deep link or the page after signing in again (a new page); switching away
+  // and back; a background refresh or a write whose check reports it; after a re-check and after
+  // a restored copy. Cancel keeps it. (Public and guest links open no vault and no device.)
+  it('asks before showing files on every way a vault opens while it has nothing earlier to compare with, until Open', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.reduceUnfloored = true;
+    localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+    const prompt = () => screen.findByRole('heading', { name: 'Nothing earlier to compare with' });
+    const page = async () => {
+      cleanup(); resetVaultSession();
+      const r = render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+      fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+      return r;
+    };
+    // First open.
+    await page();
+    expect(await prompt()).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    // Cancel, then a new page (reload, deep link, signing in again): asked again, although the
+    // device saved its floor during the first open and no longer reports it.
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByText('Not opened')).toBeTruthy();
+    const { rerender } = await page();
+    expect(await prompt()).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    // Switching to another workspace and back, on the same page.
+    rerender(<EncryptedDrive workspace={ws({ id: 'w9', kind: 'shared', role: 'editor', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    expect(await screen.findByText(/A manager of this workspace must open it once/)).toBeTruthy();
+    rerender(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    expect(await prompt()).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    // Open ends it: the files show, and the next open asks nothing.
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    await page();
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Nothing earlier to compare with' })).toBeNull();
+    // A background refresh whose check reports it takes the files off the screen first.
+    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, reduced: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await prompt()).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    // After a re-check (a record discarded or reset; §7.6 case 8).
+    localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
+    fake.outcomes.push({ code: 'seen_refused' });
+    await page();
+    fireEvent.click(await screen.findByRole('button', { name: 'Re-check this device' }));
+    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, reduced: true });
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Re-check this device' }));
+    expect(await prompt()).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+    // After opening a restored copy.
+    fake.outcomes.push({ code: 'ack_required', ack: 'h', acknowledge: { from: { log: `feed-${vault}`, sequence: 1 }, lost: { log: `feed-${vault}`, sequence: 2 }, epoch: 1, signer: 'u2' } });
+    await page();
+    fireEvent.click(await screen.findByRole('button', { name: 'Open the restored copy' }));
+    expect(await prompt()).toBeTruthy();
+    expect(screen.queryByText('a.txt')).toBeNull();
+  });
+
+  it('offers the owner the record reset at the account cap, explains the cost first, and hands KyIdentity the signed reset by link', async () => {
+    const { vault } = await readyVault();
+    fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(ACCOUNT_TOO_MANY)).toBeTruthy();
+    const op = vi.spyOn(SeenRecord.prototype, 'resetOp').mockResolvedValue({ new_key: 'AQID', signature: 'BAUG' });
+    fireEvent.click(screen.getByRole('button', { name: 'Reset device record…' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Reset your device record?' });
+    expect(dialog.textContent).toContain('Nothing earlier to compare with');
+    expect(dialog.textContent).toContain('every device must re-check');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(op).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset device record…' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Sign the reset' }));
+    const link = await screen.findByRole('link', { name: /^Continue to / }) as HTMLAnchorElement;
+    expect(link.href).toBe('https://id.example/seen-heads-reset#key=AQID&sig=BAUG');
+    expect(link.rel).toBe('noopener noreferrer');
+    expect(link.target).toBe('_blank');
+    op.mockRestore();
   });
 
   it('marks files not yet recorded for the other devices', async () => {
