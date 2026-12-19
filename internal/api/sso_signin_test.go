@@ -3,6 +3,7 @@ package api_test
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -86,13 +87,39 @@ func TestSSOEmailRoute(t *testing.T) {
 	if w := route("Not an email", "192.0.2.1:1"); w.Code != 400 {
 		t.Fatalf("invalid email: %d %s", w.Code, w.Body)
 	}
-	for i := 0; i < 20; i++ {
+	// An office behind one address: 200 people (and 100 retries) route in the minute; past the
+	// KY_RATE_LIMIT_SSO_START_PER_MINUTE default of 300 a flood is refused.
+	for i := 0; i < config.DefaultSSOStartPerMinute; i++ {
 		if w := route("unknown@example.com", "192.0.2.2:1"); w.Code != 200 {
 			t.Fatalf("attempt %d: %d %s", i+1, w.Code, w.Body)
 		}
 	}
 	if w := route("known@example.com", "192.0.2.2:1"); w.Code != http.StatusTooManyRequests {
-		t.Fatalf("attempt 21: %d", w.Code)
+		t.Fatalf("attempt 301: %d", w.Code)
+	}
+	// Password sign-in keeps its own 20-a-minute per-address window.
+	login := func() int {
+		return exemptCall(t, srv, http.MethodPost, "/api/auth/login", `{"username":"nobody","password":"wrong-password"}`, "192.0.2.2:1", "", nil).Code
+	}
+	for i := 0; i < 20; i++ {
+		if code := login(); code == http.StatusTooManyRequests {
+			t.Fatalf("password sign-in %d shared the routing budget", i+1)
+		}
+	}
+	if code := login(); code != http.StatusTooManyRequests {
+		t.Fatalf("password sign-in 21 answered %d, want 429", code)
+	}
+	// IPv6: one /64 is one address however its host bits rotate.
+	for i := 0; i < config.DefaultSSOStartPerMinute; i++ {
+		if w := route("unknown@example.com", fmt.Sprintf("[2001:db8:7:8::%x]:1", i+1)); w.Code != 200 {
+			t.Fatalf("v6 attempt %d: %d", i+1, w.Code)
+		}
+	}
+	if w := route("unknown@example.com", "[2001:db8:7:8:ffff::1]:1"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("a rotated host in a spent /64: %d, want 429", w.Code)
+	}
+	if w := route("unknown@example.com", "[2001:db8:7:9::1]:1"); w.Code != 200 {
+		t.Fatalf("another /64: %d", w.Code)
 	}
 	cfg.SSO.Enabled = false
 	if w := route("known@example.com", "192.0.2.1:1"); w.Code != 404 {
