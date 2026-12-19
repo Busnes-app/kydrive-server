@@ -453,6 +453,53 @@ func (s *Server) accountKey(kind, username string, r *http.Request) string {
 	return kind + ":" + strings.ToLower(username) + "|" + s.limiterAddr(r)
 }
 
+// Password guesses against one account: the client's window (accountKey) and, where per-address
+// windows are replica-keyed, a fleet-wide window keyed on the account alone.
+const (
+	clientGuessLimit = 10
+	fleetGuessLimit  = 20
+	guessWindow      = 15 * time.Minute
+)
+
+// fleetGuessKey is the address-free window on password guesses against username. Only
+// multi-tenant PostgreSQL keeps it: there every replica hashes addresses under its own key, so
+// accountKey binds per replica, and this shared window caps the guesses one account takes from
+// every client and replica together. Single-process installs hold every window under one key,
+// so the per-client window is exact there and nobody can keep the owner out from elsewhere.
+func fleetGuessKey(username string) string { return "login-account:" + strings.ToLower(username) }
+
+// allowGuess reserves one password guess against username: the client's account window, then
+// the fleet-wide one. A fleet refusal hands the client's attempt back, since nothing was guessed.
+func (s *Server) allowGuess(r *http.Request, username string) bool {
+	client := s.accountKey("login-user", username, r)
+	if !s.allowAttempt(client, clientGuessLimit, guessWindow) {
+		return false
+	}
+	if s.shared != nil && !s.allowAttempt(fleetGuessKey(username), fleetGuessLimit, guessWindow) {
+		s.refundAttempt(client)
+		return false
+	}
+	return true
+}
+
+// refundGuess returns a reserved guess the request did not spend (an internal error).
+func (s *Server) refundGuess(r *http.Request, username string) {
+	s.refundAttempt(s.accountKey("login-user", username, r))
+	if s.shared != nil {
+		s.refundAttempt(fleetGuessKey(username))
+	}
+}
+
+// rightGuess settles a correct password: the client's window resets, and the fleet window gets
+// back the one attempt this request reserved. It never resets, so an owner signing in does not
+// hand a distributed guesser a fresh budget.
+func (s *Server) rightGuess(r *http.Request, username string) {
+	s.resetAttempts(s.accountKey("login-user", username, r))
+	if s.shared != nil {
+		s.refundAttempt(fleetGuessKey(username))
+	}
+}
+
 func (s *Server) routes() {
 	if s.store.Drive() != nil {
 		s.driveRoutes()

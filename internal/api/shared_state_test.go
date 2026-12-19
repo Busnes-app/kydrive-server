@@ -23,13 +23,75 @@ func twoReplicas(t *testing.T) (*multiAPI, *api.Server) {
 		t.Skip("PostgreSQL only: replicas share this state there; SQLite keeps it in memory")
 	}
 	m := setupMultiServer(t)
+	return m, anotherReplica(t, m)
+}
+
+// anotherReplica is one more replica on m's database, with its own store and its own iphash key.
+func anotherReplica(t *testing.T, m *multiAPI) *api.Server {
+	t.Helper()
 	st, err := store.Open(context.Background(), m.cfg.Database, m.cfg.Security.EncryptionKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	b := api.NewServer(m.cfg, st)
-	return m, b
+	srv := api.NewServer(m.cfg, st)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Password guesses against one account meet a fleet-wide window keyed on the account alone, so
+// an address that spreads its guesses across replicas (each with its own iphash key, so a fresh
+// per-client window on each) still stops at 20 per 15 minutes. A right password hands back its
+// own attempt and never resets the fleet window.
+func TestFleetGuessWindowSpansReplicas(t *testing.T) {
+	m, b := twoReplicas(t)
+	c := anotherReplica(t, m)
+	const guesser = "198.51.100.30:1"
+	login := func(srv *api.Server, ip, pass string) (int, string) {
+		w := exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"staff","password":"`+pass+`"}`, ip, "", nil)
+		return w.Code, w.Body.String()
+	}
+	fleet := func() (hits int) {
+		t.Helper()
+		if err := m.db.QueryRow(`SELECT hits FROM shared_windows WHERE key = 'login-account:staff'`).Scan(&hits); err != nil {
+			t.Fatal(err)
+		}
+		return hits
+	}
+	guess := func(srv *api.Server, n int) (wrong string) {
+		t.Helper()
+		for i := 1; i <= n; i++ {
+			code, body := login(srv, guesser, "WrongPass123!")
+			if code != http.StatusUnauthorized {
+				t.Fatalf("guess %d answered %d", i, code)
+			}
+			wrong = body
+		}
+		return wrong
+	}
+	guess(m.srv, 5)
+	if code, _ := login(b, "198.51.100.31:1", "SuperSecretPass123!"); code != http.StatusOK {
+		t.Fatalf("the owner answered %d", code)
+	}
+	if got := fleet(); got != 5 {
+		t.Fatalf("after five guesses and a sign-in the fleet window holds %d, want 5", got)
+	}
+	guess(m.srv, 5)
+	wrong := guess(b, 10)
+	if got := fleet(); got != 20 {
+		t.Fatalf("twenty guesses over two replicas left the fleet window at %d", got)
+	}
+	if code, body := login(c, guesser, "SuperSecretPass123!"); code != http.StatusUnauthorized || body != wrong {
+		t.Fatalf("a third replica took the guesser past the fleet window: %d %s", code, body)
+	}
+	if code, body := login(c, "198.51.100.32:1", "SuperSecretPass123!"); code != http.StatusUnauthorized || body != wrong {
+		t.Fatalf("another client took the account past the fleet window: %d %s", code, body)
+	}
+	var clientHits int
+	err := m.db.QueryRow(`SELECT COALESCE(SUM(hits), 0) FROM shared_windows WHERE key = $1`, "login-user:staff|"+api.LimiterAddrForTest(c, "198.51.100.30")).Scan(&clientHits)
+	if err != nil || clientHits != 0 {
+		t.Fatalf("a fleet refusal kept the client's attempt on the third replica (%d, %v)", clientHits, err)
+	}
 }
 
 // Each replica keys per-address windows (per-IP and per-account sign-in) under its own iphash

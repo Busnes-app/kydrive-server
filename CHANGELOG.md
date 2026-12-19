@@ -10,7 +10,11 @@ Interface and behaviour changes, newest first.
   window holds a client address, in memory or in `shared_windows`. IPv6 clients now share one
   window per /64 on every per-address limit. Migration 23 purges the windows earlier versions
   keyed on a raw address; they start again empty. In multi-tenant PostgreSQL each replica
-  hashes under its own key, so per-address windows bind per replica.
+  hashes under its own key, so per-address windows bind per replica. Password guesses there
+  (sign-in, step-up and a password change's current password) also meet a new shared window
+  keyed on the account alone, 20 per 15 minutes across every client and replica, so spreading
+  guesses over replicas gains nothing; a guesser who spends it holds that account's password
+  sign-in until the window ends. Single-process installs are unchanged.
 
 - **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
   protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a

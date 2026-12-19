@@ -55,8 +55,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	// Checking the current password is a sign-in guess: it spends the login window too, so a
 	// left-open session cannot guess faster here than at the sign-in page.
-	accountKey := s.accountKey("login-user", user.Username, r)
-	if !s.allowAttempt(accountKey, 10, 15*time.Minute) {
+	if !s.allowGuess(r, user.Username) {
 		s.writeError(w, http.StatusTooManyRequests, "Too many password change attempts")
 		return
 	}
@@ -65,7 +64,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnauthorized, "Current password is incorrect")
 		return
 	}
-	s.resetAttempts(accountKey)
+	s.rightGuess(r, user.Username)
 	hash, err := password.Hash(req.NewPassword)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "Failed to secure password")
