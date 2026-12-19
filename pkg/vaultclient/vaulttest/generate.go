@@ -257,7 +257,7 @@ func (w *world) newRecord(slots []vaultclient.SeenSlot, noContinuity bool) (*see
 // newRecordWith starts a record holding slots and cancellation evidence.
 func (w *world) newRecordWith(slots []vaultclient.SeenSlot, evidence []vaultclient.SeenEvidence, noContinuity bool) (*seenChain, error) {
 	c := &seenChain{w: w, device: uuid.NewString()}
-	write, err := vaultclient.StartSeen(w.edID, w.org, editorUser, c.device, slots, evidence, 0, noContinuity)
+	write, err := vaultclient.StartSeen(w.edID, w.org, editorUser, c.device, 0, slots, evidence, 0, noContinuity)
 	if err != nil {
 		return nil, err
 	}

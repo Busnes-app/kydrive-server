@@ -37,11 +37,14 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   linked account and unlocked identity, never from the page. An open that shows a head (`ok`, or a
   held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
   confirmed tree as the open vault; anything else leaves an unconfirmed tree. `jsTransport.PutSeen`
-  passes `full` (KyIdentity's `409 seen_heads_full`) through, and sends the cancellation reserve
-  tier an append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's
-  fifth field, only `evidence` or `hold`). `jsTransport.SeenHeads` passes `reserve`: `seen.ts`
+  passes `full` (KyIdentity's `409 seen_heads_full`) and `refused` (`403 record_key_refused`)
+  through, with the generation the open signs with, and sends the cancellation reserve tier an
+  append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's fifth
+  field, only `evidence` or `hold`); `SeenHeads` sends the generation floor and gets the page's
+  `vaulttest.SeenAnswer` (KyIdentity S1's head and key on a `410`/`404`, and `reserve`: `seen.ts`
   answers true only when every page read named both tiers, and the device refuses
-  (`reserve_missing`) otherwise. `rollbackUsage` runs
+  (`reserve_missing`) otherwise). `rollbackRecheck` runs `Reference.Recheck` (the user's
+  re-check: the record pin only). `rollbackUsage` runs
   `Reference.Usage` before the page creates a vault (the record against `MaxSeenVaults`; it stores
   nothing), and the synchronous `seenLimits` returns `vaultclient.Limits`.
   `Acknowledge` is the list of restart hashes the user accepted (`OpenAcknowledging`), never a
@@ -51,7 +54,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   before sending. `seenSign` signs a KyIdentity seen-heads request with this browser's P-256
   device key over `TokenSHA256`, the hex SHA-256 of the access token KyDrive's relay attaches
   (the page never holds the token; `TestSeenSign`), and `seenOp` an append or pin with the record
-  key (KyIdentity `docs/SEEN-HEADS.md`).
+  key (KyIdentity `docs/SEEN-HEADS.md`). `seenOp` with `Op: "reset"` and no fields signs the record
+  reset that keeps this browser's key (`vaultclient.SeenResetOp`) and returns that key as
+  `record_key`, for KyIdentity's `/seen-heads-reset` page (`TestSeenOpReset`).
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.

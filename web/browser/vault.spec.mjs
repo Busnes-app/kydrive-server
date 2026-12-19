@@ -82,6 +82,15 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   // The record holds nothing earlier for the new vault, so the first open asks first.
   const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
   await expect(reduced).toBeVisible({ timeout: 20000 });
+  // Cancel and a new page do not clear the question: the first open already saved a floor, but
+  // nothing is shown until the user chooses Open.
+  await reduced.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('heading', { name: 'Not opened' })).toBeVisible();
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(reduced).toBeVisible({ timeout: 20000 });
+  await expect(page.getByText('No files here yet')).toHaveCount(0);
   await reduced.getByRole('button', { name: 'Open' }).click();
   await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
   await expect(page.getByText(recovery)).toHaveCount(0);

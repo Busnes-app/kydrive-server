@@ -378,7 +378,8 @@ The largest entry (256 slots, 5632 items) is:
 Today KyIdentity's `stored_bytes` counts the 451,232 alone, so 455,752 is the upper bound. A
 full log is 512 entries, its rollover and the next log's first entry (514), and a device pinned
 in the older log keeps both logs retained: 2 × 514 × 455,752 = 468,513,056 bytes, 87.3% of the
-536,870,912-byte (512 MiB) quota.
+536,870,912-byte (512 MiB) quota. Every log also starts with its anchor, a link whose sealed body is the
+60-to-100-byte anchor text, so two retained logs add under 1 KiB.
 The sealed-entry limit (2 MiB as base64) is unchanged. `TestSeenSizesAgainstKyIdentityLimits`
 fails if the model changes. The web client gets the caps from the WebAssembly (`seenLimits`).
 
@@ -408,12 +409,74 @@ fails if the model changes. The web client gets the caps from the WebAssembly (`
   same way (`account_too_many_cancelled`), but a reseed does not help: the old workspace's items
   stay in every entry, so the new workspace's first cancellation is refused too (vaulttest
   `evidence/account-cap-survives-a-reseed`). Workspaces that need no new cancellation keep
-  working. **Known limitation:** there is no recovery yet. The planned fix is the owner's record
-  reset (KyIdentity `docs/SEEN-HEADS.md`, "Reset"), which starts a new log without continuity,
-  together with KyDrive items K1 to K4 of KyIdentity #473's spec (§7.5, §11): K1 lets a client
-  start a log above 0 (today `StartSeen` writes only log 0), K2 routes the reset's `410`/`404`
-  answers, and K3 and K4 keep the generation floor across it. Which evidence a reset log carries
-  for workspaces already reseeded, so they stay refused, needs a spec decision first.
+  working. The recovery is the record reset below.
+- **Recovering from the account cap (record reset).** The account owner resets the record at
+  KyIdentity with the same key (KyIdentity `docs/SEEN-HEADS.md`, "Reset"; KyIdentity #473
+  §7.5). Nothing is deleted on any device, and no workspace is moved. In order:
+  1. **Check it is the cap.** The user sees "This account has too many cancelled changes across
+     its encrypted workspaces…" on a workspace that needs a new cancellation. Another message is
+     another problem; do not reset for it.
+  2. **Tell the owner what it costs** (step 6): every workspace then opens on each device with
+     "Nothing earlier to compare with" until that device has opened it once, and the record no
+     longer holds the cancellations only other devices knew. Each device still refuses files
+     older than it saw itself.
+  3. **Reset.** On the workspace that shows the cap message, the user chooses **Reset device
+     record…**. The dialog repeats the cost from step 2; **Sign the reset** has this browser sign
+     the reset with the account's vault signing key, which never leaves the browser (WASM
+     `seenOp` with `Op: "reset"`, `vaultclient.SeenResetOp`). The signature is over `reset`, the
+     next generation and the pinned key's own fingerprint (KyIdentity `docs/SEEN-HEADS.md`,
+     format pinned by `pkg/vaultclient/testdata/seen-reset-op.json`, which KyIdentity verifies
+     too). The browser refuses to sign when the record is unreadable, empty, pinned to another
+     key, or at a generation below this device's floor. **Continue to KyIdentity** then opens
+     KyIdentity's `/seen-heads-reset` page with the key and signature in the URL fragment, which
+     no server receives. There the owner signs in to KyIdentity if needed, confirms and passes
+     step-up for this operation, and the page sends `DELETE
+     /api/user/keyring/seen-heads/record-key` with `{new_key, signature, keep_key: true}`.
+     KyIdentity refuses `keep_key` unless `new_key` is the pinned key, so the link resets only the
+     record its own key signed, and a KyDrive token cannot reach the endpoint. KyIdentity
+     compacts every log (the rows are kept, their entries dropped), clears every device pin,
+     raises the record's generation and sets `new_log_required`. The reset also revokes the
+     account's KyDrive identity tokens, so the user signs in to KyDrive again. A signed link stops
+     working once anything changes the record's generation; sign a fresh one. Tests: KyIdentity
+     `TestSeenHeadsRecordResetFromKyDrivePage` (session, step-up, key binding, refusals, new log,
+     old-log replay refused), vitest `record reset` in `web/src/vault/seen.test.ts` and "offers
+     the owner the record reset at the account cap" in `web/src/vault/vault.test.tsx`.
+  4. **Re-check each device.** Every device that opened a workspace before is now refused ("Can't
+     check this workspace against your other devices"): its record pin names a compacted log.
+     On each device the user chooses **Re-check this device** and confirms. The device forgets
+     its record pin only; its workspace floors, its cancelled lists and its generation floor stay.
+  5. **First open starts the new log.** The first device to open a workspace after its re-check
+     reads KyIdentity's `410` for the old log, whose body names the head, the same record key and
+     `new_log_required` (KyIdentity S1). It writes log `head + 1`: the log's anchor at sequence 1,
+     then a first entry without continuity holding this workspace's floor and this device's
+     cancelled list for it (K1). The held cancellation is recorded, the new log holds no
+     workspace's hold, and writes work again.
+  6. **The other devices** re-check too, read the new log and add each workspace's floor and
+     cancelled list as they open it: on a log without continuity, a device publishes every
+     completed cancellation of the workspace it opens that the log lacks (vaulttest
+     `reset/devices-put-their-cancellations-back`). A workspace with no local floor on a device shows "Nothing
+     earlier to compare with" (Open or Cancel) once.
+
+  What stays refused: a server serving the old log again (a replay of the record from before the
+  reset) is refused, because KyIdentity refuses appends to a compacted log and each device's
+  record pin moves to the new log at its first open; any feed older than a device's own floor is
+  refused as before; a device whose generation floor is above what KyIdentity serves refuses, and
+  a re-check does not change that (the operator's `seen-heads-raise-generation` does). What the
+  reset gives up: cancellations only another device knew, the holds other devices recorded for
+  them, and the evidence of workspaces already reseeded, are no longer in the record until a device that holds them opens that workspace, so
+  for those writes the assurance is the reduced one of a record without continuity. The items
+  count again from what devices re-record, so an account whose devices still hold more than
+  5,632 items across the workspaces they open reaches the cap again; managers should move users
+  off abandoned workspaces rather than open them. vaulttest `reset/account-cap-recovers` runs
+  the whole procedure (cap reached, reset, refusal, re-check, new log, writes recorded, a second
+  device, the old log replayed and refused), in Go and in the browser.
+  A reset changes nothing for a device that has not re-checked: it stays refused, which is the
+  safe failure. A device whose start stopped after the anchor finishes the log at its next open, but only when
+  the log before it is gone (a reset or discard compacted it), and refuses it when the seen-heads
+  witness holds anything in that log but its anchor (vaulttest
+  `discard/start-cut-short-witness-past-the-anchor`). An ordinary rollover or rotation
+  cut short after its anchor leaves the older log live; a device refuses that record rather than
+  start a log without continuity (vaulttest `record/rollover-cut-short-after-the-anchor`).
 - **`409 seen_heads_full`.** KyIdentity refuses an append when the account's retained bytes are
   used up. Its live-pin (64) and device-row (256) limits refuse only a pin, never an append, so
   they cannot keep a cancellation out of the record. A device must handle it whatever the caps are: a
