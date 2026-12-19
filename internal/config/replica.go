@@ -62,6 +62,9 @@ func ReplicaFingerprint(c *Config) map[string]string {
 		"KYDRIVE_MAX_FILE_SIZE":            strconv.FormatInt(c.Drive.MaxFileSize, 10),
 	}
 
+	if c.Security.SSOStartPerMinute != DefaultSSOStartPerMinute { // only when changed, so an existing record never changes
+		fields["KY_RATE_LIMIT_SSO_START_PER_MINUTE"] = strconv.Itoa(c.Security.SSOStartPerMinute)
+	}
 	fields["KYDRIVE_VAULT_PUBLISHER_KEY_FILE"], fields["KYDRIVE_VAULT_WITNESS_KEY"] = "", ""
 	fields["KYDRIVE_VAULT_BROWSER_ORIGIN"] = c.Vault.BrowserOrigin
 	if c.Vault.WitnessURL != "" { // only when set, so an existing record never changes
