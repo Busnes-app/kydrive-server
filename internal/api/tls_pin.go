@@ -138,7 +138,7 @@ func (s *Server) withIdentityKey(resp map[string]string) map[string]string {
 // stays compact (v1 Ed25519 only). Callers that pass ?v=2 receive signature_v2 (hybridsig
 // ML-DSA-65+Ed25519 under kydrive-tls-pin/2) and identity_key_hybrid alongside the v1 fields.
 func (s *Server) handleTLSPin(w http.ResponseWriter, r *http.Request) {
-	if !s.allowAttempt("tls-pin:"+s.requestIP(r), 10, time.Minute) {
+	if !s.allowAttempt("tls-pin:"+s.limiterAddr(r), 10, time.Minute) {
 		w.Header().Set("Retry-After", "60")
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts")
 		return

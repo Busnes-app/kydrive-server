@@ -174,7 +174,7 @@ func (s *Server) publicRevoke(w http.ResponseWriter, r *http.Request) {
 
 // publicGate limits anonymous requests per client and answers every unusable ID the same 404.
 func (s *Server) publicGate(w http.ResponseWriter, r *http.Request) (string, bool) {
-	if !s.allowAttempt("public-link:"+s.requestIP(r), publicLimit, time.Minute) {
+	if !s.allowAttempt("public-link:"+s.limiterAddr(r), publicLimit, time.Minute) {
 		w.Header().Set("Retry-After", "60")
 		s.writeError(w, http.StatusTooManyRequests, "Too many requests")
 		return "", false

@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Limiter keys are stored as rotating hashes.** Every per-address rate-limit key (and the
+  per-account sign-in window's client part) is now an `iphash` bucket token: a keyed hash of
+  the IPv4 address or IPv6 /64 under an in-memory key that rotates every 24 hours. No limiter
+  window holds a client address, in memory or in `shared_windows`. IPv6 clients now share one
+  window per /64 on every per-address limit. Migration 23 purges the windows earlier versions
+  keyed on a raw address; they start again empty. In multi-tenant PostgreSQL each replica
+  hashes under its own key, so per-address windows bind per replica.
+
 - **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
   protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a
   KyIdentity would refuse the claim, leaving a cancellation on the cancelling device only, so

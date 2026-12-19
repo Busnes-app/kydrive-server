@@ -389,6 +389,16 @@ func (s *Server) requestIP(r *http.Request) string {
 	return auth.ClientIP(r, s.config.Security.TrustedProxies)
 }
 
+// limiterAddr is the client's part of every per-address limiter key: an iphash bucket token
+// (keyed HMAC of the IPv4 address or the IPv6 /64, under this replica's in-memory key that
+// rotates every 24 hours). Raw addresses never reach a limiter key, so shared_windows holds no
+// IP. ponytail: each replica hashes under its own key, so in multi-tenant PostgreSQL a
+// per-address window binds per replica (an address gets at most replicas x limit); the
+// upgrade path is a replica-shared ephemeral key that is never written down.
+func (s *Server) limiterAddr(r *http.Request) string {
+	return s.ipHasher.HashBucket(s.requestIP(r))
+}
+
 // hashIP returns an ephemeral 24-hour rotating keyed hash ("iph_...") of the caller's IP for
 // failure and denial audit rows. Raw IPs are never written to audit records or logs.
 func (s *Server) hashIP(r *http.Request) string {
@@ -425,7 +435,7 @@ func (s *Server) countExempt(r *http.Request) {
 }
 
 // allowPerIP is allowAttempt for a limit keyed only on the client address (key
-// bucket+":"+requestIP). A request from an allowlisted office network draws on the shared
+// bucket+":"+limiterAddr). A request from an allowlisted office network draws on the shared
 // office budget instead, and meets the ordinary per-IP window once that is spent. Only per-IP
 // limits come here: per-account windows, the CAPTCHA and every later check run regardless.
 func (s *Server) allowPerIP(r *http.Request, bucket string, limit int, window time.Duration) bool {
@@ -433,17 +443,14 @@ func (s *Server) allowPerIP(r *http.Request, bucket string, limit int, window ti
 		s.countExempt(r)
 		return true
 	}
-	return s.allowAttempt(bucket+":"+s.requestIP(r), limit, window)
+	return s.allowAttempt(bucket+":"+s.limiterAddr(r), limit, window)
 }
 
-// accountKey is a per-account failure window for one client (an IPv6 address by its /64, which
-// one host holds whole), so guessing from elsewhere never locks the account's owner out.
+// accountKey is a per-account failure window for one client (limiterAddr: an IPv6 address by
+// its /64, which one host holds whole), so guessing from elsewhere never locks the account's
+// owner out.
 func (s *Server) accountKey(kind, username string, r *http.Request) string {
-	client := s.requestIP(r)
-	if ip, err := netip.ParseAddr(client); err == nil && ip.Is6() && !ip.Is4In6() {
-		client = netip.PrefixFrom(ip, 64).Masked().String()
-	}
-	return kind + ":" + strings.ToLower(username) + "|" + client
+	return kind + ":" + strings.ToLower(username) + "|" + s.limiterAddr(r)
 }
 
 func (s *Server) routes() {

@@ -3,7 +3,9 @@ package api_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,35 +32,96 @@ func twoReplicas(t *testing.T) (*multiAPI, *api.Server) {
 	return m, b
 }
 
-// Per-IP and per-account sign-in windows count every replica's attempts.
-func TestReplicasShareSignInWindows(t *testing.T) {
+// Each replica keys per-address windows (per-IP and per-account sign-in) under its own iphash
+// key, so they bind per replica. ponytail: an address meets at most replicas x limit; the
+// upgrade path is a replica-shared ephemeral key. Address-free windows stay shared.
+func TestReplicaSignInWindows(t *testing.T) {
 	m, b := twoReplicas(t)
-	replicas := []*api.Server{m.srv, b}
 	for i := 1; i <= 20; i++ {
-		if code := exemptCall(t, replicas[i%2], "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
+		if code := exemptCall(t, m.srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
 			t.Fatalf("attempt %d answered %d, want 400", i, code)
 		}
 	}
-	for i, srv := range replicas {
-		if code := exemptCall(t, srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusTooManyRequests {
-			t.Fatalf("replica %d answered attempt 21 with %d, want 429", i, code)
-		}
+	if code := exemptCall(t, m.srv, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusTooManyRequests {
+		t.Fatalf("attempt 21 answered %d, want 429", code)
+	}
+	if code := exemptCall(t, b, "POST", "/api/auth/login", `{}`, "198.51.100.20:1", "", nil).Code; code != http.StatusBadRequest {
+		t.Fatalf("the other replica answered %d; its own key gives the address its own window", code)
 	}
 	login := func(srv *api.Server, ip, pass string) int {
 		return exemptCall(t, srv, "POST", "/api/auth/login", `{"username":"staff","password":"`+pass+`"}`, ip, "", nil).Code
 	}
 	for i := 1; i <= 10; i++ {
-		if code := login(replicas[i%2], "198.51.100.21:1", "WrongPass123!"); code != http.StatusUnauthorized {
+		if code := login(m.srv, "198.51.100.21:1", "WrongPass123!"); code != http.StatusUnauthorized {
 			t.Fatalf("guess %d answered %d", i, code)
 		}
 	}
-	for i, srv := range replicas {
-		if code := login(srv, "198.51.100.21:1", "SuperSecretPass123!"); code != http.StatusUnauthorized {
-			t.Fatalf("replica %d let the right password through an exhausted window: %d", i, code)
-		}
+	if code := login(m.srv, "198.51.100.21:1", "SuperSecretPass123!"); code != http.StatusUnauthorized {
+		t.Fatalf("the right password passed an exhausted window: %d", code)
 	}
 	if code := login(b, "198.51.100.22:1", "SuperSecretPass123!"); code != http.StatusOK {
 		t.Fatalf("the owner from another client answered %d", code)
+	}
+	if !api.AllowAttemptForTest(m.srv, "password-change-user:x", 1, time.Minute) || api.AllowAttemptForTest(b, "password-change-user:x", 1, time.Minute) {
+		t.Fatal("an address-free window is not shared between replicas")
+	}
+}
+
+// After rate-limited requests in shared mode, no table holds the client's address or its /64:
+// shared_windows carries iphash tokens only, and the limits still bind per address.
+func TestSharedStateHoldsNoClientAddress(t *testing.T) {
+	m, _ := twoReplicas(t)
+	for i := 0; i < 21; i++ {
+		limitedCalls(t, m.srv, "198.51.100.40:4000")
+		limitedCalls(t, m.srv, fmt.Sprintf("[2001:db8:40:1::%x]:4000", 7+i))
+	}
+	if code := tokenStatus(t, m.srv, "198.51.100.40:4000", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("the IPv4 window did not bind: %d", code)
+	}
+	if code := tokenStatus(t, m.srv, "[2001:db8:40:1::ffff]:4000", ""); code != http.StatusTooManyRequests {
+		t.Fatalf("the /64 window did not bind: %d", code)
+	}
+	if code := tokenStatus(t, m.srv, "198.51.100.43:4000", ""); code == http.StatusTooManyRequests {
+		t.Fatal("another address shares the window")
+	}
+	var hashed int
+	if err := m.db.QueryRow(`SELECT COUNT(*) FROM shared_windows WHERE key LIKE '%iph_%'`).Scan(&hashed); err != nil || hashed == 0 {
+		t.Fatalf("no hashed windows (%d, %v)", hashed, err)
+	}
+	rows, err := m.db.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Close(); err != nil || len(tables) == 0 {
+		t.Fatalf("listing tables: %v (%d)", err, len(tables))
+	}
+	for _, table := range tables {
+		rows, err := m.db.Query(`SELECT CAST(t AS TEXT) FROM "` + table + `" t`)
+		if err != nil {
+			t.Fatal(table, err)
+		}
+		for rows.Next() {
+			var row string
+			if err := rows.Scan(&row); err != nil {
+				t.Fatal(table, err)
+			}
+			for _, trace := range clientTraces {
+				if strings.Contains(row, trace) {
+					t.Fatalf("%s holds the client address %q: %s", table, trace, row)
+				}
+			}
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(table, err)
+		}
 	}
 }
 

@@ -129,7 +129,7 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		// A cheap per-replica ceiling stops a flood before signature checks; behind it the
 		// shared budgets are per device and per org (DB-M1), so callers sharing an address
 		// (a NAT, a relay) do not spend each other's.
-		if !s.allowLocal("vault-ip:"+s.requestIP(r), s.vaultBudget.IP, time.Minute) {
+		if !s.allowLocal("vault-ip:"+s.limiterAddr(r), s.vaultBudget.IP, time.Minute) {
 			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
 			return
 		}

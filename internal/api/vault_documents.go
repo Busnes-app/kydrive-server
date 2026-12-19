@@ -150,7 +150,7 @@ func (s *Server) vaultEditorSession(w http.ResponseWriter, r *http.Request, user
 
 func (s *Server) vaultRelayGrant(r *http.Request) (drive.VaultRelayGrant, error) {
 	bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if len(r.Header.Values("Origin")) != 0 || len(bearer) > 2048 || !s.allowAttempt("vault-relay:"+s.requestIP(r), 6000, time.Minute) {
+	if len(r.Header.Values("Origin")) != 0 || len(bearer) > 2048 || !s.allowAttempt("vault-relay:"+s.limiterAddr(r), 6000, time.Minute) {
 		return drive.VaultRelayGrant{}, vault.ErrDenied
 	}
 	payload, mac, _ := strings.Cut(bearer, ".")
@@ -220,7 +220,7 @@ func (s *Server) vaultGatewaySync(w http.ResponseWriter, r *http.Request) {
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(r.Header.Get("KyDrive-Gateway-Signature"))
 	if s.config.Vault.Gateway == nil || err != nil || len(r.Header.Values("Origin")) != 0 ||
-		!s.allowAttempt("vault-gateway:"+s.requestIP(r), 600, time.Minute) {
+		!s.allowAttempt("vault-gateway:"+s.limiterAddr(r), 600, time.Minute) {
 		s.vaultError(w, vault.ErrDenied)
 		return
 	}
