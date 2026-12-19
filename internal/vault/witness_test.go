@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -869,6 +870,423 @@ func TestWitnessCurrentAdvanceInterleavingNeverSignsSupersededHead(t *testing.T)
 	}
 	if totalSigned < steps-2 {
 		t.Fatalf("expected >= %d signed checkpoints, got %d", steps-2, totalSigned)
+	}
+}
+
+// Under sustained concurrent Advance traffic that keeps batchPending continuously non-empty,
+// the initial leader must commit its own batch, hand leadership to the next queued waiter, and
+// return its committed checkpoint within its deadline rather than starving while draining later
+// batches for other callers.
+func TestWitnessAdvanceLeaderNotStarvedUnderSustainedLoad(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	leaderLink := Link{Sequence: 1, Record: Digest([]byte("leader-head"))}
+	leaderLog := leaderLink.Hash()
+	leaderReceipt, err := SignReceipt(publisher, leaderLog, leaderLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const floodWorkers = 16
+	floodLogs := make([]string, floodWorkers)
+	floodReceipts := make([]Receipt, floodWorkers)
+	for i := range floodWorkers {
+		l := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("flood-%d", i)))}
+		floodLogs[i] = l.Hash()
+		floodReceipts[i], err = SignReceipt(publisher, floodLogs[i], l)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	leaderInSign := make(chan struct{})
+	floodQueued := make(chan struct{})
+	stopFlood := make(chan struct{})
+	var leaderSignOnce sync.Once
+	var postLeaderSigns atomic.Int64
+
+	w.onSign = func(head Head) {
+		if head.Log == leaderLog {
+			leaderSignOnce.Do(func() {
+				close(leaderInSign)
+				<-floodQueued
+			})
+			return
+		}
+		postLeaderSigns.Add(1)
+		select {
+		case <-stopFlood:
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	leaderCtx, leaderCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer leaderCancel()
+
+	type leaderOutcome struct {
+		cp  Checkpoint
+		err error
+	}
+	leaderResCh := make(chan leaderOutcome, 1)
+	go func() {
+		cp, err := w.Advance(leaderCtx, leaderLog, []Receipt{leaderReceipt})
+		leaderResCh <- leaderOutcome{cp: cp, err: err}
+	}()
+
+	<-leaderInSign
+
+	// Start sustained concurrent Advances across 16 distinct logs so batchPending stays
+	// non-empty while the leader finishes batch 1 and hands off leadership.
+	var floodWG sync.WaitGroup
+	floodErrCh := make(chan error, floodWorkers)
+	for i := range floodWorkers {
+		logID := floodLogs[i]
+		r := floodReceipts[i]
+		floodWG.Add(1)
+		go func() {
+			defer floodWG.Done()
+			for {
+				select {
+				case <-stopFlood:
+					return
+				default:
+				}
+				cp, err := w.Advance(ctx, logID, []Receipt{r})
+				if err != nil {
+					select {
+					case floodErrCh <- err:
+					default:
+					}
+					return
+				}
+				if cp.Head.Log != logID || cp.Head.Sequence != 1 {
+					select {
+					case floodErrCh <- fmt.Errorf("unexpected flood checkpoint %+v for %s", cp.Head, logID):
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	// Wait until multiple flood callers are queued behind batch 1 before letting the leader
+	// finish signing batch 1.
+	queueDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(queueDeadline) {
+		w.batchMu.Lock()
+		n := len(w.batchPending)
+		w.batchMu.Unlock()
+		if n >= floodWorkers/2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(floodQueued)
+
+	// The leader must return promptly with its committed checkpoint while the flood is still active.
+	select {
+	case res := <-leaderResCh:
+		if res.err != nil {
+			close(stopFlood)
+			floodWG.Wait()
+			t.Fatalf("leader Advance failed under sustained load: %v", res.err)
+		}
+		if err := VerifyCheckpoint(signing.Public(), res.cp, Head{Log: leaderLog, Sequence: 1, Hash: leaderLink.Hash()}, time.Now()); err != nil {
+			close(stopFlood)
+			floodWG.Wait()
+			t.Fatalf("leader checkpoint invalid: %v", err)
+		}
+	case <-time.After(450 * time.Millisecond):
+		close(stopFlood)
+		floodWG.Wait()
+		t.Fatal("leader Advance starved past its deadline under sustained load")
+	}
+
+	// Confirm handed-off leaders continue committing subsequent flood batches after the initial
+	// leader already returned.
+	handoffDeadline := time.Now().Add(2 * time.Second)
+	for postLeaderSigns.Load() < floodWorkers && time.Now().Before(handoffDeadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(stopFlood)
+	floodWG.Wait()
+	close(floodErrCh)
+
+	for err := range floodErrCh {
+		t.Fatalf("flood Advance failed: %v", err)
+	}
+	if got := postLeaderSigns.Load(); got < floodWorkers {
+		t.Fatalf("post-leader signs = %d, want >= %d (leadership handoff stalled)", got, floodWorkers)
+	}
+}
+
+// Once a caller's head has committed and req.done holds its result, Advance must return that
+// committed checkpoint rather than ctx.Err() even if ctx was cancelled concurrently.
+func TestWitnessAdvancePrefersCommittedResultOverCancelledContext(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// Exercise both initial-leader and promoted-leader paths 20 times each so a non-prioritized
+	// select between req.done and ctx.Done() would reliably fail.
+	for iter := range 20 {
+		l := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("initial-leader-cancel-%d", iter)))}
+		logID := l.Hash()
+		r, err := SignReceipt(publisher, logID, l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqCtx, cancel := context.WithCancel(ctx)
+		w.onSign = func(head Head) {
+			if head.Log == logID {
+				cancel()
+			}
+		}
+		cp, err := w.Advance(reqCtx, logID, []Receipt{r})
+		cancel()
+		if err != nil {
+			t.Fatalf("iter %d initial leader returned %v after commit; want committed checkpoint", iter, err)
+		}
+		if err := VerifyCheckpoint(signing.Public(), cp, Head{Log: logID, Sequence: 1, Hash: l.Hash()}, time.Now()); err != nil {
+			t.Fatalf("iter %d invalid checkpoint: %v", iter, err)
+		}
+	}
+
+	for iter := range 20 {
+		blockLink := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("promo-block-%d", iter)))}
+		blockLog := blockLink.Hash()
+		blockReceipt, err := SignReceipt(publisher, blockLog, blockLink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		promoLink := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("promo-target-%d", iter)))}
+		promoLog := promoLink.Hash()
+		promoReceipt, err := SignReceipt(publisher, promoLog, promoLink)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		blockInSign := make(chan struct{})
+		releaseBlock := make(chan struct{})
+		promoCtx, promoCancel := context.WithCancel(ctx)
+		w.onSign = func(head Head) {
+			switch head.Log {
+			case blockLog:
+				close(blockInSign)
+				<-releaseBlock
+			case promoLog:
+				promoCancel()
+			}
+		}
+
+		blockDone := make(chan error, 1)
+		go func() {
+			_, err := w.Advance(ctx, blockLog, []Receipt{blockReceipt})
+			blockDone <- err
+		}()
+		<-blockInSign
+
+		type outcome struct {
+			cp  Checkpoint
+			err error
+		}
+		promoDone := make(chan outcome, 1)
+		go func() {
+			cp, err := w.Advance(promoCtx, promoLog, []Receipt{promoReceipt})
+			promoDone <- outcome{cp: cp, err: err}
+		}()
+
+		// Wait until the promoted waiter is queued in batchPending before releasing batch 1.
+		waitUntil := time.Now().Add(time.Second)
+		for time.Now().Before(waitUntil) {
+			w.batchMu.Lock()
+			n := len(w.batchPending)
+			w.batchMu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseBlock)
+
+		if err := <-blockDone; err != nil {
+			promoCancel()
+			t.Fatalf("iter %d blocker failed: %v", iter, err)
+		}
+		res := <-promoDone
+		promoCancel()
+		if res.err != nil {
+			t.Fatalf("iter %d promoted leader returned %v after commit; want committed checkpoint", iter, res.err)
+		}
+		if err := VerifyCheckpoint(signing.Public(), res.cp, Head{Log: promoLog, Sequence: 1, Hash: promoLink.Hash()}, time.Now()); err != nil {
+			t.Fatalf("iter %d invalid promoted checkpoint: %v", iter, err)
+		}
+	}
+}
+
+// Cancelling the waiter at the front of batchPending (before or concurrently with leadership
+// handoff) must pass leadership on so subsequent live waiters never hang.
+func TestWitnessAdvanceCancelledPromotedWaiterHandsOffLeadership(t *testing.T) {
+	ctx := t.Context()
+	signing, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := hybridsig.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, marker := filepath.Join(t.TempDir(), "state.db"), markerPath(t)
+	w, err := InitializeWitness(ctx, db, marker, signing, publisher.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	for iter := range 20 {
+		blockLink := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("handoff-block-%d", iter)))}
+		blockLog := blockLink.Hash()
+		blockReceipt, err := SignReceipt(publisher, blockLog, blockLink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w1Link := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("handoff-cancel-%d", iter)))}
+		w1Log := w1Link.Hash()
+		w1Receipt, err := SignReceipt(publisher, w1Log, w1Link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2Link := Link{Sequence: 1, Record: Digest([]byte(fmt.Sprintf("handoff-live-%d", iter)))}
+		w2Log := w2Link.Hash()
+		w2Receipt, err := SignReceipt(publisher, w2Log, w2Link)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		blockInSign := make(chan struct{})
+		releaseBlock := make(chan struct{})
+		w.onSign = func(head Head) {
+			if head.Log == blockLog {
+				close(blockInSign)
+				<-releaseBlock
+			}
+		}
+
+		blockDone := make(chan error, 1)
+		go func() {
+			_, err := w.Advance(ctx, blockLog, []Receipt{blockReceipt})
+			blockDone <- err
+		}()
+		<-blockInSign
+
+		w1Ctx, w1Cancel := context.WithCancel(ctx)
+		w1Done := make(chan error, 1)
+		go func() {
+			_, err := w.Advance(w1Ctx, w1Log, []Receipt{w1Receipt})
+			w1Done <- err
+		}()
+
+		// Ensure w1 is queued ahead of w2.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			w.batchMu.Lock()
+			n := len(w.batchPending)
+			w.batchMu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		type outcome struct {
+			cp  Checkpoint
+			err error
+		}
+		w2Done := make(chan outcome, 1)
+		go func() {
+			cp, err := w.Advance(ctx, w2Log, []Receipt{w2Receipt})
+			w2Done <- outcome{cp: cp, err: err}
+		}()
+		deadline = time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			w.batchMu.Lock()
+			n := len(w.batchPending)
+			w.batchMu.Unlock()
+			if n >= 2 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if iter < 10 {
+			// Cancel w1 before releasing batch 1 so handoffLeaderLocked skips the departed waiter.
+			w1Cancel()
+			select {
+			case err := <-w1Done:
+				if !errors.Is(err, context.Canceled) {
+					close(releaseBlock)
+					t.Fatalf("iter %d pre-handoff cancelled waiter err = %v, want context.Canceled", iter, err)
+				}
+			case <-time.After(time.Second):
+				close(releaseBlock)
+				t.Fatalf("iter %d pre-handoff cancelled waiter did not exit", iter)
+			}
+			close(releaseBlock)
+		} else {
+			// Race w1 cancellation directly against batch 1 releasing and promoting w1.
+			close(releaseBlock)
+			w1Cancel()
+			select {
+			case err := <-w1Done:
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Fatalf("iter %d racing waiter unexpected err = %v", iter, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("iter %d racing waiter did not exit", iter)
+			}
+		}
+
+		if err := <-blockDone; err != nil {
+			t.Fatalf("iter %d blocker failed: %v", iter, err)
+		}
+		select {
+		case res := <-w2Done:
+			if res.err != nil {
+				t.Fatalf("iter %d live waiter failed: %v", iter, res.err)
+			}
+			if err := VerifyCheckpoint(signing.Public(), res.cp, Head{Log: w2Log, Sequence: 1, Hash: w2Link.Hash()}, time.Now()); err != nil {
+				t.Fatalf("iter %d live waiter invalid checkpoint: %v", iter, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d live waiter hung after promoted waiter cancelled", iter)
+		}
 	}
 }
 

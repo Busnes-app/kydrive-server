@@ -18,6 +18,8 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   across distinct logs (at most one request per log per batch; additional requests for the same
   log wait for the next batch) in one SQLite transaction and rollback-marker sync (isolating
   per-caller conflicts and bumping `witness_counter` by the batch's committed head changes),
+  hands batch leadership to the next live waiter after each single-batch commit so leaders are
+  never starved under sustained load (and prefers a ready committed result over `ctx.Done()`),
   signs accepted batch checkpoints before releasing `w.mu` (parallelizing multi-log signing while
   holding `w.mu`), and serves `Current` under `RLock` (signing cache misses under `RLock` so
   concurrent `Current` calls sign in parallel while `Advance` cannot supersede a head before

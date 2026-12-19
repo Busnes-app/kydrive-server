@@ -40,11 +40,20 @@ type advanceReq struct {
 	log      string
 	receipts []Receipt
 	done     chan advanceResult
+	promote  chan struct{}
+	waiting  bool // guarded by w.batchMu; true while caller is still waiting in Advance
 }
 
 type advanceResult struct {
 	cp  Checkpoint
 	err error
+}
+
+func (r advanceResult) unpack() (Checkpoint, error) {
+	if r.err != nil {
+		return Checkpoint{}, r.err
+	}
+	return r.cp, nil
 }
 
 // ErrRolledBack: the database is older than the witness's marker, so it was restored from a
@@ -576,6 +585,8 @@ func (w *Witness) Advance(ctx context.Context, log string, receipts []Receipt) (
 		log:      log,
 		receipts: receipts,
 		done:     make(chan advanceResult, 1),
+		promote:  make(chan struct{}, 1),
+		waiting:  true,
 	}
 	w.batchMu.Lock()
 	w.batchPending = append(w.batchPending, req)
@@ -586,47 +597,118 @@ func (w *Witness) Advance(ctx context.Context, log string, receipts []Receipt) (
 	w.batchMu.Unlock()
 
 	if isLeader {
-		w.drainAdvanceBatches()
+		w.runLeaderBatch()
+		return (<-req.done).unpack()
 	}
 
-	var res advanceResult
+	// Always prefer a ready result over context cancellation or leadership promotion
+	// so a head that already committed is never reported as ctx.Err().
 	select {
-	case res = <-req.done:
+	case res := <-req.done:
+		return res.unpack()
+	default:
+	}
+
+	select {
+	case res := <-req.done:
+		return res.unpack()
+	case <-req.promote:
+		if err := ctx.Err(); err != nil {
+			w.batchMu.Lock()
+			req.waiting = false
+			w.handoffLeaderLocked()
+			w.batchMu.Unlock()
+			select {
+			case res := <-req.done:
+				return res.unpack()
+			default:
+				return Checkpoint{}, err
+			}
+		}
+		w.runLeaderBatch()
+		return (<-req.done).unpack()
 	case <-ctx.Done():
-		return Checkpoint{}, ctx.Err()
+		w.batchMu.Lock()
+		req.waiting = false
+		// If leadership was handed to this waiter concurrently with cancellation,
+		// pass it on to the next live waiter before returning so none are stranded.
+		select {
+		case <-req.promote:
+			w.handoffLeaderLocked()
+		default:
+		}
+		w.batchMu.Unlock()
+		select {
+		case res := <-req.done:
+			return res.unpack()
+		default:
+			return Checkpoint{}, ctx.Err()
+		}
 	}
-	if res.err != nil {
-		return Checkpoint{}, res.err
-	}
-	return res.cp, nil
 }
 
-func (w *Witness) drainAdvanceBatches() {
-	for {
-		w.batchMu.Lock()
-		if len(w.batchPending) == 0 {
-			w.batchRunning = false
-			w.batchMu.Unlock()
-			return
-		}
-		capHint := min(len(w.batchPending), maxAdvanceBatch)
-		seen := make(map[string]struct{}, capHint)
-		batch := make([]*advanceReq, 0, capHint)
-		var deferred []*advanceReq
-		for _, req := range w.batchPending {
-			if len(batch) < maxAdvanceBatch {
-				if _, dup := seen[req.log]; !dup {
-					seen[req.log] = struct{}{}
-					batch = append(batch, req)
-					continue
-				}
-			}
-			deferred = append(deferred, req)
-		}
-		w.batchPending = deferred
+// runLeaderBatch commits one batch (guaranteed to contain the current leader's own request
+// because the leader sits at the head of batchPending) and immediately hands leadership to
+// the next live waiter so no leader is starved serving subsequent batches under load.
+func (w *Witness) runLeaderBatch() {
+	w.batchMu.Lock()
+	batch := w.popAdvanceBatchLocked()
+	if len(batch) == 0 {
+		w.handoffLeaderLocked()
 		w.batchMu.Unlock()
-		w.processAdvanceBatch(batch)
+		return
 	}
+	w.batchMu.Unlock()
+
+	defer func() {
+		w.batchMu.Lock()
+		w.handoffLeaderLocked()
+		w.batchMu.Unlock()
+	}()
+	w.processAdvanceBatch(batch)
+}
+
+func (w *Witness) popAdvanceBatchLocked() []*advanceReq {
+	if len(w.batchPending) == 0 {
+		return nil
+	}
+	capHint := min(len(w.batchPending), maxAdvanceBatch)
+	seen := make(map[string]struct{}, capHint)
+	batch := make([]*advanceReq, 0, capHint)
+	var deferred []*advanceReq
+	for _, req := range w.batchPending {
+		if !req.waiting {
+			continue
+		}
+		if len(batch) < maxAdvanceBatch {
+			if _, dup := seen[req.log]; !dup {
+				seen[req.log] = struct{}{}
+				batch = append(batch, req)
+				continue
+			}
+		}
+		deferred = append(deferred, req)
+	}
+	w.batchPending = deferred
+	return batch
+}
+
+func (w *Witness) handoffLeaderLocked() {
+	n := 0
+	for _, req := range w.batchPending {
+		if req.waiting {
+			w.batchPending[n] = req
+			n++
+		}
+	}
+	clear(w.batchPending[n:])
+	w.batchPending = w.batchPending[:n]
+	if n == 0 {
+		w.batchPending = nil
+		w.batchRunning = false
+		return
+	}
+	w.batchPending[0].promote <- struct{}{}
 }
 
 func (w *Witness) processAdvanceBatch(batch []*advanceReq) {
