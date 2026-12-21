@@ -5,7 +5,7 @@ import { When } from '../components/When';
 import { bytes, record } from './drive/client';
 import { loadBridge } from '../vault/bridge';
 import { saveAs } from '../vault/EncryptedDrive';
-import { CodeNotice } from '../components/LegalFooter';
+import { LegalFooter } from '../components/LegalFooter';
 import { openLink, parseFragment } from '../vault/links';
 
 const GONE = 'This link is not available.';
@@ -60,7 +60,6 @@ export function SharePage({ fragment }: { fragment: string }) {
   return <main className="guest-page">
     <div className="guest-brand"><img src="/app-icon.png" width={28} height={28} alt="" style={{ borderRadius: 8 }} />{names.drive}</div>
     <header><h1 className="page-title">A file shared with you</h1><p className="page-desc">Someone sent you a public link to an encrypted file.</p></header>
-    <CodeNotice />
     {info && <section className="panel drive-empty">
       <FileLock2 size={32} aria-hidden="true" />
       <h3>Encrypted file, {bytes(info.size)}</h3>
@@ -71,5 +70,6 @@ export function SharePage({ fragment }: { fragment: string }) {
     </section>}
     {message && <p role="status" className="alert alert-info">{message}</p>}
     <p className="guest-note">Shared through {names.drive}.</p>
+    <LegalFooter notice />
   </main>;
 }

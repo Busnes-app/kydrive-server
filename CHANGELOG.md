@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Every page ends with the same legal footer.** Sign-in, the hosted sign-in notice, password
+  replacement, computer linking and the guest and share pages now end with the footer the
+  signed-in app has. The old one-line `.ky-auth-legal` brand line on sign-in is gone. In the
+  hosted build that footer is EULA · Privacy Policy, then "Krotri, built on Ky Technologies.",
+  then the "Code not verified" notice, now on every page rather than only on encrypted views.
+  The self-hosted build shows the operator line, and the notice only on encrypted views and the
+  share page as before. UI only; no API, schema or configuration change.
 - **A vault upload's file lands in its folder sooner, and leaving the page while it saves asks
   first.** A new file's item is placed in the same hold of the vault's Web Lock as its version,
   right after the check that published the version, which also serves as the item's first check

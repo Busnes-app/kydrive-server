@@ -5,6 +5,7 @@ import { ChevronRight, Download, FolderOpen, Upload } from 'lucide-react';
 import { FolderIcon, iconFor } from './drive/FileIcon';
 import { names } from '../brand';
 import { e2eOnly } from '../api';
+import { LegalFooter } from '../components/LegalFooter';
 
 type Item = { kind: 'file' | 'folder'; id: string; name: string; size: number };
 type Listing = { name: string; kind: string; upload_only: boolean; path: Item[]; items: Item[] };
@@ -93,5 +94,6 @@ export function GuestPage() {
       <input type="hidden" name="file" ref={fileField} />
     </form>}
     <p className="guest-note">Shared through {names.drive}. Only open files you expect.</p>
+    <LegalFooter />
   </main>;
 }
