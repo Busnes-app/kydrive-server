@@ -120,8 +120,14 @@ type PoWSpent struct {
 
 // Verify accepts a valid solution once.
 func (p *PoWSpent) Verify(solutionBase64, signingSecret string) bool {
+	return p.VerifyAtLeast(solutionBase64, signingSecret, 0)
+}
+
+// VerifyAtLeast is Verify for a solution to a challenge of at least difficulty. The difficulty
+// is in the signed payload, so a client cannot answer an easier one.
+func (p *PoWSpent) VerifyAtLeast(solutionBase64, signingSecret string, difficulty int) bool {
 	sol, ok := verifyPoW(solutionBase64, signingSecret)
-	if !ok {
+	if !ok || sol.MaxNumber < difficulty {
 		return false
 	}
 	if p.Spend != nil {

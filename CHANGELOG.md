@@ -4,6 +4,53 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Limiter keys are stored as rotating hashes.** Every per-address rate-limit key (and the
+  per-account sign-in window's client part) is now an `iphash` bucket token: a keyed hash of
+  the IPv4 address or IPv6 /64 under an in-memory key that rotates every 24 hours. No limiter
+  window holds a client address, in memory or in `shared_windows`. IPv6 clients now share one
+  window per /64 on every per-address limit. Migration 23 purges the windows earlier versions
+  keyed on a raw address; they start again empty. In multi-tenant PostgreSQL each replica
+  hashes under its own key, so per-address windows bind per replica. Password guesses there
+  (sign-in, step-up and a password change's current password) also meet a new shared window
+  keyed on the account alone, 20 per 15 minutes across every client and replica, so spreading
+  guesses over replicas gains nothing. It slows guessing and never locks out: once that window,
+  or the address's own window of 10, is spent, each attempt needs `proof_token`, a single-use proof-of-work
+  solution at ten times the CAPTCHA difficulty. Without one, the attempt is answered
+  `403 proof_required` with the challenge to solve. The right password with a proof still signs
+  in from anywhere, and a correct password never resets the window. Single-process installs are
+  unchanged.
+- **Every page ends with the same legal footer.** Sign-in, the hosted sign-in notice, password
+  replacement, computer linking and the guest and share pages now end with the footer the
+  signed-in app has. The old one-line `.ky-auth-legal` brand line on sign-in is gone. In the
+  hosted build that footer is EULA · Privacy Policy, then "Krotri, built on Ky Technologies.",
+  then the "Code not verified" notice, now on every page rather than only on encrypted views.
+  The self-hosted build shows the operator line, and the notice only on encrypted views and the
+  share page as before. UI only; no API, schema or configuration change.
+- **A vault upload's file lands in its folder sooner, and leaving the page while it saves asks
+  first.** A new file's item is placed in the same hold of the vault's Web Lock as its version,
+  right after the check that published the version, which also serves as the item's first check
+  (a write in a later hold checks again). The last chunk is sent while the completion's first
+  check runs. The seen-heads token hash is kept for the page's checks, and the record pin
+  report is no longer awaited (its counter is still saved first under the record lock). The
+  order holds: anchor first, the seen-heads record publishes the version before the item is
+  sent. At 100 ms per round trip the item lands at 4.2 s instead of 6.6 s, 2.3 s after the version
+  instead of 4.3 s, in 53 requests instead of 68 (`web/browser/vault-timing.spec.mjs`). While a write
+  or an upload is under way the drive says "Still saving" and `beforeunload` asks before a reload.
+- **The seen-heads generation floor also rises from a reset or discard gap** (KyIdentity #473
+  §7.5 steps 3 and 4): a device with no record pin that may start the next log stores the
+  served generation before it sends the start, so a start that gets no answer still keeps it.
+  `vaulttest`: scenario `discard/unanswered-start-keeps-the-generation`, and `Check` compares
+  the stored generation floor with the rest of the stored state.
+- **Owners can recover from the account's cancellation cap** (docs/VAULT-INTEGRATION.md
+  "Recovering from the account cap"): at the cap the vault page offers Reset device record….
+  The browser signs a reset that keeps the account's vault key, and KyIdentity's
+  `/seen-heads-reset` page sends it after the owner's own sign-in and step-up (KyIdentity
+  `keep_key`). New `vaultclient.SeenOpMessage`/`SeenResetOp` and the WASM `seenOp` `reset`.
+- **"Nothing earlier to compare with" is asked until the user chooses Open**: the browser keeps
+  the reduced state per workspace, so Cancel, a reload, a crash or a workspace switch no longer
+  clears it.
+- **Capacity for shared office addresses on sign-on starts.** The email routing step (`POST /api/sso/route`) and the hosted keyring start (`POST /api/sso/kysignon/start`) were capped at 20 a minute per address, so an office behind one NAT address was refused on a sign-in wave. Both now use `KY_RATE_LIMIT_SSO_START_PER_MINUTE` (default 300 a minute per address, IPv6 grouped by /64); office networks keep their shared budget on top. These starts only redirect to KyIdentity, which checks and throttles credentials, and store nothing on the server (the flow is in the caller's cookies). The count is kept in memory per server process under a keyed hash of the address that rotates every 24 hours, never in the shared database. Password sign-in, step-up, password change and the keyring-binding claim keep their limits. At the default the replica configuration fingerprint is unchanged.
+
 - **No workspace opens against a KyIdentity without the cancellation reserve** (rollback
   protection spec §4.2; docs/VAULT-INTEGRATION.md "A full record and a cancellation"): such a
   KyIdentity would refuse the claim, leaving a cancellation on the cancelling device only, so

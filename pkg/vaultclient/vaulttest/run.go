@@ -97,6 +97,8 @@ func Do(d Device, step Step, tr Transport) (Result, error) {
 	case ActionIntentID:
 		id, err := d.NewIntentID(time.UnixMilli(step.NowMS))
 		return Result{Code: OK, IntentID: id}, err
+	case ActionRecheck:
+		return Result{Code: OK}, d.Recheck()
 	}
 	return Result{}, fmt.Errorf("unknown action %q", step.Action)
 }
@@ -152,6 +154,14 @@ func Check(sc Scenario, step Step, got Result, tr *ServedTransport, before, afte
 	}
 	if tr.Appended != want.Appends {
 		return fmt.Errorf("appended %d record entries, want %d", tr.Appended, want.Appends)
+	}
+	// KyIdentity #473 §7.2: every read sends the generation floor the device held. The first sends
+	// the stored one; G rises as soon as a read verifies (§7.5 step 4), so a later read in the
+	// same step may send more, never less, and never more than what is stored after it.
+	for i, f := range tr.Floors {
+		if i == 0 && f != before.SeenGeneration || f < before.SeenGeneration || i > 0 && f < tr.Floors[i-1] || f > max(after.SeenGeneration, before.SeenGeneration) {
+			return fmt.Errorf("read %d sent generation floor %d, after %d stored before and %d after", i, f, before.SeenGeneration, after.SeenGeneration)
+		}
 	}
 	if claimed := slices.DeleteFunc(slices.Clone(tr.Reserved), func(r string) bool { return r == ReserveNone }); !slices.Equal(claimed, want.Reserved) {
 		return fmt.Errorf("appends claimed the reserve %v, want %v", claimed, want.Reserved)
@@ -213,6 +223,8 @@ func sameState(want, got State) error {
 		return fmt.Errorf("record pin %+v, want %+v", got.SeenPin, want.SeenPin)
 	case (got.Cancelled == nil) != (want.Cancelled == nil) || got.Cancelled != nil && !sameJSON(*got.Cancelled, *want.Cancelled):
 		return errors.New("cancelled list differs")
+	case got.SeenGeneration != want.SeenGeneration:
+		return fmt.Errorf("generation floor %d, want %d", got.SeenGeneration, want.SeenGeneration)
 	case got.CancelledRecorded != want.CancelledRecorded:
 		return fmt.Errorf("cancelled count %d, want %d", got.CancelledRecorded, want.CancelledRecorded)
 	case !slices.Equal(slices.Sorted(maps.Keys(got.Intents)), slices.Sorted(maps.Keys(want.Intents))):
@@ -234,6 +246,9 @@ func (s *ServedTransport) HeadPin() *vaultclient.SeenPin {
 		return nil
 	}
 	last := s.logs[len(s.logs)-1]
+	if len(last.Links) == 0 {
+		return nil
+	}
 	l := last.Links[len(last.Links)-1].Link
 	return &vaultclient.SeenPin{Log: last.Index, Head: vault.Head{Log: s.ids[len(s.ids)-1], Sequence: l.Sequence, Hash: l.Hash()}}
 }

@@ -59,7 +59,7 @@ func (s *Server) handleKeyringStart(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusNotFound, "Not found")
 		return
 	}
-	if !s.allowPerIP(r, "keyring-start", 20, time.Minute) {
+	if !s.allowSSOStart(r, "keyring-start") {
 		s.writeError(w, http.StatusTooManyRequests, "Too many sign-in attempts. Try again in a minute.")
 		return
 	}

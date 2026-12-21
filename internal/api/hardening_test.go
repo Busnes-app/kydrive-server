@@ -119,6 +119,12 @@ func solvePoW(t *testing.T, srv *api.Server) string {
 	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
 		t.Fatal(err)
 	}
+	return solveChallenge(t, c)
+}
+
+// solveChallenge answers a proof-of-work challenge the way a client does.
+func solveChallenge(t *testing.T, c auth.PoWChallenge) string {
+	t.Helper()
 	for i := 1; i <= c.MaxNumber; i++ {
 		h := sha256.Sum256([]byte(c.Salt + strconv.Itoa(i)))
 		if hex.EncodeToString(h[:]) == c.Challenge {

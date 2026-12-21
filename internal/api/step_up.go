@@ -130,15 +130,23 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Password string `json:"password"`
-		Action   string `json:"action"`
+		Password   string `json:"password"`
+		Action     string `json:"action"`
+		ProofToken string `json:"proof_token"`
 	}
 	if decodeDrive(r, &in) != nil || in.Password == "" || !validStepUpAction(in.Action) {
 		s.writeError(w, http.StatusBadRequest, "Password is required")
 		return
 	}
-	accountKey := s.accountKey("login-user", user.Username, r)
-	if !s.allowPerIP(r, "login", 20, time.Minute) || !s.allowAttempt(accountKey, 10, 15*time.Minute) {
+	if !s.allowPerIP(r, "login", 20, time.Minute) {
+		s.writeError(w, http.StatusTooManyRequests, "Too many attempts. Wait a few minutes and try again.")
+		return
+	}
+	switch s.allowGuess(r, user.Username, in.ProofToken) {
+	case guessNeedsProof:
+		s.writeProofRequired(w)
+		return
+	case guessRefused:
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts. Wait a few minutes and try again.")
 		return
 	}
@@ -146,7 +154,7 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, "Incorrect password")
 		return
 	}
-	s.resetAttempts(accountKey)
+	s.rightGuess(r, user.Username)
 	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, s.now(), in.Action); err != nil {
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
 		return

@@ -82,6 +82,15 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   // The record holds nothing earlier for the new vault, so the first open asks first.
   const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
   await expect(reduced).toBeVisible({ timeout: 20000 });
+  // Cancel and a new page do not clear the question: the first open already saved a floor, but
+  // nothing is shown until the user chooses Open.
+  await reduced.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('heading', { name: 'Not opened' })).toBeVisible();
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(reduced).toBeVisible({ timeout: 20000 });
+  await expect(page.getByText('No files here yet')).toHaveCount(0);
   await reduced.getByRole('button', { name: 'Open' }).click();
   await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
   await expect(page.getByText(recovery)).toHaveCount(0);
@@ -284,5 +293,35 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   // The cancelled write is kept for the vault's lifetime.
   const cancelled = JSON.parse(await tab2.evaluate(k => localStorage.getItem(k), key1.replace('kydrive-vault-intent:', 'kydrive-vault-cancelled:').replace(/:[0-9a-f]{32}$/, '')));
   expect(cancelled.writes).toContainEqual(expect.objectContaining({ head: intent.head }));
+  await context.close();
+});
+
+test('a reload while an upload is still saving asks first', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  // The version is saved; its item (the file's place in the folder) is held in flight.
+  let release, reached;
+  const held = new Promise(r => { release = r; }), placing = new Promise(r => { reached = r; });
+  await tab.route(ITEM, async route => { reached(); await held; await route.continue(); });
+  const name = `saving-${randomBytes(3).toString('hex')}.bin`;
+  await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+  await placing;
+  await expect(tab.getByText('Still saving. Keep this page open until it finishes.')).toBeVisible();
+  // The browser asks before the reload; staying keeps the page and the upload going.
+  const asked = [];
+  tab.once('dialog', async d => { asked.push(d.type()); await d.dismiss(); });
+  await tab.reload({ timeout: 3000 }).catch(() => {});
+  expect(asked).toEqual(['beforeunload']);
+  release();
+  await expect(tab.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  await expect(tab.getByText('Still saving. Keep this page open until it finishes.')).toHaveCount(0);
+  // Saved: the reload goes ahead without asking.
+  tab.on('dialog', d => { asked.push(d.type()); void d.dismiss(); });
+  await tab.reload();
+  expect(asked).toEqual(['beforeunload']);
   await context.close();
 });

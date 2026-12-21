@@ -113,6 +113,8 @@ func TestSeenHeadsRelay(t *testing.T) {
 	}{
 		{"GET", "/api/vault-seen-heads?log=0&after=0", nil, nil, "/api/v1/drive/seen-heads?log=0&after=0"},
 		{"GET", "/api/vault-seen-heads?log=12&after=511", nil, nil, "/api/v1/drive/seen-heads?log=12&after=511"},
+		// A read carries the device's generation floor (KyIdentity #473 §7.2).
+		{"GET", "/api/vault-seen-heads?log=3&after=1", nil, []string{"KyDrive-Seen-Generation-Floor", "17"}, "/api/v1/drive/seen-heads?log=3&after=1"},
 		{"PUT", "/api/vault-seen-heads", entry, []string{"If-Match", "abc"}, "/api/v1/drive/seen-heads"},
 		// An entry may be 2 MiB as stored, past the server's usual 1 MiB body.
 		{"PUT", "/api/vault-seen-heads", bytes.Repeat([]byte("e"), 2<<20), []string{"If-Match", "abc"}, "/api/v1/drive/seen-heads"},
@@ -132,12 +134,15 @@ func TestSeenHeadsRelay(t *testing.T) {
 				t.Errorf("%s %s: %s relayed %v", c.method, c.path, name, h.header.Values(name))
 			}
 		}
-		if c.extra != nil && h.header.Get("If-Match") != "abc" || c.method == "PUT" && h.header.Get("Content-Type") != "application/json" {
+		if c.method == "PUT" && c.extra != nil && h.header.Get("If-Match") != "abc" || c.method == "PUT" && h.header.Get("Content-Type") != "application/json" {
 			t.Errorf("%s %s: headers %v", c.method, c.path, h.header)
+		}
+		if want := map[bool]string{true: "17"}[c.extra != nil && c.method == "GET"]; h.header.Get("KyDrive-Seen-Generation-Floor") != want {
+			t.Errorf("%s %s: generation floor relayed as %q", c.method, c.path, h.header.Get("KyDrive-Seen-Generation-Floor"))
 		}
 		// Only what KyIdentity needs crosses: no cookie, origin or KyDrive device credential.
 		for name := range h.header {
-			if name != "Authorization" && name != "Content-Type" && name != "If-Match" && name != "Content-Length" && name != "User-Agent" && name != "Accept-Encoding" && !strings.HasPrefix(name, "Kyidentity-") {
+			if name != "Authorization" && name != "Content-Type" && name != "If-Match" && name != "Content-Length" && name != "User-Agent" && name != "Accept-Encoding" && name != "Kydrive-Seen-Generation-Floor" && !strings.HasPrefix(name, "Kyidentity-") {
 				t.Errorf("%s %s relayed header %s", c.method, c.path, name)
 			}
 		}
@@ -148,6 +153,9 @@ func TestSeenHeadsRelay(t *testing.T) {
 	native := linkSigned(t, x.srv, x.user, x.app)
 	pin := "/api/vault-seen-heads/pins/" + strings.Repeat("ab", 16)
 	dup := func(name string) func(*http.Request) { return func(r *http.Request) { r.Header.Add(name, "again") } }
+	floor := func(v string) func(*http.Request) {
+		return func(r *http.Request) { r.Header.Add("KyDrive-Seen-Generation-Floor", v) }
+	}
 	drop := func(name string) func(*http.Request) { return func(r *http.Request) { r.Header.Del(name) } }
 	for _, c := range []struct {
 		name, method, path string
@@ -166,6 +174,12 @@ func TestSeenHeadsRelay(t *testing.T) {
 		{"two nonces", "GET", "/api/vault-seen-heads?log=0&after=0", nil, dup("KyIdentity-Nonce"), 400},
 		{"If-Match on a read", "GET", "/api/vault-seen-heads?log=0&after=0", nil, nil, 400},
 		{"If-Match on a pin", "PUT", pin, entry, nil, 400},
+		{"floor on an append", "PUT", "/api/vault-seen-heads", entry, floor("1"), 400},
+		{"floor on a pin", "PUT", pin, entry, floor("1"), 400},
+		{"floor not a number", "GET", "/api/vault-seen-heads?log=0&after=0", nil, floor("-1"), 400},
+		{"floor with a leading zero", "GET", "/api/vault-seen-heads?log=0&after=0", nil, floor("01"), 400},
+		{"floor too long", "GET", "/api/vault-seen-heads?log=0&after=0", nil, floor(strings.Repeat("9", 19)), 400},
+		{"two floors", "GET", "/api/vault-seen-heads?log=0&after=0", nil, func(r *http.Request) { floor("1")(r); floor("2")(r) }, 400},
 		{"delete", "DELETE", "/api/vault-seen-heads", nil, nil, 404},
 		{"record-key rotation", "POST", "/api/vault-seen-heads/record-key", entry, nil, 404},
 		{"too large", "PUT", "/api/vault-seen-heads", bytes.Repeat([]byte("a"), 2<<20+64<<10+1), nil, 413},

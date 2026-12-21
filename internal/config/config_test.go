@@ -392,6 +392,33 @@ func TestRateLimitExemptNetworksAreValidatedAtStartup(t *testing.T) {
 	}
 }
 
+// The sign-on start budget defaults to an office behind one address and must be positive; only a
+// changed value enters the replica fingerprint, so existing records keep theirs.
+func TestSSOStartPerMinute(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	cfg, err := config.LoadFromEnv()
+	if err != nil || cfg.Security.SSOStartPerMinute != config.DefaultSSOStartPerMinute {
+		t.Fatalf("default: %v %v", cfg, err)
+	}
+	if _, ok := config.ReplicaFingerprint(cfg)["KY_RATE_LIMIT_SSO_START_PER_MINUTE"]; ok {
+		t.Fatal("the default entered the replica fingerprint")
+	}
+	t.Setenv("KY_RATE_LIMIT_SSO_START_PER_MINUTE", "500")
+	if cfg, err = config.LoadFromEnv(); err != nil || cfg.Security.SSOStartPerMinute != 500 {
+		t.Fatalf("set: %v %v", cfg, err)
+	}
+	if _, ok := config.ReplicaFingerprint(cfg)["KY_RATE_LIMIT_SSO_START_PER_MINUTE"]; !ok {
+		t.Fatal("a changed value is missing from the replica fingerprint")
+	}
+	for _, bad := range []string{"0", "-1", "many"} {
+		t.Setenv("KY_RATE_LIMIT_SSO_START_PER_MINUTE", bad)
+		if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KY_RATE_LIMIT_SSO_START_PER_MINUTE") {
+			t.Errorf("%q: err = %v", bad, err)
+		}
+	}
+}
+
 // Multi-tenant mode is refused until it is built; anything else but single is a typo.
 func TestTenancyMode(t *testing.T) {
 	config.SingleTenantOnly(t)

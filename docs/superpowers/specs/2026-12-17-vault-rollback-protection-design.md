@@ -569,7 +569,10 @@ every entry's evidence section (§4.2).
     owner's record reset (KyIdentity `docs/SEEN-HEADS.md`, "Reset") with KyDrive items K1 to
     K4 of KyIdentity #473's spec (§7.5, §11): starting a log above 0, routing the reset's
     `410`/`404` answers, and keeping the generation floor across it. Which evidence a reset log
-    carries, so reseeded vaults stay refused, needs a spec decision first.
+    carries, so reseeded vaults stay refused, needs a spec decision first. kydrive-server #319
+    implements K1 to K4 and K7, following #473 §7.5 step 6 literally for that evidence (each
+    device puts back its own as it opens each vault; the council is asked to confirm), and
+    `docs/VAULT-INTEGRATION.md` gives the operator procedure.
 - **Checking.** Every device, on every open, passes the record head's items for the vault to
   `CheckFeed` together with its own list (§4.4 step 1). This happens before it publishes a
   head (step 3) and before it shows one (step 4). A feed holding a listed head or record, at

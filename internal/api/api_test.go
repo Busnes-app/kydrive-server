@@ -111,11 +111,12 @@ func newDefaultTestConfig(t testing.TB, dir string, db config.DatabaseConfig) *c
 		},
 		Database: db,
 		Security: config.SecurityConfig{
-			SessionSecret: randomHex(t, 32),
-			EncryptionKey: key,
-			KeyInDataDir:  db.Driver == "sqlite",
-			IdentityKey:   ed25519.NewKeyFromSeed(seed),
-			SessionTTL:    7 * 24 * time.Hour,
+			SessionSecret:     randomHex(t, 32),
+			EncryptionKey:     key,
+			KeyInDataDir:      db.Driver == "sqlite",
+			IdentityKey:       ed25519.NewKeyFromSeed(seed),
+			SessionTTL:        7 * 24 * time.Hour,
+			SSOStartPerMinute: config.DefaultSSOStartPerMinute,
 		},
 		SSO: config.SSOConfig{
 			Enabled: true,
@@ -535,7 +536,7 @@ func TestFullLimiterStillThrottlesLogin(t *testing.T) {
 		api.AllowAttemptForTest(srv, "filler:"+strconv.Itoa(i), 3, 5*time.Minute)
 	}
 
-	const clientKey = "login:192.0.2.9"
+	clientKey := "login:" + api.LimiterAddrForTest(srv, "192.0.2.9")
 	retained := 0
 	// A live counter can legitimately be evicted at capacity. Require the unchanged
 	// 20-attempt limit within each retained window, not across lost counters. The bound
@@ -644,7 +645,7 @@ func TestLimiterFallsBackWhenTheChainIsAllTrusted(t *testing.T) {
 		t.Fatalf("attempt 21 answered %d, want 429", code)
 	}
 	for _, k := range api.AttemptKeysForTest(srv) {
-		if k == "device-token:192.0.2.7" {
+		if k == "device-token:"+api.LimiterAddrForTest(srv, "192.0.2.7") {
 			return
 		}
 	}

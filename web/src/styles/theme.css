@@ -334,6 +334,7 @@ a.drive-file-name:hover, .drive-file-name.btn-link:hover { color: var(--ink-stro
 .drive-empty p { color: var(--ink); font-size: .9rem; max-width: 44ch; }
 .drive-empty .button-row { justify-content: center; }
 
+.drive-saving { margin: 1rem 1.25rem 0; font-size: .88rem; color: var(--ink-strong); }
 .drive-uploads { margin: 1rem 1.25rem 0; padding: .85rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); display: grid; gap: .6rem; }
 .drive-uploads-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; font-size: .88rem; color: var(--ink-strong); }
 .drive-uploads ul { list-style: none; display: grid; gap: .5rem; }

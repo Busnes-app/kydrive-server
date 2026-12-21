@@ -2,6 +2,7 @@ import React from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { HostedSignIn } from './HostedSignIn';
+import { profile } from '../brand';
 
 afterEach(() => {
   cleanup();
@@ -35,4 +36,14 @@ it('does not re-enter SSO automatically on deliberate sign-out', () => {
   expect(begin).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
   expect(begin).toHaveBeenCalledExactlyOnceWith('/api/sso/kysignon/login?web=1&return=%2F&retry=1');
+});
+
+it('ends the signed-out page with the legal footer, with the notice in the hosted build', () => {
+  const { container } = render(<HostedSignIn signedOut begin={vi.fn()} />);
+  const footer = container.querySelector('main.ky-auth > .ky-legal-footer:last-child');
+  expect(footer).not.toBeNull();
+  const krotri = profile === 'krotri';
+  expect(footer?.querySelector('.ky-legal-line')?.textContent).toBe(krotri ? 'Krotri, built on Ky\u00a0Technologies.' : 'Built on Ky Technologies.');
+  expect([...footer!.querySelectorAll('a')].map(a => a.textContent)).toEqual(krotri ? ['EULA', 'Privacy Policy'] : []);
+  expect(screen.queryByRole('note')?.textContent ?? null).toBe(krotri ? "Code not verified: you're trusting Krotri's server for this page." : null);
 });

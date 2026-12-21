@@ -3,20 +3,18 @@ import { Key, LogIn } from 'lucide-react';
 import { Alert } from '../components/Alert';
 import { CaptchaWidget } from '../components/CaptchaWidget';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
-import { brandLine } from '../brand';
+import { LegalFooter } from '../components/LegalFooter';
 
 interface LoginProps {
   onSuccess: (user: unknown) => void;
   appName: string;
-  /** The install is operated by busnes.app LLC (KY_OPERATED_BY_BUSNES). */
-  operated?: boolean;
   sso?: boolean;
   domainRouting?: boolean;
 }
 
 type Step = { kind: 'email' } | { kind: 'sso'; email: string } | { kind: 'password' };
 
-export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = false, sso, domainRouting }) => {
+export const Login: React.FC<LoginProps> = ({ onSuccess, appName, sso, domainRouting }) => {
   const [step, setStep] = useState<Step>({ kind: 'email' });
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState<string>('');
@@ -149,8 +147,8 @@ export const Login: React.FC<LoginProps> = ({ onSuccess, appName, operated = fal
             </form>
           )}
         </div>
-        <p className="ky-auth-legal">{brandLine(operated)}</p>
       </div>
+      <LegalFooter />
     </main>
   );
 };

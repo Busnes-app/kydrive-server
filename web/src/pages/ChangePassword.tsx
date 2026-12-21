@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { secureFetch } from '../api';
 import { Alert } from '../components/Alert';
+import { LegalFooter } from '../components/LegalFooter';
 
 interface ChangePasswordProps {
   onComplete: () => void;
@@ -60,6 +61,7 @@ export function ChangePassword({ onComplete, onLogout }: ChangePasswordProps) {
           <button type="button" className="btn-ghost" disabled={busy} onClick={onLogout}>Sign out</button>
         </form>
       </div>
+      <LegalFooter />
     </main>
   );
 }

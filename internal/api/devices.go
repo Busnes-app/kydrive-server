@@ -89,7 +89,7 @@ func (s *Server) handlePhoneCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
-	if !s.allowAttempt("device-token:"+s.requestIP(r), 20, time.Minute) {
+	if !s.allowAttempt("device-token:"+s.limiterAddr(r), 20, time.Minute) {
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts")
 		return
 	}

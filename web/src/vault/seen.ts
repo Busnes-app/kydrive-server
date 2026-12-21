@@ -1,5 +1,5 @@
 import { record } from '../pages/drive/client';
-import { toBase64 } from './bridge';
+import { fromBase64, toBase64 } from './bridge';
 import type { Bridge } from './bridge';
 
 // The account's seen-heads record at KyIdentity (KyIdentity docs/SEEN-HEADS.md; rollback spec
@@ -19,16 +19,32 @@ type Head = { log: string; sequence: number; hash: string };
 export type SeenPin = { log: number; head: Head };
 type Link = { sequence: number; previous: string; record: string };
 type Entry = { link: Link; sealed: string; receipt_signature?: string };
-// At is KyIdentity's head: the newest entry's log index, log ID, sequence and hash.
-type At = { log_index: number; log: string; sequence: number; hash: string };
-type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: At | null; record_key: { fingerprint: string; generation: number }; reserve?: unknown };
+type ServedHead = { log_index: number; log: string; sequence: number; hash: string };
+type RecordKey = { fingerprint: string; generation: number; new_log_required: boolean };
+type Page = { log_index: number; log: string; entries: Entry[]; more: boolean; head: ServedHead | null; record_key: RecordKey; reserve?: unknown };
+// Gone is KyIdentity's 410 seen_heads_gap or 404 log_not_found (KyIdentity #473 S1): the account's
+// head and record key, and no entries. Without them (a KyIdentity before S1) it is a gap no device
+// can route: the answer has no reserve, so the device opens nothing. An account with no record
+// answers 200 with a null head, not 404.
+type Gone = { gone: true; head: ServedHead | null; record_key: RecordKey | null };
 type Receipt = { log: string; link: Link; signature: string };
 type SeenLinkJSON = { link: Link; sealed: string };
 type Reserve = 'evidence' | 'hold';
-// Write is vaultclient.SeenWrite: anchor is sequence 1 of a log the write starts (KyIdentity starts
-// a log only there). reserve is KyIdentity's cancellation reserve tier the append claims
-// (vaulttest.ReserveEvidence or ReserveHold), absent for an ordinary append.
-type Write = { log: number; link: SeenLinkJSON; anchor?: SeenLinkJSON; reserve?: Reserve };
+// SeenToken is the hex SHA-256 of the access token KyDrive's relay attaches and the account's
+// KyIdentity subject (GET /api/vault-seen-heads/token). It is not record state: VaultSession keeps
+// one for every SeenRecord of the page, so each check does not ask again. A 401 reads it again
+// and sign_in_again forgets it.
+export type SeenToken = { tokenSHA256: string; sub: string };
+// Write is vaultclient.SeenWrite with the generation this open signs with: anchor is sequence 1 of
+// a log the write starts (KyIdentity starts a log only there). reserve is KyIdentity's
+// cancellation reserve tier the append claims (vaulttest.ReserveEvidence or ReserveHold), absent
+// for an ordinary append.
+type Write = { log: number; link: SeenLinkJSON; anchor?: SeenLinkJSON; generation: number; reserve?: Reserve };
+
+// What a reset that could not be signed says (resetOp).
+export const RESET_UNREADABLE = 'Your device record could not be read just now, so nothing was signed. Try again in a moment.';
+export const RESET_NOTHING = 'Your device record is empty, so there is nothing to reset.';
+export const RESET_OTHER_KEY = 'Your device record is held by an encryption key this browser does not have, so it cannot reset it. Tell your administrator.';
 
 const API = '/api/v1/drive/seen-heads';
 const RELAY = '/api/vault-seen-heads';
@@ -36,9 +52,13 @@ const EMPTY = '0'.repeat(64);
 // MAX_LOGS bounds the logs one read walks: a log rolls over at 512 entries.
 const MAX_LOGS = 4096;
 const unavailable = JSON.stringify({ available: false });
-const isAt = (v: unknown): v is At => record(v) && typeof v.log_index === 'number' && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string';
+// FLOOR is the header carrying this device's generation floor on every read (KyIdentity #473
+// §7.2, K3): detection only, KyIdentity alerts its operator when the floor is above what it serves.
+const FLOOR = 'KyDrive-Seen-Generation-Floor';
+const isHead = (v: unknown): v is ServedHead => record(v) && typeof v.log_index === 'number' && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string';
+const isKey = (v: unknown): v is RecordKey => record(v) && typeof v.fingerprint === 'string' && typeof v.generation === 'number';
 const isPage = (v: unknown): v is Page => record(v) && typeof v.log_index === 'number' && Array.isArray(v.entries) && typeof v.more === 'boolean' &&
-  (v.head === null || isAt(v.head)) && record(v.record_key) && typeof v.record_key.generation === 'number';
+  (v.head === null || isHead(v.head)) && isKey(v.record_key);
 // hasReserve: the page names both cancellation reserve tiers (KyIdentity's reserve field). A
 // KyIdentity without them would refuse the claim that records a cancellation in a full record,
 // so the device opens no vault against it (vaulttest.ReserveMissing).
@@ -48,21 +68,29 @@ export class SeenRecord {
   private generation = 0;
   private pinned = false;
   // at is the head this device last read or appended (null: none, or an empty record).
-  private at: At | null = null;
+  private at: ServedHead | null = null;
+  // floor is the generation floor of the current read, sent again by a re-read in put.
+  private floor = 0;
   private receipts: Receipt[] = [];
-  private tokenSHA256 = '';
-  private sub = '';
   // signInAgain: KyDrive answered sign_in_again (403). KyIdentity ended this sign-in's refresh
   // family, so the record stays unreadable until the user signs in again; nothing here retries it.
   signInAgain = false;
   // reserve: every page of the current read named both reserve tiers.
   private reserve = false;
+  // read: the current read got at least one page (a 410 or 404 is none).
+  private read = false;
   // full is the scope of KyIdentity's last 409 seen_heads_full ('account', 'org' or 'instance';
   // 'account' when it names none), or '' when no append was refused for space.
   full = '';
 
   // witness is null without a seen-heads witness: the record is then read live on every open.
-  constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null) {}
+  constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null,
+    private readonly token: SeenToken = { tokenSHA256: '', sub: '' }) {}
+
+  private get tokenSHA256() { return this.token.tokenSHA256; }
+  private set tokenSHA256(v: string) { this.token.tokenSHA256 = v; }
+  private get sub() { return this.token.sub; }
+  private set sub(v: string) { this.token.sub = v; }
 
   // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
   // account's KyIdentity subject; false when this sign-in has none.
@@ -79,7 +107,7 @@ export class SeenRecord {
 
   // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
   // refresh) since this page hashed it, so it hashes the token again and retries once.
-  private async send(method: string, path: string, body?: unknown, ifMatch?: string): Promise<Response | null> {
+  private async send(method: string, path: string, body?: unknown, ifMatch?: string, extra: Record<string, string> = {}): Promise<Response | null> {
     if (this.signInAgain) return null;
     const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -87,7 +115,7 @@ export class SeenRecord {
       const headers = this.b.call<Record<string, string>>('seenSign', { Origin: this.origin, Method: method, Path: path, IfMatch: ifMatch ?? '',
         TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
       let r: Response;
-      try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
+      try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...extra, ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
       if (await this.ended(r)) return null;
       if (r.status !== 401) return r;
     }
@@ -112,57 +140,81 @@ export class SeenRecord {
     return this.signInAgain;
   }
 
-  // page reads one page; 'gap' is a compacted or missing log, null no answer.
-  private async page(log: number, after: number): Promise<Page | 'gap' | null> {
-    const r = await this.send('GET', `${API}?log=${log}&after=${after}`);
-    if (r && (r.status === 404 || r.status === 410)) return 'gap';
+  // page reads one page with the device's generation floor; a 410 or 404 is Gone, with the head
+  // and key S1's body carries, and null is no answer.
+  private async page(log: number, after: number, floor: number): Promise<Page | Gone | null> {
+    const r = await this.send('GET', `${API}?log=${log}&after=${after}`, undefined, undefined, { [FLOOR]: String(floor) });
+    if (r && (r.status === 404 || r.status === 410)) {
+      const v: unknown = await r.json().catch(() => null);
+      const head = record(v) && isHead(v.head) ? v.head : null, key = record(v) && isKey(v.record_key) ? v.record_key : null;
+      if (head && key) this.learn(head, key);
+      return { gone: true, head, record_key: head && key };
+    }
     if (!r?.ok) return null;
     const v: unknown = await r.json().catch(() => null);
     if (!isPage(v)) return null;
-    this.generation = v.record_key.generation;
-    this.pinned = v.record_key.fingerprint !== '';
-    this.at = v.head;
+    this.learn(v.head, v.record_key);
     this.reserve &&= hasReserve(v);
+    this.read = true;
     return v;
   }
 
+  // learn keeps what the next request names: the served head (If-Match), whether a record key is
+  // pinned, and the served generation a pin report signs with.
+  private learn(head: ServedHead | null, key: RecordKey) {
+    this.pinned = key.fingerprint !== '';
+    this.generation = key.generation;
+    this.at = head;
+  }
+
   // heads is the device's read (vaulttest.Transport.SeenHeads): every entry from the pin's entry
-  // in its log, or from the start of the newest log, through the head. Sequence 1 of every log is
-  // its anchor, not an entry: its receipt reaches the witness (whose log starts there), but the
-  // device does not verify it as a link. A pinned device served a gap gets no logs, which it
-  // refuses.
+  // in its log, or from the start of the head's log, through the head, with the served head and
+  // record key. Sequence 1 of every log is its anchor, not an entry: a read from a log's start
+  // asks from sequence 0 so the anchor's receipt reaches the witness (checkpoint), whose log
+  // starts there, but the anchor is not among the links the device verifies.
+  // Gone is the pin's log, or the head's, answering 410 or 404 (S1); the device routes it
+  // (KyIdentity #473 §7.5 step 3).
   async heads(arg: string): Promise<string> {
     if (this.signInAgain) return unavailable;
-    const pin = JSON.parse(arg) as SeenPin | null;
-    let index = pin ? pin.log : 0, after = pin ? pin.head.sequence - 1 : 0;
+    const { pin, floor } = JSON.parse(arg) as { pin: SeenPin | null; floor: number };
+    this.floor = floor;
+    let index = pin ? pin.log : 0, after = pin && pin.head.sequence > 2 ? pin.head.sequence - 1 : 0;
+    // reserve is true only when a page was read and every page read named both tiers.
     this.reserve = true;
-    let read = false;
-    const done = (logs: unknown[]) => JSON.stringify({ available: true, logs, reserve: read && this.reserve });
-    let first = await this.page(index, after);
-    // Without a pin the newest log is found from the head any page names; compacted logs are skipped.
-    while (!pin && first === 'gap' && index < MAX_LOGS) first = await this.page(++index, 0);
+    this.read = false;
+    const answer = (v: Record<string, unknown>) => JSON.stringify({ available: true, ...v, reserve: this.read && this.reserve });
+    let first = await this.page(index, after, floor);
+    // Without a pin the read starts at the head's log, which any answer names.
+    const named = first?.head;
+    if (!pin && named && named.log_index !== index) { index = named.log_index; first = await this.page(index, 0, floor); }
     if (first === null) return unavailable;
-    if (first !== 'gap') read = true;
-    if (first === 'gap' || first.head === null) return done([]);
-    if (!pin && first.head.log_index !== index) { index = first.head.log_index; after = 0; first = await this.page(index, 0); }
-    const logs: { log: number; links: { link: Link; sealed: string }[] }[] = [];
+    if ('gone' in first) {
+      // No head: a KyIdentity before S1. No page was read, so the answer reports no reserve and
+      // the device refuses (errReserveMissing); KyIdentity answers an empty record with 200.
+      if (!first.head || !first.record_key) return answer({ logs: [] });
+      return answer({ logs: [], gone: true, head: first.head, record_key: first.record_key });
+    }
+    const key = first.record_key;
+    if (first.head === null) return answer({ logs: [], record_key: key });
+    let head: ServedHead = first.head;
+    const logs: { log: number; links: SeenLinkJSON[] }[] = [];
     this.receipts = [];
-    for (let page: Page | 'gap' | null = first; ;) {
+    for (let page: Page | Gone | null = first; ;) {
       if (page === null) return unavailable;
-      if (page === 'gap') return done([]);
+      // A later page gone mid-read: the device refuses it as a page that does not reach the head.
+      if ('gone' in page) return answer({ logs: [], gone: true, head: page.head ?? head, record_key: page.record_key ?? key });
+      if (page.head) head = page.head;
       if (!logs.length || logs[logs.length - 1].log !== index) logs.push({ log: index, links: [] });
       for (const e of page.entries) {
-        if (e.link.sequence > 1) logs[logs.length - 1].links.push({ link: e.link, sealed: e.sealed });
         if (e.receipt_signature) this.receipts.push({ log: page.log, link: e.link, signature: e.receipt_signature });
         after = e.link.sequence;
+        if (e.link.sequence > 1) logs[logs.length - 1].links.push({ link: e.link, sealed: e.sealed });
       }
-      const head = page.head;
-      if (page.more) page = await this.page(index, after);
-      else if (head && head.log_index > index && logs.length < MAX_LOGS) { index++; after = 0; page = await this.page(index, 0); }
+      if (page.more) page = await this.page(index, after, floor);
+      else if (page.head && page.head.log_index > index && logs.length < MAX_LOGS) { index++; after = 0; page = await this.page(index, 0, floor); }
       else break;
     }
-    // A log holding its anchor alone (a start that stopped there) has no entries.
-    return done(logs.filter(l => l.links.length));
+    return answer({ logs, head, record_key: key });
   }
 
   // checkpoint forwards the receipts of log the witness lacks (another device's, or one whose
@@ -186,11 +238,13 @@ export class SeenRecord {
   }
 
   // put appends one entry with If-Match on the head this device read, signed with the record key
-  // (offered as record_key while KyIdentity has none pinned), and forwards its receipt. A write
-  // that starts a log appends its anchor first, unless the head is already exactly that anchor
-  // (an earlier start stopped after it): the write's log, sequence 1, and the anchor's hash as
-  // both log ID and hash. An anchor append refused with 412 re-reads the log once: at exactly the
-  // anchor the entry follows, otherwise the 412 stands and the device reconciles. An append
+  // at the generation this open was served (offered as record_key while KyIdentity has none
+  // pinned), and forwards its receipt. A write that starts a log appends its anchor first, unless
+  // the head is already exactly that anchor (an earlier start stopped after it): the write's log,
+  // sequence 1, and the anchor's hash as both log ID and hash. An anchor append refused with 412
+  // re-reads the log once: at exactly the anchor the entry follows, otherwise the 412 stands and
+  // the device reconciles. 403 is KyIdentity refusing the record key's signature, here a
+  // generation it no longer serves. An append
   // claiming the cancellation reserve sends its tier as reserve, and the record key signs it as
   // the fifth field; the anchor of a log it starts claims the same tier. A KyIdentity without the
   // reserve refuses the field (400): no answer.
@@ -202,24 +256,28 @@ export class SeenRecord {
     const id = w.link.link.previous;
     const anchored = () => this.at?.log_index === w.log && this.at.sequence === 1 && this.at.log === id && this.at.hash === id;
     if (w.anchor && !anchored()) {
-      let a = await this.append(w.log, w.anchor, reserve);
+      let a = await this.append(w.log, w.anchor, w.generation, reserve);
       if (a === 'precondition_failed') {
-        const p = await this.page(w.log, 0);
+        const p = await this.page(w.log, 0, this.floor);
         if (p === null) return JSON.stringify({ answer: '' });
         if (anchored()) a = 'ok';
       }
       if (a !== 'ok') return JSON.stringify({ answer: a });
     }
-    return JSON.stringify({ answer: await this.append(w.log, w.link, reserve) });
+    return JSON.stringify({ answer: await this.append(w.log, w.link, w.generation, reserve) });
   }
 
-  private async append(log: number, link: SeenLinkJSON, reserve: Reserve | undefined): Promise<string> {
+  private async append(log: number, link: SeenLinkJSON, generation: number, reserve: Reserve | undefined): Promise<string> {
     const l = link.link;
-    const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: this.generation,
+    const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'append', Origin: this.origin, Sub: this.sub, Generation: generation,
       Fields: [String(log), String(l.sequence), l.previous || '-', l.record, ...(reserve ? [reserve] : [])] });
     const r = await this.send('PUT', API, { log_index: log, link: l, sealed: link.sealed, signature: op.signature, ...(!this.pinned && { record_key: op.record_key }),
       ...(reserve && { reserve }) }, this.at?.hash ?? EMPTY);
     if (r?.status === 412) return 'precondition_failed';
+    if (r?.status === 403) {
+      const v: unknown = await r.json().catch(() => null);
+      return record(v) && v.error === 'record_key_refused' ? 'refused' : '';
+    }
     // 409 seen_heads_full: the account's retained bytes (and a claim's tier) are used up, so
     // nothing was appended and retrying will not help until space is freed. KyIdentity's live-pin
     // and device-row limits never refuse an append. The device holds the vault (cmd/vault-browser
@@ -232,11 +290,31 @@ export class SeenRecord {
       }
     }
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
-    if (!record(v) || !record(v.receipt) || !isAt(v.head)) return '';
+    if (!record(v) || !record(v.receipt) || !isHead(v.head)) return '';
     this.at = v.head;
     this.pinned = true;
     await this.witness?.('POST', v.receipt.log as string, [v.receipt]).catch(() => null);
     return 'ok';
+  }
+
+  // resetOp signs the record reset that keeps this device's key (KyIdentity docs/SEEN-HEADS.md,
+  // "Reset"; the account-cap recovery in docs/VAULT-INTEGRATION.md) after a live read: "reset" at
+  // the served generation plus one over the key's own fingerprint (the WebAssembly names it, so
+  // no other key's reset can be signed here). It refuses a record it cannot read, one with no key
+  // pinned (nothing to reset), one pinned to another key (not this page's reset to sign) and a
+  // served generation below this device's floor (§7.5 step 2). KyIdentity's reset page submits
+  // the result only under the owner's own KyIdentity session and step-up.
+  async resetOp(floor: number): Promise<{ new_key: string; signature: string }> {
+    if (!this.sub && !await this.identify()) throw new Error(RESET_UNREADABLE);
+    const p = await this.page(0, 0, floor);
+    const key = p?.record_key ?? null;
+    if (!key) throw new Error(RESET_UNREADABLE);
+    if (key.fingerprint === '') throw new Error(RESET_NOTHING);
+    if (key.generation < floor) throw new Error(RESET_UNREADABLE);
+    const op = this.b.call<{ signature: string; record_key: string }>('seenOp', { Op: 'reset', Origin: this.origin, Sub: this.sub, Generation: key.generation + 1, Fields: [] });
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', fromBase64(op.record_key)));
+    if ([...digest].map(b => b.toString(16).padStart(2, '0')).join('') !== key.fingerprint) throw new Error(RESET_OTHER_KEY);
+    return { new_key: op.record_key, signature: op.signature };
   }
 
   // reportPin tells KyIdentity this device's saved record pin (after it is stored locally), so

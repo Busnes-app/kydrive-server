@@ -104,6 +104,9 @@ const (
 	ActionRestore = "restore"
 	// ActionIntentID makes a new intent ID at Step.NowMS.
 	ActionIntentID = "intent_id"
+	// ActionRecheck is the user's re-check after a refusal (KyIdentity #473 §7.5): the device
+	// drops its record pin only, keeping its floors, cancelled lists and generation floor.
+	ActionRecheck = "recheck"
 )
 
 // PUT outcomes KyIdentity's fake plays, in order, one per PUT; "ok" once the list runs out.
@@ -113,14 +116,15 @@ const (
 	PutConflict = "conflict"
 	// PutLost: the entry is appended but the response is lost.
 	PutLost = "lost"
-	// PutAnchorOnly: a write that starts a log appends its anchor (sequence 1), which the witness
-	// takes, and then gets no answer: the entry is not appended.
-	PutAnchorOnly = "anchor_only"
 	// PutDown: KyIdentity does not answer and appends nothing.
 	PutDown = "down"
 	// PutQuotaFull: KyIdentity answers 409 seen_heads_full and appends nothing, whatever
 	// SeenServed.Quota holds.
 	PutQuotaFull = "full"
+	// PutAnchorOnly: of a write that starts a log, KyIdentity appends the anchor (sequence 1),
+	// which the witness takes, and then does not answer, appending nothing more: the log holds its
+	// anchor alone.
+	PutAnchorOnly = "anchor_only"
 )
 
 // Secrets is an account identity's private material (vaultclient.Identity.Secrets), test keys
@@ -178,6 +182,9 @@ type State struct {
 	// FeedPin is the newest head this device recorded and showed (§4.4 step 4).
 	FeedPin *vault.Head          `json:"feed_pin,omitempty"`
 	SeenPin *vaultclient.SeenPin `json:"seen_pin,omitempty"`
+	// SeenGeneration is the generation floor G (KyIdentity #473 §7.5): the highest record-key
+	// generation a verified read served. A re-check keeps it.
+	SeenGeneration int64 `json:"seen_generation,omitempty"`
 	// Cancelled is the stored cancelled list (vaultclient.Cancelled.Encode), and
 	// CancelledRecorded the count stored with the pins (Cancelled.Recorded).
 	Cancelled         *string `json:"cancelled,omitempty"`
@@ -217,8 +224,16 @@ type SeenServed struct {
 	NoReserve bool `json:"no_reserve,omitempty"`
 	// FromPrevious: KyIdentity and the witness hold what they held after the scenario's last
 	// step that served a record, the other device's appends included; Logs, LogIDs and Witness
-	// are empty. The other fields apply as written.
+	// are empty. The other fields apply as written, but Compacted and NewLogRequired carry over.
 	FromPrevious bool `json:"from_previous,omitempty"`
+	// Compacted are logs KyIdentity keeps a row for but no entries, each by its index and last
+	// entry, oldest first and before Logs: after a reset or a discard every log is compacted
+	// (KyIdentity #473 §7.3). Reading one answers 410 with the head and the key (S1).
+	Compacted []vaultclient.SeenPin `json:"compacted,omitempty"`
+	// Fingerprint, Generation and NewLogRequired are KyIdentity's record_key.
+	Fingerprint    string `json:"fingerprint,omitempty"`
+	Generation     int64  `json:"generation,omitempty"`
+	NewLogRequired bool   `json:"new_log_required,omitempty"`
 }
 
 // SeenQuota is KyIdentity's retained-bytes quota for the account (KyIdentity docs/SEEN-HEADS.md,
@@ -343,7 +358,7 @@ type Fixtures struct {
 }
 
 // FixturesVersion is the export format's version.
-const FixturesVersion = 3
+const FixturesVersion = 4
 
 func encodeKey(raw []byte) string { return base64.StdEncoding.EncodeToString(raw) }
 

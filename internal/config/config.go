@@ -143,6 +143,9 @@ func (d DatabaseConfig) SQLitePath() string {
 	return path
 }
 
+// DefaultSSOStartPerMinute lets 200 people behind one address each start sign-on within a minute.
+const DefaultSSOStartPerMinute = 300
+
 // SecurityConfig holds encryption keys, cookie secrets, and session settings.
 type SecurityConfig struct {
 	SessionSecret string `json:"session_secret"`
@@ -156,6 +159,10 @@ type SecurityConfig struct {
 	// RateLimitExemptNetworks is KY_RATE_LIMIT_EXEMPT_NETWORKS in netallow's canonical form:
 	// office networks whose requests skip per-IP limits. The admin setting adds to it.
 	RateLimitExemptNetworks string `json:"-"`
+	// SSOStartPerMinute is KY_RATE_LIMIT_SSO_START_PER_MINUTE: the per-address budget for starting
+	// sign-on (the hosted keyring start and the email routing step). Those only redirect to
+	// KyIdentity, which checks credentials, so it is sized for an office behind one NAT address.
+	SSOStartPerMinute int `json:"-"`
 	// KeyInDataDir is set while <DataDir>/encryption.key exists, whether or not the key was
 	// read from it, or while <DataDir>/drill holds residue of an interrupted recovery drill
 	// (its opened capsule carries the key): a copy of the data directory then decrypts itself.
@@ -428,6 +435,10 @@ func load(existing bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("KY_RATE_LIMIT_EXEMPT_NETWORKS: %w", err)
 	}
+	ssoStartPerMinute, err := getEnvInt("KY_RATE_LIMIT_SSO_START_PER_MINUTE", DefaultSSOStartPerMinute)
+	if err != nil || ssoStartPerMinute < 1 {
+		return nil, fmt.Errorf("KY_RATE_LIMIT_SSO_START_PER_MINUTE: must be a positive integer")
+	}
 
 	readTimeout, err := getEnvDuration("KY_READ_TIMEOUT", 5*time.Minute)
 	if err != nil || readTimeout < 15*time.Second || readTimeout > 15*time.Minute {
@@ -520,6 +531,7 @@ func load(existing bool) (*Config, error) {
 			SessionTTL:              sessionTTL,
 			TrustedProxies:          trustedProxies,
 			RateLimitExemptNetworks: exemptNetworks.String(),
+			SSOStartPerMinute:       ssoStartPerMinute,
 		},
 		SSO: SSOConfig{
 			Enabled:            envBool("KY_SSO_ENABLED", true),
