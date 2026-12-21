@@ -3,6 +3,7 @@ import { change, record } from './drive/client';
 import { Alert } from '../components/Alert';
 import { useStepUp } from '../components/StepUp';
 import { names } from '../brand';
+import { LegalFooter } from '../components/LegalFooter';
 
 // The desktop app opens /link?redirect=&challenge=&state=&name=&platform=. The request moves to
 // session storage at once, so it survives a KyIdentity sign-in, and waits for an explicit
@@ -83,5 +84,6 @@ export function LinkDevice({ onClose }: { onClose: () => void }) {
       </>}
       {stepUpNode}
     </section>
+    <LegalFooter />
   </main>;
 }

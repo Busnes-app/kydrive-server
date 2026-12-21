@@ -14,7 +14,10 @@ test('brand: sign-in names, brand line and default theme', async ({ page }, test
   await page.goto('/');
   await expect(page).toHaveTitle(want.name);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(want.name);
-  expect(plain(await page.locator('.ky-auth-legal').textContent())).toBe(want.line);
+  const signIn = page.locator('.ky-auth > .ky-legal-footer:last-child');
+  expect(plain(await signIn.locator('.ky-legal-line').textContent())).toBe(want.line);
+  await expect(signIn.getByRole('link')).toHaveCount(krotri ? 2 : 0);
+  await expect(signIn.getByRole('note')).toHaveCount(krotri ? 1 : 0);
   const scheme = testInfo.project.use.colorScheme;
   await expect(page.locator('html')).toHaveAttribute('data-theme', `${want.theme}-${scheme}`);
   expect((await (await page.request.get('/manifest.json')).json()).name).toBe(want.name);
@@ -30,6 +33,7 @@ test('brand: the signed-in shell ends its main column with the legal footer', as
   await expect(footer.locator('.ky-legal-line')).toBeVisible();
   expect(plain(await footer.locator('.ky-legal-line').textContent())).toBe(want.line);
   await expect(footer.getByRole('link')).toHaveCount(krotri ? 2 : 0);
+  await expect(footer.getByRole('note')).toHaveCount(krotri ? 1 : 0);
   // Never under the sidebar: beside it on desktop, below it on phones.
   const [side, foot] = await Promise.all([page.locator('.ky-sidebar').boundingBox(), footer.boundingBox()]);
   if (page.viewportSize().width > 720) expect(foot.x).toBeGreaterThanOrEqual(side.x + side.width - 1);
