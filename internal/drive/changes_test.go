@@ -609,6 +609,154 @@ func TestChangeRowsCommitInSeqOrder(t *testing.T) {
 	}
 }
 
+// On PostgreSQL, Changes and Snapshot run in REPEATABLE READ READ ONLY (readTransaction).
+// With two overlapping writers on the same workspace, drive_changes_in_order serializes
+// seq assignment through commit, so a reader polling between their commits advances only
+// to the first commit's seq and receives the second commit on the next poll without skipping.
+func TestReadTransactionCursorNeverSkipsOverlappingWriters(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL REPEATABLE READ READ ONLY cursor test")
+	}
+	e := newChangeEnv(t)
+	f1, err := e.d.Publish(e.ctx, "worker", drive.File{Workspace: e.w, Name: "overlap-1.txt"}, blob(t, e.blobs, "one"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := e.d.Publish(e.ctx, "worker", drive.File{Workspace: e.w, Name: "overlap-2.txt"}, blob(t, e.blobs, "two"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cursor, more, err := e.d.Changes(e.ctx, "worker", e.w, 0, 100)
+	if err != nil || more || cursor == 0 {
+		t.Fatalf("baseline Changes: cursor=%d more=%v err=%v", cursor, more, err)
+	}
+
+	db := drive.DB(e.d)
+	trashSQL := `UPDATE drive_files SET trashed=true WHERE id=? AND workspace=?`
+	insertSQL := `INSERT INTO drive_changes(workspace,kind,item,created,org_id) SELECT id,'file',?,0,org_id FROM drive_workspaces WHERE id=? RETURNING seq`
+
+	// Writer A modifies f1 and takes seqA under workspace e.w's advisory lock,
+	// then holds its transaction open while Writer B overlaps on the same workspace.
+	txA, err := db.BeginTx(e.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txA.Rollback()
+	if _, err := txA.ExecContext(e.ctx, trashSQL, f1.ID, e.w); err != nil {
+		t.Fatal(err)
+	}
+	var seqA int64
+	if err := txA.QueryRowContext(e.ctx, insertSQL, f1.ID, e.w).Scan(&seqA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writer B modifies f2 and attempts its drive_changes insert; drive_changes_in_order
+	// must block B until A commits, then B holds its transaction open at allowBCommit so
+	// the reader can poll strictly between A's commit and B's commit.
+	seqBCh := make(chan int64, 1)
+	allowBCommit := make(chan struct{})
+	bDone := make(chan error, 1)
+	go func() {
+		txB, err := db.BeginTx(e.ctx, nil)
+		if err != nil {
+			bDone <- err
+			return
+		}
+		defer txB.Rollback()
+		if _, err := txB.ExecContext(e.ctx, trashSQL, f2.ID, e.w); err != nil {
+			bDone <- err
+			return
+		}
+		var seqB int64
+		if err := txB.QueryRowContext(e.ctx, insertSQL, f2.ID, e.w).Scan(&seqB); err != nil {
+			bDone <- err
+			return
+		}
+		seqBCh <- seqB
+		<-allowBCommit
+		bDone <- txB.Commit()
+	}()
+	bWaited := false
+	defer func() {
+		select {
+		case <-allowBCommit:
+		default:
+			close(allowBCommit)
+		}
+		if !bWaited {
+			<-bDone
+		}
+	}()
+
+	// Wait until Writer B is blocked on workspace e.w's advisory lock.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		waiting, err := drive.QueryInt(e.ctx, e.d, `SELECT COUNT(*) FROM pg_locks, (SELECT hashtextextended('kydrive changes '||?,0) AS k) q WHERE locktype='advisory' AND NOT granted AND objsubid=1 AND classid::bigint=((q.k>>32)&4294967295) AND objid::bigint=(q.k&4294967295)`, e.w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("writer B did not block on workspace advisory lock while writer A was uncommitted")
+		}
+	}
+
+	// Poll 1 (neither A nor B committed): Changes and Snapshot stay at baseline cursor.
+	cs1, next1, more1, err := e.d.Changes(e.ctx, "worker", e.w, cursor, 100)
+	if err != nil || len(cs1) != 0 || next1 != cursor || more1 {
+		t.Fatalf("poll before A commit: cs=%+v next=%d more=%v err=%v (want empty at %d)", cs1, next1, more1, err, cursor)
+	}
+	_, snapFiles1, snapHead1, _, err := e.d.Snapshot(e.ctx, "worker", e.w, "", 100)
+	if err != nil || snapHead1 != cursor || len(snapFiles1) != 2 {
+		t.Fatalf("snapshot before A commit: head=%d files=%d err=%v (want head=%d files=2)", snapHead1, len(snapFiles1), err, cursor)
+	}
+
+	// Commit A. Writer B unblocks, takes seqB > seqA, and pauses before committing.
+	if err := txA.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var seqB int64
+	select {
+	case seqB = <-seqBCh:
+	case err := <-bDone:
+		bWaited = true
+		t.Fatalf("writer B exited before taking seqB: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for writer B to acquire seqB after A committed")
+	}
+	if seqB <= seqA {
+		t.Fatalf("seqB=%d <= seqA=%d: writer B must take a strictly higher seq after A commits", seqB, seqA)
+	}
+
+	// Poll 2 (strictly between A's commit and B's commit): reader sees A (seqA) only,
+	// advances cursor to seqA, and Snapshot reports head=seqA with f2 still live.
+	cs2, next2, more2, err := e.d.Changes(e.ctx, "worker", e.w, next1, 100)
+	if err != nil || more2 || next2 != seqA || len(cs2) != 1 || cs2[0].ID != f1.ID || !cs2[0].Removed {
+		t.Fatalf("poll between commits: cs=%+v next=%d more=%v err=%v (want only removed %s at seq %d)", cs2, next2, more2, err, f1.ID, seqA)
+	}
+	_, snapFiles2, snapHead2, _, err := e.d.Snapshot(e.ctx, "worker", e.w, "", 100)
+	if err != nil || snapHead2 != seqA || len(snapFiles2) != 1 || snapFiles2[0].ID != f2.ID {
+		t.Fatalf("snapshot between commits: head=%d files=%+v err=%v (want head=%d with only %s live)", snapHead2, snapFiles2, err, seqA, f2.ID)
+	}
+
+	// Commit B, then poll from both the Changes cursor and the Snapshot head.
+	close(allowBCommit)
+	bWaited = true
+	if err := <-bDone; err != nil {
+		t.Fatalf("writer B commit: %v", err)
+	}
+	cs3, next3, more3, err := e.d.Changes(e.ctx, "worker", e.w, next2, 100)
+	if err != nil || more3 || next3 != seqB || len(cs3) != 1 || cs3[0].ID != f2.ID || !cs3[0].Removed {
+		t.Fatalf("poll after B commit: cs=%+v next=%d more=%v err=%v (want only removed %s at seq %d)", cs3, next3, more3, err, f2.ID, seqB)
+	}
+	csSnap, nextSnap, moreSnap, err := e.d.Changes(e.ctx, "worker", e.w, snapHead2, 100)
+	if err != nil || moreSnap || nextSnap != seqB || len(csSnap) != 1 || csSnap[0].ID != f2.ID || !csSnap[0].Removed {
+		t.Fatalf("changes after mid-commit snapshot: cs=%+v next=%d more=%v err=%v (want only removed %s at seq %d)", csSnap, nextSnap, moreSnap, err, f2.ID, seqB)
+	}
+}
+
 // Store transactions on PostgreSQL are serializable, the guarantee SQLite's one writer gives.
 func TestTransactionsAreSerializable(t *testing.T) {
 	t.Parallel()

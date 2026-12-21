@@ -323,6 +323,16 @@ func (s *Store) readCommittedTransaction(ctx context.Context, f func(*sql.Tx) er
 // readTransaction runs a pure read-only snapshot transaction. On PostgreSQL it uses
 // REPEATABLE READ READ ONLY so readers see one consistent snapshot without taking
 // SERIALIZABLE SIREAD predicate locks or aborting against concurrent writers.
+//
+// This is safe for change-cursor readers (Changes and Snapshot) because every
+// PostgreSQL insert into drive_changes fires the BEFORE INSERT trigger
+// drive_changes_in_order (schema_postgres.go), which takes the transaction-scoped
+// advisory lock pg_advisory_xact_lock(hashtextextended('kydrive changes '||NEW.workspace, 0))
+// before assigning NEW.seq via nextval and holds it until commit or rollback. Because
+// PostgreSQL makes a transaction's commit visible before releasing transaction locks,
+// rows for any single workspace commit strictly in seq order, so a REPEATABLE READ
+// snapshot can never observe a higher seq while a lower seq in the same workspace is
+// still uncommitted. SQLite's single writer enforces the same commit order.
 func (s *Store) readTransaction(ctx context.Context, f func(*sql.Tx) error) error {
 	opts := &sql.TxOptions{ReadOnly: true}
 	if s.pg {
