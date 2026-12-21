@@ -2,6 +2,7 @@ import { LoginLoader } from '../LoginLoader';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { names, profile } from '../brand';
 import { startSignIn } from '../vault/keyring';
+import { LegalFooter } from '../components/LegalFooter';
 
 export function SignInNotice({ title, children }: { title: string; children: ReactNode }) {
   return <main className="ky-auth">
@@ -9,6 +10,7 @@ export function SignInNotice({ title, children }: { title: string; children: Rea
       <h1>{title}</h1>
       {children}
     </div>
+    <LegalFooter />
   </main>;
 }
 

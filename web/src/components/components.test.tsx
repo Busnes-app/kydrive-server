@@ -239,15 +239,14 @@ describe('Login', () => {
     vi.unstubAllGlobals();
   });
 
-  it('ends with the brand line, naming busnes.app LLC only where it operates the install', () => {
+  it('ends with the legal footer after the card', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
-    const { container, rerender } = render(<Login appName={names.drive} onSuccess={() => {}} />);
+    const { container } = render(<Login appName={names.drive} onSuccess={() => {}} />);
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(names.drive);
-    const legal = () => container.querySelector('.ky-auth-body > :last-child');
-    expect(legal()?.className).toBe('ky-auth-legal');
-    expect(legal()?.textContent).toBe(brandLine(false));
-    rerender(<Login appName={names.drive} operated onSuccess={() => {}} />);
-    expect(legal()?.textContent).toBe(brandLine(true));
+    expect(container.querySelector('.ky-auth-legal')).toBeNull();
+    const footer = container.querySelector('main.ky-auth > .ky-legal-footer:last-child');
+    expect(footer?.querySelector('.ky-legal-line')?.textContent).toBe(brandLine(true));
+    expect(screen.queryAllByText(brandLine(true))).toHaveLength(1);
     vi.unstubAllGlobals();
   });
 });

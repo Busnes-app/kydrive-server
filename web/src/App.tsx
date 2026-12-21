@@ -182,7 +182,6 @@ export const App: React.FC = () => {
       {notice && <div className="app-notice" style={{ maxWidth: '24rem', margin: '1.5rem auto 0' }}><Alert tone="info">{notice}</Alert></div>}
       <Login
         appName={names.drive}
-        operated={settings?.operated_by_busnes === true}
         sso={settings.sso_enabled === true}
         domainRouting={settings.sso_domain_routing === true}
         onSuccess={(u) => {

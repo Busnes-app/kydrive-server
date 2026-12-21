@@ -19,6 +19,23 @@ Interface and behaviour changes, newest first.
   `403 proof_required` with the challenge to solve. The right password with a proof still signs
   in from anywhere, and a correct password never resets the window. Single-process installs are
   unchanged.
+- **Every page ends with the same legal footer.** Sign-in, the hosted sign-in notice, password
+  replacement, computer linking and the guest and share pages now end with the footer the
+  signed-in app has. The old one-line `.ky-auth-legal` brand line on sign-in is gone. In the
+  hosted build that footer is EULA · Privacy Policy, then "Krotri, built on Ky Technologies.",
+  then the "Code not verified" notice, now on every page rather than only on encrypted views.
+  The self-hosted build shows the operator line, and the notice only on encrypted views and the
+  share page as before. UI only; no API, schema or configuration change.
+- **A vault upload's file lands in its folder sooner, and leaving the page while it saves asks
+  first.** A new file's item is placed in the same hold of the vault's Web Lock as its version,
+  right after the check that published the version, which also serves as the item's first check
+  (a write in a later hold checks again). The last chunk is sent while the completion's first
+  check runs. The seen-heads token hash is kept for the page's checks, and the record pin
+  report is no longer awaited (its counter is still saved first under the record lock). The
+  order holds: anchor first, the seen-heads record publishes the version before the item is
+  sent. At 100 ms per round trip the item lands at 4.2 s instead of 6.6 s, 2.3 s after the version
+  instead of 4.3 s, in 53 requests instead of 68 (`web/browser/vault-timing.spec.mjs`). While a write
+  or an upload is under way the drive says "Still saving" and `beforeunload` asks before a reload.
 - **The seen-heads generation floor also rises from a reset or discard gap** (KyIdentity #473
   §7.5 steps 3 and 4): a device with no record pin that may start the next log stores the
   served generation before it sends the start, so a start that gets no answer still keeps it.
