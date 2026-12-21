@@ -26,10 +26,14 @@ type admitted struct {
 	at   time.Time
 }
 
+// sessionKey carries a waiter's session to the test's Admission.WaitFor hook.
+type sessionKey struct{}
+
 func admitAsync(d *drive.Store, org, session string) chan admitted {
 	out := make(chan admitted, 1)
 	go func() {
-		_, done, err := drive.Admit(context.Background(), d, org, session, 1)
+		ctx := context.WithValue(context.Background(), sessionKey{}, session)
+		_, done, err := drive.Admit(ctx, d, org, session, 1)
 		out <- admitted{done, err, time.Now()}
 	}()
 	return out
@@ -49,6 +53,71 @@ func lease(t *testing.T, c chan admitted) admitted {
 	return admitted{}
 }
 
+// stepped is an Admission.WaitFor hook that lets the test decide when each waiter polls again.
+// A free slot goes only to a live waiter (one that polled within waiterLive), so a test that
+// left the order to the poll timers fails whenever a slow runner holds one waiter's poll back
+// that long: another takes the slot and the expected one waits for a lease that never ends.
+// With stepped, every waiter that asks has just been told to, and the test sets the order.
+type stepped struct {
+	mu     sync.Mutex
+	parked map[string]chan chan struct{}
+	held   map[string]chan struct{}
+}
+
+func newStepped() *stepped {
+	return &stepped{parked: map[string]chan chan struct{}{}, held: map[string]chan struct{}{}}
+}
+
+func (s *stepped) slot(session string) chan chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parked[session] == nil {
+		s.parked[session] = make(chan chan struct{}, 1)
+	}
+	return s.parked[session]
+}
+
+// wait parks the waiter after a poll that left it waiting, until poll lets it ask again.
+func (s *stepped) wait(ctx context.Context, _, _ time.Duration) error {
+	session, _ := ctx.Value(sessionKey{}).(string)
+	wake := make(chan struct{})
+	s.slot(session) <- wake
+	select {
+	case <-wake:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// waits checks that session polled and is still waiting, and holds it there.
+func (s *stepped) waits(t *testing.T, session string, c chan admitted) {
+	t.Helper()
+	select {
+	case wake := <-s.slot(session):
+		s.mu.Lock()
+		s.held[session] = wake
+		s.mu.Unlock()
+	case a := <-c:
+		t.Fatalf("%s admitted while it should wait: %v", session, a.err)
+	case <-time.After(15 * time.Second):
+		t.Fatalf("%s never polled", session)
+	}
+}
+
+// poll lets a held session ask once more.
+func (s *stepped) poll(t *testing.T, session string) {
+	t.Helper()
+	s.mu.Lock()
+	wake := s.held[session]
+	delete(s.held, session)
+	s.mu.Unlock()
+	if wake == nil {
+		t.Fatalf("%s is not held", session)
+	}
+	close(wake)
+}
+
 func waiting(t *testing.T, c chan admitted) {
 	t.Helper()
 	select {
@@ -64,15 +133,21 @@ func TestCompletionAdmissionIsFairAcrossOrgs(t *testing.T) {
 	t.Parallel()
 	st, _, _ := fixture(t)
 	d := st.Drive()
-	d.SetAdmission(drive.Admission{Cell: 2, Org: 2, Queue: 16, Wait: time.Minute})
+	polls := newStepped()
+	d.SetAdmission(drive.Admission{Cell: 2, Org: 2, Queue: 16, Wait: time.Minute, WaitFor: polls.wait})
 	a1, a2 := lease(t, admitAsync(d, "org-a", "a1")), lease(t, admitAsync(d, "org-a", "a2"))
 	a3 := admitAsync(d, "org-a", "a3")
-	waiting(t, a3)
+	polls.waits(t, "a3", a3)
 	b1 := admitAsync(d, "org-b", "b1")
-	waiting(t, b1)
+	polls.waits(t, "b1", b1)
 	a1.done()
+	// a3 asks first, but the slot is b1's: org-b holds no lease, org-a holds a2.
+	polls.poll(t, "a3")
+	polls.waits(t, "a3", a3)
+	polls.poll(t, "b1")
 	lease(t, b1).done()
 	a2.done()
+	polls.poll(t, "a3")
 	lease(t, a3).done()
 }
 
@@ -105,14 +180,22 @@ func TestCompletionAdmissionBusyKeepsItsPlace(t *testing.T) {
 	if _, _, err := drive.Admit(context.Background(), d, "org-a", "a2", 1); !errors.Is(err, drive.ErrBusy) {
 		t.Fatalf("past the org's queue: %v, want ErrBusy", err)
 	}
-	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute})
+	polls := newStepped()
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: time.Minute, WaitFor: polls.wait})
 	b := admitAsync(d, "org-b", "b1")
+	polls.waits(t, "b1", b)
 	a := admitAsync(d, "org-a", "a1")
-	waiting(t, a)
+	polls.waits(t, "a1", a)
 	c.done()
+	// b1 asks first, but a1 queued before it.
+	polls.poll(t, "b1")
+	polls.waits(t, "b1", b)
+	polls.poll(t, "a1")
 	first := lease(t, a)
-	waiting(t, b)
+	polls.poll(t, "b1")
+	polls.waits(t, "b1", b)
 	first.done()
+	polls.poll(t, "b1")
 	lease(t, b).done()
 }
 
