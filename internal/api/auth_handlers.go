@@ -20,6 +20,9 @@ type LoginRequest struct {
 	Username     string `json:"username"`
 	Password     string `json:"password"`
 	CaptchaToken string `json:"captcha_token,omitempty"`
+	// ProofToken is the solved proof_required challenge, needed once the account's fleet-wide
+	// guess window is spent (allowGuess).
+	ProofToken string `json:"proof_token,omitempty"`
 }
 
 // dummyHash is verified for unknown accounts so their timing matches a real one.
@@ -76,11 +79,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// An exhausted account window looks like a wrong password, and it is per client, so nobody
-	// can keep the account's owner out from elsewhere.
-	accountKey := s.accountKey("login-user", req.Username, r)
-	if !s.allowAttempt(accountKey, 10, 15*time.Minute) {
+	// An exhausted client window looks like a wrong password, and only to that client. In
+	// multi-tenant PostgreSQL a spent fleet window asks every client for a costly proof per
+	// guess instead (allowGuess): it slows guessing and never locks the owner out.
+	switch s.allowGuess(r, req.Username, req.ProofToken) {
+	case guessRefused:
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
+		return
+	case guessNeedsProof:
+		s.writeProofRequired(w)
 		return
 	}
 
@@ -88,7 +95,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// status is revealed only to a caller who proved the password.
 	user, err := s.store.Users().GetUserByUsername(r.Context(), req.Username)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.refundAttempt(accountKey) // not a guess
+		s.refundGuess(r, req.Username) // not a guess
 		s.writeError(w, http.StatusInternalServerError, "Authentication error")
 		return
 	}
@@ -122,12 +129,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			UserID: user.ID, Action: "auth.break_glass_login", Resource: "session",
 		}); err != nil {
 			log.Printf("break-glass sign-in refused: audit not recorded: %v", err)
-			s.refundAttempt(accountKey)
+			s.refundGuess(r, req.Username)
 			s.writeError(w, http.StatusInternalServerError, "Authentication error")
 			return
 		}
 	}
-	s.resetAttempts(accountKey) // the account window counts guesses, not sign-ins
+	s.rightGuess(r, req.Username) // the account windows count guesses, not sign-ins
 
 	// Issue active session
 	_, _, err = s.sessions.IssueSession(r.Context(), w, r, user)

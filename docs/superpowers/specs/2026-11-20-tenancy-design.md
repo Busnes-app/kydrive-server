@@ -1291,7 +1291,8 @@ the release before. No R step starts before the owner approves this amendment.
   in-memory versions. The expiry sweeps run on the elected worker.
   As built (`internal/store/shared.go` and `davlocks.go`, store migrations 14 and 15,
   PostgreSQL only): `store.Shared` holds `shared_windows` (every `allowAttempt` key: sign-in,
-  per-IP and office budgets, one upsert per key with database time), `shared_spent` (unique
+  per-IP and office budgets, one upsert per key with database time; per-address keys are
+  replica-keyed rotating hashes since store migration 23, so those windows bind per replica), `shared_spent` (unique
   on kind and ID: PoW salts, KyPost event IDs with `Forget` kept, and `device:<id>` nonces)
   `shared_tickets`, and `shared_dav_locks`: x/net's memLS rules on one table, tokens signed
   under a key derived from the deployment key, a lock without a timeout (the one x/net takes

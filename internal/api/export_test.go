@@ -70,6 +70,9 @@ func AttemptKeysForTest(s *Server) []string {
 	return keys
 }
 
+// LimiterAddrForTest is the limiter's key part for a client at ip (an iphash bucket token).
+func LimiterAddrForTest(s *Server, ip string) string { return s.ipHasher.HashBucket(ip) }
+
 // AllowAttemptForTest drives the limiter directly so a test can fill it without paying for
 // 10 000 HTTP requests. Test-only.
 func AllowAttemptForTest(s *Server, key string, limit int, window time.Duration) bool {

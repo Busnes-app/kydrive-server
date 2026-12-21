@@ -389,6 +389,16 @@ func (s *Server) requestIP(r *http.Request) string {
 	return auth.ClientIP(r, s.config.Security.TrustedProxies)
 }
 
+// limiterAddr is the client's part of every per-address limiter key: an iphash bucket token
+// (keyed HMAC of the IPv4 address or the IPv6 /64, under this replica's in-memory key that
+// rotates every 24 hours). Raw addresses never reach a limiter key, so shared_windows holds no
+// IP. ponytail: each replica hashes under its own key, so in multi-tenant PostgreSQL a
+// per-address window binds per replica (an address gets at most replicas x limit); the
+// upgrade path is a replica-shared ephemeral key that is never written down.
+func (s *Server) limiterAddr(r *http.Request) string {
+	return s.ipHasher.HashBucket(s.requestIP(r))
+}
+
 // hashIP returns an ephemeral 24-hour rotating keyed hash ("iph_...") of the caller's IP for
 // failure and denial audit rows. Raw IPs are never written to audit records or logs.
 func (s *Server) hashIP(r *http.Request) string {
@@ -425,7 +435,7 @@ func (s *Server) countExempt(r *http.Request) {
 }
 
 // allowPerIP is allowAttempt for a limit keyed only on the client address (key
-// bucket+":"+requestIP). A request from an allowlisted office network draws on the shared
+// bucket+":"+limiterAddr). A request from an allowlisted office network draws on the shared
 // office budget instead, and meets the ordinary per-IP window once that is spent. Only per-IP
 // limits come here: per-account windows, the CAPTCHA and every later check run regardless.
 func (s *Server) allowPerIP(r *http.Request, bucket string, limit int, window time.Duration) bool {
@@ -433,7 +443,7 @@ func (s *Server) allowPerIP(r *http.Request, bucket string, limit int, window ti
 		s.countExempt(r)
 		return true
 	}
-	return s.allowAttempt(bucket+":"+s.requestIP(r), limit, window)
+	return s.allowAttempt(bucket+":"+s.limiterAddr(r), limit, window)
 }
 
 // allowSSOStart is the per-address ceiling for a pure sign-on start (the hosted keyring start, the
@@ -448,17 +458,109 @@ func (s *Server) allowSSOStart(r *http.Request, bucket string) bool {
 		s.countExempt(r)
 		return true
 	}
-	return s.allowLocal(bucket+":"+s.ipHasher.HashBucket(s.requestIP(r)), s.config.Security.SSOStartPerMinute, time.Minute)
+	return s.allowLocal(bucket+":"+s.limiterAddr(r), s.config.Security.SSOStartPerMinute, time.Minute)
 }
 
-// accountKey is a per-account failure window for one client (an IPv6 address by its /64, which
-// one host holds whole), so guessing from elsewhere never locks the account's owner out.
+// accountKey is a per-account failure window for one client (limiterAddr: an IPv6 address by
+// its /64, which one host holds whole), so guessing from elsewhere never locks the account's
+// owner out.
 func (s *Server) accountKey(kind, username string, r *http.Request) string {
-	client := s.requestIP(r)
-	if ip, err := netip.ParseAddr(client); err == nil && ip.Is6() && !ip.Is4In6() {
-		client = netip.PrefixFrom(ip, 64).Masked().String()
+	return kind + ":" + strings.ToLower(username) + "|" + s.limiterAddr(r)
+}
+
+// Password guesses against one account: the client's window (accountKey) and, where per-address
+// windows are replica-keyed, a fleet-wide window keyed on the account alone.
+const (
+	clientGuessLimit = 10
+	fleetGuessLimit  = 20
+	guessWindow      = 15 * time.Minute
+	// guessProofFactor raises the CAPTCHA difficulty for the proof a guess needs once the
+	// account's fleet window is spent: ten times the sign-in puzzle's work per guess.
+	guessProofFactor = 10
+)
+
+// fleetGuessKey is the address-free window on password guesses against username. Only
+// multi-tenant PostgreSQL keeps it: there every replica hashes addresses under its own key, so
+// accountKey binds per replica, and this shared window covers every client and replica
+// together. Single-process installs hold every window under one key, so the per-client window
+// is exact there.
+func fleetGuessKey(username string) string { return "login-account:" + strings.ToLower(username) }
+
+type guessVerdict int
+
+const (
+	guessAllowed    guessVerdict = iota
+	guessRefused                 // the client's own window is spent (single-process installs)
+	guessNeedsProof              // a window is spent (multi-tenant) and no valid proof came with it
+)
+
+// guessProofDifficulty is the proof-of-work difficulty a guess needs past the fleet window.
+func (s *Server) guessProofDifficulty() int {
+	base := s.config.Captcha.DifficultyPoW
+	if base <= 0 {
+		base = 20000 // GeneratePoWChallenge's default
 	}
-	return kind + ":" + strings.ToLower(username) + "|" + client
+	return base * guessProofFactor
+}
+
+// allowGuess reserves one password guess against username: the client's account window and,
+// in multi-tenant PostgreSQL, the fleet-wide one. There a spent window, the client's or the
+// fleet's, slows guessing and never locks out: the guess goes ahead only with proof, a
+// single-use proof-of-work solution (spent on every replica) at guessProofDifficulty, so the
+// right password still works for whoever pays it, even from an address a guesser shares. A
+// refusal hands back what it reserved, since nothing was guessed. Single-process installs keep
+// the plain per-client window, which a guess from elsewhere never touches.
+func (s *Server) allowGuess(r *http.Request, username, proof string) guessVerdict {
+	client := s.accountKey("login-user", username, r)
+	if s.shared == nil {
+		if !s.allowAttempt(client, clientGuessLimit, guessWindow) {
+			return guessRefused
+		}
+		return guessAllowed
+	}
+	clientOK := s.allowAttempt(client, clientGuessLimit, guessWindow)
+	fleetOK := s.allowAttempt(fleetGuessKey(username), fleetGuessLimit, guessWindow)
+	if (!clientOK || !fleetOK) &&
+		(proof == "" || !s.powSpent.VerifyAtLeast(proof, s.config.Security.SessionSecret, s.guessProofDifficulty())) {
+		s.refundAttempt(client)
+		s.refundAttempt(fleetGuessKey(username))
+		return guessNeedsProof
+	}
+	return guessAllowed
+}
+
+// writeProofRequired answers a guess that needs proof with a fresh challenge at the raised
+// difficulty: 403 proof_required. It is not a lockout; the solved challenge goes back as
+// proof_token with the next attempt.
+func (s *Server) writeProofRequired(w http.ResponseWriter) {
+	challenge, err := auth.GeneratePoWChallenge(s.guessProofDifficulty(), s.config.Security.SessionSecret)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "Failed to generate PoW challenge")
+		return
+	}
+	s.writeJSON(w, http.StatusForbidden, map[string]any{
+		"error":     "Solve the security check to try this account's password again",
+		"code":      "proof_required",
+		"challenge": challenge,
+	})
+}
+
+// refundGuess returns a reserved guess the request did not spend (an internal error).
+func (s *Server) refundGuess(r *http.Request, username string) {
+	s.refundAttempt(s.accountKey("login-user", username, r))
+	if s.shared != nil {
+		s.refundAttempt(fleetGuessKey(username))
+	}
+}
+
+// rightGuess settles a correct password: the client's window resets, and the fleet window gets
+// back the one attempt this request reserved. It never resets, so an owner signing in does not
+// hand a distributed guesser a fresh budget.
+func (s *Server) rightGuess(r *http.Request, username string) {
+	s.resetAttempts(s.accountKey("login-user", username, r))
+	if s.shared != nil {
+		s.refundAttempt(fleetGuessKey(username))
+	}
 }
 
 func (s *Server) routes() {

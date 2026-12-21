@@ -133,7 +133,7 @@ func (s *Server) guestGate(w http.ResponseWriter, r *http.Request, token, secret
 		http.NotFound(w, r)
 		return false
 	}
-	if !s.allowAttempt("guest:"+s.requestIP(r), 20, time.Minute) || (secret != "" && !s.allowAttempt("guest-pw:"+drive.LinkID(token), 5, 15*time.Minute)) {
+	if !s.allowAttempt("guest:"+s.limiterAddr(r), 20, time.Minute) || (secret != "" && !s.allowAttempt("guest-pw:"+drive.LinkID(token), 5, 15*time.Minute)) {
 		w.Header().Set("Retry-After", "60")
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts")
 		return false
@@ -145,7 +145,7 @@ func (s *Server) guestGate(w http.ResponseWriter, r *http.Request, token, secret
 // the client's attempt, a wrong password the link's as well.
 func (s *Server) guestSettle(r *http.Request, token, secret string, err error) {
 	if !errors.Is(err, drive.ErrNotFound) && !errors.Is(err, drive.ErrPassword) {
-		s.refundAttempt("guest:" + s.requestIP(r))
+		s.refundAttempt("guest:" + s.limiterAddr(r))
 	}
 	if secret != "" && !errors.Is(err, drive.ErrPassword) {
 		s.refundAttempt("guest-pw:" + drive.LinkID(token))
@@ -210,7 +210,7 @@ func (s *Server) guestUpload(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
-	if !s.allowAttempt("guest-upload:"+s.requestIP(r), 60, time.Hour) {
+	if !s.allowAttempt("guest-upload:"+s.limiterAddr(r), 60, time.Hour) {
 		s.writeError(w, http.StatusTooManyRequests, "Too many uploads")
 		return
 	}
