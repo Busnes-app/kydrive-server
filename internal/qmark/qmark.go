@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,11 +18,20 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+// ConnectTimeout bounds each connection attempt unless the DSN (or PGCONNECT_TIMEOUT) sets a
+// positive connect_timeout. database/sql opens connections for waiting callers in one
+// background goroutine with no deadline of its own: without this, one dial a router accepts
+// and never answers holds every slot queued behind it until TCP gives up, minutes later.
+const ConnectTimeout = 5 * time.Second
+
 // Open opens dsn, rewriting each query's ? placeholders to $1, $2, ... before pgx sees it.
 func Open(dsn string) (*sql.DB, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = ConnectTimeout
 	}
 	// Every transaction and statement is serializable, so concurrent writers keep the
 	// guarantee SQLite's one writer gives: a revocation and a grant cannot both act on what the
@@ -31,7 +41,17 @@ func Open(dsn string) (*sql.DB, error) {
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int8", OID: pgtype.Int8OID, Codec: intCodec{pgtype.Int8Codec{}}})
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int4", OID: pgtype.Int4OID, Codec: intCodec{pgtype.Int4Codec{}}})
 		return nil
-	}))}), nil
+	})), new(atomic.Int64)}), nil
+}
+
+// Checkouts is how many units of work db has started: each transaction and each statement
+// outside one, which is each time a caller takes a connection from the pool (a pinned
+// db.Conn counts each of its statements). 0 for a handle Open did not return.
+func Checkouts(db *sql.DB) int64 {
+	if d, ok := db.Driver().(drv); ok {
+		return d.n.Load()
+	}
+	return 0
 }
 
 // intCodec binds a Go bool to an integer parameter as 1 or 0, as SQLite does: the shared
@@ -89,28 +109,43 @@ func retryable(err error) bool {
 // Is reports whether db was opened by Open.
 func Is(db *sql.DB) bool { _, ok := db.Driver().(drv); return ok }
 
-type drv struct{ driver.Driver }
+type drv struct {
+	driver.Driver
+	n *atomic.Int64
+}
 
-type connector struct{ driver.Connector }
+type connector struct {
+	driver.Connector
+	n *atomic.Int64 // Checkouts
+}
 
-func (c connector) Driver() driver.Driver { return drv{c.Connector.Driver()} }
+func (c connector) Driver() driver.Driver { return drv{c.Connector.Driver(), c.n} }
 
 func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 	cn, err := c.Connector.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &conn{Conn: cn.(*stdlib.Conn)}, nil
+	return &conn{Conn: cn.(*stdlib.Conn), n: c.n}, nil
 }
 
 // conn is a pgx connection whose query entry points rebind; every other method is pgx's.
 type conn struct {
 	*stdlib.Conn
 	inTx bool
+	n    *atomic.Int64
 }
 
-func (c *conn) Prepare(q string) (driver.Stmt, error) { return c.Conn.Prepare(Rebind(q)) }
+// started counts a unit of work begun outside a transaction (Checkouts).
+func (c *conn) started() {
+	if !c.inTx {
+		c.n.Add(1)
+	}
+}
+
+func (c *conn) Prepare(q string) (driver.Stmt, error) { c.started(); return c.Conn.Prepare(Rebind(q)) }
 func (c *conn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
+	c.started()
 	return c.Conn.PrepareContext(ctx, Rebind(q))
 }
 
@@ -119,6 +154,7 @@ func (c *conn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error
 // Inside a transaction the error stands, and Retry reruns the transaction.
 func (c *conn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	q = Rebind(q)
+	c.started()
 	if c.inTx {
 		return c.Conn.ExecContext(ctx, q, args)
 	}
@@ -130,10 +166,12 @@ func (c *conn) ExecContext(ctx context.Context, q string, args []driver.NamedVal
 	return res, err
 }
 func (c *conn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	c.started()
 	return c.Conn.QueryContext(ctx, Rebind(q), args)
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.started()
 	t, err := c.Conn.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err

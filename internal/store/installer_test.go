@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -47,6 +48,25 @@ func TestInstallerAccountsResumeAndCheckAreReadOnly(t *testing.T) {
 	}
 	if dedicated, err := st.InstallerAdministrator(ctx, u.ID); err != nil || !dedicated {
 		t.Fatal("dedicated admin", err)
+	}
+	// Authenticate's in-statement answer matches the records ApplyInstaller writes.
+	daily, err := st.Users().GetUserBySSO(ctx, "scim", "daily-subject")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		user *store.User
+		want bool
+	}{{u, true}, {daily, false}} {
+		now := time.Now().UTC()
+		sess := &store.Session{TokenHash: "token-" + c.user.ID, UserID: c.user.ID, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+		if err := st.Sessions().CreateSession(ctx, sess, c.user.PasswordHash, false); err != nil {
+			t.Fatal(err)
+		}
+		a, err := st.Sessions().Authenticate(ctx, sess.TokenHash)
+		if err != nil || a.InstallerErr != nil || a.Installer != c.want || !a.Active {
+			t.Fatalf("%s: installer=%v err=%v/%v active=%v", c.user.Username, a.Installer, err, a.InstallerErr, a.Active)
+		}
 	}
 	u.Role = "user"
 	if err = st.Users().UpdateUser(ctx, u); err != nil {

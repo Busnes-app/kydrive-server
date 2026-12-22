@@ -244,6 +244,7 @@ var noChange = map[string]string{
 	"SweepPublicLinks":           "public links and staging only",
 	"SetAdmission":               "completion limits, set before serving",
 	"SetClock":                   "test clock hook, set before serving",
+	"SetAfterRedeemHook":         "test hook, set before redeeming",
 	"SetVaultMeter":              "vault metadata limits, set before serving",
 	"ServiceTokens":              "read",
 	"RenewServiceToken":          "credential",

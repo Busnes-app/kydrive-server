@@ -66,8 +66,11 @@ func (s *Store) ServiceToken(ctx context.Context, token string) (string, Service
 	var expires int64
 	var a ServiceAccess
 	err := s.db.QueryRowContext(ctx, `SELECT id,user_id,workspace,role,expires FROM drive_service_tokens WHERE token_hash=? AND revoked=false`, tokenHash(token)).Scan(&a.Token, &user, &a.Workspace, &role, &expires)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", a, ErrDenied
+	}
+	if err != nil {
+		return "", a, err
 	}
 	a.Rank = Rank(role)
 	if err = authorize(ctx, s.db, user, a.Workspace, a.Rank); err != nil {

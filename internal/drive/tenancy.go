@@ -248,6 +248,10 @@ func workspaceOrg(workspace string) string {
 	return `(SELECT org_id FROM drive_workspaces WHERE id=` + workspace + `)`
 }
 
+// ActivePrincipalSQL is ActivePrincipal as a boolean SQL expression of the user ID expression
+// user, for a caller that reads it together with other rows.
+func ActivePrincipalSQL(user string) string { return activePrincipal(user) }
+
 // ActivePrincipal reports whether user is active and in an active, enabled org.
 func (s *Store) ActivePrincipal(ctx context.Context, user string) (bool, error) {
 	var ok bool

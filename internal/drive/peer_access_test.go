@@ -30,7 +30,7 @@ var (
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
 	peerUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetVaultMeter",
 		// Vault routes require a signed device, which a KyPost peer never holds.
 		"BrowserLoginTokens", "SetLoginTokens", "RefreshLoginTokens",
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "ReplayVault",

@@ -114,8 +114,13 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 400, "Invalid or expired code")
 		return
 	}
-	if err != nil {
+	if errors.Is(err, drive.ErrInvalid) {
 		s.driveError(w, err)
+		return
+	}
+	if err != nil {
+		// A store error is not a refusal: the device is told to try again, never that it is unlinked.
+		s.writeUnavailable(w, err)
 		return
 	}
 	user, err := s.store.Users().GetUserByID(r.Context(), id)
@@ -340,11 +345,13 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 		s.writeError(w, 401, "Invalid device credential")
 		return drive.DevicePrincipal{}, false
 	case err != nil:
-		log.Printf("device sign-in: %v", err)
-		s.writeError(w, 503, "Sign-in unavailable")
+		s.writeUnavailable(w, err)
 		return drive.DevicePrincipal{}, false
 	}
-	if dedicated, err := s.store.InstallerAdministrator(r.Context(), p.UserID); err != nil || dedicated {
+	if dedicated, err := s.store.InstallerAdministrator(r.Context(), p.UserID); err != nil && !errors.Is(err, store.ErrInstallerRecord) {
+		s.writeUnavailable(w, err)
+		return drive.DevicePrincipal{}, false
+	} else if err != nil || dedicated {
 		s.writeError(w, 403, "Installer administrators cannot use linked computers")
 		return drive.DevicePrincipal{}, false
 	}
@@ -357,8 +364,11 @@ func (s *Server) devicePrincipal(w http.ResponseWriter, r *http.Request, token s
 		return nil, "", false
 	}
 	user, err := s.store.Users().GetUserByID(r.Context(), p.UserID)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, 401, "Invalid device credential")
+		return nil, "", false
+	} else if err != nil {
+		s.writeUnavailable(w, err)
 		return nil, "", false
 	}
 	return user, p.DeviceID, true

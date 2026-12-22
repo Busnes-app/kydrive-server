@@ -164,7 +164,8 @@ func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 }
 
 // RedeemLink spends a computer's code once, checks the verifier against its S256 challenge and
-// returns a new device token and its user. Any failure is ErrDenied and burns the code.
+// returns a new device token and its user. Any refusal is ErrDenied and burns the code; a
+// store error is returned as itself.
 func (s *Store) RedeemLink(ctx context.Context, code, verifier string, key []byte) (token, user string, err error) {
 	if code == "" || !validVerifier(verifier) {
 		return "", "", ErrDenied
@@ -176,8 +177,8 @@ func (s *Store) RedeemLink(ctx context.Context, code, verifier string, key []byt
 	})
 }
 
-// RedeemPhone spends a phone code from ApprovePhone once and links the named phone. Any failure
-// is ErrDenied and burns the code.
+// RedeemPhone spends a phone code from ApprovePhone once and links the named phone. Any refusal
+// is ErrDenied and burns the code; a store error is returned as itself.
 func (s *Store) RedeemPhone(ctx context.Context, code, name, platform string, key []byte) (token, user string, err error) {
 	if code == "" || !ValidName(name) || len(name) > 100 || !validPhone(platform) {
 		return "", "", ErrDenied
@@ -323,13 +324,26 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		return event(ctx, tx, user, "device.linked", deviceID)
 	})
+	if err != nil && !errors.Is(err, ErrDenied) && !errors.Is(err, ErrQuota) {
+		// The store failed, which is not a refusal: the caller answers it as an outage, and the
+		// token is never returned.
+		return "", "", err
+	}
 	if err != nil || denied {
 		return "", "", errors.Join(err, ErrDenied)
 	}
+	if s.afterRedeem != nil {
+		s.afterRedeem()
+	}
 	// Check the approving sign-in again once the insert has committed, matching CreateSession's
-	// read-committed race fence: a logout racing the redemption takes the new device back.
+	// read-committed race fence: a logout racing the redemption takes the new device back. This
+	// fails closed either way: no token, and the new device is taken back. The code is spent by
+	// now, so after a store error here the device starts linking again with a new code.
 	if live, err := s.approverLive(ctx, s.db, sessionHash, s.nowTime().UTC()); err != nil || !live {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=?`, deviceID)
+		if err != nil {
+			return "", "", err
+		}
 		return "", "", ErrDenied
 	}
 	return token, user, nil
