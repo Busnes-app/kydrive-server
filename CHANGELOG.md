@@ -4,6 +4,24 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A database error while reading a file no longer looks like lost access.** `GET
+  /api/drive/files/{id}` and its download answered 403 for any failure; a store error is now
+  500, and only a denied or missing file is 403. A linked computer treats a 403 as the file
+  being gone and stops retrying its download, so a database fault could leave a file
+  unsynced until the change feed named it again.
+- **Background work per organization reads in pages.** Storage reports find their candidates
+  with one grouped pass over the usage counters instead of one lookup per organization (on
+  1,000 organizations, 63,086 shared buffers and 60–107 ms became about 495 and 8–13 ms), and
+  freeze each page of up to 100 in one transaction instead of one per organization. A page
+  never waits on an organization another write is using, and ends within a second whatever
+  it waits for, its commit included: that organization is waited for on its own, for at most
+  2 seconds and 5 seconds a call in all, and otherwise reported later. On PostgreSQL 17 and
+  later the server also ends each of these transactions a little after its deadline
+  (`transaction_timeout`), should the client's cancel not reach it. A call tries at most five
+  pages; when that stops it, the next pass begins after the last organization it tried, so
+  the organizations past it get their turn. Object
+  sweeps read every organization's storage prefix 500 at a time instead of two queries per
+  organization, and a single organization's prefix takes one query instead of two.
 - **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
   every other transaction is, instead of failing the restore after its copies were written.
   Its errors now name the PostgreSQL error code.
