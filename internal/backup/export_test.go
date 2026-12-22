@@ -1,11 +1,15 @@
 package backup
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
 
 var testBulkRepos sync.Map
@@ -70,11 +74,15 @@ func SetRepointedHook(t testing.TB, fn func()) {
 	t.Cleanup(func() { repointedHook = nil })
 }
 
-// SetFenceLease sets the restore fence's lease.
-func SetFenceLease(t testing.TB, d time.Duration) {
-	old := fenceLease
-	fenceLease = d
-	t.Cleanup(func() { fenceLease = old })
+// LapseFence ends the lease of the restore fence held on live, as time does.
+func LapseFence(live *sql.DB) error {
+	return updateFence(context.Background(), live, func(cur drive.RestoreFence, now time.Time) (drive.RestoreFence, error) {
+		if !cur.Held(now) {
+			return cur, errors.New("no restore fence is held")
+		}
+		cur.Expires = now.Add(-time.Second)
+		return cur, nil
+	})
 }
 
 // SetCommitSettle sets how long after its deadline an unconfirmed restore copy is checked.
