@@ -85,6 +85,17 @@ jobs:
             server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/s3.json
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && exit 0; sleep 1; done
           docker logs s3; exit 1
+      # Every test drops its own schema, about 2,000 locks each; the default table holds 6,400 for
+      # all of them together. A service container cannot take a setting, so it restarts here.
+      - name: enlarge PostgreSQL's lock table
+        env:
+          PG: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG" psql -U postgres -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$PG"
+          for _ in $(seq 60); do docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
+          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
       - name: test PostgreSQL and S3 packages
         env:
           KY_TEST_POSTGRES_DSN: postgres://postgres:ci@127.0.0.1:5432/postgres?sslmode=disable
