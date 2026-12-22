@@ -144,3 +144,64 @@ func TestSignOutDuringAnOutageKeepsTheSession(t *testing.T) {
 		t.Fatal("the retried sign-out left the session valid")
 	}
 }
+
+// Sessions are cookie-only, so a sign-out carrying a bearer token too ends the cookie's
+// session, with the vault-browser device it linked, and nothing else. Both end at one commit
+// (the session's logout fence) before the cookies are cleared or success is answered; a
+// failed sign-out leaves both working and the cookies set.
+func TestSignOutWithABearerTokenEndsBothOrNeither(t *testing.T) {
+	t.Parallel()
+	m, f := multiSSO(t)
+	const origin = "https://vault.example.test"
+	m.cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}
+	srv := api.NewServer(m.cfg, &endFailsStore{Store: m.st, sessions: &endFailsOnce{SessionStore: m.st.Sessions()}})
+	t.Cleanup(srv.Close)
+	f.org = "org-a"
+	cookie := sessionCookie(ssoLogin(t, srv, f, "alice", "sid-both"))
+	for _, action := range []string{"approve", ""} {
+		if err := m.st.Sessions().StepUp(t.Context(), crypto.SHA256Hex([]byte(cookie.Value)), time.Now().UTC(), action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	browser := linkVaultBrowserForTest(t, srv, cookie, origin, time.Now)
+	native := linkSigned(t, srv, cookie, api.DeviceOriginForTest(srv))
+	signedIn := func() bool {
+		var me struct{ Authenticated bool }
+		out := send(t, srv, "GET", "/api/auth/me", "", cookie, "")
+		if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &me) != nil {
+			t.Fatalf("me %d %s", out.Code, out.Body.String())
+		}
+		return me.Authenticated
+	}
+	logout := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+		req.AddCookie(cookie)
+		api.SignCSRFForTest(srv, req)
+		req.Header.Set("Authorization", "Bearer "+browser.token)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+
+	out := logout()
+	if out.Code != http.StatusServiceUnavailable || len(out.Result().Cookies()) != 0 {
+		t.Fatalf("failed sign-out: %d %s, cookies %v", out.Code, out.Body.String(), out.Result().Cookies())
+	}
+	if !signedIn() || vaultBrowserAccount(srv, browser, origin).Code != http.StatusOK {
+		t.Fatal("a failed sign-out ended the session or its browser device")
+	}
+	out = logout()
+	if out.Code != http.StatusOK || len(out.Result().Cookies()) == 0 {
+		t.Fatalf("sign-out: %d %s", out.Code, out.Body.String())
+	}
+	if signedIn() {
+		t.Fatal("the cookie's session is still valid")
+	}
+	if got := vaultBrowserAccount(srv, browser, origin).Code; got != http.StatusUnauthorized {
+		t.Fatalf("the session's browser device after sign-out: %d, want 401", got)
+	}
+	// A linked computer is not a session: web sign-out leaves it, as before.
+	if got := serve(srv, native.request(http.MethodGet, "/api/drive/device", nil)).Code; got != http.StatusOK {
+		t.Fatalf("native device after web sign-out: %d", got)
+	}
+}

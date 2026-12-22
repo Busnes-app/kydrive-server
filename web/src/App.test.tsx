@@ -50,7 +50,8 @@ it('loads sign-in routing again after replacing a temporary password', async () 
 
 it('keeps the session on a failed sign-out and resets the shell on success', async () => {
   const { App } = await import('./App');
-  const logouts = [new Response('{}', { status: 500 }), new Response('{}', { status: 200 })];
+  // The first click fails twice (with one retry after /api/auth/me); the second succeeds.
+  const logouts = [new Response('{}', { status: 500 }), new Response('{}', { status: 503 }), new Response('{}', { status: 200 })];
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === '/api/auth/logout') return logouts.shift()!;
@@ -225,4 +226,33 @@ it('shows unavailable, not the signed-in page, when the session cannot be read r
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Server settings' })).toBeNull();
+});
+
+it('recovers a sign-out from a lost CSRF cookie through /api/auth/me, and never fakes one', async () => {
+  const { App } = await import('./App');
+  for (const c of [
+    { name: 'CSRF cookie lost, session live', after: { authenticated: true, user: admin }, retry: 200, signedOut: true, logouts: 2 },
+    { name: 'session already ended', after: { authenticated: false }, retry: 200, signedOut: true, logouts: 1 },
+    { name: 'still refused', after: { authenticated: true, user: admin }, retry: 503, signedOut: false, logouts: 2 },
+  ]) {
+    let signedIn = true;
+    const logouts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/auth/logout') {
+        logouts.push(new Headers(init?.headers).get('X-CSRF-Token') ?? '');
+        return logouts.length === 1 ? Response.json({ error: 'Invalid CSRF token' }, { status: 403 }) : new Response('{}', { status: c.retry });
+      }
+      if (url === '/api/auth/me') return Response.json(signedIn ? { authenticated: true, user: admin } : c.after);
+      return Response.json(url.startsWith('/api/drive/workspaces') ? [] : {});
+    }));
+    render(<App />);
+    const out = (await screen.findAllByRole('button', { name: 'Sign out' }))[0];
+    signedIn = false;
+    fireEvent.click(out);
+    if (c.signedOut) expect(await screen.findByRole('button', { name: 'Fake sign in' }), c.name).toBeTruthy();
+    else expect((await screen.findByRole('alert')).textContent, c.name).toContain('still signed in');
+    expect(logouts.length, c.name).toBe(c.logouts);
+    cleanup();
+  }
 });

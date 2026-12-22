@@ -142,8 +142,16 @@ export const App: React.FC = () => {
     // Lock the browser vault first: signing and decryption end with the session.
     await lockVaultSession();
     if (typeof settings?.keyring_issuer === 'string') await clearKeyring();
-    const resp = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
-    if (!resp?.ok) {
+    const signOut = async () => (await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null))?.ok === true;
+    let done = await signOut();
+    if (!done) {
+      // A lost CSRF cookie would refuse every retry: /api/auth/me sets it again, or says the
+      // session already ended. Logout itself is never exempt from the CSRF check.
+      const me = await fetch('/api/auth/me').then(r => r.ok ? r.json() as Promise<unknown> : null).catch(() => null);
+      if (isRecord(me) && me.authenticated === false) done = true;
+      else if (isRecord(me) && me.authenticated) done = await signOut();
+    }
+    if (!done) {
       setNotice('Sign out failed, so you are still signed in here. Try again.');
       return;
     }
