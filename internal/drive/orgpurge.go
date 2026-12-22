@@ -61,6 +61,9 @@ var orgRows = []step{
 	{"", retireRooms + ` WHERE b.org_id=? ON CONFLICT DO NOTHING`},
 	{"vaults", `DELETE FROM drive_vaults WHERE org_id=?`},
 	{"", `DELETE FROM drive_vault_user_keys WHERE org_id=?`},
+	// The lifetime vault charges: kept across vault deletion (vault_meter.go), but a purged org
+	// is never served or reused, and its rows name members.
+	{"", `DELETE FROM drive_vault_usage WHERE org_id=?`},
 	{"", `DELETE FROM drive_suite_feed WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_queue WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_index WHERE org_id=?`},
@@ -92,6 +95,50 @@ var orgRows = []step{
 	{"", `DELETE FROM drive_org_usage_buckets WHERE org_id=?`},
 }
 
+// leftBatch is how many rows one statement of the purge pass's leftover cleanup deletes.
+const leftBatch = 500
+
+// completionsStale is how long past its lease, or its last poll, a drive_completions row
+// stays before the purge pass deletes it. Every cell's replicas write these rows on their own
+// clocks; admission expires them on time (tryAdmit), and this pass only tidies session IDs a
+// quiet cell left, so a margin far beyond any clock error keeps it off live rows.
+const completionsStale = time.Hour
+
+// purgedLeftovers deletes, leftBatch rows a statement, what an org purge no longer leaves but
+// an earlier release did, or an older replica still does during a rolling deploy: the vault
+// charges of orgs already purged. It also deletes completion leases and waiters an hour past
+// their expiry (completionsStale), which otherwise wait for the next completion in their cell. With nothing left it is one scan of
+// drive_orgs, probing drive_vault_usage's primary key for each purged org. Each statement runs
+// READ COMMITTED: the rows it deletes never change again, so it needs no SERIALIZABLE read of
+// drive_orgs that a concurrent org poll could conflict with.
+func (s *Store) purgedLeftovers(ctx context.Context) error {
+	for ctx.Err() == nil {
+		var n int64
+		err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+			n = 0
+			res, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_usage WHERE (org_id,pool,user_id) IN (SELECT u.org_id,u.pool,u.user_id FROM drive_orgs o JOIN drive_vault_usage u ON u.org_id=o.id WHERE o.purged=1 LIMIT `+strconv.Itoa(leftBatch)+`)`)
+			if err != nil {
+				return err
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if n < leftBatch {
+			break
+		}
+	}
+	// Rows of every cell that tryAdmit would long since have deleted: a lease completionsStale
+	// past its deadline, a waiter completionsStale past its last poll.
+	stale := s.nowTime().Add(-completionsStale).UnixMilli()
+	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM drive_completions WHERE (lease>0 AND lease<=?) OR (lease=0 AND seen<=?)`, stale, stale)
+		return err
+	})
+}
+
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
 // transaction, then hides its objects in object storage, then every other row, the org key and
 // purged=1 (with purged_at) in one. The tombstone row stays, so the ID is never reused. Object
@@ -106,11 +153,14 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
 		return nil, err // a bulk restore holds the fence: purge after it (restorefence.go)
 	}
+	var errs []error // one org's failure never holds up the next; the next pass retries it
+	if err := s.purgedLeftovers(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("leftovers: %w", err))
+	}
 	orgs, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=0 AND seeded=0 ORDER BY id`)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(append(errs, err)...)
 	}
-	var errs []error // one org's failure never holds up the next; the next pass retries it
 	for _, org := range orgs {
 		if ctx.Err() != nil {
 			break

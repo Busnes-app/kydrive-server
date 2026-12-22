@@ -100,6 +100,10 @@ func (s *Server) driveUser(r *http.Request) *store.User {
 	return r.Context().Value(driveUserKey{}).(*store.User)
 }
 func (s *Server) driveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, drive.ErrHeld) {
+		s.writeUnavailable(w, err) // the cell's state, never an answer about the caller
+		return
+	}
 	status := 500
 	message := "Drive operation failed"
 	switch {

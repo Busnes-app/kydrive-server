@@ -22,6 +22,36 @@ Interface and behaviour changes, newest first.
   the organizations past it get their turn. Object
   sweeps read every organization's storage prefix 500 at a time instead of two queries per
   organization, and a single organization's prefix takes one query instead of two.
+- **A stale directory reading refuses access without ending sessions.** While a hosted cell
+  cannot vouch for an organization (its directory reading is out of date, a restore replay is
+  pending, or the restore fence does not let it serve), every request for that organization is
+  answered 503 `{"code":"unavailable"}` with `Retry-After`: sessions, linked devices, service
+  tokens, sign-in, staff password recovery, administrator routes, KyPost and any public link
+  that would otherwise download (every other link stays a 404). Nothing is signed
+  out, unlinked or revoked, and the idle limits of sessions and devices in use keep moving, so
+  each works again once the reading is current. Files, uploads, shares and public links stay
+  unavailable for the whole time. An organization or account that is really suspended,
+  disabled or deleted is refused once the reading is current, and only then. The share page
+  says a link is temporarily unavailable rather than gone. Sign-in, the administrator check
+  and KyPost read the account and the hold together, so a hold that ends mid-request is still
+  answered 503, not as a refusal. Password sign-in says anything about the account or the hold
+  only once the password is proven; a wrong password is 401 `Invalid credentials` as before.
+- **More store errors are answered as unavailable.** A store error while reading an account's
+  organization, its installer record, the guest-link policy, the KyPost peer or a row count
+  now answers 503 rather than a refusal.
+- **An organization purge also deletes its vault usage rows.** The per-organization and
+  per-member vault charges (`drive_vault_usage`) are now removed in the purge's final
+  transaction. Every purge pass also deletes, in batches, any left by an earlier release or by
+  an older replica during a rolling deploy, and completion leases and waiters an hour past
+  their expiry. Usage still survives vault deletion. A test now fails when a table holding organization rows is
+  neither purged, nor deleted with a purged row by `ON DELETE CASCADE`, nor listed as kept on
+  purpose.
+- **A malformed restore fence stops a multi-tenant cell.** The fence must be exactly
+  `<holder> <expires> held|imported`, compared byte for byte whatever the collation of the
+  settings column. A multi-tenant server refuses to start on one that is
+  not, with the setting's name and what to do, and a running one stops serving every
+  organization when such a value appears. A fence that cannot be read for a database error
+  asks to try again and check the database. Single-tenant startup is unchanged.
 - **A database outage no longer signs anyone out.** When the store cannot check a session,
   device token or service token, KyDrive answers 503 `{"code":"unavailable"}` with
   `Retry-After: 5` instead of 401 or `authenticated: false`; only a missing, expired or revoked

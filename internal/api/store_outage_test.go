@@ -156,8 +156,7 @@ func TestSignOutDuringAnOutageKeepsTheSession(t *testing.T) {
 // session, with the vault-browser device it linked, and nothing else. Both end at one commit
 // (the session's logout fence) before the cookies are cleared or success is answered; a
 // failed sign-out leaves both working and the cookies set.
-func TestSignOutWithABearerTokenEndsBothOrNeither(t *testing.T) {
-	t.Parallel()
+func TestSignOutWithABearerTokenEndsBothOrNeither(t *testing.T) { // not parallel: newFakeKySignOn
 	m, f := multiSSO(t)
 	const origin = "https://vault.example.test"
 	m.cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}

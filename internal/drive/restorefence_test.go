@@ -2,11 +2,13 @@ package drive_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // While a bulk restore holds the fence, the live cell carries out no member erasure or org
@@ -112,5 +114,81 @@ func TestRestoreReplayHoldsCustomerOrgs(t *testing.T) {
 	noErr(t, "head", err)
 	if _, replaying, _ := o.d.RestoreReplay(o.ctx); replaying || !served("org-a") {
 		t.Fatal("reaching the feed's head did not end the replay")
+	}
+}
+
+// A restore fence that cannot be parsed may be one that marks the database superseded, so
+// startup refuses it and says what to do; a well-formed fence still held opens as before.
+func TestOpenRefusesAnUnreadableRestoreFence(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	setFence := func(v string) {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, v)
+	}
+	for _, bad := range []string{"restore-1 imported", "restore-1 soon held", "restore-1 1 imported extra", "restore-1 123 imported "} {
+		setFence(bad)
+		_, err := drive.OpenMulti(o.ctx, o.db, testKey)
+		if err == nil || !strings.Contains(err.Error(), "is malformed") || !strings.Contains(err.Error(), "serve the restored one") {
+			t.Fatalf("fence %q: open = %v, want a refusal that says what to do", bad, err)
+		}
+	}
+	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour)}.String())
+	if _, err := drive.OpenMulti(o.ctx, o.db, testKey); err != nil {
+		t.Fatalf("a held fence: %v", err)
+	}
+}
+
+// The fence that startup reads (ParseRestoreFence) and the one every request checks
+// (orgServing) are one definition: written after startup, each value serves an org exactly
+// when startup would open the database.
+func TestRestoreFenceDefinitionsAgree(t *testing.T) {
+	t.Parallel()
+	fenceDefinitionsAgree(t, poolOrgs(t))
+}
+
+// A collation on server_settings.value that ignores case, or spaces and punctuation, changes
+// neither answer: the SQL compares bytewise.
+func TestRestoreFenceIgnoresTheCollation(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite compares server_settings.value bytewise unless a query says otherwise")
+	}
+	for name, locale := range map[string]string{"caseless": "und-u-ks-level2", "spaceless": "und-u-ka-shifted"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			o.exec(t, `CREATE COLLATION fence_`+name+` (provider = icu, locale = '`+locale+`', deterministic = false)`)
+			o.exec(t, `ALTER TABLE server_settings ALTER COLUMN value TYPE TEXT COLLATE fence_`+name)
+			// Pooled connections cached plans for the column's old type: start them afresh.
+			o.db.SetMaxIdleConns(0)
+			o.db.SetMaxIdleConns(2)
+			fenceDefinitionsAgree(t, o)
+		})
+	}
+}
+
+func fenceDefinitionsAgree(t *testing.T, o *orgs) {
+	t.Helper()
+	values := []string{
+		"", "restore-1 123 held", "restore-1 123 imported", "4f9c1d2e-8a7b-4c3d-9e0f-1a2b3c4d5e6f 1797933466000 held",
+		"restore-1 123 imported ", "restore-1 123 held ", " restore-1 123 held", "restore-1  123 held", "restore-1 123  held",
+		"restore-1\t123 held", "restore-1 123 held\n", "restore-1 123 imported\n", "Restore-1 123 held", "restore-1 123 HELD",
+		"restore-1 123 Held", "restore-1 12a held", "restore-1 -1 held", "restore-1 +1 held", "restore-1 0 held",
+		"restore-1 123456789012345678 held", "restore-1 1234567890123456789 held", "restore-1 held", "123 held", "held",
+		"restore-1 123 held extra", "restore-1 123 heldx", "restore-1 123 xheld", "restore_1 123 held", "restore%1 123 held",
+		"restore-1 1_3 held", " 123 held", "restore-1  held", "a 1 held", "- 0 held", "r\u00e9 1 held", "restore-1 123 imported held", "restore-1 1 2 held",
+	}
+	for _, v := range values {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, v)
+		f, err := drive.ParseRestoreFence(v)
+		serves := err == nil && !f.Imported
+		_, active, err := o.d.OrgActive(o.ctx, "org-a")
+		noErr(t, "org active", err)
+		_, openErr := drive.OpenMulti(o.ctx, o.db, testKey)
+		if active != serves || (openErr == nil) != serves {
+			t.Errorf("fence %q: request check serves %v, startup opens %v (%v), want both %v", v, active, openErr == nil, openErr, serves)
+		}
 	}
 }

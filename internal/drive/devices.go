@@ -276,8 +276,10 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		if res, err := tx.ExecContext(ctx, `UPDATE drive_device_codes SET used=1 WHERE code_hash=? AND used=0`, tokenHash(code)); err != nil {
 			return err
-		} else if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrDenied)
+		} else if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrDenied
 		}
 		nowT := s.nowTime().UTC()
 		if nowT.Unix() >= expires || !proven(challenge) {
@@ -425,10 +427,13 @@ func parseDeviceCreated(raw string) (time.Time, error) {
 
 // deviceSlot requires an active principal with fewer than 20 live devices.
 func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
-	var active bool
+	var active, held bool
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?"), user).Scan(&active); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+`,`+userHeld("?1"), user).Scan(&active, &held); err != nil {
 		return err
+	}
+	if !active && held {
+		return ErrHeld
 	}
 	if !active {
 		return ErrDenied
@@ -496,10 +501,10 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, status, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var fenced bool
+	var fenced, held bool
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+`,`+userHeld("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced, &held)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, ErrDenied
 	}
@@ -529,7 +534,12 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDenied
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
-	if fenced || status != "active" || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
+	if fenced {
+		return DevicePrincipal{}, ErrDenied
+	}
+	// A hold is the cell's state, not the device's: status says nothing then, and the device
+	// is told to retry below, once its use is recorded.
+	if (status != "active" && !held) || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
 		return DevicePrincipal{}, ErrDenied
 	}
 	if hardLimit > 0 {
@@ -552,10 +562,15 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 			return DevicePrincipal{}, err
 		}
 	}
+	// A held device that keeps asking is in use: its idle clock, and PruneDevices, never end it
+	// for a hold it could not get past.
 	if t.Sub(time.Unix(lastUsed, 0)) >= deviceTouch {
 		if _, err = s.db.ExecContext(ctx, `UPDATE drive_devices SET last_used=? WHERE id=?`, t.Unix(), id); err != nil {
 			return DevicePrincipal{}, err
 		}
+	}
+	if held {
+		return DevicePrincipal{}, ErrHeld
 	}
 	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org}, nil
 }
@@ -608,8 +623,10 @@ func (s *Store) RevokeDevice(ctx context.Context, user, id string, wipe, queued 
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrDenied)
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrDenied
 		}
 		return event(ctx, tx, user, "device.revoked", fmt.Sprintf("%s wipe=%v queued=%v", id, wipe, queued))
 	})
@@ -647,8 +664,10 @@ func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrDenied)
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrDenied
 		}
 		return event(ctx, tx, user, "device.wipe_confirmed", id)
 	})

@@ -44,9 +44,12 @@ func (s *Store) PersonalExport(ctx context.Context, user string, maxBytes int64)
 	}
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		out = PersonalExport{Folders: []Folder{}, Files: []File{}, Versions: []Version{}}
-		var ok bool
-		if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+` OR `+exportPrincipal("?1"), user).Scan(&ok); err != nil {
+		var ok, held bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+` OR `+exportPrincipal("?1")+`,`+userHeld("?1"), user).Scan(&ok, &held); err != nil {
 			return err
+		}
+		if !ok && held {
+			return ErrHeld
 		}
 		if !ok {
 			return ErrDenied

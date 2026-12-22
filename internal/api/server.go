@@ -754,8 +754,12 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 			s.writeAuthFailure(w, err)
 			return
 		}
-		if ok, err := store.Administrator(r.Context(), s.store, user); err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Internal server error")
+		// Role and hold in one read: a hold that begins or ends meanwhile is never a 403.
+		if ok, held, err := store.Standing(r.Context(), s.store, user, store.Admin); err != nil {
+			s.writeUnavailable(w, err)
+			return
+		} else if !ok && held {
+			s.writeUnavailable(w, store.ErrHeld) // the cell's state, not the role's
 			return
 		} else if !ok {
 			s.writeError(w, http.StatusForbidden, "Administrator role required")
