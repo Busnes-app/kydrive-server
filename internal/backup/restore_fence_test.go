@@ -104,10 +104,14 @@ func TestRestoreFenceLapseAbortsAndHides(t *testing.T) {
 	if err := e.blobs.Remove(ctx, e.blob); err != nil {
 		t.Fatal(err)
 	}
-	backup.SetFenceLease(t, 2*time.Second)
+	var lapsed atomic.Int32
 	e.proxy.After(func(r *http.Request) {
 		if isNewBlobWrite(r) {
-			time.Sleep(3 * time.Second) // the lease lapses while the copy is written
+			// Once the copy is written, so recorded, however slow the restore was until then.
+			if err := backup.LapseFence(e.live); err != nil {
+				t.Error(err)
+			}
+			lapsed.Add(1)
 		}
 	})
 	opened := openCapsule(t, e.payload)
@@ -115,6 +119,9 @@ func TestRestoreFenceLapseAbortsAndHides(t *testing.T) {
 		t.Fatal("a restore whose fence lapsed did not abort:", err)
 	}
 	e.proxy.After(nil)
+	if lapsed.Load() != 1 {
+		t.Fatalf("the restore wrote %d copies, want 1", lapsed.Load())
+	}
 	if e.current(t) != 0 {
 		t.Fatal("an aborted restore left its copy current")
 	}
