@@ -49,7 +49,7 @@ func (s *Store) PersonalExport(ctx context.Context, user string, maxBytes int64)
 			return err
 		}
 		if !ok {
-			return ErrDenied
+			return heldOr(ctx, tx, user, ErrDenied)
 		}
 		var ws string
 		err := tx.QueryRowContext(ctx, `SELECT p.workspace FROM drive_personal_workspaces p JOIN drive_workspaces w ON w.id=p.workspace WHERE p.owner=? AND w.org_id=`+userOrg("?"), user, user).Scan(&ws)

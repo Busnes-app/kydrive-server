@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/oauth2"
@@ -241,7 +242,17 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if !exportOnly {
-			if active, err := s.orgActive(r.Context(), org); err != nil {
+			active, err := s.orgActive(r.Context(), org)
+			if err == nil && !active {
+				var held bool
+				if held, err = s.store.Drive().OrgHeld(r.Context(), org); err == nil && held {
+					err = drive.ErrHeld // the cell's state: no answer about the account
+				}
+			}
+			if errors.Is(err, drive.ErrHeld) {
+				fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
+				return
+			} else if err != nil {
 				fail(http.StatusInternalServerError, "Authentication error")
 				return
 			} else if !active {
@@ -290,7 +301,16 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	} else {
 		active, err = store.ActivePrincipal(r.Context(), s.store, user)
 	}
-	if err != nil {
+	if err == nil && !active {
+		var held bool
+		if held, err = store.Held(r.Context(), s.store, user); err == nil && held {
+			err = drive.ErrHeld
+		}
+	}
+	if errors.Is(err, drive.ErrHeld) {
+		fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
+		return
+	} else if err != nil {
 		fail(http.StatusInternalServerError, "Authentication error")
 		return
 	} else if !active {

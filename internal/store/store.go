@@ -24,6 +24,8 @@ var (
 	ErrErased = errors.New("directory subject was erased")
 	// ErrOtherOrg is an erasure naming an account that is in another org.
 	ErrOtherOrg = errors.New("account is in another org")
+	// ErrHeld is drive.ErrHeld: the cell, not the person, refuses (Authenticated.Held).
+	ErrHeld = drive.ErrHeld
 )
 
 // ErasedSince is the server_settings key holding the revision the next read of KyIdentity's
@@ -110,6 +112,10 @@ type Authenticated struct {
 	// Active: the account may use the session (ActivePrincipal, or drive's ExportPrincipal for
 	// an export-only session).
 	Active bool
+	// Held: the account's org is held by its cell (drive.ErrHeld: a stale directory reading,
+	// a restore replay or a restore fence), so Active says nothing about the person. The session
+	// is refused with ErrHeld, and kept.
+	Held bool
 	// Installer is InstallerAdministrator for the account; InstallerErr is set instead when an
 	// installer record is unreadable, as InstallerAdministrator would fail.
 	Installer    bool
@@ -211,6 +217,15 @@ func ActivePrincipal(ctx context.Context, st Store, u *User) (bool, error) {
 		return true, nil
 	}
 	return st.Drive().ActivePrincipal(ctx, u.ID)
+}
+
+// Held reports whether u's cell holds u's org (drive.UserHeld): then a false ActivePrincipal
+// is the cell's state, not an answer about u. A store without a drive holds nothing.
+func Held(ctx context.Context, st Store, u *User) (bool, error) {
+	if st.Drive() == nil {
+		return false, nil
+	}
+	return st.Drive().UserHeld(ctx, u.ID)
 }
 
 // Administrator reports whether u may administer: role admin, an active principal, and on a

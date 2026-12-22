@@ -433,7 +433,7 @@ func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
 		return err
 	}
 	if !active {
-		return ErrDenied
+		return heldOr(ctx, tx, user, ErrDenied)
 	}
 	clause, args := s.deviceLiveClause(s.nowTime().UTC())
 	qArgs := append([]any{user}, args...)
@@ -498,10 +498,10 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, status, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var fenced bool
+	var fenced, held bool
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+`,`+userHeld("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced, &held)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, ErrDenied
 	}
@@ -531,7 +531,12 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDenied
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
-	if fenced || status != "active" || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
+	if fenced {
+		return DevicePrincipal{}, ErrDenied
+	}
+	// A hold is the cell's state, not the device's: status says nothing then, and the device
+	// is told to retry below, once its use is recorded.
+	if (status != "active" && !held) || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
 		return DevicePrincipal{}, ErrDenied
 	}
 	if hardLimit > 0 {
@@ -554,10 +559,15 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 			return DevicePrincipal{}, err
 		}
 	}
+	// A held device that keeps asking is in use: its idle clock, and PruneDevices, never end it
+	// for a hold it could not get past.
 	if t.Sub(time.Unix(lastUsed, 0)) >= deviceTouch {
 		if _, err = s.db.ExecContext(ctx, `UPDATE drive_devices SET last_used=? WHERE id=?`, t.Unix(), id); err != nil {
 			return DevicePrincipal{}, err
 		}
+	}
+	if held {
+		return DevicePrincipal{}, ErrHeld
 	}
 	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org}, nil
 }

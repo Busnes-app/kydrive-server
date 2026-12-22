@@ -595,7 +595,7 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
 		return err
 	}
 	if !ok {
-		return vault.ErrDenied
+		return heldOr(ctx, q, user, vault.ErrDenied)
 	}
 	// A member who lost the bound workspace, or was demoted below editor for a write, is
 	// refused at once, as vaultAccess refuses them, whatever grant they still hold.

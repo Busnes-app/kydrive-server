@@ -224,13 +224,52 @@ func orgServing(o string) string {
 }
 
 func orgAvailable(o, status string) string {
-	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `' OR (COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)>unixepoch()` +
+	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND NOT ` + cellHolds(o)
+}
+
+// cellHolds is true while this cell serves org row $O nothing for a reason of the cell's own,
+// not the org's: the org mirror is stale (past OrgsMaxAge) or a restore's replay is not done,
+// for every org but the seeded staff org and the single-tenant default org; or the restore
+// fence does not let the cell serve (superseded, or malformed: one that says so may look like
+// that), for every org. What the mirror says about the org cannot be trusted while it holds, so
+// a hold is never an answer about a person: whoever it refuses is told to try again (ErrHeld),
+// and keeps their session, device and tokens.
+func cellHolds(o string) string {
+	return `(NOT (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `') AND (COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)<=unixepoch()` +
 		// A restored cell serves no customer org until its replay of KyIdentity's feeds is done.
-		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `')))` +
+		` OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `'))` +
 		// A database a bulk restore superseded serves no org at all (restorefence.go).
 		// A fence that is not well-formed may be one that says so: it serves nothing either.
-		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND NOT ` + fenceServes(`COALESCE(value,' ')`) + `)`
+		` OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND NOT ` + fenceServes(`COALESCE(value,' ')`) + `))`
 }
+
+// userHeld is true while user $U's org is held by this cell (cellHolds), whatever the account's
+// or the org's own state. An org homed in another cell is not held: it is refused.
+func userHeld(user string) string {
+	return `EXISTS(SELECT 1 FROM users hu JOIN drive_orgs ho ON ho.id=hu.org_id WHERE hu.id=` + user + ` AND (` + cellServing("ho") + `) AND ` + cellHolds("ho") + `)`
+}
+
+// heldOr is ErrHeld while user's org is held (cellHolds), else refusal: for a refusal, or an
+// empty answer, read apart from the hold. Read it through the transaction that read the
+// refusal, so both see one moment.
+func heldOr(ctx context.Context, q queryer, user string, refusal error) error {
+	var held bool
+	if err := q.QueryRowContext(ctx, `SELECT `+userHeld("?"), user).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return ErrHeld
+	}
+	return refusal
+}
+
+// UserHeldSQL is userHeld as a boolean SQL expression of the user ID expression user, for a
+// caller that reads it together with other rows.
+func UserHeldSQL(user string) string { return userHeld(user) }
+
+// ErrHeld is a refusal for a reason of the cell's, never of the person's (cellHolds): a stale
+// directory reading, a restore replay or a restore fence. It is answered 503 and ends nothing.
+var ErrHeld = errors.New("drive: this cell serves no organization until its directory reading is current; try again")
 
 // sameOrg is true when workspace $W is in user $U's org. Both are column references.
 func sameOrg(user, workspace string) string {
@@ -377,6 +416,22 @@ func (s *Store) UserOrg(ctx context.Context, user string) (string, error) {
 		return "", nil
 	}
 	return org.String, err
+}
+
+// OrgHeld reports whether this cell holds org (cellHolds): while it does, OrgActive's false
+// says nothing about the org.
+func (s *Store) OrgHeld(ctx context.Context, org string) (bool, error) {
+	var held bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=? AND (`+cellServing("o")+`) AND `+cellHolds("o")+`)`, org).Scan(&held)
+	return held, err
+}
+
+// UserHeld reports whether this cell holds the org of user (userHeld): while it does, a false
+// ActivePrincipal says nothing about the account.
+func (s *Store) UserHeld(ctx context.Context, user string) (bool, error) {
+	var held bool
+	err := s.db.QueryRowContext(ctx, `SELECT `+userHeld("?"), user).Scan(&held)
+	return held, err
 }
 
 // OrgActive reports whether org is registered, and whether it is active and enabled.

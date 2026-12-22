@@ -250,6 +250,11 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
 		return nil, err
 	}
 	rows.Close()
+	if len(best) == 0 {
+		if err := heldOr(ctx, s.db, user, nil); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]SharedItem, 0, len(best))
 	nk := s.wsNames(ctx, s.db)
 	for _, i := range best {

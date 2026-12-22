@@ -61,7 +61,7 @@ func (s *faultSettings) GetSetting(ctx context.Context, key string) (string, err
 	return s.SettingsStore.GetSetting(ctx, key)
 }
 
-func (s *faultStore) Users() store.UserStore       { return s.users }
+func (s *faultStore) Users() store.UserStore        { return s.users }
 func (s *faultStore) Settings() store.SettingsStore { return s.settings }
 func (s *faultStore) InstallerAdministrator(ctx context.Context, id string) (bool, error) {
 	if s.installer != nil {

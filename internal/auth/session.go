@@ -211,7 +211,10 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 		sess.HardExpiresAt = hard
 	}
 
-	if !a.Active {
+	// A hold is the cell's state, not the account's: Active says nothing then, so the session
+	// stays, and the request is told to try again below, once its use is recorded. Only a fresh
+	// reading may end it as inactive.
+	if !a.Active && !a.Held {
 		if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
 			log.Printf("session of inactive account not deleted: %v", err)
 		}
@@ -243,6 +246,10 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 			sess.ExpiresAt = nextExpires
 			sess.HardExpiresAt = hard
 		}
+	}
+	// A held session that keeps asking is in use: the idle limit never ends it for a hold.
+	if a.Held {
+		return store.Authenticated{}, store.ErrHeld
 	}
 	return a, nil
 }

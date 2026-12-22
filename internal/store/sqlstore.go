@@ -1207,22 +1207,22 @@ func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Sessi
 // snapshot, so a password change or revocation that committed before it is seen whole (it
 // clears the flag and deletes the sessions together).
 func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Authenticated, error) {
-	active, export := `au.status='active'`, `0=1`
+	active, export, heldSQL := `au.status='active'`, `0=1`, `0=1`
 	if s.store.drive != nil {
-		active, export = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id")
+		active, export, heldSQL = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id"), drive.UserHeldSQL("sessions.user_id")
 	}
 	// Not rebound: drive's SQL is written for qmark, which numbers the placeholder itself.
 	q := `SELECT ` + sessionColumns + `, ` + userColumns("au") +
-		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` +
+		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` + heldSQL + `, ` +
 		s.store.installerAdminSQL("sessions.user_id") + `, ` + installerUnreadableSQL +
 		` FROM sessions JOIN users au ON au.id = sessions.user_id WHERE sessions.token_hash = ? AND NOT ` + drive.SessionFencedSQL
 	var sess Session
 	var user User
 	var lastLogin sql.NullTime
-	var ok, installer bool
+	var ok, held, installer bool
 	var unreadable int
 	fields, done := sessionScan(&sess)
-	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &installer, &unreadable)
+	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &held, &installer, &unreadable)
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
 	done()
 	if err != nil {
@@ -1237,7 +1237,7 @@ func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Auth
 	if err := s.expired(ctx, &sess); err != nil {
 		return Authenticated{}, err
 	}
-	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Installer: installer}
+	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Held: held, Installer: installer}
 	if unreadable != 0 {
 		a.InstallerErr = ErrInstallerRecord
 	}

@@ -4,6 +4,19 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A stale directory reading refuses access without ending sessions.** While a hosted cell
+  cannot vouch for an organization (its directory reading is out of date, a restore replay is
+  pending, or the restore fence does not let it serve), every request for that organization is
+  answered 503 `{"code":"unavailable"}` with `Retry-After`: sessions, linked devices, service
+  tokens, sign-in, staff password recovery, KyPost and public links alike. Nothing is signed
+  out, unlinked or revoked, and the idle limits of sessions and devices in use keep moving, so
+  each works again once the reading is current. Files, uploads, shares and public links stay
+  unavailable for the whole time. An organization or account that is really suspended,
+  disabled or deleted is refused once the reading is current, and only then. The share page
+  says a link is temporarily unavailable rather than gone.
+- **More store errors are answered as unavailable.** A store error while reading an account's
+  organization, its installer record, the guest-link policy, the KyPost peer or a row count
+  now answers 503 rather than a refusal.
 - **An organization purge also deletes its vault usage rows.** The per-organization and
   per-member vault charges (`drive_vault_usage`) are now removed in the purge's final
   transaction. Every purge pass also deletes, in batches, any left by an earlier release or by

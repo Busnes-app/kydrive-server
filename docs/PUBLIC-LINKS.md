@@ -32,7 +32,7 @@ before `ApplyOrgs` can record it; until then every hosted org is refused with
 `quotas`, which org administrators can edit.
 
 A link ends when it expires, reaches its download limit, is revoked, or its owner stops being
-an active principal (deactivated, org suspended or not served). A password change, reset or
+an active principal (deactivated, org suspended or disabled). A password change, reset or
 directory deactivation revokes every link the account made, as for guest links. The hourly
 retention pass (`SweepPublicLinks`, from `RunRetention` in `startJobs`) drops uploads that
 expired (24 hours) or were revoked before completing, and releases the blob of links that
@@ -75,7 +75,10 @@ No session or cookie is read; no CORS grant. 60 requests a minute per client add
 | `GET /api/public/{id}/content` | the ciphertext, `application/octet-stream`, `Content-Disposition: attachment`, whole body only. Counts one download and reserves its bytes before the first byte. `HEAD` is 405, so it spends nothing |
 
 An unknown, malformed, expired, revoked, exhausted or over-bandwidth link, or one whose owner
-is inactive, answers the same 404 `{"error":"Not found"}`. Every response under
+is inactive, answers the same 404 `{"error":"Not found"}`. While the cell cannot vouch for the
+link's org (its directory reading is stale, a restore replay is pending or the restore fence
+does not serve), the link answers 503 `{"code":"unavailable"}` with `Retry-After` and nothing
+is downloaded or counted; it is not revoked and works again once the reading is current. Every response under
 `/api/public/` and the share page path `/s/` carries `X-Robots-Tag: noindex, nofollow`,
 `Cache-Control: no-store` and `Referrer-Policy: no-referrer` (`guestPath`). The page itself
 (`/s/` HTML and its `<meta name="robots">`) is the browser half's.
@@ -114,7 +117,7 @@ so the list has none.
 or referrer: `GET /api/public/{id}` for size and expiry, then on Download
 `GET /api/public/{id}/content`, decrypted by the WebAssembly and saved under the decrypted name
 only after the whole download verified. Any 404 shows the same "This link is not available";
-429 says to wait. It shows the unverified-code notice of the encrypted drive. `ReportSlot` is
+429 says to wait and 503 that the link is temporarily unavailable. It shows the unverified-code notice of the encrypted drive. `ReportSlot` is
 the empty placeholder for the Report button below.
 
 

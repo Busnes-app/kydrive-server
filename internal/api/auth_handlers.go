@@ -121,7 +121,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "Authentication error")
 		return
 	} else if !active {
-		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
+		if held, err := store.Held(r.Context(), s.store, user); err != nil {
+			s.writeError(w, http.StatusInternalServerError, "Authentication error")
+		} else if held {
+			s.writeUnavailable(w, store.ErrHeld) // the cell's state: no answer about the account
+		} else {
+			s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
+		}
 		return
 	}
 	if breakGlass {

@@ -252,10 +252,16 @@ func authorize(ctx context.Context, q queryer, user, workspace string, need int)
 	if a, ok := ctx.Value(serviceAccessKey{}).(ServiceAccess); ok && (a.Workspace != workspace || a.Rank < need) {
 		return ErrDenied
 	}
+	// The hold is read in the same statement, so a refusal it causes is never ErrDenied: a
+	// linked computer drops its copy of a workspace on a 403.
 	var rank int
-	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "q.w")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w) q`, user, workspace).Scan(&rank)
+	var held bool
+	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "q.w")+`,`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w) q`, user, workspace).Scan(&rank, &held)
 	if err != nil {
 		return err
+	}
+	if rank < need && held {
+		return ErrHeld
 	}
 	if rank < need {
 		return ErrDenied
@@ -267,9 +273,13 @@ func admin(ctx context.Context, q queryer, user string) error {
 		return ErrDenied
 	}
 	var n int
-	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM users u WHERE u.id=? AND u.role='admin' AND `+activePrincipal("u.id")+` AND `+staffSQL("u.id"), user).Scan(&n)
+	var held bool
+	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.id=q.u AND u.role='admin' AND `+activePrincipal("u.id")+` AND `+staffSQL("u.id")+`),`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&n, &held)
 	if err != nil {
 		return err
+	}
+	if n != 1 && held {
+		return ErrHeld
 	}
 	if n != 1 {
 		return ErrDenied
@@ -408,7 +418,14 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 				out = append(out, w)
 			}
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(out) == 0 {
+			// A held cell lists nothing, and a linked computer drops what a list leaves out.
+			return heldOr(ctx, tx, user, nil)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -435,7 +452,7 @@ func ensurePersonal(ctx context.Context, tx *sql.Tx, user string) (string, error
 	var name string
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(u.display_name,''),u.username) FROM users u WHERE u.id=? AND `+activePrincipal("u.id"), user).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrDenied
+		return "", heldOr(ctx, tx, user, ErrDenied)
 	}
 	if err != nil {
 		return "", err

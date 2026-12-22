@@ -116,6 +116,19 @@ func publicLive(l string) string {
 	return l + `.blob<>'' AND ` + l + `.revoked_at=0 AND ` + l + `.released=0 AND ` + l + `.expires>? AND ` + l + `.downloads<` + l + `.max_downloads AND ` + activePrincipal(l+".owner")
 }
 
+// publicHeldOr is ErrHeld for link id whose org is held (cellHolds): the link is unavailable,
+// not gone, and a recipient is told to try again. Otherwise it is refusal.
+func publicHeldOr(ctx context.Context, q queryer, id string, refusal error) error {
+	var held bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_public_links l JOIN drive_orgs ho ON ho.id=l.org_id WHERE l.id=? AND (`+cellServing("ho")+`) AND `+cellHolds("ho")+`)`, id).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return ErrHeld
+	}
+	return refusal
+}
+
 func month(t time.Time) string { return t.UTC().Format("2006-01") }
 
 // sharingOff is why user (in org) may not create a public link at now, or "".
@@ -419,7 +432,7 @@ func (s *Store) PublicLinkInfo(ctx context.Context, id string) (size, expires in
 	err = s.db.QueryRowContext(ctx, `SELECT l.size,l.expires FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id IS NOT NULL
 AND l.size+COALESCE((SELECT bytes FROM drive_public_link_usage u WHERE u.owner=l.owner AND u.org_id=l.org_id AND u.month=?),0)<=?`, now.Unix(), id, month(now), PublicMonthlyBytes).Scan(&size, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		err = ErrNotFound
+		err = publicHeldOr(ctx, s.db, id, ErrNotFound)
 	}
 	return size, expires, err
 }
@@ -433,7 +446,7 @@ func (s *Store) OpenPublicLink(ctx context.Context, blobs objects.Store, id stri
 	var size int64
 	err := s.db.QueryRowContext(ctx, `SELECT l.org_id,l.owner,l.blob,l.size FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=?`, now.Unix(), id).Scan(&org, &owner, &blob, &size)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, ErrNotFound
+		return nil, 0, publicHeldOr(ctx, s.db, id, ErrNotFound)
 	}
 	if err != nil {
 		return nil, 0, err

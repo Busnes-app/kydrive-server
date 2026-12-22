@@ -285,11 +285,19 @@ func TestExportOnlyAdmissionAndLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if w := do(t, m.srv, "GET", "/api/export", cookie); w.Code != 401 {
+			// A stale reading holds the cell: unavailable, the session kept, never refused.
+			want, wantSignIn := 401, 403
+			if state == "stale" {
+				want, wantSignIn = 503, 503
+			}
+			if w := do(t, m.srv, "GET", "/api/export", cookie); w.Code != want {
 				t.Fatalf("%s kept export access: %d %s", state, w.Code, w.Body)
 			}
+			if state == "stale" && m.count(t, `SELECT COUNT(*) FROM sessions WHERE token_hash=?`, crypto.SHA256Hex([]byte(cookie.Value))) != 1 {
+				t.Fatal("a stale reading ended the export session")
+			}
 			if state != "expired" && state != "logout" {
-				if w := ssoLogin(t, m.srv, f, "alice", "refused-"+state); w.Code != 403 || sessionCookie(w) != nil {
+				if w := ssoLogin(t, m.srv, f, "alice", "refused-"+state); w.Code != wantSignIn || sessionCookie(w) != nil {
 					t.Fatalf("%s admitted a new export session: %d %s", state, w.Code, w.Body)
 				}
 			}

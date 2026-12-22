@@ -276,6 +276,8 @@ var noChange = map[string]string{
 	"StaffRead":                  "audit only",
 	"UserOrg":                    "read",
 	"OrgActive":                  "read",
+	"OrgHeld":                    "read",
+	"UserHeld":                   "read",
 	"OrgsSince":                  "read",
 	"SuiteFeedCursor":            "directory cursor only",
 	"StageSuiteFeed":             "directory staging only",

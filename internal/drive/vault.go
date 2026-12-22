@@ -70,7 +70,7 @@ func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error)
 	var org string
 	err := q.QueryRowContext(ctx, `SELECT u.org_id FROM users u WHERE u.id=? AND `+activePrincipal("u.id"), user).Scan(&org)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", vault.ErrDenied
+		return "", heldOr(ctx, q, user, vault.ErrDenied)
 	}
 	return org, err
 }
