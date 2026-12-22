@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -173,7 +174,7 @@ func TestReplicaLockCancelsAfterBackendLoss(t *testing.T) {
 	}
 }
 
-// Both locks held still leave a connection for queries, however small the configured pool.
+// Both locks held take nothing from the request pool, however small it is configured.
 func TestReplicaLocksLeaveAQueryConnection(t *testing.T) {
 	t.Parallel()
 	if !testdb.Postgres() {
@@ -190,7 +191,12 @@ func TestReplicaLocksLeaveAQueryConnection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	won, err := st.WithReplicaLock(ctx, "scheduled-worker", func(ctx context.Context) error {
-		won, err := st.WithReplicaLock(ctx, "backup-run", st.Ping)
+		won, err := st.WithReplicaLock(ctx, "backup-run", func(ctx context.Context) error {
+			if n := store.RequestPoolInUse(st); n != 0 {
+				return fmt.Errorf("the locks hold %d request-pool connections", n)
+			}
+			return st.Ping(ctx)
+		})
 		if !won && err == nil {
 			err = errors.New("backup-run not acquired")
 		}

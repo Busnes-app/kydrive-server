@@ -154,7 +154,9 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 	}
 
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
-	sess, err := sm.store.Sessions().GetSession(r.Context(), tokenHash)
+	// One statement reads the session, the account and whether it may sign in, so they agree:
+	// a password change clears its flag and deletes the sessions in one transaction.
+	sess, user, active, err := sm.store.Sessions().Authenticate(r.Context(), tokenHash)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -187,30 +189,11 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		sess.HardExpiresAt = hard
 	}
 
-	user, err := sm.store.Users().GetUserByID(r.Context(), sess.UserID)
-	if err != nil {
-		return nil, nil, err
-	}
-	var active bool
-	if sess.ExportOnly {
-		active, err = sm.store.Drive().ExportPrincipal(r.Context(), user.ID)
-	} else {
-		active, err = store.ActivePrincipal(r.Context(), sm.store, user)
-	}
-	if err != nil {
-		return nil, nil, err
-	}
 	if !active {
 		if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
 			log.Printf("session of inactive account not deleted: %v", err)
 		}
 		return nil, nil, store.ErrNotFound
-	}
-
-	// The password transaction may revoke the session between the two reads.
-	// Recheck after loading the user so an old session cannot inherit a cleared flag.
-	if _, err := sm.store.Sessions().GetSession(r.Context(), tokenHash); err != nil {
-		return nil, nil, err
 	}
 
 	if sess.ExportOnly && !((r.Method == http.MethodGet && (r.URL.Path == "/api/export" || r.URL.Path == "/api/auth/me")) || (r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout")) {

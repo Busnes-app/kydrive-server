@@ -20,15 +20,18 @@ func OnOneReplica(ctx context.Context, st Store, name string, work func(context.
 	return won, err
 }
 
-// WithReplicaLock reserves one PostgreSQL session for the whole callback. A contender
-// returns (false, nil) without running work. Callbacks use the ordinary pool (at least
-// one further connection), honor cancellation and tolerate interrupted external effects.
+// WithReplicaLock reserves one PostgreSQL session for the whole callback, from the lock pool,
+// not the request pool. A contender returns (false, nil) without running work. Callbacks use
+// the ordinary pool, honor cancellation and tolerate interrupted external effects.
 // Direct connections or session pooling are required; transaction pooling is unsafe.
 func (s *SQLStore) WithReplicaLock(ctx context.Context, name string, work func(context.Context) error) (bool, error) {
 	if s.driver != "postgres" || !s.drive.Multi() {
 		return false, ErrNotReplicated
 	}
-	conn, err := s.db.Conn(ctx)
+	if s.locks == nil { // never run unlocked: OnOneReplica would run work on every replica
+		return false, errors.New("replica locks: the store was opened without a lock pool")
+	}
+	conn, err := s.locks.Conn(ctx)
 	if err != nil {
 		return false, err
 	}

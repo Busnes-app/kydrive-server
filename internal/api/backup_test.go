@@ -697,10 +697,10 @@ type blockingSessions struct {
 	once    sync.Once
 }
 
-func (b *blockingSessions) GetSession(ctx context.Context, tokenHash string) (*store.Session, error) {
+func (b *blockingSessions) Authenticate(ctx context.Context, tokenHash string) (*store.Session, *store.User, bool, error) {
 	b.once.Do(func() { close(b.entered) })
 	<-b.release
-	return b.SessionStore.GetSession(ctx, tokenHash)
+	return b.SessionStore.Authenticate(ctx, tokenHash)
 }
 
 // blockingSessionStore is the store with only its session lookup stalled.

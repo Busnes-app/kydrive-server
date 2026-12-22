@@ -352,40 +352,49 @@ func (s *Store) Authorize(ctx context.Context, user, workspace string, need int)
 	return authorize(ctx, s.db, user, workspace, need)
 }
 
+// Workspaces lists what user may see, or with administration every workspace of the org the
+// administrator acts in. Its reads share one read transaction: one pool connection.
 func (s *Store) Workspaces(ctx context.Context, user string, administration bool) ([]Workspace, error) {
 	if isPeer(ctx) {
 		return nil, ErrDenied
 	}
-	org, err := adminOrg(ctx, s.db, user) // the administrator's selected org, else the user's own
+	var out []Workspace
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		out = []Workspace{}
+		org, err := adminOrg(ctx, tx, user) // the administrator's selected org, else the user's own
+		if err != nil {
+			return err
+		}
+		if administration {
+			if err := admin(ctx, tx, user); err != nil {
+				return err
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var w Workspace
+			var rank int
+			if err = rows.Scan(&w.ID, &w.Name, &w.Quota, &w.TrashDays, &w.KeepVersions, &w.EditorsShare, &w.Kind, &w.Used, &w.Head, &w.Items, &w.Vault, &rank); err != nil {
+				return err
+			}
+			w.Role = []string{"", "reader", "editor", "manager"}[rank]
+			if a, ok := ctx.Value(serviceAccessKey{}).(ServiceAccess); ok && a.Workspace != w.ID {
+				continue
+			}
+			if rank > 0 || administration {
+				out = append(out, w)
+			}
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
 	}
-	if administration {
-		if err := admin(ctx, s.db, user); err != nil {
-			return nil, err
-		}
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Workspace{}
-	for rows.Next() {
-		var w Workspace
-		var rank int
-		if err = rows.Scan(&w.ID, &w.Name, &w.Quota, &w.TrashDays, &w.KeepVersions, &w.EditorsShare, &w.Kind, &w.Used, &w.Head, &w.Items, &w.Vault, &rank); err != nil {
-			return nil, err
-		}
-		w.Role = []string{"", "reader", "editor", "manager"}[rank]
-		if a, ok := ctx.Value(serviceAccessKey{}).(ServiceAccess); ok && a.Workspace != w.ID {
-			continue
-		}
-		if rank > 0 || administration {
-			out = append(out, w)
-		}
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // EnsurePersonalWorkspace creates one private workspace per immutable account ID.
@@ -612,11 +621,21 @@ func (s *Store) addFolder(ctx context.Context, tx *sql.Tx, user string, f Folder
 	}
 	return event(ctx, tx, user, "folder.created", f.ID)
 }
+
+// Folders lists a workspace's folders, authorized and read in one read transaction.
 func (s *Store) Folders(ctx context.Context, user, workspace string, trashed bool) ([]Folder, error) {
-	if err := authorize(ctx, s.db, user, workspace, 1); err != nil {
+	var out []Folder
+	err := s.readTransaction(ctx, func(tx *sql.Tx) (err error) {
+		if err = authorize(ctx, tx, user, workspace, 1); err != nil {
+			return err
+		}
+		out, err = s.queryFolders(ctx, tx, `workspace=? AND trashed=?`, workspace, trashed)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	return s.queryFolders(ctx, s.db, `workspace=? AND trashed=?`, workspace, trashed)
+	return out, nil
 }
 
 const fileColumns = `f.id,f.workspace,f.parent,f.name,f.revision,f.trashed,v.size,v.digest,v.blob,v.sealed,v.created,` + versionMtime
@@ -664,11 +683,21 @@ func (s *Store) File(ctx context.Context, user, id string, need int) (File, erro
 	err = authorizeItem(ctx, s.db, user, f.Workspace, f.Parent, f.ID, need)
 	return f, err
 }
+
+// Files lists a workspace's files, authorized and read in one read transaction.
 func (s *Store) Files(ctx context.Context, user, workspace string, trashed bool) ([]File, error) {
-	if err := authorize(ctx, s.db, user, workspace, 1); err != nil {
+	var out []File
+	err := s.readTransaction(ctx, func(tx *sql.Tx) (err error) {
+		if err = authorize(ctx, tx, user, workspace, 1); err != nil {
+			return err
+		}
+		out, err = s.queryFiles(ctx, tx, `f.workspace=? AND f.trashed=?`, workspace, trashed)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	return s.queryFiles(ctx, s.db, `f.workspace=? AND f.trashed=?`, workspace, trashed)
+	return out, nil
 }
 
 // Publish makes a durably stored immutable blob visible. Caller owns that blob until success.
