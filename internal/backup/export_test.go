@@ -10,7 +10,15 @@ import (
 
 var testBulkRepos sync.Map
 
+// testFencePauses holds, per ledger database, what PauseFence runs inside its fence writes.
+var testFencePauses sync.Map
+
 func init() {
+	testFencePause = func(live *sql.DB) {
+		if f, ok := testFencePauses.Load(live); ok {
+			f.(func())()
+		}
+	}
 	testBulkRepoOverride = func(dataDir string) (string, bool) {
 		v, ok := testBulkRepos.Load(filepath.Clean(dataDir))
 		if !ok {
@@ -78,6 +86,13 @@ func SetCommitSettle(t testing.TB, d time.Duration) {
 
 // ClearFence drops the live cell's restore fence, as if an earlier restore's lease lapsed, so
 // a test can run a second restore against the same cell.
+// PauseFence runs pause inside every fence transaction on live, after its first statement
+// (which takes its snapshot) and before it reads the fence under a row lock.
+func PauseFence(t testing.TB, live *sql.DB, pause func()) {
+	testFencePauses.Store(live, pause)
+	t.Cleanup(func() { testFencePauses.Delete(live) })
+}
+
 func ClearFence(t testing.TB, live *sql.DB) {
 	t.Helper()
 	if _, err := live.Exec(`DELETE FROM server_settings WHERE key='restore_fence'`); err != nil {

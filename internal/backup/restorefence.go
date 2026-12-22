@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // fenceLease is how long a restore fence binds without renewal. bulk-restore renews it before
@@ -21,20 +23,42 @@ var fenceLease = 2 * time.Hour
 // errFenceLapsed: this restore's fence expired, or another restore holds the cell.
 var errFenceLapsed = errors.New("the restore fence lapsed")
 
-// updateFence reads the live cell's fence under a row lock and writes what next returns.
+// updateFence reads the live cell's fence under a row lock and writes what next returns. On
+// PostgreSQL every transaction is serializable, so a concurrent writer can end it with a
+// serialization failure or a deadlock: like the store's transactions it is then run again
+// (qmark.Retry), which next allows, as it only decides from the fence it is given.
 func updateFence(ctx context.Context, live *sql.DB, next func(drive.RestoreFence, time.Time) (drive.RestoreFence, error)) error {
+	return qmark.Retry(ctx, func() error { return updateFenceOnce(ctx, live, next) })
+}
+
+// fenceError names what failed and the PostgreSQL error code, never the server's message or
+// connection details. The code also lets qmark.Retry see a serialization failure.
+func fenceError(what string, err error) error {
+	if code := qmark.SQLState(err); code != "" {
+		return fmt.Errorf("restore fence: %s (SQLSTATE %s)", what, code)
+	}
+	return errors.New("restore fence: " + what)
+}
+
+// testFencePause, set only by tests, runs inside the transaction after its first statement.
+var testFencePause func(live *sql.DB)
+
+func updateFenceOnce(ctx context.Context, live *sql.DB, next func(drive.RestoreFence, time.Time) (drive.RestoreFence, error)) error {
 	tx, err := live.BeginTx(ctx, nil)
 	if err != nil {
-		return errors.New("restore fence: cannot open a transaction on the ledger database")
+		return fenceError("cannot open a transaction on the ledger database", err)
 	}
 	defer tx.Rollback()
 	now := time.Now()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'',?) ON CONFLICT(key) DO NOTHING`, drive.RestoreFenceSetting, now.UTC()); err != nil {
-		return errors.New("restore fence: cannot write the ledger database")
+		return fenceError("cannot write the ledger database", err)
+	}
+	if testFencePause != nil {
+		testFencePause(live)
 	}
 	var v string
 	if err := tx.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key=? FOR UPDATE`, drive.RestoreFenceSetting).Scan(&v); err != nil {
-		return errors.New("restore fence: cannot read the ledger database")
+		return fenceError("cannot read the ledger database", err)
 	}
 	cur, err := drive.ParseRestoreFence(v)
 	if err != nil {
@@ -45,9 +69,12 @@ func updateFence(ctx context.Context, live *sql.DB, next func(drive.RestoreFence
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE server_settings SET value=?,updated_at=? WHERE key=?`, f.String(), now.UTC(), drive.RestoreFenceSetting); err != nil {
-		return errors.New("restore fence: cannot write the ledger database")
+		return fenceError("cannot write the ledger database", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fenceError("cannot commit to the ledger database", err)
+	}
+	return nil
 }
 
 // acquireFence takes the cell's fence for holder: refused while another restore holds it, or

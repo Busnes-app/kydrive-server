@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
+  every other transaction is, instead of failing the restore after its copies were written.
+  Its errors now name the PostgreSQL error code.
 - **A database outage no longer signs anyone out.** When the store cannot check a session,
   device token or service token, KyDrive answers 503 `{"code":"unavailable"}` with
   `Retry-After: 5` instead of 401 or `authenticated: false`; only a missing, expired or revoked
