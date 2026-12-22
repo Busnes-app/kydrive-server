@@ -6,12 +6,16 @@ Interface and behaviour changes, newest first.
 
 - **An organization purge also deletes its vault usage rows.** The per-organization and
   per-member vault charges (`drive_vault_usage`) are now removed in the purge's final
-  transaction, and drive schema 58 removes the rows of organizations purged earlier. Usage
+  transaction. Every purge pass also deletes, in batches, any left by an earlier release or by
+  an older replica during a rolling deploy, and expired completion leases and waiters. Usage
   still survives vault deletion. A test now fails when a table holding organization rows is
-  neither purged nor listed as kept on purpose.
-- **A multi-tenant server refuses to start on an unreadable restore fence.** A restore fence
-  that cannot be read or parsed stops startup with the setting's name and what to do, instead
-  of being ignored. Single-tenant startup is unchanged.
+  neither purged, nor deleted with a purged row by `ON DELETE CASCADE`, nor listed as kept on
+  purpose.
+- **A malformed restore fence stops a multi-tenant cell.** The fence must be exactly
+  `<holder> <expires> held|imported`. A multi-tenant server refuses to start on one that is
+  not, with the setting's name and what to do, and a running one stops serving every
+  organization when such a value appears. A fence that cannot be read for a database error
+  asks to try again and check the database. Single-tenant startup is unchanged.
 - **Limiter keys are stored as rotating hashes.** Every per-address rate-limit key (and the
   per-account sign-in window's client part) is now an `iphash` bucket token: a keyed hash of
   the IPv4 address or IPv6 /64 under an in-memory key that rotates every 24 hours. No limiter

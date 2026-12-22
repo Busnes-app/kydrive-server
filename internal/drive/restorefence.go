@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -55,20 +55,47 @@ func (f RestoreFence) String() string {
 	return f.Holder + " " + strconv.FormatInt(f.Expires.UnixMilli(), 10) + " " + state
 }
 
-// ParseRestoreFence parses a fence value; an empty one is no fence.
+// ErrMalformedRestoreFence is a fence value that was read and is not well-formed.
+var ErrMalformedRestoreFence = errors.New("malformed restore fence")
+
+// A fence value is well-formed when it is empty (no fence) or exactly "<holder> <expires>
+// <state>": holder lowercase letters, digits and hyphens (a restore's UUID), expires 1 to 18
+// decimal digits (Unix ms), state held or imported, one space between each. ParseRestoreFence
+// and fenceServes are this one definition in Go and in SQL; a cell serves only with no fence
+// or a well-formed held one (TestRestoreFenceDefinitionsAgree).
+var fenceForm = regexp.MustCompile(`^([a-z0-9-]+) ([0-9]{1,18}) (held|imported)$`)
+
+// ParseRestoreFence parses a fence value; an empty one is no fence. Anything else not
+// well-formed is ErrMalformedRestoreFence.
 func ParseRestoreFence(v string) (RestoreFence, error) {
 	if v == "" {
 		return RestoreFence{}, nil
 	}
-	parts := strings.Fields(v)
-	if len(parts) != 3 || parts[0] == "" || (parts[2] != "held" && parts[2] != "imported") {
-		return RestoreFence{}, errors.New("malformed restore fence")
+	m := fenceForm.FindStringSubmatch(v)
+	if m == nil {
+		return RestoreFence{}, ErrMalformedRestoreFence
 	}
-	ms, err := strconv.ParseInt(parts[1], 10, 64)
+	ms, err := strconv.ParseInt(m[2], 10, 64) // 18 digits always fit
 	if err != nil {
-		return RestoreFence{}, errors.New("malformed restore fence")
+		return RestoreFence{}, ErrMalformedRestoreFence
 	}
-	return RestoreFence{Holder: parts[0], Expires: time.UnixMilli(ms), Imported: parts[2] == "imported"}, nil
+	return RestoreFence{Holder: m[1], Expires: time.UnixMilli(ms), Imported: m[3] == "imported"}, nil
+}
+
+// fenceServes is SQL true when fence value v (an SQL expression, never NULL) lets the cell
+// serve: empty, or well-formed and held. It uses only replace and LIKE, alike on SQLite and
+// PostgreSQL: removing every allowed character must leave exactly the two separating spaces,
+// and removing the digits must leave the second space right after the first.
+func fenceServes(v string) string {
+	strip := func(v, chars string) string {
+		for _, c := range chars {
+			v = `replace(` + v + `,'` + string(c) + `','')`
+		}
+		return v
+	}
+	digits := strip(v, "0123456789")
+	return `(` + v + `='' OR (` + strip(digits, "abcdefghijklmnopqrstuvwxyz-") + `='  ' AND ` + v + ` LIKE '% held' AND ` + v + ` NOT LIKE ' %' AND ` + v + ` NOT LIKE '%  %' AND ` +
+		digits + ` LIKE '%  held' AND ` + v + ` NOT LIKE '% ___________________% held'))`
 }
 
 type queryRower interface {

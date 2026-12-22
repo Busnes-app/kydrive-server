@@ -10,7 +10,7 @@ import (
 // new (SQLite moves over by migrate-postgres), so it starts at the latest version; an entry
 // appended to schema needs its PostgreSQL form here too, and TestPostgresSchemaIsCurrent fails
 // until it has one.
-const postgresVersion = 58
+const postgresVersion = 57
 
 // postgresTables is every drive table at postgresVersion without org_id, which
 // tenancySchema adds as on SQLite. SQLite's INTEGER is 64-bit, so it is BIGINT here.
@@ -335,14 +335,6 @@ func (s *Store) createPostgres(ctx context.Context) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(57)`); err != nil {
-			return err
-		}
-		fallthrough
-	case 57:
-		if _, err := tx.ExecContext(ctx, purgedVaultUsageSchema); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(58)`); err != nil {
 			return err
 		}
 		return tx.Commit()

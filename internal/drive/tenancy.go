@@ -228,7 +228,8 @@ func orgAvailable(o, status string) string {
 		// A restored cell serves no customer org until its replay of KyIdentity's feeds is done.
 		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `')))` +
 		// A database a bulk restore superseded serves no org at all (restorefence.go).
-		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND value LIKE '% imported')`
+		// A fence that is not well-formed may be one that says so: it serves nothing either.
+		` AND NOT EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND NOT ` + fenceServes(`COALESCE(value,' ')`) + `)`
 }
 
 // sameOrg is true when workspace $W is in user $U's org. Both are column references.

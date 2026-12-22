@@ -438,6 +438,9 @@ func ReconcileOnce(ctx context.Context, s *Store, at time.Time) (more bool, err 
 	return more, err
 }
 
+// LeftBatch is how many rows one statement of the purge pass's leftover cleanup deletes.
+const LeftBatch = leftBatch
+
 // FenceBatch is how many fences of each kind one prune transaction reconciles.
 const FenceBatch = fenceBatch
 

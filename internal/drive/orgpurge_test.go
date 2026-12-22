@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -80,8 +81,9 @@ func (o *orgs) orgLeft(t *testing.T, org string) map[string]int {
 }
 
 // Every table with an org column is either emptied of the org by its purge (orgRows, its
-// key, its workspaces), goes with a row the purge deletes (a foreign key to that table), or
-// is listed in KeptAfterOrgPurge with why. A new org table has to choose.
+// key, its workspaces), goes with a row the purge deletes (a foreign key to that table ON
+// DELETE CASCADE: SET NULL would leave the row), or is listed in KeptAfterOrgPurge with why.
+// A new org table has to choose.
 func TestEveryOrgTableIsPurgedOrKept(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
@@ -97,7 +99,7 @@ func TestEveryOrgTableIsPurgedOrKept(t *testing.T) {
 		}
 		withParent := false
 		for parent := range purged {
-			withParent = withParent || references(t, o.db, table, parent)
+			withParent = withParent || cascades(t, o.db, table, parent)
 		}
 		if !withParent {
 			t.Errorf("%s holds org rows that an org purge neither deletes (orgRows) nor keeps (KeptAfterOrgPurge)", table)
@@ -740,9 +742,10 @@ func (f fakeStorage) HideKey(ctx context.Context, key string) (bool, error) {
 	return f.key(ctx, key)
 }
 
-// Drive schema 58 drops the vault charges of orgs purged before the purge deleted them, and
-// only theirs. Rerunning it from 57 is the upgrade path on both backends.
-func TestSchemaDropsPurgedOrgsVaultUsage(t *testing.T) {
+// Every purge pass deletes the vault charges an org purge left behind (one from an earlier
+// release, or an older replica's during a rolling deploy) a batch at a time, and only a purged
+// org's; and the expired completion leases and waiters a quiet cell never admitted past.
+func TestPurgePassDropsLeftovers(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
 	o.exec(t, `INSERT INTO drive_orgs(id,status) VALUES('org-c','active')`)
@@ -750,18 +753,31 @@ func TestSchemaDropsPurgedOrgsVaultUsage(t *testing.T) {
 		o.exec(t, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'hash')`, org, "vault-"+org, "vault-"+org)
 		noErr(t, "charge", drive.ChargeVault(o.ctx, o.d, org, "vault-"+org, org[len(org)-1:]+"1", "transition", 2, 10))
 	}
-	// As an older release left it: org-b purged, its charges still there. org-c is deleted and
-	// waiting for its purge, which deletes its charges itself.
+	// As an older replica leaves it: org-b purged, its charges still there, more than one batch.
 	o.exec(t, `UPDATE drive_orgs SET status='deleted',purged=1 WHERE id='org-b'`)
-	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-c'`)
-	o.exec(t, `DELETE FROM drive_schema WHERE version=58`)
-	_, err := drive.OpenMulti(o.ctx, o.db, testKey)
-	noErr(t, "reopen", err)
-	usage := func(org string) int { return o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id=?`, org) }
-	if a, b, c := usage("org-a"), usage("org-b"), usage("org-c"); a != 2 || b != 0 || c != 2 {
-		t.Fatalf("vault usage rows: org-a %d (want 2), purged org-b %d (want 0), unpurged org-c %d (want 2)", a, b, c)
+	var rows []string
+	for i := range 2*drive.LeftBatch + 3 {
+		rows = append(rows, fmt.Sprintf("('org-b','','member-%04d',1,1)", i))
 	}
-	if o.count(t, `SELECT COUNT(*) FROM drive_schema WHERE version=58`) != 1 {
-		t.Fatal("schema 58 not recorded")
+	o.exec(t, `INSERT INTO drive_vault_usage(org_id,pool,user_id,items,bytes) VALUES `+strings.Join(rows, ","))
+	// org-c is deleted and waiting for its purge, which deletes its charges itself.
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-c'`)
+	now := time.Now().UnixMilli()
+	o.exec(t, `INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES
+('lease-expired','quiet','org-a',1,?,?),('lease-live','quiet','org-a',1,?,?),('waiter-gone','quiet','org-a',1,?,0),('waiter-live','quiet','org-a',1,?,0)`,
+		now, now-1, now, now+60_000, now-2*60_000, now)
+	_, err := o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	usage := func(org string) int { return o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id=?`, org) }
+	if a, b, c := usage("org-a"), usage("org-b"), usage("org-c"); a != 2 || b != 0 || c != 0 {
+		t.Fatalf("vault usage rows: org-a %d (want 2), purged org-b %d (want 0), purged now org-c %d (want 0)", a, b, c)
+	}
+	if left := strings.Join(strs(t, o.db, `SELECT session FROM drive_completions ORDER BY session`), ","); left != "lease-live,waiter-live" {
+		t.Fatalf("completions left: %s", left)
+	}
+	_, err = o.d.PurgeOrgs(o.ctx) // nothing left: a rerun changes nothing
+	noErr(t, "rerun", err)
+	if usage("org-a") != 2 {
+		t.Fatal("a rerun deleted a live org's charges")
 	}
 }

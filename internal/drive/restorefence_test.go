@@ -125,15 +125,44 @@ func TestOpenRefusesAnUnreadableRestoreFence(t *testing.T) {
 		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
 			drive.RestoreFenceSetting, v)
 	}
-	for _, bad := range []string{"restore-1 imported", "restore-1 soon held", "restore-1 1 imported extra"} {
+	for _, bad := range []string{"restore-1 imported", "restore-1 soon held", "restore-1 1 imported extra", "restore-1 123 imported "} {
 		setFence(bad)
 		_, err := drive.OpenMulti(o.ctx, o.db, testKey)
-		if err == nil || !strings.Contains(err.Error(), "cannot read the restore fence") || !strings.Contains(err.Error(), "serve the restored one") {
+		if err == nil || !strings.Contains(err.Error(), "is malformed") || !strings.Contains(err.Error(), "serve the restored one") {
 			t.Fatalf("fence %q: open = %v, want a refusal that says what to do", bad, err)
 		}
 	}
 	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour)}.String())
 	if _, err := drive.OpenMulti(o.ctx, o.db, testKey); err != nil {
 		t.Fatalf("a held fence: %v", err)
+	}
+}
+
+// The fence that startup reads (ParseRestoreFence) and the one every request checks
+// (orgServing) are one definition: written after startup, each value serves an org exactly
+// when startup would open the database.
+func TestRestoreFenceDefinitionsAgree(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	values := []string{
+		"", "restore-1 123 held", "restore-1 123 imported", "4f9c1d2e-8a7b-4c3d-9e0f-1a2b3c4d5e6f 1797933466000 held",
+		"restore-1 123 imported ", "restore-1 123 held ", " restore-1 123 held", "restore-1  123 held", "restore-1 123  held",
+		"restore-1\t123 held", "restore-1 123 held\n", "restore-1 123 imported\n", "Restore-1 123 held", "restore-1 123 HELD",
+		"restore-1 123 Held", "restore-1 12a held", "restore-1 -1 held", "restore-1 +1 held", "restore-1 0 held",
+		"restore-1 123456789012345678 held", "restore-1 1234567890123456789 held", "restore-1 held", "123 held", "held",
+		"restore-1 123 held extra", "restore-1 123 heldx", "restore-1 123 xheld", "restore_1 123 held", "restore%1 123 held",
+		"restore-1 1_3 held", " 123 held", "restore-1  held", "a 1 held", "- 0 held", "r\u00e9 1 held", "restore-1 123 imported held", "restore-1 1 2 held",
+	}
+	for _, v := range values {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, v)
+		f, err := drive.ParseRestoreFence(v)
+		serves := err == nil && !f.Imported
+		_, active, err := o.d.OrgActive(o.ctx, "org-a")
+		noErr(t, "org active", err)
+		_, openErr := drive.OpenMulti(o.ctx, o.db, testKey)
+		if active != serves || (openErr == nil) != serves {
+			t.Errorf("fence %q: request check serves %v, startup opens %v, want both %v", v, active, openErr == nil, serves)
+		}
 	}
 }

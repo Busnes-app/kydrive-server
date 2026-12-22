@@ -80,6 +80,15 @@ func references(t *testing.T, db *sql.DB, child, parent string) bool {
 	return len(strs(t, db, `SELECT "table" FROM pragma_foreign_key_list(?) WHERE "table"=?`, child, parent)) > 0
 }
 
+// cascades reports whether child has a foreign key to parent that deletes child's rows with
+// their parent row (ON DELETE CASCADE).
+func cascades(t *testing.T, db *sql.DB, child, parent string) bool {
+	if testdb.Postgres() {
+		return len(strs(t, db, `SELECT 1 FROM pg_constraint WHERE contype='f' AND confdeltype='c' AND conrelid=?::regclass AND confrelid=?::regclass`, child, parent)) > 0
+	}
+	return len(strs(t, db, `SELECT "table" FROM pragma_foreign_key_list(?) WHERE "table"=? AND on_delete='CASCADE'`, child, parent)) > 0
+}
+
 // orgIDColumn is table's org_id: whether it is NOT NULL, and its default as SQL text.
 func orgIDColumn(db *sql.DB, table string) (notNull bool, def string, err error) {
 	var d sql.NullString
