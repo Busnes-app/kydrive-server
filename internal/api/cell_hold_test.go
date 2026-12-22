@@ -119,6 +119,12 @@ func TestCellHoldEndsNothing(t *testing.T) {
 	if _, err := m.db.Exec(`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
+	// A public link answers as the last reading says: its org is suspended, so it is gone,
+	// as it would be without the hold. Sessions and devices are still only held.
+	if got := requests["public link"](); got.Code != http.StatusNotFound {
+		t.Fatalf("suspended during a stale reading, public link: %d %s, want 404", got.Code, got.Body.String())
+	}
+	delete(requests, "public link")
 	held("suspended during a stale reading")
 	set(drive.OrgsFreshUntil, "99999999999")
 	if got := send(t, m.srv, "GET", files, "", user, ""); got.Code != http.StatusUnauthorized {
@@ -283,4 +289,37 @@ func TestKyPostDuringACellHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	code(t, status(), http.StatusNotFound, "no_user")
+}
+
+// A hold that begins between an administrator's authentication and the role check is answered
+// as the hold, not as a missing role.
+func TestAdminRouteWhenAHoldBegins(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	hooked := &afterAuthSessions{SessionStore: m.st.Sessions()}
+	srv := api.NewServer(m.cfg, &afterAuthStore{Store: m.st, sessions: hooked})
+	t.Cleanup(srv.Close)
+	call := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/settings/kypost", nil)
+		req.AddCookie(m.session["staff"])
+		api.SignCSRFForTest(srv, req)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	if w := call(); w.Code != http.StatusOK {
+		t.Fatal("before:", w.Code, w.Body.String())
+	}
+	hooked.after = func() {
+		if _, err := m.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'restore-1 123 HELD',CURRENT_TIMESTAMP)`, drive.RestoreFenceSetting); err != nil {
+			t.Error(err)
+		}
+	}
+	unavailable(t, "a hold begun after authentication", call())
+	if _, err := m.db.Exec(`DELETE FROM server_settings WHERE key=?`, drive.RestoreFenceSetting); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(); w.Code != http.StatusOK {
+		t.Fatal("after:", w.Code, w.Body.String())
+	}
 }

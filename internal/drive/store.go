@@ -41,6 +41,17 @@ type Store struct {
 	// afterRedeem runs once a device redemption has committed, before the approving sign-in is
 	// checked again (SetAfterRedeemHook). For tests.
 	afterRedeem func()
+	// pause runs at named points between two reads that must agree (SetPauseForTest): between
+	// OpenPublicLink's read and its counting transaction ("public-open"), and inside the
+	// snapshots of SharedWithMe and People before their hold is read ("shared", "people").
+	// For tests.
+	pause func(at string)
+}
+
+func (s *Store) pauseAt(at string) {
+	if s.pause != nil {
+		s.pause(at)
+	}
 }
 
 // SetAfterRedeemHook installs a callback invoked once a device redemption has committed and

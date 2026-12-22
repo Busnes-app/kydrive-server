@@ -8,7 +8,8 @@ Interface and behaviour changes, newest first.
   cannot vouch for an organization (its directory reading is out of date, a restore replay is
   pending, or the restore fence does not let it serve), every request for that organization is
   answered 503 `{"code":"unavailable"}` with `Retry-After`: sessions, linked devices, service
-  tokens, sign-in, staff password recovery, KyPost and public links alike. Nothing is signed
+  tokens, sign-in, staff password recovery, administrator routes, KyPost and any public link
+  that would otherwise download (every other link stays a 404). Nothing is signed
   out, unlinked or revoked, and the idle limits of sessions and devices in use keep moving, so
   each works again once the reading is current. Files, uploads, shares and public links stay
   unavailable for the whole time. An organization or account that is really suspended,

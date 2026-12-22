@@ -216,8 +216,13 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || isPeer(ctx) {
 		return nil, ErrDenied
 	}
-	// g: every share reaching the user.
-	rows, err := s.db.QueryContext(ctx, `SELECT g.kind,g.rid,g.workspace,g.role,COALESCE(f.name,d.name),COALESCE(f.parent,d.parent),
+	// The list and the hold from one snapshot (readTransaction), as Workspaces reads them: a
+	// hold that begins or ends between two reads never answers with an empty list.
+	best := map[string]SharedItem{}
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		clear(best)
+		// g: every share reaching the user.
+		rows, err := tx.QueryContext(ctx, `SELECT g.kind,g.rid,g.workspace,g.role,COALESCE(f.name,d.name),COALESCE(f.parent,d.parent),
  CASE WHEN p.workspace IS NULL THEN w.name ELSE COALESCE((SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=p.owner),p.owner_name) END
  FROM (SELECT CAST(? AS TEXT) AS u) q
  JOIN (SELECT s.resource_kind AS kind,s.resource_id AS rid,s.workspace,s.role,s.principal_kind AS pk,s.principal_id AS pid FROM drive_shares s) g
@@ -230,30 +235,33 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
  AND `+activePrincipal("q.u")+` AND `+sameOrg("q.u", "g.workspace")+`
  AND (p.workspace IS NULL OR `+activePrincipal("p.owner")+`)
  AND `+rankSQL("q.u", "g.workspace")+`<CASE g.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END`, user)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var i SharedItem
+			var stored string
+			if err = rows.Scan(&i.Kind, &i.ID, &i.Workspace, &i.Role, &stored, &i.Parent, &i.WorkspaceName); err != nil {
+				return err
+			}
+			i.Name = stored
+			if prev, ok := best[i.ID]; !ok || Rank(i.Role) > Rank(prev.Role) {
+				best[i.ID] = i
+			}
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		if len(best) == 0 {
+			s.pauseAt("shared")
+			return heldOr(ctx, tx, user, nil)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-	best := map[string]SharedItem{}
-	for rows.Next() {
-		var i SharedItem
-		var stored string
-		if err = rows.Scan(&i.Kind, &i.ID, &i.Workspace, &i.Role, &stored, &i.Parent, &i.WorkspaceName); err != nil {
-			return nil, err
-		}
-		i.Name = stored
-		if prev, ok := best[i.ID]; !ok || Rank(i.Role) > Rank(prev.Role) {
-			best[i.ID] = i
-		}
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	if len(best) == 0 {
-		if err := heldOr(ctx, s.db, user, nil); err != nil {
-			return nil, err
-		}
 	}
 	out := make([]SharedItem, 0, len(best))
 	nk := s.wsNames(ctx, s.db)
@@ -281,20 +289,35 @@ func (s *Store) People(ctx context.Context, user, q string) ([]Person, error) {
 		return nil, ErrInvalid
 	}
 	like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	rows, err := s.db.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username FROM (SELECT CAST(? AS TEXT) AS u) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\') AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, like, like)
+	var out []Person
+	// The matches and the hold from one snapshot: a held caller's empty answer is ErrHeld.
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		out = []Person{}
+		rows, err := tx.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username FROM (SELECT CAST(? AS TEXT) AS u) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\') AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, like, like)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p Person
+			if err = rows.Scan(&p.ID, &p.Name, &p.Username); err != nil {
+				return err
+			}
+			out = append(out, p)
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		if len(out) == 0 {
+			s.pauseAt("people")
+			return heldOr(ctx, tx, user, nil)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Person{}
-	for rows.Next() {
-		var p Person
-		if err = rows.Scan(&p.ID, &p.Name, &p.Username); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // SetEditorsShare lets a shared workspace's managers allow its editors to share, up to their role.

@@ -113,14 +113,30 @@ func ValidPublicID(id string) bool { return publicIDPattern.MatchString(id) }
 // bound first by every caller): uploaded, not revoked or released, unexpired, under its
 // download limit, and its owner an active principal in a served org.
 func publicLive(l string) string {
-	return l + `.blob<>'' AND ` + l + `.revoked_at=0 AND ` + l + `.released=0 AND ` + l + `.expires>? AND ` + l + `.downloads<` + l + `.max_downloads AND ` + activePrincipal(l+".owner")
+	return publicUsable(l) + ` AND ` + activePrincipal(l+".owner")
 }
 
-// publicHeldOr is ErrHeld for link id whose org is held (cellHolds): the link is unavailable,
-// not gone, and a recipient is told to try again. Otherwise it is refusal.
-func publicHeldOr(ctx context.Context, q queryer, id string, refusal error) error {
+// publicUsable is publicLive without its owner test: the link's own state.
+func publicUsable(l string) string {
+	return l + `.blob<>'' AND ` + l + `.revoked_at=0 AND ` + l + `.released=0 AND ` + l + `.expires>? AND ` + l + `.downloads<` + l + `.max_downloads`
+}
+
+// publicHeld is true while link l would be live (publicLive) but for a hold of its owner's org
+// (cellHolds): the owner active, the org active and enabled as last read, and held. Same
+// placeholder as publicLive.
+func publicHeld(l string) string {
+	return publicUsable(l) + ` AND EXISTS(SELECT 1 FROM users hu JOIN drive_orgs ho ON ho.id=hu.org_id WHERE hu.id=` + l + `.owner AND hu.status='active' AND ho.status='active' AND ho.enabled=1 AND (` + cellServing("ho") + `) AND ` + cellHolds("ho") + `)`
+}
+
+// publicHeldOr is ErrHeld for link id when only a hold of its org (publicHeld) keeps it from
+// being downloaded at now, its owner's monthly bytes included: such a link is unavailable,
+// not gone, and a recipient is told to try again. Any other link, a revoked, expired, used-up
+// or unfinished one included, is refusal, as without a hold, so a hold tells a recipient no
+// more than a live answer would. Read it in the transaction that read the refusal.
+func publicHeldOr(ctx context.Context, q queryer, id string, now time.Time, refusal error) error {
 	var held bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_public_links l JOIN drive_orgs ho ON ho.id=l.org_id WHERE l.id=? AND (`+cellServing("ho")+`) AND `+cellHolds("ho")+`)`, id).Scan(&held); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_public_links l WHERE `+publicHeld("l")+` AND l.id=? AND l.org_id IS NOT NULL
+AND l.size+COALESCE((SELECT bytes FROM drive_public_link_usage u WHERE u.owner=l.owner AND u.org_id=l.org_id AND u.month=?),0)<=?)`, now.Unix(), id, month(now), PublicMonthlyBytes).Scan(&held); err != nil {
 		return err
 	}
 	if held {
@@ -429,11 +445,16 @@ func (s *Store) AcknowledgeStrike(ctx context.Context, user, id string) error {
 // owner's spent monthly bytes included, is ErrNotFound.
 func (s *Store) PublicLinkInfo(ctx context.Context, id string) (size, expires int64, err error) {
 	now := time.Now()
-	err = s.db.QueryRowContext(ctx, `SELECT l.size,l.expires FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id IS NOT NULL
+	// The link and the hold from one snapshot: a hold that ends between two reads never
+	// answers a link that works as gone.
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT l.size,l.expires FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id IS NOT NULL
 AND l.size+COALESCE((SELECT bytes FROM drive_public_link_usage u WHERE u.owner=l.owner AND u.org_id=l.org_id AND u.month=?),0)<=?`, now.Unix(), id, month(now), PublicMonthlyBytes).Scan(&size, &expires)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = publicHeldOr(ctx, s.db, id, ErrNotFound)
-	}
+		if errors.Is(err, sql.ErrNoRows) {
+			return publicHeldOr(ctx, tx, id, now, ErrNotFound)
+		}
+		return err
+	})
 	return size, expires, err
 }
 
@@ -444,13 +465,17 @@ func (s *Store) OpenPublicLink(ctx context.Context, blobs objects.Store, id stri
 	now := time.Now()
 	var org, owner, blob string
 	var size int64
-	err := s.db.QueryRowContext(ctx, `SELECT l.org_id,l.owner,l.blob,l.size FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=?`, now.Unix(), id).Scan(&org, &owner, &blob, &size)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, publicHeldOr(ctx, s.db, id, ErrNotFound)
-	}
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT l.org_id,l.owner,l.blob,l.size FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=?`, now.Unix(), id).Scan(&org, &owner, &blob, &size)
+		if errors.Is(err, sql.ErrNoRows) {
+			return publicHeldOr(ctx, tx, id, now, ErrNotFound)
+		}
+		return err
+	})
 	if err != nil {
 		return nil, 0, err
 	}
+	s.pauseAt("public-open")
 	k, err := s.keysOf(ctx, s.db, "CAST(? AS TEXT)", org)
 	if err != nil {
 		return nil, 0, err
@@ -466,7 +491,10 @@ func (s *Store) OpenPublicLink(ctx context.Context, blobs objects.Store, id stri
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		// The row's limits sit in the outer WHERE too, so they hold at any isolation level:
 		// PostgreSQL rechecks a waiting UPDATE's own WHERE against the new row, not its subquery.
-		if err := exactlyOne(rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET downloads=downloads+1 WHERE downloads<max_downloads AND revoked_at=0 AND released=0 AND id IN (SELECT l.id FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id=?)`, now.Unix(), id, org))); err != nil {
+		// A hold that began since the read is still a hold, read in this transaction.
+		if err := exactlyOne(rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET downloads=downloads+1 WHERE downloads<max_downloads AND revoked_at=0 AND released=0 AND id IN (SELECT l.id FROM drive_public_links l WHERE `+publicLive("l")+` AND l.id=? AND l.org_id=?)`, now.Unix(), id, org))); errors.Is(err, ErrNotFound) {
+			return publicHeldOr(ctx, tx, id, now, ErrNotFound)
+		} else if err != nil {
 			return err
 		}
 		// One conditional statement reserves the bytes, so the cap holds at any isolation level.
