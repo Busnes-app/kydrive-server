@@ -310,14 +310,41 @@ const orgUsageJoined = `COALESCE(u.bytes,0)+COALESCE(v.bytes,0)`
 // reportPage is the most reports one BeginReports call freezes (the contract's batch).
 const reportPage = 500
 
+// freezePage is the most orgs one freezeReports transaction locks: its quota locks are entries
+// in PostgreSQL's shared lock table, and each org's writers wait while the page holds them.
+const freezePage = 100
+
+// busyWait is the longest one busy org's freeze waits for its quota writer, and busyBudget the
+// longest one BeginReports call waits on busy orgs in all; past it a busy org is only tried.
+const (
+	busyWait   = 2 * time.Second
+	busyBudget = 5 * time.Second
+)
+
+// BusyOrgs are orgs whose report could not be frozen because a writer held them past the wait
+// (busyWait, busyBudget). Nothing of theirs changed: each stays due or unanswered and is tried
+// again on the next pass. BeginReports joins it into its error, apart from failed orgs.
+type BusyOrgs []string
+
+func (b BusyOrgs) Error() string {
+	return "drive: orgs busy, reported on a later pass: " + strings.Join(b, ", ")
+}
+
+// errOrgBusy is a freeze that ran out of its lock wait (SQLSTATE 55P03): nothing was taken.
+var errOrgBusy = errors.New("drive: org busy")
+
 // BeginReports freezes up to 500 reports (the contract's batch): every unanswered one, and,
 // for orgs not fenced by a stale answer, each one due (report_due) or, when full, each whose
 // drive bytes changed, that has no grant, or whose grant has less than half its life left.
-// The candidates are read in one query, and each page of them freezes in one transaction
-// (freezeReports); a page that fails whole is retried an org at a time, so one org that cannot
-// be reported never starves the rest. Orgs come in ID order after after, so a caller pages with
-// the last report's org. Staff and deleted orgs are never reported. An org that fails is
-// skipped and its error returned with the reports.
+// The candidates are read in one query, and each page of up to freezePage freezes in one
+// transaction (freezeReports) that never waits while it holds locks: an org a writer holds
+// is left to freezeReport afterwards, in its own transaction that waits at most busyWait,
+// within busyBudget for the call. A page that fails whole is frozen an org at a time the same
+// way, so one org that cannot be reported never starves the rest. Reports come in org ID order
+// after after, so a caller pages with the last report's org; a busy org left behind is tried
+// on the next pass, which starts from the beginning. Staff and deleted orgs are never
+// reported. An org that fails is skipped and its error returned with the reports; busy orgs
+// still waiting are returned as BusyOrgs in the error.
 func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]PoolReport, error) {
 	if !s.Multi() {
 		return nil, ErrNotFound
@@ -341,89 +368,125 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	}
 	var out []PoolReport
 	var errs []error
+	var busy BusyOrgs
+	budget := busyBudget
+	one := func(org string) {
+		r, ok, err := s.freezeReportWithin(ctx, org, &budget)
+		switch {
+		case errors.Is(err, errOrgBusy):
+			busy = append(busy, org)
+		case err != nil:
+			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
+		case ok:
+			out = append(out, r)
+		}
+	}
 	for len(orgs) > 0 && len(out) < reportPage && ctx.Err() == nil {
-		page := orgs[:min(len(orgs), reportPage-len(out))]
+		page := orgs[:min(len(orgs), freezePage, reportPage-len(out))]
 		orgs = orgs[len(page):]
-		reports, failed, err := s.freezeReports(ctx, page)
+		reports, failed, held, err := s.freezeReports(ctx, page)
 		if err != nil {
 			// One org that cannot be read must not starve the others: freeze the page an org
 			// at a time; each org's error is returned beside every report frozen.
-			reports, failed = nil, nil
-			for _, org := range page {
-				r, ok, err := s.freezeReport(ctx, org)
-				if err != nil {
-					failed = append(failed, fmt.Errorf("org %s: %w", org, err))
-				} else if ok {
-					reports = append(reports, r)
-				}
-			}
+			reports, failed, held = nil, nil, page
 		}
 		out = append(out, reports...)
 		errs = append(errs, failed...)
+		// Each in its own transaction, holding no other org's locks while it waits.
+		for _, org := range held {
+			if len(out) == reportPage || ctx.Err() != nil {
+				break
+			}
+			one(org)
+		}
+	}
+	slices.SortFunc(out, func(a, b PoolReport) int { return strings.Compare(a.OrgID, b.OrgID) })
+	if len(busy) > 0 {
+		errs = append(errs, busy)
 	}
 	return out, errors.Join(errs...)
 }
 
 // freezeReports is freezeReport for a page of orgs in one transaction: an unanswered report
 // is returned unchanged, and an org that needs one has a new report frozen. On PostgreSQL it
-// runs READ COMMITTED and first takes every org's quota advisory lock, in ID order, then locks
-// their drive_orgs rows FOR UPDATE, and reads their bytes in a later statement, as
-// freezeReport does for one org, so each waits for its in-flight quota writer to commit. An
-// org that cannot be reported is returned in failed; err fails the page whole.
-func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolReport, failed []error, err error) {
-	in := `?` + strings.Repeat(`,?`, len(orgs)-1)
-	ids := make([]any, len(orgs))
-	for i, org := range orgs {
-		ids[i] = org
-	}
+// runs READ COMMITTED and never waits: it tries each org's quota advisory lock, locks the
+// drive_orgs rows of those it got FOR UPDATE SKIP LOCKED, and reads their bytes in a later
+// statement, so each frozen org's in-flight quota writer has committed. An org whose lock or
+// row another transaction holds is returned in held, untouched, for freezeReport. An org that
+// cannot be reported is returned in failed; err fails the page whole.
+func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolReport, failed []error, held []string, err error) {
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		out, failed = nil, nil
-		forUpdate := ""
+		out, failed, held = nil, nil, nil
+		locked, forUpdate := orgs, ""
 		if s.pg {
-			if _, err := tx.ExecContext(ctx, `SELECT COUNT(pg_advisory_xact_lock(hashtextextended('kydrive quota org '||l.id,0))) FROM (SELECT id FROM drive_orgs WHERE id IN (`+in+`) ORDER BY id) l`, ids...); err != nil {
+			// The page's own IDs, materialized, so the lock is tried for them and nothing else.
+			values := `(CAST(? AS TEXT))` + strings.Repeat(`,(CAST(? AS TEXT))`, len(orgs)-1)
+			var err error
+			if locked, err = column(ctx, tx, `WITH page(id) AS MATERIALIZED (VALUES `+values+`) SELECT id FROM page WHERE pg_try_advisory_xact_lock(hashtextextended('kydrive quota org '||id,0)) ORDER BY id`, anys(orgs)...); err != nil {
 				return err
 			}
-			forUpdate = " FOR UPDATE"
+			forUpdate = " FOR UPDATE SKIP LOCKED"
 		}
 		type state struct {
-			r                      PoolReport
-			inflight, due, nogrant bool
-			left, now              int64
+			r                            PoolReport
+			live, inflight, due, nogrant bool
+			left, now                    int64
 		}
 		var states []state
-		rows, err := tx.QueryContext(ctx, `SELECT id,report_seq,report_used,report_want,report_sent,report_inflight=1,report_due=1,grant_ceiling IS NULL,grant_expires-unixepoch(),unixepoch() FROM drive_orgs WHERE id IN (`+in+`) AND seeded=0 AND status<>'deleted' AND report_stale=0 ORDER BY id`+forUpdate, ids...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var o state
-			if err := rows.Scan(&o.r.OrgID, &o.r.Seq, &o.r.UsedBytes, &o.r.WantBytes, &o.r.Sent, &o.inflight, &o.due, &o.nogrant, &o.left, &o.now); err != nil {
-				rows.Close()
+		seen := map[string]bool{}
+		if len(locked) > 0 {
+			in := `?` + strings.Repeat(`,?`, len(locked)-1)
+			rows, err := tx.QueryContext(ctx, `SELECT id,seeded=0 AND status<>'deleted' AND report_stale=0,report_seq,report_used,report_want,report_sent,report_inflight=1,report_due=1,grant_ceiling IS NULL,grant_expires-unixepoch(),unixepoch() FROM drive_orgs WHERE id IN (`+in+`) ORDER BY id`+forUpdate, anys(locked)...)
+			if err != nil {
 				return err
 			}
-			states = append(states, o)
+			for rows.Next() {
+				var o state
+				if err := rows.Scan(&o.r.OrgID, &o.live, &o.r.Seq, &o.r.UsedBytes, &o.r.WantBytes, &o.r.Sent, &o.inflight, &o.due, &o.nogrant, &o.left, &o.now); err != nil {
+					rows.Close()
+					return err
+				}
+				seen[o.r.OrgID] = true
+				if o.live {
+					states = append(states, o)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
+		// Rows are never deleted (a purged org keeps its tombstone), so an org not read was held.
+		for _, org := range orgs {
+			if !seen[org] {
+				held = append(held, org)
+			}
+		}
+		var frozen []string
+		for _, o := range states {
+			frozen = append(frozen, o.r.OrgID)
 		}
 		used := map[string]int64{}
-		rows, err = tx.QueryContext(ctx, `SELECT o.id,`+orgUsageJoined+` FROM drive_orgs o`+orgUsageJoin(in)+` WHERE o.id IN (`+in+`)`, slices.Concat(ids, ids, ids)...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var org string
-			var bytes int64
-			if err := rows.Scan(&org, &bytes); err != nil {
-				rows.Close()
+		if len(frozen) > 0 {
+			in := `?` + strings.Repeat(`,?`, len(frozen)-1)
+			ids := anys(frozen)
+			rows, err := tx.QueryContext(ctx, `SELECT o.id,`+orgUsageJoined+` FROM drive_orgs o`+orgUsageJoin(in)+` WHERE o.id IN (`+in+`)`, slices.Concat(ids, ids, ids)...)
+			if err != nil {
 				return err
 			}
-			used[org] = bytes
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
+			for rows.Next() {
+				var org string
+				var bytes int64
+				if err := rows.Scan(&org, &bytes); err != nil {
+					rows.Close()
+					return err
+				}
+				used[org] = bytes
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
 		}
 		var values []string
 		var args []any
@@ -451,17 +514,37 @@ func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolRep
 		if len(values) == 0 {
 			return nil
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE drive_orgs SET report_seq=v.column2,report_used=v.column3,report_want=v.column4,report_sent=v.column5,report_inflight=1,report_due=0 FROM (VALUES `+strings.Join(values, ",")+`) AS v WHERE drive_orgs.id=v.column1`, args...)
+		_, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_seq=v.column2,report_used=v.column3,report_want=v.column4,report_sent=v.column5,report_inflight=1,report_due=0 FROM (VALUES `+strings.Join(values, ",")+`) AS v WHERE drive_orgs.id=v.column1`, args...)
 		return err
 	})
-	return out, failed, err
+	return out, failed, held, err
+}
+
+func anys(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}
+
+// freezeReportWithin is freezeReport waiting at most busyWait for the org's locks, and no
+// longer than what is left of budget, which it spends; with none left it only tries them. It
+// returns errOrgBusy when the wait ran out.
+func (s *Store) freezeReportWithin(ctx context.Context, org string, budget *time.Duration) (PoolReport, bool, error) {
+	wait := min(busyWait, max(*budget, time.Millisecond))
+	start := time.Now()
+	r, ok, err := s.freezeReport(ctx, org, wait)
+	*budget -= time.Since(start)
+	return r, ok, err
 }
 
 // freezeReport returns org's unanswered report, or freezes a new one when it needs one.
 // On PostgreSQL it runs READ COMMITTED, acquiring the org's quota advisory lock before
 // locking drive_orgs FOR UPDATE (matching poolFits's lock order) so it waits for any
-// in-flight quota writer to commit before reading orgBytes.
-func (s *Store) freezeReport(ctx context.Context, org string) (r PoolReport, ok bool, err error) {
+// in-flight quota writer to commit before reading orgBytes; it waits at most wait for those
+// locks (lock_timeout) and returns errOrgBusy, having changed nothing, when that runs out.
+func (s *Store) freezeReport(ctx context.Context, org string, wait time.Duration) (r PoolReport, ok bool, err error) {
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		r, ok = PoolReport{}, false
 		var inflight, due, nogrant bool
@@ -469,6 +552,10 @@ func (s *Store) freezeReport(ctx context.Context, org string) (r PoolReport, ok 
 		r.OrgID = org
 		forUpdate := ""
 		if s.pg {
+			// lock_timeout 0 is no limit, so never less than a millisecond.
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, max(wait.Milliseconds(), 1))); err != nil {
+				return err
+			}
 			if err := lockOrgQuota(ctx, tx, org); err != nil {
 				return err
 			}
@@ -500,6 +587,9 @@ func (s *Store) freezeReport(ctx context.Context, org string) (r PoolReport, ok 
 		ok = err == nil
 		return err
 	})
+	if err != nil && strings.Contains(err.Error(), "(SQLSTATE 55P03)") {
+		return PoolReport{}, false, errOrgBusy
+	}
 	return r, ok, err
 }
 

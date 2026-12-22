@@ -440,6 +440,9 @@ func ReconcileOnce(ctx context.Context, s *Store, at time.Time) (more bool, err 
 // FenceBatch is how many fences of each kind one prune transaction reconciles.
 const FenceBatch = fenceBatch
 
+// BusyBudget is how long one BeginReports call waits on busy orgs in all.
+const BusyBudget = busyBudget
+
 // OrgBytes is orgBytes for org, read on its own.
 func OrgBytes(ctx context.Context, s *Store, org string) (int64, error) {
 	var n int64
