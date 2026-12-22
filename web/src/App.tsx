@@ -46,6 +46,8 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<DriveUser | null>(null);
   const [notice, setNotice] = useState('');
   const [hostedSignedOut, setHostedSignedOut] = useState(false);
+  // The server could not check the session (503 or another failure): not a sign-out.
+  const [unavailable, setUnavailable] = useState(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
@@ -64,32 +66,37 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('hashchange', sync);
   }, []);
 
-  useEffect(() => {
-    const checkAuth = async () => {
-      try {
-        const authResp = await fetch('/api/auth/me');
-        const a: unknown = authResp.ok ? await authResp.json() : null;
-        if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
-          const scope = a.keyring_scope;
-          setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
-          setUser(a.user);
-          if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
-          if (typeof a.version === 'string') setVersion(a.version);
-          await loadSettings();
-        } else {
-          // A session that ended elsewhere (back-channel logout) takes the cached key with it.
-          const open = await loadSettings(true);
-          if (typeof open?.keyring_issuer === 'string') await clearKeyring();
-        }
-      } catch (err) {
-        console.error('Initialization error:', err);
-      } finally {
-        setLoading(false);
+  // loadSession reads who is signed in: at start, and after a sign-in, so a server that cannot
+  // check the new session shows "unavailable" rather than a signed-in page.
+  const loadSession = async () => {
+    try {
+      const authResp = await fetch('/api/auth/me');
+      if (!authResp.ok) {
+        // An outage is not a sign-out: keep the session and the cached key, and offer a retry.
+        setUnavailable(true);
+        return;
       }
-    };
+      const a: unknown = await authResp.json();
+      if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
+        const scope = a.keyring_scope;
+        setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
+        setUser(a.user);
+        if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
+        if (typeof a.version === 'string') setVersion(a.version);
+        await loadSettings();
+      } else if (isRecord(a) && a.authenticated === false) {
+        // A session that ended elsewhere (back-channel logout) takes the cached key with it.
+        const open = await loadSettings(true);
+        if (typeof open?.keyring_issuer === 'string') await clearKeyring();
+      }
+    } catch (err) {
+      console.error('Initialization error:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
 
-    checkAuth();
-  }, []);
+  useEffect(() => { void loadSession(); }, []);
 
   // The app rail: once per signed-in account. Any failure leaves it hidden.
   useEffect(() => {
@@ -125,15 +132,6 @@ export const App: React.FC = () => {
     return null;
   };
 
-  const loadPreferences = async () => {
-    const resp = await fetch('/api/auth/me');
-    if (!resp.ok) return;
-    const a: unknown = await resp.json();
-    if (!isRecord(a)) return;
-    if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
-    if (typeof a.version === 'string') setVersion(a.version);
-  };
-
   const changeOpenInNewTab = async (value: boolean) => {
     setOpenInNewTab(value);
     const resp = await secureFetch('/api/auth/preferences', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ open_in_new_tab: value }) }).catch(() => null);
@@ -146,7 +144,7 @@ export const App: React.FC = () => {
     if (typeof settings?.keyring_issuer === 'string') await clearKeyring();
     const resp = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
     if (!resp?.ok) {
-      setNotice('Sign out failed. Try again.');
+      setNotice('Sign out failed, so you are still signed in here. Try again.');
       return;
     }
     // Drop everything the previous account loaded; settings may hold admin-only fields.
@@ -172,6 +170,10 @@ export const App: React.FC = () => {
     );
   }
 
+  if (!user && unavailable) return <SignInNotice title={`${names.drive} is temporarily unavailable`}>
+    <button type="button" onClick={() => location.reload()}>Try again</button>
+  </SignInNotice>;
+
   if (!user) {
     if (hostedSignedOut || settings?.sso_required === true) return <HostedSignIn signedOut={hostedSignedOut} issuer={typeof settings?.keyring_issuer === 'string' ? settings.keyring_issuer : ''} />;
     if (!settings) return <SignInNotice title="Couldn’t load sign-in">
@@ -184,11 +186,10 @@ export const App: React.FC = () => {
         appName={names.drive}
         sso={settings.sso_enabled === true}
         domainRouting={settings.sso_domain_routing === true}
-        onSuccess={(u) => {
+        onSuccess={() => {
           setNotice('');
-          if (isDriveUser(u)) setUser(u);
-          void loadSettings();
-          void loadPreferences();
+          setLoading(true);
+          void loadSession();
         }}
       />
       </>

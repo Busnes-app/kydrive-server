@@ -66,7 +66,7 @@ it('keeps the session on a failed sign-out and resets the shell on success', asy
   await waitFor(() => expect(screen.getByRole('button', { name: 'Server settings' }).getAttribute('aria-current')).toBe('page'));
 
   fireEvent.click(screen.getAllByRole('button', { name: 'Sign out' })[0]);
-  expect((await screen.findByText(/Sign out failed/)).closest('[role="alert"]')).toBeTruthy();
+  expect((await screen.findByText(/Sign out failed, so you are still signed in/)).closest('[role="alert"]')).toBeTruthy();
   expect(screen.getAllByRole('button', { name: 'Sign out' })[0]).toBeTruthy();
 
   const settingsReads = fetcher.mock.calls.filter(([u]) => String(u) === '/api/settings').length;
@@ -205,4 +205,24 @@ it('names the app from the brand config, never from the app_name setting', async
   expect(screen.getAllByText(names.drive).length).toBeGreaterThan(0);
   fireEvent.click(screen.getAllByRole('button', { name: `© ${new Date().getFullYear()} · MIT License` })[0]);
   expect(within(screen.getByRole('dialog')).getByText(brandLine(true))).toBeTruthy();
+});
+
+it('shows unavailable, not the signed-in page, when the session cannot be read right after sign-in', async () => {
+  const { App } = await import('./App');
+  let signedIn = false;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === '/api/auth/me') return signedIn
+      ? Response.json({ error: 'KyDrive is temporarily unavailable; try again', code: 'unavailable' }, { status: 503 })
+      : Response.json({ authenticated: false });
+    if (url.startsWith('/api/settings')) return Response.json({ app_name: 'Test Server' });
+    return Response.json({});
+  }));
+  render(<App />);
+  const signIn = await screen.findByRole('button', { name: 'Fake sign in' });
+  signedIn = true;
+  fireEvent.click(signIn);
+  expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Server settings' })).toBeNull();
 });

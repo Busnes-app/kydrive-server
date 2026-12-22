@@ -1,0 +1,146 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+)
+
+// A store that cannot answer never reads as signed out: every way in answers 503 and never runs
+// the handler, while a missing or revoked credential still gets its own answer. Clients sign
+// out, relink or wipe only on those answers, never on a 503.
+func TestStoreOutageIsNotASignOut(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServerWith(t, func(c *config.Config) {
+		c.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), WitnessURL: "https://witness.example.test"}
+	})
+	ctx := context.Background()
+	admin := loginAs(t, srv, st, "outadmin", "admin")
+	user := loginAs(t, srv, st, "outuser", "user")
+	if err := st.Groups().ReplaceGroup(ctx, &store.Group{ID: "outgroup", DisplayName: "Out", Members: []string{"usr_outuser"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.Drive().CreateWorkspace(ctx, "usr_outadmin", "Team", 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.Drive().Grant(ctx, "usr_outadmin", w.ID, "outgroup", "manager"); err != nil {
+		t.Fatal(err)
+	}
+	service := strings.Repeat("s", 64)
+	if _, err = st.Drive().CreateServiceToken(ctx, "usr_outuser", w.ID, "Robot", "reader", service); err != nil {
+		t.Fatal(err)
+	}
+	origin := strings.ToLower(strings.TrimRight(cfg.Server.AppURL, "/"))
+	device := linkSigned(t, srv, user, origin)
+	revoked := linkSigned(t, srv, user, origin)
+	rawDB(t, cfg, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE hash=?`, time.Now().Unix(), crypto.SHA256Hex([]byte(revoked.token)))
+	gone := loginAs(t, srv, st, "outgone", "user")
+	rawDB(t, cfg, `DELETE FROM sessions WHERE user_id='usr_outgone'`)
+
+	expect := func(what string, got *httptest.ResponseRecorder, code int, body string) {
+		t.Helper()
+		if got.Code != code || !strings.Contains(got.Body.String(), body) {
+			t.Fatalf("%s: %d %s, want %d with %q", what, got.Code, got.Body.String(), code, body)
+		}
+	}
+	files := "/api/drive/workspaces/" + w.ID + "/files"
+
+	// While the store answers, a missing or ended credential is told so.
+	expect("no session", send(t, srv, "GET", files, "", nil, ""), 401, "Authentication required")
+	expect("revoked session", send(t, srv, "GET", files, "", gone, ""), 401, "Authentication required")
+	expect("revoked session, me", send(t, srv, "GET", "/api/auth/me", "", gone, ""), 200, `"authenticated":false`)
+	expect("unknown service token", send(t, srv, "GET", files, "", nil, strings.Repeat("u", 64)), 401, "Invalid service credential")
+	expect("revoked device", serve(srv, revoked.request("GET", "/api/drive/workspaces", nil)), 401, `"device_revoked"`)
+	expect("revoked device, vault", serve(srv, revoked.request("GET", "/api/vault/account", nil)), 401, `"device_revoked"`)
+	expect("live device", serve(srv, device.request("GET", "/api/drive/workspaces", nil)), 200, "")
+
+	// Then the database goes away.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	unavailable := func(what string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		expect(what, got, http.StatusServiceUnavailable, "")
+		if got.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: no Retry-After", what)
+		}
+		var out struct{ Code string }
+		if json.Unmarshal(got.Body.Bytes(), &out) == nil && out.Code != "" && out.Code != "unavailable" {
+			t.Fatalf("%s: code %q", what, out.Code)
+		}
+	}
+	unavailable("session", send(t, srv, "GET", files, "", user, ""))
+	unavailable("session, me", send(t, srv, "GET", "/api/auth/me", "", user, ""))
+	unavailable("session, settings", send(t, srv, "GET", "/api/settings", "", user, ""))
+	unavailable("session, password", send(t, srv, "POST", "/api/auth/change-password", `{"current_password":"x","new_password":"yyyyyyyyyyyyyyyy"}`, user, ""))
+	unavailable("administrator", send(t, srv, "GET", "/api/backup/status", "", admin, ""))
+	unavailable("service token", send(t, srv, "GET", files, "", nil, service))
+	unavailable("device", serve(srv, device.request("GET", "/api/drive/workspaces", nil)))
+	unavailable("device, account", serve(srv, device.request("GET", "/api/drive/device", nil)))
+	unavailable("device, vault", serve(srv, device.request("GET", "/api/vault/account", nil)))
+	unavailable("revoked device", serve(srv, revoked.request("GET", "/api/drive/workspaces", nil)))
+}
+
+// endFailsOnce fails its first EndSession, as a store outage would.
+type endFailsOnce struct {
+	store.SessionStore
+	failed bool
+}
+
+func (e *endFailsOnce) EndSession(ctx context.Context, tokenHash string) error {
+	if !e.failed {
+		e.failed = true
+		return errors.New("store unavailable")
+	}
+	return e.SessionStore.EndSession(ctx, tokenHash)
+}
+
+type endFailsStore struct {
+	store.Store
+	sessions *endFailsOnce
+}
+
+func (s *endFailsStore) Sessions() store.SessionStore { return s.sessions }
+
+// A sign-out the store could not record is not done: 503, the cookies stay and the session
+// still works, so a retry really ends it.
+func TestSignOutDuringAnOutageKeepsTheSession(t *testing.T) {
+	t.Parallel()
+	_, base, cfg := setupTestServer(t)
+	srv := api.NewServer(cfg, &endFailsStore{Store: base, sessions: &endFailsOnce{SessionStore: base.Sessions()}})
+	t.Cleanup(srv.Close)
+	cookie := loginAs(t, srv, base, "outsignout", "user")
+	signedIn := func() bool {
+		var me struct{ Authenticated bool }
+		out := send(t, srv, "GET", "/api/auth/me", "", cookie, "")
+		if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &me) != nil {
+			t.Fatalf("me %d %s", out.Code, out.Body.String())
+		}
+		return me.Authenticated
+	}
+	out := send(t, srv, "POST", "/api/auth/logout", "", cookie, "")
+	if out.Code != http.StatusServiceUnavailable || len(out.Result().Cookies()) != 0 {
+		t.Fatalf("failed sign-out: %d %s, cookies %v", out.Code, out.Body.String(), out.Result().Cookies())
+	}
+	if !signedIn() {
+		t.Fatal("a sign-out that failed ended the session")
+	}
+	out = send(t, srv, "POST", "/api/auth/logout", "", cookie, "")
+	if out.Code != 200 || len(out.Result().Cookies()) == 0 {
+		t.Fatalf("retried sign-out: %d %s", out.Code, out.Body.String())
+	}
+	if signedIn() {
+		t.Fatal("the retried sign-out left the session valid")
+	}
+}

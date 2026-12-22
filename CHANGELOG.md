@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A database outage no longer signs anyone out.** When the store cannot check a session,
+  device token or service token, KyDrive answers 503 `{"code":"unavailable"}` with
+  `Retry-After: 5` instead of 401 or `authenticated: false`; only a missing, expired or revoked
+  credential gets 401. The web app keeps its session and cached keyring key on a 503 and
+  offers a retry. A sign-out the server could not record answers 503 and keeps the session
+  cookies, so retrying really signs out; the page says the sign-out is not done.
 - **A signed-in drive listing takes two database connections, not seven or eight.** Session
   authentication reads the session, the account and whether it may sign in in one statement,
   with nothing cached, so revocation, disabled accounts and org changes still refuse the next

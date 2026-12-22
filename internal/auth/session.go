@@ -30,6 +30,19 @@ var ErrPasswordChangeRequired = errors.New("password change required")
 
 var ErrExportOnly = errors.New("export-only session")
 
+// SignedOut reports whether an Authenticate error means the request has no valid session: no
+// cookie, no such session, or one that expired or was refused. Any other error that is not
+// Restricted is the store failing to answer, which must never read as signed out.
+func SignedOut(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionExpired)
+}
+
+// Restricted reports whether an Authenticate error is a valid session this route refuses:
+// export-only, or waiting for a password change.
+func Restricted(err error) bool {
+	return errors.Is(err, ErrExportOnly) || errors.Is(err, ErrPasswordChangeRequired)
+}
+
 type SessionManager struct {
 	store  store.Store
 	config config.SecurityConfig
@@ -298,9 +311,11 @@ func (sm *SessionManager) writeCSRFCookie(w http.ResponseWriter, rawSession stri
 
 // RevokeSession ends the active session and clears the browser cookies.
 func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	var err error
 	if raw := sm.SessionToken(r); raw != "" {
-		err = sm.store.Sessions().EndSession(ctx, crypto.SHA256Hex([]byte(raw)))
+		// A session that could not be ended keeps its cookies, so a retry really ends it.
+		if err := sm.store.Sessions().EndSession(ctx, crypto.SHA256Hex([]byte(raw))); err != nil {
+			return err
+		}
 	}
 
 	http.SetCookie(w, &http.Cookie{
@@ -325,5 +340,5 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 		Domain:   sm.config.CookieDomain,
 	})
 
-	return err
+	return nil
 }

@@ -161,8 +161,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
-		log.Printf("sign-out: session not ended: %v", err)
-		s.writeError(w, http.StatusInternalServerError, "Failed to sign out")
+		// The session is still valid and its cookies stay: the page says sign-out is not done.
+		s.writeUnavailable(w, err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"logged_out": true})
@@ -170,6 +170,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	user, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !auth.SignedOut(err) {
+		// An outage is not a sign-out: the page keeps its session and tries again.
+		s.writeUnavailable(w, err)
+		return
+	}
 	if err != nil {
 		s.writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
 		return

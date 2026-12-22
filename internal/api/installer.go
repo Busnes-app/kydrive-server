@@ -49,8 +49,12 @@ func (s *Server) allowDedicated(w http.ResponseWriter, r *http.Request, dedicate
 	if !strings.HasPrefix(r.URL.Path, "/api/drive/") {
 		return true
 	}
-	if err != nil {
+	if errors.Is(err, store.ErrInstallerRecord) {
 		s.writeError(w, 500, "Administrator separation unavailable")
+		return false
+	}
+	if err != nil {
+		s.writeUnavailable(w, err)
 		return false
 	}
 	if !dedicated {

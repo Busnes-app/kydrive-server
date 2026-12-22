@@ -1235,7 +1235,7 @@ func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Auth
 	}
 	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Installer: installer}
 	if unreadable != 0 {
-		a.InstallerErr = errInstallerRecord
+		a.InstallerErr = ErrInstallerRecord
 	}
 	return a, nil
 }

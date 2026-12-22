@@ -137,7 +137,9 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 	return r, nil
 }
 
-var errInstallerRecord = errors.New("invalid installer ownership record")
+// ErrInstallerRecord is an installer ownership record that cannot be read: dedicated-account
+// separation fails closed on it. Any other InstallerAdministrator error is the store failing.
+var ErrInstallerRecord = errors.New("invalid installer ownership record")
 
 // installerAdminSQL is InstallerAdministrator as a boolean SQL expression of the user ID
 // expression user, for Authenticate's one statement. It finds the account's record by its
@@ -171,7 +173,7 @@ func (s *SQLStore) InstallerAdministrator(ctx context.Context, id string) (bool,
 		}
 		var owned installerIdentity
 		if json.Unmarshal([]byte(raw), &owned) != nil {
-			return false, errInstallerRecord
+			return false, ErrInstallerRecord
 		}
 		if owned.UserID == id && owned.Role == "admin" {
 			return true, nil
