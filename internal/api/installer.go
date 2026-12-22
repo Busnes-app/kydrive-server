@@ -6,8 +6,10 @@ import (
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"log"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ApplyInstaller compares desired configuration with the server's immutable
@@ -44,12 +46,42 @@ func (s *Server) allowInstallerActor(w http.ResponseWriter, r *http.Request, use
 	return s.allowDedicated(w, r, dedicated, err)
 }
 
+// reportInstallerRecord logs the server_settings key of an unreadable installer record, never
+// its value, at most once a minute per key, so an operator knows which row to repair while
+// dedicated-administrator separation keeps refusing.
+func (s *Server) reportInstallerRecord(err error) {
+	key := "unknown"
+	var bad *store.InstallerRecordError
+	if errors.As(err, &bad) {
+		key = bad.Key
+	}
+	now := time.Now()
+	s.installerLogMu.Lock()
+	if s.installerLogged == nil {
+		s.installerLogged = map[string]time.Time{}
+	}
+	last, seen := s.installerLogged[key]
+	if seen && now.Sub(last) < time.Minute {
+		s.installerLogMu.Unlock()
+		return
+	}
+	for k, at := range s.installerLogged {
+		if now.Sub(at) >= time.Minute {
+			delete(s.installerLogged, k)
+		}
+	}
+	s.installerLogged[key] = now
+	s.installerLogMu.Unlock()
+	log.Printf("ALERT installer: the installer ownership record in server_settings key %q cannot be read; drive requests that need administrator separation are refused until it is repaired or removed", key)
+}
+
 // allowDedicated is allowInstallerActor given the account's InstallerAdministrator answer.
 func (s *Server) allowDedicated(w http.ResponseWriter, r *http.Request, dedicated bool, err error) bool {
 	if !strings.HasPrefix(r.URL.Path, "/api/drive/") {
 		return true
 	}
 	if errors.Is(err, store.ErrInstallerRecord) {
+		s.reportInstallerRecord(err)
 		s.writeError(w, 500, "Administrator separation unavailable")
 		return false
 	}

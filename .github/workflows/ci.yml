@@ -50,11 +50,18 @@ jobs:
         run: go test -count=1 -timeout=20m ./...
 
   # The PostgreSQL and S3 packages (internal/testdb / KY_TEST_S3_*). Pure in-memory/SQLite-only
-  # packages are already covered by race and fips.
+  # packages are already covered by race and fips. internal/api takes longer than all the others
+  # together, so its tests are dealt over the api legs (scripts/test-api-shard.sh); `packages` runs
+  # the rest. `test` needs this job, so it needs every leg.
   postgres:
+    name: postgres (${{ matrix.leg }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [packages, api-1, api-2]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
@@ -78,6 +85,17 @@ jobs:
             server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/s3.json
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && exit 0; sleep 1; done
           docker logs s3; exit 1
+      # Every test drops its own schema, about 2,000 locks each; the default table holds 6,400 for
+      # all of them together. A service container cannot take a setting, so it restarts here.
+      - name: enlarge PostgreSQL's lock table
+        env:
+          PG: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG" psql -U postgres -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$PG"
+          for _ in $(seq 60); do docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
+          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
       - name: test PostgreSQL and S3 packages
         env:
           KY_TEST_POSTGRES_DSN: postgres://postgres:ci@127.0.0.1:5432/postgres?sslmode=disable
@@ -85,14 +103,26 @@ jobs:
           KY_TEST_S3_BUCKET: kydrive-ci
           KY_TEST_S3_ACCESS_KEY: kydrive-ci
           KY_TEST_S3_SECRET_KEY: kydrive-ci-secret-not-a-real-credential
+          LEG: ${{ matrix.leg }}
+          LEGS: ${{ strategy.job-total }}
         run: |
           set -euo pipefail
+          # Every leg but `packages` is an api shard, so the shard count follows the matrix and a
+          # removed leg cannot take its tests with it. Another kind of leg must change the count.
+          case "$LEG" in
+            packages) ;;
+            api-[1-9]) exec scripts/test-api-shard.sh "${LEG#api-}" "$((LEGS - 1))" -timeout=20m ;;
+            *) echo "unknown leg $LEG" >&2; exit 1 ;;
+          esac
           mapfile -t pkgs < <(git grep -l -E 'KY_TEST_POSTGRES_DSN|KY_TEST_S3_|"github\.com/Busnes-app/kydrive-server/internal/testdb(/migrated)?"' -- '*_test.go' \
             ':!internal/testdb/migrated/*' | xargs -r -n1 dirname | sort -u | sed 's|^|./|')
-          printf 'Testing %d packages:\n' "${#pkgs[@]}"
-          printf '  %s\n' "${pkgs[@]}"
-          test "${#pkgs[@]}" -gt 0
-          go test -race -count=1 -timeout=20m "${pkgs[@]}"
+          rest=()
+          for p in "${pkgs[@]}"; do [ "$p" = ./internal/api ] || rest+=("$p"); done
+          printf 'Testing %d packages, internal/api in its own legs:\n' "${#rest[@]}"
+          printf '  %s\n' "${rest[@]}"
+          test "${#rest[@]}" -gt 0
+          test "${#rest[@]}" -eq "$((${#pkgs[@]} - 1))"
+          go test -race -count=1 -timeout=20m "${rest[@]}"
 
   checks:
     if: github.event.pull_request.draft != true

@@ -22,6 +22,13 @@ Interface and behaviour changes, newest first.
   the organizations past it get their turn. Object
   sweeps read every organization's storage prefix 500 at a time instead of two queries per
   organization, and a single organization's prefix takes one query instead of two.
+- **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
+  every other transaction is, instead of failing the restore after its copies were written.
+  Its errors now name the PostgreSQL error code.
+- **An unreadable installer ownership record is named in the log.** Drive requests that need
+  administrator separation still fail closed on it; the server now logs an alert with the
+  record's `server_settings` key, without its value, at most once a minute, so the operator
+  knows which row to repair or remove.
 - **A stale directory reading refuses access without ending sessions.** While a hosted cell
   cannot vouch for an organization (its directory reading is out of date, a restore replay is
   pending, or the restore fence does not let it serve), every request for that organization is
