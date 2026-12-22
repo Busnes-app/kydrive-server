@@ -509,12 +509,35 @@ func TestUploadDuringSlowStorageGrant(t *testing.T) {
 				return m.callBody("member", "", http.MethodPost, "/api/drive/workspaces/"+ws+"/uploads?revision=0&name="+filename, payload)
 			}
 			if stalled {
-				rec := upload("stalled.txt")
-				if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
-					t.Errorf("unanswered report: want retryable 503, got %d %s", rec.Code, rec.Body)
+				// The last ceiling counts again once the request must have failed, within one
+				// upload's wait, and not a byte past it.
+				set := func(room int) {
+					t.Helper()
+					if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_ceiling=report_used+? WHERE id=?`, room, f.org); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if n := used(); n != 0 {
-					t.Errorf("published %d bytes without the new grant", n)
+				set(len(payload))
+				start := time.Now()
+				if rec := upload("stalled.txt"); rec.Code != http.StatusCreated {
+					t.Errorf("unanswered report: want 201 within the last ceiling, got %d %s", rec.Code, rec.Body)
+				}
+				if waited := time.Since(start); waited < 5*time.Second {
+					t.Errorf("waited %v for the answer", waited)
+				}
+				start = time.Now()
+				if rec := upload("past.txt"); rec.Code != http.StatusRequestEntityTooLarge {
+					t.Errorf("past the last ceiling: want 413, got %d %s", rec.Code, rec.Body)
+				}
+				set(2 * len(payload))
+				if rec := upload("second.txt"); rec.Code != http.StatusCreated {
+					t.Errorf("later in the outage: want 201, got %d %s", rec.Code, rec.Body)
+				}
+				if waited := time.Since(start); waited > 8*time.Second {
+					t.Errorf("waited %v again for the same report", waited)
+				}
+				if n := used(); n != 2*len(payload) {
+					t.Errorf("published %d bytes", n)
 				}
 				return
 			}
@@ -613,14 +636,15 @@ func TestHostedResumableUploadReservesQuota(t *testing.T) {
 	if err != nil || len(reports) == 0 || reports[0].OrgID != "org-a" || reports[0].UsedBytes != int64(2*len("secret plan of org-a")+len(payload)) {
 		t.Fatalf("frozen report must include staged bytes: %+v %v", reports, err)
 	}
-	for _, tc := range []struct{ ceiling, expires, want string }{
-		{"NULL", "0", "storage_grant_missing"},
-		{"report_used", "unixepoch()-1", "storage_grant_expired"},
+	for _, tc := range []struct{ stale, ceiling, expires, want string }{
+		{"0", "NULL", "0", "storage_grant_missing"},
+		{"0", "0", "0", "storage_grant_missing"}, // answered unknown_org
+		{"9", "report_used", "unixepoch()-1", "storage_grant_expired"},
 	} {
-		set(`UPDATE drive_orgs SET report_inflight=0,grant_ceiling=` + tc.ceiling + `,grant_expires=` + tc.expires + ` WHERE id='org-a'`)
+		set(`UPDATE drive_orgs SET report_inflight=0,report_stale=` + tc.stale + `,grant_ceiling=` + tc.ceiling + `,grant_expires=` + tc.expires + ` WHERE id='org-a'`)
 		reason(complete(u), tc.want)
 	}
-	set(`UPDATE drive_orgs SET report_inflight=1,grant_ceiling=report_used,grant_expires=unixepoch()+900 WHERE id='org-a'`)
+	set(`UPDATE drive_orgs SET report_stale=0,report_inflight=1,report_sent=unixepoch(),grant_ceiling=report_used,grant_expires=unixepoch()+900 WHERE id='org-a'`)
 	if out := complete(u); out.Code != 201 {
 		t.Fatalf("complete with exactly the reserved space during a freeze: %d %s", out.Code, out.Body)
 	}

@@ -41,14 +41,20 @@ settings locally.
 
 ### When KyIdentity cannot be reached
 
-On a multi-tenant install, people who are signed in keep reading, moving and deleting files
-for up to 24 hours after the last successful read of `GET /api/suite/orgs`, as do linked
-computers and service tokens. After that every request for a customer org answers 503 until a
+On a multi-tenant install, people who are signed in keep reading, uploading, moving and
+deleting files for up to 24 hours after the last successful read of `GET /api/suite/orgs`, as
+do linked computers and service tokens. After that every request for a customer org answers 503 until a
 read succeeds. Nobody is signed out or unlinked, no local copy is removed, and everything
 works again by itself.
 
-- **New uploads stop within minutes.** Anything that adds bytes needs a storage grant that
-  KyIdentity renews at least every 15 minutes.
+- **Uploads go on up to the last storage ceiling KyIdentity gave the org**, for 24 hours after
+  it last answered a storage report. The first uploads may wait about 10 seconds. An org that
+  reaches that ceiling gets 413 until KyIdentity is back, even if its pool has room. A lower
+  or withdrawn ceiling KyDrive has already received holds. After the 24 hours anything that
+  adds bytes answers 503 with `Retry-After`; an upload under way keeps what it sent and can
+  complete once KyIdentity answers, within its 24-hour session.
+- **A shared pool can be exceeded a little**, when another app is given room KyDrive's last
+  ceiling still covers. The next answered report settles it.
 - **Nobody can sign in anew**, and a hosted session still ends after 8 hours idle or 24 hours.
 - **A suspension made in KyIdentity meanwhile is late**, by up to 24 hours. What KyDrive has
   already read (a disabled account, a suspended org) refuses at once.

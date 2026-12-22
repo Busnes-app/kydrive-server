@@ -34,6 +34,63 @@ func (m *multiAPI) lastPoll(t *testing.T, ago time.Duration) {
 	}
 }
 
+// lastStorageAnswer leaves org-a's grant as a report answered ago and an unanswered one since.
+func (m *multiAPI) lastStorageAnswer(t *testing.T, ago time.Duration) {
+	t.Helper()
+	sec := int64(ago / time.Second)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()-?+?,report_inflight=1,report_sent=unixepoch()-?+60 WHERE id='org-a'`, sec, drive.GrantTTL, sec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A large upload that starts within the day after KyIdentity's last storage answer and ends
+// after it is asked to wait, with what it sent kept; it completes once KyIdentity answers.
+func TestUploadAcrossTheEndOfAStorageOutage(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses
+	ws := "/api/drive/workspaces/" + m.ids["org-a"]["workspace"]
+	m.lastStorageAnswer(t, 24*time.Hour-5*time.Minute)
+	start := m.callBody("a1", "", "POST", ws+"/upload-sessions", `{"name":"large.bin","size":4}`)
+	var u drive.UploadSession
+	if err := json.Unmarshal(start.Body.Bytes(), &u); start.Code != http.StatusCreated || err != nil {
+		t.Fatalf("start within the day: %d %s", start.Code, start.Body)
+	}
+	session := "/api/drive/upload-sessions/" + u.ID
+	m.lastStorageAnswer(t, 24*time.Hour+5*time.Minute)
+	chunk := httptest.NewRequest("PUT", session, strings.NewReader("data"))
+	chunk.Header.Set("Content-Range", "bytes 0-3/4")
+	chunk.AddCookie(m.session["a1"])
+	api.SignCSRFForTest(m.srv, chunk)
+	staged := httptest.NewRecorder()
+	m.srv.ServeHTTP(staged, chunk)
+	if staged.Code != http.StatusNoContent {
+		t.Fatalf("chunk of an open upload: %d %s", staged.Code, staged.Body)
+	}
+	versions := func() int { return m.count(t, `SELECT COUNT(*) FROM drive_versions WHERE size=4`) }
+	for _, c := range []struct{ what, path, body string }{
+		{"completion", session + "/complete", ""},
+		{"a new upload", ws + "/upload-sessions", `{"name":"late.bin","size":1}`},
+	} {
+		if got := m.callBody("a1", "", "POST", c.path, c.body); got.Code != http.StatusServiceUnavailable || got.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s after the day: %d %s, want 503 with Retry-After", c.what, got.Code, got.Body)
+		}
+	}
+	if n := versions(); n != 0 {
+		t.Fatalf("%d versions published after the day", n)
+	}
+	if got := m.call("a1", "", "GET", session); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"received":4`) {
+		t.Fatalf("the upload was not kept: %d %s", got.Code, got.Body)
+	}
+	m.lastStorageAnswer(t, 0)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_inflight=0 WHERE id='org-a'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.call("a1", "", "POST", session+"/complete"); got.Code != http.StatusCreated || versions() != 1 {
+		t.Fatalf("completion after KyIdentity answered: %d %s", got.Code, got.Body)
+	}
+}
+
 // The desktop client removes local copies when it is told its access is gone: a workspace that
 // a list leaves out or that answers 403 or 404, a file that does, a 410 feed, a revoked device.
 // So while KyIdentity's orgs cannot be read, nothing it asks is ever answered that way: up to
@@ -146,20 +203,31 @@ func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			m := setupMultiServer(t)
+			api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses
 			stepUpSession(t, m.st, m.session["a1"], "approve")
 			desktop := linkSigned(t, m.srv, m.session["a1"], strings.ToLower(strings.TrimRight(m.cfg.Server.AppURL, "/")))
 			m.lastPoll(t, 23*time.Hour)
+			m.lastStorageAnswer(t, 23*time.Hour)
+			upload := func() int {
+				return serve(m.srv, desktop.request("POST", "/api/drive/workspaces/"+m.ids["org-a"]["workspace"]+"/upload-sessions", []byte(`{"name":"x.txt","size":4}`))).Code
+			}
 			ask := func() (device, session int) {
 				return serve(m.srv, desktop.request("GET", "/api/drive/workspaces", nil)).Code, m.call("a1", "", "GET", "/api/drive/workspaces").Code
 			}
 			if d, s := ask(); d != http.StatusOK || s != http.StatusOK {
 				t.Fatalf("before: device %d, session %d", d, s)
 			}
+			if got := upload(); got != http.StatusCreated {
+				t.Fatalf("upload before: %d", got)
+			}
 			if _, err := m.db.Exec(change); err != nil {
 				t.Fatal(err)
 			}
 			if d, s := ask(); d != http.StatusUnauthorized || s != http.StatusUnauthorized {
 				t.Fatalf("after: device %d, session %d, want 401", d, s)
+			}
+			if got := upload(); got != http.StatusUnauthorized {
+				t.Fatalf("upload after: %d, want 401", got)
 			}
 		})
 	}
