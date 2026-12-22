@@ -235,7 +235,7 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 	err := s.store.Drive().RefreshLoginTokens(ctx, session, seenRefreshWait, check, func(ctx context.Context, sealed string) (string, error) {
 		t, err := s.openSeenTokens(session, sealed)
 		if err != nil {
-			return "", errors.Join(drive.ErrRefreshRetry, err)
+			return "", errors.Join(drive.ErrRefreshUnspent, err)
 		}
 		call, cancel := context.WithTimeout(ctx, seenRefreshTimeout)
 		t, err = s.kysignon.Refresh(call, t.Refresh)
@@ -245,16 +245,16 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 			ended = true
 			return drive.LoginTokensReauth, nil
 		case sso.RefreshNotPresented(err):
-			return "", errors.Join(drive.ErrRefreshRetry, err)
+			return "", errors.Join(drive.ErrRefreshUnspent, err)
 		case sso.RefreshClientRefused(err):
 			// Not err itself: it quotes the answer.
 			s.seen.pause(seenRefreshPause)
 			log.Printf("ALERT: KyIdentity refused KyDrive's own client at a token refresh (invalid_client): check the client ID and secret. Sign-ins are kept and no token is refreshed for %v", seenRefreshPause)
-			return "", errors.Join(drive.ErrRefreshRetry, errSeenPaused)
+			return "", errors.Join(drive.ErrRefreshUnspent, errSeenPaused)
 		case sso.RefreshRateLimited(err):
 			s.seen.pause(seenRefreshPause)
 			log.Printf("KyIdentity limits the rate of KyDrive's token refreshes (429). Sign-ins are kept and no token is refreshed for %v", seenRefreshPause)
-			return "", errors.Join(drive.ErrRefreshRetry, errSeenPaused)
+			return "", errors.Join(drive.ErrRefreshUnspent, errSeenPaused)
 		}
 		if code, after := sso.RefreshTryLater(err); code != "" {
 			// The token may be spent; the retry then gets invalid_grant above.
