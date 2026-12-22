@@ -324,3 +324,79 @@ func TestReadLedgerSeesARecorderItWaitedFor(t *testing.T) {
 		t.Fatalf("the ledger missed an erasure committed while its lock waited: %+v", r.l.Erasures)
 	}
 }
+
+// touchFence commits a write to the fence row from another session, so a fence transaction
+// whose snapshot is older fails to lock it with a serialization failure (SQLSTATE 40001).
+func (e *restoreEnv) touchFence(t *testing.T) {
+	if _, err := e.live.Exec(`UPDATE server_settings SET updated_at=CURRENT_TIMESTAMP WHERE key='restore_fence'`); err != nil {
+		t.Error(err)
+	}
+}
+
+// A serialization failure on a fence write is retried, as every serializable transaction is:
+// here each fence transaction's first attempt meets a concurrent write to the fence row.
+func TestRestoreFenceRetriesASerializationFailure(t *testing.T) {
+	e := newRestoreEnv(t, "")
+	ctx := context.Background()
+	if err := e.blobs.Remove(ctx, e.blob); err != nil {
+		t.Fatal(err)
+	}
+	// The row exists before the restore, so every touch is a concurrent update of it.
+	e.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES('restore_fence','',CURRENT_TIMESTAMP)`)
+	live := e.ledger(t)
+	var attempts, touched atomic.Int32
+	backup.PauseFence(t, live, func() {
+		if attempts.Add(1)%2 == 1 {
+			touched.Add(1)
+			e.touchFence(t)
+		}
+	})
+	if err := backup.RestorePinned(ctx, openCapsule(t, e.payload), e.hosted.S3(), live, false); err != nil {
+		t.Fatal("a serialization failure on the fence failed the restore:", err)
+	}
+	// Acquire, the renewal before the copy and the one at the end: each failed once.
+	if touched.Load() < 3 || attempts.Load() < 2*touched.Load() || e.current(t) != 1 {
+		t.Fatalf("%d fence attempts, %d conflicts, %d current", attempts.Load(), touched.Load(), e.current(t))
+	}
+}
+
+// The closing fence write failing for good leaves the copy current and the restore
+// unfinished; the error names the SQLSTATE and nothing of the database, and a rerun finishes it.
+func TestRestoreFenceFailureAtTheEndIsRepairedByARerun(t *testing.T) {
+	e := newRestoreEnv(t, "")
+	ctx := context.Background()
+	if err := e.blobs.Remove(ctx, e.blob); err != nil {
+		t.Fatal(err)
+	}
+	live := e.ledger(t)
+	var copied atomic.Bool
+	e.proxy.After(func(r *http.Request) {
+		if isNewBlobWrite(r) {
+			copied.Store(true)
+		}
+	})
+	backup.PauseFence(t, live, func() {
+		if copied.Load() {
+			e.touchFence(t) // every attempt after the copy, so the retries run out
+		}
+	})
+	opened := openCapsule(t, e.payload)
+	err := backup.RestorePinned(ctx, opened, e.hosted.S3(), live, false)
+	if err == nil || err.Error() != "restore fence: cannot read the ledger database (SQLSTATE 40001)" {
+		t.Fatalf("the closing fence write: %v", err)
+	}
+	if e.current(t) != 1 {
+		t.Fatalf("%d current after the copy", e.current(t))
+	}
+	if _, err := backup.BeginImport(ctx, opened+"/data", live); err == nil || !strings.Contains(err.Error(), "has not finished") {
+		t.Fatal("an unfinished restore could be imported:", err)
+	}
+	copied.Store(false)
+	if err := backup.RestorePinned(ctx, opened, e.hosted.S3(), live, false); err != nil || e.current(t) != 1 {
+		t.Fatalf("rerun: %v, %d current", err, e.current(t))
+	}
+	finish, err := backup.BeginImport(ctx, opened+"/data", live)
+	if err != nil || finish == nil {
+		t.Fatal("the rerun did not finish the restore:", err)
+	}
+}

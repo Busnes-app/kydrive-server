@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
+  every other transaction is, instead of failing the restore after its copies were written.
+  Its errors now name the PostgreSQL error code.
 - **An unreadable installer ownership record is named in the log.** Drive requests that need
   administrator separation still fail closed on it; the server now logs an alert with the
   record's `server_settings` key, without its value, at most once a minute, so the operator

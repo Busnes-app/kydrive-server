@@ -156,8 +156,12 @@ func TestPinnedRestoreJournalsItsWrites(t *testing.T) {
 	objects.PublishLimit = time.Second
 	var late atomic.Bool
 	late.Store(true)
+	var held, inFlight atomic.Int32
 	e.proxy.After(func(r *http.Request) {
 		if late.Load() && isNewBlobWrite(r) {
+			held.Add(1)
+			inFlight.Add(1)
+			defer inFlight.Add(-1)
 			select { // stored; the client gives up first
 			case <-r.Context().Done():
 			case <-time.After(3 * time.Second):
@@ -168,7 +172,12 @@ func TestPinnedRestoreJournalsItsWrites(t *testing.T) {
 	if err := e.restore(t, opened); err == nil {
 		t.Fatal("a restore whose write timed out succeeded")
 	}
-	time.Sleep(3 * time.Second)
+	// Every late write has been answered: nothing of the first run is still in flight.
+	for deadline := time.Now().Add(time.Minute); held.Load() == 0 || inFlight.Load() != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("late writes: %d held, %d still in flight", held.Load(), inFlight.Load())
+		}
+	}
 	if e.current(t) != 0 {
 		t.Fatal("a copy the service committed after the timeout is current")
 	}
