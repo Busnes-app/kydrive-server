@@ -207,38 +207,24 @@ func DirectorySubject(ctx context.Context, users UserStore, subject string) (*Us
 	return user, err
 }
 
-// ActivePrincipal reports whether u may act: active, and in an active, enabled org. A store
-// without a drive (PostgreSQL) has no orgs.
-func ActivePrincipal(ctx context.Context, st Store, u *User) (bool, error) {
-	if u.Status != "active" {
-		return false, nil
-	}
-	if st.Drive() == nil {
-		return true, nil
-	}
-	return st.Drive().ActivePrincipal(ctx, u.ID)
-}
+// Principal is the test Standing applies (drive.Principal).
+type Principal = drive.Principal
 
-// Held reports whether u's cell holds u's org (drive.UserHeld): then a false ActivePrincipal
-// is the cell's state, not an answer about u. A store without a drive holds nothing.
-func Held(ctx context.Context, st Store, u *User) (bool, error) {
-	if st.Drive() == nil {
-		return false, nil
-	}
-	return st.Drive().UserHeld(ctx, u.ID)
-}
+// The tests Standing applies: an active principal (active, in an active, enabled org); an
+// administrator (role admin, an active principal and, on a multi-tenant drive, in the staff
+// org, D9); an export-only member (drive.ExportPrincipal).
+const (
+	Member   = drive.Member
+	Admin    = drive.Admin
+	Exporter = drive.Exporter
+)
 
-// Administrator reports whether u may administer: role admin, an active principal, and on a
-// multi-tenant drive in the staff org (D9).
-func Administrator(ctx context.Context, st Store, u *User) (bool, error) {
-	if u.Role != "admin" {
-		return false, nil
-	}
-	if ok, err := ActivePrincipal(ctx, st, u); err != nil || !ok {
-		return false, err
-	}
+// Standing reports whether u passes p, and whether u's cell holds u's org (drive.Standing),
+// from one read: while held, a false ok is the cell's state, not an answer about u, and the
+// caller answers ErrHeld. A store without a drive (PostgreSQL) has no orgs and holds nothing.
+func Standing(ctx context.Context, st Store, u *User, p Principal) (ok, held bool, err error) {
 	if st.Drive() == nil {
-		return true, nil
+		return u.Status == "active" && (p != Admin || u.Role == "admin") && p != Exporter, false, nil
 	}
-	return st.Drive().Staff(ctx, u.ID)
+	return st.Drive().Standing(ctx, u.ID, p)
 }

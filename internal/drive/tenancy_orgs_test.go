@@ -109,8 +109,11 @@ func TestStaleOrgMirrorServesNothing(t *testing.T) {
 		if known, active, err := d.OrgActive(ctx, "org-a"); err != nil || !known || active {
 			t.Fatalf("%s: stale mirror reports org-a known=%v active=%v: %v", stale, known, active, err)
 		}
-		if held, err := d.OrgHeld(ctx, "org-a"); err != nil || !held {
-			t.Fatalf("%s: stale mirror does not hold org-a: %v %v", stale, held, err)
+		if _, active, held, err := d.OrgStanding(ctx, "org-a"); err != nil || active || !held {
+			t.Fatalf("%s: stale mirror does not hold org-a: active=%v held=%v %v", stale, active, held, err)
+		}
+		if ok, held, err := d.Standing(ctx, "a1", drive.Member); err != nil || ok || !held {
+			t.Fatalf("%s: stale mirror does not hold a1: ok=%v held=%v %v", stale, ok, held, err)
 		}
 		if orgs, err := d.ActiveOrgs(ctx); err != nil || len(orgs) != 1 || orgs[0] != drive.TestStaffOrg {
 			t.Fatalf("%s: stale mirror lists %v (%v), want only the staff org", stale, orgs, err)
@@ -124,8 +127,8 @@ func TestStaleOrgMirrorServesNothing(t *testing.T) {
 		if ok, err := d.ActivePrincipal(ctx, "a1"); err != nil || !ok {
 			t.Fatalf("%s: a successful poll did not restore the member: %v %v", stale, ok, err)
 		}
-		if held, err := d.OrgHeld(ctx, "org-a"); err != nil || held {
-			t.Fatalf("%s: a successful poll left org-a held: %v %v", stale, held, err)
+		if _, active, held, err := d.OrgStanding(ctx, "org-a"); err != nil || !active || held {
+			t.Fatalf("%s: a successful poll left org-a held: active=%v held=%v %v", stale, active, held, err)
 		}
 	}
 }

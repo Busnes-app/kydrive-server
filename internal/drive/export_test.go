@@ -467,6 +467,3 @@ func FilesPausing(ctx context.Context, s *Store, user, workspace string, between
 	})
 	return out, err
 }
-
-// SetPauseForTest runs f at the named points between two reads that must agree (Store.pause).
-func SetPauseForTest(s *Store, f func(at string)) { s.pause = f }

@@ -3,9 +3,11 @@ package api_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -213,8 +215,7 @@ func TestCellHoldKeepsWhatIsInUse(t *testing.T) {
 
 // A sign-in while the cell holds the org is told to try again, not that the account is
 // inactive; once the reading is fresh it signs in.
-func TestSignInDuringACellHold(t *testing.T) {
-	t.Parallel()
+func TestSignInDuringACellHold(t *testing.T) { // not parallel: newFakeKySignOn
 	m, f := multiSSO(t)
 	f.org = "org-a"
 	if _, err := m.db.Exec(`UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
@@ -281,7 +282,9 @@ func TestKyPostDuringACellHold(t *testing.T) {
 	}
 	fresh("1")
 	code(t, status(), http.StatusServiceUnavailable, "unavailable")
-	fresh("99999999999")
+	// The hold ends right after the account's standing is read: still the hold, never no_user.
+	pauseOnce(t, m.st.Drive(), "standing", func() { fresh("99999999999") })
+	code(t, status(), http.StatusServiceUnavailable, "unavailable")
 	if rec := status(); rec.Code != http.StatusOK {
 		t.Fatalf("once fresh: %d %s", rec.Code, rec.Body)
 	}
@@ -321,5 +324,143 @@ func TestAdminRouteWhenAHoldBegins(t *testing.T) {
 	}
 	if w := call(); w.Code != http.StatusOK {
 		t.Fatal("after:", w.Code, w.Body.String())
+	}
+}
+
+// pauseOnce runs f the first time d reaches its pause point at, then nothing more.
+func pauseOnce(t *testing.T, d *drive.Store, at string, f func()) {
+	t.Helper()
+	var once sync.Once
+	d.SetPauseHook(func(got string) {
+		if got == at {
+			once.Do(f)
+		}
+	})
+	t.Cleanup(func() { d.SetPauseHook(nil) })
+}
+
+// A hold that ends between authentication and the role check, or right after the check reads
+// the role, is answered as the hold, never as a missing role: role and hold are one read.
+func TestAdminRouteWhenAHoldEnds(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	hooked := &afterAuthSessions{SessionStore: m.st.Sessions()}
+	srv := api.NewServer(m.cfg, &afterAuthStore{Store: m.st, sessions: hooked})
+	t.Cleanup(srv.Close)
+	call := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/settings/kypost", nil)
+		req.AddCookie(m.session["staff"])
+		api.SignCSRFForTest(srv, req)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		return w
+	}
+	fence := func(on bool) {
+		q := `DELETE FROM server_settings WHERE key=?`
+		if on {
+			q = `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'restore-1 123 HELD',CURRENT_TIMESTAMP)`
+		}
+		if _, err := m.db.Exec(q, drive.RestoreFenceSetting); err != nil {
+			t.Error(err)
+		}
+	}
+	// Authenticated before the fence; the fence lifts as soon as the role check has read.
+	hooked.after = func() { fence(true) }
+	pauseOnce(t, m.st.Drive(), "standing", func() { fence(false) })
+	unavailable(t, "a hold that ended after the role check read", call())
+	if w := call(); w.Code != http.StatusOK {
+		t.Fatal("after:", w.Code, w.Body.String())
+	}
+}
+
+// Password sign-in proves the password before anything about the account or the cell is
+// said: a wrong password is "Invalid credentials" whatever the hold, and the right one for an
+// account the reading shows inactive is 503 while the cell holds its org (a restore replay may
+// not have brought its row back yet), even when the hold ends right after that read; once the
+// hold is over the status counts.
+func TestPasswordSignInDuringAHold(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := m.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ip := 0
+	login := func(user, pass string) *httptest.ResponseRecorder {
+		ip++ // a fresh client each time: the guess windows are not under test
+		return postLogin(m.srv, fmt.Sprintf("192.0.2.%d", 100+ip), map[string]string{"username": user, "password": pass})
+	}
+	refused := login("nobody", "SuperSecretPass123!")
+	if refused.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown account: %d %s", refused.Code, refused.Body.String())
+	}
+	same := func(what string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code != refused.Code || got.Body.String() != refused.Body.String() || got.Header().Get("Retry-After") != "" || sessionCookie(got) != nil {
+			t.Fatalf("%s: %d %s, want the unknown account's %d %s", what, got.Code, got.Body.String(), refused.Code, refused.Body.String())
+		}
+	}
+	held := func(what string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		unavailable(t, what, got)
+		if sessionCookie(got) != nil {
+			t.Fatalf("%s: a session", what)
+		}
+	}
+	for _, c := range []struct{ user, hold, set, clear string }{
+		// A customer account during a restore replay.
+		{"a1", "replay", `INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.RestoreReplaySetting + `','123',CURRENT_TIMESTAMP)`, `DELETE FROM server_settings WHERE key='` + drive.RestoreReplaySetting + `'`},
+		// Staff recovery while the restore fence holds every org.
+		{"staff", "fence", `INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.RestoreFenceSetting + `','restore-1 123 HELD',CURRENT_TIMESTAMP)`, `DELETE FROM server_settings WHERE key='` + drive.RestoreFenceSetting + `'`},
+	} {
+		exec(`UPDATE users SET status='inactive' WHERE id=?`, c.user)
+		exec(c.set)
+		same(c.hold+": wrong password", login(c.user, "WrongPassword123!"))
+		held(c.hold+": right password", login(c.user, "SuperSecretPass123!"))
+		pauseOnce(t, m.st.Drive(), "standing", func() { exec(c.clear) })
+		held(c.hold+": the hold ended after the read", login(c.user, "SuperSecretPass123!"))
+		m.st.Drive().SetPauseHook(nil)
+		same(c.hold+": inactive once the hold is over", login(c.user, "SuperSecretPass123!"))
+		exec(`UPDATE users SET status='active' WHERE id=?`, c.user)
+	}
+	if got := login("staff", "SuperSecretPass123!"); got.Code != http.StatusOK || sessionCookie(got) == nil {
+		t.Fatalf("staff once served: %d %s", got.Code, got.Body.String())
+	}
+}
+
+// SSO sign-in reads its org's standing, then the account's, each with its hold in one read: a
+// hold that ends right after either read is answered 503 with Retry-After, never "inactive".
+func TestSignInWhenAHoldEnds(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	f.org = "org-a"
+	fresh := func(until string) {
+		if _, err := m.db.Exec(`UPDATE server_settings SET value=? WHERE key=?`, until, drive.OrgsFreshUntil); err != nil {
+			t.Error(err)
+		}
+	}
+	if got := ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-0"); sessionCookie(got) == nil {
+		t.Fatalf("first sign-in: %d %s", got.Code, got.Body.String())
+	}
+	d := m.st.Drive()
+	// Held at the org's read, served right after it.
+	fresh("1")
+	pauseOnce(t, d, "org-standing", func() { fresh("99999999999") })
+	unavailable(t, "the org's hold ended after its read", ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-1"))
+	// Served at the org's read, held at the account's, served right after that.
+	var once sync.Once
+	d.SetPauseHook(func(at string) {
+		switch at {
+		case "org-standing":
+			once.Do(func() { fresh("1") })
+		case "standing":
+			fresh("99999999999")
+		}
+	})
+	unavailable(t, "the account's hold ended after its read", ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-2"))
+	d.SetPauseHook(nil)
+	if got := ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-3"); sessionCookie(got) == nil {
+		t.Fatalf("once served: %d %s", got.Code, got.Body.String())
 	}
 }

@@ -145,8 +145,7 @@ func TestPublicLinkDuringAnOutage(t *testing.T) {
 
 // A vault browser whose org cannot be read after it redeemed its code gets no token and is
 // told to try again, not that it may not link.
-func TestVaultBrowserTokenDuringAnOutage(t *testing.T) {
-	t.Parallel()
+func TestVaultBrowserTokenDuringAnOutage(t *testing.T) { // not parallel: newFakeKySignOn
 	x := newSeenRelay(t, map[string]any{"access_token": "access-one", "refresh_token": "refresh-one", "expires_in": 3600})
 	srv, f := faulty(t, x.cfg, x.st)
 	stepUpSession(t, x.st, x.user, "approve")
@@ -161,8 +160,7 @@ func TestVaultBrowserTokenDuringAnOutage(t *testing.T) {
 }
 
 // The seen-heads token of an account the store cannot read is unavailable, never "sign in again".
-func TestSeenTokenDuringAnOutage(t *testing.T) {
-	t.Parallel()
+func TestSeenTokenDuringAnOutage(t *testing.T) { // not parallel: newFakeKySignOn
 	x := newSeenRelay(t, map[string]any{"access_token": "access-one", "refresh_token": "refresh-one", "expires_in": 3600})
 	srv, f := faulty(t, x.cfg, x.st)
 	if got := serve(srv, x.d.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app)); got.Code != http.StatusOK {

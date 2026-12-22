@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -41,17 +42,28 @@ type Store struct {
 	// afterRedeem runs once a device redemption has committed, before the approving sign-in is
 	// checked again (SetAfterRedeemHook). For tests.
 	afterRedeem func()
-	// pause runs at named points between two reads that must agree (SetPauseForTest): between
-	// OpenPublicLink's read and its counting transaction ("public-open"), and inside the
-	// snapshots of SharedWithMe and People before their hold is read ("shared", "people").
-	// For tests.
-	pause func(at string)
+	// pause runs at named points between two reads that must agree (SetPauseHook): between
+	// OpenPublicLink's read and its counting transaction ("public-open"), inside the snapshots
+	// of SharedWithMe and People before their hold is read ("shared", "people"), and after the
+	// one read of Standing and OrgStanding ("standing", "org-standing"), where a split read
+	// would put its second half. For tests.
+	pause atomic.Pointer[func(at string)]
 }
 
 func (s *Store) pauseAt(at string) {
-	if s.pause != nil {
-		s.pause(at)
+	if f := s.pause.Load(); f != nil {
+		(*f)(at)
 	}
+}
+
+// SetPauseHook runs f at the store's named pause points (Store.pause); nil removes it. For
+// tests.
+func (s *Store) SetPauseHook(f func(at string)) {
+	if f == nil {
+		s.pause.Store(nil)
+		return
+	}
+	s.pause.Store(&f)
 }
 
 // SetAfterRedeemHook installs a callback invoked once a device redemption has committed and

@@ -427,13 +427,16 @@ func parseDeviceCreated(raw string) (time.Time, error) {
 
 // deviceSlot requires an active principal with fewer than 20 live devices.
 func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
-	var active bool
+	var active, held bool
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?"), user).Scan(&active); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+`,`+userHeld("?1"), user).Scan(&active, &held); err != nil {
 		return err
 	}
+	if !active && held {
+		return ErrHeld
+	}
 	if !active {
-		return heldOr(ctx, tx, user, ErrDenied)
+		return ErrDenied
 	}
 	clause, args := s.deviceLiveClause(s.nowTime().UTC())
 	qArgs := append([]any{user}, args...)
