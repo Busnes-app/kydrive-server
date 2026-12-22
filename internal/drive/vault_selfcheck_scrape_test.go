@@ -132,7 +132,7 @@ func TestPostgresVaultSelfCheckSchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range []string{`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`, `DROP INDEX drive_vaults_feed_fenced`, `DELETE FROM drive_schema WHERE version >= 56`} {
+	for _, q := range append(append([]string{}, dropSchema57Postgres...), `DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`, `DROP INDEX drive_vaults_feed_fenced`, `DELETE FROM drive_schema WHERE version >= 56`) {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}

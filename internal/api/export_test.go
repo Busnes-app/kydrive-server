@@ -70,6 +70,9 @@ func AttemptKeysForTest(s *Server) []string {
 	return keys
 }
 
+// LimiterAddrForTest is the limiter's key part for a client at ip (an iphash bucket token).
+func LimiterAddrForTest(s *Server, ip string) string { return s.ipHasher.HashBucket(ip) }
+
 // AllowAttemptForTest drives the limiter directly so a test can fill it without paying for
 // 10 000 HTTP requests. Test-only.
 func AllowAttemptForTest(s *Server, key string, limit int, window time.Duration) bool {
@@ -142,8 +145,13 @@ func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ct
 // KyPostReplayForTest is s's KyPost replay guard.
 func KyPostReplayForTest(s *Server) syncauth.Replay { return s.kypost.replay }
 
-// SetVaultBudgetForTest replaces the vault routes' request budgets. Test-only.
-func SetVaultBudgetForTest(s *Server, b VaultBudget) { s.vaultBudget = b }
+// SetVaultBudgetForTest replaces the vault routes' request budgets and clears any cached leases. Test-only.
+func SetVaultBudgetForTest(s *Server, b VaultBudget) {
+	s.vaultBudget = b
+	s.attemptsMu.Lock()
+	clear(s.leases)
+	s.attemptsMu.Unlock()
+}
 
 // SetWitnessTimeoutForTest shortens the witness relay's timeout until the returned undo.
 func SetWitnessTimeoutForTest(d time.Duration) func() {

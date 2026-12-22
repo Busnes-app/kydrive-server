@@ -14,6 +14,17 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   the database's counter. `OpenWitness` refuses a database
   behind the marker, without a marker or without the counter; only `RestoreWitness` accepts
   one, and `InitializeWitness` refuses an existing marker.
+- `Witness` verifies receipts outside `w.mu`, group-commits up to 64 concurrent `Advance` calls
+  across distinct logs (at most one request per log per batch; additional requests for the same
+  log wait for the next batch) in one SQLite transaction and rollback-marker sync (isolating
+  per-caller conflicts and bumping `witness_counter` by the batch's committed head changes),
+  hands batch leadership to the next live waiter after each single-batch commit so leaders are
+  never starved under sustained load (and prefers a ready committed result over `ctx.Done()`),
+  signs accepted batch checkpoints before releasing `w.mu` (parallelizing multi-log signing while
+  holding `w.mu`), and serves `Current` under `RLock` (signing cache misses under `RLock` so
+  concurrent `Current` calls sign in parallel while `Advance` cannot supersede a head before
+  signing finishes) with same-millisecond checkpoint coalescing invalidated immediately on
+  `Advance` (so millisecond-freshness checks after a restore reset never see a stale timestamp).
 - `RestoreWitness` validates the marker before touching the database in one transaction, never
   lowers the marker (`max(counter, marker) + 1` to both) and stamps `restored_ms` when heads
   may have been lost, keeping the highest `restored_ms` in the marker too so a second restore

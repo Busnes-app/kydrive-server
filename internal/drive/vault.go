@@ -53,7 +53,7 @@ func (s *Store) EnrollVaultKey(ctx context.Context, user string, key VaultKey) e
 
 func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey, error) {
 	var key VaultKey
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		key = VaultKey{}
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
@@ -235,7 +235,7 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 
 func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) (VaultHistory, error) {
 	var history VaultHistory
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		history = VaultHistory{Records: []vault.Record{}}
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {

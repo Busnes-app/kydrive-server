@@ -92,9 +92,10 @@ var orgRows = []step{
 	{"users", `DELETE FROM users WHERE org_id=?`},
 	// An erased member's blobs still to hide: the org prefix is hidden whole instead.
 	{"", `DELETE FROM drive_erasure_blobs WHERE subject IN (SELECT subject FROM drive_erasures WHERE org_id=?)`},
+	{"", `DELETE FROM drive_org_usage_buckets WHERE org_id=?`},
 }
 
-// purgedVaultUsageSchema is drive schema 57: the vault charges of orgs purged before
+// purgedVaultUsageSchema is drive schema 58: the vault charges of orgs purged before
 // orgRows deleted them.
 const purgedVaultUsageSchema = `DELETE FROM drive_vault_usage WHERE org_id IN (SELECT id FROM drive_orgs WHERE purged=1);`
 

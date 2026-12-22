@@ -199,3 +199,43 @@ func TestSSOLogoutScopeUpgrade(t *testing.T) {
 		t.Fatalf("unscoped fences=%d err=%v, want 1", legacy, err)
 	}
 }
+
+// Migration 23 purges the limiter windows keyed on a raw client address and keeps the
+// address-free ones (office budgets, per-user and per-link windows).
+func TestPurgeAddressLimiterKeys(t *testing.T) {
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	if cfg.Driver != "postgres" {
+		t.Skip("PostgreSQL only: SQLite keeps limiter windows in memory")
+	}
+	db := testdb.Open(t, cfg)
+	if err := run(ctx, db, cfg.Driver, registry[:22]); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"login:198.51.100.9", "login-user:alice|2001:db8::/64", "device-token:2001:db8::1", "guest:198.51.100.9",
+		"tls-pin:198.51.100.9", "public-link:198.51.100.9", "keyring-start:198.51.100.9", "login:office", "password-change-user:u1", "guest-pw:link1"}
+	for _, k := range keys {
+		if _, err := db.ExecContext(ctx, `INSERT INTO shared_windows (key, hits, expires_at) VALUES ($1, 1, 9999999999999)`, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Run(ctx, db, cfg.Driver); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT key FROM shared_windows ORDER BY key`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var left []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, k)
+	}
+	if got := strings.Join(left, ","); got != "guest-pw:link1,login:office,password-change-user:u1" {
+		t.Fatalf("windows left: %s", got)
+	}
+}

@@ -190,7 +190,7 @@ WHERE org_id=? AND id=? AND sequence=? AND hash=? AND tree_sequence=? AND tree_h
 			}
 			return err
 		}
-		if err := appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), in, clock()); err != nil {
+		if err := s.appendVaultFeed(ctx, tx, d.Org, d.Vault, user, "op", string(statement), &vault.FeedEntry{Op: &d}, in, clock()); err != nil {
 			return err
 		}
 		return event(WithOrg(ctx, d.Org), tx, user, "vault."+d.Kind+"_"+d.Action, d.File)
@@ -299,7 +299,7 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 	if after < 0 || limit < 1 {
 		return nil, head, false, state, ErrInvalid
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		entries, head, more, state = []vault.FeedEntry{}, vault.TreeHead{}, false, VaultRestore{}
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
@@ -346,7 +346,7 @@ func (s *Store) VaultTree(ctx context.Context, user, id, afterID string, limit i
 	if limit < 1 {
 		return nil, head, 0, "", ErrInvalid
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		items, head, feed, nextID = []vault.TreeItem{}, vault.TreeHead{}, 0, ""
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {

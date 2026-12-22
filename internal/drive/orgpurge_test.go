@@ -740,8 +740,8 @@ func (f fakeStorage) HideKey(ctx context.Context, key string) (bool, error) {
 	return f.key(ctx, key)
 }
 
-// Drive schema 57 drops the vault charges of orgs purged before the purge deleted them, and
-// only theirs. Rerunning it from 56 is the upgrade path on both backends.
+// Drive schema 58 drops the vault charges of orgs purged before the purge deleted them, and
+// only theirs. Rerunning it from 57 is the upgrade path on both backends.
 func TestSchemaDropsPurgedOrgsVaultUsage(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
@@ -751,13 +751,13 @@ func TestSchemaDropsPurgedOrgsVaultUsage(t *testing.T) {
 	}
 	// As an older release left it: org-b purged, its charges still there.
 	o.exec(t, `UPDATE drive_orgs SET status='deleted',purged=1 WHERE id='org-b'`)
-	o.exec(t, `DELETE FROM drive_schema WHERE version=57`)
+	o.exec(t, `DELETE FROM drive_schema WHERE version=58`)
 	_, err := drive.OpenMulti(o.ctx, o.db, testKey)
 	noErr(t, "reopen", err)
 	if a, b := o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id='org-a'`), o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id='org-b'`); a != 2 || b != 0 {
 		t.Fatalf("vault usage rows: org-a %d (want 2), purged org-b %d (want 0)", a, b)
 	}
-	if o.count(t, `SELECT COUNT(*) FROM drive_schema WHERE version=57`) != 1 {
-		t.Fatal("schema 57 not recorded")
+	if o.count(t, `SELECT COUNT(*) FROM drive_schema WHERE version=58`) != 1 {
+		t.Fatal("schema 58 not recorded")
 	}
 }

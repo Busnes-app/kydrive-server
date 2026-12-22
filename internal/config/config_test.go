@@ -338,6 +338,38 @@ func TestDriveSizeLimits(t *testing.T) {
 	}
 }
 
+func TestCompletionAdmissionLimits(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	cfg, err := config.LoadFromEnv()
+	if err != nil || cfg.Drive.CompletionCellLimit != 64 || cfg.Drive.CompletionOrgLimit != 4 || cfg.Drive.CompletionQueueLimit != 32 {
+		t.Fatalf("defaults: drive=%+v err=%v", cfg.Drive, err)
+	}
+	t.Setenv("KYDRIVE_COMPLETION_CELL_LIMIT", "128")
+	t.Setenv("KYDRIVE_COMPLETION_ORG_LIMIT", "8")
+	t.Setenv("KYDRIVE_COMPLETION_QUEUE_LIMIT", "64")
+	cfg, err = config.LoadFromEnv()
+	if err != nil || cfg.Drive.CompletionCellLimit != 128 || cfg.Drive.CompletionOrgLimit != 8 || cfg.Drive.CompletionQueueLimit != 64 {
+		t.Fatalf("overrides: drive=%+v err=%v", cfg.Drive, err)
+	}
+	for _, tc := range []struct{ key, val string }{
+		{"KYDRIVE_COMPLETION_CELL_LIMIT", "0"},
+		{"KYDRIVE_COMPLETION_CELL_LIMIT", "10001"},
+		{"KYDRIVE_COMPLETION_CELL_LIMIT", "abc"},
+		{"KYDRIVE_COMPLETION_ORG_LIMIT", "0"},
+		{"KYDRIVE_COMPLETION_ORG_LIMIT", "1001"},
+		{"KYDRIVE_COMPLETION_QUEUE_LIMIT", "-1"},
+		{"KYDRIVE_COMPLETION_QUEUE_LIMIT", "10001"},
+	} {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			t.Setenv(tc.key, tc.val)
+			if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("got %v, want error naming %s", err, tc.key)
+			}
+		})
+	}
+}
+
 func TestRateLimitExemptNetworksAreValidatedAtStartup(t *testing.T) {
 	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())

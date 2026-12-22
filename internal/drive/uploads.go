@@ -107,7 +107,7 @@ func (s *Store) startUpload(ctx context.Context, user string, u UploadSession, m
 		if err := parentOK(ctx, tx, u.Workspace, u.Parent); err != nil {
 			return err
 		}
-		if err := fits(ctx, tx, u.Workspace, u.Size); err != nil {
+		if err := s.fits(ctx, tx, u.Workspace, u.Size); err != nil {
 			return err
 		}
 		var open int

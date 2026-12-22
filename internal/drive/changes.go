@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -27,6 +28,15 @@ func change(ctx context.Context, tx *sql.Tx, workspace, kind, item string) error
 	return err
 }
 
+const changeBatchSize = 500
+
+func qmarks(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
 // Changes reads up to limit rows after the cursor and returns each item they name once, in
 // order of first appearance, as it is now. next is the cursor for the following call; more
 // reports rows beyond it.
@@ -38,7 +48,7 @@ func (s *Store) Changes(ctx context.Context, user, workspace string, after int64
 		seq        int64
 		kind, item string
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		more = false
 		cs, next = []Change{}, after
 		if err := authorize(ctx, tx, user, workspace, 1); err != nil {
@@ -71,7 +81,9 @@ func (s *Store) Changes(ctx context.Context, user, workspace string, after int64
 		if more = len(page) > limit; more {
 			page = page[:limit]
 		}
-		seen := map[row]bool{}
+		seen := make(map[row]bool, len(page))
+		order := make([]row, 0, len(page))
+		var fileIDs, folderIDs []string
 		for _, r := range page {
 			next = r.seq
 			key := row{kind: r.kind, item: r.item}
@@ -79,22 +91,55 @@ func (s *Store) Changes(ctx context.Context, user, workspace string, after int64
 				continue
 			}
 			seen[key] = true
+			order = append(order, key)
+			if r.kind == "file" {
+				fileIDs = append(fileIDs, r.item)
+			} else {
+				folderIDs = append(folderIDs, r.item)
+			}
+		}
+		filesByID := make(map[string]File, len(fileIDs))
+		for start := 0; start < len(fileIDs); start += changeBatchSize {
+			chunk := fileIDs[start:min(start+changeBatchSize, len(fileIDs))]
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, workspace)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			files, err := s.queryFiles(ctx, tx, `f.workspace=? AND f.trashed=false AND f.id IN (`+qmarks(len(chunk))+`)`, args...)
+			if err != nil {
+				return err
+			}
+			for _, f := range files {
+				filesByID[f.ID] = f
+			}
+		}
+		foldersByID := make(map[string]Folder, len(folderIDs))
+		for start := 0; start < len(folderIDs); start += changeBatchSize {
+			chunk := folderIDs[start:min(start+changeBatchSize, len(folderIDs))]
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, workspace)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			folders, err := s.queryFolders(ctx, tx, `workspace=? AND trashed=false AND id IN (`+qmarks(len(chunk))+`)`, args...)
+			if err != nil {
+				return err
+			}
+			for _, d := range folders {
+				foldersByID[d.ID] = d
+			}
+		}
+		cs = make([]Change, 0, len(order))
+		for _, r := range order {
 			c := Change{Kind: r.kind, ID: r.item}
 			if r.kind == "file" {
-				files, err := s.queryFiles(ctx, tx, `f.id=? AND f.workspace=? AND f.trashed=false`, r.item, workspace)
-				if err != nil {
-					return err
-				}
-				if len(files) == 1 {
-					c.File = &files[0]
+				if f, ok := filesByID[r.item]; ok {
+					c.File = &f
 				}
 			} else {
-				folders, err := s.queryFolders(ctx, tx, `id=? AND workspace=? AND trashed=false`, r.item, workspace)
-				if err != nil {
-					return err
-				}
-				if len(folders) == 1 {
-					c.Folder = &folders[0]
+				if d, ok := foldersByID[r.item]; ok {
+					c.Folder = &d
 				}
 			}
 			c.Removed = c.File == nil && c.Folder == nil
@@ -115,7 +160,7 @@ func (s *Store) Snapshot(ctx context.Context, user, workspace, afterID string, l
 	if limit < 1 {
 		return nil, nil, 0, "", ErrInvalid
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		folders, files, nextID = []Folder{}, []File{}, ""
 		if err := authorize(ctx, tx, user, workspace, 1); err != nil {
 			return err

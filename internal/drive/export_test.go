@@ -344,12 +344,7 @@ func OrgKeys(ctx context.Context, s *Store, org string) (Keys, error) {
 
 // ExpireOrgKeys ages out every key s has cached, as orgKeyLife does.
 func ExpireOrgKeys(s *Store) {
-	s.orgKeys.mu.Lock()
-	defer s.orgKeys.mu.Unlock()
-	for o, k := range s.orgKeys.m {
-		k.until = time.Time{}
-		s.orgKeys.m[o] = k
-	}
+	s.orgKeys.expireAll()
 }
 
 // BackfillVaultFeed runs schema 38's feed backfill again on a migrated database.
@@ -364,7 +359,7 @@ func FillVaultFeedLinks(ctx context.Context, s *Store) error {
 
 // VaultFits is vaultFits in a transaction of its own.
 func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error {
-	return s.transaction(ctx, func(tx *sql.Tx) error { return vaultFits(ctx, tx, org, id, extra) })
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.vaultFits(ctx, tx, org, id, extra, false, true) })
 }
 
 // Admit is the completion admission CompleteUpload and CompleteVaultUpload wait in.

@@ -441,6 +441,15 @@ ALTER TABLE sessions ADD COLUMN identity_refresh_at BIGINT NOT NULL DEFAULT 0;`,
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_attempt BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_at BIGINT NOT NULL DEFAULT 0;`,
 	},
+	{
+		// Per-address limiter keys are now rotating keyed hashes (api limiterAddr). This purges
+		// the windows earlier versions keyed on a raw client address: every per-address bucket
+		// and the per-account login windows, keeping the address-free office budgets. A purged
+		// window starts again empty, which a limiter tolerates. SQLite keeps windows in memory.
+		Version:  23,
+		Name:     "purge_address_limiter_keys",
+		Postgres: `DELETE FROM shared_windows WHERE split_part(key, ':', 1) IN ('login', 'login-user', 'password-change', 'keyring-start', 'kypost-signed', 'ticket-upload', 'device-token', 'guest', 'guest-upload', 'public-link', 'vault-relay', 'vault-gateway', 'sso-route', 'tls-pin') AND key NOT LIKE '%:office';`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of
