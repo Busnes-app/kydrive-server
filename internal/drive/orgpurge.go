@@ -61,6 +61,9 @@ var orgRows = []step{
 	{"", retireRooms + ` WHERE b.org_id=? ON CONFLICT DO NOTHING`},
 	{"vaults", `DELETE FROM drive_vaults WHERE org_id=?`},
 	{"", `DELETE FROM drive_vault_user_keys WHERE org_id=?`},
+	// The lifetime vault charges: kept across vault deletion (vault_meter.go), but a purged org
+	// is never served or reused, and its rows name members.
+	{"", `DELETE FROM drive_vault_usage WHERE org_id=?`},
 	{"", `DELETE FROM drive_suite_feed WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_queue WHERE org_id=?`},
 	{"", `DELETE FROM drive_search_index WHERE org_id=?`},
@@ -90,6 +93,10 @@ var orgRows = []step{
 	// An erased member's blobs still to hide: the org prefix is hidden whole instead.
 	{"", `DELETE FROM drive_erasure_blobs WHERE subject IN (SELECT subject FROM drive_erasures WHERE org_id=?)`},
 }
+
+// purgedVaultUsageSchema is drive schema 57: the vault charges of orgs purged before
+// orgRows deleted them.
+const purgedVaultUsageSchema = `DELETE FROM drive_vault_usage WHERE org_id IN (SELECT id FROM drive_orgs WHERE purged=1);`
 
 // PurgeOrgs purges every org recorded deleted and not yet purged: each workspace in its own
 // transaction, then hides its objects in object storage, then every other row, the org key and

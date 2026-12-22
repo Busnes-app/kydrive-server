@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An organization purge also deletes its vault usage rows.** The per-organization and
+  per-member vault charges (`drive_vault_usage`) are now removed in the purge's final
+  transaction, and drive schema 57 removes the rows of organizations purged earlier. Usage
+  still survives vault deletion. A test now fails when a table holding organization rows is
+  neither purged nor listed as kept on purpose.
+- **A multi-tenant server refuses to start on an unreadable restore fence.** A restore fence
+  that cannot be read or parsed stops startup with the setting's name and what to do, instead
+  of being ignored. Single-tenant startup is unchanged.
 - **Every page ends with the same legal footer.** Sign-in, the hosted sign-in notice, password
   replacement, computer linking and the guest and share pages now end with the footer the
   signed-in app has. The old one-line `.ky-auth-legal` brand line on sign-in is gone. In the

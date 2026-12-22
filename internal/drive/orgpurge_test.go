@@ -19,14 +19,40 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
-// orgLeft is every row org-b still holds: each org-owned table by org_id, and each derived
-// table through its parent.
+// orgColumns are table's columns that name an org or one of its people.
+func orgColumns(t *testing.T, db *sql.DB, table string) (org, people []string) {
+	t.Helper()
+	for _, name := range columns(t, db, table) {
+		switch name {
+		case "org_id", "org":
+			org = append(org, name)
+		case "user_id", "owner", "created_by", "deleted_by", "revoked_by", "removed_by":
+			people = append(people, name)
+		}
+	}
+	return org, people
+}
+
+// orgLeft is every row org-b still holds: in every table but those KeptAfterOrgPurge, each
+// row naming the org or one of its members (b1, b2), and each derived table's rows through
+// its parent.
 func (o *orgs) orgLeft(t *testing.T, org string) map[string]int {
 	t.Helper()
 	left := map[string]int{}
-	for _, table := range drive.OrgOwnedTables {
-		if n := o.count(t, `SELECT COUNT(*) FROM `+table+` WHERE org_id=?`, org); n > 0 {
-			left[table] = n
+	for _, table := range tables(t, o.db) {
+		if drive.KeptAfterOrgPurge[table] != "" {
+			continue
+		}
+		cols, people := orgColumns(t, o.db, table)
+		for _, c := range cols {
+			if n := o.count(t, `SELECT COUNT(*) FROM `+table+` WHERE `+c+`=?`, org); n > 0 {
+				left[table] += n
+			}
+		}
+		for _, c := range people {
+			if n := o.count(t, `SELECT COUNT(*) FROM `+table+` WHERE `+c+` IN ('b1','b2')`); n > 0 {
+				left[table+"."+c] += n
+			}
 		}
 	}
 	ws := `(SELECT id FROM drive_workspaces WHERE org_id='` + org + `')`
@@ -53,12 +79,48 @@ func (o *orgs) orgLeft(t *testing.T, org string) map[string]int {
 	return left
 }
 
+// Every table with an org column is either emptied of the org by its purge (orgRows, its
+// key, its workspaces), goes with a row the purge deletes (a foreign key to that table), or
+// is listed in KeptAfterOrgPurge with why. A new org table has to choose.
+func TestEveryOrgTableIsPurgedOrKept(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	purged := drive.OrgPurgeTables()
+	present := map[string]bool{}
+	for _, table := range tables(t, o.db) {
+		present[table] = true
+		if cols, _ := orgColumns(t, o.db, table); len(cols) == 0 || purged[table] {
+			continue
+		}
+		if why := drive.KeptAfterOrgPurge[table]; why != "" {
+			continue
+		}
+		withParent := false
+		for parent := range purged {
+			withParent = withParent || references(t, o.db, table, parent)
+		}
+		if !withParent {
+			t.Errorf("%s holds org rows that an org purge neither deletes (orgRows) nor keeps (KeptAfterOrgPurge)", table)
+		}
+	}
+	for table := range drive.KeptAfterOrgPurge {
+		if purged[table] || !present[table] {
+			t.Errorf("KeptAfterOrgPurge lists %s, which the purge deletes or which does not exist", table)
+		}
+	}
+}
+
 // A deleted org's purge removes every row it held and returns its blobs; the tombstone and a
 // platform event stay, the other org is untouched, and a rerun changes nothing.
 func TestOrgPurgeLeavesNothing(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
 	o.exec(t, `INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES('sess-b','b1',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
+	// Lifetime vault charges in both orgs: the org's and a member's share.
+	for _, org := range []string{"org-a", "org-b"} {
+		o.exec(t, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'hash')`, org, "vault-"+org, "vault-"+org)
+		noErr(t, "charge", drive.ChargeVault(o.ctx, o.d, org, "vault-"+org, org[len(org)-1:]+"1", "transition", 2, 10))
+	}
 	blobB := o.str(t, `SELECT blob FROM drive_versions WHERE file_id=?`, o.fileB.ID)
 	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
 	blobs, err := o.d.PurgeOrgs(o.ctx)
@@ -75,6 +137,9 @@ func TestOrgPurgeLeavesNothing(t *testing.T) {
 	}
 	if _, err := o.d.File(o.ctx, "a1", o.fileA.ID, 0); err != nil {
 		t.Fatalf("org-a lost a file: %v", err)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id='org-a'`); n != 2 {
+		t.Fatalf("org-a has %d vault usage rows, want 2 (org and member)", n)
 	}
 	blobs, err = o.d.PurgeOrgs(o.ctx)
 	if err != nil || len(blobs) > 0 || o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='platform.org_purged'`) != 1 {
@@ -673,4 +738,26 @@ func (f fakeStorage) HideKey(ctx context.Context, key string) (bool, error) {
 		return false, nil
 	}
 	return f.key(ctx, key)
+}
+
+// Drive schema 57 drops the vault charges of orgs purged before the purge deleted them, and
+// only theirs. Rerunning it from 56 is the upgrade path on both backends.
+func TestSchemaDropsPurgedOrgsVaultUsage(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	for _, org := range []string{"org-a", "org-b"} {
+		o.exec(t, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'hash')`, org, "vault-"+org, "vault-"+org)
+		noErr(t, "charge", drive.ChargeVault(o.ctx, o.d, org, "vault-"+org, org[len(org)-1:]+"1", "transition", 2, 10))
+	}
+	// As an older release left it: org-b purged, its charges still there.
+	o.exec(t, `UPDATE drive_orgs SET status='deleted',purged=1 WHERE id='org-b'`)
+	o.exec(t, `DELETE FROM drive_schema WHERE version=57`)
+	_, err := drive.OpenMulti(o.ctx, o.db, testKey)
+	noErr(t, "reopen", err)
+	if a, b := o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id='org-a'`), o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id='org-b'`); a != 2 || b != 0 {
+		t.Fatalf("vault usage rows: org-a %d (want 2), purged org-b %d (want 0)", a, b)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_schema WHERE version=57`) != 1 {
+		t.Fatal("schema 57 not recorded")
+	}
 }

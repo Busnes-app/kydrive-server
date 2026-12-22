@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,5 +113,27 @@ func TestRestoreReplayHoldsCustomerOrgs(t *testing.T) {
 	noErr(t, "head", err)
 	if _, replaying, _ := o.d.RestoreReplay(o.ctx); replaying || !served("org-a") {
 		t.Fatal("reaching the feed's head did not end the replay")
+	}
+}
+
+// A restore fence that cannot be parsed may be one that marks the database superseded, so
+// startup refuses it and says what to do; a well-formed fence still held opens as before.
+func TestOpenRefusesAnUnreadableRestoreFence(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	setFence := func(v string) {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			drive.RestoreFenceSetting, v)
+	}
+	for _, bad := range []string{"restore-1 imported", "restore-1 soon held", "restore-1 1 imported extra"} {
+		setFence(bad)
+		_, err := drive.OpenMulti(o.ctx, o.db, testKey)
+		if err == nil || !strings.Contains(err.Error(), "cannot read the restore fence") || !strings.Contains(err.Error(), "serve the restored one") {
+			t.Fatalf("fence %q: open = %v, want a refusal that says what to do", bad, err)
+		}
+	}
+	setFence(drive.RestoreFence{Holder: "restore-1", Expires: time.Now().Add(time.Hour)}.String())
+	if _, err := drive.OpenMulti(o.ctx, o.db, testKey); err != nil {
+		t.Fatalf("a held fence: %v", err)
 	}
 }

@@ -169,6 +169,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultNoticeSchema,
 	// The divergence self-check's last sweep (vault_selfcheck.go); drive schema 56.
 	vaultSelfCheckSchema,
+	// Vault charges left by orgs purged before the purge deleted them (orgpurge.go); drive schema 57.
+	purgedVaultUsageSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

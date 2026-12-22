@@ -151,7 +151,7 @@ func TestPostgresVaultSelfCheckSchemaUpgrade(t *testing.T) {
 	}
 }
 
-// A SQLite database one schema version back gains the self-check's record on migration.
+// A SQLite database at schema 55, before the self-check's, gains its record on migration.
 func TestVaultSelfCheckSchemaUpgrade(t *testing.T) {
 	t.Parallel()
 	testdb.SQLiteOnly(t, "upgrades to the self-check schema")
@@ -160,7 +160,7 @@ func TestVaultSelfCheckSchemaUpgrade(t *testing.T) {
 	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
 		t.Fatal(err)
 	}
-	d, err := drive.OpenAt(ctx, db, testdb.Key, drive.SchemaVersion-1)
+	d, err := drive.OpenAt(ctx, db, testdb.Key, 55)
 	if err != nil {
 		t.Fatal(err)
 	}
