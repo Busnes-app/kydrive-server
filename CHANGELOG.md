@@ -14,8 +14,12 @@ Interface and behaviour changes, newest first.
   1,000 organizations, 63,086 shared buffers and 60–107 ms became about 495 and 8–13 ms), and
   freeze each page of up to 100 in one transaction instead of one per organization. A page
   never waits on an organization another write is using, and ends within a second whatever
-  it waits for: that organization is waited for on its own, for at most 2 seconds and
-  5 seconds a pass in all, and otherwise reported on the next pass. Object
+  it waits for, its commit included: that organization is waited for on its own, for at most
+  2 seconds and 5 seconds a call in all, and otherwise reported later. On PostgreSQL 17 and
+  later the server also ends each of these transactions a little after its deadline
+  (`transaction_timeout`), should the client's cancel not reach it. A call tries at most five
+  pages; when that stops it, the next pass begins after the last organization it tried, so
+  the organizations past it get their turn. Object
   sweeps read every organization's storage prefix 500 at a time instead of two queries per
   organization, and a single organization's prefix takes one query instead of two.
 - **A database outage no longer signs anyone out.** When the store cannot check a session,

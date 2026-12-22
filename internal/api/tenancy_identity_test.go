@@ -312,6 +312,33 @@ func TestStorageReportsSurviveABadOrg(t *testing.T) {
 	}
 }
 
+// A pass whose call stops at its page cap leaves the rest for the next pass, which begins after
+// the last org tried, so orgs past a run of failing ones still get their reports.
+func TestStorageReportsResumeAfterThePageCap(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0`); err != nil {
+		t.Fatal(err)
+	}
+	var values []string
+	for i := range 600 {
+		seq := "0"
+		if i < 500 { // five pages that cannot be reported
+			seq = "9223372036854775807"
+		}
+		values = append(values, fmt.Sprintf("('00000000-0000-4000-8000-%012d','active',%s)", i, seq))
+	}
+	if _, err := m.db.Exec(`INSERT INTO drive_orgs(id,status,report_seq) VALUES ` + strings.Join(values, ",")); err != nil { // new rows start due
+		t.Fatal(err)
+	}
+	if err := api.ReportStorageForTest(m.srv, context.Background()); err == nil || f.stored != 0 {
+		t.Fatalf("first pass: %d sent (%v), want none and the failures", f.stored, err)
+	}
+	_ = api.ReportStorageForTest(m.srv, context.Background())
+	if f.stored != 100 || m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id>='00000000-0000-4000-8000-000000000500' AND id LIKE '00000000-%' AND grant_ceiling IS NOT NULL AND report_inflight=0`) != 100 {
+		t.Fatalf("second pass sent %d reports, want the 100 orgs past the cap", f.stored)
+	}
+}
+
 // A concurrent HTTP upload arriving while a storage-pool report is in flight waits for
 // ApplyReports to clear report_inflight and succeeds with 201 instead of returning a spurious
 // 413. A genuinely full org still fails immediately with 413 without waiting.
@@ -329,7 +356,7 @@ func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
 	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	reports, err := m.st.Drive().BeginReports(ctx, false, "")
+	reports, _, err := m.st.Drive().BeginReports(ctx, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +419,7 @@ func TestConcurrentWriteWaitsOutInflightStorageReport(t *testing.T) {
 	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	reports, err = m.st.Drive().BeginReports(ctx, false, "")
+	reports, _, err = m.st.Drive().BeginReports(ctx, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,7 +609,7 @@ func TestHostedResumableUploadReservesQuota(t *testing.T) {
 	other := m.callBody("a1", "", "POST", "/api/drive/workspaces/"+ws+"/uploads?name=direct.bin&revision=0", payload)
 	reason(other, "storage_grant_exhausted")
 	set(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`)
-	reports, err := m.st.Drive().BeginReports(t.Context(), false, "")
+	reports, _, err := m.st.Drive().BeginReports(t.Context(), false, "")
 	if err != nil || len(reports) == 0 || reports[0].OrgID != "org-a" || reports[0].UsedBytes != int64(2*len("secret plan of org-a")+len(payload)) {
 		t.Fatalf("frozen report must include staged bytes: %+v %v", reports, err)
 	}

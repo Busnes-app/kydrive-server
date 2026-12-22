@@ -41,6 +41,9 @@ type Store struct {
 	// afterRedeem runs once a device redemption has committed, before the approving sign-in is
 	// checked again (SetAfterRedeemHook). For tests.
 	afterRedeem func()
+	// txTimeout: the server is PostgreSQL 17 or later, which has transaction_timeout
+	// (freezeTimeouts). Read once at open; a server is not downgraded under a running store.
+	txTimeout bool
 }
 
 // SetAfterRedeemHook installs a callback invoked once a device redemption has committed and
@@ -180,6 +183,13 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 		return nil, err
 	}
 	s := &Store{db: db, pg: pg, key: key, names: n, tenancy: t, admission: DefaultAdmission, meter: DefaultVaultMeter, now: time.Now}
+	if pg {
+		var server int
+		if err = db.QueryRowContext(ctx, `SELECT CAST(current_setting('server_version_num') AS INTEGER)`).Scan(&server); err != nil {
+			return nil, err
+		}
+		s.txTimeout = server >= 170000
+	}
 	if err = s.migrateTo(ctx, version); err != nil {
 		return nil, err
 	}

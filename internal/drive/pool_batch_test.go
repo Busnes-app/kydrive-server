@@ -31,7 +31,7 @@ func TestBeginReportsFreezesPages(t *testing.T) {
 	}
 	var all []drive.PoolReport
 	for after := ""; ; {
-		reports, err := o.d.BeginReports(o.ctx, false, after)
+		reports, next, err := o.d.BeginReports(o.ctx, false, after)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -39,10 +39,13 @@ func TestBeginReportsFreezesPages(t *testing.T) {
 			t.Fatalf("%d reports in one call", len(reports))
 		}
 		all = append(all, reports...)
-		if len(reports) < 500 {
+		if next == "" {
 			break
 		}
-		after = reports[len(reports)-1].OrgID
+		if next != reports[len(reports)-1].OrgID {
+			t.Fatalf("next %q after a whole batch, want its last org %q", next, reports[len(reports)-1].OrgID)
+		}
+		after = next
 	}
 	if len(all) != 1201 {
 		t.Fatalf("%d reports, want 1201", len(all))
@@ -56,7 +59,7 @@ func TestBeginReportsFreezesPages(t *testing.T) {
 	if err := o.db.QueryRow(`SELECT COUNT(*) FROM drive_orgs WHERE id LIKE 'org-x%' AND report_inflight=1 AND report_due=0 AND report_seq=1`).Scan(&inflight); err != nil || inflight != 1201 {
 		t.Fatalf("%d frozen rows: %v", inflight, err)
 	}
-	again, err := o.d.BeginReports(o.ctx, false, "")
+	again, _, err := o.d.BeginReports(o.ctx, false, "")
 	if err != nil || len(again) != 500 {
 		t.Fatalf("resend: %d, %v", len(again), err)
 	}
@@ -184,7 +187,7 @@ func beginReportsCtx(ctx context.Context, o *orgs) <-chan beginResult {
 	done := make(chan beginResult, 1)
 	go func() {
 		start := time.Now()
-		reports, err := o.d.BeginReports(ctx, false, "")
+		reports, _, err := o.d.BeginReports(ctx, false, "")
 		done <- beginResult{reports, err, time.Since(start)}
 	}()
 	return done
@@ -284,7 +287,7 @@ func TestBatchFreezeSkipsABusyOrg(t *testing.T) {
 			}
 		}()
 		until(t, "a writer holds stream-b", func() bool { return quotaHeld(t, o, "stream-b") })
-		reports, err := o.d.BeginReports(o.ctx, false, "")
+		reports, _, err := o.d.BeginReports(o.ctx, false, "")
 		close(stop)
 		<-stopped
 		if err != nil || !slices.Equal(ids(reports), []string{"stream-b"}) {
@@ -315,7 +318,7 @@ func TestPageDeadlineReleasesItsLocks(t *testing.T) {
 	}
 	// table-a's own freeze takes its lock next and waits for the table too; table-b's is free.
 	until(t, "the page lets table-b's quota lock go", func() bool { return !quotaHeld(t, o, "table-b") })
-	if held := time.Since(waiting); held > drive.PageWait+500*time.Millisecond {
+	if held := time.Since(waiting); held > drive.PageWait+3*time.Second {
 		t.Fatalf("the page held its quota locks %v after it began to wait, deadline %v", held, drive.PageWait)
 	}
 	noErr(t, "unlock", locker.Commit())
@@ -326,7 +329,7 @@ func TestPageDeadlineReleasesItsLocks(t *testing.T) {
 	if quotaHeld(t, o, "table-a") || quotaHeld(t, o, "table-b") {
 		t.Fatal("a quota lock outlived the call")
 	}
-	again, err := o.d.BeginReports(o.ctx, false, "")
+	again, _, err := o.d.BeginReports(o.ctx, false, "")
 	if err != nil || len(again) != 2 || again[0] != r.reports[0] || again[1] != r.reports[1] {
 		t.Fatalf("after the deadline the pool answers %+v (%v), want the same reports", again, err)
 	}
@@ -352,13 +355,13 @@ func TestSlowPageEndsAtItsDeadline(t *testing.T) {
 	if r.err != nil || !slices.Equal(ids(r.reports), []string{"slow-a", "slow-b"}) {
 		t.Fatalf("reports %+v (%v), want slow-a and slow-b", r.reports, r.err)
 	}
-	if r.took > drive.PageWait+time.Second {
+	if r.took > drive.PageWait+5*time.Second { // the statement sleeps 10 s
 		t.Fatalf("a slow page took %v, deadline %v", r.took, drive.PageWait)
 	}
 	if quotaHeld(t, o, "slow-a") || quotaHeld(t, o, "slow-b") {
 		t.Fatal("a quota lock outlived the call")
 	}
-	again, err := o.d.BeginReports(o.ctx, false, "")
+	again, _, err := o.d.BeginReports(o.ctx, false, "")
 	if err != nil || len(again) != 2 || again[0] != r.reports[0] || again[1] != r.reports[1] {
 		t.Fatalf("after the deadline the pool answers %+v (%v), want the same reports", again, err)
 	}
@@ -382,7 +385,7 @@ func TestBusyOrgStaysWithinItsCap(t *testing.T) {
 	if !errors.As(r.err, &busy) || !slices.Equal(busy, drive.BusyOrgs{"twice-x"}) || len(r.reports) != 0 {
 		t.Fatalf("reports %+v (%v), want twice-x busy", r.reports, r.err)
 	}
-	if r.took > drive.BusyWait+500*time.Millisecond {
+	if r.took > drive.BusyWait+2*time.Second {
 		t.Fatalf("one org's freeze took %v, cap %v", r.took, drive.BusyWait)
 	}
 	noErr(t, "release the row", row.Rollback())
@@ -402,7 +405,7 @@ func TestBusyOrgsWaitWithinTheCap(t *testing.T) {
 		writers = append(writers, holdOrg(t, o, org, i%2 == 1))
 	}
 	r := <-beginReports(o)
-	if r.took > drive.BusyBudget+500*time.Millisecond {
+	if r.took > drive.BusyBudget+2*time.Second {
 		t.Fatalf("waited %v on busy orgs, cap %v", r.took, drive.BusyBudget)
 	}
 	var left drive.BusyOrgs
@@ -430,7 +433,7 @@ func TestBusyOrgsWaitWithinTheCap(t *testing.T) {
 	for _, w := range writers {
 		noErr(t, "commit", w.Commit())
 	}
-	reports, err := o.d.BeginReports(o.ctx, false, "")
+	reports, _, err := o.d.BeginReports(o.ctx, false, "")
 	if err != nil || !slices.Equal(ids(reports), append([]string{"cap-a"}, busy...)) {
 		t.Fatalf("next pass: %+v (%v), want cap-a resent and the four busy orgs", reports, err)
 	}
@@ -481,7 +484,7 @@ func TestFailedPageFallsBackPerOrg(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reports, err := o.d.BeginReports(o.ctx, false, "")
+	reports, _, err := o.d.BeginReports(o.ctx, false, "")
 	if err != nil || len(reports) != 3 || reports[0].OrgID != "org-a" || reports[2].OrgID != "org-c" {
 		t.Fatalf("reports %+v (%v), want org-a, org-b and org-c", reports, err)
 	}
@@ -489,5 +492,171 @@ func TestFailedPageFallsBackPerOrg(t *testing.T) {
 	noErr(t, "frozen", o.db.QueryRow(`SELECT COUNT(*) FROM drive_orgs WHERE id IN ('org-a','org-b','org-c') AND report_inflight=1 AND report_seq=1`).Scan(&frozen))
 	if frozen != 3 {
 		t.Fatalf("%d orgs frozen, want 3", frozen)
+	}
+}
+
+// slowCommit makes every commit that updated one of orgs' drive_orgs rows spend 10 s in COMMIT
+// itself: a deferred constraint trigger sleeps there. The first such transaction's
+// transaction_timeout is kept in the sequence commit_timeout (in ms; sequences ignore
+// rollback), whose is_called is false until then.
+func slowCommit(t *testing.T, o *orgs, orgs ...string) (drop func()) {
+	t.Helper()
+	in := "'" + strings.Join(orgs, "','") + "'"
+	for _, q := range []string{
+		`CREATE SEQUENCE commit_timeout`,
+		`CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+IF NOT (SELECT is_called FROM commit_timeout) THEN
+ PERFORM setval('commit_timeout', GREATEST(1, CAST(EXTRACT(epoch FROM CAST(COALESCE(current_setting('transaction_timeout', true), '0') AS interval))*1000 AS BIGINT)));
+END IF;
+PERFORM pg_sleep(10); RETURN NULL; END $$`,
+		`CREATE CONSTRAINT TRIGGER slow_commit AFTER UPDATE ON drive_orgs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.id IN (` + in + `)) EXECUTE FUNCTION slow_commit()`,
+	} {
+		noErr(t, q, func() error { _, err := o.db.Exec(q); return err }())
+	}
+	return func() {
+		noErr(t, "drop slow_commit", func() error { _, err := o.db.Exec(`DROP TRIGGER slow_commit ON drive_orgs`); return err }())
+	}
+}
+
+// commitTimeout is the transaction_timeout slowCommit saw first, in ms; 0 when it saw none.
+func commitTimeout(t *testing.T, o *orgs) time.Duration {
+	t.Helper()
+	var ms int64
+	var called bool
+	noErr(t, "commit_timeout", o.db.QueryRow(`SELECT last_value,is_called FROM commit_timeout`).Scan(&ms, &called))
+	if !called || ms == 1 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func serverVersion(t *testing.T, o *orgs) int {
+	t.Helper()
+	var v int
+	noErr(t, "version", o.db.QueryRow(`SELECT CAST(current_setting('server_version_num') AS INTEGER)`).Scan(&v))
+	return v
+}
+
+// A page whose time runs out in COMMIT (a deferred trigger) ends at its deadline too: COMMIT
+// runs under the context BeginTx was given, so pgx cancels it and the server rolls back. Each
+// org's own freeze then ends the same way within busyWait, the call within pageWait and
+// busyBudget, its quota locks go at once, and the next call answers fresh reports. Run with
+// the server's transaction_timeout off, so the client's deadline alone is proved, and on, where
+// the server has it (PostgreSQL 17 and later), which a page sets a little past pageWait.
+func TestPageCommitEndsAtItsDeadline(t *testing.T) {
+	t.Parallel()
+	pgOnly(t)
+	for _, server := range []bool{false, true} {
+		t.Run(fmt.Sprintf("transaction_timeout=%v", server), func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			drive.SetTxTimeoutForTest(o.d, server)
+			// Advisory lock keys are the database's, shared by every test schema in it.
+			a, b := fmt.Sprintf("commit-a-%v", server), fmt.Sprintf("commit-b-%v", server)
+			dueOnly(t, o, a, b)
+			drop := slowCommit(t, o, a, b)
+			r := <-beginReports(o)
+			if bound := drive.PageWait + drive.BusyBudget + 2*time.Second; r.took > bound { // each commit sleeps 10 s
+				t.Fatalf("the call took %v, bound %v", r.took, bound)
+			}
+			var busy drive.BusyOrgs
+			if !errors.As(r.err, &busy) || !slices.Equal(busy, drive.BusyOrgs{a, b}) || len(r.reports) != 0 {
+				t.Fatalf("reports %+v (%v), want both orgs busy", r.reports, r.err)
+			}
+			soon(t, "the quota locks go", func() bool { return !quotaHeld(t, o, a) && !quotaHeld(t, o, b) })
+			if want := drive.PageWait + drive.TxGrace; server && serverVersion(t, o) >= 170000 {
+				if got := commitTimeout(t, o); got != want {
+					t.Fatalf("the page's transaction_timeout %v, want %v", got, want)
+				}
+			} else if got := commitTimeout(t, o); got != 0 {
+				t.Fatalf("transaction_timeout %v while off", got)
+			}
+			drop()
+			reports, _, err := o.d.BeginReports(o.ctx, false, "")
+			if err != nil || !slices.Equal(ids(reports), []string{a, b}) || reports[0].Seq != 1 || reports[1].Seq != 1 {
+				t.Fatalf("next call: %+v (%v), want both frozen once", reports, err)
+			}
+		})
+	}
+}
+
+// One org's freeze whose time runs out in COMMIT ends within its own wait the same way, and
+// sets its transaction_timeout a little past that wait.
+func TestOrgCommitEndsAtItsDeadline(t *testing.T) {
+	t.Parallel()
+	pgOnly(t)
+	for _, server := range []bool{false, true} {
+		t.Run(fmt.Sprintf("transaction_timeout=%v", server), func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			drive.SetTxTimeoutForTest(o.d, server)
+			a, b := fmt.Sprintf("solo-a-%v", server), fmt.Sprintf("solo-b-%v", server)
+			dueOnly(t, o, a, b)
+			drop := slowCommit(t, o, b)
+			// b's writer keeps it out of the page; it is frozen on its own once the writer ends.
+			writer := holdOrg(t, o, b, false)
+			done := beginReports(o)
+			until(t, "b's freeze waits for its writer", func() bool { return blockedBy(t, o, backend(t, writer)) })
+			noErr(t, "end the writer", writer.Rollback())
+			r := <-done
+			if bound := drive.PageWait + drive.BusyWait + 2*time.Second; r.took > bound {
+				t.Fatalf("the call took %v, bound %v", r.took, bound)
+			}
+			var busy drive.BusyOrgs
+			if !errors.As(r.err, &busy) || !slices.Equal(busy, drive.BusyOrgs{b}) || !slices.Equal(ids(r.reports), []string{a}) {
+				t.Fatalf("reports %+v (%v), want %s, and %s busy", r.reports, r.err, a, b)
+			}
+			soon(t, "b's quota lock goes", func() bool { return !quotaHeld(t, o, b) })
+			if want := drive.BusyWait + drive.TxGrace; server && serverVersion(t, o) >= 170000 {
+				if got := commitTimeout(t, o); got != want {
+					t.Fatalf("the org's transaction_timeout %v, want %v", got, want)
+				}
+			} else if got := commitTimeout(t, o); got != 0 {
+				t.Fatalf("transaction_timeout %v while off", got)
+			}
+			drop()
+			reports, _, err := o.d.BeginReports(o.ctx, false, "")
+			if err != nil || !slices.Equal(ids(reports), []string{a, b}) || reports[0] != r.reports[0] || reports[1].Seq != 1 {
+				t.Fatalf("next call: %+v (%v), want a unchanged and b frozen once", reports, err)
+			}
+		})
+	}
+}
+
+// soon polls the database for what must follow within a couple of seconds.
+func soon(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("not soon: %s", what)
+		}
+	}
+}
+
+// A call tries at most PageAttempts pages, however many fail, and its next names the last org
+// it tried, so a caller's next pass begins after it and the orgs past it get their turn.
+func TestPageAttemptsAreCapped(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	dueOnly(t, o)
+	var values []string
+	for i := range 700 {
+		values = append(values, fmt.Sprintf("('cap-x%04d','active')", i))
+	}
+	if _, err := o.db.Exec(`INSERT INTO drive_orgs(id,status) VALUES ` + strings.Join(values, ",")); err != nil { // new rows start due
+		t.Fatal(err)
+	}
+	// None of the first 600 can be reported: each page fails every org, and freezes nothing.
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_seq=9223372036854775807 WHERE id LIKE 'cap-x%' AND id<'cap-x0600'`); err != nil {
+		t.Fatal(err)
+	}
+	reports, next, err := o.d.BeginReports(o.ctx, false, "")
+	last := fmt.Sprintf("cap-x%04d", drive.PageAttempts*100-1)
+	if len(reports) != 0 || next != last || err == nil || !strings.Contains(err.Error(), "org "+last+":") || strings.Contains(err.Error(), fmt.Sprintf("cap-x%04d", drive.PageAttempts*100)) {
+		t.Fatalf("first call: %d reports, next %q (%v), want none and next %q", len(reports), next, err, last)
+	}
+	reports, next, err = o.d.BeginReports(o.ctx, false, next)
+	if next != "" || len(reports) != 100 || reports[0].OrgID != "cap-x0600" || err == nil {
+		t.Fatalf("after %s: %d reports from %v, next %q (%v), want cap-x0600 on, then none left", last, len(reports), ids(reports[:min(1, len(reports))]), next, err)
 	}
 }

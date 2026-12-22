@@ -310,6 +310,10 @@ const orgUsageJoined = `COALESCE(u.bytes,0)+COALESCE(v.bytes,0)`
 // reportPage is the most reports one BeginReports call freezes (the contract's batch).
 const reportPage = 500
 
+// pageAttempts is the most pages one BeginReports call tries: enough for a whole batch when
+// every page freezes, and a bound on the call when they time out.
+const pageAttempts = reportPage / freezePage
+
 // freezePage is the most orgs one freezeReports transaction locks: its quota locks are entries
 // in PostgreSQL's shared lock table, and each org's writers wait while the page holds them.
 const freezePage = 100
@@ -347,15 +351,18 @@ var errOrgBusy = errors.New("drive: org busy")
 // an org a writer holds is left to freezeReport afterwards, in its own transaction that ends
 // within busyWait, and all of those within busyBudget for the call. A page that fails whole,
 // or runs out of time, is frozen an org at a time the same way, so one org that cannot be
-// reported never starves the rest. A call therefore ends within one pageWait a page (at most
-// five) plus busyBudget, and a cancelled ctx ends it as a cancellation, never as busy orgs. Reports come in org ID order
-// after after, so a caller pages with the last report's org; a busy org left behind is tried
-// on the next pass, which starts from the beginning. Staff and deleted orgs are never
-// reported. An org that fails is skipped and its error returned with the reports; busy orgs
-// still waiting are returned as BusyOrgs in the error.
-func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]PoolReport, error) {
+// reported never starves the rest. A call tries at most pageAttempts (five) pages, so it ends
+// within five pageWait plus busyBudget, and a cancelled ctx ends it as a cancellation, never as
+// busy orgs. Reports come in org ID order after after. next is the last org the call tried
+// (after itself when the candidates could not be read), or "" when it tried every candidate: a
+// caller pages with it, and when a call stops at its page cap the caller's next pass begins
+// after next, so the orgs past it get their turn. A busy org left behind is tried when a pass
+// comes round to it again. Staff and deleted orgs are never reported. An org that fails is
+// skipped and its error returned with the reports; busy orgs still waiting are returned as
+// BusyOrgs in the error.
+func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]PoolReport, string, error) {
 	if !s.Multi() {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	const candidates = `SELECT o.id FROM drive_orgs o`
 	const live = ` WHERE o.seeded=0 AND o.status<>'deleted' AND o.report_stale=0 AND o.id>? AND `
@@ -372,11 +379,12 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 		orgs, err = column(ctx, s.db, candidates+live+`true ORDER BY o.id`, after)
 	}
 	if err != nil {
-		return nil, err
+		return nil, after, err // nothing tried: page after the same org again
 	}
 	var out []PoolReport
 	var errs []error
 	var busy BusyOrgs
+	var next string
 	deadline := time.Now().Add(busyBudget)
 	one := func(org string) {
 		wait := min(busyWait, time.Until(deadline))
@@ -396,9 +404,9 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 			out = append(out, r)
 		}
 	}
-	for len(orgs) > 0 && len(out) < reportPage && ctx.Err() == nil {
+	for pages := 0; len(orgs) > 0 && len(out) < reportPage && pages < pageAttempts && ctx.Err() == nil; pages++ {
 		page := orgs[:min(len(orgs), freezePage, reportPage-len(out))]
-		orgs = orgs[len(page):]
+		orgs, next = orgs[len(page):], page[len(page)-1]
 		pageCtx, cancel := context.WithTimeout(ctx, pageWait)
 		reports, failed, held, err := s.freezeReports(pageCtx, page)
 		cancel()
@@ -422,6 +430,9 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 			one(org)
 		}
 	}
+	if len(orgs) == 0 {
+		next = "" // every candidate tried
+	}
 	slices.SortFunc(out, func(a, b PoolReport) int { return strings.Compare(a.OrgID, b.OrgID) })
 	if len(busy) > 0 {
 		errs = append(errs, busy)
@@ -429,7 +440,7 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	if err := ctx.Err(); err != nil {
 		errs = append(errs, err)
 	}
-	return out, errors.Join(errs...)
+	return out, next, errors.Join(errs...)
 }
 
 // freezeReports is freezeReport for a page of orgs in one transaction: an unanswered report
@@ -446,8 +457,8 @@ func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolRep
 		if s.pg {
 			// The deadline alone ends the wait client-side: pgx then cancels the statement and
 			// closes the connection, which database/sql discards, and the server rolls back and
-			// releases the page's locks. lock_timeout has the server stop waiting by itself too.
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, pageWait.Milliseconds())); err != nil {
+			// releases the page's locks. freezeTimeouts has the server stop by itself too.
+			if err := s.freezeTimeouts(ctx, tx, pageWait); err != nil {
 				return err
 			}
 			// The page's own IDs, materialized, so the lock is tried for them and nothing else.
@@ -551,6 +562,35 @@ func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolRep
 	return out, failed, held, err
 }
 
+// txGrace is how far past a freeze's own deadline the server ends its transaction by itself
+// (transaction_timeout): long enough that the client's deadline, which the caller relies on,
+// comes first.
+const txGrace = 500 * time.Millisecond
+
+// freezeTimeouts bounds a freeze transaction on the server too, as its first statement, for
+// when the client's cancel never arrives (a lost cancel request, a pooler that drops it):
+//   - lock_timeout ends any one lock wait at wait (0 would be no limit, so never under 1 ms);
+//   - on PostgreSQL 17 and later (txTimeout), transaction_timeout ends the whole transaction
+//     txGrace after wait: every statement, lock wait and deferred trigger, the work COMMIT does
+//     included. The server then ends the session and rolls back, and every lock goes.
+//
+// Both are local to the transaction (set_config's is_local, as SET LOCAL), so they end with it
+// and never reach another client through PgBouncer in transaction mode.
+//
+// What they do not cover: a commit whose record is written is not undone by any timeout or
+// cancel, so a commit waiting for a synchronous replica stays committed on the primary (that
+// is safe here: a frozen report is unanswered, and the next call returns it unchanged); time
+// before the transaction (connecting, waiting for a pool connection) is the context's alone;
+// and below PostgreSQL 17 a long statement or commit is bounded only by the deadline's cancel.
+func (s *Store) freezeTimeouts(ctx context.Context, tx *sql.Tx, wait time.Duration) error {
+	q, args := `SELECT set_config('lock_timeout',?,true)`, []any{strconv.FormatInt(max(wait.Milliseconds(), 1), 10)}
+	if s.txTimeout {
+		q, args = q+`,set_config('transaction_timeout',?,true)`, append(args, strconv.FormatInt((wait+txGrace).Milliseconds(), 10))
+	}
+	_, err := tx.ExecContext(ctx, q, args...)
+	return err
+}
+
 func anys(ss []string) []any {
 	out := make([]any, len(ss))
 	for i, s := range ss {
@@ -576,8 +616,7 @@ func (s *Store) freezeReport(parent context.Context, org string, wait time.Durat
 		r.OrgID = org
 		forUpdate := ""
 		if s.pg {
-			// lock_timeout 0 is no limit, so never less than a millisecond.
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, max(wait.Milliseconds(), 1))); err != nil {
+			if err := s.freezeTimeouts(ctx, tx, wait); err != nil {
 				return err
 			}
 			if err := lockOrgQuota(ctx, tx, org); err != nil {
@@ -611,7 +650,7 @@ func (s *Store) freezeReport(parent context.Context, org string, wait time.Durat
 		ok = err == nil
 		return err
 	})
-	if err != nil && parent.Err() == nil && (ctx.Err() != nil || strings.Contains(err.Error(), "(SQLSTATE 55P03)")) {
+	if err != nil && parent.Err() == nil && (ctx.Err() != nil || strings.Contains(err.Error(), "(SQLSTATE 55P03)") || strings.Contains(err.Error(), "(SQLSTATE 25P04)")) {
 		return PoolReport{}, false, errOrgBusy
 	}
 	return r, ok, err

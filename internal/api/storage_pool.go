@@ -59,13 +59,14 @@ func (s *Server) reportStorage(ctx context.Context, full bool) error {
 	}
 	d := s.store.Drive()
 	var errs []error
-	for after := ""; ; {
-		reports, err := d.BeginReports(ctx, full, after)
+	after := ""
+	if from := s.reportFrom.Load(); from != nil {
+		after = *from
+	}
+	for {
+		reports, next, err := d.BeginReports(ctx, full, after)
 		if err != nil {
 			errs = append(errs, err) // some orgs failed; the frozen reports still go
-		}
-		if len(reports) == 0 {
-			return errors.Join(errs...)
 		}
 		batch := make([]suitedir.StorageReport, 0, len(reports))
 		for _, r := range reports {
@@ -88,9 +89,13 @@ func (s *Server) reportStorage(ctx context.Context, full bool) error {
 				return errors.Join(append(errs, err)...)
 			}
 		}
-		if len(reports) < 500 {
+		if next == "" || len(reports) < 500 {
+			// Every org tried, or the call stopped at its page cap: the next pass begins after
+			// the last org it tried, so the orgs past it get their turn. A pass whose reports
+			// were not sent returned above, and the next one begins where it did.
+			s.reportFrom.Store(&next)
 			return errors.Join(errs...)
 		}
-		after = reports[len(reports)-1].OrgID
+		after = next
 	}
 }

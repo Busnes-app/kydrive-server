@@ -441,12 +441,24 @@ func ReconcileOnce(ctx context.Context, s *Store, at time.Time) (more bool, err 
 const FenceBatch = fenceBatch
 
 // BusyBudget is how long one BeginReports call waits on busy orgs in all, BusyWait on one,
-// and PageWait the deadline of one page's transaction.
+// and PageWait the deadline of one page's transaction; PageAttempts is the most pages a call
+// tries, and TxGrace how far past a freeze's deadline its transaction_timeout lies.
 const (
-	BusyBudget = busyBudget
-	BusyWait   = busyWait
-	PageWait   = pageWait
+	BusyBudget   = busyBudget
+	BusyWait     = busyWait
+	PageWait     = pageWait
+	PageAttempts = pageAttempts
+	TxGrace      = txGrace
 )
+
+// SetTxTimeoutForTest turns the freezes' transaction_timeout off, so only the client's
+// deadline bounds them, or back on where the server has it.
+func SetTxTimeoutForTest(s *Store, on bool) { s.txTimeout = on && s.pg && serverHasTxTimeout(s) }
+
+func serverHasTxTimeout(s *Store) bool {
+	var v int
+	return s.db.QueryRow(`SELECT CAST(current_setting('server_version_num') AS INTEGER)`).Scan(&v) == nil && v >= 170000
+}
 
 // OrgBytes is orgBytes for org, read on its own.
 func OrgBytes(ctx context.Context, s *Store, org string) (int64, error) {

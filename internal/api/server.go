@@ -95,6 +95,9 @@ type Server struct {
 	cryptPadOrigins []string
 	// ipHasher produces ephemeral 24-hour rotating keyed IP hashes for failure/denial audit rows.
 	ipHasher *iphash.Hasher
+	// reportFrom is the org the next storage report pass begins after (reportStorage): where
+	// the last pass stopped when a call hit its page cap, "" (or nil) from the first org.
+	reportFrom atomic.Pointer[string]
 }
 
 const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
