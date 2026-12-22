@@ -77,7 +77,7 @@ const (
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
 
 	linkCodesOfSubjectSQL     = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?)`
-	linkedDevicesOfSubjectSQL = `SELECT id,user_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND julianday(created)<julianday(?)`
+	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND julianday(created)<julianday(?)`
 	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
 
@@ -142,11 +142,11 @@ func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, s
 	if err != nil {
 		return 0, err
 	}
-	type linked struct{ id, user string }
+	type linked struct{ id, user, org string }
 	var devices []linked
 	for rows.Next() {
 		var d linked
-		if err = rows.Scan(&d.id, &d.user); err != nil {
+		if err = rows.Scan(&d.id, &d.user, &d.org); err != nil {
 			break
 		}
 		devices = append(devices, d)
@@ -155,7 +155,7 @@ func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, s
 		return 0, err
 	}
 	for _, d := range devices {
-		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND revoked_at=0`, s.nowTime().Unix(), wipeNone, d.id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=? AND revoked_at=0`, s.nowTime().Unix(), wipeNone, d.id, d.org); err != nil {
 			return 0, err
 		}
 		if err = event(ctx, tx, d.user, "device.revoked", d.id+" wipe=false"); err != nil {
