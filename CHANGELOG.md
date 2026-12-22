@@ -8,7 +8,8 @@ Interface and behaviour changes, newest first.
   serialization failure or deadlock, which other work on the same server can cause, the whole
   copy is run again, up to 10 runs. A database error is no longer reported as rows that did not
   arrive intact, as a target that already has data or as a target in use; the message names the
-  PostgreSQL error code.
+  PostgreSQL error code. Each run checks the target again under its locks: settings or an
+  organization that a running server wrote there now refuse the copy, where they were deleted.
 - **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
   every other transaction is, instead of failing the restore after its copies were written.
   Its errors now name the PostgreSQL error code.

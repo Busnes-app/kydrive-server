@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -450,8 +451,65 @@ func TestMigrateToPostgresRunsAnInterruptedCopyAgain(t *testing.T) {
 				if n := count(t, pg, table); n != want || report.Rows[table] != want {
 					t.Errorf("%s: %d rows, reported %d, want %d", table, n, report.Rows[table], want)
 				}
+				if same, err := store.SameRows(ctx, lite, pg, table); err != nil || !same {
+					t.Errorf("%s: the copied rows differ (%v)", table, err)
+				}
 			}
 		})
+	}
+}
+
+// A server that writes to the target while no run holds its locks is refused by the next run,
+// which deletes nothing and is the last. Not parallel: the hook is the package's.
+func TestMigrateToPostgresKeepsWhatAServerWroteBetweenRuns(t *testing.T) {
+	needPostgres(t)
+	ctx := context.Background()
+	path, _ := source(t)
+	for name, c := range map[string]struct{ table, write, find string }{
+		"a setting":       {"server_settings", `INSERT INTO server_settings(key,value,updated_at) VALUES('site_theme','dark',now())`, `SELECT value FROM server_settings WHERE key='site_theme'`},
+		"an organization": {"drive_orgs", `INSERT INTO drive_orgs(id,status) VALUES('dark','active')`, `SELECT id FROM drive_orgs WHERE id='dark'`},
+		"the seeded org":  {"drive_orgs", `UPDATE drive_orgs SET home_region='dark'`, `SELECT home_region FROM drive_orgs`},
+		"an account":      {"users", `INSERT INTO users(id,username,created_at,updated_at) VALUES('dark','dark',now(),now())`, `SELECT id FROM users`},
+	} {
+		for _, at := range []int{1, 2} { // before the first run, and after an interrupted one
+			t.Run(fmt.Sprintf("%s before run %d", name, at), func(t *testing.T) {
+				target := testdb.Config(t)
+				pg := testdb.Open(t, target)
+				if _, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, true); err != nil {
+					t.Fatal("create the schema:", err)
+				}
+				for _, q := range []string{
+					`CREATE FUNCTION interrupt() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING ERRCODE='40001'; END$$`,
+					`CREATE TRIGGER interrupt BEFORE INSERT ON groups FOR EACH ROW EXECUTE FUNCTION interrupt()`,
+				} {
+					if _, err := pg.Exec(q); err != nil {
+						t.Fatal(q, err)
+					}
+				}
+				last := 0
+				*store.CopyRunHook = func(run int) {
+					if last = run; run == at {
+						if _, err := pg.Exec(c.write); err != nil {
+							t.Error(c.write, err)
+						}
+					}
+				}
+				defer func() { *store.CopyRunHook = nil }()
+				_, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, false)
+				if err == nil || !strings.Contains(err.Error(), "("+c.table+"); use an empty database") {
+					t.Errorf("error %v, want %s refused", err, c.table)
+				}
+				if last != at {
+					t.Errorf("%d runs, want %d", last, at)
+				}
+				if got := strs(t, pg, c.find); !slices.Equal(got, []string{"dark"}) {
+					t.Errorf("the server's row is gone: %v", got)
+				}
+				if n := count(t, pg, "groups"); n != 0 {
+					t.Errorf("kept %d copied groups", n)
+				}
+			})
+		}
 	}
 }
 

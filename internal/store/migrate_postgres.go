@@ -89,6 +89,9 @@ var openedTables = []string{"drive_orgs", "drive_key", "server_settings"}
 // copyAttempts bounds how often a copy PostgreSQL interrupts is run: each run is the whole copy.
 const copyAttempts = 10
 
+// copyRunHook runs before each run of the copy, with no lock held (tests only).
+var copyRunHook func(run int)
+
 // MigrationReport is the rows copied per table: counts, never contents.
 type MigrationReport struct {
 	Rows      map[string]int64 `json:"rows"`
@@ -172,8 +175,11 @@ func MigrateToPostgres(ctx context.Context, source, dsn string, key []byte, chec
 		if run++; run > 1 {
 			log.Printf("migrate-postgres: PostgreSQL interrupted the copy (serialization failure or deadlock). Nothing of it was kept; run %d of at most %d", run, copyAttempts)
 		}
+		if copyRunHook != nil {
+			copyRunHook(run)
+		}
 		clear(report.Rows)
-		return copyAll(ctx, src.db, db, multi, &report)
+		return copyAll(ctx, src.db, db, tenancy, &report)
 	})
 	return report, err
 }
@@ -225,11 +231,13 @@ func upgradedSnapshot(ctx context.Context, source string, key []byte) (_ *SQLSto
 }
 
 // checkTarget refuses a target that holds anything but this schema, or any row a store
-// open did not write: a server has used it.
-func checkTarget(ctx context.Context, db *sql.DB, multi bool) error {
+// open did not write: a server has used it. openedTables are checkFirstStart's.
+func checkTarget(ctx context.Context, db querier, multi bool) error {
 	tables, err := names(ctx, db, `SELECT tablename FROM pg_tables WHERE schemaname=current_schema()`)
 	if err != nil {
-		return errors.New("cannot read the PostgreSQL target's tables")
+		// Not err itself: a failed connection's can name the server. The code lets qmark see a
+		// serialization failure.
+		return fmt.Errorf("cannot read the PostgreSQL target's tables (SQLSTATE %s)", qmark.SQLState(err))
 	}
 	for _, table := range tables {
 		if uncopied(table) || slices.Contains(openedIn(multi), table) {
@@ -249,7 +257,30 @@ func checkTarget(ctx context.Context, db *sql.DB, multi bool) error {
 	return nil
 }
 
-func copyAll(ctx context.Context, src, db *sql.DB, multi bool, report *MigrationReport) error {
+// checkFirstStart refuses a target whose openedTables hold more than a first start writes: the
+// recorded tenancy, the default or staff org as it was seeded, the key check (at most one row)
+// and the staff org's key, whose table refers to drive_orgs.
+func checkFirstStart(ctx context.Context, tx querier, tenancy drive.Tenancy) error {
+	org := drive.DefaultOrg
+	if tenancy.Mode == drive.TenancyMulti {
+		org = tenancy.StaffOrg
+	}
+	var used string
+	if err := tx.QueryRowContext(ctx, `SELECT CASE
+		WHEN EXISTS(SELECT 1 FROM server_settings WHERE key NOT IN ('tenancy_mode','staff_org')) THEN 'server_settings'
+		WHEN EXISTS(SELECT 1 FROM drive_orgs WHERE id<>? OR status<>'active' OR revision<>0 OR enabled<>1
+			OR storage_bytes IS NOT NULL OR home_region<>'' OR report_seq<>0) THEN 'drive_orgs'
+		ELSE '' END`, org).Scan(&used); err != nil {
+		return fmt.Errorf("cannot read what the PostgreSQL target holds: %w", err)
+	}
+	if used != "" {
+		return fmt.Errorf("the PostgreSQL target already has data (%s); use an empty database", used)
+	}
+	return nil
+}
+
+func copyAll(ctx context.Context, src, db *sql.DB, tenancy drive.Tenancy, report *MigrationReport) error {
+	multi := tenancy.Mode == drive.TenancyMulti
 	migrationTables, openedTables := copiedTables(multi), openedIn(multi)
 	for side, q := range map[*sql.DB]string{
 		src: `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`,
@@ -281,6 +312,14 @@ func copyAll(ctx context.Context, src, db *sql.DB, multi bool, report *Migration
 			return fmt.Errorf("lock the PostgreSQL target's tables: %w", err)
 		}
 		return errors.New("the PostgreSQL target is in use; stop its servers and retry")
+	}
+	// Nobody can write now, but a server may have since the last look, or since an interrupted
+	// run let go of its locks. What it wrote is refused, never deleted.
+	if err := checkTarget(ctx, tx, multi); err != nil {
+		return err
+	}
+	if err := checkFirstStart(ctx, tx, tenancy); err != nil {
+		return err
 	}
 	for _, t := range slices.Backward(openedTables) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+quote(t)); err != nil {
