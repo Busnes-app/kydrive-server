@@ -16,7 +16,7 @@ func holdOn(t *testing.T, o *orgs) {
 
 func holdOff(t *testing.T, o *orgs) {
 	t.Helper()
-	o.exec(t, `UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil)
+	o.exec(t, `UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil)
 }
 
 // During a hold only a link that would work without it is unavailable (ErrHeld); every other

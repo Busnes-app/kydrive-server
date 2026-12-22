@@ -201,11 +201,12 @@ func activePrincipal(user string) string {
 	return `EXISTS(SELECT 1 FROM users apu JOIN drive_orgs apo ON apo.id=apu.org_id WHERE apu.id=` + user + ` AND apu.status='active' AND ` + orgServing("apo") + `)`
 }
 
-// orgRetains is true while the org of row $W (any org-owned alias) is served: active, enabled
-// and fresh (orgServing). Retention and deleted-workspace purges touch nothing else, so they
-// pause for a suspended org (tenancy D11).
+// orgRetains is true while the org of row $W (any org-owned alias) is served (orgServing) and,
+// unless it is the seeded staff org or the default org, the orgs were read within OrgsPurgeAge.
+// Retention and deleted-workspace purges touch nothing else, so they pause for a suspended org
+// (tenancy D11), and in an outage before a suspension made meanwhile could be missed.
 func orgRetains(w string) string {
-	return `EXISTS(SELECT 1 FROM drive_orgs ro WHERE ro.id=` + w + `.org_id AND ` + orgServing("ro") + `)`
+	return `EXISTS(SELECT 1 FROM drive_orgs ro WHERE ro.id=` + w + `.org_id AND ` + orgServing("ro") + ` AND (` + ownOrg("ro") + ` OR ` + orgsRead(OrgsPurgeAge) + `))`
 }
 
 // OrgsFreshUntil is the server_settings key holding the unix time until which the last
@@ -216,8 +217,30 @@ const OrgsFreshUntil = "orgs_fresh_until"
 // every org KyIdentity reports is served nothing, until a poll succeeds: an outage shorter
 // than this keeps serving (question 4), a longer one fails closed. A suspension made while
 // the orgs cannot be read is late by up to this much; what the mirror already says about an org
-// or an account counts at once.
+// or an account counts at once. It holds for serving only: see OrgsPurgeAge.
 const OrgsMaxAge = 24 * time.Hour
+
+// OrgsPurgeAge is how recent the last successful poll must be for anything that deletes for
+// good without a person asking: file, version and vault retention, deleted workspaces, deleted
+// orgs and erased members. What was suspended or changed since the last reading must not cost
+// content, so an outage pauses them long before it stops serving.
+const OrgsPurgeAge = time.Hour
+
+// clockSlack is how far ahead of what this code writes a stored time may lie and still count.
+// Further ahead, the database clock was set back since it was written, and it would otherwise
+// be trusted for that much too long: it counts as stale, until the next poll or answer.
+const clockSlack = 5 * time.Minute
+
+// orgsRead is true while the last successful org poll is at most within old, by database time.
+// It is computed from orgs_fresh_until, which is OrgsMaxAge after the poll.
+func orgsRead(within time.Duration) string {
+	return fmt.Sprintf(`(COALESCE(CAST((SELECT value FROM server_settings WHERE key='`+OrgsFreshUntil+`') AS BIGINT),0) BETWEEN unixepoch()+%d AND unixepoch()+%d)`,
+		int64((OrgsMaxAge-within)/time.Second)+1, int64((OrgsMaxAge+clockSlack)/time.Second))
+}
+
+// ownOrg is true for the orgs KyIdentity's list does not decide: org row $O is the seeded staff
+// org or the single-tenant default org.
+func ownOrg(o string) string { return `(` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `')` }
 
 // orgServing is true while org row $O is active and enabled and, unless it is the seeded
 // staff org or the single-tenant default org, the mirror is fresh. $O is a table alias.
@@ -230,14 +253,15 @@ func orgAvailable(o, status string) string {
 }
 
 // cellHolds is true while this cell serves org row $O nothing for a reason of the cell's own,
-// not the org's: the org mirror is stale (past OrgsMaxAge) or a restore's replay is not done,
+// not the org's: the org mirror is stale (orgsRead: past OrgsMaxAge, or dated by a clock that
+// was set back since) or a restore's replay is not done,
 // for every org but the seeded staff org and the single-tenant default org; or the restore
 // fence does not let the cell serve (superseded, or malformed: one that says so may look like
 // that), for every org. What the mirror says about the org cannot be trusted while it holds, so
 // a hold is never an answer about a person: whoever it refuses is told to try again (ErrHeld),
 // and keeps their session, device and tokens.
 func cellHolds(o string) string {
-	return `(NOT (` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `') AND (COALESCE(CAST((SELECT value FROM server_settings WHERE key='` + OrgsFreshUntil + `') AS BIGINT),0)<=unixepoch()` +
+	return `(NOT ` + ownOrg(o) + ` AND (NOT ` + orgsRead(OrgsMaxAge) +
 		// A restored cell serves no customer org until its replay of KyIdentity's feeds is done.
 		` OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `'))` +
 		// A database a bulk restore superseded serves no org at all (restorefence.go).
@@ -590,7 +614,8 @@ WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, org
 		if !fresh {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, strconv.FormatInt(now.Add(OrgsMaxAge).Unix(), 10), now); err != nil {
+		// Database time, as every reader's: a replica's own clock must not shorten or void it.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,CAST(unixepoch()+? AS TEXT),?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, int64(OrgsMaxAge/time.Second), now); err != nil {
 			return err
 		}
 		// A poll that makes the mirror fresh while a restore's replay is under way has read both

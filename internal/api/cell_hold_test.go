@@ -100,7 +100,7 @@ func TestCellHoldEndsNothing(t *testing.T) {
 		on, off   func()
 		staffHeld bool
 	}{
-		{"stale directory reading", func() { set(drive.OrgsFreshUntil, "1") }, func() { set(drive.OrgsFreshUntil, "99999999999") }, false},
+		{"stale directory reading", func() { set(drive.OrgsFreshUntil, "1") }, func() { set(drive.OrgsFreshUntil, polledNow()) }, false},
 		{"restore replay", func() { set(drive.RestoreReplaySetting, "1") }, func() { unset(drive.RestoreReplaySetting) }, false},
 		{"malformed restore fence", func() { set(drive.RestoreFenceSetting, "restore-1 123 HELD") }, func() { unset(drive.RestoreFenceSetting) }, true},
 		{"superseded database", func() { set(drive.RestoreFenceSetting, "restore-1 123 imported") }, func() { unset(drive.RestoreFenceSetting) }, true},
@@ -128,7 +128,7 @@ func TestCellHoldEndsNothing(t *testing.T) {
 	}
 	delete(requests, "public link")
 	held("suspended during a stale reading")
-	set(drive.OrgsFreshUntil, "99999999999")
+	set(drive.OrgsFreshUntil, polledNow())
 	if got := send(t, m.srv, "GET", files, "", user, ""); got.Code != http.StatusUnauthorized {
 		t.Fatalf("suspended, fresh: %d %s, want 401", got.Code, got.Body.String())
 	}
@@ -186,7 +186,7 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 		}
 	}
 	// Someone else's workspace is still refused as such once the reading is fresh.
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Authorize(ctx, "b1", ids["workspace"], 1); !errors.Is(err, drive.ErrDenied) {
@@ -229,7 +229,7 @@ func TestCellHoldKeepsWhatIsInUse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
 	if got := linked(); got.Code != http.StatusOK {
@@ -248,7 +248,7 @@ func TestSignInDuringACellHold(t *testing.T) { // not parallel: newFakeKySignOn
 	if got := ssoLogin(t, m.srv, f, "held-sub", "sid-held-1"); got.Code != http.StatusServiceUnavailable || sessionCookie(got) != nil {
 		t.Fatalf("sign-in while held: %d %s", got.Code, got.Body.String())
 	}
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
 	if got := ssoLogin(t, m.srv, f, "held-sub", "sid-held-2"); sessionCookie(got) == nil {
@@ -307,7 +307,7 @@ func TestKyPostDuringACellHold(t *testing.T) {
 	fresh("1")
 	code(t, status(), http.StatusServiceUnavailable, "unavailable")
 	// The hold ends right after the account's standing is read: still the hold, never no_user.
-	pauseOnce(t, m.st.Drive(), "standing", func() { fresh("99999999999") })
+	pauseOnce(t, m.st.Drive(), "standing", func() { fresh(polledNow()) })
 	code(t, status(), http.StatusServiceUnavailable, "unavailable")
 	if rec := status(); rec.Code != http.StatusOK {
 		t.Fatalf("once fresh: %d %s", rec.Code, rec.Body)
@@ -470,7 +470,7 @@ func TestSignInWhenAHoldEnds(t *testing.T) { // not parallel: newFakeKySignOn
 	d := m.st.Drive()
 	// Held at the org's read, served right after it.
 	fresh("1")
-	pauseOnce(t, d, "org-standing", func() { fresh("99999999999") })
+	pauseOnce(t, d, "org-standing", func() { fresh(polledNow()) })
 	unavailable(t, "the org's hold ended after its read", ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-1"))
 	// Served at the org's read, held at the account's, served right after that.
 	var once sync.Once
@@ -479,7 +479,7 @@ func TestSignInWhenAHoldEnds(t *testing.T) { // not parallel: newFakeKySignOn
 		case "org-standing":
 			once.Do(func() { fresh("1") })
 		case "standing":
-			fresh("99999999999")
+			fresh(polledNow())
 		}
 	})
 	unavailable(t, "the account's hold ended after its read", ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-2"))

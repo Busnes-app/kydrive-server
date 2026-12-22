@@ -207,7 +207,7 @@ func TestHostedUploadSaveIsolation(t *testing.T) {
 	saves := make([]save, orgCount)
 	sm := auth.NewSessionManager(m.st, m.cfg.Security)
 	for i, org := range orgs {
-		if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_ceiling=10485760,grant_expires=99999999999 WHERE id=?`, org.ID); err != nil {
+		if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_ceiling=10485760,grant_expires=unixepoch()+900 WHERE id=?`, org.ID); err != nil {
 			t.Fatal(err)
 		}
 		id := fmt.Sprintf("member-%d", i)

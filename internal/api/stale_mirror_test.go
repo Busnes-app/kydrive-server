@@ -10,10 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
+
+// polledNow is orgs_fresh_until as a poll that succeeded now leaves it.
+func polledNow() string { return strconv.FormatInt(time.Now().Add(drive.OrgsMaxAge).Unix(), 10) }
 
 // lastPoll records that KyIdentity's orgs were last read ago.
 func (m *multiAPI) lastPoll(t *testing.T, ago time.Duration) {
@@ -88,6 +92,66 @@ func TestUploadAcrossTheEndOfAStorageOutage(t *testing.T) {
 	}
 	if got := m.call("a1", "", "POST", session+"/complete"); got.Code != http.StatusCreated || versions() != 1 {
 		t.Fatalf("completion after KyIdentity answered: %d %s", got.Code, got.Body)
+	}
+}
+
+// The first answer after an outage is to the report from before it, and its ceiling can be below
+// what is stored by now. A large upload sent completely is asked to wait for the next answer (the
+// browser frees a session on 413, not on 503) and then completes, as its bytes were reserved; a
+// new upload that answer leaves no room for is refused, not kept waiting.
+func TestUploadCompletesAfterAStorageOutage(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses
+	d, ws := m.st.Drive(), "/api/drive/workspaces/"+m.ids["org-a"]["workspace"]
+	// answer has KyIdentity answer org-a's report, unanswered or due, with room above its bytes.
+	answer := func(room int64) {
+		t.Helper()
+		reports, _, err := d.BeginReports(t.Context(), false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range reports {
+			if r.OrgID == "org-a" {
+				if _, err := d.ApplyReports(t.Context(), []suitedir.StorageResult{{OrgID: r.OrgID, Result: "ok", Seq: r.Seq, CeilingBytes: r.UsedBytes + room, TTLSeconds: drive.GrantTTL}}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatalf("no report of org-a in %+v", reports)
+	}
+	m.lastStorageAnswer(t, 23*time.Hour)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_used=0,report_want=100 WHERE id='org-a'`); err != nil { // nothing stored as it began
+		t.Fatal(err)
+	}
+	start := m.callBody("a1", "", "POST", ws+"/upload-sessions", `{"name":"large.bin","size":4}`)
+	var u drive.UploadSession
+	if err := json.Unmarshal(start.Body.Bytes(), &u); start.Code != http.StatusCreated || err != nil {
+		t.Fatalf("start in the outage: %d %s", start.Code, start.Body)
+	}
+	session := "/api/drive/upload-sessions/" + u.ID
+	chunk := httptest.NewRequest("PUT", session, strings.NewReader("data"))
+	chunk.Header.Set("Content-Range", "bytes 0-3/4")
+	chunk.AddCookie(m.session["a1"])
+	api.SignCSRFForTest(m.srv, chunk)
+	if staged := serve(m.srv, chunk); staged.Code != http.StatusNoContent {
+		t.Fatalf("chunk: %d %s", staged.Code, staged.Body)
+	}
+	answer(1) // to the report from before the outage
+	if got := m.call("a1", "", "POST", session+"/complete"); got.Code != http.StatusServiceUnavailable || got.Header().Get("Retry-After") == "" {
+		t.Fatalf("completion after the old report's answer: %d %s, want 503 with Retry-After", got.Code, got.Body)
+	}
+	if got := m.call("a1", "", "GET", session); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"received":4`) {
+		t.Fatalf("the upload was not kept: %d %s", got.Code, got.Body)
+	}
+	answer(0) // to today's: really full
+	if got := m.callBody("a1", "", "POST", ws+"/upload-sessions", `{"name":"more.bin","size":1}`); got.Code != http.StatusRequestEntityTooLarge || !strings.Contains(got.Body.String(), "storage_grant_exhausted") {
+		t.Fatalf("a new upload in a full org: %d %s, want 413", got.Code, got.Body)
+	}
+	// The session's own bytes were reserved, so they are in today's report and still fit.
+	if got := m.call("a1", "", "POST", session+"/complete"); got.Code != http.StatusCreated {
+		t.Fatalf("completion after today's answer: %d %s", got.Code, got.Body)
 	}
 }
 

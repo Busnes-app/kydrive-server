@@ -13,7 +13,13 @@ Interface and behaviour changes, newest first.
   hours an upload gets 503, no longer 413, and keeps what it sent. A shared pool can be
   exceeded a little meanwhile, and a suspension made during the outage can be up to 24 hours
   late. A disabled account or suspended organization KyDrive has
-  already read is refused at once. No setting changes.
+  already read is refused at once. Deleting for good does not get the 24 hours: trash, version
+  and vault retention and the purge of deleted workspaces, organizations and members need the
+  organizations read within the last hour, so content of an organization suspended during an
+  outage is kept. Right after an outage an upload that does not fit the first, old answer gets
+  503 until the next one, not 413. A recorded time too far ahead, after the database clock was
+  set back, counts as stale. No setting changes; do not deploy or roll back during an outage
+  (docs/SUITE.md).
 - **`migrate-postgres` runs an interrupted copy again.** When PostgreSQL ends the copy with a
   serialization failure or deadlock, which other work on the same server can cause, the whole
   copy is run again, up to 10 runs. A database error is no longer reported as rows that did not

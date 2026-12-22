@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -108,7 +110,7 @@ func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {
 						if _, err := st.Drive().ApplyOrgs(ctx, list, 1); err != nil {
 							t.Fatal(err)
 						}
-						if err := st.Settings().SetSetting(ctx, "orgs_fresh_until", "99999999999"); err != nil {
+						if err := st.Settings().SetSetting(ctx, "orgs_fresh_until", strconv.FormatInt(time.Now().Add(drive.OrgsMaxAge).Unix(), 10)); err != nil {
 							t.Fatal(err)
 						}
 					}

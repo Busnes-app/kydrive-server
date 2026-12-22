@@ -72,8 +72,9 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 var errNoSuite = errors.New("KySignOn is not configured")
 
 // purgeLifecycle purges the orgs recorded deleted and carries out recorded erasures, then
-// removes the blobs they left. It runs after every org poll, failed ones included, since both
-// act on what the registry already holds. PurgeOrgs retries a purged org's object cleanup.
+// removes the blobs they left. It runs after every org poll, failed ones included: PurgeOrgs
+// retries a purged org's object cleanup. Neither deletes anything more once the last successful
+// poll is older than drive.OrgsPurgeAge.
 func (s *Server) purgeLifecycle(ctx context.Context) {
 	d := s.store.Drive()
 	for _, p := range []struct {

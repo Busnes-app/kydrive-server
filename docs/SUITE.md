@@ -58,7 +58,24 @@ works again by itself.
 - **Nobody can sign in anew**, and a hosted session still ends after 8 hours idle or 24 hours.
 - **A suspension made in KyIdentity meanwhile is late**, by up to 24 hours. What KyDrive has
   already read (a disabled account, a suspended org) refuses at once.
+- **Nothing is deleted for good after the first hour.** Emptying old trash, versions and vault
+  trash, and purging deleted workspaces, orgs and members, pause until the next successful
+  read, so an org suspended meanwhile keeps its content. Trash and versions people delete
+  themselves still go at once.
+- **The upload limit is 24 hours, up to 15 minutes less if KyIdentity gives a shorter grant**
+  than its usual 15 minutes.
+- **All of it goes by the database clock.** If that clock is set back by more than 5 minutes,
+  KyDrive answers 503 until the next successful read or storage report, normally within about
+  a minute. A smaller step makes the limits longer by as much.
 - The log carries `ALERT suite orgs` from 10 minutes without a successful read.
+
+The 24 hours hold once every replica runs a release that has them. Until then an older replica
+stops uploads 15 minutes into an outage, and its reads shorten the limit to one hour for all.
+Do not deploy or roll back during an outage: an older release takes the recorded time as it
+is, and can go on emptying trash and purging for up to 24 hours after the last read. If you
+must, stop every replica, run
+`DELETE FROM server_settings WHERE key='orgs_fresh_until'` on the database, then start the
+older release: customer orgs answer 503 until it has read them.
 
 ### Multi-tenant polling
 
