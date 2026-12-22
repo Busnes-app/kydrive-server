@@ -9,7 +9,8 @@ Interface and behaviour changes, newest first.
   the vault workspace check answers 503 with `Retry-After`, and the log names the problem once
   every 30 seconds at most. Once the secret is right the same sign-ins go on. This needs a
   KyIdentity that answers `invalid_client`; an older one answers `invalid_grant`, which still
-  asks for a new sign-in.
+  asks for a new sign-in. KyIdentity's own rate limit (429 `rate_limit_exceeded`) is handled the
+  same way.
 - **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
   every other transaction is, instead of failing the restore after its copies were written.
   Its errors now name the PostgreSQL error code.

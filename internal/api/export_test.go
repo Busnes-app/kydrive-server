@@ -42,12 +42,12 @@ func SetSeenRefreshTimingForTest(t interface{ Cleanup(func()) }, wait, call time
 	t.Cleanup(func() { seenRefreshWait, seenRefreshTimeout = w, c })
 }
 
-// SetSeenClientRetryForTest sets how long nothing is refreshed after KyIdentity refused KyDrive's
-// client, until t's cleanup. Test-only; not for parallel tests.
-func SetSeenClientRetryForTest(t interface{ Cleanup(func()) }, d time.Duration) {
-	old := seenClientRetry
-	seenClientRetry = d
-	t.Cleanup(func() { seenClientRetry = old })
+// SetSeenRefreshPauseForTest sets how long nothing is refreshed after KyIdentity refused KyDrive's
+// client or limited its rate, until t's cleanup. Test-only; not for parallel tests.
+func SetSeenRefreshPauseForTest(t interface{ Cleanup(func()) }, d time.Duration) {
+	old := seenRefreshPause
+	seenRefreshPause = d
+	t.Cleanup(func() { seenRefreshPause = old })
 }
 
 // DeviceOriginForTest is the origin devices sign (devicesig.go). Test-only.

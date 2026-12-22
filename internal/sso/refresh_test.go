@@ -73,6 +73,40 @@ func TestRefreshClientRefused(t *testing.T) {
 	}
 }
 
+// TestRefreshRateLimited: only a 429 whose body is JSON with KyIdentity's own code, however it is
+// labelled, says KyIdentity turned the request away before it looked at the token.
+func TestRefreshRateLimited(t *testing.T) {
+	const own = `{"error":"rate_limit_exceeded","error_description":"Too many requests"}`
+	for name, c := range map[string]struct {
+		status     int
+		kind, body string
+		want       bool
+	}{
+		"as KyIdentity sends it": {http.StatusTooManyRequests, "text/plain; charset=utf-8", own + "\n", true},
+		"labelled JSON":          {http.StatusTooManyRequests, "application/json", own, true},
+		"another status":         {http.StatusServiceUnavailable, "text/plain; charset=utf-8", own, false},
+		"another code":           {http.StatusTooManyRequests, "application/json", `{"error":"slow_down"}`, false},
+		"a proxy's text":         {http.StatusTooManyRequests, "text/plain; charset=utf-8", "Too Many Requests", false},
+		"the code as a form":     {http.StatusTooManyRequests, "text/plain; charset=utf-8", "error=rate_limit_exceeded", false},
+		"cut short":              {http.StatusTooManyRequests, "application/json", own[:40], false},
+		"empty":                  {http.StatusTooManyRequests, "application/json", "", false},
+	} {
+		idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", c.kind)
+			w.WriteHeader(c.status)
+			_, _ = io.WriteString(w, c.body)
+		}))
+		err := refreshAt(t, idp.Client(), idp.URL+"/token")
+		idp.Close()
+		if got := RefreshRateLimited(err); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+	if RefreshRateLimited(nil) || RefreshRateLimited(errors.New("rate_limit_exceeded")) {
+		t.Error("no answer counted as KyIdentity's limit")
+	}
+}
+
 // refreshAt presents refresh token "r" once to tokenURL through client, as oauthFlow.refresh does.
 func refreshAt(t *testing.T, client *http.Client, tokenURL string) error {
 	t.Helper()

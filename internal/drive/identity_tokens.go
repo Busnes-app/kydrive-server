@@ -32,8 +32,8 @@ var ErrRefreshBusy = errors.New("identity token refresh busy")
 var ErrRefreshUnclaimed = errors.New("identity token refresh not claimed")
 
 // ErrRefreshUnspent, returned (wrapped) by a refresh, says the refresh token is provably unspent:
-// its token request was never sent, or KyIdentity refused KyDrive's own client before looking at
-// the token. RefreshLoginTokens then releases the claim and keeps the pair. No other answer from
+// its token request was never sent, or KyIdentity refused KyDrive's own client or its rate of
+// requests before looking at the token. RefreshLoginTokens then releases the claim and keeps the pair. No other answer from
 // KyIdentity qualifies.
 var ErrRefreshUnspent = errors.New("refresh token not spent")
 

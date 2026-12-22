@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/fips140"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptrace"
@@ -222,15 +223,32 @@ func RefreshClientRefused(err error) bool {
 	return errors.As(err, &re) && re.ErrorCode == "invalid_client" && re.Response != nil && re.Response.StatusCode == http.StatusUnauthorized
 }
 
+// RefreshRateLimited reports whether err is KyIdentity's own 429 to a refresh: a JSON body with the
+// code rate_limit_exceeded. KyIdentity counts the request before its token endpoint reads the
+// refresh token, so the token is unspent. It labels that body text/plain, from which oauth2 reads
+// no code, so the body is read here. Any other 429 may be a proxy's and proves nothing. Its 503
+// temporarily_unavailable does not either: a connection lost during KyIdentity's commit gets it too.
+func RefreshRateLimited(err error) bool {
+	var re *oauth2.RetrieveError
+	if !errors.As(err, &re) || re.Response == nil || re.Response.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	var answer struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(re.Body, &answer) == nil && answer.Error == "rate_limit_exceeded"
+}
+
 // errRefreshNotSent: the refresh failed before any byte of its token request was sent.
 var errRefreshNotSent = errors.New("refresh token request not sent")
 
 // RefreshNotPresented reports whether a refresh's err proves the provider never received the
 // refresh token, so presenting it again is safe: discovery failed, or no connection to the token
 // endpoint was established (see presentRefresh). An answer from the token endpoint does not prove
-// that (RefreshClientRefused is the one that proves the token unspent): a proxy or the provider may have spent the token and then answered 429, a 4xx OAuth
-// error or a 5xx, so every failure after the request may have been sent leaves the outcome
-// unknown, and the caller must not present the token again.
+// that. Only RefreshClientRefused and RefreshRateLimited prove the token unspent: a proxy or the
+// provider may have spent it and then answered another 429, a 4xx OAuth error or a 5xx, so every
+// other failure after the request may have been sent leaves the outcome unknown, and the caller
+// must not present the token again.
 func RefreshNotPresented(err error) bool {
 	return errors.Is(err, errRefreshNotSent) && !RefreshRevoked(err)
 }
