@@ -259,7 +259,7 @@ var noChange = map[string]string{
 	"ClearPendingWrite":          "platform storage bookkeeping, no drive items",
 	"ReconcileWrites":            "platform storage bookkeeping, no drive items",
 	"FenceWrites":                "request context only; writes nothing",
-	"StorageOrgs":                "read; internal maintenance registry",
+	"StoragePrefixes":            "read; internal maintenance registry",
 	"ExportPrincipal":            "read",
 	"PersonalExport":             "read; never creates a workspace",
 	"AppendUpload":               "stages bytes; the item appears on CompleteUpload",

@@ -439,3 +439,40 @@ func ReconcileOnce(ctx context.Context, s *Store, at time.Time) (more bool, err 
 
 // FenceBatch is how many fences of each kind one prune transaction reconciles.
 const FenceBatch = fenceBatch
+
+// OrgBytes is orgBytes for org, read on its own.
+func OrgBytes(ctx context.Context, s *Store, org string) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, orgBytes, org).Scan(&n)
+	return n, err
+}
+
+// OrgUsages is orgBytes through orgUsageJoin: for every org, as BeginReports's full pass reads
+// it, or limited to orgs, as freezeReports reads a page.
+func OrgUsages(ctx context.Context, s *Store, orgs ...string) (map[string]int64, error) {
+	query, args := `SELECT o.id,`+orgUsageJoined+` FROM drive_orgs o`+orgUsageJoin(""), []any(nil)
+	if len(orgs) > 0 {
+		in := `?` + strings.Repeat(`,?`, len(orgs)-1)
+		for range 3 {
+			for _, org := range orgs {
+				args = append(args, org)
+			}
+		}
+		query = `SELECT o.id,` + orgUsageJoined + ` FROM drive_orgs o` + orgUsageJoin(in) + ` WHERE o.id IN (` + in + `)`
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var org string
+		var n int64
+		if err := rows.Scan(&org, &n); err != nil {
+			return nil, err
+		}
+		out[org] = n
+	}
+	return out, rows.Err()
+}

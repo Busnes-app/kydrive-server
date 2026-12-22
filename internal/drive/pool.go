@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -110,8 +111,6 @@ const maxReportBytes = 1 << 53
 // (checkpoint_digest IS NULL AND checkpoint_until>unixepoch()) are summed from the partial index.
 // The idle reconciliation scan uses the same sum.
 const orgBytes = `SELECT COALESCE((SELECT bytes FROM drive_org_usage WHERE org_id=?1),0)+(SELECT COALESCE(SUM(x.checkpoint_size),0) FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id) WHERE b.org_id=?1 AND x.checkpoint_digest IS NULL AND x.checkpoint_until>unixepoch())`
-
-var orgUsageForReport = strings.ReplaceAll(orgBytes, "?1", "o.id")
 
 // poolSchema is drive schema 30: the grant and the report state per org, and the indexes the
 // org sum reads. report_due is set by a write that used half its grant and by every org poll
@@ -292,54 +291,170 @@ type PoolReport struct {
 	Sent int64
 }
 
+// orgUsageJoin is orgBytes for many orgs at once, as the columns u.bytes and v.bytes (NULL for
+// none) of drive_orgs o: one grouped pass over the usage buckets and pending checkpoints
+// instead of one lookup per org. in, when not empty, is a placeholder list the grouped reads
+// are limited to; its arguments come twice, before the query's own.
+func orgUsageJoin(in string) string {
+	usage, checkpoints := "", ""
+	if in != "" {
+		usage, checkpoints = ` WHERE org_id IN (`+in+`)`, ` AND b.org_id IN (`+in+`)`
+	}
+	return ` LEFT JOIN (SELECT org_id,SUM(bytes) AS bytes FROM drive_org_usage_buckets` + usage + ` GROUP BY org_id) u ON u.org_id=o.id` +
+		` LEFT JOIN (SELECT b.org_id,SUM(x.checkpoint_size) AS bytes FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id) WHERE x.checkpoint_digest IS NULL AND x.checkpoint_until>unixepoch()` + checkpoints + ` GROUP BY b.org_id) v ON v.org_id=o.id`
+}
+
+// orgUsageJoined is orgBytes of o over orgUsageJoin.
+const orgUsageJoined = `COALESCE(u.bytes,0)+COALESCE(v.bytes,0)`
+
+// reportPage is the most reports one BeginReports call freezes (the contract's batch).
+const reportPage = 500
+
 // BeginReports freezes up to 500 reports (the contract's batch): every unanswered one, and,
 // for orgs not fenced by a stale answer, each one due (report_due) or, when full, each whose
 // drive bytes changed, that has no grant, or whose grant has less than half its life left.
-// Each org freezes in its own transaction, so a pass never holds many orgs' sums at once.
-// Orgs come in ID order after after, so a caller pages with the last report's org. Staff and
-// deleted orgs are never reported. An org that fails is skipped and its error returned with
-// the reports.
+// The candidates are read in one query, and each page of them freezes in one transaction
+// (freezeReports); a page that fails whole is retried an org at a time, so one org that cannot
+// be reported never starves the rest. Orgs come in ID order after after, so a caller pages with
+// the last report's org. Staff and deleted orgs are never reported. An org that fails is
+// skipped and its error returned with the reports.
 func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]PoolReport, error) {
 	if !s.Multi() {
 		return nil, ErrNotFound
 	}
-	const candidates = `SELECT id FROM drive_orgs o WHERE seeded=0 AND status<>'deleted' AND report_stale=0 AND id>? AND `
-	const due = `report_inflight=1 OR report_due=1`
-	where := due
+	const candidates = `SELECT o.id FROM drive_orgs o`
+	const live = ` WHERE o.seeded=0 AND o.status<>'deleted' AND o.report_stale=0 AND o.id>? AND `
+	const due = `o.report_inflight=1 OR o.report_due=1`
+	query, args := candidates+live+`(`+due+`) ORDER BY o.id`, []any{after}
 	if full {
-		// Batch the idle reconciliation reads; only candidates need an individual transaction.
-		where = `CASE WHEN ` + due + ` OR grant_ceiling IS NULL OR grant_expires-unixepoch()<=? THEN true ELSE (` + orgUsageForReport + `)<>report_used END`
-	}
-	args := []any{after}
-	if full {
+		// Batch the idle reconciliation reads; only candidates need a transaction.
+		query = candidates + orgUsageJoin("") + live + `(CASE WHEN ` + due + ` OR o.grant_ceiling IS NULL OR o.grant_expires-unixepoch()<=? THEN true ELSE ` + orgUsageJoined + `<>o.report_used END) ORDER BY o.id`
 		args = append(args, GrantTTL/2)
 	}
-	orgs, err := column(ctx, s.db, candidates+`(`+where+`) ORDER BY id`, args...)
+	orgs, err := column(ctx, s.db, query, args...)
 	if err != nil && full && ctx.Err() == nil {
 		// One unreadable sum must not keep the other orgs from renewing.
-		orgs, err = column(ctx, s.db, candidates+`true ORDER BY id`, after)
+		orgs, err = column(ctx, s.db, candidates+live+`true ORDER BY o.id`, after)
 	}
 	if err != nil {
 		return nil, err
 	}
 	var out []PoolReport
 	var errs []error
-	for _, org := range orgs {
-		if len(out) == 500 || ctx.Err() != nil {
-			break
-		}
-		// One org that cannot be reported must not starve the others: its error is
-		// returned beside every report frozen, and the caller sends those.
-		r, ok, err := s.freezeReport(ctx, org)
+	for len(orgs) > 0 && len(out) < reportPage && ctx.Err() == nil {
+		page := orgs[:min(len(orgs), reportPage-len(out))]
+		orgs = orgs[len(page):]
+		reports, failed, err := s.freezeReports(ctx, page)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
-			continue
+			// One org that cannot be read must not starve the others: freeze the page an org
+			// at a time; each org's error is returned beside every report frozen.
+			reports, failed = nil, nil
+			for _, org := range page {
+				r, ok, err := s.freezeReport(ctx, org)
+				if err != nil {
+					failed = append(failed, fmt.Errorf("org %s: %w", org, err))
+				} else if ok {
+					reports = append(reports, r)
+				}
+			}
 		}
-		if ok {
-			out = append(out, r)
-		}
+		out = append(out, reports...)
+		errs = append(errs, failed...)
 	}
 	return out, errors.Join(errs...)
+}
+
+// freezeReports is freezeReport for a page of orgs in one transaction: an unanswered report
+// is returned unchanged, and an org that needs one has a new report frozen. On PostgreSQL it
+// runs READ COMMITTED and first takes every org's quota advisory lock, in ID order, then locks
+// their drive_orgs rows FOR UPDATE, and reads their bytes in a later statement, as
+// freezeReport does for one org, so each waits for its in-flight quota writer to commit. An
+// org that cannot be reported is returned in failed; err fails the page whole.
+func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolReport, failed []error, err error) {
+	in := `?` + strings.Repeat(`,?`, len(orgs)-1)
+	ids := make([]any, len(orgs))
+	for i, org := range orgs {
+		ids[i] = org
+	}
+	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+		out, failed = nil, nil
+		forUpdate := ""
+		if s.pg {
+			if _, err := tx.ExecContext(ctx, `SELECT COUNT(pg_advisory_xact_lock(hashtextextended('kydrive quota org '||l.id,0))) FROM (SELECT id FROM drive_orgs WHERE id IN (`+in+`) ORDER BY id) l`, ids...); err != nil {
+				return err
+			}
+			forUpdate = " FOR UPDATE"
+		}
+		type state struct {
+			r                      PoolReport
+			inflight, due, nogrant bool
+			left, now              int64
+		}
+		var states []state
+		rows, err := tx.QueryContext(ctx, `SELECT id,report_seq,report_used,report_want,report_sent,report_inflight=1,report_due=1,grant_ceiling IS NULL,grant_expires-unixepoch(),unixepoch() FROM drive_orgs WHERE id IN (`+in+`) AND seeded=0 AND status<>'deleted' AND report_stale=0 ORDER BY id`+forUpdate, ids...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var o state
+			if err := rows.Scan(&o.r.OrgID, &o.r.Seq, &o.r.UsedBytes, &o.r.WantBytes, &o.r.Sent, &o.inflight, &o.due, &o.nogrant, &o.left, &o.now); err != nil {
+				rows.Close()
+				return err
+			}
+			states = append(states, o)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		used := map[string]int64{}
+		rows, err = tx.QueryContext(ctx, `SELECT o.id,`+orgUsageJoined+` FROM drive_orgs o`+orgUsageJoin(in)+` WHERE o.id IN (`+in+`)`, slices.Concat(ids, ids, ids)...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var org string
+			var bytes int64
+			if err := rows.Scan(&org, &bytes); err != nil {
+				rows.Close()
+				return err
+			}
+			used[org] = bytes
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var values []string
+		var args []any
+		for _, o := range states {
+			r := o.r
+			if o.inflight {
+				out = append(out, r)
+				continue
+			}
+			u := used[r.OrgID]
+			if !o.due && u == r.UsedBytes && !o.nogrant && o.left > GrantTTL/2 {
+				continue
+			}
+			if u > maxReportBytes || r.Seq == 1<<63-1 {
+				failed = append(failed, fmt.Errorf("org %s: drive: org %s cannot be reported", r.OrgID, r.OrgID))
+				continue
+			}
+			r.WantBytes = min(max(reportWant, 2*(u-r.UsedBytes)), maxReportBytes)
+			r.UsedBytes, r.Sent = u, o.now
+			r.Seq++
+			values = append(values, `(CAST(? AS TEXT),CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT))`)
+			args = append(args, r.OrgID, r.Seq, r.UsedBytes, r.WantBytes, r.Sent)
+			out = append(out, r)
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE drive_orgs SET report_seq=v.column2,report_used=v.column3,report_want=v.column4,report_sent=v.column5,report_inflight=1,report_due=0 FROM (VALUES `+strings.Join(values, ",")+`) AS v WHERE drive_orgs.id=v.column1`, args...)
+		return err
+	})
+	return out, failed, err
 }
 
 // freezeReport returns org's unanswered report, or freezes a new one when it needs one.

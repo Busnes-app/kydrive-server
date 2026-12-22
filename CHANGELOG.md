@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Background work per organization reads in pages.** Storage reports find their candidates
+  with one grouped pass over the usage counters instead of one lookup per organization (on
+  1,000 organizations, 63,086 shared buffers and 60–107 ms became about 495 and 8–13 ms), and
+  freeze each page of up to 500 in one transaction instead of one per organization. Object
+  sweeps read every organization's storage prefix 500 at a time instead of two queries per
+  organization, and a single organization's prefix takes one query instead of two.
+
 - **Limiter keys are stored as rotating hashes.** Every per-address rate-limit key (and the
   per-account sign-in window's client part) is now an `iphash` bucket token: a keyed hash of
   the IPv4 address or IPv6 /64 under an in-memory key that rotates every 24 hours. No limiter
