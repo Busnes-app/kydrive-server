@@ -986,7 +986,7 @@ func TestConcurrentSameOrgVaultWritesNoRetryStorm(t *testing.T) {
 			default:
 			}
 			// Keep grant refreshed so writes stay within headroom while testing lock interaction.
-			reps, err := o.d.BeginReports(ctx, false, "")
+			reps, _, err := o.d.BeginReports(ctx, false, "")
 			if err == nil && len(reps) > 0 {
 				var ans []suitedir.StorageResult
 				for _, r := range reps {

@@ -95,6 +95,9 @@ type Server struct {
 	cryptPadOrigins []string
 	// ipHasher produces ephemeral 24-hour rotating keyed IP hashes for failure/denial audit rows.
 	ipHasher *iphash.Hasher
+	// reportFrom is the org the next storage report pass begins after (reportStorage): where
+	// the last pass stopped when a call hit its page cap, "" (or nil) from the first org.
+	reportFrom atomic.Pointer[string]
 
 	// installerLogged is when each unreadable installer record's key was last logged
 	// (reportInstallerRecord), under installerLogMu.
