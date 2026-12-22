@@ -119,3 +119,69 @@ func TestSharedStateExpiresAndSweeps(t *testing.T) {
 		t.Fatalf("sweep left %d expired rows: %v", left, err)
 	}
 }
+
+// TakeBatch grants at most limit tokens across concurrent replicas (including exact tail
+// remainders when want does not divide limit), refuses further batches once exhausted,
+// and resets cleanly when the window expires.
+func TestSharedTakeBatchEnforcesFleetCeiling(t *testing.T) {
+	t.Parallel()
+	a, b, db := replicaLockStores(t)
+	ctx := t.Context()
+	sa, sb := a.Shared(), b.Shared()
+
+	// Exact tail remainder: limit=100, want=60 -> 60, then 40, then 0.
+	g1, ttl1, err := sa.TakeBatch(ctx, "tail", 60, 100, time.Minute)
+	if err != nil || g1 != 60 || ttl1 <= 0 {
+		t.Fatalf("first batch = (%d, %v, %v), want (60, >0, nil)", g1, ttl1, err)
+	}
+	g2, _, err := sb.TakeBatch(ctx, "tail", 60, 100, time.Minute)
+	if err != nil || g2 != 40 {
+		t.Fatalf("second batch = (%d, %v), want (40, nil)", g2, err)
+	}
+	g3, _, err := sa.TakeBatch(ctx, "tail", 60, 100, time.Minute)
+	if err != nil || g3 != 0 {
+		t.Fatalf("exhausted batch = (%d, %v), want (0, nil)", g3, err)
+	}
+	// Smaller want on an already-exhausted key must still grant 0.
+	g4, _, err := sb.TakeBatch(ctx, "tail", 10, 100, time.Minute)
+	if err != nil || g4 != 0 {
+		t.Fatalf("smaller want on exhausted key = (%d, %v), want (0, nil)", g4, err)
+	}
+
+	// Concurrent callers across two Shared instances must never exceed limit.
+	const limit, want, workers = 50, 7, 16
+	var total atomic.Int64
+	var wg sync.WaitGroup
+	for i := range workers {
+		sh := sa
+		if i%2 == 1 {
+			sh = sb
+		}
+		wg.Go(func() {
+			for {
+				g, _, err := sh.TakeBatch(ctx, "race-batch", want, limit, time.Minute)
+				if err != nil {
+					t.Errorf("TakeBatch: %v", err)
+					return
+				}
+				if g == 0 {
+					return
+				}
+				total.Add(int64(g))
+			}
+		})
+	}
+	wg.Wait()
+	if got := total.Load(); got != limit {
+		t.Fatalf("concurrent TakeBatch granted %d, want exact %d", got, limit)
+	}
+
+	// Window expiry resets the counter cleanly.
+	if _, err := db.Exec(`UPDATE shared_windows SET expires_at = 1 WHERE key = 'tail'`); err != nil {
+		t.Fatal(err)
+	}
+	g5, _, err := sb.TakeBatch(ctx, "tail", 60, 100, time.Minute)
+	if err != nil || g5 != 60 {
+		t.Fatalf("post-expiry batch = (%d, %v), want (60, nil)", g5, err)
+	}
+}

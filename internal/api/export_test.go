@@ -145,8 +145,13 @@ func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ct
 // KyPostReplayForTest is s's KyPost replay guard.
 func KyPostReplayForTest(s *Server) syncauth.Replay { return s.kypost.replay }
 
-// SetVaultBudgetForTest replaces the vault routes' request budgets. Test-only.
-func SetVaultBudgetForTest(s *Server, b VaultBudget) { s.vaultBudget = b }
+// SetVaultBudgetForTest replaces the vault routes' request budgets and clears any cached leases. Test-only.
+func SetVaultBudgetForTest(s *Server, b VaultBudget) {
+	s.vaultBudget = b
+	s.attemptsMu.Lock()
+	clear(s.leases)
+	s.attemptsMu.Unlock()
+}
 
 // SetWitnessTimeoutForTest shortens the witness relay's timeout until the returned undo.
 func SetWitnessTimeoutForTest(d time.Duration) func() {

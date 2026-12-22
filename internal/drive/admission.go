@@ -33,7 +33,7 @@ type Admission struct {
 }
 
 // DefaultAdmission is what Open sets.
-var DefaultAdmission = Admission{Cell: 8, Org: 2, Queue: 16, Wait: 20 * time.Second}
+var DefaultAdmission = Admission{Cell: 64, Org: 4, Queue: 32, Wait: 20 * time.Second}
 
 // SetAdmission replaces the store's limits; call it before serving.
 func (s *Store) SetAdmission(a Admission) { s.admission = a }

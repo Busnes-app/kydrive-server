@@ -136,31 +136,55 @@ func decodeFeedEntry(kind, body string) (vault.FeedEntry, error) {
 	return e, err
 }
 
-// vaultFeedHead is the feed log's head and epoch: the last row's link, or epoch 0's anchor.
+// vaultFeedHeadFromFeed computes the authoritative feed head and epoch from the latest
+// drive_vault_feed row using the (org_id, vault_id, seq) primary key. Called only when
+// drive_vaults.feed_head_seq trails feed_sequence (e.g. an older replica appended without
+// updating the cached head columns during a rolling update or rollback/roll-forward).
+func vaultFeedHeadFromFeed(ctx context.Context, q queryer, org, id, log string) (vault.Head, int64, int64, error) {
+	var tailSeq, epoch, sequence int64
+	var previous, kind, body string
+	err := q.QueryRowContext(ctx, `SELECT seq,epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`,
+		org, id).Scan(&tailSeq, &epoch, &sequence, &previous, &kind, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return vault.FeedGenesis(log, 0), 0, 0, nil
+	}
+	if err != nil {
+		return vault.Head{}, 0, 0, err
+	}
+	e, err := decodeFeedEntry(kind, body)
+	if err != nil {
+		return vault.Head{}, 0, 0, err
+	}
+	link := vault.Link{Sequence: sequence, Previous: previous, Record: e.Record()}
+	return vault.Head{Log: vault.FeedLog(log, epoch), Sequence: sequence, Hash: link.Hash()}, tailSeq, epoch, nil
+}
+
+// vaultFeedHead is the feed log's head and epoch, cached on drive_vaults (schema 57):
+// feed_head_seq tracks the drive_vault_feed.seq the cached columns represent. When
+// feed_head_seq matches feed_sequence (the steady-state hot path), this reads one row
+// with zero feed-table queries; if an older replica advanced feed_sequence without
+// updating the cache, it falls back to drive_vault_feed's tail row.
 func vaultFeedHead(ctx context.Context, q queryer, org, id string) (vault.Head, int64, string, error) {
-	var log string
-	if err := q.QueryRowContext(ctx, `SELECT log_id FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&log); err != nil {
+	var log, headHash string
+	var seq, headSeq, epoch, linkSeq int64
+	if err := q.QueryRowContext(ctx, `SELECT log_id,feed_sequence,feed_head_seq,feed_epoch,feed_link_seq,feed_head_hash FROM drive_vaults WHERE org_id=? AND id=?`, org, id).
+		Scan(&log, &seq, &headSeq, &epoch, &linkSeq, &headHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = vault.ErrMissing
 		}
 		return vault.Head{}, 0, "", err
 	}
-	var epoch, sequence int64
-	var previous, kind, body string
-	err := q.QueryRowContext(ctx, `SELECT epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`,
-		org, id).Scan(&epoch, &sequence, &previous, &kind, &body)
-	if errors.Is(err, sql.ErrNoRows) {
-		return vault.FeedGenesis(log, 0), 0, log, nil
+	if seq == headSeq && (seq == 0 || headHash != "") {
+		if seq == 0 {
+			return vault.FeedGenesis(log, 0), 0, log, nil
+		}
+		return vault.Head{Log: vault.FeedLog(log, epoch), Sequence: linkSeq, Hash: headHash}, epoch, log, nil
 	}
+	head, _, trueEpoch, err := vaultFeedHeadFromFeed(ctx, q, org, id, log)
 	if err != nil {
 		return vault.Head{}, 0, "", err
 	}
-	e, err := decodeFeedEntry(kind, body)
-	if err != nil {
-		return vault.Head{}, 0, "", err
-	}
-	link := vault.Link{Sequence: sequence, Previous: previous, Record: e.Record()}
-	return vault.Head{Log: vault.FeedLog(log, epoch), Sequence: sequence, Hash: link.Hash()}, epoch, log, nil
+	return head, trueEpoch, log, nil
 }
 
 // vaultFeedOpen refuses a feed write while the restore reset's fence holds. appendVaultFeed is
@@ -178,39 +202,74 @@ func vaultFeedOpen(ctx context.Context, q queryer, org, id string) error {
 }
 
 // appendVaultFeed adds one tree statement ("op"), version manifest ("version") or restart
-// ("restart") to the feed, linked after the feed log's head. The feed_sequence update orders
-// concurrent appends to one vault, and a write intent's cancellation with them: a write with
-// an intent extends only the intent's base head and records the head it produced
-// (vault_intents.go).
-func appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, user, kind, body string, in VaultIntent, now time.Time) error {
-	var seq int64
-	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, org, id).Scan(&seq); err != nil {
-		return err
+// ("restart") to the feed, linked after the vault's cached feed head. Locking and updating
+// drive_vaults orders concurrent appends to one vault and any write-intent cancellation with
+// them: a write with an intent extends only the intent's base head and records the head it
+// produced (vault_intents.go). If feed_head_seq trails feed_sequence (older replica wrote
+// during rolling update or rollback/roll-forward), the true tail is read from drive_vault_feed
+// under the same FOR UPDATE lock and the cached columns are repaired atomically with the append.
+// Passing entry avoids re-unmarshaling body on the hot path.
+func (s *Store) appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, user, kind, body string, entry *vault.FeedEntry, in VaultIntent, now time.Time) error {
+	forUpdate := ""
+	if s.pg {
+		forUpdate = " FOR UPDATE"
 	}
-	head, epoch, log, err := vaultFeedHead(ctx, tx, org, id)
-	if err != nil {
-		return err
-	}
-	e, err := decodeFeedEntry(kind, body)
-	if err != nil {
+	var log, headHash string
+	var seq, headSeq, epoch, linkSeq, feedRestored int64
+	if err := tx.QueryRowContext(ctx, `SELECT log_id,feed_sequence,feed_head_seq,feed_epoch,feed_link_seq,feed_head_hash,feed_restored FROM drive_vaults WHERE org_id=? AND id=?`+forUpdate, org, id).
+		Scan(&log, &seq, &headSeq, &epoch, &linkSeq, &headHash, &feedRestored); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return vault.ErrMissing
+		}
 		return err
 	}
 	// After a restore reset, nothing but a restart extends the restored feed until its recovery
 	// completes: a write on it could pass the witness's head on a branch the witness refuses.
-	if kind != "restart" {
-		if err := vaultFeedOpen(ctx, tx, org, id); err != nil {
+	if kind != "restart" && feedRestored != 0 {
+		return vault.ErrFeedRestored
+	}
+	var head vault.Head
+	if seq == headSeq && (seq == 0 || headHash != "") {
+		head = vault.FeedGenesis(log, 0)
+		if seq > 0 {
+			head = vault.Head{Log: vault.FeedLog(log, epoch), Sequence: linkSeq, Hash: headHash}
+		}
+	} else {
+		var tailSeq int64
+		var err error
+		head, tailSeq, epoch, err = vaultFeedHeadFromFeed(ctx, tx, org, id, log)
+		if err != nil {
+			return err
+		}
+		if tailSeq > seq {
+			seq = tailSeq
+		}
+	}
+	var e vault.FeedEntry
+	if entry != nil {
+		e = *entry
+	} else {
+		var err error
+		e, err = decodeFeedEntry(kind, body)
+		if err != nil {
 			return err
 		}
 	}
 	if err := checkVaultIntent(ctx, tx, org, id, in, head, now); err != nil {
 		return err
 	}
-	link, epoch := vault.FeedLink(log, epoch, head, e)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
-		org, id, seq, body, kind, epoch, link.Sequence, link.Previous); err != nil {
+	link, nextEpoch := vault.FeedLink(log, epoch, head, e)
+	nextHash := link.Hash()
+	nextSeq := seq + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_sequence=?,feed_head_seq=?,feed_epoch=?,feed_link_seq=?,feed_head_hash=? WHERE org_id=? AND id=?`,
+		nextSeq, nextSeq, nextEpoch, link.Sequence, nextHash, org, id); err != nil {
 		return err
 	}
-	return recordVaultIntent(ctx, tx, org, id, user, in, vault.Head{Log: vault.FeedLog(log, epoch), Sequence: link.Sequence, Hash: link.Hash()}, now)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
+		org, id, nextSeq, body, kind, nextEpoch, link.Sequence, link.Previous); err != nil {
+		return err
+	}
+	return recordVaultIntent(ctx, tx, org, id, user, in, vault.Head{Log: vault.FeedLog(log, nextEpoch), Sequence: link.Sequence, Hash: nextHash}, now)
 }
 
 // VaultFeedLinks returns, for a member, up to vault.MaxReceipts links of one epoch's feed log
@@ -222,7 +281,7 @@ func (s *Store) VaultFeedLinks(ctx context.Context, user, id string, epoch, afte
 	}
 	var log string
 	var links []vault.Link
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		log, links = "", nil
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
@@ -240,7 +299,7 @@ func (s *Store) VaultFeedLinks(ctx context.Context, user, id string, epoch, afte
 			links = append(links, vault.FeedAnchor(membership, epoch))
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT link_sequence,link_previous,kind,body FROM drive_vault_feed
-WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY seq LIMIT ?`, record.Org, id, epoch, after, vault.MaxReceipts-len(links))
+WHERE org_id=? AND vault_id=? AND epoch=? AND link_sequence>? ORDER BY link_sequence LIMIT ?`, record.Org, id, epoch, after, vault.MaxReceipts-len(links))
 		if err != nil {
 			return err
 		}
@@ -314,7 +373,7 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err := s.chargeVault(ctx, tx, r.Org, r.Vault, user, vaultTransition, 1, int64(len(body))); err != nil {
 			return err
 		}
-		if err := appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "restart", string(body), VaultIntent{}, clock()); err != nil {
+		if err := s.appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "restart", string(body), &vault.FeedEntry{Restart: &r}, VaultIntent{}, clock()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=?`, r.Org, r.Vault); err != nil {

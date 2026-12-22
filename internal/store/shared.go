@@ -73,6 +73,39 @@ RETURNING hits`, []any{key, window.Milliseconds()}, &hits)
 	return err == nil && hits <= int64(limit), err
 }
 
+// TakeBatch atomically claims up to want tokens from key's fleet-wide window (capped at limit),
+// returning how many tokens were granted (0 when the window is already exhausted) and the
+// window's remaining lifetime on database time. Callers may spend granted tokens locally
+// without hitting PostgreSQL again until the batch or remaining TTL runs out, keeping the
+// fleet-wide ceiling strictly <= limit while cutting per-request shared_windows writes.
+func (s *Shared) TakeBatch(ctx context.Context, key string, want, limit int, window time.Duration) (int, time.Duration, error) {
+	if key == "" || want < 1 || limit < 1 || window < time.Millisecond {
+		return 0, 0, errors.New("invalid rate-limit window")
+	}
+	w := min(want, limit)
+	var hits, ttlMS int64
+	err := s.row(ctx, `INSERT INTO shared_windows (key, hits, expires_at) VALUES ($1, $2, `+dbMillis+` + $4)
+ON CONFLICT (key) DO UPDATE SET
+hits = CASE
+  WHEN shared_windows.expires_at <= `+dbMillis+` THEN $2
+  ELSE LEAST($3 + $2, shared_windows.hits + $2)
+END,
+expires_at = CASE
+  WHEN shared_windows.expires_at <= `+dbMillis+` THEN `+dbMillis+` + $4
+  ELSE shared_windows.expires_at
+END
+RETURNING hits, GREATEST(0, expires_at - `+dbMillis+`)`, []any{key, w, limit, window.Milliseconds()}, &hits, &ttlMS)
+	if err != nil {
+		return 0, 0, err
+	}
+	prev := hits - int64(w)
+	if prev >= int64(limit) {
+		return 0, time.Duration(ttlMS) * time.Millisecond, nil
+	}
+	granted := int(min(int64(w), int64(limit)-prev))
+	return granted, time.Duration(ttlMS) * time.Millisecond, nil
+}
+
 // Exceeded reports, without counting, whether key's live window already holds limit attempts.
 func (s *Shared) Exceeded(ctx context.Context, key string, limit int) (bool, error) {
 	var over bool
@@ -94,18 +127,24 @@ func (s *Shared) Reset(ctx context.Context, key string) error {
 
 // Spend records id of kind as used until until, and reports whether this call was the first
 // to use it: of two replicas spending one key at once, exactly one gets true.
+// It runs as a single autocommit statement (1 RTT instead of BEGIN+EXEC+COMMIT); qmark's
+// ExecContext retries any serialization conflict if two replicas race on the same replay ID.
 func (s *Shared) Spend(ctx context.Context, kind, id string, until time.Time) (bool, error) {
 	if kind == "" || id == "" {
 		return false, errors.New("invalid one-time key")
 	}
-	n, err := s.exec(ctx, `INSERT INTO shared_spent (kind, id, expires_at) VALUES ($1, $2, $3)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO shared_spent (kind, id, expires_at) VALUES ($1, $2, $3)
 ON CONFLICT (kind, id) DO UPDATE SET expires_at = EXCLUDED.expires_at WHERE shared_spent.expires_at <= `+dbMillis, kind, id, until.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
 	return err == nil && n == 1, err
 }
 
 // Unspend releases a key Spend recorded, so a retry of work that failed is accepted.
 func (s *Shared) Unspend(ctx context.Context, kind, id string) error {
-	_, err := s.exec(ctx, `DELETE FROM shared_spent WHERE kind = $1 AND id = $2`, kind, id)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM shared_spent WHERE kind = $1 AND id = $2`, kind, id)
 	return err
 }
 

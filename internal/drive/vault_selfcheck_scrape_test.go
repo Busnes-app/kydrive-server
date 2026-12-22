@@ -132,7 +132,7 @@ func TestPostgresVaultSelfCheckSchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := testdb.Open(t, cfg)
-	for _, q := range []string{`DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`, `DROP INDEX drive_vaults_feed_fenced`, `DELETE FROM drive_schema WHERE version >= 56`} {
+	for _, q := range append(append([]string{}, dropSchema57Postgres...), `DROP TABLE drive_vault_selfcheck, drive_vault_window_probes`, `DROP INDEX drive_vaults_feed_fenced`, `DELETE FROM drive_schema WHERE version >= 56`) {
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -160,7 +160,7 @@ func TestVaultSelfCheckSchemaUpgrade(t *testing.T) {
 	if err := migrations.Run(ctx, db, "sqlite"); err != nil {
 		t.Fatal(err)
 	}
-	d, err := drive.OpenAt(ctx, db, testdb.Key, drive.SchemaVersion-1)
+	d, err := drive.OpenAt(ctx, db, testdb.Key, 55)
 	if err != nil {
 		t.Fatal(err)
 	}

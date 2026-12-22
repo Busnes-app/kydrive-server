@@ -169,6 +169,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultNoticeSchema,
 	// The divergence self-check's last sweep (vault_selfcheck.go); drive schema 56.
 	vaultSelfCheckSchema,
+	// Incremental org byte accounting and hot-path indexes (org_usage_schema.go); drive schema 57.
+	orgUsageSchema(sqlite),
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
@@ -397,6 +399,14 @@ func (s *Store) migrateTo(ctx context.Context, version int) error {
 			}
 			if i+1 == recoveryErasVersion {
 				if err := fillRecoveryEras(ctx, tx); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+			}
+			if i+1 == orgUsageVersion {
+				if err := fillOrgUsage(ctx, tx, sqlite); err != nil {
+					return fmt.Errorf("drive schema %d: %w", i+1, err)
+				}
+				if err := fillVaultFeedHeads(ctx, tx); err != nil {
 					return fmt.Errorf("drive schema %d: %w", i+1, err)
 				}
 			}

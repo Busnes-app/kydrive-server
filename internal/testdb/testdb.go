@@ -24,7 +24,7 @@ import (
 var Key = bytes.Repeat([]byte{7}, 32)
 
 // Config returns a database config pointing at an isolated, empty database.
-func Config(t *testing.T) config.DatabaseConfig {
+func Config(t testing.TB) config.DatabaseConfig {
 	t.Helper()
 
 	dsn := os.Getenv("KY_TEST_POSTGRES_DSN")
@@ -91,7 +91,7 @@ func postgresAdminPool(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-func postgresConfig(t *testing.T, dsn string) config.DatabaseConfig {
+func postgresConfig(t testing.TB, dsn string) config.DatabaseConfig {
 	t.Helper()
 
 	admin, err := postgresAdminPool(dsn)
