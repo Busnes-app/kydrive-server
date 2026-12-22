@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -100,6 +102,16 @@ func Retry(ctx context.Context, f func() error) error {
 // MaxAttempts bounds one transaction while leaving room for dozens of contending writers.
 // The 20-writer pool regression exhausts 50 attempts on a loaded PostgreSQL host.
 const MaxAttempts = 250
+
+// SQLState is err's PostgreSQL error code, or "" when err is not a server error. It carries
+// no message text, so it is safe to put in an error users see.
+func SQLState(err error) string {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
+}
 
 func retryable(err error) bool {
 	msg := fmt.Sprint(err)

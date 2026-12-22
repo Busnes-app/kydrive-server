@@ -98,6 +98,11 @@ type Server struct {
 	// reportFrom is the org the next storage report pass begins after (reportStorage): where
 	// the last pass stopped when a call hit its page cap, "" (or nil) from the first org.
 	reportFrom atomic.Pointer[string]
+
+	// installerLogged is when each unreadable installer record's key was last logged
+	// (reportInstallerRecord), under installerLogMu.
+	installerLogMu  sync.Mutex
+	installerLogged map[string]time.Time
 }
 
 const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"

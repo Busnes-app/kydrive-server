@@ -358,6 +358,9 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 		s.writeUnavailable(w, err)
 		return drive.DevicePrincipal{}, false
 	} else if err != nil || dedicated {
+		if err != nil {
+			s.reportInstallerRecord(err)
+		}
 		s.writeError(w, 403, "Installer administrators cannot use linked computers")
 		return drive.DevicePrincipal{}, false
 	}

@@ -141,6 +141,16 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 // separation fails closed on it. Any other InstallerAdministrator error is the store failing.
 var ErrInstallerRecord = errors.New("invalid installer ownership record")
 
+// InstallerRecordError is ErrInstallerRecord naming the server_settings key of the record to
+// repair. It never carries the record's value.
+type InstallerRecordError struct{ Key string }
+
+func (e *InstallerRecordError) Error() string {
+	return ErrInstallerRecord.Error() + " in server_settings key " + e.Key
+}
+
+func (e *InstallerRecordError) Is(target error) bool { return target == ErrInstallerRecord }
+
 // installerAdminSQL is InstallerAdministrator as a boolean SQL expression of the user ID
 // expression user, for Authenticate's one statement. It finds the account's record by its
 // exact userId and role as json.Marshal writes installerIdentity: the role is the last field,
@@ -154,26 +164,27 @@ func (s *SQLStore) installerAdminSQL(user string) string {
 	return `EXISTS(SELECT 1 FROM server_settings WHERE key LIKE 'installer.user.%' AND ` + contains + `)`
 }
 
-// installerUnreadableSQL counts the installer records not in the shape json.Marshal writes
-// installerIdentity in, which Authenticate fails closed on as InstallerAdministrator does.
-const installerUnreadableSQL = `(SELECT COUNT(*) FROM server_settings WHERE key LIKE 'installer.user.%' AND value NOT LIKE '{"setupId":"%","issuer":"%","subject":"%","userId":"%","role":"%"}')`
+// installerUnreadableSQL is the first key of an installer record not in the shape json.Marshal
+// writes installerIdentity in, or NULL: Authenticate fails closed on it as
+// InstallerAdministrator does.
+const installerUnreadableSQL = `(SELECT MIN(key) FROM server_settings WHERE key LIKE 'installer.user.%' AND value NOT LIKE '{"setupId":"%","issuer":"%","subject":"%","userId":"%","role":"%"}')`
 
 // InstallerAdministrator marks only newly created, explicitly dedicated accounts.
 // Existing accounts and their content are retained for an explicit migration.
 func (s *SQLStore) InstallerAdministrator(ctx context.Context, id string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT value FROM server_settings WHERE key LIKE 'installer.user.%'`)
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key LIKE 'installer.user.%' ORDER BY key`)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var raw string
-		if err = rows.Scan(&raw); err != nil {
+		var key, raw string
+		if err = rows.Scan(&key, &raw); err != nil {
 			return false, err
 		}
 		var owned installerIdentity
 		if json.Unmarshal([]byte(raw), &owned) != nil {
-			return false, ErrInstallerRecord
+			return false, &InstallerRecordError{Key: key}
 		}
 		if owned.UserID == id && owned.Role == "admin" {
 			return true, nil
