@@ -816,3 +816,51 @@ func TestPoolGrantFromAClockSetBackWaits(t *testing.T) {
 		})
 	}
 }
+
+// A full ceiling in an outage is a refusal, but not at once: while a report is due, and for the
+// first 10 seconds after it is sent, its answer may still raise the ceiling, so growth waits.
+// After that it is refused for the rest of the outage, however often the report is sent again.
+func TestPoolFullCeilingInAnOutage(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	r, _ := o.freeze(t, true, "org-a")
+	o.apply(t, okAnswer(r, 60))
+	noErr(t, "to the ceiling", o.put("a1", o.teamA.ID, 60)) // past half the grant: due
+	o.answered(t, "org-a", 20*time.Minute)
+	wantWaiting(t, "due and not sent", o.put("a1", o.teamA.ID, 1))
+	sent, ok := o.freeze(t, false, "org-a")
+	if !ok {
+		t.Fatal("not reported")
+	}
+	wantWaiting(t, "just sent", o.put("a1", o.teamA.ID, 1))
+	o.exec(t, `UPDATE drive_orgs SET report_sent=report_sent-11 WHERE id='org-a'`)
+	for range 3 {
+		wantQuota(t, "unanswered", o.put("a1", o.teamA.ID, 1))
+		if again, _ := o.freeze(t, true, "org-a"); again.Seq != sent.Seq {
+			t.Fatalf("a new report %+v while %+v is unanswered", again, sent)
+		}
+	}
+	o.answered(t, "org-a", 23*time.Hour)
+	wantQuota(t, "23 hours in", o.put("a1", o.teamA.ID, 1))
+}
+
+// A grant shorter than KyIdentity's usual 900 s ends the day of an outage as much sooner.
+func TestPoolShortGrantInAnOutage(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	r, _ := o.freeze(t, true, "org-a")
+	short := okAnswer(r, 100)
+	short.TTLSeconds = 300
+	o.apply(t, short)
+	past := time.Duration(0)
+	at := func(ago time.Duration) { // since the report it answers
+		t.Helper()
+		o.exec(t, `UPDATE drive_orgs SET grant_expires=grant_expires-?1,report_sent=report_sent-?1 WHERE id='org-a'`, int64((ago-past)/time.Second))
+		past = ago
+	}
+	end := drive.OrgsMaxAge - (drive.GrantTTL-300)*time.Second // 10 minutes sooner
+	at(end - time.Minute)
+	noErr(t, "a minute before its end", o.put("a1", o.teamA.ID, 1))
+	at(end + time.Minute)
+	wantWaiting(t, "a minute after its end", o.put("a1", o.teamA.ID, 1))
+}

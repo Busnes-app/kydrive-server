@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/google/uuid"
 )
 
@@ -166,4 +167,82 @@ func TestOrgPollFromAClockSetBackIsStale(t *testing.T) {
 	if got := left(); len(got) > 0 {
 		t.Fatalf("after the next poll %q left", got)
 	}
+}
+
+// staleOn makes the last org poll too old for purges as soon as event happens to a row of table
+// for which when holds, once is true in the transaction that does it.
+func (o *orgs) staleOn(t *testing.T, event, table, when, once string) {
+	t.Helper()
+	old := `UPDATE server_settings SET value=CAST(unixepoch()+79200 AS TEXT) WHERE key='orgs_fresh_until' AND ` + once // read 2 hours ago
+	if testdb.Postgres() {
+		o.exec(t, `CREATE FUNCTION goes_stale() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN `+old+`; RETURN NULL; END$t$`)
+		o.exec(t, `CREATE TRIGGER goes_stale AFTER `+event+` ON `+table+` FOR EACH ROW WHEN (`+when+`) EXECUTE FUNCTION goes_stale()`)
+	} else {
+		o.exec(t, `CREATE TRIGGER goes_stale AFTER `+event+` ON `+table+` WHEN `+when+` BEGIN `+old+`; END`)
+	}
+}
+
+// The last poll can get too old while a pass runs. Each transaction that deletes asks again:
+// an org or a member still on the pass's list is left as it is, and so is the rest of an org
+// whose workspaces went before. The pass after the next poll finishes them.
+func TestPurgeStopsWhenThePollGetsTooOld(t *testing.T) {
+	t.Parallel()
+	const workspaces = `SELECT COUNT(*) FROM drive_workspaces WHERE org_id='org-b'`
+	const people = `SELECT COUNT(*) FROM users WHERE org_id='org-b'`
+	for _, c := range []struct {
+		name, event, table, when, once string
+		workspaces                     bool // org-b's still there
+	}{
+		{"before an org", "UPDATE OF purged", "drive_orgs", "NEW.id='org-a' AND NEW.purged=1", "1=1", true},
+		{"between its workspaces and the rest", "DELETE", "drive_workspaces", "OLD.org_id='org-b'",
+			"NOT EXISTS(SELECT 1 FROM drive_workspaces WHERE org_id='org-b')", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			had := o.count(t, workspaces)
+			o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id IN ('org-a','org-b')`)
+			o.staleOn(t, c.event, c.table, c.when, c.once)
+			_, err := o.d.PurgeOrgs(o.ctx)
+			noErr(t, "purge", err)
+			if o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-a'`) != 1 {
+				t.Fatal("org-a, first in the list, was not purged")
+			}
+			if !c.workspaces {
+				had = 0
+			}
+			if n := o.count(t, workspaces); n != had || (o.count(t, `SELECT COUNT(*) FROM drive_files WHERE id=?`, o.fileB.ID) > 0) != c.workspaces {
+				t.Errorf("org-b has %d workspaces, want %d with their files", n, had)
+			}
+			if o.count(t, people) == 0 || o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-b'`) != 0 {
+				t.Error("org-b was purged on a poll that is too old")
+			}
+			o.exec(t, `DROP TRIGGER goes_stale`+map[bool]string{true: ` ON ` + c.table}[testdb.Postgres()])
+			o.poll(t)
+			_, err = o.d.PurgeOrgs(o.ctx)
+			noErr(t, "purge after the next poll", err)
+			if o.count(t, people) != 0 || o.count(t, `SELECT purged FROM drive_orgs WHERE id='org-b'`) != 1 {
+				t.Error("the pass after the next poll did not purge org-b")
+			}
+		})
+	}
+	t.Run("before a member", func(t *testing.T) {
+		t.Parallel()
+		o, _, _, _, _ := eraseFixture(t)
+		o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-b1' WHERE id='b1'`)
+		o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-b1','org-b',2)`)
+		o.staleOn(t, "DELETE", "users", "OLD.id='a1'", "1=1")
+		_, err := o.d.EraseMembers(o.ctx)
+		noErr(t, "erase", err)
+		if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 || o.count(t, `SELECT COUNT(*) FROM users WHERE id='b1'`) != 1 {
+			t.Fatal("want a1, first in the list, erased and b1 kept")
+		}
+		o.exec(t, `DROP TRIGGER goes_stale`+map[bool]string{true: ` ON users`}[testdb.Postgres()])
+		o.poll(t)
+		_, err = o.d.EraseMembers(o.ctx)
+		noErr(t, "erase after the next poll", err)
+		if o.count(t, `SELECT COUNT(*) FROM users WHERE id='b1'`) != 0 {
+			t.Fatal("the pass after the next poll did not erase b1")
+		}
+	})
 }
