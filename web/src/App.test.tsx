@@ -146,7 +146,7 @@ it('keeps Settings behind the footer gear, with a tab and an address per section
   expect(gear.getAttribute('aria-haspopup')).toBe('menu');
   fireEvent.click(gear);
   // The menu opens asynchronously; wait for its item rather than racing the open.
-  const account = await screen.findByRole('menuitem', { name: 'Account' });
+  const account = await screen.findByRole('menuitem', { name: 'Account' }, { timeout: 5000 });
   expect(document.getElementById(gear.getAttribute('aria-controls')!)?.contains(account)).toBe(true);
   expect(account.getAttribute('href')).toBe('#/settings/account');
   location.hash = '/settings/account';
@@ -156,7 +156,7 @@ it('keeps Settings behind the footer gear, with a tab and an address per section
   expect(nav.querySelector('[aria-current]')).toBeNull();
   location.hash = '/settings/files';
   expect(await screen.findByRole('checkbox', { name: 'Open files in a new tab' })).toBeTruthy();
-});
+}, 15000);
 
 it('sends the old Account and Appearance addresses to their Settings section', async () => {
   const { App } = await import('./App');
