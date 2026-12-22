@@ -1220,7 +1220,7 @@ func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Auth
 	var user User
 	var lastLogin sql.NullTime
 	var ok, held, installer bool
-	var unreadable int
+	var unreadable sql.NullString
 	fields, done := sessionScan(&sess)
 	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &held, &installer, &unreadable)
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
@@ -1238,8 +1238,8 @@ func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Auth
 		return Authenticated{}, err
 	}
 	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Held: held, Installer: installer}
-	if unreadable != 0 {
-		a.InstallerErr = ErrInstallerRecord
+	if unreadable.Valid {
+		a.InstallerErr = &InstallerRecordError{Key: unreadable.String}
 	}
 	return a, nil
 }

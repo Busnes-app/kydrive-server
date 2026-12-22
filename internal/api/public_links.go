@@ -90,6 +90,9 @@ func (s *Server) publicCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeUnavailable(w, err)
 		return
 	} else if err != nil || dedicated {
+		if err != nil {
+			s.reportInstallerRecord(err)
+		}
 		s.writeError(w, 403, "Use your everyday identity for personal files and editing")
 		return
 	}
