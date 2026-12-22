@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **`migrate-postgres` runs an interrupted copy again.** When PostgreSQL ends the copy with a
+  serialization failure or deadlock, which other work on the same server can cause, the whole
+  copy is run again, up to 10 runs. A database error is no longer reported as rows that did not
+  arrive intact, as a target that already has data or as a target in use; the message names the
+  PostgreSQL error code. Each run checks the target again under its locks: settings or an
+  organization that a running server wrote there now refuse the copy, where they were deleted.
 - **A database error while reading a file no longer looks like lost access.** `GET
   /api/drive/files/{id}` and its download answered 403 for any failure; a store error is now
   500, and only a denied or missing file is 403. A linked computer treats a 403 as the file
