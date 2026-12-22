@@ -98,10 +98,16 @@ var orgRows = []step{
 // leftBatch is how many rows one statement of the purge pass's leftover cleanup deletes.
 const leftBatch = 500
 
+// completionsStale is how long past its lease, or its last poll, a drive_completions row
+// stays before the purge pass deletes it. Every cell's replicas write these rows on their own
+// clocks; admission expires them on time (tryAdmit), and this pass only tidies session IDs a
+// quiet cell left, so a margin far beyond any clock error keeps it off live rows.
+const completionsStale = time.Hour
+
 // purgedLeftovers deletes, leftBatch rows a statement, what an org purge no longer leaves but
 // an earlier release did, or an older replica still does during a rolling deploy: the vault
-// charges of orgs already purged. It also deletes expired completion leases and waiters, which
-// otherwise wait for the next completion in their cell. With nothing left it is one scan of
+// charges of orgs already purged. It also deletes completion leases and waiters an hour past
+// their expiry (completionsStale), which otherwise wait for the next completion in their cell. With nothing left it is one scan of
 // drive_orgs, probing drive_vault_usage's primary key for each purged org. Each statement runs
 // READ COMMITTED: the rows it deletes never change again, so it needs no SERIALIZABLE read of
 // drive_orgs that a concurrent org poll could conflict with.
@@ -124,11 +130,11 @@ func (s *Store) purgedLeftovers(ctx context.Context) error {
 			break
 		}
 	}
-	// The rows tryAdmit deletes before admitting in their cell: a live waiter polls well within
-	// waiterTTL, and a lease past its deadline is a completion whose replica died.
-	now := time.Now().UnixMilli()
+	// Rows of every cell that tryAdmit would long since have deleted: a lease completionsStale
+	// past its deadline, a waiter completionsStale past its last poll.
+	stale := s.nowTime().Add(-completionsStale).UnixMilli()
 	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM drive_completions WHERE (lease>0 AND lease<=?) OR (lease=0 AND seen<=?)`, now, now-waiterTTL.Milliseconds())
+		_, err := tx.ExecContext(ctx, `DELETE FROM drive_completions WHERE (lease>0 AND lease<=?) OR (lease=0 AND seen<=?)`, stale, stale)
 		return err
 	})
 }

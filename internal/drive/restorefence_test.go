@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // While a bulk restore holds the fence, the live cell carries out no member erasure or org
@@ -143,7 +144,32 @@ func TestOpenRefusesAnUnreadableRestoreFence(t *testing.T) {
 // when startup would open the database.
 func TestRestoreFenceDefinitionsAgree(t *testing.T) {
 	t.Parallel()
-	o := poolOrgs(t)
+	fenceDefinitionsAgree(t, poolOrgs(t))
+}
+
+// A collation on server_settings.value that ignores case, or spaces and punctuation, changes
+// neither answer: the SQL compares bytewise.
+func TestRestoreFenceIgnoresTheCollation(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite compares server_settings.value bytewise unless a query says otherwise")
+	}
+	for name, locale := range map[string]string{"caseless": "und-u-ks-level2", "spaceless": "und-u-ka-shifted"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			o.exec(t, `CREATE COLLATION fence_`+name+` (provider = icu, locale = '`+locale+`', deterministic = false)`)
+			o.exec(t, `ALTER TABLE server_settings ALTER COLUMN value TYPE TEXT COLLATE fence_`+name)
+			// Pooled connections cached plans for the column's old type: start them afresh.
+			o.db.SetMaxIdleConns(0)
+			o.db.SetMaxIdleConns(2)
+			fenceDefinitionsAgree(t, o)
+		})
+	}
+}
+
+func fenceDefinitionsAgree(t *testing.T, o *orgs) {
+	t.Helper()
 	values := []string{
 		"", "restore-1 123 held", "restore-1 123 imported", "4f9c1d2e-8a7b-4c3d-9e0f-1a2b3c4d5e6f 1797933466000 held",
 		"restore-1 123 imported ", "restore-1 123 held ", " restore-1 123 held", "restore-1  123 held", "restore-1 123  held",
@@ -162,7 +188,7 @@ func TestRestoreFenceDefinitionsAgree(t *testing.T) {
 		noErr(t, "org active", err)
 		_, openErr := drive.OpenMulti(o.ctx, o.db, testKey)
 		if active != serves || (openErr == nil) != serves {
-			t.Errorf("fence %q: request check serves %v, startup opens %v, want both %v", v, active, openErr == nil, serves)
+			t.Errorf("fence %q: request check serves %v, startup opens %v (%v), want both %v", v, active, openErr == nil, openErr, serves)
 		}
 	}
 }

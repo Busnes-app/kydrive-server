@@ -52,7 +52,7 @@ var (
 		"drive_orgs":               "the tombstone: purged=1 keeps the ID from being reused",
 		"drive_erasures":           "the erasure ledger a bulk restore replays (subjects and dates, no content)",
 		"drive_unresolved_writes":  "unconfirmed object keys; they date the org's storage erasure and leave after retention",
-		"drive_completions":        "admission leases and waiters (a session ID, no content): every purge pass deletes them once expired, a lease at its deadline, a waiter a minute after its last poll",
+		"drive_completions":        "admission leases and waiters (a session ID, no content): admission expires them on time, and every purge pass deletes those an hour past their lease or last poll",
 		"drive_suite_foreign_orgs": "orgs another cell serves, never this cell's",
 		"sso_logouts":              "logout fences, removed when they expire",
 	}

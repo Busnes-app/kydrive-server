@@ -6,7 +6,10 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
+
+	sqlitedriver "modernc.org/sqlite"
 )
 
 // The restore fence (server_settings key RestoreFenceSetting) is held by a hosted bulk-restore
@@ -93,10 +96,17 @@ func fenceServes(v string) string {
 		}
 		return v
 	}
+	// Bytewise on both: "C" is PostgreSQL's, and SQLite's is registered below, so a column or
+	// database collation that ignores case or accents never changes the answer.
+	v = `(` + v + ` COLLATE "C")`
 	digits := strip(v, "0123456789")
 	return `(` + v + `='' OR (` + strip(digits, "abcdefghijklmnopqrstuvwxyz-") + `='  ' AND ` + v + ` LIKE '% held' AND ` + v + ` NOT LIKE ' %' AND ` + v + ` NOT LIKE '%  %' AND ` +
 		digits + ` LIKE '%  held' AND ` + v + ` NOT LIKE '% ___________________% held'))`
 }
+
+// SQLite has no "C" collation of its own; this one is bytewise, as SQLite's BINARY and
+// PostgreSQL's "C", for every connection opened after init.
+func init() { sqlitedriver.MustRegisterCollationUtf8("C", strings.Compare) }
 
 type queryRower interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row

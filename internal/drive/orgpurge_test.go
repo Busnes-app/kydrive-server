@@ -744,7 +744,8 @@ func (f fakeStorage) HideKey(ctx context.Context, key string) (bool, error) {
 
 // Every purge pass deletes the vault charges an org purge left behind (one from an earlier
 // release, or an older replica's during a rolling deploy) a batch at a time, and only a purged
-// org's; and the expired completion leases and waiters a quiet cell never admitted past.
+// org's; and the completion leases and waiters a quiet cell left, only once an hour stale, so
+// a worker whose clock runs minutes ahead never deletes another cell's live row.
 func TestPurgePassDropsLeftovers(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
@@ -762,17 +763,20 @@ func TestPurgePassDropsLeftovers(t *testing.T) {
 	o.exec(t, `INSERT INTO drive_vault_usage(org_id,pool,user_id,items,bytes) VALUES `+strings.Join(rows, ","))
 	// org-c is deleted and waiting for its purge, which deletes its charges itself.
 	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-c'`)
-	now := time.Now().UnixMilli()
+	now := time.Now()
+	ms, hour := now.UnixMilli(), time.Hour.Milliseconds()
 	o.exec(t, `INSERT INTO drive_completions(session,cell,org,queued,seen,lease) VALUES
-('lease-expired','quiet','org-a',1,?,?),('lease-live','quiet','org-a',1,?,?),('waiter-gone','quiet','org-a',1,?,0),('waiter-live','quiet','org-a',1,?,0)`,
-		now, now-1, now, now+60_000, now-2*60_000, now)
+('lease-stale','quiet','org-a',1,?,?),('lease-expired','quiet','org-a',1,?,?),('lease-live','quiet','org-a',1,?,?),
+('waiter-stale','quiet','org-a',1,?,0),('waiter-gone','quiet','org-a',1,?,0),('waiter-live','quiet','org-a',1,?,0)`,
+		ms-2*hour, ms-hour-60_000, ms, ms-1, ms, ms+60_000, ms-hour-60_000, ms-2*60_000, ms)
+	o.d.SetClock(func() time.Time { return now.Add(5 * time.Minute) }) // this worker runs ahead
 	_, err := o.d.PurgeOrgs(o.ctx)
 	noErr(t, "purge", err)
 	usage := func(org string) int { return o.count(t, `SELECT COUNT(*) FROM drive_vault_usage WHERE org_id=?`, org) }
 	if a, b, c := usage("org-a"), usage("org-b"), usage("org-c"); a != 2 || b != 0 || c != 0 {
 		t.Fatalf("vault usage rows: org-a %d (want 2), purged org-b %d (want 0), purged now org-c %d (want 0)", a, b, c)
 	}
-	if left := strings.Join(strs(t, o.db, `SELECT session FROM drive_completions ORDER BY session`), ","); left != "lease-live,waiter-live" {
+	if left := strings.Join(strs(t, o.db, `SELECT session FROM drive_completions ORDER BY session`), ","); left != "lease-expired,lease-live,waiter-gone,waiter-live" {
 		t.Fatalf("completions left: %s", left)
 	}
 	_, err = o.d.PurgeOrgs(o.ctx) // nothing left: a rerun changes nothing
