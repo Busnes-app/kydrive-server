@@ -138,9 +138,10 @@ before starting so a worker that lost its session has stopped its jobs. Schedule
 and CLI (`deposit`) backups each take `backup-run`; a second one anywhere is refused as
 already in progress (409 on the admin route). A lock lives on a reserved session, so use
 direct database connections or session pooling, never transaction pooling. Lock sessions
-come from a pool of their own, outside `KY_DB_MAX_OPEN_CONNS` (at least 2): budget the
-database for `KY_DB_MAX_OPEN_CONNS` per replica, plus up to two lock sessions on the replica
-holding the locks and a brief one on each replica retrying. Neither lock is an exactly-once or stale-writer fence: jobs are idempotent, and
+come from a pool of their own, two connections taken out of `KY_DB_MAX_OPEN_CONNS`, so a
+replica never opens more than `KY_DB_MAX_OPEN_CONNS` and requests get the rest. Multi mode
+refuses to start below 4 (2 for requests, 2 for the locks); budget the database for
+`KY_DB_MAX_OPEN_CONNS` per replica. Neither lock is an exactly-once or stale-writer fence: jobs are idempotent, and
 a deposit already sealing or uploading when its session dies finishes. Multi-mode startup
 and acceptance gates all remain.
 

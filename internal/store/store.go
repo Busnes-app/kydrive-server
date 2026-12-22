@@ -103,14 +103,26 @@ type UserStore interface {
 const KeyringApproveWindow = 60 * time.Second
 
 // SessionStore defines repository operations for active login sessions.
+// Authenticated is what SessionStore.Authenticate reads.
+type Authenticated struct {
+	Session *Session
+	User    *User
+	// Active: the account may use the session (ActivePrincipal, or drive's ExportPrincipal for
+	// an export-only session).
+	Active bool
+	// Installer is InstallerAdministrator for the account; InstallerErr is set instead when an
+	// installer record is unreadable, as InstallerAdministrator would fail.
+	Installer    bool
+	InstallerErr error
+}
+
 type SessionStore interface {
 	// CreateSession refuses when the password or the MFA state changed since the caller checked them.
 	CreateSession(ctx context.Context, s *Session, expectedPasswordHash string, mfaEnabled bool) error
 	GetSession(ctx context.Context, tokenHash string) (*Session, error)
-	// Authenticate is GetSession together with the session's account and whether that account
-	// may use it (store.ActivePrincipal, or drive's ExportPrincipal for an export-only session),
-	// all read in one statement. ErrNotFound when the session or account is gone.
-	Authenticate(ctx context.Context, tokenHash string) (*Session, *User, bool, error)
+	// Authenticate is GetSession together with what authorizing it needs, all read in one
+	// statement. ErrNotFound when the session or account is gone.
+	Authenticate(ctx context.Context, tokenHash string) (Authenticated, error)
 	// TouchSession advances a live sliding session's activity and idle expiry without extending
 	// an existing hard_expires_at. ErrNotFound when the session is gone or already expired.
 	TouchSession(ctx context.Context, tokenHash string, activeAt, expiresAt, hardExpiresAt time.Time) error

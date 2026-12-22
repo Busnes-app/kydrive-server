@@ -41,6 +41,14 @@ func (s *Server) allowInstallerActor(w http.ResponseWriter, r *http.Request, use
 		return true
 	}
 	dedicated, err := s.store.InstallerAdministrator(r.Context(), user.ID)
+	return s.allowDedicated(w, r, dedicated, err)
+}
+
+// allowDedicated is allowInstallerActor given the account's InstallerAdministrator answer.
+func (s *Server) allowDedicated(w http.ResponseWriter, r *http.Request, dedicated bool, err error) bool {
+	if !strings.HasPrefix(r.URL.Path, "/api/drive/") {
+		return true
+	}
 	if err != nil {
 		s.writeError(w, 500, "Administrator separation unavailable")
 		return false

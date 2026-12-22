@@ -852,7 +852,7 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 			h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 			return
 		}
-		user, sess, err := s.sessions.AuthenticateRequest(r)
+		a, err := s.sessions.Authenticate(r)
 		if err != nil {
 			if errors.Is(err, auth.ErrExportOnly) {
 				s.writeError(w, http.StatusForbidden, "Only personal data export is available")
@@ -863,7 +863,9 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 			}
 			return
 		}
-		if !s.allowInstallerActor(w, r, user) {
+		user, sess := a.User, a.Session
+		// The installer answer came with the session, in the same statement.
+		if !s.allowDedicated(w, r, a.Installer, a.InstallerErr) {
 			return
 		}
 		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, HardExpiresAt: sess.HardExpiresAt})

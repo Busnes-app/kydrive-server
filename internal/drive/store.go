@@ -622,13 +622,22 @@ func (s *Store) addFolder(ctx context.Context, tx *sql.Tx, user string, f Folder
 	return event(ctx, tx, user, "folder.created", f.ID)
 }
 
+// authorizedRead authorizes user for workspace at need and runs read, in one read
+// transaction: one pool connection, and a snapshot that dates from the authorization. Access
+// removed before it starts is refused; a read already past it may finish.
+func (s *Store) authorizedRead(ctx context.Context, user, workspace string, need int, read func(*sql.Tx) error) error {
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if err := authorize(ctx, tx, user, workspace, need); err != nil {
+			return err
+		}
+		return read(tx)
+	})
+}
+
 // Folders lists a workspace's folders, authorized and read in one read transaction.
 func (s *Store) Folders(ctx context.Context, user, workspace string, trashed bool) ([]Folder, error) {
 	var out []Folder
-	err := s.readTransaction(ctx, func(tx *sql.Tx) (err error) {
-		if err = authorize(ctx, tx, user, workspace, 1); err != nil {
-			return err
-		}
+	err := s.authorizedRead(ctx, user, workspace, 1, func(tx *sql.Tx) (err error) {
 		out, err = s.queryFolders(ctx, tx, `workspace=? AND trashed=?`, workspace, trashed)
 		return err
 	})
@@ -687,10 +696,7 @@ func (s *Store) File(ctx context.Context, user, id string, need int) (File, erro
 // Files lists a workspace's files, authorized and read in one read transaction.
 func (s *Store) Files(ctx context.Context, user, workspace string, trashed bool) ([]File, error) {
 	var out []File
-	err := s.readTransaction(ctx, func(tx *sql.Tx) (err error) {
-		if err = authorize(ctx, tx, user, workspace, 1); err != nil {
-			return err
-		}
+	err := s.authorizedRead(ctx, user, workspace, 1, func(tx *sql.Tx) (err error) {
 		out, err = s.queryFiles(ctx, tx, `f.workspace=? AND f.trashed=?`, workspace, trashed)
 		return err
 	})

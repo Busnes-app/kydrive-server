@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
@@ -136,68 +134,48 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 	if err = tx.Commit(); err != nil {
 		return r, err
 	}
-	s.installer.forget()
 	return r, nil
 }
 
-// InstallerCacheTTL is the longest InstallerAdministrator answers from an earlier read of the
-// installer records. A dedicated account is created by ApplyInstaller in the transaction that
-// records it, and its record is never changed or deleted (a restore replaces the database
-// offline, so the process starts again), so the one answer that can be stale is "not
-// dedicated" for an account another process's ApplyInstaller created in the last TTL. This
-// process's own ApplyInstaller drops the cache when it commits.
-const InstallerCacheTTL = 10 * time.Second
+var errInstallerRecord = errors.New("invalid installer ownership record")
 
-// installerAdmins caches the installer-created administrator IDs for InstallerCacheTTL.
-type installerAdmins struct {
-	mu    sync.Mutex
-	ids   map[string]bool // nil: not read
-	until time.Time
+// installerAdminSQL is InstallerAdministrator as a boolean SQL expression of the user ID
+// expression user, for Authenticate's one statement. It finds the account's record by its
+// exact userId and role as json.Marshal writes installerIdentity: the role is the last field,
+// and a quote inside another field is escaped, so no other field can hold this text.
+func (s *SQLStore) installerAdminSQL(user string) string {
+	needle := `'"userId":"' || ` + user + ` || '","role":"admin"}'`
+	contains := `instr(value, ` + needle + `) > 0`
+	if s.driver == "postgres" {
+		contains = `strpos(value, ` + needle + `) > 0`
+	}
+	return `EXISTS(SELECT 1 FROM server_settings WHERE key LIKE 'installer.user.%' AND ` + contains + `)`
 }
 
-func (c *installerAdmins) forget() {
-	c.mu.Lock()
-	c.ids = nil
-	c.mu.Unlock()
-}
+// installerUnreadableSQL counts the installer records not in the shape json.Marshal writes
+// installerIdentity in, which Authenticate fails closed on as InstallerAdministrator does.
+const installerUnreadableSQL = `(SELECT COUNT(*) FROM server_settings WHERE key LIKE 'installer.user.%' AND value NOT LIKE '{"setupId":"%","issuer":"%","subject":"%","userId":"%","role":"%"}')`
 
 // InstallerAdministrator marks only newly created, explicitly dedicated accounts.
 // Existing accounts and their content are retained for an explicit migration.
 func (s *SQLStore) InstallerAdministrator(ctx context.Context, id string) (bool, error) {
-	c := &s.installer
-	c.mu.Lock() // one reader refreshes; the rest wait for its answer instead of a connection each
-	defer c.mu.Unlock()
-	now := s.now()
-	if c.ids == nil || !now.Before(c.until) {
-		ids, err := s.installerAdministrators(ctx)
-		if err != nil {
-			return false, err
-		}
-		c.ids, c.until = ids, now.Add(InstallerCacheTTL)
-	}
-	return c.ids[id], nil
-}
-
-// installerAdministrators reads the IDs of every installer-created administrator.
-func (s *SQLStore) installerAdministrators(ctx context.Context) (map[string]bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT value FROM server_settings WHERE key LIKE 'installer.user.%'`)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	defer rows.Close()
-	ids := map[string]bool{}
 	for rows.Next() {
 		var raw string
 		if err = rows.Scan(&raw); err != nil {
-			return nil, err
+			return false, err
 		}
 		var owned installerIdentity
 		if json.Unmarshal([]byte(raw), &owned) != nil {
-			return nil, fmt.Errorf("invalid installer ownership record")
+			return false, errInstallerRecord
 		}
-		if owned.Role == "admin" {
-			ids[owned.UserID] = true
+		if owned.UserID == id && owned.Role == "admin" {
+			return true, nil
 		}
 	}
-	return ids, rows.Err()
+	return false, rows.Err()
 }

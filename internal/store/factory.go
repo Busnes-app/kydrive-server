@@ -90,9 +90,17 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte) (S
 	}
 
 	// One connection more than one: the start lock below holds one while the store opens.
-	// Replica locks hold sessions of their own pool (locks, below), never this one.
+	// Replica locks hold sessions of their own pool (locks, below), never this one; in multi
+	// mode they come out of KY_DB_MAX_OPEN_CONNS, so a replica never opens more than that.
 	const minOpen = 2
-	db.SetMaxOpenConns(max(maxOpen, minOpen))
+	requests := max(maxOpen, minOpen)
+	if cfg.Tenancy == drive.TenancyMulti {
+		if maxOpen < minOpen+replicaLockSessions {
+			return nil, errors.Join(fmt.Errorf("KY_DB_MAX_OPEN_CONNS is %d; multi-tenant mode needs at least %d: %d for requests and %d for replica locks", maxOpen, minOpen+replicaLockSessions, minOpen, replicaLockSessions), db.Close())
+		}
+		requests = maxOpen - replicaLockSessions
+	}
+	db.SetMaxOpenConns(requests)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(maxLifetime)
 
@@ -117,11 +125,12 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte) (S
 	}
 	if st.drive.Multi() {
 		// The elected replica holds its locks for as long as it leads. On a pool of their own
-		// they never take a connection requests wait for: one session per lock held or being
-		// tried (scheduled-worker, backup-run), outside KY_DB_MAX_OPEN_CONNS.
+		// they never take a connection requests wait for, and requests never take theirs: one
+		// session per lock name (replicaLockNames), within KY_DB_MAX_OPEN_CONNS.
 		if st.locks, err = qmark.Open(cfg.DSN); err != nil {
 			return nil, errors.Join(fmt.Errorf("failed to open postgres lock pool: %w", err), db.Close())
 		}
+		st.locks.SetMaxOpenConns(replicaLockSessions)
 		st.locks.SetMaxIdleConns(0) // WithReplicaLock discards every session it used
 	}
 	return st, nil

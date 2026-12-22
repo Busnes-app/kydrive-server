@@ -18,11 +18,20 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+// ConnectTimeout bounds each connection attempt unless the DSN (or PGCONNECT_TIMEOUT) sets a
+// positive connect_timeout. database/sql opens connections for waiting callers in one
+// background goroutine with no deadline of its own: without this, one dial a router accepts
+// and never answers holds every slot queued behind it until TCP gives up, minutes later.
+const ConnectTimeout = 5 * time.Second
+
 // Open opens dsn, rewriting each query's ? placeholders to $1, $2, ... before pgx sees it.
 func Open(dsn string) (*sql.DB, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = ConnectTimeout
 	}
 	// Every transaction and statement is serializable, so concurrent writers keep the
 	// guarantee SQLite's one writer gives: a revocation and a grant cannot both act on what the

@@ -148,18 +148,27 @@ func (sm *SessionManager) issue(ctx context.Context, w http.ResponseWriter, r *h
 // AuthenticateRequest reads the session cookie and returns the user. Sessions are cookie-only so
 // the CSRF check always applies; Bearer is reserved for drive service tokens.
 func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *store.Session, error) {
+	a, err := sm.Authenticate(r)
+	return a.User, a.Session, err
+}
+
+// Authenticate is AuthenticateRequest with everything its one statement read, the installer
+// administrator answer included. A change committed before the request is always honoured;
+// a request already past this read may finish.
+func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, error) {
 	rawToken := sm.SessionToken(r)
 	if rawToken == "" {
-		return nil, nil, store.ErrNotFound
+		return store.Authenticated{}, store.ErrNotFound
 	}
 
 	tokenHash := crypto.SHA256Hex([]byte(rawToken))
 	// One statement reads the session, the account and whether it may sign in, so they agree:
 	// a password change clears its flag and deletes the sessions in one transaction.
-	sess, user, active, err := sm.store.Sessions().Authenticate(r.Context(), tokenHash)
+	a, err := sm.store.Sessions().Authenticate(r.Context(), tokenHash)
 	if err != nil {
-		return nil, nil, err
+		return store.Authenticated{}, err
 	}
+	sess, user := a.Session, a.User
 
 	multi := sm.multi()
 	now := sm.nowTime().UTC()
@@ -184,25 +193,25 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 			if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
 				log.Printf("expired hosted session not deleted: %v", err)
 			}
-			return nil, nil, store.ErrSessionExpired
+			return store.Authenticated{}, store.ErrSessionExpired
 		}
 		sess.HardExpiresAt = hard
 	}
 
-	if !active {
+	if !a.Active {
 		if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
 			log.Printf("session of inactive account not deleted: %v", err)
 		}
-		return nil, nil, store.ErrNotFound
+		return store.Authenticated{}, store.ErrNotFound
 	}
 
 	if sess.ExportOnly && !((r.Method == http.MethodGet && (r.URL.Path == "/api/export" || r.URL.Path == "/api/auth/me")) || (r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout")) {
-		return nil, nil, ErrExportOnly
+		return store.Authenticated{}, ErrExportOnly
 	}
 
 	// A restricted session never authorizes product operations or private settings.
 	if user.MustChangePassword && !((r.Method == http.MethodGet && r.URL.Path == "/api/auth/me") || (r.Method == http.MethodPost && (r.URL.Path == "/api/auth/change-password" || r.URL.Path == "/api/auth/logout"))) {
-		return nil, nil, ErrPasswordChangeRequired
+		return store.Authenticated{}, ErrPasswordChangeRequired
 	}
 
 	if multi && (sess.LastActiveAt.IsZero() || now.Sub(lastActive) >= HostedSessionTouchInterval) {
@@ -212,7 +221,7 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 		}
 		if err := sm.store.Sessions().TouchSession(r.Context(), tokenHash, now, nextExpires, hard); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				return nil, nil, store.ErrNotFound
+				return store.Authenticated{}, store.ErrNotFound
 			}
 			log.Printf("session touch failed: %v", err)
 		} else {
@@ -221,7 +230,7 @@ func (sm *SessionManager) AuthenticateRequest(r *http.Request) (*store.User, *st
 			sess.HardExpiresAt = hard
 		}
 	}
-	return user, sess, nil
+	return a, nil
 }
 
 func (sm *SessionManager) cookieExpires(sess *store.Session) time.Time {

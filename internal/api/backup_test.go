@@ -697,7 +697,7 @@ type blockingSessions struct {
 	once    sync.Once
 }
 
-func (b *blockingSessions) Authenticate(ctx context.Context, tokenHash string) (*store.Session, *store.User, bool, error) {
+func (b *blockingSessions) Authenticate(ctx context.Context, tokenHash string) (store.Authenticated, error) {
 	b.once.Do(func() { close(b.entered) })
 	<-b.release
 	return b.SessionStore.Authenticate(ctx, tokenHash)

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
@@ -32,8 +33,9 @@ type SQLStore struct {
 	groups                *groupStore
 	audit                 *auditStore
 	settings              *settingsStore
-	installer             installerAdmins
 	locks                 *sql.DB // WithReplicaLock's sessions; multi-tenant PostgreSQL only
+	lockMu                sync.Mutex
+	lockBusy              map[string]bool // replica lock names this process holds or is trying
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -1195,40 +1197,47 @@ func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Sessi
 	return &sess, nil
 }
 
-// Authenticate reads a live session, its account and whether the account may use it (an
-// active principal, or for an export-only session drive's export principal) in one statement:
-// one pool connection, and one snapshot, so a password change or revocation that committed
-// before it is seen whole (it clears the flag and deletes the sessions together).
-func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (*Session, *User, bool, error) {
+// Authenticate reads a live session, its account, whether the account may use it (an
+// active principal, or for an export-only session drive's export principal) and whether it is
+// a dedicated installer administrator, in one statement: one pool connection, and one
+// snapshot, so a password change or revocation that committed before it is seen whole (it
+// clears the flag and deletes the sessions together).
+func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Authenticated, error) {
 	active, export := `au.status='active'`, `0=1`
 	if s.store.drive != nil {
 		active, export = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id")
 	}
 	// Not rebound: drive's SQL is written for qmark, which numbers the placeholder itself.
 	q := `SELECT ` + sessionColumns + `, ` + userColumns("au") +
-		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END` +
+		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` +
+		s.store.installerAdminSQL("sessions.user_id") + `, ` + installerUnreadableSQL +
 		` FROM sessions JOIN users au ON au.id = sessions.user_id WHERE sessions.token_hash = ? AND NOT ` + drive.SessionFencedSQL
 	var sess Session
 	var user User
 	var lastLogin sql.NullTime
-	var ok bool
+	var ok, installer bool
+	var unreadable int
 	fields, done := sessionScan(&sess)
-	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok)
+	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &installer, &unreadable)
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
 	done()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
-			return nil, nil, false, ErrNotFound
+			return Authenticated{}, ErrNotFound
 		}
-		return nil, nil, false, err
+		return Authenticated{}, err
 	}
 	if lastLogin.Valid {
 		user.LastLoginAt = &lastLogin.Time
 	}
 	if err := s.expired(ctx, &sess); err != nil {
-		return nil, nil, false, err
+		return Authenticated{}, err
 	}
-	return &sess, &user, ok && user.Status == "active", nil
+	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Installer: installer}
+	if unreadable != 0 {
+		a.InstallerErr = errInstallerRecord
+	}
+	return a, nil
 }
 
 func (s *sessionStore) TouchSession(ctx context.Context, tokenHash string, activeAt, expiresAt, hardExpiresAt time.Time) error {

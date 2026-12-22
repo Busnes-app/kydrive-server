@@ -7,14 +7,17 @@ Interface and behaviour changes, newest first.
 - **A signed-in drive listing takes two database connections, not seven or eight.** Session
   authentication reads the session, the account and whether it may sign in in one statement,
   with nothing cached, so revocation, disabled accounts and org changes still refuse the next
-  request. Workspace, file and folder listings authorize and read in one read transaction. The
-  installer-administrator check answers from a read of the installer records at most 10
-  seconds old; this process's own installer changes apply at once. Measured on PostgreSQL:
+  request. The installer-administrator check is read in the same statement. Workspace, file and
+  folder listings authorize and read in one read transaction. Measured on PostgreSQL:
   `GET /api/drive/workspaces` 7 → 2, a workspace's files or folders 8 → 2.
 - **Replica locks no longer use request connections.** In multi-tenant PostgreSQL the
-  `scheduled-worker` and `backup-run` sessions come from a pool of their own, outside
-  `KY_DB_MAX_OPEN_CONNS`; the lowest pool size is now 2 in every mode. A replica can hold up
-  to two more database connections than `KY_DB_MAX_OPEN_CONNS`.
+  `scheduled-worker` and `backup-run` sessions come from a pool of their own: two of
+  `KY_DB_MAX_OPEN_CONNS`, the rest serving requests, so a replica still opens at most
+  `KY_DB_MAX_OPEN_CONNS`. Multi-tenant mode now refuses to start with
+  `KY_DB_MAX_OPEN_CONNS` below 4.
+- **A stalled PostgreSQL connection attempt no longer stalls a replica.** Every attempt gives up
+  after 5 seconds unless the DSN sets `connect_timeout`. Before, an attempt a database router
+  accepted and never answered held the pool's waiting slots until TCP gave up, minutes later.
 
 - **Limiter keys are stored as rotating hashes.** Every per-address rate-limit key (and the
   per-account sign-in window's client part) is now an `iphash` bucket token: a keyed hash of
