@@ -10,8 +10,9 @@ Interface and behaviour changes, newest first.
   every 30 seconds at most. Once the secret is right the same sign-ins go on. This needs a
   KyIdentity that answers `invalid_client`; an older one answers `invalid_grant`, which still
   asks for a new sign-in. KyIdentity's own rate limit (429 `rate_limit_exceeded`) is handled the
-  same way, and so is a KyIdentity whose database is briefly busy or away (503 `database_busy` or
-  `temporarily_unavailable`), after the wait it asks for.
+  same way. When KyIdentity's database is briefly busy or away (503 `database_busy` or
+  `temporarily_unavailable`), the sign-in is kept too and tries again after the wait KyIdentity
+  asks for, 5 to 30 seconds; other sign-ins are not held up.
 - **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
   every other transaction is, instead of failing the restore after its copies were written.
   Its errors now name the PostgreSQL error code.

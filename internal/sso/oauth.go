@@ -234,8 +234,8 @@ func RefreshRateLimited(err error) bool {
 }
 
 // RefreshTryLater returns the code of a KyIdentity 503 after which a refresh is to be tried again
-// with the same token, and how long to wait first (its Retry-After); the code is empty for any
-// other err. KyIdentity sends database_busy before its token endpoint runs. It sends
+// with the same token, and how long to wait first (its Retry-After, but 5 to 30 seconds); the code is
+// empty for any other err. KyIdentity sends database_busy before its token endpoint runs. It sends
 // temporarily_unavailable when its database failed before the token was spent, or while that was
 // being committed, so the token may be spent: the retry then gets invalid_grant. Its
 // request_timeout, and a 503 without one of these codes, may be a proxy's or come after a rotation.
@@ -244,11 +244,8 @@ func RefreshTryLater(err error) (code string, after time.Duration) {
 	if code != "temporarily_unavailable" && code != "database_busy" {
 		return "", 0
 	}
-	s, aerr := strconv.Atoi(header.Get("Retry-After"))
-	if aerr != nil || s < 1 {
-		s = 5
-	}
-	return code, time.Duration(min(s, 30)) * time.Second
+	s, _ := strconv.Atoi(header.Get("Retry-After"))
+	return code, time.Duration(min(max(s, 5), 30)) * time.Second
 }
 
 // refreshAnswer is the error code in the token endpoint's JSON answer to a refresh, however it is

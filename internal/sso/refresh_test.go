@@ -119,10 +119,13 @@ func TestRefreshTryLater(t *testing.T) {
 		want        time.Duration
 	}{
 		"temporarily_unavailable": {http.StatusServiceUnavailable, own, "5", "temporarily_unavailable", 5 * time.Second},
-		"database_busy":           {http.StatusServiceUnavailable, `{"error":"database_busy"}`, "1", "database_busy", time.Second},
+		"database_busy":           {http.StatusServiceUnavailable, `{"error":"database_busy"}`, "1", "database_busy", 5 * time.Second},
 		"no Retry-After":          {http.StatusServiceUnavailable, own, "", "temporarily_unavailable", 5 * time.Second},
 		"unreadable Retry-After":  {http.StatusServiceUnavailable, own, "soon", "temporarily_unavailable", 5 * time.Second},
 		"zero Retry-After":        {http.StatusServiceUnavailable, own, "0", "temporarily_unavailable", 5 * time.Second},
+		"Retry-After in range":    {http.StatusServiceUnavailable, own, "12", "temporarily_unavailable", 12 * time.Second},
+		"negative Retry-After":    {http.StatusServiceUnavailable, own, "-3", "temporarily_unavailable", 5 * time.Second},
+		"huge Retry-After":        {http.StatusServiceUnavailable, own, "99999999999999999999", "temporarily_unavailable", 30 * time.Second},
 		"long Retry-After":        {http.StatusServiceUnavailable, own, "86400", "temporarily_unavailable", 30 * time.Second},
 		"request_timeout":         {http.StatusServiceUnavailable, `{"error":"request_timeout"}`, "5", "", 0},
 		"code in the description": {http.StatusServiceUnavailable, `{"error":"server_error","error_description":"temporarily_unavailable"}`, "5", "", 0},

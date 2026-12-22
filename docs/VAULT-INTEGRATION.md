@@ -57,8 +57,9 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   secret is wrong, which KyIdentity checks before the refresh token. KyDrive then answers 503,
   logs an alert, and tries again after 30 seconds; correct the secret and the same sign-ins work.
   KyIdentity's own rate limit (429 `rate_limit_exceeded`), also applied before the refresh token
-  is read, is handled the same way, without the alert. So are its 503 `temporarily_unavailable` and
-  `database_busy`, with its `Retry-After` as the wait. After `temporarily_unavailable` the refresh
+  is read, is handled the same way, without the alert. Its 503 `temporarily_unavailable` and
+  `database_busy` keep the sign-in too, but only that sign-in waits: for the answer's `Retry-After`,
+  and at least 5 and at most 30 seconds. After `temporarily_unavailable` the refresh
   token may have been spent; the next try then gets `invalid_grant` and the user signs in again.
 - **Required deploy order for the release that adds refresh claims (migration 22).** A replica
   from before it does not read the claim, so during a rolling update it can present a refresh
