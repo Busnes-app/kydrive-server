@@ -72,10 +72,11 @@ func (s *Server) vaultRoutes() {
 type vaultDeviceContextKey struct{}
 type vaultOrgContextKey struct{}
 
-// VaultBudget is the vault routes' requests per minute enforced per replica in memory
-// (no database round trip on every signed vault request): per client address before
-// signature verification, then per signed device and per org after it. A device's budget
-// covers a full sync or a CryptPad export at speed; an org's covers many such devices at once.
+// VaultBudget is the vault routes' requests per minute: per client address on each replica
+// before signature verification (allowLocal), then fleet-wide per signed device and per org
+// across replicas via leased shared_windows chunks (allowLeased, strictly <= Device/Org total).
+// A device's budget covers a full sync or a CryptPad export at speed; an org's covers many
+// such devices at once.
 type VaultBudget struct{ IP, Device, Org int }
 
 var defaultVaultBudget = VaultBudget{IP: 6000, Device: 1200, Org: 60000}
@@ -142,8 +143,8 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		if !ok {
 			return
 		}
-		if !s.allowLocal("vault-device:"+p.OrgID+":"+p.UserID+":"+p.DeviceID, s.vaultBudget.Device, time.Minute) ||
-			!s.allowLocal("vault-org:"+p.OrgID, s.vaultBudget.Org, time.Minute) {
+		if !s.allowLeased("vault-device:"+p.OrgID+":"+p.UserID+":"+p.DeviceID, s.vaultBudget.Device, time.Minute) ||
+			!s.allowLeased("vault-org:"+p.OrgID, s.vaultBudget.Org, time.Minute) {
 			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
 			return
 		}

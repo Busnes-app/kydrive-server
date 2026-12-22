@@ -576,23 +576,23 @@ func signTestVaultRevision(t testing.TB, h testVaultHandle, org, user, fileID st
 	return signed, body
 }
 
-// verifyCachedFeedHead checks that drive_vaults.(feed_epoch, feed_link_seq, feed_head_hash)
-// matches the exact link hash recomputed from the latest drive_vault_feed row.
+// verifyCachedFeedHead checks that drive_vaults.(feed_head_seq, feed_epoch, feed_link_seq, feed_head_hash)
+// matches feed_sequence and the exact link hash recomputed from the latest drive_vault_feed row.
 func verifyCachedFeedHead(t *testing.T, ctx context.Context, db *sql.DB, org, vaultID string) {
 	t.Helper()
-	var cachedEpoch, cachedSeq int64
+	var feedSeq, cachedHeadSeq, cachedEpoch, cachedSeq int64
 	var cachedHash, logID string
-	if err := db.QueryRowContext(ctx, `SELECT log_id,feed_epoch,feed_link_seq,feed_head_hash FROM drive_vaults WHERE org_id=? AND id=?`, org, vaultID).
-		Scan(&logID, &cachedEpoch, &cachedSeq, &cachedHash); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT log_id,feed_sequence,feed_head_seq,feed_epoch,feed_link_seq,feed_head_hash FROM drive_vaults WHERE org_id=? AND id=?`, org, vaultID).
+		Scan(&logID, &feedSeq, &cachedHeadSeq, &cachedEpoch, &cachedSeq, &cachedHash); err != nil {
 		t.Fatalf("read drive_vaults %s: %v", vaultID, err)
 	}
-	var epoch, linkSeq int64
+	var tailSeq, epoch, linkSeq int64
 	var prev, kind, body string
-	err := db.QueryRowContext(ctx, `SELECT epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`, org, vaultID).
-		Scan(&epoch, &linkSeq, &prev, &kind, &body)
+	err := db.QueryRowContext(ctx, `SELECT seq,epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`, org, vaultID).
+		Scan(&tailSeq, &epoch, &linkSeq, &prev, &kind, &body)
 	if errors.Is(err, sql.ErrNoRows) {
-		if cachedEpoch != 0 || cachedSeq != 0 || cachedHash != "" {
-			t.Fatalf("empty vault %s cached head = (%d,%d,%q), want (0,0,'')", vaultID, cachedEpoch, cachedSeq, cachedHash)
+		if feedSeq != 0 || cachedHeadSeq != 0 || cachedEpoch != 0 || cachedSeq != 0 || cachedHash != "" {
+			t.Fatalf("empty vault %s cached head = (seq=%d headSeq=%d epoch=%d linkSeq=%d hash=%q), want zeros", vaultID, feedSeq, cachedHeadSeq, cachedEpoch, cachedSeq, cachedHash)
 		}
 		return
 	}
@@ -620,8 +620,9 @@ func verifyCachedFeedHead(t *testing.T, ctx context.Context, db *sql.DB, org, va
 		t.Fatalf("unknown feed kind %q", kind)
 	}
 	link := vault.Link{Sequence: linkSeq, Previous: prev, Record: e.Record()}
-	if cachedEpoch != epoch || cachedSeq != linkSeq || cachedHash != link.Hash() {
-		t.Fatalf("vault %s cached head = (%d,%d,%s), feed tail = (%d,%d,%s)", vaultID, cachedEpoch, cachedSeq, cachedHash, epoch, linkSeq, link.Hash())
+	if feedSeq != tailSeq || cachedHeadSeq != tailSeq || cachedEpoch != epoch || cachedSeq != linkSeq || cachedHash != link.Hash() {
+		t.Fatalf("vault %s cached head = (seq=%d headSeq=%d epoch=%d linkSeq=%d hash=%s), feed tail = (seq=%d epoch=%d linkSeq=%d hash=%s)",
+			vaultID, feedSeq, cachedHeadSeq, cachedEpoch, cachedSeq, cachedHash, tailSeq, epoch, linkSeq, link.Hash())
 	}
 }
 
@@ -671,6 +672,233 @@ func TestVaultFeedHeadCachedParity(t *testing.T) {
 	if len(links) != 6 {
 		t.Fatalf("VaultFeedLinks returned %d links, want 6", len(links))
 	}
+}
+
+// oldReplicaAppendFeed simulates a pre-schema-57 replica appending one feed row: it
+// increments drive_vaults.feed_sequence and inserts into drive_vault_feed linked from
+// the real feed tail, without updating drive_vaults.(feed_epoch, feed_link_seq, feed_head_hash).
+func oldReplicaAppendFeed(t *testing.T, ctx context.Context, db *sql.DB, orgID, vaultID, logID, nonce string) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var seq int64
+	if err := tx.QueryRowContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence+1 WHERE org_id=? AND id=? RETURNING feed_sequence`, orgID, vaultID).Scan(&seq); err != nil {
+		t.Fatalf("old replica increment feed_sequence: %v", err)
+	}
+	head, epoch := vault.FeedGenesis(logID, 0), int64(0)
+	var rowEpoch, rowLinkSeq int64
+	var prev, kind, body string
+	err = tx.QueryRowContext(ctx, `SELECT epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq DESC LIMIT 1`, orgID, vaultID).
+		Scan(&rowEpoch, &rowLinkSeq, &prev, &kind, &body)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("old replica read feed tail: %v", err)
+	}
+	if err == nil {
+		var e vault.FeedEntry
+		switch kind {
+		case "op":
+			e.Op = new(vault.Deletion)
+			_ = json.Unmarshal([]byte(body), e.Op)
+		case "version":
+			e.Revision = new(vault.Revision)
+			_ = json.Unmarshal([]byte(body), e.Revision)
+		case "restart":
+			e.Restart = new(vault.FeedRestart)
+			_ = json.Unmarshal([]byte(body), e.Restart)
+		}
+		l := vault.Link{Sequence: rowLinkSeq, Previous: prev, Record: e.Record()}
+		head = vault.Head{Log: vault.FeedLog(logID, rowEpoch), Sequence: rowLinkSeq, Hash: l.Hash()}
+		epoch = rowEpoch
+	}
+	opBody := fmt.Sprintf(`{"action":"create","kind":"file","sequence":%d,"nonce":%q}`, seq, nonce)
+	var op vault.Deletion
+	if err := json.Unmarshal([]byte(opBody), &op); err != nil {
+		t.Fatal(err)
+	}
+	link, nextEpoch := vault.FeedLink(logID, epoch, head, vault.FeedEntry{Op: &op})
+	if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind,epoch,link_sequence,link_previous) VALUES(?,?,?,?,?,?,?,?)`,
+		orgID, vaultID, seq, opBody, "op", nextEpoch, link.Sequence, link.Previous); err != nil {
+		t.Fatalf("old replica insert feed row: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("old replica commit: %v", err)
+	}
+}
+
+// verifyFeedChain asserts that every drive_vault_feed row for (orgID, vaultID) forms one
+// unbroken, fork-free link chain from genesis with exact count wantCount.
+func verifyFeedChain(t *testing.T, ctx context.Context, db *sql.DB, orgID, vaultID, logID string, wantCount int) {
+	t.Helper()
+	rows, err := db.QueryContext(ctx, `SELECT seq,epoch,link_sequence,link_previous,kind,body FROM drive_vault_feed WHERE org_id=? AND vault_id=? ORDER BY seq`, orgID, vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	head, epoch := vault.FeedGenesis(logID, 0), int64(0)
+	count := 0
+	for rows.Next() {
+		count++
+		var seq, rowEpoch, linkSeq int64
+		var prev, kind, body string
+		if err := rows.Scan(&seq, &rowEpoch, &linkSeq, &prev, &kind, &body); err != nil {
+			t.Fatal(err)
+		}
+		if seq != int64(count) {
+			t.Fatalf("feed row %d: seq=%d, want %d", count, seq, count)
+		}
+		var e vault.FeedEntry
+		switch kind {
+		case "op":
+			e.Op = new(vault.Deletion)
+			if err := json.Unmarshal([]byte(body), e.Op); err != nil {
+				t.Fatal(err)
+			}
+		case "version":
+			e.Revision = new(vault.Revision)
+			if err := json.Unmarshal([]byte(body), e.Revision); err != nil {
+				t.Fatal(err)
+			}
+		case "restart":
+			e.Restart = new(vault.FeedRestart)
+			if err := json.Unmarshal([]byte(body), e.Restart); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatalf("unknown kind %q", kind)
+		}
+		wantLink, wantEpoch := vault.FeedLink(logID, epoch, head, e)
+		if rowEpoch != wantEpoch || linkSeq != wantLink.Sequence || prev != wantLink.Previous {
+			t.Fatalf("feed fork/duplicate at seq=%d: got (epoch=%d link_seq=%d prev=%s), want (epoch=%d link_seq=%d prev=%s)",
+				seq, rowEpoch, linkSeq, prev, wantEpoch, wantLink.Sequence, wantLink.Previous)
+		}
+		head = vault.Head{Log: vault.FeedLog(logID, wantEpoch), Sequence: wantLink.Sequence, Hash: wantLink.Hash()}
+		epoch = wantEpoch
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count != wantCount {
+		t.Fatalf("feed row count = %d, want %d", count, wantCount)
+	}
+}
+
+func TestVaultFeedStaleCacheRollingAndRollback(t *testing.T) {
+	t.Parallel()
+	t.Run("old_then_new_rolling_update", func(t *testing.T) {
+		t.Parallel()
+		o := multiTenant(t)
+		ctx := o.ctx
+		orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 1<<30)
+		vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, 1)
+		vh := vaults[0]
+		blobs := objects.Dir(o.root)
+		fileID := uuid.NewString()
+
+		rev1, body1 := signTestVaultRevision(t, vh, orgID, userID, fileID, 1, []byte("new-1"))
+		if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev1, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body1), time.Now); err != nil {
+			t.Fatalf("new write 1: %v", err)
+		}
+		// Old replica appends seq 2 without updating cached head columns.
+		oldReplicaAppendFeed(t, ctx, o.db, orgID, vh.id, vh.head.Log, "old-rolling-2")
+		// Reader path (vaultFeedHead) must also work cleanly while cache is stale.
+		if _, links, err := o.d.VaultFeedLinks(ctx, userID, vh.id, 0, 0); err != nil || len(links) != 3 {
+			t.Fatalf("VaultFeedLinks on stale cache: len=%d err=%v, want 3 (anchor + 2 entries)", len(links), err)
+		}
+
+		// New replica appends seq 3; must detect stale cache, repair it, and chain after seq 2.
+		rev2, body2 := signTestVaultRevision(t, vh, orgID, userID, fileID, 2, []byte("new-3"))
+		if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev2, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body2), time.Now); err != nil {
+			t.Fatalf("new write after old append: %v", err)
+		}
+		verifyFeedChain(t, ctx, o.db, orgID, vh.id, vh.head.Log, 3)
+		verifyCachedFeedHead(t, ctx, o.db, orgID, vh.id)
+	})
+
+	t.Run("rollback_and_rollforward", func(t *testing.T) {
+		t.Parallel()
+		o := multiTenant(t)
+		ctx := o.ctx
+		orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 1<<30)
+		vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, 2)
+		vh, vhEmpty := vaults[0], vaults[1]
+		blobs := objects.Dir(o.root)
+
+		// Non-empty vault: new writes 1..2, rollback old writes 3..4, roll-forward new writes 5.
+		fileA := uuid.NewString()
+		for r := int64(1); r <= 2; r++ {
+			rev, body := signTestVaultRevision(t, vh, orgID, userID, fileA, r, []byte(fmt.Sprintf("pre-rollback-%d", r)))
+			if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body), time.Now); err != nil {
+				t.Fatalf("pre-rollback write %d: %v", r, err)
+			}
+		}
+		oldReplicaAppendFeed(t, ctx, o.db, orgID, vh.id, vh.head.Log, "rollback-3")
+		oldReplicaAppendFeed(t, ctx, o.db, orgID, vh.id, vh.head.Log, "rollback-4")
+		rev5, body5 := signTestVaultRevision(t, vh, orgID, userID, fileA, 3, []byte("rollforward-5"))
+		if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev5, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body5), time.Now); err != nil {
+			t.Fatalf("rollforward write 5: %v", err)
+		}
+		verifyFeedChain(t, ctx, o.db, orgID, vh.id, vh.head.Log, 5)
+		verifyCachedFeedHead(t, ctx, o.db, orgID, vh.id)
+
+		// Empty vault: old writes seq 1 while cache is empty, then roll-forward new writes seq 2.
+		oldReplicaAppendFeed(t, ctx, o.db, orgID, vhEmpty.id, vhEmpty.head.Log, "empty-old-1")
+		fileB := uuid.NewString()
+		rev2, body2 := signTestVaultRevision(t, vhEmpty, orgID, userID, fileB, 1, []byte("empty-new-2"))
+		if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev2, drive.VaultIntent{}, vhEmpty.cp, witnessPub, bytes.NewReader(body2), time.Now); err != nil {
+			t.Fatalf("empty vault rollforward write: %v", err)
+		}
+		verifyFeedChain(t, ctx, o.db, orgID, vhEmpty.id, vhEmpty.head.Log, 2)
+		verifyCachedFeedHead(t, ctx, o.db, orgID, vhEmpty.id)
+	})
+
+	t.Run("concurrent_new_writers_on_stale_cache", func(t *testing.T) {
+		t.Parallel()
+		o := multiTenant(t)
+		ctx := o.ctx
+		orgID, userID := setupMultiOrgForVaults(t, ctx, o.d, o.db, 100, 1<<30)
+		vaults, witnessPub := setupTestVaults(t, ctx, o.d, orgID, userID, 1)
+		vh := vaults[0]
+		blobs := objects.Dir(o.root)
+
+		seedFile := uuid.NewString()
+		rev1, body1 := signTestVaultRevision(t, vh, orgID, userID, seedFile, 1, []byte("seed-1"))
+		if err := o.d.WriteVaultVersion(ctx, blobs, userID, rev1, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body1), time.Now); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		oldReplicaAppendFeed(t, ctx, o.db, orgID, vh.id, vh.head.Log, "old-before-race-2")
+
+		// Two new writers race concurrently on the same vault while its cached head is stale.
+		fileA, fileB := uuid.NewString(), uuid.NewString()
+		revA, bodyA := signTestVaultRevision(t, vh, orgID, userID, fileA, 1, []byte("race-a"))
+		revB, bodyB := signTestVaultRevision(t, vh, orgID, userID, fileB, 1, []byte("race-b"))
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		for _, w := range []struct {
+			rev  vault.Revision
+			body []byte
+		}{{revA, bodyA}, {revB, bodyB}} {
+			wg.Add(1)
+			go func(r vault.Revision, b []byte) {
+				defer wg.Done()
+				<-start
+				errs <- o.d.WriteVaultVersion(ctx, blobs, userID, r, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(b), time.Now)
+			}(w.rev, w.body)
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent write on stale cache failed: %v", err)
+			}
+		}
+		verifyFeedChain(t, ctx, o.db, orgID, vh.id, vh.head.Log, 4)
+		verifyCachedFeedHead(t, ctx, o.db, orgID, vh.id)
+	})
 }
 
 func TestPostgresSchema57BackfillsBucketsAndFeedHead(t *testing.T) {

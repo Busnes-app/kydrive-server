@@ -60,13 +60,13 @@ func newNoticeScene(t *testing.T) *noticeScene {
 		exec(`DELETE FROM `+table+` WHERE vault_id=?`, v.head.Vault)
 		exec(`INSERT INTO ` + table + ` SELECT * FROM backup_` + table)
 	}
-	var feedSeq, feedEpoch, feedLinkSeq, treeSeq int64
+	var feedSeq, feedHeadSeq, feedEpoch, feedLinkSeq, treeSeq int64
 	var feedHeadHash, treeHash string
-	if err := db.QueryRowContext(t.Context(), `SELECT feed_sequence,feed_epoch,feed_link_seq,feed_head_hash,tree_sequence,tree_hash FROM backup_drive_vaults`).Scan(&feedSeq, &feedEpoch, &feedLinkSeq, &feedHeadHash, &treeSeq, &treeHash); err != nil {
+	if err := db.QueryRowContext(t.Context(), `SELECT feed_sequence,feed_head_seq,feed_epoch,feed_link_seq,feed_head_hash,tree_sequence,tree_hash FROM backup_drive_vaults`).Scan(&feedSeq, &feedHeadSeq, &feedEpoch, &feedLinkSeq, &feedHeadHash, &treeSeq, &treeHash); err != nil {
 		t.Fatal(err)
 	}
 	resetAt := time.Now().Add(-time.Second).UnixMilli()
-	exec(`UPDATE drive_vaults SET feed_sequence=?,feed_epoch=?,feed_link_seq=?,feed_head_hash=?,tree_sequence=?,tree_hash=?,restored=?,feed_restored=? WHERE id=?`, feedSeq, feedEpoch, feedLinkSeq, feedHeadHash, treeSeq, treeHash, resetAt, resetAt, v.head.Vault)
+	exec(`UPDATE drive_vaults SET feed_sequence=?,feed_head_seq=?,feed_epoch=?,feed_link_seq=?,feed_head_hash=?,tree_sequence=?,tree_hash=?,restored=?,feed_restored=? WHERE id=?`, feedSeq, feedHeadSeq, feedEpoch, feedLinkSeq, feedHeadHash, treeSeq, treeHash, resetAt, resetAt, v.head.Vault)
 	v.tree = backupTree
 	fresh, err := v.witness.Current(t.Context(), v.receipts[0].Log)
 	if err != nil {

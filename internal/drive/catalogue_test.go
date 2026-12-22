@@ -196,7 +196,7 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 var dropSchema57Postgres = []string{
 	`DROP VIEW IF EXISTS drive_org_usage`,
 	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
-	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
+	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_head_seq, DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
 	`DROP INDEX IF EXISTS drive_vault_feed_epoch_link, drive_public_links_blob, drive_unresolved_writes_org, drive_completions_org, drive_vault_editor_blobs_pending`,
 	`DROP TRIGGER IF EXISTS drive_versions_usage_ins ON drive_versions`,
 	`DROP TRIGGER IF EXISTS drive_versions_usage_del ON drive_versions`,

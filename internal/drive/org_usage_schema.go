@@ -39,6 +39,7 @@ CREATE VIEW drive_org_usage AS
 SELECT org_id, CAST(COALESCE(SUM(bytes),0) AS BIGINT) AS bytes
 FROM drive_org_usage_buckets
 GROUP BY org_id;
+ALTER TABLE drive_vaults ADD COLUMN feed_head_seq BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_vaults ADD COLUMN feed_epoch BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_vaults ADD COLUMN feed_link_seq BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_vaults ADD COLUMN feed_head_hash TEXT NOT NULL DEFAULT '';
@@ -151,15 +152,16 @@ SELECT org_id,bucket,SUM(bytes) FROM (
 	return err
 }
 
-// fillVaultFeedHeads backfills cached feed_epoch, feed_link_seq, and feed_head_hash on
-// drive_vaults from each vault's latest drive_vault_feed row during the schema 57 upgrade.
+// fillVaultFeedHeads backfills cached feed_head_seq, feed_epoch, feed_link_seq, and
+// feed_head_hash on drive_vaults from each vault's latest drive_vault_feed row during
+// the schema 57 upgrade.
 func fillVaultFeedHeads(ctx context.Context, tx *sql.Tx) error {
 	type row struct {
 		org, id             string
-		epoch, linkSeq      int64
+		seq, epoch, linkSeq int64
 		linkPrev, kind, bod string
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT v.org_id,v.id,f.epoch,f.link_sequence,f.link_previous,f.kind,f.body
+	rows, err := tx.QueryContext(ctx, `SELECT v.org_id,v.id,f.seq,f.epoch,f.link_sequence,f.link_previous,f.kind,f.body
 FROM drive_vaults v
 JOIN drive_vault_feed f ON f.org_id=v.org_id AND f.vault_id=v.id
 AND f.seq=(SELECT MAX(f2.seq) FROM drive_vault_feed f2 WHERE f2.org_id=v.org_id AND f2.vault_id=v.id)`)
@@ -169,7 +171,7 @@ AND f.seq=(SELECT MAX(f2.seq) FROM drive_vault_feed f2 WHERE f2.org_id=v.org_id 
 	var updates []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.org, &r.id, &r.epoch, &r.linkSeq, &r.linkPrev, &r.kind, &r.bod); err != nil {
+		if err := rows.Scan(&r.org, &r.id, &r.seq, &r.epoch, &r.linkSeq, &r.linkPrev, &r.kind, &r.bod); err != nil {
 			rows.Close()
 			return err
 		}
@@ -185,8 +187,8 @@ AND f.seq=(SELECT MAX(f2.seq) FROM drive_vault_feed f2 WHERE f2.org_id=v.org_id 
 			return err
 		}
 		link := vault.Link{Sequence: r.linkSeq, Previous: r.linkPrev, Record: e.Record()}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_epoch=?,feed_link_seq=?,feed_head_hash=? WHERE org_id=? AND id=?`,
-			r.epoch, r.linkSeq, link.Hash(), r.org, r.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_head_seq=?,feed_epoch=?,feed_link_seq=?,feed_head_hash=? WHERE org_id=? AND id=?`,
+			r.seq, r.epoch, r.linkSeq, link.Hash(), r.org, r.id); err != nil {
 			return err
 		}
 	}

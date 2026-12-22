@@ -73,6 +73,39 @@ RETURNING hits`, []any{key, window.Milliseconds()}, &hits)
 	return err == nil && hits <= int64(limit), err
 }
 
+// TakeBatch atomically claims up to want tokens from key's fleet-wide window (capped at limit),
+// returning how many tokens were granted (0 when the window is already exhausted) and the
+// window's remaining lifetime on database time. Callers may spend granted tokens locally
+// without hitting PostgreSQL again until the batch or remaining TTL runs out, keeping the
+// fleet-wide ceiling strictly <= limit while cutting per-request shared_windows writes.
+func (s *Shared) TakeBatch(ctx context.Context, key string, want, limit int, window time.Duration) (int, time.Duration, error) {
+	if key == "" || want < 1 || limit < 1 || window < time.Millisecond {
+		return 0, 0, errors.New("invalid rate-limit window")
+	}
+	w := min(want, limit)
+	var hits, ttlMS int64
+	err := s.row(ctx, `INSERT INTO shared_windows (key, hits, expires_at) VALUES ($1, $2, `+dbMillis+` + $4)
+ON CONFLICT (key) DO UPDATE SET
+hits = CASE
+  WHEN shared_windows.expires_at <= `+dbMillis+` THEN $2
+  ELSE LEAST($3 + $2, shared_windows.hits + $2)
+END,
+expires_at = CASE
+  WHEN shared_windows.expires_at <= `+dbMillis+` THEN `+dbMillis+` + $4
+  ELSE shared_windows.expires_at
+END
+RETURNING hits, GREATEST(0, expires_at - `+dbMillis+`)`, []any{key, w, limit, window.Milliseconds()}, &hits, &ttlMS)
+	if err != nil {
+		return 0, 0, err
+	}
+	prev := hits - int64(w)
+	if prev >= int64(limit) {
+		return 0, time.Duration(ttlMS) * time.Millisecond, nil
+	}
+	granted := int(min(int64(w), int64(limit)-prev))
+	return granted, time.Duration(ttlMS) * time.Millisecond, nil
+}
+
 // Exceeded reports, without counting, whether key's live window already holds limit attempts.
 func (s *Shared) Exceeded(ctx context.Context, key string, limit int) (bool, error) {
 	var over bool

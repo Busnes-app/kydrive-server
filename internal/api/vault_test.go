@@ -414,3 +414,87 @@ func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
 		t.Fatalf("over the address ceiling: %d, want 429", got.Code)
 	}
 }
+
+// On multi-tenant PostgreSQL, vault-device and vault-org budgets are enforced fleet-wide
+// across replicas via leased shared_windows chunks: traffic split across two replicas
+// never exceeds the stated Device or Org limit.
+func TestVaultBudgetsAreFleetWideAcrossReplicas(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("multi-replica shared vault budgets require PostgreSQL")
+	}
+	m := setupMultiServer(t)
+	m.cfg.Vault = config.VaultConfig{Publisher: mustHybrid(t), Witness: mustHybrid(t).Public()}
+	srvA := api.NewServer(m.cfg, m.st)
+	srvB := api.NewServer(m.cfg, m.st)
+	origin := api.DeviceOriginForTest(srvA)
+	a1 := linkSigned(t, srvA, m.session["a1"], origin)
+	a1b := linkSigned(t, srvB, m.session["a1"], origin)
+	b1 := linkSigned(t, srvA, m.session["b1"], origin)
+
+	// 1. Small limits (batch=1): exact fleet-wide counting across srvA and srvB.
+	small := api.VaultBudget{IP: 1000, Device: 3, Org: 5}
+	api.SetVaultBudgetForTest(srvA, small)
+	api.SetVaultBudgetForTest(srvB, small)
+	call := func(srv *api.Server, d *signer, want int, label string) {
+		t.Helper()
+		if got := serve(srv, d.request("GET", "/api/vault/account", nil)).Code; got != want {
+			t.Fatalf("%s: got %d, want %d", label, got, want)
+		}
+	}
+	call(srvA, a1, http.StatusOK, "a1 #1 on A")
+	call(srvB, a1, http.StatusOK, "a1 #2 on B")
+	call(srvA, a1, http.StatusOK, "a1 #3 on A")
+	call(srvB, a1, http.StatusTooManyRequests, "a1 #4 on B must hit fleet device cap 3")
+	call(srvA, a1b, http.StatusOK, "a1b #1 on A (org A #4)")
+	call(srvB, a1b, http.StatusOK, "a1b #2 on B (org A #5)")
+	call(srvA, a1b, http.StatusTooManyRequests, "a1b #3 on A must hit fleet org cap 5")
+	call(srvB, b1, http.StatusOK, "b1 on B unaffected by org A")
+
+	// 2. Batched limits (Device=40 -> batch=2, Org=100 -> batch=5): alternating across
+	// two replicas must never admit more than Device or Org total across the fleet.
+	if _, err := testdb.Open(t, m.cfg.Database).Exec(`DELETE FROM shared_windows`); err != nil {
+		t.Fatal(err)
+	}
+	batched := api.VaultBudget{IP: 10000, Device: 40, Org: 100}
+	api.SetVaultBudgetForTest(srvA, batched)
+	api.SetVaultBudgetForTest(srvB, batched)
+	a1OK := 0
+	for i := range 60 {
+		srv := srvA
+		if i%2 == 1 {
+			srv = srvB
+		}
+		if code := serve(srv, a1.request("GET", "/api/vault/account", nil)).Code; code == http.StatusOK {
+			a1OK++
+		} else if code != http.StatusTooManyRequests {
+			t.Fatalf("batched a1 call %d: unexpected status %d", i, code)
+		}
+	}
+	if a1OK != 40 {
+		t.Fatalf("batched a1 across two replicas admitted %d requests, want exact 40 (never 2x)", a1OK)
+	}
+	a1c := linkSigned(t, srvA, m.session["a1"], origin)
+	a1d := linkSigned(t, srvB, m.session["a1"], origin)
+	orgAOK := a1OK
+	for _, dev := range []*signer{a1b, a1c, a1d} {
+		for i := range 45 {
+			srv := srvA
+			if i%2 == 1 {
+				srv = srvB
+			}
+			code := serve(srv, dev.request("GET", "/api/vault/account", nil)).Code
+			if code == http.StatusOK {
+				orgAOK++
+			} else if code != http.StatusTooManyRequests {
+				t.Fatalf("batched org A call: unexpected status %d", code)
+			}
+		}
+	}
+	if orgAOK > 100 {
+		t.Fatalf("batched org A across two replicas admitted %d requests, exceeds fleet cap 100", orgAOK)
+	}
+	if orgAOK < 90 {
+		t.Fatalf("batched org A across two replicas admitted only %d requests, expected near 100", orgAOK)
+	}
+}

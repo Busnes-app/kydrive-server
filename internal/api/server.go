@@ -54,6 +54,9 @@ type Server struct {
 	mux        *http.ServeMux
 	attemptsMu sync.Mutex
 	attempts   map[string]attemptWindow
+	// leases holds per-replica leased chunks drawn from shared_windows via TakeBatch
+	// (allowLeased), enforcing fleet-wide ceilings without a DB round-trip per request.
+	leases map[string]budgetLease
 	// shared replaces attempts, deviceNonces, powSpent and the KyPost replay guard
 	// in multi-tenant PostgreSQL, where every replica must see them (store.Shared).
 	shared *store.Shared
@@ -194,6 +197,7 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		recovery:  recovery,
 		mux:       http.NewServeMux(),
 		attempts:  make(map[string]attemptWindow),
+		leases:    make(map[string]budgetLease),
 		now:       time.Now,
 		maxExport: maxExport,
 		shared:    st.Shared(),
@@ -308,8 +312,14 @@ func (s *Server) allowAttempt(key string, limit int, window time.Duration) bool 
 	return s.allowLocal(key, limit, window)
 }
 
+// budgetLease is a chunk of fleet-wide tokens leased from shared_windows via TakeBatch.
+type budgetLease struct {
+	remaining int
+	expires   time.Time
+}
+
 // allowLocal is allowAttempt in this replica's memory only: no database round trip, used for
-// pre-authentication ceilings and high-frequency signed vault request budgets.
+// pre-authentication ceilings and single-replica/SQLite fallback.
 func (s *Server) allowLocal(key string, limit int, window time.Duration) bool {
 	now := s.now()
 	s.attemptsMu.Lock()
@@ -320,6 +330,76 @@ func (s *Server) allowLocal(key string, limit int, window time.Duration) bool {
 	entry := bumpWindow(s.attempts[key], now, window)
 	s.attempts[key] = entry
 	return entry.count <= limit
+}
+
+// allowLeased enforces a fleet-wide ceiling across replicas (strictly <= limit total in
+// shared_windows) while amortizing database writes by leasing small token chunks in memory.
+// Chunk size is max(1, min(limit/20, 500)): small limits count 1-for-1, a 1200/min device
+// ceiling leases 60 tokens (at most 20 DB writes/min/device), and a 60000/min org ceiling
+// leases 500 tokens (at most 120 DB writes/min/org = 2 QPS). Outside multi-tenant PostgreSQL
+// (s.shared == nil) it falls back directly to allowLocal.
+func (s *Server) allowLeased(key string, limit int, window time.Duration) bool {
+	if s.shared == nil {
+		return s.allowLocal(key, limit, window)
+	}
+	now := s.now()
+	s.attemptsMu.Lock()
+	if l, ok := s.leases[key]; ok && l.remaining > 0 && now.Before(l.expires) {
+		l.remaining--
+		if l.remaining == 0 {
+			delete(s.leases, key)
+		} else {
+			s.leases[key] = l
+		}
+		s.attemptsMu.Unlock()
+		return true
+	}
+	s.attemptsMu.Unlock()
+
+	batch := max(1, min(limit/20, 500))
+	callStart := s.now()
+	var granted int
+	var ttl time.Duration
+	ok := s.onShared("limit", func(ctx context.Context) (err error) {
+		granted, ttl, err = s.shared.TakeBatch(ctx, key, batch, limit, window)
+		return err
+	})
+	if !ok || granted <= 0 {
+		return false
+	}
+	if rem := granted - 1; rem > 0 && ttl > 0 {
+		// Base expiry on callStart (before the DB RTT) so leased tokens never outlive
+		// the authoritative PostgreSQL window.
+		exp := callStart.Add(ttl)
+		s.attemptsMu.Lock()
+		if _, known := s.leases[key]; !known && len(s.leases) >= attemptsCap {
+			s.makeLeaseRoom(callStart)
+		}
+		if cur, exists := s.leases[key]; exists && cur.remaining > 0 && callStart.Before(cur.expires) {
+			if cur.expires.Before(exp) {
+				exp = cur.expires
+			}
+			s.leases[key] = budgetLease{remaining: cur.remaining + rem, expires: exp}
+		} else {
+			s.leases[key] = budgetLease{remaining: rem, expires: exp}
+		}
+		s.attemptsMu.Unlock()
+	}
+	return true
+}
+
+func (s *Server) makeLeaseRoom(now time.Time) {
+	for candidate, l := range s.leases {
+		if !now.Before(l.expires) || l.remaining <= 0 {
+			delete(s.leases, candidate)
+		}
+	}
+	if len(s.leases) >= attemptsCap {
+		for candidate := range s.leases {
+			delete(s.leases, candidate)
+			break
+		}
+	}
 }
 
 // attemptsExceeded reports, without counting, whether key already reached limit in its window.
