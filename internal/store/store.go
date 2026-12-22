@@ -161,6 +161,11 @@ type SessionStore interface {
 	// A non-empty org limits it to accounts in that org, and returns how many of the sid's
 	// sessions it left because their account is elsewhere. token is spent as EndSSOSubject's.
 	EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (otherOrg int, err error)
+	// EndLinkedDevices disconnects the computers and phones the provider subject linked before
+	// cutoff, without a wipe; no session ends. A non-empty org limits it to that org, and
+	// returns how many live devices it left because they belong elsewhere. token is spent as
+	// EndSSOSubject's.
+	EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, token LogoutToken) (otherOrg int, err error)
 	EndSession(ctx context.Context, tokenHash string) error
 	CleanExpiredSessions(ctx context.Context) error
 	CleanExpiredMFAChallenges(ctx context.Context) error

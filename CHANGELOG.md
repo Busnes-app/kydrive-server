@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Signing out everywhere disconnects linked computers and phones.** When an account signs
+  out its other sessions in KyIdentity, changes or resets its password there, or an
+  administrator revokes its sessions, KyDrive now disconnects every computer and phone the
+  account linked before that moment. Nothing is wiped: files on a computer stay, and each
+  device must be linked again. An ordinary sign-out still leaves devices connected. It takes
+  effect with a KyIdentity release that sends the notice. No schema or configuration change.
 - **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
   every other transaction is, instead of failing the restore after its copies were written.
   Its errors now name the PostgreSQL error code.

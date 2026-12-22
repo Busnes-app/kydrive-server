@@ -12,6 +12,8 @@ Shared workspaces belong to the workspace, so files survive employee offboarding
 
 Use versions and trash to recover earlier content; both count toward quota. Linked desktop and Android clients have their own enrolment and revocation workflows. Confirm server/client compatibility before depending on automatic desktop saves.
 
+Signing out everywhere (KyIdentity's Sign out other sessions, a password change or reset, or an administrator revoking your sessions) disconnects every linked computer and phone, and each must be linked again. Files on a computer stay. An ordinary sign-out disconnects nothing.
+
 ## Backups
 
 Recovery needs the sealed metadata capsule and its exact bound Restic bulk snapshot. Retain snapshots named by retained capsules. A NAS-local copy is not independent of NAS failure.
