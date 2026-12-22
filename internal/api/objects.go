@@ -34,10 +34,30 @@ func (s *Server) orgStore(ctx context.Context, org, kind string) (objects.Store,
 	if err != nil {
 		return nil, err
 	}
+	return s.prefixStore(prefix, kind), nil
+}
+func (s *Server) prefixStore(prefix, kind string) objects.Store {
 	if kind == "blobs" {
-		return s.bucket.BlobStore(prefix+"blobs/", s.config.ObjectStorage.HedgeDelay), nil
+		return s.bucket.BlobStore(prefix+"blobs/", s.config.ObjectStorage.HedgeDelay)
 	}
-	return s.bucket.Store(prefix + kind + "/"), nil
+	return s.bucket.Store(prefix + kind + "/")
+}
+
+// storagePrefixes is every storage org's prefix, read in pages (drive.StoragePrefixes); the
+// first org without one fails the whole sweep, as a per-org lookup would.
+func (s *Server) storagePrefixes(ctx context.Context) ([]string, error) {
+	orgs, err := s.store.Drive().StoragePrefixes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	prefixes := make([]string, 0, len(orgs))
+	for _, o := range orgs {
+		if o.Err != nil {
+			return nil, o.Err
+		}
+		prefixes = append(prefixes, o.Prefix)
+	}
+	return prefixes, nil
 }
 
 func (s *Server) hostedStore(kind string) objects.Store {
@@ -45,17 +65,13 @@ func (s *Server) hostedStore(kind string) objects.Store {
 		return s.orgStore(context.Background(), org, kind)
 	}
 	return objects.ScopedStore{Select: selectOrg, All: func(ctx context.Context) ([]objects.Store, error) {
-		orgs, err := s.store.Drive().StorageOrgs(ctx)
+		prefixes, err := s.storagePrefixes(ctx)
 		if err != nil {
 			return nil, err
 		}
-		var stores []objects.Store
-		for _, org := range orgs {
-			st, err := selectOrg(org)
-			if err != nil {
-				return nil, err
-			}
-			stores = append(stores, st)
+		stores := make([]objects.Store, 0, len(prefixes))
+		for _, prefix := range prefixes {
+			stores = append(stores, s.prefixStore(prefix, kind))
 		}
 		return stores, nil
 	}}
@@ -69,17 +85,13 @@ func (s *Server) hostedTree(kind string) objects.Tree {
 		return s.bucket.Tree(prefix + kind + "/"), nil
 	}
 	return objects.ScopedTree{Select: selectOrg, All: func(ctx context.Context) ([]objects.Tree, error) {
-		orgs, err := s.store.Drive().StorageOrgs(ctx)
+		prefixes, err := s.storagePrefixes(ctx)
 		if err != nil {
 			return nil, err
 		}
-		var trees []objects.Tree
-		for _, org := range orgs {
-			tree, err := selectOrg(org)
-			if err != nil {
-				return nil, err
-			}
-			trees = append(trees, tree)
+		trees := make([]objects.Tree, 0, len(prefixes))
+		for _, prefix := range prefixes {
+			trees = append(trees, s.bucket.Tree(prefix+kind+"/"))
 		}
 		return trees, nil
 	}}

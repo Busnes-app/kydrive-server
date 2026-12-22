@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,8 +15,10 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func needPostgres(t *testing.T) {
@@ -382,6 +385,186 @@ func TestMigrateToPostgresRefusesBadSourceRows(t *testing.T) {
 				t.Fatalf("kept %d users", n)
 			}
 		})
+	}
+}
+
+// A copy PostgreSQL interrupts is run again whole and arrives complete; one it interrupts every
+// time ends after CopyAttempts runs. A copy that differs is refused at once. The trigger counts
+// its calls on a sequence, which no rollback resets.
+func TestMigrateToPostgresRunsAnInterruptedCopyAgain(t *testing.T) {
+	t.Parallel()
+	needPostgres(t)
+	const row, commit = `BEFORE INSERT ON users`, `AFTER INSERT ON users DEFERRABLE INITIALLY DEFERRED`
+	for name, c := range map[string]struct {
+		body, when string
+		calls      int64  // of the trigger; the source has three users
+		code, text string // of the error, "" for a complete copy
+	}{
+		"a row's insert, once":   {`IF nextval('calls')=1 THEN RAISE EXCEPTION 'x' USING ERRCODE='40001'; END IF;`, row, 1 + 3, "", ""},
+		"the commit, once":       {`IF nextval('calls')=1 THEN RAISE EXCEPTION 'x' USING ERRCODE='40P01'; END IF;`, commit, 1 + 3, "", ""},
+		"every time":             {`PERFORM nextval('calls'); RAISE EXCEPTION 'x' USING ERRCODE='40001';`, row, store.CopyAttempts, "40001", "users row 1"},
+		"another database error": {`PERFORM nextval('calls'); RAISE EXCEPTION 'x' USING ERRCODE='53100';`, row, 1, "53100", "users row 1"},
+		"a changed row":          {`PERFORM nextval('calls'); NEW.email='changed';`, row, 3, "", "users did not arrive intact"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			path, _ := source(t)
+			lite := testdb.Open(t, config.DatabaseConfig{Driver: "sqlite", DSN: path})
+			target := testdb.Config(t)
+			pg := testdb.Open(t, target)
+			if _, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, true); err != nil {
+				t.Fatal("create the schema:", err)
+			}
+			kind := "TRIGGER"
+			if c.when == commit {
+				kind = "CONSTRAINT TRIGGER"
+			}
+			for _, q := range []string{
+				`CREATE SEQUENCE calls`,
+				`CREATE FUNCTION interrupt() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN ` + c.body + ` RETURN NEW; END$$`,
+				`CREATE ` + kind + ` interrupt ` + c.when + ` FOR EACH ROW EXECUTE FUNCTION interrupt()`,
+			} {
+				if _, err := pg.Exec(q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			report, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, false)
+			var calls int64
+			if err := pg.QueryRow(`SELECT last_value FROM calls`).Scan(&calls); err != nil || calls != c.calls {
+				t.Errorf("%d trigger calls (%v), want %d", calls, err, c.calls)
+			}
+			if c.text != "" {
+				if err == nil || !strings.Contains(err.Error(), c.text) || !strings.Contains(err.Error(), c.code) || strings.Contains(err.Error(), "intact") != (c.code == "") {
+					t.Errorf("error %v, want %q with %q", err, c.text, c.code)
+				}
+				if n := count(t, pg, "users"); n != 0 {
+					t.Errorf("a failed copy kept %d users", n)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, table := range store.MigrationTables {
+				want := count(t, lite, table)
+				if n := count(t, pg, table); n != want || report.Rows[table] != want {
+					t.Errorf("%s: %d rows, reported %d, want %d", table, n, report.Rows[table], want)
+				}
+				if same, err := store.SameRows(ctx, lite, pg, table); err != nil || !same {
+					t.Errorf("%s: the copied rows differ (%v)", table, err)
+				}
+			}
+		})
+	}
+}
+
+// A server that writes to the target while no run holds its locks is refused by the next run,
+// which deletes nothing and is the last. Not parallel: the hook is the package's.
+func TestMigrateToPostgresKeepsWhatAServerWroteBetweenRuns(t *testing.T) {
+	needPostgres(t)
+	ctx := context.Background()
+	path, _ := source(t)
+	for name, c := range map[string]struct{ table, write, find string }{
+		"a setting":       {"server_settings", `INSERT INTO server_settings(key,value,updated_at) VALUES('site_theme','dark',now())`, `SELECT value FROM server_settings WHERE key='site_theme'`},
+		"an organization": {"drive_orgs", `INSERT INTO drive_orgs(id,status) VALUES('dark','active')`, `SELECT id FROM drive_orgs WHERE id='dark'`},
+		"the seeded org":  {"drive_orgs", `UPDATE drive_orgs SET home_region='dark'`, `SELECT home_region FROM drive_orgs`},
+		"an account":      {"users", `INSERT INTO users(id,username,created_at,updated_at) VALUES('dark','dark',now(),now())`, `SELECT id FROM users`},
+	} {
+		for _, at := range []int{1, 2} { // before the first run, and after an interrupted one
+			t.Run(fmt.Sprintf("%s before run %d", name, at), func(t *testing.T) {
+				target := testdb.Config(t)
+				pg := testdb.Open(t, target)
+				if _, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, true); err != nil {
+					t.Fatal("create the schema:", err)
+				}
+				for _, q := range []string{
+					`CREATE FUNCTION interrupt() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING ERRCODE='40001'; END$$`,
+					`CREATE TRIGGER interrupt BEFORE INSERT ON groups FOR EACH ROW EXECUTE FUNCTION interrupt()`,
+				} {
+					if _, err := pg.Exec(q); err != nil {
+						t.Fatal(q, err)
+					}
+				}
+				last := 0
+				*store.CopyRunHook = func(run int) {
+					if last = run; run == at {
+						if _, err := pg.Exec(c.write); err != nil {
+							t.Error(c.write, err)
+						}
+					}
+				}
+				defer func() { *store.CopyRunHook = nil }()
+				_, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, false)
+				if err == nil || !strings.Contains(err.Error(), "("+c.table+"); use an empty database") {
+					t.Errorf("error %v, want %s refused", err, c.table)
+				}
+				if last != at {
+					t.Errorf("%d runs, want %d", last, at)
+				}
+				if got := strs(t, pg, c.find); !slices.Equal(got, []string{"dark"}) {
+					t.Errorf("the server's row is gone: %v", got)
+				}
+				if n := count(t, pg, "groups"); n != 0 {
+					t.Errorf("kept %d copied groups", n)
+				}
+			})
+		}
+	}
+}
+
+type failingQuerier struct{ err error }
+
+func (q failingQuerier) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	return nil, q.err
+}
+func (q failingQuerier) QueryRowContext(context.Context, string, ...any) *sql.Row { return nil }
+
+// A copied table that cannot be read back is not reported as damaged, and a serialization
+// failure there can be retried.
+func TestVerifyCopyTellsAReadErrorFromADifference(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runs := 0
+	err := qmark.RetryN(ctx, 2, func() error {
+		runs++
+		return store.VerifyCopy(ctx, failingQuerier{&pgconn.PgError{Message: "could not serialize access", Code: "40001"}}, "drive_key")
+	})
+	if err == nil || strings.Contains(err.Error(), "intact") || !strings.Contains(err.Error(), "drive_key") || runs != 2 {
+		t.Errorf("a failed read: %v after %d runs", err, runs)
+	}
+	db := testdb.Open(t, config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "x.db")})
+	if _, err := db.Exec(`CREATE TABLE drive_key(id TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.VerifyCopy(ctx, db, "drive_key"); err == nil || !strings.Contains(err.Error(), "did not arrive intact") {
+		t.Errorf("a missing row: %v", err)
+	}
+}
+
+// A target another session holds is reported as in use, and only that is.
+func TestMigrateToPostgresRefusesATargetInUse(t *testing.T) {
+	t.Parallel()
+	needPostgres(t)
+	ctx := context.Background()
+	path, _ := source(t)
+	target := testdb.Config(t)
+	if _, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := testdb.Open(t, target).Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// A reader: a writer would already hold up the store open before the copy.
+	if _, err := tx.Exec(`LOCK TABLE users IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute) // never wait for the lock
+	defer cancel()
+	if _, err := store.MigrateToPostgres(ctx, path, target.DSN, testdb.Key, false); err == nil || !strings.Contains(err.Error(), "is in use") {
+		t.Fatalf("a target in use: %v", err)
 	}
 }
 

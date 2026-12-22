@@ -80,10 +80,13 @@ func (p boolPlan) Encode(value any, buf []byte) ([]byte, error) {
 // Retry runs f, one whole transaction, again after a random pause while it fails with a
 // serialization failure or deadlock, up to MaxAttempts runs; f must only touch the database.
 // On SQLite neither error occurs, so f runs once.
-func Retry(ctx context.Context, f func() error) error {
+func Retry(ctx context.Context, f func() error) error { return RetryN(ctx, MaxAttempts, f) }
+
+// RetryN is Retry with at most attempts runs, for a transaction too long to run MaxAttempts times.
+func RetryN(ctx context.Context, attempts int, f func() error) error {
 	for attempt := 1; ; attempt++ {
 		err := f()
-		if attempt == MaxAttempts || !retryable(err) || ctx.Err() != nil {
+		if attempt >= attempts || !retryable(err) || ctx.Err() != nil {
 			return err
 		}
 		timer := time.NewTimer(time.Duration(rand.Int64N(int64(min(attempt, 20)) * int64(time.Millisecond))))
