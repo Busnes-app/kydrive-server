@@ -155,6 +155,10 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 }
 
 func (s *Server) vaultError(w http.ResponseWriter, err error) {
+	if errors.Is(err, drive.ErrHeld) {
+		s.writeUnavailable(w, err) // the cell's state, never an answer about the caller
+		return
+	}
 	switch {
 	case errors.Is(err, vault.ErrInvalid), errors.Is(err, drive.ErrInvalid):
 		s.writeError(w, http.StatusBadRequest, "Invalid vault request")
@@ -188,8 +192,12 @@ func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user strin
 	if org == "" {
 		var err error
 		org, err = s.store.Drive().UserOrg(r.Context(), user)
-		if err != nil || org == "" {
-			s.vaultError(w, errors.Join(vault.ErrDenied, err))
+		if err != nil {
+			s.vaultError(w, err) // a store error, never a refusal: 503
+			return
+		}
+		if org == "" {
+			s.vaultError(w, vault.ErrDenied)
 			return
 		}
 	}

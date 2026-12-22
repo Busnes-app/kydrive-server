@@ -28,7 +28,9 @@ export function SharePage({ fragment }: { fragment: string }) {
   const [saved, setSaved] = useState('');
 
   const get = (path: string) => fetch(`/api/public/${link!.id}${path}`, { credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
-  const refused = (r: Response) => setMessage(r.status === 429 ? 'Too many requests. Wait a minute and try again.' : GONE);
+  // 503 is the server, not the link: the link may still work in a few minutes.
+  const refused = (r: Response) => setMessage(r.status === 429 ? 'Too many requests. Wait a minute and try again.'
+    : r.status === 503 ? 'This link is temporarily unavailable. Try again in a few minutes.' : GONE);
 
   useEffect(() => {
     if (!link) return;

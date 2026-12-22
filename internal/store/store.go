@@ -24,6 +24,8 @@ var (
 	ErrErased = errors.New("directory subject was erased")
 	// ErrOtherOrg is an erasure naming an account that is in another org.
 	ErrOtherOrg = errors.New("account is in another org")
+	// ErrHeld is drive.ErrHeld: the cell, not the person, refuses (Authenticated.Held).
+	ErrHeld = drive.ErrHeld
 )
 
 // ErasedSince is the server_settings key holding the revision the next read of KyIdentity's
@@ -110,6 +112,10 @@ type Authenticated struct {
 	// Active: the account may use the session (ActivePrincipal, or drive's ExportPrincipal for
 	// an export-only session).
 	Active bool
+	// Held: the account's org is held by its cell (drive.ErrHeld: a stale directory reading,
+	// a restore replay or a restore fence), so Active says nothing about the person. The session
+	// is refused with ErrHeld, and kept.
+	Held bool
 	// Installer is InstallerAdministrator for the account; InstallerErr is set instead when an
 	// installer record is unreadable, as InstallerAdministrator would fail.
 	Installer    bool
@@ -201,29 +207,24 @@ func DirectorySubject(ctx context.Context, users UserStore, subject string) (*Us
 	return user, err
 }
 
-// ActivePrincipal reports whether u may act: active, and in an active, enabled org. A store
-// without a drive (PostgreSQL) has no orgs.
-func ActivePrincipal(ctx context.Context, st Store, u *User) (bool, error) {
-	if u.Status != "active" {
-		return false, nil
-	}
-	if st.Drive() == nil {
-		return true, nil
-	}
-	return st.Drive().ActivePrincipal(ctx, u.ID)
-}
+// Principal is the test Standing applies (drive.Principal).
+type Principal = drive.Principal
 
-// Administrator reports whether u may administer: role admin, an active principal, and on a
-// multi-tenant drive in the staff org (D9).
-func Administrator(ctx context.Context, st Store, u *User) (bool, error) {
-	if u.Role != "admin" {
-		return false, nil
-	}
-	if ok, err := ActivePrincipal(ctx, st, u); err != nil || !ok {
-		return false, err
-	}
+// The tests Standing applies: an active principal (active, in an active, enabled org); an
+// administrator (role admin, an active principal and, on a multi-tenant drive, in the staff
+// org, D9); an export-only member (drive.ExportPrincipal).
+const (
+	Member   = drive.Member
+	Admin    = drive.Admin
+	Exporter = drive.Exporter
+)
+
+// Standing reports whether u passes p, and whether u's cell holds u's org (drive.Standing),
+// from one read: while held, a false ok is the cell's state, not an answer about u, and the
+// caller answers ErrHeld. A store without a drive (PostgreSQL) has no orgs and holds nothing.
+func Standing(ctx context.Context, st Store, u *User, p Principal) (ok, held bool, err error) {
 	if st.Drive() == nil {
-		return true, nil
+		return u.Status == "active" && (p != Admin || u.Role == "admin") && p != Exporter, false, nil
 	}
-	return st.Drive().Staff(ctx, u.ID)
+	return st.Drive().Standing(ctx, u.ID, p)
 }

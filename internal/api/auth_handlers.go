@@ -92,7 +92,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Unknown, inactive and wrong-password logins cost the same hash and get the same answer;
-	// status is revealed only to a caller who proved the password.
+	// status, and a hold of the cell, are revealed only to a caller who proved the password.
 	user, err := s.store.Users().GetUserByUsername(r.Context(), req.Username)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.refundGuess(r, req.Username) // not a guess
@@ -104,21 +104,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		hash = user.PasswordHash
 	}
 	ok, verr := password.Verify(req.Password, hash)
-	if user == nil || user.PasswordHash == "" || verr != nil || !ok || user.Status != "active" {
+	if user == nil || user.PasswordHash == "" || verr != nil || !ok {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	breakGlass := s.multi()
-	eligible := store.ActivePrincipal
+	need := store.Member
 	if breakGlass {
 		if user.SSOProvider != "local" {
 			s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
-		eligible = store.Administrator
+		need = store.Admin
 	}
-	if active, err := eligible(r.Context(), s.store, user); err != nil {
+	// The account's status and its org's hold in one read: during a restore replay the row may
+	// not be current yet, and its status is no answer until the hold ends.
+	if active, held, err := store.Standing(r.Context(), s.store, user, need); err != nil {
+		s.refundGuess(r, req.Username) // not a guess
 		s.writeError(w, http.StatusInternalServerError, "Authentication error")
+		return
+	} else if !active && held {
+		s.refundGuess(r, req.Username) // the password was right: retrying is not guessing
+		s.writeUnavailable(w, store.ErrHeld)
 		return
 	} else if !active {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")

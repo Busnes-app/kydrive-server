@@ -29,7 +29,7 @@ func TestAccessChangesRefuseTheNextRequest(t *testing.T) {
 		{"workspace access removed", []string{`DELETE FROM group_members WHERE user_id='a1'`}, http.StatusForbidden, false},
 		{"org disabled", []string{`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`}, http.StatusUnauthorized, true},
 		{"org suspended", []string{`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`}, http.StatusUnauthorized, true},
-		{"org mirror stale", []string{`UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`}, http.StatusUnauthorized, true},
+		{"org mirror stale", []string{`UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`}, http.StatusServiceUnavailable, false},
 		{"password replacement required", []string{`UPDATE users SET must_change_password=true WHERE id='a1'`}, http.StatusForbidden, false},
 		{"sign-in ended by sid", []string{`UPDATE sessions SET sso_sid='sid-a1' WHERE user_id='a1'`, `INSERT INTO sso_logouts(sid,org_id,expires_at) VALUES('sid-a1','',?)`}, http.StatusUnauthorized, false},
 	} {
@@ -52,8 +52,12 @@ func TestAccessChangesRefuseTheNextRequest(t *testing.T) {
 			if w := m.call("a1", "", http.MethodGet, path); w.Code != c.code {
 				t.Fatal("after", w.Code, w.Body.String())
 			}
-			if left := m.count(t, `SELECT COUNT(*) FROM sessions WHERE user_id='a1'`); c.deleted && left != 0 {
+			left := m.count(t, `SELECT COUNT(*) FROM sessions WHERE user_id='a1'`)
+			if c.deleted && left != 0 {
 				t.Fatal("the refused session was kept", left)
+			}
+			if c.code == http.StatusServiceUnavailable && left == 0 {
+				t.Fatal("a held cell ended the session")
 			}
 		})
 	}

@@ -235,15 +235,15 @@ func (s *Server) applyErased(ctx context.Context, client *suitedir.Client, repla
 
 // orgActive reports whether org is registered, active and enabled, polling once for an org not
 // yet registered (a sign-in can arrive before the poll that lists a new org).
-func (s *Server) orgActive(ctx context.Context, org string) (bool, error) {
+func (s *Server) orgActive(ctx context.Context, org string) (active, held bool, err error) {
 	d := s.store.Drive()
-	known, active, err := d.OrgActive(ctx, org)
+	known, active, held, err := d.OrgStanding(ctx, org)
 	if err != nil || known {
-		return active, err
+		return active, held, err
 	}
 	if err := s.pollOrgs(ctx); err != nil {
 		log.Printf("suite orgs: %v", err)
 	}
-	_, active, err = d.OrgActive(ctx, org)
-	return active, err
+	_, active, held, err = d.OrgStanding(ctx, org)
+	return active, held, err
 }

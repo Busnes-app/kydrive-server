@@ -137,8 +137,14 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == vaultBrowserTokenPath {
 		org, err := s.store.Drive().UserOrg(r.Context(), id)
-		if err != nil || org == "" {
-			s.driveError(w, errors.Join(drive.ErrDenied, err))
+		if err != nil {
+			// The store failing is not a refusal: the browser links again with a new code. The
+			// device row it leaves has no token anyone holds.
+			s.writeUnavailable(w, err)
+			return
+		}
+		if org == "" {
+			s.driveError(w, drive.ErrDenied)
 			return
 		}
 		out["org_id"] = org

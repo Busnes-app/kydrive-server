@@ -135,8 +135,12 @@ func (s *Store) RenewServiceToken(ctx context.Context, user, id, newToken string
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrInvalid)
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrInvalid
 		}
 		newID := uuid.NewString()
 		expires := s.nowTime().UTC().Add(ServiceTokenMaxTTL).Unix()
