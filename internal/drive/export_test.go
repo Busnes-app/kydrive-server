@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -437,8 +438,24 @@ func ReconcileOnce(ctx context.Context, s *Store, at time.Time) (more bool, err 
 	return more, err
 }
 
+// LeftBatch is how many rows one statement of the purge pass's leftover cleanup deletes.
+const LeftBatch = leftBatch
+
 // FenceBatch is how many fences of each kind one prune transaction reconciles.
 const FenceBatch = fenceBatch
+
+// OrgPurgeTables are the tables purgeOrg deletes an org's rows from by org_id: each orgRows
+// step, the org key, and drive_workspaces, each through purgeWorkspace.
+func OrgPurgeTables() map[string]bool {
+	out := map[string]bool{"drive_org_keys": true, "drive_workspaces": true}
+	byOrg := regexp.MustCompile(`DELETE FROM ([a-z_]+) WHERE org_id=\?`)
+	for _, st := range orgRows {
+		if m := byOrg.FindStringSubmatch(st.query); m != nil {
+			out[m[1]] = true
+		}
+	}
+	return out
+}
 
 // FilesPausing is Files with between run after the authorization, inside its transaction.
 func FilesPausing(ctx context.Context, s *Store, user, workspace string, between func()) ([]File, error) {

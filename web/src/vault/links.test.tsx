@@ -250,6 +250,14 @@ describe('SharePage', () => {
     expect(screen.queryByRole('button', { name: 'Download' })).toBeNull();
   });
 
+  it('says to try again when the server is unavailable', async () => {
+    const { id, key } = await makeLink();
+    vi.stubGlobal('fetch', async () => new Response('{"code":"unavailable"}', { status: 503 }));
+    render(<SharePage fragment={`${id}.${key}`} />);
+    expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+    expect(screen.queryByText('This link is not available.')).toBeNull();
+  });
+
   it('refuses an incomplete fragment without a request', () => {
     render(<SharePage fragment="AbCdEfGhIjKlMnOpQrStUv" />);
     expect(screen.getByText(/This link is incomplete/)).toBeTruthy();

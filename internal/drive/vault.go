@@ -66,13 +66,21 @@ func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey
 }
 
 // vaultPrincipal takes the org from the active account; URL and payload selectors never set it.
+// The hold is read in the same statement: some callers run READ COMMITTED or on the pool, where
+// a second statement could see a hold that ended and answer a refusal.
 func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error) {
-	var org string
-	err := q.QueryRowContext(ctx, `SELECT u.org_id FROM users u WHERE u.id=? AND `+activePrincipal("u.id"), user).Scan(&org)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", vault.ErrDenied
+	var org sql.NullString
+	var held bool
+	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+activePrincipal("u.id")+`),`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &held)
+	switch {
+	case err != nil:
+		return "", err
+	case org.Valid:
+		return org.String, nil
+	case held:
+		return "", ErrHeld
 	}
-	return org, err
+	return "", vault.ErrDenied
 }
 
 func vaultUserKey(ctx context.Context, q queryer, org, user string) (VaultKey, error) {

@@ -84,8 +84,6 @@ func SetCommitSettle(t testing.TB, d time.Duration) {
 	t.Cleanup(func() { commitSettle = old })
 }
 
-// ClearFence drops the live cell's restore fence, as if an earlier restore's lease lapsed, so
-// a test can run a second restore against the same cell.
 // PauseFence runs pause inside every fence transaction on live, after its first statement
 // (which takes its snapshot) and before it reads the fence under a row lock.
 func PauseFence(t testing.TB, live *sql.DB, pause func()) {
@@ -93,6 +91,8 @@ func PauseFence(t testing.TB, live *sql.DB, pause func()) {
 	t.Cleanup(func() { testFencePauses.Delete(live) })
 }
 
+// ClearFence drops the live cell's restore fence, as if an earlier restore's lease lapsed, so
+// a test can run a second restore against the same cell.
 func ClearFence(t testing.TB, live *sql.DB) {
 	t.Helper()
 	if _, err := live.Exec(`DELETE FROM server_settings WHERE key='restore_fence'`); err != nil {

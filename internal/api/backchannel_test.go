@@ -49,6 +49,9 @@ type fakeKySignOn struct {
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 	t.Helper()
+	// It swaps http.DefaultTransport below, so no test using it may run in parallel: Setenv
+	// panics in a parallel test, and a parallel test panics once Setenv was called.
+	t.Setenv("KYDRIVE_TEST_FAKE_KYSIGNON", "1")
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)

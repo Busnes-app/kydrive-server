@@ -46,6 +46,16 @@ var (
 	// MultiTenantTables exist on a multi-tenant database only (orgKeysDDL), each reaching an
 	// org through its foreign key to the table named: the org data keys (D14).
 	MultiTenantTables = map[string]string{"drive_org_keys": "drive_orgs"}
+	// KeptAfterOrgPurge are the tables with an org column that an org purge leaves its rows in
+	// on purpose (TestEveryOrgTableIsPurgedOrKept), each with why.
+	KeptAfterOrgPurge = map[string]string{
+		"drive_orgs":               "the tombstone: purged=1 keeps the ID from being reused",
+		"drive_erasures":           "the erasure ledger a bulk restore replays (subjects and dates, no content)",
+		"drive_unresolved_writes":  "unconfirmed object keys; they date the org's storage erasure and leave after retention",
+		"drive_completions":        "admission leases and waiters (a session ID, no content): admission expires them on time, and every purge pass deletes those an hour past their lease or last poll",
+		"drive_suite_foreign_orgs": "orgs another cell serves, never this cell's",
+		"sso_logouts":              "logout fences, removed when they expire",
+	}
 	// SharedStateTables are platform tables on PostgreSQL only: the replicas' short-lived
 	// security state (store.Shared), keyed by limit, key or token, never by org.
 	SharedStateTables = []string{"shared_windows", "shared_spent", "shared_tickets", "shared_dav_locks"}

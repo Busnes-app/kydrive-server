@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -263,6 +264,11 @@ func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) 
 	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
 	t, err := s.seenTokens(r.Context(), user, device, true)
 	u, uerr := s.store.Users().GetUserByID(r.Context(), user)
+	if uerr != nil && !errors.Is(uerr, store.ErrNotFound) {
+		// The store failing is not a sign-in that ended: whatever the tokens said, try again.
+		s.writeUnavailable(w, uerr)
+		return
+	}
 	if errors.Is(err, errSeenNoToken) && uerr == nil && u.SSOSubject != "" {
 		// An SSO sign-in that kept no tokens (one from before they were kept): signing in again
 		// keeps them.
@@ -273,7 +279,7 @@ func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) 
 		return
 	}
 	if uerr != nil || u.SSOSubject == "" {
-		s.seenUnavailable(w, errors.Join(drive.ErrDenied, uerr))
+		s.seenUnavailable(w, drive.ErrDenied)
 		return
 	}
 	sum := sha256.Sum256([]byte(t.Access))
