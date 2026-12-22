@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -55,8 +56,9 @@ var (
 	errSeenNoToken  = errors.New("no identity token for this sign-in")
 	// errSeenReauth: KyIdentity ended the sign-in's refresh family; the user signs in again.
 	errSeenReauth = errors.New("identity sign-in ended")
-	// errSeenPaused: KyIdentity refused KyDrive's own client or its rate of requests, so nothing is
-	// refreshed for a while (seenState.pausedUntil). The sign-in is unharmed.
+	// errSeenPaused: KyIdentity refused KyDrive's own client or its rate of requests, or could not
+	// complete a refresh, so nothing is refreshed for a while (seenState.pausedUntil). The sign-in
+	// is kept.
 	errSeenPaused = errors.New("identity token refreshes are paused")
 )
 
@@ -145,10 +147,18 @@ type seenState struct {
 	// replicas.
 	refreshes singleflight.Group
 	// pausedUntil is when, in Unix nanoseconds, a refresh may be tried again after KyIdentity
-	// refused KyDrive's client or limited its rate. Either holds for every sign-in alike, and
-	// asking for each only adds load; behind a proxy it may also draw a 429 that is not
-	// KyIdentity's, which leaves a token's fate unknown and ends the sign-in.
+	// refused KyDrive's client, limited its rate or could not complete a refresh. Each holds for
+	// every sign-in alike, and asking for each only adds load; behind a proxy it may also draw a
+	// 429 or 503 that is not KyIdentity's, which leaves a token's fate unknown and ends the sign-in.
 	pausedUntil atomic.Int64
+}
+
+// pause refreshes nothing for d, or for what is left of a longer pause.
+func (st *seenState) pause(d time.Duration) {
+	until := time.Now().Add(d).UnixNano()
+	for old := st.pausedUntil.Load(); old < until && !st.pausedUntil.CompareAndSwap(old, until); {
+		old = st.pausedUntil.Load()
+	}
 }
 
 // Refresh bounds: seenRefreshWait is how long a request waits for another's refresh of the same
@@ -225,7 +235,7 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 	err := s.store.Drive().RefreshLoginTokens(ctx, session, seenRefreshWait, check, func(ctx context.Context, sealed string) (string, error) {
 		t, err := s.openSeenTokens(session, sealed)
 		if err != nil {
-			return "", errors.Join(drive.ErrRefreshUnspent, err)
+			return "", errors.Join(drive.ErrRefreshRetry, err)
 		}
 		call, cancel := context.WithTimeout(ctx, seenRefreshTimeout)
 		t, err = s.kysignon.Refresh(call, t.Refresh)
@@ -235,17 +245,24 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 			ended = true
 			return drive.LoginTokensReauth, nil
 		case sso.RefreshNotPresented(err):
-			return "", errors.Join(drive.ErrRefreshUnspent, err)
+			return "", errors.Join(drive.ErrRefreshRetry, err)
 		case sso.RefreshClientRefused(err):
 			// Not err itself: it quotes the answer.
-			s.seen.pausedUntil.Store(time.Now().Add(seenRefreshPause).UnixNano())
+			s.seen.pause(seenRefreshPause)
 			log.Printf("ALERT: KyIdentity refused KyDrive's own client at a token refresh (invalid_client): check the client ID and secret. Sign-ins are kept and no token is refreshed for %v", seenRefreshPause)
-			return "", errors.Join(drive.ErrRefreshUnspent, errSeenPaused)
+			return "", errors.Join(drive.ErrRefreshRetry, errSeenPaused)
 		case sso.RefreshRateLimited(err):
-			s.seen.pausedUntil.Store(time.Now().Add(seenRefreshPause).UnixNano())
+			s.seen.pause(seenRefreshPause)
 			log.Printf("KyIdentity limits the rate of KyDrive's token refreshes (429). Sign-ins are kept and no token is refreshed for %v", seenRefreshPause)
-			return "", errors.Join(drive.ErrRefreshUnspent, errSeenPaused)
-		case err != nil:
+			return "", errors.Join(drive.ErrRefreshRetry, errSeenPaused)
+		}
+		if code, after := sso.RefreshTryLater(err); code != "" {
+			// The token may be spent; the retry then gets invalid_grant above.
+			s.seen.pause(after)
+			log.Printf("KyIdentity could not complete a token refresh (503 %s). The sign-in is kept and no token is refreshed for %v", code, after)
+			return "", errors.Join(drive.ErrRefreshRetry, errSeenPaused)
+		}
+		if err != nil {
 			return "", err // KyIdentity's side is unknown: the store marks the sign-in
 		}
 		next, err := s.sealSeenTokens(session, t)
@@ -328,7 +345,8 @@ func (s *Server) seenUnavailable(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusServiceUnavailable, "Sign-in is being renewed; try again")
 		return
 	case errors.Is(err, errSeenPaused):
-		w.Header().Set("Retry-After", strconv.Itoa(int(seenRefreshPause.Seconds())))
+		left := time.Until(time.Unix(0, s.seen.pausedUntil.Load()))
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(left.Seconds())))))
 		s.writeError(w, http.StatusServiceUnavailable, "Identity provider unavailable")
 		return
 	}

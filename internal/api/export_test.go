@@ -50,6 +50,14 @@ func SetSeenRefreshPauseForTest(t interface{ Cleanup(func()) }, d time.Duration)
 	t.Cleanup(func() { seenRefreshPause = old })
 }
 
+// SetSeenPauseLeftForTest makes s's pause of refreshes end in d and returns when it would have.
+func SetSeenPauseLeftForTest(s *Server, d time.Duration) time.Time {
+	return time.Unix(0, s.seen.pausedUntil.Swap(time.Now().Add(d).UnixNano()))
+}
+
+// PauseSeenForTest pauses s's refreshes for d, as an answer from KyIdentity does.
+func PauseSeenForTest(s *Server, d time.Duration) { s.seen.pause(d) }
+
 // DeviceOriginForTest is the origin devices sign (devicesig.go). Test-only.
 func DeviceOriginForTest(s *Server) string { return canonicalOrigin(s.config.Server.AppURL) }
 

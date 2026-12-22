@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -555,8 +556,8 @@ func TestSeenHeadsRefreshRefusalIsUnknown(t *testing.T) {
 		"401 without a code":  {http.StatusUnauthorized, `<html>Unauthorized</html>`},
 		"invalid_client, 400": {http.StatusBadRequest, `{"error":"invalid_client"}`},
 		"a proxy's 429":       {http.StatusTooManyRequests, `Too Many Requests`},
-		// KyIdentity also answers this when its connection broke during the commit that spends the token.
-		"temporarily_unavailable": {http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`},
+		"request_timeout":     {http.StatusServiceUnavailable, `{"error":"request_timeout"}`},
+		"a proxy's 503":       {http.StatusServiceUnavailable, `Service Unavailable`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newSeenRelay(t, staleLogin)
@@ -605,7 +606,7 @@ func TestSeenHeadsRefreshClientRefused(t *testing.T) {
 	before := x.loginRow(session)
 	for i := range 3 {
 		w := serve(x.srv, x.tokenRequest())
-		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "30" || strings.Contains(w.Body.String(), "sign_in_again") {
+		if w.Code != http.StatusServiceUnavailable || !retryWithin(w, 30) || strings.Contains(w.Body.String(), "sign_in_again") {
 			t.Fatalf("request %d with a refused client: %d %s", i, w.Code, w.Body)
 		}
 	}
@@ -666,7 +667,7 @@ func TestSeenHeadsRefreshRateLimited(t *testing.T) {
 	before := x.loginRow(session)
 	for i := range 3 {
 		w := serve(x.srv, x.tokenRequest())
-		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "3600" || strings.Contains(w.Body.String(), "sign_in_again") {
+		if w.Code != http.StatusServiceUnavailable || !retryWithin(w, 3600) || strings.Contains(w.Body.String(), "sign_in_again") {
 			t.Fatalf("request %d while limited: %d %s", i, w.Code, w.Body)
 		}
 	}
@@ -683,6 +684,96 @@ func TestSeenHeadsRefreshRateLimited(t *testing.T) {
 	}
 	if calls, revoked := p.count(); calls != 1 || revoked {
 		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+	}
+}
+
+// retryWithin reports a Retry-After of at most limit seconds, and more than none.
+func retryWithin(w *httptest.ResponseRecorder, limit int) bool {
+	s, err := strconv.Atoi(w.Header().Get("Retry-After"))
+	return err == nil && s > 0 && s <= limit
+}
+
+// TestSeenHeadsRefreshTryLater: KyIdentity answers 503 temporarily_unavailable or database_busy.
+// The sign-in keeps its pair, the request gets 503, and nothing is refreshed before KyIdentity's
+// Retry-After. The next refresh presents the same token. If that is still good, the sign-in goes
+// on; if it was spent after all (a connection lost during KyIdentity's commit), invalid_grant ends
+// the sign-in, once, and nothing presents the token again.
+func TestSeenHeadsRefreshTryLater(t *testing.T) {
+	for name, c := range map[string]struct {
+		code, after string
+		spent       bool
+	}{
+		"temporarily_unavailable, then 200":           {"temporarily_unavailable", "5", false},
+		"database_busy, then 200":                     {"database_busy", "1", false},
+		"temporarily_unavailable, then invalid_grant": {"temporarily_unavailable", "5", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newSeenRelay(t, staleLogin)
+			p := newRotatingRefresh("refresh-1")
+			var asked atomic.Int32
+			x.f.refresh = func(w http.ResponseWriter, r *http.Request) {
+				asked.Add(1)
+				if c.spent {
+					p.serve(httptest.NewRecorder(), r) // the rotation was saved, its answer lost
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", c.after)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"refresh-1"}`, c.code)
+			}
+			session := x.sessionHash()
+			before := x.loginRow(session)
+			limit, _ := strconv.Atoi(c.after)
+			start := time.Now()
+			if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable || !retryWithin(w, limit) || strings.Contains(w.Body.String(), "sign_in_again") {
+				t.Fatalf("answer: %d %v %s", w.Code, w.Header(), w.Body)
+			}
+			if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
+				t.Fatalf("row: %+v, before %+v", got, before)
+			}
+			// A longer pause, so that the next request falls in it however slow this test is.
+			if end := api.SetSeenPauseLeftForTest(x.srv, time.Hour); end.Before(start.Add(time.Duration(limit) * time.Second)) {
+				t.Fatalf("the pause ended %v after the request, before Retry-After", end.Sub(start))
+			}
+			if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable || asked.Load() != 1 {
+				t.Fatalf("before Retry-After: %d %s, KyIdentity asked %d times", w.Code, w.Body, asked.Load())
+			}
+
+			x.f.refresh = p.serve
+			api.SetSeenPauseLeftForTest(x.srv, 0)
+			w := serve(x.srv, x.tokenRequest())
+			if !c.spent {
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tokenHash("access-2")) {
+					t.Fatalf("retry: %d %s", w.Code, w.Body)
+				}
+				if calls, revoked := p.count(); calls != 1 || revoked {
+					t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+				}
+				return
+			}
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "sign_in_again") {
+				t.Fatalf("retry of a spent token: %d %s", w.Code, w.Body)
+			}
+			x.refusesEverywhere(x.srv, x.replica())
+			if got := x.loginRow(session); got.tokens != "reauth" || got.state != "idle" {
+				t.Fatalf("row after invalid_grant: %+v", got)
+			}
+			if calls, _ := p.count(); calls != 2 {
+				t.Fatalf("the token was presented %d times, want 2", calls)
+			}
+		})
+	}
+}
+
+// TestSeenHeadsPauseIsNotShortened: a 503's short wait does not end the longer pause of a refused
+// client.
+func TestSeenHeadsPauseIsNotShortened(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	api.PauseSeenForTest(x.srv, time.Hour)
+	api.PauseSeenForTest(x.srv, time.Second)
+	w := serve(x.srv, x.tokenRequest())
+	if s, err := strconv.Atoi(w.Header().Get("Retry-After")); w.Code != http.StatusServiceUnavailable || err != nil || s < 3000 {
+		t.Fatalf("%d, Retry-After %q", w.Code, w.Header().Get("Retry-After"))
 	}
 }
 

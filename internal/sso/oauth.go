@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -226,17 +227,44 @@ func RefreshClientRefused(err error) bool {
 // RefreshRateLimited reports whether err is KyIdentity's own 429 to a refresh: a JSON body with the
 // code rate_limit_exceeded. KyIdentity counts the request before its token endpoint reads the
 // refresh token, so the token is unspent. It labels that body text/plain, from which oauth2 reads
-// no code, so the body is read here. Any other 429 may be a proxy's and proves nothing. Its 503
-// temporarily_unavailable does not either: a connection lost during KyIdentity's commit gets it too.
+// no code, so the body is read here. Any other 429 may be a proxy's and proves nothing.
 func RefreshRateLimited(err error) bool {
+	code, _ := refreshAnswer(err, http.StatusTooManyRequests)
+	return code == "rate_limit_exceeded"
+}
+
+// RefreshTryLater returns the code of a KyIdentity 503 after which a refresh is to be tried again
+// with the same token, and how long to wait first (its Retry-After); the code is empty for any
+// other err. KyIdentity sends database_busy before its token endpoint runs. It sends
+// temporarily_unavailable when its database failed before the token was spent, or while that was
+// being committed, so the token may be spent: the retry then gets invalid_grant. Its
+// request_timeout, and a 503 without one of these codes, may be a proxy's or come after a rotation.
+func RefreshTryLater(err error) (code string, after time.Duration) {
+	code, header := refreshAnswer(err, http.StatusServiceUnavailable)
+	if code != "temporarily_unavailable" && code != "database_busy" {
+		return "", 0
+	}
+	s, aerr := strconv.Atoi(header.Get("Retry-After"))
+	if aerr != nil || s < 1 {
+		s = 5
+	}
+	return code, time.Duration(min(s, 30)) * time.Second
+}
+
+// refreshAnswer is the error code in the token endpoint's JSON answer to a refresh, however it is
+// labelled, and the answer's header; the code is empty unless the answer has that status.
+func refreshAnswer(err error, status int) (code string, header http.Header) {
 	var re *oauth2.RetrieveError
-	if !errors.As(err, &re) || re.Response == nil || re.Response.StatusCode != http.StatusTooManyRequests {
-		return false
+	if !errors.As(err, &re) || re.Response == nil || re.Response.StatusCode != status {
+		return "", nil
 	}
 	var answer struct {
 		Error string `json:"error"`
 	}
-	return json.Unmarshal(re.Body, &answer) == nil && answer.Error == "rate_limit_exceeded"
+	if json.Unmarshal(re.Body, &answer) != nil {
+		return "", nil
+	}
+	return answer.Error, re.Response.Header
 }
 
 // errRefreshNotSent: the refresh failed before any byte of its token request was sent.
@@ -245,10 +273,11 @@ var errRefreshNotSent = errors.New("refresh token request not sent")
 // RefreshNotPresented reports whether a refresh's err proves the provider never received the
 // refresh token, so presenting it again is safe: discovery failed, or no connection to the token
 // endpoint was established (see presentRefresh). An answer from the token endpoint does not prove
-// that. Only RefreshClientRefused and RefreshRateLimited prove the token unspent: a proxy or the
-// provider may have spent it and then answered another 429, a 4xx OAuth error or a 5xx, so every
-// other failure after the request may have been sent leaves the outcome unknown, and the caller
-// must not present the token again.
+// that. RefreshClientRefused and RefreshRateLimited prove the token unspent, and RefreshTryLater is
+// KyIdentity's word that a retry with it is right. A proxy or the provider may have spent it and
+// then answered another 429 or 503, a 4xx OAuth error or a 5xx, so every other failure after the
+// request may have been sent leaves the outcome unknown, and the caller must not present the token
+// again.
 func RefreshNotPresented(err error) bool {
 	return errors.Is(err, errRefreshNotSent) && !RefreshRevoked(err)
 }

@@ -31,11 +31,13 @@ var ErrRefreshBusy = errors.New("identity token refresh busy")
 // called, so the refresh token was not presented and the sign-in is unharmed: try again later.
 var ErrRefreshUnclaimed = errors.New("identity token refresh not claimed")
 
-// ErrRefreshUnspent, returned (wrapped) by a refresh, says the refresh token is provably unspent:
-// its token request was never sent, or KyIdentity refused KyDrive's own client or its rate of
-// requests before looking at the token. RefreshLoginTokens then releases the claim and keeps the pair. No other answer from
+// ErrRefreshRetry, returned (wrapped) by a refresh, says the same refresh token is to be presented
+// again later: its token request was never sent, KyIdentity turned the request away before looking
+// at the token, or it answered that it could not complete the refresh for now. After the last the
+// token may be spent all the same, and the next refresh then gets invalid_grant, which ends the
+// sign-in. RefreshLoginTokens releases the claim and keeps the pair. No other answer from
 // KyIdentity qualifies.
-var ErrRefreshUnspent = errors.New("refresh token not spent")
+var ErrRefreshRetry = errors.New("refresh to be tried again")
 
 // ErrSignInEnded is a sign-in that must sign in again: its refresh token is, or may be, spent.
 // The errors below wrap it.
@@ -105,7 +107,7 @@ var (
 //  2. refresh is called with the sealed tokens read under the lock.
 //  3. Complete: one write stores refresh's result (a sealed pair, or LoginTokensReauth) and clears
 //     the claim, compare-and-set on the attempt, retried with backoff (refreshStoreBackoff) still
-//     under the lock. A refresh error wrapping ErrRefreshUnspent clears the claim and keeps
+//     under the lock. A refresh error wrapping ErrRefreshRetry clears the claim and keeps
 //     the pair. Any other refresh error leaves KyIdentity's side unknown: the row is marked
 //     LoginTokensReauth and the error wraps ErrRefreshUnknown.
 //
@@ -179,8 +181,8 @@ WHERE token_hash=? AND identity_refresh_state=? AND identity_refresh_attempt=? A
 	defer cancel()
 	var cause error
 	switch {
-	case errors.Is(err, ErrRefreshUnspent):
-		next = sealed // the token is unspent: release the claim, keep the pair
+	case errors.Is(err, ErrRefreshRetry):
+		next = sealed // to be presented again: release the claim, keep the pair
 		cause = err
 	case err != nil || next == "":
 		next = LoginTokensReauth // the token may be spent

@@ -46,7 +46,7 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   gets 10 seconds to answer. Before presenting the refresh token, KyDrive commits a claim on the
   sign-in's row; if the database refuses it, nothing is refreshed and the request gets 503. When
   KyIdentity answers `invalid_grant`, or the refresh fails in any way that may have spent the
-  token (any other answer from the token endpoint, a proxy's 429 and 4xx errors included, a timeout, a
+  token (any other answer from the token endpoint, a proxy's 429 or 503 and 4xx errors included, a timeout, a
   dropped connection), KyDrive marks the sign-in, stops refreshing it and answers `sign_in_again`; the
   vault stays held and the page offers Sign in again. A claim that never completes (the database
   refuses the result after retries, or the replica crashes or loses its connection mid-refresh)
@@ -57,7 +57,9 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   secret is wrong, which KyIdentity checks before the refresh token. KyDrive then answers 503,
   logs an alert, and tries again after 30 seconds; correct the secret and the same sign-ins work.
   KyIdentity's own rate limit (429 `rate_limit_exceeded`), also applied before the refresh token
-  is read, is handled the same way, without the alert.
+  is read, is handled the same way, without the alert. So are its 503 `temporarily_unavailable` and
+  `database_busy`, with its `Retry-After` as the wait. After `temporarily_unavailable` the refresh
+  token may have been spent; the next try then gets `invalid_grant` and the user signs in again.
 - **Required deploy order for the release that adds refresh claims (migration 22).** A replica
   from before it does not read the claim, so during a rolling update it can present a refresh
   token that a new replica already spent, and KyIdentity then revokes that sign-in's family. Do

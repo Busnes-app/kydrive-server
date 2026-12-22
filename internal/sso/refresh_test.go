@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/oauth2"
 )
@@ -104,6 +105,50 @@ func TestRefreshRateLimited(t *testing.T) {
 	}
 	if RefreshRateLimited(nil) || RefreshRateLimited(errors.New("rate_limit_exceeded")) {
 		t.Error("no answer counted as KyIdentity's limit")
+	}
+}
+
+// TestRefreshTryLater: only KyIdentity's two codes in a 503's JSON body allow another try with the
+// same token, after its Retry-After, within bounds.
+func TestRefreshTryLater(t *testing.T) {
+	const own = `{"error":"temporarily_unavailable","error_description":"Keep the refresh token."}`
+	for name, c := range map[string]struct {
+		status      int
+		body, after string
+		code        string
+		want        time.Duration
+	}{
+		"temporarily_unavailable": {http.StatusServiceUnavailable, own, "5", "temporarily_unavailable", 5 * time.Second},
+		"database_busy":           {http.StatusServiceUnavailable, `{"error":"database_busy"}`, "1", "database_busy", time.Second},
+		"no Retry-After":          {http.StatusServiceUnavailable, own, "", "temporarily_unavailable", 5 * time.Second},
+		"unreadable Retry-After":  {http.StatusServiceUnavailable, own, "soon", "temporarily_unavailable", 5 * time.Second},
+		"zero Retry-After":        {http.StatusServiceUnavailable, own, "0", "temporarily_unavailable", 5 * time.Second},
+		"long Retry-After":        {http.StatusServiceUnavailable, own, "86400", "temporarily_unavailable", 30 * time.Second},
+		"request_timeout":         {http.StatusServiceUnavailable, `{"error":"request_timeout"}`, "5", "", 0},
+		"code in the description": {http.StatusServiceUnavailable, `{"error":"server_error","error_description":"temporarily_unavailable"}`, "5", "", 0},
+		"another status":          {http.StatusBadGateway, own, "5", "", 0},
+		"a proxy's page":          {http.StatusServiceUnavailable, "<html>temporarily_unavailable</html>", "5", "", 0},
+		"empty":                   {http.StatusServiceUnavailable, "", "5", "", 0},
+	} {
+		idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if c.after != "" {
+				w.Header().Set("Retry-After", c.after)
+			}
+			w.WriteHeader(c.status)
+			_, _ = io.WriteString(w, c.body)
+		}))
+		err := refreshAt(t, idp.Client(), idp.URL+"/token")
+		idp.Close()
+		if code, after := RefreshTryLater(err); code != c.code || after != c.want {
+			t.Errorf("%s: %q after %v, want %q after %v", name, code, after, c.code, c.want)
+		}
+		if RefreshNotPresented(err) {
+			t.Errorf("%s: counted as not presented", name)
+		}
+	}
+	if code, _ := RefreshTryLater(nil); code != "" {
+		t.Error("no answer counted as one")
 	}
 }
 
