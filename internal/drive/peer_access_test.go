@@ -30,7 +30,7 @@ var (
 	// Credential checks, callbacks, session-only exports, the operator CLI and background workers
 	// are never reached through the peer routes.
 	peerUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetVaultMeter",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetPauseHook", "SetVaultMeter",
 		// Vault routes require a signed device, which a KyPost peer never holds.
 		"BrowserLoginTokens", "SetLoginTokens", "RefreshLoginTokens",
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "ReplayVault",
@@ -42,7 +42,7 @@ var (
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed", "CancelVaultIntent", "ApplyVaultRetention",
 		"VaultNotices", "LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport", "VaultRestartReportBacklog", "CheckVaultFeeds", "RecordVaultSelfCheck",
 		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StorageOrgs", "FenceWrites", "RecordPendingWrite", "ClearPendingWrite", "ReconcileWrites",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgHeld", "UserHeld", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceAuth", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgStanding", "Standing", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceAuth", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
 		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",

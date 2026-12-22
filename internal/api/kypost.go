@@ -374,14 +374,11 @@ func (s *Server) kypostAccount(ctx context.Context, who kypostUser) (*store.User
 	if err != nil {
 		return nil, err
 	}
-	if active, err := store.ActivePrincipal(ctx, s.store, user); err != nil {
+	if active, held, err := store.Standing(ctx, s.store, user, store.Member); err != nil {
 		return nil, err
+	} else if !active && held {
+		return nil, store.ErrHeld // answered unavailable, never no_user
 	} else if !active {
-		if held, err := store.Held(ctx, s.store, user); err != nil {
-			return nil, err
-		} else if held {
-			return nil, store.ErrHeld // answered unavailable, never no_user
-		}
 		return nil, store.ErrNotFound
 	}
 	dedicated, err := s.store.InstallerAdministrator(ctx, user.ID)

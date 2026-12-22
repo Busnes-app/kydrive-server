@@ -86,7 +86,7 @@ func TestPublicDownloadWhenAHoldBegins(t *testing.T) {
 	noErr(t, "payment", o.d.RecordFirstPayment(o.ctx, "org-a", time.Now().Add(-8*24*time.Hour).Unix()))
 	e := newPublicEnv(t, o.d)
 	l := e.link("a1", "ciphertext", 7, 100)
-	drive.SetPauseForTest(o.d, func(at string) {
+	o.d.SetPauseHook(func(at string) {
 		if at == "public-open" {
 			holdOn(t, o)
 		}
@@ -97,7 +97,7 @@ func TestPublicDownloadWhenAHoldBegins(t *testing.T) {
 	if n := o.count(t, `SELECT downloads FROM drive_public_links WHERE id=?`, l.ID); n != 0 {
 		t.Fatalf("the held download was counted: %d", n)
 	}
-	drive.SetPauseForTest(o.d, nil)
+	o.d.SetPauseHook(nil)
 	holdOff(t, o)
 	if got, err := e.download(l.ID); err != nil || got != "ciphertext" {
 		t.Fatalf("after the hold: %q %v", got, err)
@@ -114,7 +114,7 @@ func TestListsWhenAHoldEnds(t *testing.T) {
 	}
 	o := multiTenant(t)
 	holdOn(t, o)
-	drive.SetPauseForTest(o.d, func(at string) {
+	o.d.SetPauseHook(func(at string) {
 		if at == "shared" || at == "people" {
 			holdOff(t, o)
 		}
@@ -126,7 +126,7 @@ func TestListsWhenAHoldEnds(t *testing.T) {
 	if got, err := o.d.People(o.ctx, "a1", "person"); !errors.Is(err, drive.ErrHeld) {
 		t.Fatalf("people: %v %v, want ErrHeld", got, err)
 	}
-	drive.SetPauseForTest(o.d, nil)
+	o.d.SetPauseHook(nil)
 	holdOff(t, o)
 	if got, err := o.d.People(o.ctx, "a1", "person"); err != nil || len(got) == 0 {
 		t.Fatalf("people once fresh: %v %v", got, err)

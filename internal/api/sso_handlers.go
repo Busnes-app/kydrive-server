@@ -18,7 +18,6 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
-	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/oauth2"
@@ -173,9 +172,12 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		back = s.browserSSOReturn(w, r, state)
 	}
 	fail := func(status int, message string) {
-		if browser {
+		switch {
+		case browser:
 			http.Redirect(w, r, signInPage(back, true), http.StatusSeeOther)
-		} else {
+		case status == http.StatusServiceUnavailable:
+			s.writeUnavailable(w, store.ErrHeld) // with Retry-After
+		default:
 			s.writeError(w, status, message)
 		}
 	}
@@ -242,18 +244,12 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if !exportOnly {
-			active, err := s.orgActive(r.Context(), org)
-			if err == nil && !active {
-				var held bool
-				if held, err = s.store.Drive().OrgHeld(r.Context(), org); err == nil && held {
-					err = drive.ErrHeld // the cell's state: no answer about the account
-				}
-			}
-			if errors.Is(err, drive.ErrHeld) {
-				fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
-				return
-			} else if err != nil {
+			// Served and held in one read: a hold that ends meanwhile is never "inactive".
+			if active, held, err := s.orgActive(r.Context(), org); err != nil {
 				fail(http.StatusInternalServerError, "Authentication error")
+				return
+			} else if !active && held {
+				fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
 				return
 			} else if !active {
 				fail(http.StatusForbidden, "Account is inactive")
@@ -295,26 +291,18 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var active bool
+	need := store.Member
 	if exportOnly {
-		active, err = s.store.Drive().ExportPrincipal(r.Context(), user.ID)
-	} else {
-		active, err = store.ActivePrincipal(r.Context(), s.store, user)
+		need = store.Exporter
 	}
-	if err == nil && !active {
-		var held bool
-		if held, err = store.Held(r.Context(), s.store, user); err == nil && held {
-			err = drive.ErrHeld
-		}
-	}
-	if errors.Is(err, drive.ErrHeld) {
-		fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
-		return
-	} else if err != nil {
+	if active, held, err := store.Standing(r.Context(), s.store, user, need); err != nil {
 		fail(http.StatusInternalServerError, "Authentication error")
 		return
+	} else if !active && held {
+		fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
+		return
 	} else if !active {
-		fail(403, "Account is inactive")
+		fail(http.StatusForbidden, "Account is inactive")
 		return
 	}
 	var issued *store.Session

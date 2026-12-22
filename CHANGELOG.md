@@ -18,7 +18,10 @@ Interface and behaviour changes, newest first.
   each works again once the reading is current. Files, uploads, shares and public links stay
   unavailable for the whole time. An organization or account that is really suspended,
   disabled or deleted is refused once the reading is current, and only then. The share page
-  says a link is temporarily unavailable rather than gone.
+  says a link is temporarily unavailable rather than gone. Sign-in, the administrator check
+  and KyPost read the account and the hold together, so a hold that ends mid-request is still
+  answered 503, not as a refusal. Password sign-in says anything about the account or the hold
+  only once the password is proven; a wrong password is 401 `Invalid credentials` as before.
 - **More store errors are answered as unavailable.** A store error while reading an account's
   organization, its installer record, the guest-link policy, the KyPost peer or a row count
   now answers 503 rather than a refusal.

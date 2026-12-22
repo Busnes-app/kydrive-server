@@ -418,20 +418,50 @@ func (s *Store) UserOrg(ctx context.Context, user string) (string, error) {
 	return org.String, err
 }
 
-// OrgHeld reports whether this cell holds org (cellHolds): while it does, OrgActive's false
-// says nothing about the org.
-func (s *Store) OrgHeld(ctx context.Context, org string) (bool, error) {
-	var held bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=? AND (`+cellServing("o")+`) AND `+cellHolds("o")+`)`, org).Scan(&held)
-	return held, err
+// OrgStanding reports whether org is registered, whether it is served (OrgActive), and whether
+// this cell holds it (cellHolds), from one statement: one snapshot, so a hold that begins or
+// ends meanwhile never turns a held org into an inactive one. While held, a false active says
+// nothing about the org.
+func (s *Store) OrgStanding(ctx context.Context, org string) (known, active, held bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT 1,`+orgServing("o")+`,(`+cellServing("o")+`) AND `+cellHolds("o")+` FROM drive_orgs o WHERE o.id=?`, org).Scan(&known, &active, &held)
+	s.pauseAt("org-standing")
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, false, nil
+	}
+	return known, active, held, err
 }
 
-// UserHeld reports whether this cell holds the org of user (userHeld): while it does, a false
-// ActivePrincipal says nothing about the account.
-func (s *Store) UserHeld(ctx context.Context, user string) (bool, error) {
-	var held bool
-	err := s.db.QueryRowContext(ctx, `SELECT `+userHeld("?"), user).Scan(&held)
-	return held, err
+// Principal is the test a standing read applies to an account.
+type Principal int
+
+const (
+	// Member is activePrincipal: an active account in a served org.
+	Member Principal = iota
+	// Admin is an active principal with role admin, in the staff org on a multi-tenant store.
+	Admin
+	// Exporter is exportPrincipal: an active member of a deletion-scheduled org.
+	Exporter
+)
+
+// Standing reports whether user passes p, and whether this cell holds user's org (userHeld),
+// from one statement: one snapshot, so a hold that begins or ends meanwhile never makes the
+// failed test a refusal. While held, a false ok says nothing about the account: the caller
+// answers ErrHeld.
+func (s *Store) Standing(ctx context.Context, user string, p Principal) (ok, held bool, err error) {
+	var test string
+	switch p {
+	case Member:
+		test = activePrincipal("q.u")
+	case Admin:
+		test = `EXISTS(SELECT 1 FROM users au WHERE au.id=q.u AND au.role='admin') AND ` + activePrincipal("q.u") + ` AND ` + staffSQL("q.u")
+	case Exporter:
+		test = exportPrincipal("q.u")
+	default:
+		return false, false, fmt.Errorf("drive: unknown principal test %d", p)
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT `+test+`,`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&ok, &held)
+	s.pauseAt("standing")
+	return ok, held, err
 }
 
 // OrgActive reports whether org is registered, and whether it is active and enabled.
