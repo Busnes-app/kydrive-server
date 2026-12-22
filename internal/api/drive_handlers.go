@@ -586,11 +586,23 @@ func (s *Server) answerAfterBody(w http.ResponseWriter) {
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 }
+
+// lostFile is a File error that means the caller may not have the file: denied and missing
+// answer alike (403), so neither reveals the other. Anything else is the store failing, and a
+// linked computer drops its copy on a 403 or 404, so it must never read as either.
+func lostFile(err error) bool {
+	return errors.Is(err, drive.ErrDenied) || errors.Is(err, drive.ErrNotFound)
+}
+
 func (s *Server) driveFileInfo(w http.ResponseWriter, r *http.Request) {
 	user := s.driveUser(r).ID
 	f, err := s.store.Drive().File(r.Context(), user, r.PathValue("id"), 1)
-	if err != nil || f.Trashed {
+	if lostFile(err) || err == nil && f.Trashed {
 		s.driveError(w, drive.ErrDenied)
+		return
+	}
+	if err != nil {
+		s.driveError(w, err) // a store error is 500, never lost access
 		return
 	}
 	canEdit := s.store.Drive().AuthorizeItem(r.Context(), user, f.Workspace, f.Parent, f.ID, 2) == nil
@@ -607,8 +619,12 @@ func (s *Server) driveFileInfo(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) driveDownload(w http.ResponseWriter, r *http.Request) {
 	f, err := s.store.Drive().File(r.Context(), s.driveUser(r).ID, r.PathValue("id"), 1)
-	if err != nil || f.Trashed {
+	if lostFile(err) || err == nil && f.Trashed {
 		s.driveError(w, drive.ErrDenied)
+		return
+	}
+	if err != nil {
+		s.driveError(w, err) // a store error is 500, never lost access
 		return
 	}
 	s.serveFile(w, r, f)

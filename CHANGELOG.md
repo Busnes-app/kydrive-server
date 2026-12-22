@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A database error while reading a file no longer looks like lost access.** `GET
+  /api/drive/files/{id}` and its download answered 403 for any failure; a store error is now
+  500, and only a denied or missing file is 403. A linked computer treats a 403 as the file
+  being gone and stops retrying its download, so a database fault could leave a file
+  unsynced until the change feed named it again.
 - **Background work per organization reads in pages.** Storage reports find their candidates
   with one grouped pass over the usage counters instead of one lookup per organization (on
   1,000 organizations, 63,086 shared buffers and 60–107 ms became about 495 and 8–13 ms), and
