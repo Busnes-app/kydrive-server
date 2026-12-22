@@ -16,6 +16,10 @@ func (s *Store) ExportPrincipal(ctx context.Context, user string) (bool, error) 
 	return ok, err
 }
 
+// ExportPrincipalSQL is ExportPrincipal as a boolean SQL expression of the user ID expression
+// user, for a caller that reads it together with other rows.
+func ExportPrincipalSQL(user string) string { return exportPrincipal(user) }
+
 func exportPrincipal(user string) string {
 	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgAvailable("o", "deletion_scheduled") + `))`
 }

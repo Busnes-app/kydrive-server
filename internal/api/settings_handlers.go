@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Busnes-app/ky-primitives/netallow"
+	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -44,6 +45,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, _, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !auth.SignedOut(err) && !auth.Restricted(err) {
+		s.writeUnavailable(w, err)
+		return
+	}
 	if err != nil {
 		if !s.multi() && s.config.SSO.Configured() && r.URL.Query().Get("sso_route") == "1" {
 			out["sso_domain_routing"] = len(s.signInDomains(r.Context())) != 0

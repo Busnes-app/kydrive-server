@@ -41,7 +41,7 @@ var (
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetClock", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention",
 		"LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport", "VaultRestartReportBacklog", "CheckVaultFeeds", "RecordVaultSelfCheck", // operator CLI, the report job and the self-check
 		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StorageOrgs", "FenceWrites", "RecordPendingWrite", "ClearPendingWrite", "ReconcileWrites",
 		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeletedWorkspaces", "DeviceAuth", "DeviceUser", "Devices", "PendingWipes", "ExpireUploads", "GuestFile", "GuestUpload",

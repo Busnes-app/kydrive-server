@@ -249,7 +249,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
             // A revoked or wiped device is told so: signing in again cannot bring it back.
             else if (revokedDevice(e)) throw e;
             // A refused first write may only mean the 60-second window passed: sign in once more, then stop.
-            else if (e instanceof HttpError && restartOnce()) { await unlockWithAccount(); return; }
+            // An unavailable server (503) is not a refusal: it shows its message and keeps everything.
+            else if (e instanceof HttpError && e.status !== 503 && restartOnce()) { await unlockWithAccount(); return; }
             else throw e;
           }
           restartDone();

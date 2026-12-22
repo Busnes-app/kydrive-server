@@ -331,6 +331,37 @@ describe('hosted EncryptedDrive', () => {
     await waitFor(() => expect(mem.kek).toBeUndefined());
   });
 
+  it('keeps the cached key, the keyring scope and the session when the server cannot check it, and offers a retry', async () => {
+    mem.kek = await hostedKek();
+    const kept = mem.kek;
+    keyring.setKeyringScope(SCOPE);
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/auth/me'
+      ? Response.json({ error: 'unavailable', code: 'unavailable' }, { status: 503 })
+      : Response.json({ sso_required: true, sso_enabled: true, keyring_issuer: ISSUER }));
+    vi.stubGlobal('fetch', fetcher);
+    const { App } = await import('../App');
+    render(<App />);
+    expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(mem.kek).toBe(kept);
+    expect(keyring.keyringScope()).toEqual(SCOPE);
+    expect(fetcher.mock.calls.map(([u]) => String(u))).not.toContain('/api/auth/logout');
+  });
+
+  it('does not send an unavailable first write back through sign-in', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const starts = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/sso/kysignon/start') return starts();
+      if (String(input) === '/api/devices/approve') return new Response(JSON.stringify({ error: 'KyDrive is temporarily unavailable; try again', code: 'unavailable' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+      return fake.fetch(input, init);
+    });
+    open();
+    expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+    expect(starts).not.toHaveBeenCalled();
+  });
+
   // Each render gets its own workspace: a vault is created for a workspace at most once per page.
   const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
   // A browser set up on this server, then reloaded after the server stopped knowing its device:

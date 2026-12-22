@@ -22,7 +22,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	user, _, err := s.sessions.AuthenticateRequest(r)
 	if err != nil {
-		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+		s.writeAuthFailure(w, err)
 		return
 	}
 	if user.SSOProvider != "local" || user.PasswordHash == "" {
@@ -80,10 +80,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusConflict, "Account changed; sign in again")
 			return
 		}
-		s.writeError(w, http.StatusInternalServerError, "Failed to change password")
+		s.writeUnavailable(w, err)
 		return
 	}
-	// The change already deleted every session; this clears the cookies.
+	// The change already deleted every session in its own transaction; this fences the
+	// presented one and clears the cookies. If the fence cannot be written the cookies stay,
+	// but they name a deleted session, so they authenticate nothing.
 	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
 		log.Printf("password change: %v", err)
 	}

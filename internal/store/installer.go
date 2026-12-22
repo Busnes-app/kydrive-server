@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
@@ -138,6 +137,27 @@ func (s *SQLStore) ApplyInstaller(ctx context.Context, b applysetup.Common, chec
 	return r, nil
 }
 
+// ErrInstallerRecord is an installer ownership record that cannot be read: dedicated-account
+// separation fails closed on it. Any other InstallerAdministrator error is the store failing.
+var ErrInstallerRecord = errors.New("invalid installer ownership record")
+
+// installerAdminSQL is InstallerAdministrator as a boolean SQL expression of the user ID
+// expression user, for Authenticate's one statement. It finds the account's record by its
+// exact userId and role as json.Marshal writes installerIdentity: the role is the last field,
+// and a quote inside another field is escaped, so no other field can hold this text.
+func (s *SQLStore) installerAdminSQL(user string) string {
+	needle := `'"userId":"' || ` + user + ` || '","role":"admin"}'`
+	contains := `instr(value, ` + needle + `) > 0`
+	if s.driver == "postgres" {
+		contains = `strpos(value, ` + needle + `) > 0`
+	}
+	return `EXISTS(SELECT 1 FROM server_settings WHERE key LIKE 'installer.user.%' AND ` + contains + `)`
+}
+
+// installerUnreadableSQL counts the installer records not in the shape json.Marshal writes
+// installerIdentity in, which Authenticate fails closed on as InstallerAdministrator does.
+const installerUnreadableSQL = `(SELECT COUNT(*) FROM server_settings WHERE key LIKE 'installer.user.%' AND value NOT LIKE '{"setupId":"%","issuer":"%","subject":"%","userId":"%","role":"%"}')`
+
 // InstallerAdministrator marks only newly created, explicitly dedicated accounts.
 // Existing accounts and their content are retained for an explicit migration.
 func (s *SQLStore) InstallerAdministrator(ctx context.Context, id string) (bool, error) {
@@ -153,7 +173,7 @@ func (s *SQLStore) InstallerAdministrator(ctx context.Context, id string) (bool,
 		}
 		var owned installerIdentity
 		if json.Unmarshal([]byte(raw), &owned) != nil {
-			return false, fmt.Errorf("invalid installer ownership record")
+			return false, ErrInstallerRecord
 		}
 		if owned.UserID == id && owned.Role == "admin" {
 			return true, nil
