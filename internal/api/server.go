@@ -95,6 +95,11 @@ type Server struct {
 	cryptPadOrigins []string
 	// ipHasher produces ephemeral 24-hour rotating keyed IP hashes for failure/denial audit rows.
 	ipHasher *iphash.Hasher
+
+	// installerLogged is when each unreadable installer record's key was last logged
+	// (reportInstallerRecord), under installerLogMu.
+	installerLogMu  sync.Mutex
+	installerLogged map[string]time.Time
 }
 
 const defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
