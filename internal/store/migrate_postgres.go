@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"math/big"
 	"net/url"
@@ -85,6 +86,9 @@ func uncopied(table string) bool {
 // their rows with the source's.
 var openedTables = []string{"drive_orgs", "drive_key", "server_settings"}
 
+// copyAttempts bounds how often a copy PostgreSQL interrupts is run: each run is the whole copy.
+const copyAttempts = 10
+
 // MigrationReport is the rows copied per table: counts, never contents.
 type MigrationReport struct {
 	Rows      map[string]int64 `json:"rows"`
@@ -154,16 +158,24 @@ func MigrateToPostgres(ctx context.Context, source, dsn string, key []byte, chec
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
 	multi := tenancy.Mode == drive.TenancyMulti
-	if err := checkTarget(ctx, db, multi); err != nil {
+	if err := qmark.Retry(ctx, func() error { return checkTarget(ctx, db, multi) }); err != nil {
 		return report, err
 	}
 	if _, err := newSQLStore(ctx, db, "postgres", key, tenancy); err != nil {
 		return report, fmt.Errorf("create the PostgreSQL schema: %w", err)
 	}
-	if err := copyAll(ctx, src.db, db, multi, &report); err != nil {
-		return report, err
-	}
-	return report, nil
+	// Other work on the PostgreSQL server, even in another database, can end a serializable
+	// transaction. The rollback undoes the whole copy but the sequences' next values, which
+	// each run sets again.
+	run := 0
+	err = qmark.RetryN(ctx, copyAttempts, func() error {
+		if run++; run > 1 {
+			log.Printf("migrate-postgres: PostgreSQL interrupted the copy (serialization failure or deadlock). Nothing of it was kept; run %d of at most %d", run, copyAttempts)
+		}
+		clear(report.Rows)
+		return copyAll(ctx, src.db, db, multi, &report)
+	})
+	return report, err
 }
 
 // upgradedSnapshot is a private copy of source, brought to this release's schema, in dir
@@ -227,8 +239,11 @@ func checkTarget(ctx context.Context, db *sql.DB, multi bool) error {
 			return fmt.Errorf("the PostgreSQL target has a table KyDrive does not know (%s); use an empty database", table)
 		}
 		var used bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+quote(table)+`)`).Scan(&used); err != nil || used {
-			return errors.Join(fmt.Errorf("the PostgreSQL target already has data (%s); use an empty database", table), err)
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+quote(table)+`)`).Scan(&used); err != nil {
+			return fmt.Errorf("cannot read the PostgreSQL target's table %s: %w", table, err)
+		}
+		if used {
+			return fmt.Errorf("the PostgreSQL target already has data (%s); use an empty database", table)
 		}
 	}
 	return nil
@@ -262,6 +277,9 @@ func copyAll(ctx context.Context, src, db *sql.DB, multi bool, report *Migration
 		quoted[i] = quote(t)
 	}
 	if _, err := tx.ExecContext(ctx, `LOCK TABLE `+strings.Join(quoted, ",")+` IN ACCESS EXCLUSIVE MODE NOWAIT`); err != nil {
+		if qmark.SQLState(err) != "55P03" { // lock_not_available
+			return fmt.Errorf("lock the PostgreSQL target's tables: %w", err)
+		}
 		return errors.New("the PostgreSQL target is in use; stop its servers and retry")
 	}
 	for _, t := range slices.Backward(openedTables) {
@@ -302,9 +320,8 @@ func copyAll(ctx context.Context, src, db *sql.DB, multi bool, report *Migration
 		if err != nil {
 			return err
 		}
-		m, got, err := digest(ctx, tx, table, columns)
-		if err != nil || n != m || sent.Cmp(got) != 0 {
-			return errors.Join(fmt.Errorf("%s did not arrive intact", table), err)
+		if err := verifyCopy(ctx, tx, table, columns, n, sent); err != nil {
+			return err
 		}
 		report.Rows[table] = n
 	}
@@ -408,11 +425,12 @@ func copyTable(ctx context.Context, src querier, tx *sql.Tx, table string, colum
 			return 0, nil, fmt.Errorf("%s row %d: %w", table, n+1, err)
 		}
 		if _, err := stmt.ExecContext(ctx, values...); err != nil {
-			// Not err itself: its detail can quote the row.
+			// Not err itself: its detail can quote the row. The code lets qmark.RetryN see a
+			// serialization failure.
 			msg := "rejected"
 			var pe *pgconn.PgError
 			if errors.As(err, &pe) {
-				msg = pe.Message
+				msg = fmt.Sprintf("%s (SQLSTATE %s)", pe.Message, pe.Code)
 			}
 			return 0, nil, fmt.Errorf("%s row %d: %s", table, n+1, msg)
 		}
@@ -420,6 +438,19 @@ func copyTable(ctx context.Context, src querier, tx *sql.Tx, table string, colum
 		n++
 	}
 	return n, sum, rows.Err()
+}
+
+// verifyCopy reads table back and requires the n rows with hash total sent that went in. Only a
+// difference means damaged data; a failure to read is reported as that.
+func verifyCopy(ctx context.Context, tx querier, table string, columns []column, n int64, sent *big.Int) error {
+	m, got, err := digest(ctx, tx, table, columns)
+	if err != nil {
+		return fmt.Errorf("cannot read the copied %s back: %w", table, err)
+	}
+	if n != m || sent.Cmp(got) != 0 {
+		return fmt.Errorf("%s did not arrive intact", table)
+	}
+	return nil
 }
 
 func digest(ctx context.Context, tx querier, table string, columns []column) (int64, *big.Int, error) {

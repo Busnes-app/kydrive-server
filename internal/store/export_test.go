@@ -2,8 +2,16 @@ package store
 
 import (
 	"context"
+	"math/big"
 	"time"
 )
+
+const CopyAttempts = copyAttempts
+
+// VerifyCopy checks a table with one text column id, of which one row went in, through q.
+func VerifyCopy(ctx context.Context, q querier, table string) error {
+	return verifyCopy(ctx, q, table, []column{{"id", "text"}}, 1, new(big.Int))
+}
 
 var (
 	MigrationTables = migrationTables
