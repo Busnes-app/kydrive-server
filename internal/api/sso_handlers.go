@@ -251,9 +251,14 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	user, err := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject)
-	if err == nil && !s.inOrg(r, user, org, "sign-in") {
-		fail(http.StatusForbidden, "User account not provisioned")
-		return
+	if err == nil {
+		if ok, orgErr := s.inOrg(r, user, org, "sign-in"); orgErr != nil {
+			fail(http.StatusInternalServerError, "Authentication error")
+			return
+		} else if !ok {
+			fail(http.StatusForbidden, "User account not provisioned")
+			return
+		}
 	}
 	if errors.Is(err, store.ErrNotFound) && (s.config.SSO.AutoProvision || multi) && !exportOnly {
 		user, err = s.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{
@@ -329,16 +334,19 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 
 // inOrg reports whether account u is in org, which a multi-tenant directory asserted at entry.
 // A mismatch is audited as tenancy.org_mismatch. Single-tenant (org "") is always true.
-func (s *Server) inOrg(r *http.Request, u *store.User, org, entry string) bool {
+func (s *Server) inOrg(r *http.Request, u *store.User, org, entry string) (bool, error) {
 	if !s.multi() {
-		return true
+		return true, nil
 	}
 	have, err := s.store.Drive().UserOrg(r.Context(), u.ID)
-	if err == nil && have == org && org != "" {
-		return true
+	if err != nil {
+		return false, err // the store failing is not a mismatch
+	}
+	if have == org && org != "" {
+		return true, nil
 	}
 	s.audit(r.Context(), &store.AuditRecord{UserID: u.ID, Action: "tenancy.org_mismatch", Resource: "user", Details: "entry=" + entry, IPAddress: s.hashIP(r)})
-	return false
+	return false, nil
 }
 
 // flowCookie names a sign-in flow cookie host-only (__Host-, as the session cookie is) on a
@@ -382,7 +390,18 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		return
 	}
 	owner, err := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject)
-	if err != nil || owner.ID != user.ID || !s.inOrg(r, user, claims.OrgID, "step-up") {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.writeUnavailable(w, err)
+		return
+	}
+	same := err == nil && owner.ID == user.ID
+	if same {
+		if same, err = s.inOrg(r, user, claims.OrgID, "step-up"); err != nil {
+			s.writeUnavailable(w, err)
+			return
+		}
+	}
+	if !same {
 		s.writeError(w, http.StatusForbidden, "That KyIdentity account is not the one signed in here")
 		return
 	}
@@ -472,7 +491,9 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 			rec.UserID = user.ID
 			// A subject is one account in one org, so a mismatch is a KyIdentity bug. The logout
 			// still applies: it only takes access away.
-			if !s.inOrg(r, user, claims.OrgID, "logout") {
+			if ok, orgErr := s.inOrg(r, user, claims.OrgID, "logout"); orgErr != nil {
+				log.Printf("sso: back-channel logout for %s: org not checked: %v", user.ID, orgErr)
+			} else if !ok {
 				log.Printf("ALERT sso: back-channel logout for %s names another org", user.ID)
 			}
 		}

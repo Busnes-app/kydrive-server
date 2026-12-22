@@ -385,8 +385,10 @@ INSERT INTO users (
 		}
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return errors.Join(ErrAlreadyExists, err)
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrAlreadyExists
 	}
 	return nil
 }
@@ -786,7 +788,7 @@ func (u *userStore) DeleteUser(ctx context.Context, id string) error {
 			return err
 		}
 		if rows, err := res.RowsAffected(); err != nil || rows == 0 {
-			return cmp.Or(err, ErrNotFound)
+			return cmp.Or(err, ErrNotFound) // a store error is returned as itself
 		}
 		return nil
 	})
@@ -1041,8 +1043,10 @@ func (s *sessionStore) spendLogoutToken(ctx context.Context, tx *sql.Tx, token L
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return errors.Join(err, ErrLogoutTokenSpent)
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrLogoutTokenSpent
 	}
 	return nil
 }
@@ -1254,8 +1258,10 @@ WHERE token_hash = ? AND expires_at > ? AND (hard_expires_at IS NULL OR (hard_ex
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(ErrNotFound, err)
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -1275,8 +1281,10 @@ func (s *sessionStore) StepUp(ctx context.Context, tokenHash string, at time.Tim
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(ErrNotFound, err)
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -1297,8 +1305,10 @@ func (s *sessionStore) SetKeyringBinding(ctx context.Context, tokenHash, binding
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(ErrNotFound, err)
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -1322,8 +1332,10 @@ func (s *sessionStore) ClaimKeyringBinding(ctx context.Context, tokenHash string
 	if err != nil {
 		return "", err
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return "", errors.Join(ErrNotFound, err)
+	if n, err := res.RowsAffected(); err != nil {
+		return "", err
+	} else if n != 1 {
+		return "", ErrNotFound
 	}
 	return binding, nil
 }
@@ -1440,7 +1452,10 @@ func (s *sessionStore) ConsumeMFAChallenge(ctx context.Context, tokenHash string
 				return "", "", err
 			}
 			rows, err := res.RowsAffected()
-			if err != nil || rows != 1 {
+			if err != nil {
+				return "", "", err
+			}
+			if rows != 1 {
 				return "", "", ErrNotFound
 			}
 			if err := tx.Commit(); err != nil {

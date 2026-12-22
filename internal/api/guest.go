@@ -129,7 +129,11 @@ func (s *Server) driveCreateGuestLink(w http.ResponseWriter, r *http.Request) {
 // cannot all pass a count that only rises afterwards.
 func (s *Server) guestGate(w http.ResponseWriter, r *http.Request, token, secret string) bool {
 	on, _, err := s.guestPolicy(r.Context())
-	if err != nil || !on {
+	if err != nil {
+		s.writeUnavailable(w, err) // an unreadable policy is not a link that does not exist
+		return false
+	}
+	if !on {
 		http.NotFound(w, r)
 		return false
 	}

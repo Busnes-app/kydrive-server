@@ -276,8 +276,10 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		if res, err := tx.ExecContext(ctx, `UPDATE drive_device_codes SET used=1 WHERE code_hash=? AND used=0`, tokenHash(code)); err != nil {
 			return err
-		} else if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrDenied)
+		} else if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrDenied
 		}
 		nowT := s.nowTime().UTC()
 		if nowT.Unix() >= expires || !proven(challenge) {
@@ -608,8 +610,10 @@ func (s *Store) RevokeDevice(ctx context.Context, user, id string, wipe, queued 
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrDenied)
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrDenied
 		}
 		return event(ctx, tx, user, "device.revoked", fmt.Sprintf("%s wipe=%v queued=%v", id, wipe, queued))
 	})
@@ -647,8 +651,10 @@ func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return errors.Join(err, ErrDenied)
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrDenied
 		}
 		return event(ctx, tx, user, "device.wipe_confirmed", id)
 	})

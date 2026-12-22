@@ -333,12 +333,19 @@ func (s *Server) kypostVerify(r *http.Request, event string, limit int, h func(*
 		log.Printf("kypost %s: account lookup: %v", event, err)
 		return "", hd.EventID, refuse(503, "unavailable")
 	}
-	if !s.inOrg(r, user, who.OrgID, "kypost") {
+	if ok, err := s.inOrg(r, user, who.OrgID, "kypost"); err != nil {
+		log.Printf("kypost %s: org: %v", event, err)
+		return "", hd.EventID, refuse(503, "unavailable")
+	} else if !ok {
 		return "", hd.EventID, refuse(404, "no_user") // as an unknown subject, and audited
 	}
 	p, err = s.kypostFor(r.Context(), user.ID, p)
-	if err != nil {
+	if lostPeer(err) {
 		return "", hd.EventID, refuse(404, "no_cell_peer")
+	}
+	if err != nil {
+		log.Printf("kypost %s: cell: %v", event, err)
+		return "", hd.EventID, refuse(503, "unavailable")
 	}
 	if !s.allowAttempt("kypost:"+event+":"+user.ID, limit, time.Minute) {
 		return user.ID, hd.EventID, refuse(429, "rate_limited")
@@ -487,15 +494,24 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		return
 	}
 	p, err = s.kypostFor(r.Context(), t.Owner, p)
-	if err != nil {
+	if lostPeer(err) {
 		s.ticketRefuse(w, 404, "no_cell_peer")
+		return
+	}
+	if err != nil {
+		log.Printf("ticket upload: cell: %v", err)
+		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
 	if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(origin, p.URL) {
 		s.ticketRefuse(w, 403, "bad_origin")
 		return
 	}
-	if on, err := s.kypostEnabled(r.Context(), t.Owner, p); err != nil || !on {
+	if on, err := s.kypostEnabled(r.Context(), t.Owner, p); err != nil {
+		log.Printf("ticket upload: switch: %v", err)
+		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	} else if !on {
 		s.ticketRefuse(w, http.StatusConflict, "sharing_off")
 		return
 	}
@@ -593,7 +609,11 @@ func (s *Server) handleKyPostSetting(w http.ResponseWriter, r *http.Request) {
 		}
 		s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "kypost.switch", Resource: "user:" + user.ID, Details: "enabled=" + strconv.FormatBool(*in.Enabled)})
 	}
-	p, _ := s.kypostFor(r.Context(), user.ID, s.kypost.peer.Load())
+	p, err := s.kypostFor(r.Context(), user.ID, s.kypost.peer.Load())
+	if err != nil && !lostPeer(err) {
+		s.writeUnavailable(w, err) // never "not paired" because the store failed
+		return
+	}
 	out := map[string]bool{"paired": p != nil, "enabled": false}
 	if p != nil {
 		on, err := s.kypostEnabled(r.Context(), user.ID, p)
@@ -604,6 +624,12 @@ func (s *Server) handleKyPostSetting(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.writeJSON(w, http.StatusOK, out)
+}
+
+// lostPeer is kypostFor finding no peer for the user (none paired, no cell, no route to the
+// org's home region), as opposed to the store failing.
+func lostPeer(err error) bool {
+	return errors.Is(err, drive.ErrNotFound) || errors.Is(err, drive.ErrDenied)
 }
 
 // kypostFor resolves the org's peer cell with no fallback to another region's origin.

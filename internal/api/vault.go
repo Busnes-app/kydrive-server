@@ -188,8 +188,12 @@ func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user strin
 	if org == "" {
 		var err error
 		org, err = s.store.Drive().UserOrg(r.Context(), user)
-		if err != nil || org == "" {
-			s.vaultError(w, errors.Join(vault.ErrDenied, err))
+		if err != nil {
+			s.vaultError(w, err) // a store error, never a refusal: 503
+			return
+		}
+		if org == "" {
+			s.vaultError(w, vault.ErrDenied)
 			return
 		}
 	}

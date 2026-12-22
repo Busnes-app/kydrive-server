@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
 // Public links (docs/PUBLIC-LINKS.md): the owner's browser uploads ciphertext whose key stays
@@ -85,7 +86,10 @@ func (s *Server) publicCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := s.driveUser(r)
-	if dedicated, err := s.store.InstallerAdministrator(r.Context(), user.ID); err != nil || dedicated {
+	if dedicated, err := s.store.InstallerAdministrator(r.Context(), user.ID); err != nil && !errors.Is(err, store.ErrInstallerRecord) {
+		s.writeUnavailable(w, err)
+		return
+	} else if err != nil || dedicated {
 		s.writeError(w, 403, "Use your everyday identity for personal files and editing")
 		return
 	}
