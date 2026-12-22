@@ -162,11 +162,17 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the store refused after retries; `drive.ErrSignInEnded`) answers 403 `sign_in_again` on every
   replica and never presents the token again. KyIdentity's `invalid_grant`
   (`sso.RefreshRevoked`), or a failure that leaves its side unknown (anything
-  `sso.RefreshNotPresented` does not prove unsent: any answer from the token endpoint,
+  `sso.RefreshNotPresented` does not prove unsent: any other answer from the token endpoint,
   429 and 4xx OAuth errors included, a timeout or reset after a connection, an unreadable
   answer), writes `drive.LoginTokensReauth`; only a refresh whose request was never sent
   (discovery, or no connection to the token endpoint) releases the claim, keeps the pair and
-  answers 502. From then on the token route and the relay
+  answers 502. KyIdentity's 401 `invalid_client` (`sso.RefreshClientRefused`: KyDrive's own secret
+  is wrong, and KyIdentity checks that before it looks at the token) also releases the claim and
+  keeps the pair, answers 503 with `Retry-After`, logs one alert without the answer's text, and
+  pauses every refresh on that replica for `seenClientRetry` (30 s, `seenState.clientRefused`):
+  one attempt per sign-in would reach KyIdentity's limit on failed clients, whose 429 is an
+  unknown outcome and ends the sign-in (`TestSeenHeadsRefreshClientRefused`). After
+  `invalid_grant` or an unknown outcome the token route and the relay
   answer 403 `{"code":"sign_in_again"}` without contacting KyIdentity; nothing refreshes that
   sign-in again, and a new sign-in (a new row) works as usual (`TestSeenHeadsRefresh*`, two
   replicas on two store handles; PostgreSQL in CI). The token route also answers

@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A wrong KyIdentity client secret no longer ends vault sign-ins.** When KyIdentity refuses
+  KyDrive's own client at a token refresh (401 `invalid_client`), the sign-in keeps its tokens,
+  the vault workspace check answers 503 with `Retry-After`, and the log names the problem once
+  every 30 seconds at most. Once the secret is right the same sign-ins go on. This needs a
+  KyIdentity that answers `invalid_client`; an older one answers `invalid_grant`, which still
+  asks for a new sign-in.
 - **A bulk restore's fence write is retried on a serialization failure or deadlock**, as
   every other transaction is, instead of failing the restore after its copies were written.
   Its errors now name the PostgreSQL error code.

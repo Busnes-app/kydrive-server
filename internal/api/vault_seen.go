@@ -11,6 +11,8 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
@@ -53,6 +55,9 @@ var (
 	errSeenNoToken  = errors.New("no identity token for this sign-in")
 	// errSeenReauth: KyIdentity ended the sign-in's refresh family; the user signs in again.
 	errSeenReauth = errors.New("identity sign-in ended")
+	// errSeenClientRefused: KyIdentity refuses KyDrive's own client, so nothing can be refreshed
+	// until its secret is right. The sign-in is unharmed.
+	errSeenClientRefused = errors.New("KyIdentity refuses KyDrive's client")
 )
 
 // seenHeadsOrigin is KyIdentity's origin when the web vault and KySignOn are both deployed, else "".
@@ -139,6 +144,11 @@ type seenState struct {
 	// call; the store's refresh lock (drive.Store.RefreshLoginTokens) serializes them across
 	// replicas.
 	refreshes singleflight.Group
+	// clientRefused is when, in Unix nanoseconds, a refresh may be tried again after KyIdentity
+	// refused KyDrive's client. A wrong secret fails for every sign-in alike, and asking for each
+	// would run into KyIdentity's limit on failed clients: its 429 leaves a token's fate unknown,
+	// which ends the sign-in.
+	clientRefused atomic.Int64
 }
 
 // Refresh bounds: seenRefreshWait is how long a request waits for another's refresh of the same
@@ -151,6 +161,10 @@ var (
 	seenRefreshTimeout = 10 * time.Second
 	seenStoreTimeout   = 5 * time.Second
 )
+
+// seenClientRetry is how long this replica refreshes nothing after KyIdentity refused KyDrive's
+// client (seenState.clientRefused). A variable for tests (SetSeenClientRetryForTest).
+var seenClientRetry = 30 * time.Second
 
 // seenTokens returns the tokens of the live sign-in device was linked from; with refresh, it
 // first refreshes an access token near its expiry. A sign-in whose refresh family ended, or whose
@@ -203,12 +217,15 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 			out = t // another request or replica refreshed first: use its pair
 			return false, err
 		}
+		if time.Now().UnixNano() < s.seen.clientRefused.Load() {
+			return false, errSeenClientRefused
+		}
 		return true, nil
 	}
 	err := s.store.Drive().RefreshLoginTokens(ctx, session, seenRefreshWait, check, func(ctx context.Context, sealed string) (string, error) {
 		t, err := s.openSeenTokens(session, sealed)
 		if err != nil {
-			return "", errors.Join(drive.ErrRefreshNotPresented, err)
+			return "", errors.Join(drive.ErrRefreshUnspent, err)
 		}
 		call, cancel := context.WithTimeout(ctx, seenRefreshTimeout)
 		t, err = s.kysignon.Refresh(call, t.Refresh)
@@ -218,7 +235,12 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 			ended = true
 			return drive.LoginTokensReauth, nil
 		case sso.RefreshNotPresented(err):
-			return "", errors.Join(drive.ErrRefreshNotPresented, err)
+			return "", errors.Join(drive.ErrRefreshUnspent, err)
+		case sso.RefreshClientRefused(err):
+			// Not err itself: it quotes the answer.
+			s.seen.clientRefused.Store(time.Now().Add(seenClientRetry).UnixNano())
+			log.Printf("ALERT: KyIdentity refused KyDrive's own client at a token refresh (invalid_client): check the client ID and secret. Sign-ins are kept and no token is refreshed for %v", seenClientRetry)
+			return "", errors.Join(drive.ErrRefreshUnspent, errSeenClientRefused)
 		case err != nil:
 			return "", err // KyIdentity's side is unknown: the store marks the sign-in
 		}
@@ -300,6 +322,10 @@ func (s *Server) seenUnavailable(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrRefreshBusy), errors.Is(err, drive.ErrRefreshUnclaimed):
 		w.Header().Set("Retry-After", "1")
 		s.writeError(w, http.StatusServiceUnavailable, "Sign-in is being renewed; try again")
+		return
+	case errors.Is(err, errSeenClientRefused):
+		w.Header().Set("Retry-After", strconv.Itoa(int(seenClientRetry.Seconds())))
+		s.writeError(w, http.StatusServiceUnavailable, "Identity provider unavailable")
 		return
 	}
 	if errors.Is(err, drive.ErrDenied) || errors.Is(err, errSeenNoToken) {

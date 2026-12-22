@@ -43,6 +43,36 @@ func TestRefreshNotPresented(t *testing.T) {
 	}
 }
 
+// TestRefreshClientRefused: only a 401 with the code invalid_client, read from the token
+// endpoint's JSON, says the provider refused the client and never looked at the token.
+func TestRefreshClientRefused(t *testing.T) {
+	for name, c := range map[string]struct {
+		status     int
+		kind, body string
+		want       bool
+	}{
+		"refused":           {http.StatusUnauthorized, "application/json", `{"error":"invalid_client"}`, true},
+		"another status":    {http.StatusBadRequest, "application/json", `{"error":"invalid_client"}`, false},
+		"another code":      {http.StatusUnauthorized, "application/json", `{"error":"invalid_grant"}`, false},
+		"no code":           {http.StatusUnauthorized, "text/html", `invalid_client`, false},
+		"JSON sent as text": {http.StatusUnauthorized, "text/plain; charset=utf-8", `{"error":"invalid_client"}`, false},
+	} {
+		idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", c.kind)
+			w.WriteHeader(c.status)
+			_, _ = io.WriteString(w, c.body)
+		}))
+		err := refreshAt(t, idp.Client(), idp.URL+"/token")
+		idp.Close()
+		if got := RefreshClientRefused(err); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+	if RefreshClientRefused(nil) || RefreshClientRefused(errors.New("invalid_client")) {
+		t.Error("no answer counted as a refusal")
+	}
+}
+
 // refreshAt presents refresh token "r" once to tokenURL through client, as oauthFlow.refresh does.
 func refreshAt(t *testing.T, client *http.Client, tokenURL string) error {
 	t.Helper()

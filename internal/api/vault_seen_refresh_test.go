@@ -1,18 +1,21 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -548,6 +551,9 @@ func TestSeenHeadsRefreshRefusalIsUnknown(t *testing.T) {
 	}{
 		"rate limited":    {http.StatusTooManyRequests, `{"error":"slow_down"}`},
 		"invalid_request": {http.StatusBadRequest, `{"error":"invalid_request"}`},
+		// Not KyIdentity's refusal of the client: only a 401 with the code invalid_client is.
+		"401 without a code":  {http.StatusUnauthorized, `<html>Unauthorized</html>`},
+		"invalid_client, 400": {http.StatusBadRequest, `{"error":"invalid_client"}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newSeenRelay(t, staleLogin)
@@ -567,6 +573,77 @@ func TestSeenHeadsRefreshRefusalIsUnknown(t *testing.T) {
 				t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
 			}
 		})
+	}
+}
+
+// TestSeenHeadsRefreshClientRefused: KyIdentity refuses KyDrive's own client (a wrong secret)
+// before it looks at the refresh token. The sign-in keeps its pair, the requests get 503, and
+// KyIdentity is not asked again for a while: its limit on failed clients would answer 429, which
+// says nothing about the token. Once the secret is right the same sign-in refreshes.
+func TestSeenHeadsRefreshClientRefused(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	var refused atomic.Int32
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		if refused.Add(1) > 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"invalid_client","error_description":"refresh-1"}`)
+	}
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	for i := range 3 {
+		w := serve(x.srv, x.tokenRequest())
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "30" || strings.Contains(w.Body.String(), "sign_in_again") {
+			t.Fatalf("request %d with a refused client: %d %s", i, w.Code, w.Body)
+		}
+	}
+	if n := refused.Load(); n != 1 {
+		t.Fatalf("KyIdentity was asked %d times, want 1", n)
+	}
+	if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
+		t.Fatalf("row after a refused client: %+v, before %+v", got, before)
+	}
+	log.SetOutput(prev)
+	if out := logs.String(); strings.Count(out, "invalid_client") != 1 || strings.Contains(out, "refresh-1") || strings.Contains(out, "access-1") || strings.Contains(out, x.cfg.SSO.KySignOnSecret) {
+		t.Fatalf("log: %s", out)
+	}
+
+	x.f.refresh = p.serve // the secret is right again
+	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
+	if got := x.tokens([]*api.Server{x.replica()}, 1); got[0] != want { // a restart, or another replica
+		t.Fatalf("with the right secret: %s", got[0])
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+	}
+}
+
+// TestSeenHeadsRefreshClientRefusedEnds: the pause after a refused client ends without a restart.
+func TestSeenHeadsRefreshClientRefusedEnds(t *testing.T) {
+	api.SetSeenClientRetryForTest(t, 50*time.Millisecond)
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
+	}
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("with a refused client: %d %s", w.Code, w.Body)
+	}
+	x.f.refresh = p.serve
+	time.Sleep(60 * time.Millisecond)
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tokenHash("access-2")) {
+		t.Fatalf("after the pause: %d %s", w.Code, w.Body)
 	}
 }
 

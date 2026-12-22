@@ -213,13 +213,22 @@ func RefreshRevoked(err error) bool {
 	return errors.As(err, &re) && re.ErrorCode == "invalid_grant"
 }
 
+// RefreshClientRefused reports whether err is the provider's 401 invalid_client answer to a
+// refresh (RFC 6749 §5.2): it refused KyDrive's own credentials. KyIdentity checks the client
+// before it looks at the refresh token, so the token is unspent and works once the client secret
+// is right again. Both the status and the code are required: neither alone says that.
+func RefreshClientRefused(err error) bool {
+	var re *oauth2.RetrieveError
+	return errors.As(err, &re) && re.ErrorCode == "invalid_client" && re.Response != nil && re.Response.StatusCode == http.StatusUnauthorized
+}
+
 // errRefreshNotSent: the refresh failed before any byte of its token request was sent.
 var errRefreshNotSent = errors.New("refresh token request not sent")
 
 // RefreshNotPresented reports whether a refresh's err proves the provider never received the
 // refresh token, so presenting it again is safe: discovery failed, or no connection to the token
-// endpoint was established (see presentRefresh). An answer from the token endpoint proves
-// nothing: a proxy or the provider may have spent the token and then answered 429, a 4xx OAuth
+// endpoint was established (see presentRefresh). An answer from the token endpoint does not prove
+// that (RefreshClientRefused is the one that proves the token unspent): a proxy or the provider may have spent the token and then answered 429, a 4xx OAuth
 // error or a 5xx, so every failure after the request may have been sent leaves the outcome
 // unknown, and the caller must not present the token again.
 func RefreshNotPresented(err error) bool {
