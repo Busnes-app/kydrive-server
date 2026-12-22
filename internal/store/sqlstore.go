@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
@@ -32,6 +33,9 @@ type SQLStore struct {
 	groups                *groupStore
 	audit                 *auditStore
 	settings              *settingsStore
+	locks                 *sql.DB // WithReplicaLock's sessions; multi-tenant PostgreSQL only
+	lockMu                sync.Mutex
+	lockBusy              map[string]bool // replica lock names this process holds or is trying
 }
 
 // newSQLStore creates and initializes a SQLStore, running migrations automatically.
@@ -74,7 +78,16 @@ func (s *SQLStore) Settings() SettingsStore { return s.settings }
 
 func (s *SQLStore) Driver() string                 { return s.driver }
 func (s *SQLStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
-func (s *SQLStore) Close() error                   { return s.db.Close() }
+func (s *SQLStore) Close() error {
+	if s.locks != nil {
+		return errors.Join(s.locks.Close(), s.db.Close())
+	}
+	return s.db.Close()
+}
+
+// Checkouts is how many times the request pool has been asked for a connection: each
+// transaction and each statement outside one (qmark.Checkouts). PostgreSQL only; 0 on SQLite.
+func (s *SQLStore) Checkouts() int64 { return qmark.Checkouts(s.db) }
 
 // SetClock replaces the store's and drive store's clock (nil restores time.Now). For tests.
 func (s *SQLStore) SetClock(now func() time.Time) {
@@ -378,17 +391,30 @@ INSERT INTO users (
 	return nil
 }
 
-func (u *userStore) scanUser(row interface{ Scan(...any) error }) (*User, error) {
-	var user User
-	var lastLogin sql.NullTime
+// userColumns are the users columns userFields scans, in its order, for table alias a.
+func userColumns(a string) string {
+	return a + `.id, ` + a + `.username, ` + a + `.email, ` + a + `.display_name, ` + a + `.password_hash, ` +
+		a + `.role, ` + a + `.status, ` + a + `.sso_provider, ` + a + `.sso_subject, ` +
+		a + `.totp_secret_enc, ` + a + `.totp_enabled, ` + a + `.recovery_codes_hash, ` +
+		a + `.must_change_password, ` + a + `.totp_last_counter, ` +
+		a + `.created_at, ` + a + `.updated_at, ` + a + `.last_login_at`
+}
 
-	err := row.Scan(
+func userFields(user *User, lastLogin *sql.NullTime) []any {
+	return []any{
 		&user.ID, &user.Username, &user.Email, &user.DisplayName, &user.PasswordHash,
 		&user.Role, &user.Status, &user.SSOProvider, &user.SSOSubject,
 		&user.TOTPSecretEnc, &user.TOTPEnabled, &user.RecoveryCodesHash,
 		&user.MustChangePassword, &user.TOTPLastCounter,
-		&user.CreatedAt, &user.UpdatedAt, &lastLogin,
-	)
+		&user.CreatedAt, &user.UpdatedAt, lastLogin,
+	}
+}
+
+func (u *userStore) scanUser(row interface{ Scan(...any) error }) (*User, error) {
+	var user User
+	var lastLogin sql.NullTime
+
+	err := row.Scan(userFields(&user, &lastLogin)...)
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -1126,32 +1152,92 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 	return err
 }
 
-func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
-	q := s.store.rebind(`
-SELECT token_hash, user_id, user_agent, ip_address, created_at, expires_at, sso_sid, step_up_at, step_up_action, bound_step_up_at, export_only, hard_expires_at, last_active_at
-FROM sessions WHERE token_hash = ? AND NOT ` + drive.SessionFencedSQL)
-	var sess Session
+// sessionColumns are the sessions columns sessionScan reads, in its order.
+const sessionColumns = `sessions.token_hash, sessions.user_id, sessions.user_agent, sessions.ip_address, sessions.created_at, sessions.expires_at, sessions.sso_sid, sessions.step_up_at, sessions.step_up_action, sessions.bound_step_up_at, sessions.export_only, sessions.hard_expires_at, sessions.last_active_at`
+
+// sessionScan is the scan destinations of sessionColumns; done fills the nullable times in.
+func sessionScan(sess *Session) (fields []any, done func()) {
 	var stepUp, bound, hardExp, lastActive sql.NullTime
-	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(
+	return []any{
 		&sess.TokenHash, &sess.UserID, &sess.UserAgent, &sess.IPAddress,
 		&sess.CreatedAt, &sess.ExpiresAt, &sess.SSOSID, &stepUp, &sess.StepUpAction, &bound, &sess.ExportOnly,
 		&hardExp, &lastActive,
-	)
-	sess.StepUpAt, sess.BoundStepUpAt = stepUp.Time, bound.Time
-	sess.HardExpiresAt = hardExp.Time
-	sess.LastActiveAt = lastActive.Time
+	}, func() {
+		sess.StepUpAt, sess.BoundStepUpAt = stepUp.Time, bound.Time
+		sess.HardExpiresAt = hardExp.Time
+		sess.LastActiveAt = lastActive.Time
+	}
+}
+
+// expired deletes a session past its expiry or hard deadline and returns ErrSessionExpired.
+func (s *sessionStore) expired(ctx context.Context, sess *Session) error {
+	now := s.store.now().UTC()
+	if !now.Before(sess.ExpiresAt) || (!sess.HardExpiresAt.IsZero() && !now.Before(sess.HardExpiresAt)) {
+		// The hourly sweep removes a row this delete misses.
+		return errors.Join(ErrSessionExpired, s.DeleteSession(ctx, sess.TokenHash))
+	}
+	return nil
+}
+
+func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Session, error) {
+	q := s.store.rebind(`SELECT ` + sessionColumns + ` FROM sessions WHERE token_hash = ? AND NOT ` + drive.SessionFencedSQL)
+	var sess Session
+	fields, done := sessionScan(&sess)
+	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
+	done()
 	if err != nil {
 		if errorsIs(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	now := s.store.now().UTC()
-	if !now.Before(sess.ExpiresAt) || (!sess.HardExpiresAt.IsZero() && !now.Before(sess.HardExpiresAt)) {
-		// The hourly sweep removes a row this delete misses.
-		return nil, errors.Join(ErrSessionExpired, s.DeleteSession(ctx, tokenHash))
+	if err := s.expired(ctx, &sess); err != nil {
+		return nil, err
 	}
 	return &sess, nil
+}
+
+// Authenticate reads a live session, its account, whether the account may use it (an
+// active principal, or for an export-only session drive's export principal) and whether it is
+// a dedicated installer administrator, in one statement: one pool connection, and one
+// snapshot, so a password change or revocation that committed before it is seen whole (it
+// clears the flag and deletes the sessions together).
+func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Authenticated, error) {
+	active, export := `au.status='active'`, `0=1`
+	if s.store.drive != nil {
+		active, export = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id")
+	}
+	// Not rebound: drive's SQL is written for qmark, which numbers the placeholder itself.
+	q := `SELECT ` + sessionColumns + `, ` + userColumns("au") +
+		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` +
+		s.store.installerAdminSQL("sessions.user_id") + `, ` + installerUnreadableSQL +
+		` FROM sessions JOIN users au ON au.id = sessions.user_id WHERE sessions.token_hash = ? AND NOT ` + drive.SessionFencedSQL
+	var sess Session
+	var user User
+	var lastLogin sql.NullTime
+	var ok, installer bool
+	var unreadable int
+	fields, done := sessionScan(&sess)
+	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &installer, &unreadable)
+	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
+	done()
+	if err != nil {
+		if errorsIs(err, sql.ErrNoRows) {
+			return Authenticated{}, ErrNotFound
+		}
+		return Authenticated{}, err
+	}
+	if lastLogin.Valid {
+		user.LastLoginAt = &lastLogin.Time
+	}
+	if err := s.expired(ctx, &sess); err != nil {
+		return Authenticated{}, err
+	}
+	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Installer: installer}
+	if unreadable != 0 {
+		a.InstallerErr = ErrInstallerRecord
+	}
+	return a, nil
 }
 
 func (s *sessionStore) TouchSession(ctx context.Context, tokenHash string, activeAt, expiresAt, hardExpiresAt time.Time) error {

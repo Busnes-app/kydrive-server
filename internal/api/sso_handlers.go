@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -83,7 +84,7 @@ func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStar
 		// A step-up re-proves the signed-in directory account; the callback returns to the page.
 		user, _, err := s.sessions.AuthenticateRequest(r)
 		if err != nil {
-			s.writeError(w, http.StatusUnauthorized, "Authentication required")
+			s.writeAuthFailure(w, err)
 			return
 		}
 		if stepUpMethod(user) != "sso" {
@@ -372,6 +373,10 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		return
 	}
 	user, sess, err := s.sessions.AuthenticateRequest(r)
+	if err != nil && !auth.SignedOut(err) && !auth.Restricted(err) {
+		s.writeUnavailable(w, err)
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
 		return
@@ -392,8 +397,11 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		s.writeError(w, http.StatusForbidden, "KyIdentity did not confirm a second factor, so this was not confirmed")
 		return
 	}
-	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, claims.AuthTime, action); err != nil {
+	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, claims.AuthTime, action); errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
+		return
+	} else if err != nil {
+		s.writeUnavailable(w, err)
 		return
 	}
 	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=sso action=" + action})

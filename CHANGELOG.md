@@ -18,6 +18,29 @@ Interface and behaviour changes, newest first.
   5 seconds a pass in all, and otherwise reported on the next pass. Object
   sweeps read every organization's storage prefix 500 at a time instead of two queries per
   organization, and a single organization's prefix takes one query instead of two.
+- **A database outage no longer signs anyone out.** When the store cannot check a session,
+  device token or service token, KyDrive answers 503 `{"code":"unavailable"}` with
+  `Retry-After: 5` instead of 401 or `authenticated: false`; only a missing, expired or revoked
+  credential gets 401. The web app keeps its session and cached keyring key on a 503 and
+  offers a retry. A sign-out the server could not record answers 503 and keeps the session
+  cookies, so retrying really signs out; the page says the sign-out is not done.
+  `/api/auth/me` also answers 503 when the account's preferences or organization cannot be
+  read, rather than a signed-in answer without the keyring scope, and redeeming a device code
+  answers 503 with no token when the store fails, rather than 400.
+- **A signed-in drive listing takes two database connections, not seven or eight.** Session
+  authentication reads the session, the account and whether it may sign in in one statement,
+  with nothing cached, so revocation, disabled accounts and org changes still refuse the next
+  request. The installer-administrator check is read in the same statement. Workspace, file and
+  folder listings authorize and read in one read transaction. Measured on PostgreSQL:
+  `GET /api/drive/workspaces` 7 → 2, a workspace's files or folders 8 → 2.
+- **Replica locks no longer use request connections.** In multi-tenant PostgreSQL the
+  `scheduled-worker` and `backup-run` sessions come from a pool of their own: two of
+  `KY_DB_MAX_OPEN_CONNS`, the rest serving requests, so a replica still opens at most
+  `KY_DB_MAX_OPEN_CONNS`. Multi-tenant mode now refuses to start with
+  `KY_DB_MAX_OPEN_CONNS` below 4.
+- **A stalled PostgreSQL connection attempt no longer stalls a replica.** Every attempt gives up
+  after 5 seconds unless the DSN sets `connect_timeout`. Before, an attempt a database router
+  accepted and never answered held the pool's waiting slots until TCP gave up, minutes later.
 
 - **Limiter keys are stored as rotating hashes.** Every per-address rate-limit key (and the
   per-account sign-in window's client part) is now an `iphash` bucket token: a keyed hash of

@@ -484,3 +484,14 @@ func OrgUsages(ctx context.Context, s *Store, orgs ...string) (map[string]int64,
 	}
 	return out, rows.Err()
 }
+
+// FilesPausing is Files with between run after the authorization, inside its transaction.
+func FilesPausing(ctx context.Context, s *Store, user, workspace string, between func()) ([]File, error) {
+	var out []File
+	err := s.authorizedRead(ctx, user, workspace, 1, func(tx *sql.Tx) (err error) {
+		between()
+		out, err = s.queryFiles(ctx, tx, `f.workspace=? AND f.trashed=?`, workspace, false)
+		return err
+	})
+	return out, err
+}

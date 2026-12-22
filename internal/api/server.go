@@ -730,8 +730,11 @@ func (s *Server) routes() {
 	if s.multi() {
 		s.mux.HandleFunc("GET /whiteboard.html", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
-			if _, _, err := s.sessions.AuthenticateRequest(r); err != nil {
+			if _, _, err := s.sessions.AuthenticateRequest(r); auth.SignedOut(err) || auth.Restricted(err) {
 				http.Redirect(w, r, signInPage(r.URL.RequestURI(), false), http.StatusFound)
+				return
+			} else if err != nil {
+				s.writeUnavailable(w, err)
 				return
 			}
 			frontend.ServeHTTP(w, r)
@@ -745,13 +748,7 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, sess, err := s.sessions.AuthenticateRequest(r)
 		if err != nil {
-			if errors.Is(err, auth.ErrExportOnly) {
-				s.writeError(w, http.StatusForbidden, "Only personal data export is available")
-			} else if errors.Is(err, auth.ErrPasswordChangeRequired) {
-				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
-			} else {
-				s.writeError(w, http.StatusUnauthorized, "Authentication required")
-			}
+			s.writeAuthFailure(w, err)
 			return
 		}
 		if ok, err := store.Administrator(r.Context(), s.store, user); err != nil {
@@ -837,12 +834,19 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 					s.writeJSON(w, 401, map[string]string{"error": "Service token expired; renew it in Workspace settings", "code": "service_token_expired"})
 					return
 				}
+				if !errors.Is(err, drive.ErrDenied) {
+					s.writeUnavailable(w, err)
+					return
+				}
 				s.writeError(w, 401, "Invalid service credential")
 				return
 			}
 			user, err := s.store.Users().GetUserByID(r.Context(), id)
-			if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
 				s.writeError(w, 401, "Service account unavailable")
+				return
+			} else if err != nil {
+				s.writeUnavailable(w, err)
 				return
 			}
 			ctx := drive.WithServiceAccess(r.Context(), access)
@@ -852,18 +856,14 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 			h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 			return
 		}
-		user, sess, err := s.sessions.AuthenticateRequest(r)
+		a, err := s.sessions.Authenticate(r)
 		if err != nil {
-			if errors.Is(err, auth.ErrExportOnly) {
-				s.writeError(w, http.StatusForbidden, "Only personal data export is available")
-			} else if errors.Is(err, auth.ErrPasswordChangeRequired) {
-				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
-			} else {
-				s.writeError(w, http.StatusUnauthorized, "Authentication required")
-			}
+			s.writeAuthFailure(w, err)
 			return
 		}
-		if !s.allowInstallerActor(w, r, user) {
+		user, sess := a.User, a.Session
+		// The installer answer came with the session, in the same statement.
+		if !s.allowDedicated(w, r, a.Installer, a.InstallerErr) {
 			return
 		}
 		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, HardExpiresAt: sess.HardExpiresAt})
@@ -1064,4 +1064,29 @@ func (s *Server) audit(ctx context.Context, rec *store.AuditRecord) {
 
 func (s *Server) writeError(w http.ResponseWriter, status int, message string) {
 	s.writeJSON(w, status, map[string]string{"error": message})
+}
+
+// writeAuthFailure answers a request whose session check failed: 403 for a valid session this
+// route refuses, 401 only when there is no valid session (auth.SignedOut), and 503 when the
+// store could not answer, so an outage never signs anyone out.
+func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, auth.ErrExportOnly):
+		s.writeError(w, http.StatusForbidden, "Only personal data export is available")
+	case errors.Is(err, auth.ErrPasswordChangeRequired):
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Change your password before continuing", "code": "password_change_required"})
+	case auth.SignedOut(err):
+		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+	default:
+		s.writeUnavailable(w, err)
+	}
+}
+
+// writeUnavailable answers a request the store could not serve while checking who sent it:
+// 503, never 401, so a browser keeps its session and a client its credentials and keys. The
+// cause is logged, never sent.
+func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
+	log.Printf("[API] store unavailable: %v", err)
+	w.Header().Set("Retry-After", "5")
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "KyDrive is temporarily unavailable; try again", "code": "unavailable"})
 }

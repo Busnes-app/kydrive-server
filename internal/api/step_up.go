@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -155,8 +156,11 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.rightGuess(r, user.Username)
-	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, s.now(), in.Action); err != nil {
+	if err := s.store.Sessions().StepUp(r.Context(), sess.TokenHash, s.now(), in.Action); errors.Is(err, store.ErrNotFound) {
 		s.writeError(w, http.StatusUnauthorized, "Authentication required")
+		return
+	} else if err != nil {
+		s.writeUnavailable(w, err)
 		return
 	}
 	s.audit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "auth.step_up", Resource: "session", Details: "method=password action=" + in.Action})
