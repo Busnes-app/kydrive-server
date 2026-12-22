@@ -38,6 +38,15 @@ type Store struct {
 	admission  Admission
 	meter      VaultMeter
 	now        func() time.Time
+	// afterRedeem runs once a device redemption has committed, before the approving sign-in is
+	// checked again (SetAfterRedeemHook). For tests.
+	afterRedeem func()
+}
+
+// SetAfterRedeemHook installs a callback invoked once a device redemption has committed and
+// before its approving sign-in is checked again. For tests.
+func (s *Store) SetAfterRedeemHook(fn func()) {
+	s.afterRedeem = fn
 }
 
 // SetClock replaces the store's clock (nil restores time.Now). For tests.

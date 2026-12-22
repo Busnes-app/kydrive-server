@@ -2,10 +2,16 @@ package api_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +20,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // A store that cannot answer never reads as signed out: every way in answers 503 and never runs
@@ -203,5 +210,137 @@ func TestSignOutWithABearerTokenEndsBothOrNeither(t *testing.T) {
 	// A linked computer is not a session: web sign-out leaves it, as before.
 	if got := serve(srv, native.request(http.MethodGet, "/api/drive/device", nil)).Code; got != http.StatusOK {
 		t.Fatalf("native device after web sign-out: %d", got)
+	}
+}
+
+// prefsUsers fails the preference read, or runs after once it has answered.
+type prefsUsers struct {
+	store.UserStore
+	fail  bool
+	after func()
+}
+
+func (u *prefsUsers) OpenInNewTab(ctx context.Context, id string) (bool, error) {
+	if u.fail {
+		return false, errors.New("store unavailable")
+	}
+	v, err := u.UserStore.OpenInNewTab(ctx, id)
+	if u.after != nil {
+		u.after()
+	}
+	return v, err
+}
+
+type prefsStore struct {
+	store.Store
+	users *prefsUsers
+}
+
+func (s *prefsStore) Users() store.UserStore { return s.users }
+
+// /api/auth/me never answers a signed-in session without its keyring scope because the store
+// failed part way: a preference or org read that fails after the session read gives 503, so
+// the page keeps its scope instead of asking for the passphrase.
+func TestMeDuringAnOutageKeepsTheKeyringScope(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	if _, err := m.db.Exec(`UPDATE users SET sso_subject='sub-a1' WHERE id='a1'`); err != nil {
+		t.Fatal(err)
+	}
+	users := &prefsUsers{UserStore: m.st.Users()}
+	srv := api.NewServer(m.cfg, &prefsStore{Store: m.st, users: users})
+	t.Cleanup(srv.Close)
+	me := func() *httptest.ResponseRecorder {
+		return send(t, srv, "GET", "/api/auth/me", "", m.session["a1"], "")
+	}
+	unavailable := func(what string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code != http.StatusServiceUnavailable || got.Header().Get("Retry-After") == "" || strings.Contains(got.Body.String(), "authenticated") {
+			t.Fatalf("%s: %d %s, Retry-After %q", what, got.Code, got.Body.String(), got.Header().Get("Retry-After"))
+		}
+	}
+	if out := me(); out.Code != 200 || !strings.Contains(out.Body.String(), `"keyring_scope":[`) || !strings.Contains(out.Body.String(), `"org-a"`) {
+		t.Fatalf("me: %d %s", out.Code, out.Body.String())
+	}
+
+	users.fail = true
+	unavailable("preferences", me())
+
+	// The org read comes after the preferences: the store goes away between them.
+	users.fail, users.after = false, func() { _ = m.st.Close() }
+	unavailable("org", me())
+}
+
+// phoneCode asks for a phone code as cookie.
+func phoneCode(t *testing.T, srv *api.Server, cookie *http.Cookie) string {
+	t.Helper()
+	out := send(t, srv, "POST", "/api/devices/phone-code", `{}`, cookie, "")
+	var qr struct{ Link string }
+	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &qr) != nil {
+		t.Fatalf("phone code %d %s", out.Code, out.Body.String())
+	}
+	u, _ := url.Parse(qr.Link)
+	return u.Query().Get("code")
+}
+
+// redeemPhone redeems a phone code with a fresh P-256 key.
+func redeemPhone(srv *api.Server, code string) *httptest.ResponseRecorder {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	form := url.Values{"grant": {"qr"}, "code": {code}, "name": {"Pixel 9"}, "platform": {"android"}, "publicKey": {base64.StdEncoding.EncodeToString(der)}}
+	r := httptest.NewRequest("POST", "/api/devices/token", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return serve(srv, r)
+}
+
+// A store error while a device redeems its code is an outage, never a refusal: 503 and no
+// token. Before the device is committed the code stays usable; after it, the new device is
+// taken back and the spent code is refused from then on.
+func TestRedeemingDuringAnOutageGivesNoToken(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	cookie := loginAs(t, srv, st, "outredeem", "user")
+	devices := func() int {
+		t.Helper()
+		db := testdb.Open(t, cfg.Database)
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM drive_devices WHERE user_id='usr_outredeem'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	unavailable := func(what string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code != http.StatusServiceUnavailable || got.Header().Get("Retry-After") == "" || strings.Contains(got.Body.String(), "token") {
+			t.Fatalf("%s: %d %s", what, got.Code, got.Body.String())
+		}
+	}
+
+	// The device row cannot be written: nothing commits, so the same code works afterwards.
+	code := phoneCode(t, srv, cookie)
+	rawDB(t, cfg, `ALTER TABLE drive_devices RENAME TO drive_devices_out`)
+	out := redeemPhone(srv, code)
+	rawDB(t, cfg, `ALTER TABLE drive_devices_out RENAME TO drive_devices`)
+	unavailable("insert fails", out)
+	if out = redeemPhone(srv, code); out.Code != 200 || !strings.Contains(out.Body.String(), `"token"`) {
+		t.Fatalf("retry: %d %s", out.Code, out.Body.String())
+	}
+	if n := devices(); n != 1 {
+		t.Fatalf("%d devices after the retry, want 1", n)
+	}
+
+	// The approving sign-in cannot be checked again once the device committed.
+	code = phoneCode(t, srv, cookie)
+	st.Drive().SetAfterRedeemHook(func() { rawDB(t, cfg, `ALTER TABLE session_logouts RENAME TO session_logouts_out`) })
+	out = redeemPhone(srv, code)
+	st.Drive().SetAfterRedeemHook(nil)
+	rawDB(t, cfg, `ALTER TABLE session_logouts_out RENAME TO session_logouts`)
+	unavailable("second approver check fails", out)
+	if n := devices(); n != 1 {
+		t.Fatalf("%d devices after the failed check, want the new one taken back", n)
+	}
+	if out = redeemPhone(srv, code); out.Code != 400 {
+		t.Fatalf("spent code: %d %s", out.Code, out.Body.String())
 	}
 }

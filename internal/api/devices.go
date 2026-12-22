@@ -114,8 +114,13 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 400, "Invalid or expired code")
 		return
 	}
-	if err != nil {
+	if errors.Is(err, drive.ErrInvalid) {
 		s.driveError(w, err)
+		return
+	}
+	if err != nil {
+		// A store error is not a refusal: the device is told to try again, never that it is unlinked.
+		s.writeUnavailable(w, err)
 		return
 	}
 	user, err := s.store.Users().GetUserByID(r.Context(), id)

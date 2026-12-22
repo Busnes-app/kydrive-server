@@ -331,9 +331,10 @@ describe('hosted EncryptedDrive', () => {
     await waitFor(() => expect(mem.kek).toBeUndefined());
   });
 
-  it('keeps the cached key and the session when the server cannot check it', async () => {
+  it('keeps the cached key, the keyring scope and the session when the server cannot check it, and offers a retry', async () => {
     mem.kek = await hostedKek();
     const kept = mem.kek;
+    keyring.setKeyringScope(SCOPE);
     const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/auth/me'
       ? Response.json({ error: 'unavailable', code: 'unavailable' }, { status: 503 })
       : Response.json({ sso_required: true, sso_enabled: true, keyring_issuer: ISSUER }));
@@ -341,7 +342,9 @@ describe('hosted EncryptedDrive', () => {
     const { App } = await import('../App');
     render(<App />);
     expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
     expect(mem.kek).toBe(kept);
+    expect(keyring.keyringScope()).toEqual(SCOPE);
     expect(fetcher.mock.calls.map(([u]) => String(u))).not.toContain('/api/auth/logout');
   });
 

@@ -236,6 +236,7 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 			if errors.Is(err, store.ErrNotFound) {
 				return store.Authenticated{}, store.ErrNotFound
 			}
+			// The session was already checked above; the touch only extends its life, so the request goes on.
 			log.Printf("session touch failed: %v", err)
 		} else {
 			sess.LastActiveAt = now

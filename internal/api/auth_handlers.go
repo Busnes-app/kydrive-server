@@ -161,7 +161,8 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
-		// The session is still valid and its cookies stay: the page says sign-out is not done.
+		// Sign-out did not finish, so the cookies stay and the page says so. The session may be
+		// gone already while its grants were not yet revoked; a retry ends whatever is left.
 		s.writeUnavailable(w, err)
 		return
 	}
@@ -182,7 +183,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	s.sessions.RefreshCSRF(w, r, sess)
 	newTab, err := s.store.Users().OpenInNewTab(r.Context(), user.ID)
 	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Failed to load preferences")
+		s.writeUnavailable(w, err)
 		return
 	}
 
@@ -197,7 +198,14 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	// The browser caches the keyring key for exactly this [issuer, org_id, user_id, client_id].
 	if s.multi() && !sess.ExportOnly && user.SSOSubject != "" {
-		if org, err := s.store.Drive().UserOrg(r.Context(), user.ID); err == nil && org != "" {
+		// UserOrg answers "" for a user without an org, so an error is the store failing: a
+		// session without its keyring scope would send the page to the passphrase flow.
+		org, err := s.store.Drive().UserOrg(r.Context(), user.ID)
+		if err != nil {
+			s.writeUnavailable(w, err)
+			return
+		}
+		if org != "" {
 			out["keyring_scope"] = []string{strings.TrimRight(s.config.SSO.KySignOnIssuer, "/"), org, user.SSOSubject, s.config.SSO.KySignOnClientID}
 		}
 	}

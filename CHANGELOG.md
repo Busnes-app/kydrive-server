@@ -10,6 +10,9 @@ Interface and behaviour changes, newest first.
   credential gets 401. The web app keeps its session and cached keyring key on a 503 and
   offers a retry. A sign-out the server could not record answers 503 and keeps the session
   cookies, so retrying really signs out; the page says the sign-out is not done.
+  `/api/auth/me` also answers 503 when the account's preferences or organization cannot be
+  read, rather than a signed-in answer without the keyring scope, and redeeming a device code
+  answers 503 with no token when the store fails, rather than 400.
 - **A signed-in drive listing takes two database connections, not seven or eight.** Session
   authentication reads the session, the account and whether it may sign in in one statement,
   with nothing cached, so revocation, disabled accounts and org changes still refuse the next
