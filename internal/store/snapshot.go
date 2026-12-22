@@ -146,9 +146,8 @@ func copyIntoSQLite(ctx context.Context, src querier, dst *sql.DB, migrationTabl
 		if err != nil {
 			return err
 		}
-		m, got, err := digest(ctx, tx, table, columns)
-		if err != nil || n != m || sent.Cmp(got) != 0 {
-			return errors.Join(fmt.Errorf("%s did not arrive intact", table), err)
+		if err := verifyCopy(ctx, tx, table, columns, n, sent); err != nil {
+			return err
 		}
 	}
 	for _, t := range triggers {

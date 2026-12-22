@@ -2,8 +2,30 @@ package store
 
 import (
 	"context"
+	"math/big"
 	"time"
 )
+
+const CopyAttempts = copyAttempts
+
+// SameRows reports whether table holds the same rows in lite and in PostgreSQL.
+func SameRows(ctx context.Context, lite, pg querier, table string) (bool, error) {
+	columns, err := targetColumns(ctx, pg, table)
+	if err != nil {
+		return false, err
+	}
+	n, a, err := digest(ctx, lite, table, columns)
+	if err != nil {
+		return false, err
+	}
+	m, b, err := digest(ctx, pg, table, columns)
+	return n == m && a.Cmp(b) == 0, err
+}
+
+// VerifyCopy checks a table with one text column id, of which one row went in, through q.
+func VerifyCopy(ctx context.Context, q querier, table string) error {
+	return verifyCopy(ctx, q, table, []column{{"id", "text"}}, 1, new(big.Int))
+}
 
 var (
 	MigrationTables = migrationTables
@@ -12,6 +34,7 @@ var (
 	OpenedTables    = openedTables
 	CopiedTables    = copiedTables
 	SnapshotHook    = &snapshotHook
+	CopyRunHook     = &copyRunHook
 )
 
 // RequestPoolInUse is how many request-pool connections st has checked out.
