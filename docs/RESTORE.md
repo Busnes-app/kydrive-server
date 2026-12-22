@@ -119,7 +119,9 @@ settings: `KY_DB_DRIVER=sqlite`, `KY_DATA_DIR=/private/opened/data`, with the sa
 `KY_RESTORE_LEDGER_DSN`. For a bulk-restored directory it renews the fence, refuses if the
 erasure ledger changed since bulk-restore finished, and after the import marks the live
 database superseded: it never records or carries out an erasure again, serves no org at all
-and refuses to start. It creates the
+and refuses to start. A live database whose fence is malformed also refuses to start, and
+its error says how to tell a superseded database from one that is not; a running one serves no
+org while its fence is malformed. A fence the database could not read asks to try again. It creates the
 multi-tenant schema the snapshot records, copies and verifies every row, and keeps change
 sequence numbers. Single-tenant PostgreSQL still has no KyDrive backup, and multi-mode
 startup stays refused. There is no per-org restore: a restore rewinds every org in the cell.
