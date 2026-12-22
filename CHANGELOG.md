@@ -4,6 +4,19 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An organization purge also deletes its vault usage rows.** The per-organization and
+  per-member vault charges (`drive_vault_usage`) are now removed in the purge's final
+  transaction. Every purge pass also deletes, in batches, any left by an earlier release or by
+  an older replica during a rolling deploy, and completion leases and waiters an hour past
+  their expiry. Usage still survives vault deletion. A test now fails when a table holding organization rows is
+  neither purged, nor deleted with a purged row by `ON DELETE CASCADE`, nor listed as kept on
+  purpose.
+- **A malformed restore fence stops a multi-tenant cell.** The fence must be exactly
+  `<holder> <expires> held|imported`, compared byte for byte whatever the collation of the
+  settings column. A multi-tenant server refuses to start on one that is
+  not, with the setting's name and what to do, and a running one stops serving every
+  organization when such a value appears. A fence that cannot be read for a database error
+  asks to try again and check the database. Single-tenant startup is unchanged.
 - **A database outage no longer signs anyone out.** When the store cannot check a session,
   device token or service token, KyDrive answers 503 `{"code":"unavailable"}` with
   `Retry-After: 5` instead of 401 or `authenticated: false`; only a missing, expired or revoked
