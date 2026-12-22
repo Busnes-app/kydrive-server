@@ -77,8 +77,10 @@ No session or cookie is read; no CORS grant. 60 requests a minute per client add
 An unknown, malformed, expired, revoked, exhausted or over-bandwidth link, or one whose owner
 is inactive, answers the same 404 `{"error":"Not found"}`. While the cell cannot vouch for the
 link's org (its directory reading is stale, a restore replay is pending or the restore fence
-does not serve), the link answers 503 `{"code":"unavailable"}` with `Retry-After` and nothing
-is downloaded or counted; it is not revoked and works again once the reading is current. Every response under
+does not serve), a link that would otherwise download answers 503 `{"code":"unavailable"}` with
+`Retry-After` and nothing is downloaded or counted; it is not revoked and works again once the
+reading is current. Every other link answers the same 404 as without a hold, so the 503 says
+nothing a working link would not. Every response under
 `/api/public/` and the share page path `/s/` carries `X-Robots-Tag: noindex, nofollow`,
 `Cache-Control: no-store` and `Referrer-Policy: no-referrer` (`guestPath`). The page itself
 (`/s/` HTML and its `<meta name="robots">`) is the browser half's.

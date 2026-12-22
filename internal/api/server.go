@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -757,9 +758,14 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if ok, err := store.Administrator(r.Context(), s.store, user); err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Internal server error")
+			s.writeUnavailable(w, err)
 			return
 		} else if !ok {
+			// A hold that began since authentication is still the cell's state, not the role's.
+			if held, err := store.Held(r.Context(), s.store, user); err != nil || held {
+				s.writeUnavailable(w, cmp.Or(err, store.ErrHeld))
+				return
+			}
 			s.writeError(w, http.StatusForbidden, "Administrator role required")
 			return
 		}
