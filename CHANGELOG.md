@@ -13,9 +13,9 @@ Interface and behaviour changes, newest first.
   with one grouped pass over the usage counters instead of one lookup per organization (on
   1,000 organizations, 63,086 shared buffers and 60–107 ms became about 495 and 8–13 ms), and
   freeze each page of up to 100 in one transaction instead of one per organization. A page
-  never waits on an organization another write is using: that organization is waited for on
-  its own, for at most 2 seconds and 5 seconds a pass in all, and otherwise reported on the
-  next pass. Object
+  never waits on an organization another write is using, and ends within a second whatever
+  it waits for: that organization is waited for on its own, for at most 2 seconds and
+  5 seconds a pass in all, and otherwise reported on the next pass. Object
   sweeps read every organization's storage prefix 500 at a time instead of two queries per
   organization, and a single organization's prefix takes one query instead of two.
 

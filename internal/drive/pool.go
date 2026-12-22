@@ -314,33 +314,41 @@ const reportPage = 500
 // in PostgreSQL's shared lock table, and each org's writers wait while the page holds them.
 const freezePage = 100
 
-// busyWait is the longest one busy org's freeze waits for its quota writer, and busyBudget the
-// longest one BeginReports call waits on busy orgs in all; past it a busy org is only tried.
+// pageWait is the deadline of one page's transaction: it takes no lock it would wait for, but
+// a statement can still wait (a table lock, say) while it holds the page's quota locks, and
+// it runs in milliseconds. busyWait is the deadline of one busy org's own freeze, and
+// busyBudget of every such freeze in one BeginReports call together; past it a busy org is
+// left for the next pass untried. Each is a context deadline, so it bounds the whole
+// transaction, every lock wait in it included.
 const (
+	pageWait   = time.Second
 	busyWait   = 2 * time.Second
 	busyBudget = 5 * time.Second
 )
 
-// BusyOrgs are orgs whose report could not be frozen because a writer held them past the wait
-// (busyWait, busyBudget). Nothing of theirs changed: each stays due or unanswered and is tried
-// again on the next pass. BeginReports joins it into its error, apart from failed orgs.
+// BusyOrgs are orgs whose report could not be frozen in time (busyWait, busyBudget). Nothing
+// of theirs changed: each stays due or unanswered and is tried again on the next pass.
+// BeginReports joins it into its error, apart from failed orgs.
 type BusyOrgs []string
 
 func (b BusyOrgs) Error() string {
 	return "drive: orgs busy, reported on a later pass: " + strings.Join(b, ", ")
 }
 
-// errOrgBusy is a freeze that ran out of its lock wait (SQLSTATE 55P03): nothing was taken.
+// errOrgBusy is a freeze that ran out of its time (its deadline, or SQLSTATE 55P03): nothing
+// was taken.
 var errOrgBusy = errors.New("drive: org busy")
 
 // BeginReports freezes up to 500 reports (the contract's batch): every unanswered one, and,
 // for orgs not fenced by a stale answer, each one due (report_due) or, when full, each whose
 // drive bytes changed, that has no grant, or whose grant has less than half its life left.
 // The candidates are read in one query, and each page of up to freezePage freezes in one
-// transaction (freezeReports) that never waits while it holds locks: an org a writer holds
-// is left to freezeReport afterwards, in its own transaction that waits at most busyWait,
-// within busyBudget for the call. A page that fails whole is frozen an org at a time the same
-// way, so one org that cannot be reported never starves the rest. Reports come in org ID order
+// transaction (freezeReports) that takes no lock it would wait for and ends within pageWait:
+// an org a writer holds is left to freezeReport afterwards, in its own transaction that ends
+// within busyWait, and all of those within busyBudget for the call. A page that fails whole,
+// or runs out of time, is frozen an org at a time the same way, so one org that cannot be
+// reported never starves the rest. A call therefore ends within one pageWait a page (at most
+// five) plus busyBudget, and a cancelled ctx ends it as a cancellation, never as busy orgs. Reports come in org ID order
 // after after, so a caller pages with the last report's org; a busy org left behind is tried
 // on the next pass, which starts from the beginning. Staff and deleted orgs are never
 // reported. An org that fails is skipped and its error returned with the reports; busy orgs
@@ -369,10 +377,17 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	var out []PoolReport
 	var errs []error
 	var busy BusyOrgs
-	budget := busyBudget
+	deadline := time.Now().Add(busyBudget)
 	one := func(org string) {
-		r, ok, err := s.freezeReportWithin(ctx, org, &budget)
+		wait := min(busyWait, time.Until(deadline))
+		if wait <= 0 {
+			busy = append(busy, org) // the call's budget is spent: the next pass tries it
+			return
+		}
+		r, ok, err := s.freezeReport(ctx, org, wait)
 		switch {
+		case ctx.Err() != nil:
+			// Cancelled: reported once below, not as this org's failure or as busy.
 		case errors.Is(err, errOrgBusy):
 			busy = append(busy, org)
 		case err != nil:
@@ -384,10 +399,17 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	for len(orgs) > 0 && len(out) < reportPage && ctx.Err() == nil {
 		page := orgs[:min(len(orgs), freezePage, reportPage-len(out))]
 		orgs = orgs[len(page):]
-		reports, failed, held, err := s.freezeReports(ctx, page)
+		pageCtx, cancel := context.WithTimeout(ctx, pageWait)
+		reports, failed, held, err := s.freezeReports(pageCtx, page)
+		cancel()
+		if ctx.Err() != nil {
+			break
+		}
 		if err != nil {
-			// One org that cannot be read must not starve the others: freeze the page an org
-			// at a time; each org's error is returned beside every report frozen.
+			// One org that cannot be read, or a page out of time, must not starve the others:
+			// freeze the page an org at a time; each org's error is returned beside every
+			// report frozen. A page that committed as its deadline passed is safe to repeat:
+			// its reports are unanswered, so freezeReport returns them unchanged.
 			reports, failed, held = nil, nil, page
 		}
 		out = append(out, reports...)
@@ -404,6 +426,9 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	if len(busy) > 0 {
 		errs = append(errs, busy)
 	}
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, err)
+	}
 	return out, errors.Join(errs...)
 }
 
@@ -419,6 +444,12 @@ func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolRep
 		out, failed, held = nil, nil, nil
 		locked, forUpdate := orgs, ""
 		if s.pg {
+			// The deadline alone ends the wait client-side: pgx then cancels the statement and
+			// closes the connection, which database/sql discards, and the server rolls back and
+			// releases the page's locks. lock_timeout has the server stop waiting by itself too.
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, pageWait.Milliseconds())); err != nil {
+				return err
+			}
 			// The page's own IDs, materialized, so the lock is tried for them and nothing else.
 			values := `(CAST(? AS TEXT))` + strings.Repeat(`,(CAST(? AS TEXT))`, len(orgs)-1)
 			var err error
@@ -528,23 +559,16 @@ func anys(ss []string) []any {
 	return out
 }
 
-// freezeReportWithin is freezeReport waiting at most busyWait for the org's locks, and no
-// longer than what is left of budget, which it spends; with none left it only tries them. It
-// returns errOrgBusy when the wait ran out.
-func (s *Store) freezeReportWithin(ctx context.Context, org string, budget *time.Duration) (PoolReport, bool, error) {
-	wait := min(busyWait, max(*budget, time.Millisecond))
-	start := time.Now()
-	r, ok, err := s.freezeReport(ctx, org, wait)
-	*budget -= time.Since(start)
-	return r, ok, err
-}
-
 // freezeReport returns org's unanswered report, or freezes a new one when it needs one.
 // On PostgreSQL it runs READ COMMITTED, acquiring the org's quota advisory lock before
 // locking drive_orgs FOR UPDATE (matching poolFits's lock order) so it waits for any
-// in-flight quota writer to commit before reading orgBytes; it waits at most wait for those
-// locks (lock_timeout) and returns errOrgBusy, having changed nothing, when that runs out.
-func (s *Store) freezeReport(ctx context.Context, org string, wait time.Duration) (r PoolReport, ok bool, err error) {
+// in-flight quota writer to commit before reading orgBytes. Its transaction ends within wait
+// (a context deadline over every statement and lock wait; lock_timeout too, so the server
+// stops waiting by itself), and it returns errOrgBusy, having changed nothing, when that runs
+// out. A cancelled parent stays a cancellation.
+func (s *Store) freezeReport(parent context.Context, org string, wait time.Duration) (r PoolReport, ok bool, err error) {
+	ctx, cancel := context.WithTimeout(parent, wait)
+	defer cancel()
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		r, ok = PoolReport{}, false
 		var inflight, due, nogrant bool
@@ -587,7 +611,7 @@ func (s *Store) freezeReport(ctx context.Context, org string, wait time.Duration
 		ok = err == nil
 		return err
 	})
-	if err != nil && strings.Contains(err.Error(), "(SQLSTATE 55P03)") {
+	if err != nil && parent.Err() == nil && (ctx.Err() != nil || strings.Contains(err.Error(), "(SQLSTATE 55P03)")) {
 		return PoolReport{}, false, errOrgBusy
 	}
 	return r, ok, err

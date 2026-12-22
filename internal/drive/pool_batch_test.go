@@ -1,6 +1,7 @@
 package drive_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -104,6 +105,10 @@ func TestReportUsageIsOrgBytes(t *testing.T) {
 	}
 }
 
+// The PostgreSQL tests below share one database with every parallel test, and advisory locks
+// are per database, so each uses org IDs of its own; they wait on lock state (pg_locks,
+// pg_blocking_pids), not on a clock.
+
 // holdOrg begins a quota writer on org that adds 500 bytes holding only the org's quota lock,
 // as lockWorkspaceQuotaScope's writers do, or (row) only its drive_orgs row. poolFits holds both.
 func holdOrg(t *testing.T, o *orgs, org string, row bool) *sql.Tx {
@@ -121,25 +126,71 @@ func holdOrg(t *testing.T, o *orgs, org string, row bool) *sql.Tx {
 			t.Fatal(err)
 		}
 	}
-	if _, err := writer.Exec(`INSERT INTO drive_org_usage_buckets(org_id,bucket,bytes) VALUES(?,63,500) ON CONFLICT(org_id,bucket) DO UPDATE SET bytes=drive_org_usage_buckets.bytes+500`, org); err != nil {
+	// Each kind of writer has its own bucket, so two writers on one org never wait for each other.
+	bucket := 63
+	if row {
+		bucket = 62
+	}
+	if _, err := writer.Exec(`INSERT INTO drive_org_usage_buckets(org_id,bucket,bytes) VALUES(?,?,500) ON CONFLICT(org_id,bucket) DO UPDATE SET bytes=drive_org_usage_buckets.bytes+500`, org, bucket); err != nil {
 		t.Fatal(err)
 	}
 	return writer
 }
 
+// backend is tx's server process.
+func backend(t *testing.T, tx *sql.Tx) int {
+	t.Helper()
+	var pid int
+	noErr(t, "pid", tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid))
+	return pid
+}
+
+// until polls the database until cond holds, failing after a generous minute: the tests'
+// bounds are measured, never this.
+func until(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(time.Minute); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("never: %s", what)
+		}
+	}
+}
+
+// blockedBy reports whether some backend waits for a lock pid holds.
+func blockedBy(t *testing.T, o *orgs, pid int) bool {
+	t.Helper()
+	var blocked bool
+	noErr(t, "blocked", o.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked))
+	return blocked
+}
+
+// quotaHeld reports whether any backend holds org's quota advisory lock.
+func quotaHeld(t *testing.T, o *orgs, org string) bool {
+	t.Helper()
+	var held bool
+	noErr(t, "quota held", o.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_locks l, (SELECT hashtextextended('kydrive quota org '||?,0) k) h
+WHERE l.locktype='advisory' AND l.granted AND l.objsubid=1 AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+AND l.classid::bigint=((h.k>>32)&4294967295) AND l.objid::bigint=(h.k&4294967295))`, org).Scan(&held))
+	return held
+}
+
 type beginResult struct {
 	reports []drive.PoolReport
 	err     error
+	took    time.Duration
 }
 
-func beginReports(o *orgs) <-chan beginResult {
+func beginReportsCtx(ctx context.Context, o *orgs) <-chan beginResult {
 	done := make(chan beginResult, 1)
 	go func() {
-		reports, err := o.d.BeginReports(o.ctx, false, "")
-		done <- beginResult{reports, err}
+		start := time.Now()
+		reports, err := o.d.BeginReports(ctx, false, "")
+		done <- beginResult{reports, err, time.Since(start)}
 	}()
 	return done
 }
+
+func beginReports(o *orgs) <-chan beginResult { return beginReportsCtx(o.ctx, o) }
 
 // dueOnly leaves exactly orgs due, every other org answered.
 func dueOnly(t *testing.T, o *orgs, orgs ...string) {
@@ -154,55 +205,56 @@ func dueOnly(t *testing.T, o *orgs, orgs ...string) {
 	}
 }
 
+func ids(reports []drive.PoolReport) []string {
+	var out []string
+	for _, r := range reports {
+		out = append(out, r.OrgID)
+	}
+	return out
+}
+
+func pgOnly(t *testing.T) {
+	t.Helper()
+	if !testdb.Postgres() {
+		t.Skip("quota locks are PostgreSQL advisory locks")
+	}
+}
+
 // A page never waits while it holds other orgs' locks: an org whose quota lock or row a writer
 // holds is left out of the page, the rest are frozen and their locks released at once, and the
 // busy org is frozen on its own once its writer commits, counting what that writer added. The
 // reports still come in org ID order.
 func TestBatchFreezeSkipsABusyOrg(t *testing.T) {
 	t.Parallel()
-	if !testdb.Postgres() {
-		t.Skip("quota locks are PostgreSQL advisory locks")
-	}
+	pgOnly(t)
 	for _, row := range []bool{false, true} {
-		t.Run(map[bool]string{false: "quota lock", true: "row lock"}[row], func(t *testing.T) {
+		name := map[bool]string{false: "quota lock", true: "row lock"}[row]
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			o := poolOrgs(t)
-			dueOnly(t, o, "org-a", "org-b", "org-c")
-			before, err := drive.OrgBytes(o.ctx, o.d, "org-b")
+			p := map[bool]string{false: "skipq-", true: "skipr-"}[row]
+			a, b, c := p+"a", p+"b", p+"c"
+			dueOnly(t, o, a, b, c)
+			before, err := drive.OrgBytes(o.ctx, o.d, b)
 			noErr(t, "bytes", err)
-			writer := holdOrg(t, o, "org-b", row)
+			writer := holdOrg(t, o, b, row)
 			done := beginReports(o)
-			// org-a's page commits while org-b's writer still runs.
-			deadline := time.Now().Add(2 * time.Second)
-			for {
-				var frozen int
-				noErr(t, "org-a", o.db.QueryRow(`SELECT report_inflight FROM drive_orgs WHERE id='org-a'`).Scan(&frozen))
-				if frozen == 1 {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("org-a was not frozen while org-b's writer ran")
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			// Nothing holds org-a's quota lock while org-b is waited for.
-			other, err := o.db.BeginTx(o.ctx, nil)
-			noErr(t, "other", err)
-			var free bool
-			noErr(t, "try org-a", other.QueryRow(`SELECT pg_try_advisory_xact_lock(hashtextextended('kydrive quota org '||?,0))`, "org-a").Scan(&free))
-			noErr(t, "release", other.Rollback())
-			if !free {
-				t.Fatal("org-a's quota lock is held while org-b is waited for")
+			// The page has committed once b's own freeze waits for its writer.
+			until(t, "b's freeze waits for its writer", func() bool { return blockedBy(t, o, backend(t, writer)) })
+			var frozen int
+			noErr(t, "a", o.db.QueryRow(`SELECT report_inflight FROM drive_orgs WHERE id=?`, a).Scan(&frozen))
+			if frozen != 1 || quotaHeld(t, o, a) || quotaHeld(t, o, c) {
+				t.Fatalf("while b is waited for: a frozen %d, a's quota lock held %v, c's %v", frozen, quotaHeld(t, o, a), quotaHeld(t, o, c))
 			}
 			select {
 			case r := <-done:
-				t.Fatalf("returned before org-b's writer committed: %+v %v", r.reports, r.err)
+				t.Fatalf("returned before b's writer committed: %+v %v", r.reports, r.err)
 			default:
 			}
 			noErr(t, "commit", writer.Commit())
 			r := <-done
-			if r.err != nil || len(r.reports) != 3 || r.reports[0].OrgID != "org-a" || r.reports[1].OrgID != "org-b" || r.reports[2].OrgID != "org-c" || r.reports[1].UsedBytes != before+500 {
-				t.Fatalf("reports %+v (%v), want org-a, org-b with %d bytes, then org-c", r.reports, r.err, before+500)
+			if r.err != nil || !slices.Equal(ids(r.reports), []string{a, b, c}) || r.reports[1].UsedBytes != before+500 {
+				t.Fatalf("reports %+v (%v), want a, b with %d bytes, then c", r.reports, r.err, before+500)
 			}
 		})
 	}
@@ -211,7 +263,7 @@ func TestBatchFreezeSkipsABusyOrg(t *testing.T) {
 	t.Run("a stream of writers", func(t *testing.T) {
 		t.Parallel()
 		o := poolOrgs(t)
-		dueOnly(t, o, "org-b")
+		dueOnly(t, o, "stream-b")
 		stop := make(chan struct{})
 		stopped := make(chan struct{})
 		go func() {
@@ -226,63 +278,188 @@ func TestBatchFreezeSkipsABusyOrg(t *testing.T) {
 				if err != nil {
 					return
 				}
-				_, _ = tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('kydrive quota org '||?,0))`, "org-b")
+				_, _ = tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('kydrive quota org '||?,0))`, "stream-b")
 				time.Sleep(50 * time.Millisecond)
 				_ = tx.Commit()
 			}
 		}()
-		time.Sleep(100 * time.Millisecond)
+		until(t, "a writer holds stream-b", func() bool { return quotaHeld(t, o, "stream-b") })
 		reports, err := o.d.BeginReports(o.ctx, false, "")
 		close(stop)
 		<-stopped
-		if err != nil || len(reports) != 1 || reports[0].OrgID != "org-b" {
-			t.Fatalf("reports %+v (%v), want org-b", reports, err)
+		if err != nil || !slices.Equal(ids(reports), []string{"stream-b"}) {
+			t.Fatalf("reports %+v (%v), want stream-b", reports, err)
 		}
 	})
 }
 
+// A statement in the page that waits anyway (a table lock taken by a migration, say) holds
+// the page's quota locks for at most pageWait: the page rolls back, its locks are gone, and
+// its orgs are frozen one at a time.
+func TestPageDeadlineReleasesItsLocks(t *testing.T) {
+	t.Parallel()
+	pgOnly(t)
+	o := poolOrgs(t)
+	dueOnly(t, o, "table-a", "table-b")
+	locker, err := o.db.BeginTx(o.ctx, nil)
+	noErr(t, "locker", err)
+	defer locker.Rollback()
+	if _, err := locker.Exec(`LOCK TABLE drive_vault_editor_blobs IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	done := beginReports(o)
+	until(t, "the page waits for the table", func() bool { return blockedBy(t, o, backend(t, locker)) })
+	waiting := time.Now()
+	if !quotaHeld(t, o, "table-b") {
+		t.Fatal("the waiting page does not hold table-b's quota lock")
+	}
+	// table-a's own freeze takes its lock next and waits for the table too; table-b's is free.
+	until(t, "the page lets table-b's quota lock go", func() bool { return !quotaHeld(t, o, "table-b") })
+	if held := time.Since(waiting); held > drive.PageWait+500*time.Millisecond {
+		t.Fatalf("the page held its quota locks %v after it began to wait, deadline %v", held, drive.PageWait)
+	}
+	noErr(t, "unlock", locker.Commit())
+	r := <-done
+	if r.err != nil || !slices.Equal(ids(r.reports), []string{"table-a", "table-b"}) {
+		t.Fatalf("reports %+v (%v), want table-a and table-b", r.reports, r.err)
+	}
+	if quotaHeld(t, o, "table-a") || quotaHeld(t, o, "table-b") {
+		t.Fatal("a quota lock outlived the call")
+	}
+	again, err := o.d.BeginReports(o.ctx, false, "")
+	if err != nil || len(again) != 2 || again[0] != r.reports[0] || again[1] != r.reports[1] {
+		t.Fatalf("after the deadline the pool answers %+v (%v), want the same reports", again, err)
+	}
+}
+
+// A page slow for any other reason (no lock to time out) ends at pageWait too: the context
+// deadline cancels the statement, the server rolls the page back, and its orgs are frozen one
+// at a time on a working connection.
+func TestSlowPageEndsAtItsDeadline(t *testing.T) {
+	t.Parallel()
+	pgOnly(t)
+	o := poolOrgs(t)
+	dueOnly(t, o, "slow-a", "slow-b")
+	for _, q := range []string{
+		`CREATE FUNCTION slow_batch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF (SELECT COUNT(*) FROM changed) > 1 THEN PERFORM pg_sleep(10); END IF; RETURN NULL; END $$`,
+		`CREATE TRIGGER slow_batch AFTER UPDATE ON drive_orgs REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION slow_batch()`,
+	} {
+		if _, err := o.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := <-beginReports(o)
+	if r.err != nil || !slices.Equal(ids(r.reports), []string{"slow-a", "slow-b"}) {
+		t.Fatalf("reports %+v (%v), want slow-a and slow-b", r.reports, r.err)
+	}
+	if r.took > drive.PageWait+time.Second {
+		t.Fatalf("a slow page took %v, deadline %v", r.took, drive.PageWait)
+	}
+	if quotaHeld(t, o, "slow-a") || quotaHeld(t, o, "slow-b") {
+		t.Fatal("a quota lock outlived the call")
+	}
+	again, err := o.d.BeginReports(o.ctx, false, "")
+	if err != nil || len(again) != 2 || again[0] != r.reports[0] || again[1] != r.reports[1] {
+		t.Fatalf("after the deadline the pool answers %+v (%v), want the same reports", again, err)
+	}
+}
+
+// One busy org's freeze ends within busyWait however many locks it waits for in turn: here
+// its quota lock for most of that time, then its row.
+func TestBusyOrgStaysWithinItsCap(t *testing.T) {
+	t.Parallel()
+	pgOnly(t)
+	o := poolOrgs(t)
+	dueOnly(t, o, "twice-x")
+	quota := holdOrg(t, o, "twice-x", false)
+	row := holdOrg(t, o, "twice-x", true)
+	done := beginReports(o)
+	until(t, "the freeze waits for the quota lock", func() bool { return blockedBy(t, o, backend(t, quota)) })
+	time.Sleep(drive.BusyWait * 3 / 4)
+	noErr(t, "release the quota lock", quota.Rollback())
+	r := <-done
+	var busy drive.BusyOrgs
+	if !errors.As(r.err, &busy) || !slices.Equal(busy, drive.BusyOrgs{"twice-x"}) || len(r.reports) != 0 {
+		t.Fatalf("reports %+v (%v), want twice-x busy", r.reports, r.err)
+	}
+	if r.took > drive.BusyWait+500*time.Millisecond {
+		t.Fatalf("one org's freeze took %v, cap %v", r.took, drive.BusyWait)
+	}
+	noErr(t, "release the row", row.Rollback())
+}
+
 // Busy orgs are waited for within one cap per call. Those still busy are returned as BusyOrgs,
-// apart from failures, untouched: still due, they are reported on the next pass.
+// apart from failures, untouched: still due, they are reported on the next pass. A cancelled
+// call is a cancellation, never busy orgs.
 func TestBusyOrgsWaitWithinTheCap(t *testing.T) {
 	t.Parallel()
-	if !testdb.Postgres() {
-		t.Skip("quota locks are PostgreSQL advisory locks")
-	}
+	pgOnly(t)
 	o := poolOrgs(t)
-	busy := []string{"org-b", "org-c", "org-d", "org-e"}
-	dueOnly(t, o, append([]string{"org-a"}, busy...)...)
+	busy := []string{"cap-b", "cap-c", "cap-d", "cap-e"}
+	dueOnly(t, o, append([]string{"cap-a"}, busy...)...)
 	var writers []*sql.Tx
 	for i, org := range busy {
 		writers = append(writers, holdOrg(t, o, org, i%2 == 1))
 	}
-	start := time.Now()
-	reports, err := o.d.BeginReports(o.ctx, false, "")
-	took := time.Since(start)
-	if took > drive.BusyBudget+1500*time.Millisecond {
-		t.Fatalf("waited %v on busy orgs, cap %v", took, drive.BusyBudget)
+	r := <-beginReports(o)
+	if r.took > drive.BusyBudget+500*time.Millisecond {
+		t.Fatalf("waited %v on busy orgs, cap %v", r.took, drive.BusyBudget)
 	}
 	var left drive.BusyOrgs
-	if !errors.As(err, &left) || !slices.Equal(left, busy) {
-		t.Fatalf("error %v, want busy %v", err, busy)
+	if !errors.As(r.err, &left) || !slices.Equal(left, busy) {
+		t.Fatalf("error %v, want busy %v", r.err, busy)
 	}
-	if len(reports) != 1 || reports[0].OrgID != "org-a" {
-		t.Fatalf("reports %+v, want org-a", reports)
+	if !slices.Equal(ids(r.reports), []string{"cap-a"}) {
+		t.Fatalf("reports %+v, want cap-a", r.reports)
 	}
 	var untouched int
-	noErr(t, "untouched", o.db.QueryRow(`SELECT COUNT(*) FROM drive_orgs WHERE id IN ('org-b','org-c','org-d','org-e') AND report_due=1 AND report_inflight=0`).Scan(&untouched))
+	noErr(t, "untouched", o.db.QueryRow(`SELECT COUNT(*) FROM drive_orgs WHERE id IN ('cap-b','cap-c','cap-d','cap-e') AND report_due=1 AND report_inflight=0`).Scan(&untouched))
 	if untouched != len(busy) {
 		t.Fatalf("%d busy orgs left due, want %d", untouched, len(busy))
 	}
+
+	ctx, cancel := context.WithCancel(o.ctx)
+	done := beginReportsCtx(ctx, o)
+	until(t, "the call waits for cap-b", func() bool { return blockedBy(t, o, backend(t, writers[0])) })
+	cancel()
+	r = <-done
+	if !errors.Is(r.err, context.Canceled) || errors.As(r.err, &left) {
+		t.Fatalf("a cancelled call answered %v", r.err)
+	}
+
 	for _, w := range writers {
 		noErr(t, "commit", w.Commit())
 	}
-	reports, err = o.d.BeginReports(o.ctx, false, "")
-	if err != nil || len(reports) != 5 {
-		t.Fatalf("next pass: %+v (%v), want org-a resent and the four busy orgs", reports, err)
+	reports, err := o.d.BeginReports(o.ctx, false, "")
+	if err != nil || !slices.Equal(ids(reports), append([]string{"cap-a"}, busy...)) {
+		t.Fatalf("next pass: %+v (%v), want cap-a resent and the four busy orgs", reports, err)
 	}
-	for i, r := range reports {
-		if want := append([]string{"org-a"}, busy...)[i]; r.OrgID != want || (i > 0 && r.UsedBytes < 500) {
-			t.Fatalf("report %d: %+v, want %s with its writer's bytes", i, r, want)
+	for _, r := range reports[1:] {
+		if r.UsedBytes < 500 {
+			t.Fatalf("%+v lacks its writer's bytes", r)
+		}
+	}
+}
+
+// Two calls at once, as two replicas' workers would make them, freeze each org once: both
+// answer every org, with the same report.
+func TestConcurrentBeginReports(t *testing.T) {
+	t.Parallel()
+	pgOnly(t)
+	o := poolOrgs(t)
+	var orgs []string
+	for i := range 250 {
+		orgs = append(orgs, fmt.Sprintf("both-%03d", i))
+	}
+	dueOnly(t, o, orgs...)
+	first, second := beginReports(o), beginReports(o)
+	r1, r2 := <-first, <-second
+	if r1.err != nil || r2.err != nil || len(r1.reports) != 250 || len(r2.reports) != 250 {
+		t.Fatalf("calls answered %d (%v) and %d (%v), want 250 each", len(r1.reports), r1.err, len(r2.reports), r2.err)
+	}
+	for i := range r1.reports {
+		if r1.reports[i] != r2.reports[i] || r1.reports[i].Seq != 1 {
+			t.Fatalf("org %d: %+v and %+v, want one report frozen once", i, r1.reports[i], r2.reports[i])
 		}
 	}
 }
