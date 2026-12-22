@@ -18,7 +18,8 @@ import (
 const suiteOrgsPoll = 60 * time.Second
 
 // orgsAlertAfter is how long org polls may fail before each failure is logged as an alert
-// (question 4). drive.OrgsMaxAge later stops serving the orgs.
+// (question 4). A day (drive.OrgsMaxAge) after the last good poll the orgs are held: every
+// request for them is 503, and nobody is signed out.
 const orgsAlertAfter = 10 * time.Minute
 
 // suiteClient is KyIdentity's suite directory, or false without KySignOn.

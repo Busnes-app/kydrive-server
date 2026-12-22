@@ -39,6 +39,21 @@ the directory still lists the opposite state. In multi mode the directory owns t
 suite group's editor grant and an explicit archive; staff cannot override those two
 settings locally.
 
+### When KyIdentity cannot be reached
+
+On a multi-tenant install, people who are signed in keep reading, moving and deleting files
+for up to 24 hours after the last successful read of `GET /api/suite/orgs`, as do linked
+computers and service tokens. After that every request for a customer org answers 503 until a
+read succeeds. Nobody is signed out or unlinked, no local copy is removed, and everything
+works again by itself.
+
+- **New uploads stop within minutes.** Anything that adds bytes needs a storage grant that
+  KyIdentity renews at least every 15 minutes.
+- **Nobody can sign in anew**, and a hosted session still ends after 8 hours idle or 24 hours.
+- **A suspension made in KyIdentity meanwhile is late**, by up to 24 hours. What KyDrive has
+  already read (a disabled account, a suspended org) refuses at once.
+- The log carries `ALERT suite orgs` from 10 minutes without a successful read.
+
 ### Multi-tenant polling
 
 Only the elected `scheduled-worker` reads the bulk `GET /api/suite/groups` feed, through

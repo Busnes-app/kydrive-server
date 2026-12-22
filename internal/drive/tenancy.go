@@ -214,8 +214,10 @@ const OrgsFreshUntil = "orgs_fresh_until"
 
 // OrgsMaxAge is how long the org mirror is trusted after the last successful poll. Past it
 // every org KyIdentity reports is served nothing, until a poll succeeds: an outage shorter
-// than this keeps serving (question 4), a longer one fails closed.
-const OrgsMaxAge = time.Hour
+// than this keeps serving (question 4), a longer one fails closed. A suspension made while
+// the orgs cannot be read is late by up to this much; what the mirror already says about an org
+// or an account counts at once.
+const OrgsMaxAge = 24 * time.Hour
 
 // orgServing is true while org row $O is active and enabled and, unless it is the seeded
 // staff org or the single-tenant default org, the mirror is fresh. $O is a table alias.

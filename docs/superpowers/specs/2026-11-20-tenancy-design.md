@@ -1490,7 +1490,7 @@ this server plan creates no duplicate mobile owner or implementation.
   default (root `AGENTS.md`).
 - **Stale status.** If `/api/suite/orgs` cannot be read, KyDrive keeps the last status it
   saw, and alerts the operator after 10 minutes. A suspension is then late until the next
-  successful poll (question 4).
+  successful poll, by at most 24 hours (question 4).
 - **Shared pair secret.** A stolen KyPost pair secret reaches every org's users whose
   subjects it can name, though only the three peer actions.
 - **Staff see directories and workspace names**, never file names or content.
@@ -1512,9 +1512,14 @@ this server plan creates no duplicate mobile owner or implementation.
 4. **`/api/suite/orgs` unreachable.** Keep the last status, and alert the operator after 10
    minutes. Refusing credentials in every org would turn a KyIdentity outage into a KyDrive
    outage for every customer. Amended 2026-11-23: the last status is kept for at most
-   `drive.OrgsMaxAge` (1 hour) after the last successful poll (`server_settings.orgs_fresh_until`).
+   `drive.OrgsMaxAge` after the last successful poll (`server_settings.orgs_fresh_until`).
    Past it, every org except the staff org is served nothing until a poll succeeds, so a long
-   outage cannot keep a suspended or deleted org working. A restore starts stale, which also
+   outage cannot keep a suspended or deleted org working. Amended 2026-12-22 by the owner: the
+   limit is 24 hours, was 1 hour, and past it requests answer 503 and keep the session, device
+   and tokens. A suspension KyIdentity makes during an outage can therefore be up to 24 hours
+   late; a refusal KyDrive has already read counts at once. Only what is stored can be used for
+   that long: writes that add bytes stop within minutes, when the storage grant is no longer
+   renewed (Quotas, "Failing closed"), and nobody can sign in anew. A restore starts stale, which also
    serves the restore rule (Lifecycle, `deleted`). A `deleted` org stays deleted: the mirror's
    upsert never changes a deleted row.
 5. **Deleted orgs in backups.** Accepted. The hosted install must run bulk retention so

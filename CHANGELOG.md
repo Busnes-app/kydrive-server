@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A KyIdentity outage is bridged for 24 hours, was one.** On a multi-tenant install,
+  signed-in people, linked devices and service tokens keep working for 24 hours after
+  KyIdentity's organizations were last read, then get 503 until a read succeeds; nobody is
+  signed out and no linked computer removes files. New uploads still stop within minutes of an
+  outage, when KyIdentity no longer renews the storage grant, and a suspension made during the
+  outage can be up to 24 hours late. A disabled account or suspended organization KyDrive has
+  already read is refused at once. No setting changes.
 - **A database error while reading a file no longer looks like lost access.** `GET
   /api/drive/files/{id}` and its download answered 403 for any failure; a store error is now
   500, and only a denied or missing file is 403. A linked computer treats a 403 as the file

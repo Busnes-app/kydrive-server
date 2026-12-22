@@ -145,6 +145,10 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 	ctx := context.Background()
 	d := m.st.Drive()
 	ids := m.ids["org-a"]
+	upload, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: "mine.txt", Size: 4}, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := m.db.Exec(`UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +160,26 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 		"my files":       func() error { _, err := d.EnsurePersonalWorkspace(ctx, "a1"); return err },
 		"share":          func() error { _, err := d.Share(ctx, "a2", "file", ids["file"], "user", "a1", "reader"); return err },
 		"export":         func() error { _, err := d.PersonalExport(ctx, "a1", 1<<20); return err },
+		// What a linked desktop asks: a refusal here would have it remove its copies.
+		"changes":  func() error { _, _, _, err := d.Changes(ctx, "a1", ids["workspace"], 0, 10); return err },
+		"snapshot": func() error { _, _, _, _, err := d.Snapshot(ctx, "a1", ids["workspace"], "", 10); return err },
+		"file":     func() error { _, err := d.File(ctx, "a1", ids["file"], 1); return err },
+		"new folder": func() error {
+			_, err := d.AddFolder(ctx, "a1", ids["workspace"], "", "New")
+			return err
+		},
+		"upload": func() error {
+			_, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: "new.txt", Size: 4}, 1<<20)
+			return err
+		},
+		"upload status": func() error { _, err := d.Upload(ctx, "a1", upload.ID); return err },
+		"move file": func() error {
+			_, err := d.MoveFile(ctx, "a1", ids["file"], 1, drive.Location{Workspace: ids["workspace"], Name: "moved.txt"})
+			return err
+		},
+		"move folder":  func() error { _, err := d.MoveFolder(ctx, "a1", ids["folder"], "", "Renamed"); return err },
+		"trash file":   func() error { return d.SetTrash(ctx, "a1", ids["file"], 1, true) },
+		"trash folder": func() error { return d.SetFolderTrash(ctx, "a1", ids["folder"], true) },
 	} {
 		if err := call(); !errors.Is(err, drive.ErrHeld) {
 			t.Errorf("%s while held: %v, want ErrHeld", what, err)
