@@ -193,6 +193,9 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     // reports it (or finds it still unanswered) takes the files off the screen until Open.
     if (a.reduced) setPhase(p => p === 'ready' ? 'reduced' : p);
   }, [parent, trash]);
+  // A batch shows each file in whatever folder is open by then.
+  const showNow = useRef(show);
+  showNow.current = show;
 
   // open creates and binds the vault (a manager, for an empty workspace) or verifies and opens it.
   const open = useCallback(async (s: VaultSession) => {
@@ -367,6 +370,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     const s = session, dest = shown.current.vault;
     if (!s || !dest) return;
     const left = () => shown.current.vault !== dest;
+    // Listed in the session's turn: during another's check the tree is empty.
+    const list = () => { if (!left()) showNow.current(s); };
     const target = parent;
     void run(async () => {
       const { dirs, files } = await tree;
@@ -379,6 +384,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
           if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }, dest); }
           ids.set(dir.join('/'), found);
         }
+        if (dirs.length) list();
       });
       const taken = files.map(e => ({ e, under: ids.get(e.dirs.join('/')) ?? target })).map(x => ({ ...x, existing: s.list(x.under).find(i => i.state === 'live' && i.name === x.e.file.name) }));
       const clashes = taken.filter(x => x.existing);
@@ -393,7 +399,10 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
           try {
             if (left()) throw new VaultChanged();
-            await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
+            await serial(async () => {
+              await s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace);
+              list();
+            });
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) {
             // A wipe stops the whole batch: fail drops the queue and the vault.
@@ -404,7 +413,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         setUploads(us => [...us, { key, name, fraction: 0, done: false, error: '', run: work }]);
         await work();
       }
-      if (!left()) show(s);
+      await serial(async () => list());
     });
   }
 

@@ -37,7 +37,7 @@ const bridge = { call: (action: string, input: Record<string, unknown>) => {
 } } as unknown as Bridge;
 const relay = async (method: 'GET' | 'POST', log: string, body?: unknown) => {
   witness.push({ method, log, body });
-  if (method === 'POST') { witnessHead = Math.max(witnessHead ?? 0, ...(body as { link: { sequence: number } }[]).map(r => r.link.sequence)); return json({}); }
+  if (method === 'POST') { witnessHead = Math.max(witnessHead ?? 0, ...(body as { link: { sequence: number } }[]).map(r => r.link.sequence)); return json({ head: { log, sequence: witnessHead, hash: 'h' } }); }
   return witnessHead === null ? json({ error: 'Not found' }, 404) : json({ head: { log, sequence: witnessHead, hash: 'h' } });
 };
 // answer serves the relayed requests; the token route answers the token hash (403 without one).
@@ -235,6 +235,19 @@ describe('seen-heads record', () => {
     const got = JSON.parse(await r.checkpoint(JSON.stringify('seen-0')));
     expect(witness.filter(w => w.method === 'POST').map(w => (w.body as { link: { sequence: number } }[]).map(x => x.link.sequence))).toEqual([[3, 4]]);
     expect(got).toMatchObject({ available: true, checkpoint: { head: { sequence: 4 } } });
+    expect(witness.map(w => w.method)).toEqual(['GET', 'POST']); // the POST's answer is that checkpoint
+  });
+
+  it('asks for the checkpoint again when the seen-heads witness refuses the receipts', async () => {
+    serve(() => json(page(0, [2, 3, 4], false, 4)));
+    const asked: string[] = [];
+    const r = new SeenRecord(bridge, ORIGIN, request('tok'), async (method, log) => {
+      asked.push(method);
+      return method === 'POST' ? json({ error: 'conflict' }, 409) : json({ head: { log, sequence: 2, hash: 'other' } });
+    });
+    await r.heads(read());
+    expect(JSON.parse(await r.checkpoint(JSON.stringify('seen-0')))).toMatchObject({ available: true, checkpoint: { head: { sequence: 2, hash: 'other' } } });
+    expect(asked).toEqual(['GET', 'POST', 'GET']);
   });
 
   it('appends on the head it read at the generation it was given, offering the record key until one is pinned, and forwards the receipt', async () => {

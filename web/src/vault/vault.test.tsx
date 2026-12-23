@@ -917,7 +917,7 @@ describe('vault client', () => {
       expect(closed).toBeInstanceOf(SignInAgain);
       expect(closed).not.toBeInstanceOf(VaultRefused);
       // Other refusals keep their own meaning.
-      fake.outcomes.push({ code: 'forked' });
+      fake.outcomes.push({ code: 'forked' }, { code: 'forked' }); // asked again in order before it is believed
       await expect(s.loadTree()).rejects.toBeInstanceOf(VaultRefused);
     } finally { ended.mockRestore(); }
   });
@@ -1533,6 +1533,36 @@ describe('EncryptedDrive', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Mark as verified' }));
     expect(await screen.findByText('People in this workspace (1 of 1 verified)')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Mark u2 as verified' })).toBeNull();
+  });
+
+  it('lists each file of a batch as soon as it is saved, in the folder open by then', async () => {
+    const { s, vault } = await readyVault();
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Plans' }, vault);
+    resetVaultSession();
+    // Hold each file after the first until it is let go.
+    const gates: (() => void)[] = [];
+    let starts = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && /\/files\/[^/]+\/uploads$/.test(String(input)) && starts++) await new Promise<void>(r => { gates.push(r); });
+      return fake.fetch(input, init);
+    });
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByRole('button', { name: 'Plans' });
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: ['one.txt', 'two.txt', 'three.txt'].map(n => new File([n], n)) } });
+    await waitFor(() => expect(gates).toHaveLength(1));
+    const actions = (name: string) => screen.queryByRole('button', { name: `Actions for ${name}` });
+    expect(actions('one.txt')).not.toBeNull();
+    expect(actions('two.txt')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Plans' }));
+    await waitFor(() => expect(actions('one.txt')).toBeNull());
+    gates[0]();
+    await waitFor(() => expect(gates).toHaveLength(2));
+    expect(actions('two.txt')).toBeNull(); // it went to the folder that was open when the batch began
+    gates[1]();
+    await screen.findByText('3 files uploaded');
+    expect(actions('three.txt')).toBeNull();
   });
 
   it('keeps a batch upload in its own vault when the workspace changes mid-batch', async () => {

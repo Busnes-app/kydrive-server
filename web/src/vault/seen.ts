@@ -228,8 +228,11 @@ export class SeenRecord {
       const seen = current.ok ? (await current.clone().json() as { head?: { sequence?: number } }).head?.sequence ?? 0 : 0;
       const needed = this.receipts.filter(r => r.log === log && r.link.sequence > seen);
       if (needed.length && (current.ok || current.status === 404)) {
-        for (let i = 0; i < needed.length; i += 32) if ((await this.witness('POST', log, needed.slice(i, i + 32))).status === 409) break;
-        current = await this.witness('GET', log);
+        // The witness answers a POST with its newest checkpoint, signed as a GET's.
+        for (let i = 0; i < needed.length; i += 32) {
+          current = await this.witness('POST', log, needed.slice(i, i + 32));
+          if (!current.ok) { current = await this.witness('GET', log); break; }
+        }
       }
       if (current.status === 404) return JSON.stringify({ available: true });
       if (!current.ok) return unavailable;
