@@ -21,7 +21,8 @@ type LogoutClaims struct {
 	JTI       string    // the token's own ID, spent once (store.LogoutToken)
 	Expires   time.Time // when the token stops verifying, so its JTI can be forgotten
 	// DevicesBefore is set when the token ends no login but the computers and phones Subject
-	// linked before it: the account signed out everywhere. SessionID is then empty.
+	// linked, and the service tokens it made, before then: the account signed out everywhere.
+	// SessionID is then empty.
 	DevicesBefore time.Time
 }
 
