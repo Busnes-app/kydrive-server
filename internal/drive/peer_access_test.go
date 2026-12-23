@@ -114,7 +114,7 @@ func (e *peerEnv) save(t *testing.T, user, name, body string) drive.File {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, f, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, int64(len(body)), strings.NewReader(body))
+	_, f, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, int64(len(body)), strings.NewReader(body))
 	if err != nil || f == nil {
 		t.Fatalf("ticket upload: %v %v", f, err)
 	}

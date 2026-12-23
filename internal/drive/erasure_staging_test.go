@@ -146,11 +146,20 @@ func TestErasureHidesTheMembersStaging(t *testing.T) {
 	noErr(t, "vault segment", os.WriteFile(filepath.Join(root, "vault-up", "seg"), []byte("seal"), 0600))
 	sessions = append(sessions, "vault-up")
 
+	// One finished in the shared workspace leaves a receipt that names the member.
+	done, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "done.bin"}, 1<<20)
+	noErr(t, "start", err)
+	_, err = o.d.CompleteUpload(o.ctx, staging, objects.Dir(o.root), "a1", done.ID)
+	noErr(t, "complete", err)
+
 	clock := time.Unix(1_800_000_000, 0)
 	o.d.SetClock(func() time.Time { return clock })
 	o.d.SetObjectStorage(fakeStorage{}, 35*24*time.Hour)
 	_, err = o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_upload_receipts WHERE owner='a1'`); n != 0 {
+		t.Errorf("%d of the member's receipts survived the erasure", n)
+	}
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_erasure_staging WHERE subject='sub-a1'`); n != 3 {
 		t.Fatalf("%d staging subtrees recorded, want 3", n)
 	}

@@ -124,6 +124,11 @@ func main() {
 				log.Fatal("storage-seq: ", err)
 			}
 			return
+		case "missing-files":
+			if err := missingFiles(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Fatal("missing-files: ", err)
+			}
+			return
 		case "rename-local-admin":
 			fs := flag.NewFlagSet("rename-local-admin", flag.ExitOnError)
 			from := fs.String("from", "", "existing local administrator username")

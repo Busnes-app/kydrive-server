@@ -435,10 +435,14 @@ func TestConcurrentCompletionsPublishOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	errs := make(chan error, 4)
+	var saved sync.Map // the file each success named
 	for range 4 {
 		wg.Go(func() {
 			<-start
-			_, err := d.CompleteUpload(ctx, objects.DirTree(staging), objects.Dir(blobs), "worker", u.ID)
+			f, err := d.CompleteUpload(ctx, objects.DirTree(staging), objects.Dir(blobs), "worker", u.ID)
+			if err == nil {
+				saved.Store(f.ID, f.Revision)
+			}
 			errs <- err
 		})
 	}
@@ -450,14 +454,17 @@ func TestConcurrentCompletionsPublishOnce(t *testing.T) {
 		switch {
 		case err == nil:
 			ok++
-		case errors.Is(err, drive.ErrConflict), errors.Is(err, drive.ErrDenied): // claimed, or already done
+		case errors.Is(err, drive.ErrConflict): // claimed
 		default:
 			t.Fatal(err)
 		}
 	}
+	files := 0
+	saved.Range(func(_, _ any) bool { files++; return true })
+	// One that comes after the first ended answers with the same file.
 	entries, _ := os.ReadDir(blobs)
-	if ok != 1 || len(entries) != 1 {
-		t.Fatalf("successes=%d blobs=%d", ok, len(entries))
+	if ok < 1 || files != 1 || len(entries) != 1 {
+		t.Fatalf("successes=%d files=%d blobs=%d", ok, files, len(entries))
 	}
 }
 

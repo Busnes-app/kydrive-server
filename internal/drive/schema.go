@@ -171,6 +171,7 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultSelfCheckSchema,
 	// Incremental org byte accounting and hot-path indexes (org_usage_schema.go); drive schema 57.
 	orgUsageSchema(sqlite),
+	uploadReceiptSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

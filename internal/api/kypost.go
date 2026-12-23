@@ -544,7 +544,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 	}
 	peerCtx := s.peerContext(r.Context(), p)
 	stagedBody := http.MaxBytesReader(w, r.Body, chunkLimit+1)
-	received, f, err := d.TicketUpload(peerCtx, s.stagingRoot(), s.blobRoot(), t, start, length, stagedBody)
+	received, f, first, err := d.TicketUpload(peerCtx, s.stagingRoot(), s.blobRoot(), t, start, length, stagedBody)
 	switch {
 	case errors.Is(err, drive.ErrPeerOff):
 		s.ticketRefuse(w, http.StatusConflict, "sharing_off")
@@ -571,7 +571,12 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		w.Header().Set("Upload-Offset", strconv.FormatInt(received, 10))
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		s.audit(r.Context(), &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
+		if first {
+			// The file is saved, whether or not the client is still there.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			s.audit(ctx, &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
+		}
 		s.writeJSON(w, http.StatusCreated, map[string]any{"file_id": f.ID, "name": f.Name, "size": f.Size})
 	}
 }

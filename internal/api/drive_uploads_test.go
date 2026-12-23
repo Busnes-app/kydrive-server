@@ -478,6 +478,8 @@ func TestCompletionErrPreservesDomainRefusals(t *testing.T) {
 		{"errChunkLimit", api.ErrChunkLimitForTest, http.StatusRequestEntityTooLarge, ""},
 		{"MaxBytesError", &http.MaxBytesError{Limit: 1}, http.StatusRequestEntityTooLarge, ""},
 		{"ErrPoolRefreshing", drive.ErrPoolRefreshing, http.StatusServiceUnavailable, "10"},
+		// Not "busy": that text and a Retry-After tell a client that nothing was saved.
+		{"ErrUnclear", drive.ErrUnclear, http.StatusServiceUnavailable, ""},
 	}
 	for _, tc := range driveCases {
 		for _, joined := range []error{
