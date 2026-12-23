@@ -10,6 +10,11 @@ Interface and behaviour changes, newest first.
   account linked up to that second. A link counts from its approval. Nothing is wiped: files
   on a computer stay, and each device must be linked again. An ordinary sign-out still leaves devices connected. It takes
   effect with a KyIdentity release that sends the notice. No schema or configuration change.
+- **The Settings menu opens on the first click.** The gear was visible for a moment before it
+  worked, so a click right after a slow page load could do nothing.
+- **A finished backup or restore drill always frees its lock at once.** A program the server
+  started in the same moment could hold the lock a little longer, and a prune or repository
+  check due then was skipped until after the next backup.
 - **A KyIdentity outage is bridged for 24 hours, was one.** On a multi-tenant install,
   signed-in people, linked devices and service tokens keep working for 24 hours after
   KyIdentity's organizations were last read, then get 503 until a read succeeds; nobody is
