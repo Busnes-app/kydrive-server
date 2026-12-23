@@ -16,8 +16,8 @@ Interface and behaviour changes, newest first.
   counts only when the notice names the account's own organization. `access_ended`, no reason
   or an unknown one signs the person out of everything as before, also during a pause.
   `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
-  expired, so no phone erases its copy. A signed KyPost request for a paused person gets `403 org_not_active`, not
-  `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
+  expired, so no phone erases its copy. A signed KyPost request for a paused person gets
+  `403 org_not_active`, not `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
   access; a `PUT` without it used to enable the account. Accounts have a new status, `paused`;
   no schema change. **Update every KyDrive replica first and KyIdentity last. Before going back
   to an older KyDrive nobody may be paused** (`docs/PERMISSIONS.md`).

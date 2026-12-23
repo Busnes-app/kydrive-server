@@ -77,7 +77,7 @@ describe('resumable upload', () => {
 
   it('takes any other 403 as a refusal, and says it goes on when a pause ends without an answer', async () => {
     const f = new File(['0123456789'], 'a.bin'), heard: boolean[] = [];
-    for (const refusal of [json({ error: 'Document access denied' }, 403), new Response('org_not_active', { status: 403 }), json({ error: 'x', code: 'org_not_active' }, 409)]) {
+    for (const refusal of [json({ error: 'Document access denied' }, 403), json({ error: 'x', code: 'e2e_only' }, 403), new Response('org_not_active', { status: 403 }), json({ error: 'x', code: 'org_not_active' }, 409)]) {
       const calls = server(() => refusal);
       await expect(sendUpload({ id: 's1', size: 10, received: 0 }, f, () => {}, { wait: now, onPaused: p => heard.push(p) })).rejects.toThrow();
       expect(calls).toHaveLength(1);
