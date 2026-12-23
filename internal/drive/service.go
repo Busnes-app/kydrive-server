@@ -33,6 +33,10 @@ type ServiceTokenInfo struct {
 	Expired   bool   `json:"expired"`
 }
 
+// provedToken starts the ID of a service token whose expiry runs from grantedAt. An ID without it
+// is from an older release, which counted from this server's own clock.
+const provedToken = "p-"
+
 // ServiceTokenExpiry is the expiry of a service token made through ctx at now. It runs from
 // grantedAt, so that a sign-out everywhere, early or late, finds the token by its expiry.
 func ServiceTokenExpiry(ctx context.Context, now time.Time) int64 {
@@ -51,7 +55,7 @@ func (s *Store) CreateServiceToken(ctx context.Context, user, workspace, name, r
 	if narrowed(ctx) {
 		return "", ErrDenied
 	}
-	id := uuid.NewString()
+	id := provedToken + uuid.NewString()
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
@@ -156,7 +160,7 @@ func (s *Store) RenewServiceToken(ctx context.Context, user, id, newToken string
 		if err := signedOutEverywhere(ctx, tx, user, workspace, grantedAt(ctx, now)); err != nil {
 			return err
 		}
-		newID := uuid.NewString()
+		newID := provedToken + uuid.NewString()
 		expires := ServiceTokenExpiry(ctx, now)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) VALUES(?,?,?,?,?,?,?,`+workspaceOrg("?")+`)`, newID, user, workspace, name, role, tokenHash(newToken), expires, workspace); err != nil {
 			return err

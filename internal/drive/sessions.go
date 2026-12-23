@@ -141,9 +141,10 @@ var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AN
 
 // serviceTokensOfSubjectSQL finds the service tokens made or renewed before a time in whole
 // seconds, expired ones too, so none is left to renew. The time a token counts from is its expiry
-// less ServiceTokenMaxTTL (ServiceTokenExpiry). It scans the table, which holds a few rows per workspace and has no index
-// by user.
-var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?`
+// less ServiceTokenMaxTTL (ServiceTokenExpiry). One of an older release is dated by this server's
+// clock, which says nothing about the order, so it counts as older than any (provedToken). It
+// scans the table, which holds a few rows per workspace and has no index by user.
+var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (id NOT LIKE '` + provedToken + `%' OR expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?)`
 
 const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND expires>? AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 

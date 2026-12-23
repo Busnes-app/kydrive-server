@@ -151,6 +151,50 @@ func TestSignOutElsewhereCountsLiveServiceTokens(t *testing.T) {
 	}
 }
 
+// A token of an older release was dated by this server's clock, which may have been ahead. It ends
+// with any sign-out everywhere, however late its date; one of this release goes by its proof.
+func TestSignOutEverywhereRevokesOlderServiceTokens(t *testing.T) {
+	t.Parallel()
+	st, w, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	ssoManagers(t, st, w, "ann", "bob")
+	limit := time.Now().Truncate(time.Second)
+	for i, ahead := range []time.Duration{-time.Hour, 0, 5 * time.Minute, 24 * time.Hour} {
+		for _, user := range []string{"ann", "bob"} {
+			id := fmt.Sprintf("0c5f0e7e-0000-4000-8000-00000000000%d", i) // as uuid.NewString makes them
+			if err := drive.ExecSQL(ctx, d, `INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) VALUES(?,?,?,'Old','reader',?,?,(SELECT org_id FROM drive_workspaces WHERE id=?))`, id+user, user, w.ID, id+user, limit.Add(ahead+drive.ServiceTokenMaxTTL).Unix(), w.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	later := signInAt(t, d, "ann", "sid-new", limit)
+	if _, err := d.CreateServiceToken(later.ctx, "ann", w.ID, "New", "reader", "new"); err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := d.RenewServiceToken(later.ctx, "ann", "0c5f0e7e-0000-4000-8000-000000000000ann", "renewed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, jti := range []string{"first", "repeated"} {
+		signOutEverywhere(t, st, "ann", jti, limit)
+		for q, want := range map[string]int{
+			`SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id='ann' AND name='Old' AND id<>'` + renewed.ID + `'`: 0,
+			`SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id='ann'`:                                             2,
+			`SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id='bob'`:                                             4,
+			`SELECT COUNT(*) FROM drive_events WHERE user_id='ann' AND action='service.token_revoked'`:                                    3,
+		} {
+			if n, err := drive.QueryInt(ctx, d, q); err != nil || n != want {
+				t.Errorf("%s: %s: %d, want %d: %v", jti, q, n, want, err)
+			}
+		}
+	}
+	for _, token := range []string{"new", "renewed"} {
+		if _, _, err := d.ServiceToken(ctx, token); err != nil {
+			t.Errorf("%s, from after the sign-out: %v", token, err)
+		}
+	}
+}
+
 // An ordinary sign-out, of one login or of the account's browser sessions, ends no service token.
 func TestOrdinarySignOutKeepsServiceTokens(t *testing.T) {
 	t.Parallel()

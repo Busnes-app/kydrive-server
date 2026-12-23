@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -332,8 +333,8 @@ func (f *fakeKySignOn) reasonToken(t *testing.T, sub, sid, jti string, reason an
 }
 
 // A logout whose cause is the org ends nothing: KyDrive reads the org's status, says so, and
-// acknowledges. If it cannot be read the token is refused with 503 and comes again. The same
-// login's logout without a reason, sent when the person's own access ends, ends it.
+// acknowledges. The same login's logout without a reason, sent when the person's own access ends,
+// ends it.
 func TestLogoutOfAStoppedOrg(t *testing.T) { // not parallel: newFakeKySignOn
 	m, f := multiSSO(t)
 	f.org = "org-a"
@@ -341,14 +342,6 @@ func TestLogoutOfAStoppedOrg(t *testing.T) { // not parallel: newFakeKySignOn
 	me := func() *httptest.ResponseRecorder { return send(t, m.srv, "GET", "/api/auth/me", "", cookie, "") }
 	post := func(jti string, reason any) *httptest.ResponseRecorder {
 		return postLogout(m.srv, f.reasonToken(t, "ann", "sid-1", jti, reason))
-	}
-
-	// KyIdentity does not answer: nothing is acknowledged and nothing ends.
-	f.down = true
-	unavailable(t, "logout, status unreadable", post("j1", "org_not_active"))
-	f.down = false
-	if !signedIn(t, m.srv, cookie) {
-		t.Fatal("a logout that could not be judged ended the session")
 	}
 
 	// The mirror says active and KyIdentity says suspended: read before it is acknowledged.
@@ -472,6 +465,68 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 		c.paused("paused during the notice")
+	})
+	// KyIdentity's org list cannot be read either: the sign-in ends all the same and the notice
+	// waits, unspent. Repeated, it ends nothing more: not the next sign-in, not a device or token.
+	for _, names := range []string{"one sign-in", "every earlier sign-in"} {
+		t.Run("org list down, "+names, func(t *testing.T) {
+			m, f, c := setup(t)
+			sid := "sid-1"
+			if names != "one sign-in" {
+				sid = ""
+			}
+			sent := time.Now()
+			notice := f.reasonToken(t, "sub-a1", sid, "j1", "org_not_active")
+			// KyIdentity gives up on the delivery while the list hangs.
+			ctx, giveUp := context.WithCancel(t.Context())
+			f.orgFeed = func(_ http.ResponseWriter, r *http.Request) { giveUp(); <-r.Context().Done() }
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/sso/kysignon/backchannel-logout", strings.NewReader(url.Values{"logout_token": {notice}}.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			unavailable(t, "org list hangs", serve(m.srv, r))
+			f.orgFeed = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }
+			left(t, "org list down", c, served(t))
+			if got := ssoLoginAt(t, m.srv, f, "sub-a1", "sid-1", sent); sessionCookie(got) != nil {
+				t.Fatal("the ended sign-in came back")
+			}
+			next := sessionCookie(ssoLoginAt(t, m.srv, f, "sub-a1", "sid-2", time.Now().Add(2*time.Second)))
+			for range 2 {
+				unavailable(t, "repeated", postLogout(m.srv, notice))
+			}
+			left(t, "repeated", c, served(t))
+			if !signedIn(t, m.srv, next) {
+				t.Fatal("the repeat ended a later sign-in")
+			}
+			if n := m.count(t, `SELECT COUNT(*) FROM sso_logout_tokens`); n != 0 {
+				t.Fatal("the notice was spent")
+			}
+			f.orgFeed, f.orgs = nil, orgList("org-a", "suspended", 90, `{}`)
+			if w := postLogout(m.srv, notice); w.Code != http.StatusOK {
+				t.Fatalf("org list back: %d %s", w.Code, w.Body)
+			}
+			left(t, "suspended", c, func(what string, got *httptest.ResponseRecorder) { orgNotActive(t, what, got) })
+			f.orgs = orgList("org-a", "active", 91, `{}`)
+			if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			left(t, "active again", c, served(t))
+			if !signedIn(t, m.srv, next) {
+				t.Fatal("the later sign-in did not outlive the pause")
+			}
+		})
+	}
+	t.Run("org list down, account paused already", func(t *testing.T) {
+		m, f, c := setup(t)
+		m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
+		f.down = true
+		unavailable(t, "org list down", postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")))
+		c.paused("org list down")
+	})
+	t.Run("org list down, its devices", func(t *testing.T) {
+		m, f, c := setup(t)
+		f.down = true
+		sid := "devices." + strconv.FormatInt(time.Now().Add(time.Second).Unix(), 10) + ".a"
+		unavailable(t, "org list down", postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, "j1", "org_not_active")))
+		c.work("org list down")
 	})
 	t.Run("its devices", func(t *testing.T) {
 		m, f, c := setup(t)

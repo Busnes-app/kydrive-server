@@ -85,6 +85,63 @@ func TestUserErasedIsFinal(t *testing.T) {
 	}
 }
 
+// The list of erasures is not what ends an erased person's access: KyIdentity sends user.erased for
+// each, and that alone ends their session, computer and service token, with the list unreadable.
+// One poll reads the list past its page of 500, too.
+func TestErasedPersonLosesAccessAtOnce(t *testing.T) { // not parallel: newFakeKySignOn
+	t.Run("its own notice", func(t *testing.T) {
+		m, f := multiSSO(t)
+		m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+		c := newCredentials(t, m)
+		c.work("before")
+		f.down = true
+		if w := hook(t, m.srv, "user.erased", scimBody("sub-a1", false, 2, "org-a")); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		for what, got := range c.answers() {
+			if got.Code != http.StatusUnauthorized && !strings.Contains(got.Body.String(), `"authenticated":false`) {
+				t.Fatalf("%s: %d %s, want ended", what, got.Code, got.Body)
+			}
+		}
+		if len(f.asked) != 0 {
+			t.Fatal("the list was read")
+		}
+	})
+	t.Run("the 501st of the list", func(t *testing.T) {
+		m, f := multiSSO(t)
+		recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+		f.org = erasedOrg
+		cookie := sessionCookie(ssoLogin(t, m.srv, f, "fay", "sid-1"))
+		if !signedIn(t, m.srv, cookie) {
+			t.Fatal("not signed in")
+		}
+		f.erasedFeed = func(since, limit int64) string {
+			var page []string
+			for rev := since + 1; rev <= 501 && int64(len(page)) < limit; rev++ {
+				sub := fmt.Sprint("gone-", rev)
+				if rev == 501 {
+					sub = "fay"
+				}
+				page = append(page, fmt.Sprintf(`{"sub":%q,"org_id":%q,"revision":%d}`, sub, erasedOrg, rev))
+			}
+			next := ""
+			if int64(len(page)) == limit {
+				next = fmt.Sprintf(`,"next":"%d"`, since+limit)
+			}
+			return `{"subjects":[` + strings.Join(page, ",") + `]` + next + `}`
+		}
+		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_erasures`); n != 501 {
+			t.Fatalf("%d erasures after one poll, want 501", n)
+		}
+		if signedIn(t, m.srv, cookie) {
+			t.Fatal("still signed in")
+		}
+	})
+}
+
 // The poll reads KyIdentity's erased list before the orgs, applies each entry, and resumes
 // after the last revision. An entry naming an account in another org is not applied, and a
 // failed read stops the poll before the orgs.

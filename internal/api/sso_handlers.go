@@ -495,12 +495,6 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	// delivery and changes nothing, and a failed revocation leaves it for the retry.
 	token := store.LogoutToken{JTI: claims.JTI, Expires: claims.Expires}
 	rec := &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session"}
-	fenceUntil := s.now().Add(store.SSOLogoutFence)
-	org := ""
-	if s.multi() {
-		org = claims.OrgID
-	}
-	var other int
 	if !claims.DevicesBefore.IsZero() {
 		rec.Resource = "device"
 		// A KyIdentity restored from a backup asks for a new sign-in (sso.ReasonSignInAgain): the
@@ -509,23 +503,15 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		// neither is ever wiped.
 		expire := claims.Reason == sso.ReasonSignInAgain || served != ""
 		// Whole seconds again: round up so a device or service token from that same second goes too.
-		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, org, claims.DevicesBefore.Add(time.Second), expire, token)
+		var other int
+		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, s.logoutOrg(claims), claims.DevicesBefore.Add(time.Second), expire, token)
 		if other > 0 {
 			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) or service token(s) elsewhere; left them", claims.OrgID, other)
 		}
 		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil && other == 0 {
 			rec.UserID = user.ID
 		}
-	} else if claims.SessionID != "" {
-		other, err = s.store.Sessions().EndSSOSession(r.Context(), claims.SessionID, org, fenceUntil, token)
-		// A sid is one login of one account, so another org's session is a KyIdentity bug: it
-		// is left alone and reported.
-		if other > 0 {
-			log.Printf("ALERT sso: back-channel logout for sid in org %s also matched %d session(s) elsewhere; left them", claims.OrgID, other)
-		}
-	} else {
-		// iat has whole-second precision: round up so a login from that same second ends too.
-		err = s.store.Sessions().EndSSOSubject(r.Context(), "kysignon", claims.Subject, claims.IssuedAt.Add(time.Second), fenceUntil, token)
+	} else if err = s.endSignIn(r.Context(), claims, token); claims.SessionID == "" {
 		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil {
 			rec.UserID = user.ID
 			// A subject is one account in one org, so a mismatch is a KyIdentity bug. The logout
@@ -557,18 +543,61 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	w.WriteHeader(http.StatusOK)
 }
 
+// logoutOrg is the org a verified logout is limited to, "" on a single-tenant install.
+func (s *Server) logoutOrg(claims *sso.LogoutClaims) string {
+	if !s.multi() {
+		return ""
+	}
+	return claims.OrgID
+}
+
+// endSignIn ends the sign-in a verified logout names, its sid's or every earlier one of its
+// subject, fences it and spends token with that.
+func (s *Server) endSignIn(ctx context.Context, claims *sso.LogoutClaims, token store.LogoutToken) error {
+	fenceUntil := s.now().Add(store.SSOLogoutFence)
+	if claims.SessionID == "" {
+		// iat has whole-second precision: round up so a login from that same second ends too.
+		return s.store.Sessions().EndSSOSubject(ctx, "kysignon", claims.Subject, claims.IssuedAt.Add(time.Second), fenceUntil, token)
+	}
+	other, err := s.store.Sessions().EndSSOSession(ctx, claims.SessionID, s.logoutOrg(claims), fenceUntil, token)
+	// A sid is one login of one account, so another org's session is a KyIdentity bug: it is left
+	// alone and reported.
+	if other > 0 {
+		log.Printf("ALERT sso: back-channel logout for sid in org %s also matched %d session(s) elsewhere; left them", claims.OrgID, other)
+	}
+	return err
+}
+
 var errStillServed = errors.New("the account's own update has not arrived, and its devices and service tokens still work")
 
 // orgReadLimit bounds the org reading a logout waits for: KyIdentity gives up on a delivery
 // after ten seconds.
 const orgReadLimit = 8 * time.Second
 
+// endUnread ends, as expired, the sign-in named by a stopped org's logout when the org could not be
+// read and KyDrive still serves the account by its last reading. The token is not spent. One that
+// names devices names no sign-in, and an account that is refused itself keeps its own. If the org is
+// stopped indeed, the person signs in once more after it returns.
+func (s *Server) endUnread(ctx context.Context, claims *sso.LogoutClaims, account string) error {
+	if !claims.DevicesBefore.IsZero() {
+		return nil
+	}
+	// The failed reading may have used up the request's time.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if user, err := s.store.Users().GetUserByID(ctx, account); err == nil && user.Status != "active" {
+		return nil
+	}
+	return s.endSignIn(ctx, claims, store.LogoutToken{})
+}
+
 // keepForOrg answers a logout whose only cause is that the org, or the app, was stopped, if
 // KyDrive refuses the account by now: its org is not active, or its own update said that it is
 // paused or ended. Every request of it is then 403 org_not_active and works again later, so
 // nothing ends, and the token is not spent: when the person's own access ends, the same logout
-// comes without a reason. The org is read from KyIdentity first; KyIdentity sends a token again
-// after a 503.
+// comes without a reason. The org is read from KyIdentity first; while that fails the answer is 503
+// and KyIdentity sends the token again, but the sign-in it names does not go on until then
+// (endUnread).
 //
 // While KyDrive still serves the account it reports served, the account, with nothing answered: its
 // update may be late or lost, so the sign-in the token names ends, as expired. A late token, one
@@ -589,12 +618,16 @@ func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.
 	stopped := false
 	if s.multi() {
 		known, err := s.store.Drive().OrgStanding(ctx, claims.OrgID)
-		if err == nil || !known && errors.Is(err, drive.ErrDenied) {
+		serving := err == nil
+		if serving || !known && errors.Is(err, drive.ErrDenied) {
 			if err = s.pollOrgs(ctx); err == nil {
 				_, err = s.store.Drive().OrgStanding(ctx, claims.OrgID)
 			}
 		}
 		if err != nil && !errors.Is(err, drive.ErrOrgNotActive) && !errors.Is(err, drive.ErrDenied) {
+			if serving {
+				err = errors.Join(err, s.endUnread(r.Context(), claims, user.ID))
+			}
 			return "", s.logoutWaits(w, err)
 		}
 		stopped = err != nil
