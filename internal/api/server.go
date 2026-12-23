@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -1101,9 +1102,9 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
 // cause is logged, never sent.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	if code := qmark.Interrupted(err); code != "" {
-		// PostgreSQL's text for these can quote a row, and says no more than the code.
-		log.Printf("[API] store unavailable: transaction interrupted (SQLSTATE %s)", code)
+	// PostgreSQL's text can quote a value, so its errors are logged by their code alone.
+	if code := cmp.Or(qmark.Interrupted(err), qmark.SQLState(err)); code != "" {
+		log.Printf("[API] store unavailable: PostgreSQL error (SQLSTATE %s)", code)
 	} else {
 		log.Printf("[API] store unavailable: %v", err)
 	}

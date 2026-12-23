@@ -354,21 +354,30 @@ func TestSaveInterruptedOnEveryAttemptIsRetryable(t *testing.T) {
 	}
 }
 
-// The log names an interrupted transaction by its code alone. Not parallel: it reads the log.
-func TestInterruptedRequestLogsNoDetail(t *testing.T) {
+// The log names a PostgreSQL error by its code alone. Not parallel: it reads the log.
+func TestUnavailableLogsNoDatabaseDetail(t *testing.T) {
 	srv, _, _ := setupTestServer(t)
-	failed := fmt.Errorf("publish Payroll.pdf: %w", &pgconn.PgError{Severity: "ERROR", Code: "40001", Message: "Payroll.pdf"})
-	var out bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&out)
-	w := httptest.NewRecorder()
-	api.DriveCompletionErrorForTest(srv, w, failed)
-	log.SetOutput(old)
-	if w.Code != 503 || w.Header().Get("Retry-After") != "5" || strings.Contains(w.Body.String(), "Payroll") {
-		t.Errorf("%d Retry-After=%q %s", w.Code, w.Header().Get("Retry-After"), w.Body)
-	}
-	if !strings.Contains(out.String(), "transaction interrupted (SQLSTATE 40001)") || strings.Contains(out.String(), "Payroll") {
-		t.Errorf("logged %q", out.String())
+	conflict := &pgconn.PgError{Severity: "ERROR", Code: "40001", Message: "Payroll.pdf"}
+	for _, c := range []struct {
+		code string
+		err  error
+	}{
+		{"40001", fmt.Errorf("publish Payroll.pdf: %w", conflict)},
+		{"40001", errors.New("publish " + conflict.Error())}, // the code only in the text
+		{"22P02", fmt.Errorf("%w: %w", drive.ErrHeld, &pgconn.PgError{Severity: "ERROR", Code: "22P02", Message: "Payroll.pdf"})},
+	} {
+		var out bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&out)
+		w := httptest.NewRecorder()
+		api.DriveCompletionErrorForTest(srv, w, c.err)
+		log.SetOutput(old)
+		if w.Code != 503 || w.Header().Get("Retry-After") != "5" || strings.Contains(w.Body.String(), "Payroll") {
+			t.Errorf("%s: %d Retry-After=%q %s", c.code, w.Code, w.Header().Get("Retry-After"), w.Body)
+		}
+		if !strings.Contains(out.String(), "PostgreSQL error (SQLSTATE "+c.code+")") || strings.Contains(out.String(), "Payroll") {
+			t.Errorf("%s: logged %q", c.code, out.String())
+		}
 	}
 }
 
