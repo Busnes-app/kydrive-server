@@ -213,7 +213,7 @@ describe('vault client', () => {
     expect([heard[0], heard.at(-1)]).toEqual([true, false]);
     expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
     expect(fake.uploads.size).toBe(1);
-  });
+  }, 20_000); // 8 MB are hashed again after each stop
 
   // The pause may start right after the server took a write: what it took is not sent again.
   for (const [what, step] of [['version', /\/complete$/], ['item', /\/items\//]] as const) it(`does not save the ${what} again when the org stops right after it was saved`, async () => {
@@ -306,6 +306,84 @@ describe('vault client', () => {
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
       expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
     });
+
+  // A success is no proof either: something in between can answer in place of the server. The page asks
+  // again until the checked tree has exactly this version, and this item.
+  for (const [what, step, replace] of [['version of a new file', /\/complete$/, false], ['new version', /\/complete$/, true], ['item', /\/items\//, false]] as const) for (const always of [false, true])
+    it(`does not take a success for the ${what} that never reached the server for saved${always ? ', however often' : ''}`, async () => {
+      const { s, vault } = await readyVault();
+      if (replace) await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+      const call = vi.spyOn(fake.bridge, 'call'), kept: Kept = {}, why: (string | undefined)[] = [], item = replace ? s.list('')[0] : undefined;
+      const version = (id: string) => fake.versions.get(id)?.manifest.number;
+      let swallowed = 0, off = false;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (off || init?.method !== 'POST' || !step.test(String(input)) || swallowed && !always) return fake.fetch(input, init);
+        swallowed++;
+        return new Response(null, { status: 204 });
+      });
+      const send = () => s.upload(vault, '', new File(['two!'], 'a.txt'), 'a.txt', () => {}, item, (on, reason) => { if (on) why.push(reason); }, work => work(), kept);
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const first = send().then(() => 'saved', (e: Error) => e.message);
+        await elapse(first);
+        expect([await first, why, swallowed]).toEqual(always ? [MAYBE_SAVED, [CHECKING, CHECKING, CHECKING], 4] : ['saved', [CHECKING], 1]);
+        if (always) {
+          expect(s.list('').map(i => version(i.id))).toEqual(replace ? [1] : []);
+          off = true;
+          await send();
+        }
+      } finally { vi.useRealTimers(); }
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+      expect(s.list('').map(i => [i.name, version(i.id)])).toEqual([['a.txt', replace ? 2 : 1]]);
+      expect(kept.sending).toBeUndefined();
+    });
+
+  it('says so when a new folder that was answered with a success is not there', async () => {
+    const { s } = await readyVault(), folder = { Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Folder' } as const;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).includes('/items/') ? new Response(null, { status: 204 }) : fake.fetch(input, init));
+    await expect(s.change(folder)).rejects.toThrow('it is not in the workspace');
+    vi.stubGlobal('fetch', fake.fetch);
+    await s.change(folder);
+    expect(s.list('').map(i => i.name)).toEqual(['Folder']);
+  });
+
+  it('does not believe a session that calls the version saved', async () => {
+    const { s, vault } = await readyVault();
+    let lied = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (lied || !String(input).endsWith('/uploads')) return fake.fetch(input, init);
+      lied = true;
+      return Response.json({ committed: true });
+    });
+    const kept: Kept = {}, send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+    await expect(send()).rejects.toThrow();
+    expect([s.list(''), kept.sending]).toEqual([[], undefined]);
+    await send();
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // An offset that a refusal names confirms no part: only a part that was taken, or the session's own
+  // state, does.
+  it('keeps the sealed content when only a 409 says that every part is there', async () => {
+    const { s, vault } = await readyVault();
+    const kept: Kept = {}, held: boolean[] = [];
+    let size = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/complete') && !held.length) { held.push(!!kept.sending?.sealed); return Response.json({ error: 'The upload is incomplete.' }, { status: 409 }); }
+      if (init?.method === 'PUT' && url.startsWith('/api/vault-uploads/') && !size) {
+        size = kept.sending!.manifest.size;
+        return Response.json({}, { status: 409, headers: { 'Upload-Offset': String(size) } });
+      }
+      return fake.fetch(input, init);
+    });
+    const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+    await expect(send()).rejects.toThrow('incomplete');
+    expect(size).toBeGreaterThan(0);
+    expect(held).toEqual([true]);
+    await send();
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
 
   // The sealed content goes only when the server has confirmed every part of it.
   for (const wrong of [false, true]) it(`keeps the sealed content until every part is confirmed${wrong ? ', and longer if the server counts wrong' : ''}`, async () => {
