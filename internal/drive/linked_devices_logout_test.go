@@ -48,6 +48,7 @@ func TestEndLinkedDevices(t *testing.T) {
 	}
 	pending := approveFor(t, d, ann, "phone")
 	cutoff := time.Now()
+	time.Sleep(time.Until(cutoff.Truncate(time.Second).Add(time.Second))) // approvals keep whole seconds
 	annAgain := signInAt(t, d, "ann", "sid-again", cutoff.Add(time.Second))
 	later := link(annAgain, "desktop")
 
