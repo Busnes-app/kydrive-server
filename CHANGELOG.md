@@ -23,6 +23,13 @@ Interface and behaviour changes, newest first.
   organization, a sign-out everywhere, a password change or a KyIdentity or KyDrive restored from a
   backup. An administrator's locked "keep files" policy goes on counting here. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
+- **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
+  files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
+  they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
+  of an encrypted workspace is compressed as well, and checked while the rest of it is still
+  arriving. Nothing is shown before the whole check has passed. On a 50 Mbit/s line a workspace of 200
+  files opens in 2.3 s instead of 3.5 s, one of 2,000 files in 4.7 s instead of 8.8 s. A page that was
+  open during an update says "Reload the page" when it needs a file the new release no longer has.
 - **Retry no longer saves a file twice in an encrypted workspace.** When the connection was lost
   just as a file was saved, the upload showed an error, and Retry saved the file a second time.
   The page now says that the file may already be saved and checks that by itself. If it can't,

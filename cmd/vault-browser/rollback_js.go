@@ -110,6 +110,15 @@ func (j jsTransport) FeedAfter(after int64, lengths []int64) ([]vault.FeedEntry,
 	return out.Entries, out.Whole, err
 }
 
+// MoreFeed asks for the next part of a feed read from its start.
+func (j jsTransport) MoreFeed() ([]vault.FeedEntry, error) {
+	var out struct {
+		Entries []vault.FeedEntry `json:"entries"`
+	}
+	err := j.call("moreFeed", nil, &out)
+	return out.Entries, err
+}
+
 func (j jsTransport) Checkpoint(log string) (vault.Checkpoint, bool, error) {
 	var out struct {
 		Checkpoint *vault.Checkpoint `json:"checkpoint"`
