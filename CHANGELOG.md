@@ -4,6 +4,8 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
+  restore**, instead of one command for each.
 - **Retry no longer saves a file twice in an encrypted workspace.** When the connection was lost
   just as a file was saved, the upload showed an error, and Retry saved the file a second time.
   The page now says that the file may already be saved and checks that by itself. If it can't,

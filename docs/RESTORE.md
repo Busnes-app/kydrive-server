@@ -148,7 +148,10 @@ answers the next reports `stale`; KyDrive keeps no grant for those orgs and stop
 them (logged `ALERT storage pool`). Never change a sequence by hand: list them with
 `kydrive-server storage-seq` (org, KyDrive's sequence, KyIdentity's), then run
 `kydrive-server storage-seq -org <org ID> -past <KyIdentity's sequence>` for each. The next
-report applies, and the org writes again once it is answered.
+report applies, and the org writes again once it is answered. To do it for every org at once,
+stop every KyDrive server and run `kydrive-server storage-seq -all`: each org's next report counts
+from the current time in milliseconds, which is past any number KyIdentity holds, and orgs that
+were already answered `stale` are reported again. It writes one line to the platform log.
 
 The restore reset clears the bulk suite-group cursor and staged memberships. Before
 exposing the restored cell, let the elected worker scan KyIdentity's group feed from
