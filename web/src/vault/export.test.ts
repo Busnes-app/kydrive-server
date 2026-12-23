@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { HttpError } from '../pages/drive/client';
 import type { Item, VaultSession } from './client';
-import { Zip, crc32, doneStore, intoFolder, intoZips, listText, missing, plan, safeName, save, stillThere } from './export';
+import { Stopped, Zip, crc32, doneStore, intoFolder, intoZips, listText, missing, plan, safeName, save, stillThere } from './export';
 import type { Done, Options, Place, Sink } from './export';
 import { FakeFolder } from './fake.test-support';
 
@@ -14,11 +14,13 @@ class Files {
   reads: string[] = [];
   current = '';
   reduced = false;
+  gaveUp = 0;
+  opens: () => void = () => {};
   refuse: Record<string, string> = {};
   content = new Map<string, () => Promise<Uint8Array[]>>();
   up: () => void = () => {};
   constructor(readonly tree: Record<string, Item[]>) {}
-  async open(v: string) { this.opened.push(v); if (this.refuse[v]) throw new Error(this.refuse[v]); this.current = v; }
+  async open(v: string) { this.opened.push(v); this.opens(); if (this.refuse[v]) throw new Error(this.refuse[v]); this.current = v; }
   async loadTree() {}
   assurance() { return { reduced: this.reduced }; }
   list(parent: string) { return this.tree[this.current].filter(i => i.parent === parent); }
@@ -35,7 +37,7 @@ const file = (id: string, name: string, parent = '', over: Partial<Item> = {}): 
 const folder = (id: string, name: string, parent = '', over: Partial<Item> = {}): Item => ({ id, kind: 'folder', parent, state: 'live', latest: 0, name, ...over });
 const MINE: Place[] = [{ vault: 'v1', name: 'My files' }];
 const never = () => false;
-const planned = (f: Files, places = MINE, limit = Infinity) => plan(f.session, places, limit, never);
+const planned = (f: Files, places = MINE, limit = Infinity) => plan(f.session, places, limit, { stopped: never, waiting: () => {}, wait: async () => {} });
 const options = (over: Partial<Options> = {}): Options => ({ done: {}, keep: async () => {}, stopped: never, on: () => {}, wait: async () => {}, ...over });
 
 describe('names', () => {
@@ -123,8 +125,11 @@ describe('save into a folder', () => {
     root.remove('My files/Trip/a.txt');
     root.write('My files/b (2).txt', 'edited');
     expect(await stillThere(root.handle, p.files, done)).toEqual({});
-    f.tree.v1[2].latest = 2;
     expect(await stillThere(new FakeFolder().handle, p.files, done)).toEqual({});
+    // A newer version is not the one that was saved.
+    f.tree.v1[2].latest = 2;
+    expect(await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options({ done }))).toMatchObject({ saved: 1, earlier: 1 });
+    expect(f.reads).toEqual(['b@2']);
   });
 
   it('looks again when a file changed or was deleted meanwhile', async () => {
@@ -150,6 +155,50 @@ describe('save into a folder', () => {
     expect(waiting.at(-1)).toBe(false);
     expect(r).toMatchObject({ saved: 2, problems: [], stopped: '' });
     expect(root.files()['My files/Trip/a.txt']).toBe('a at last');
+  });
+
+  it('slows down at the limit of requests, and never calls a file missing for it', async () => {
+    const f = two(), root = new FakeFolder(), waits: number[] = [];
+    let refused = 0;
+    f.content.set('a', async () => { if (refused++ < 4) throw new HttpError('rate_limit_exceeded', 429); return [enc.encode('a at last')]; });
+    const r = await save(f.session, await planned(f), intoFolder(root.handle), options({ wait: async s => { waits.push(s); } }));
+    expect(waits).toEqual([5, 15, 30, 60]);
+    expect(r).toMatchObject({ saved: 2, problems: [], stopped: '' });
+    // One that never ends is a server that is away, not a missing file.
+    f.content.set('a', async () => { throw new HttpError('rate_limit_exceeded', 429); });
+    const never = await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options());
+    expect(never.stopped).toContain('could not be reached for several minutes');
+    expect(never.problems).toEqual([]);
+  });
+
+  it('waits to open a workspace too, whether KyDrive or KyIdentity is busy', async () => {
+    const f = two(), waits: number[] = [], said: boolean[] = [], pause = { stopped: never, waiting: (now: boolean) => said.push(now), wait: async (s: number) => { waits.push(s); } };
+    let turn = 0;
+    f.opens = () => { if (turn++ === 0) throw new HttpError('rate_limit_exceeded', 429); if (turn === 2) { f.gaveUp++; throw new Error('The record could not be read'); } };
+    const p = await plan(f.session, MINE, Infinity, pause);
+    expect(p).toMatchObject({ closed: [], files: [{}, {}] });
+    expect([waits, said]).toEqual([[5, 15], [true, true, false]]);
+    turn = 0;
+    const r = await save(f.session, p, intoFolder(new FakeFolder().handle), options({ wait: pause.wait }));
+    expect(r).toMatchObject({ saved: 2, stopped: '' });
+    expect(waits).toEqual([5, 15, 5, 15]);
+  });
+
+  it('lists the other workspaces when one never answers, and waits for it only once', async () => {
+    const f = new Files({ v1: [], v2: [], v3: [file('a', 'a.txt')] }), waits: number[] = [];
+    f.opens = () => { if (f.opened.at(-1) !== 'v3') throw new HttpError('Vault unavailable', 503); };
+    const p = await plan(f.session, ['v1', 'v2', 'v3'].map(v => ({ vault: v, name: v })), Infinity, { stopped: never, waiting: () => {}, wait: async s => { waits.push(s); } });
+    expect(p.closed.map(x => x.path)).toEqual(['v1', 'v2']);
+    expect(p.files).toHaveLength(1);
+    expect(waits.reduce((a, b) => a + b, 0)).toBe(290);
+  });
+
+  it('ends a wait at once when the person stops', async () => {
+    const f = two(), at = Date.now();
+    let stop = false;
+    f.opens = () => { throw new TypeError('Failed to fetch'); };
+    await expect(plan(f.session, MINE, Infinity, { stopped: () => stop, waiting: () => { setTimeout(() => { stop = true; }, 50); } })).rejects.toBeInstanceOf(Stopped);
+    expect(Date.now() - at).toBeLessThan(2000);
   });
 
   it.each<[string, () => unknown, string]>([
@@ -189,6 +238,7 @@ async function entries(zip: Blob) {
     const [crc, size, length, local] = [v.getUint32(at + 16, true), v.getUint32(at + 24, true), v.getUint16(at + 28, true), v.getUint32(at + 42, true)];
     const name = dec.decode(b.subarray(at + 46, at + 46 + length)), start = local + 30 + v.getUint16(local + 26, true), content = b.subarray(start, start + size);
     expect(dec.decode(b.subarray(local + 30, start))).toBe(name);
+    expect([v.getUint16(at + 8, true), v.getUint16(local + 6, true)]).toEqual([0x800, 0x800]); // UTF-8 names
     expect(crc32(content)).toBe(crc);
     out[name] = dec.decode(content);
     at += 46 + length;

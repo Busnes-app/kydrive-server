@@ -24,8 +24,8 @@ export type Sink = { folder(path: string[]): Promise<void>; file(f: Wanted, read
 
 // What a browser that cannot write into a folder puts together: measured to 4 GB in Firefox and
 // WebKit on a computer. PHONE is a cautious guess, not a measurement.
-export const COMPUTER = { file: 4e9, zip: 1e9 };
-export const PHONE = { file: 5e8, zip: 2.5e8 };
+export const COMPUTER = { file: 3.5 * 1024 ** 3, zip: 1024 ** 3 };
+export const PHONE = { file: 500 * 1024 ** 2, zip: 250 * 1024 ** 2 };
 
 // Stopped ends the whole download: the user, the disk or the server. Everything else is one file's.
 export class Stopped extends Error {}
@@ -55,17 +55,44 @@ export function safeName(name: string, taken: Set<string>): string {
 
 const text = (e: unknown) => e instanceof Error ? e.message : 'It could not be opened.';
 
+// Pause is how a wait looks to the caller. wait ends early once stopped says so.
+export type Pause = { stopped: () => boolean; waiting: (now: boolean) => void; wait?: (seconds: number) => Promise<void> };
+// OUTAGE is how long, in seconds, a server that does not answer or is too busy is waited for.
+const OUTAGE = [5, 15, 30, 60, 60, 60, 60];
+const slow = (e: unknown) => e instanceof TypeError || e instanceof HttpError && (e.status >= 500 || e.status === 429);
+
+// patient does work again until the server takes it: for OUTAGE in all, turns counts how far that
+// is. It says whether it had to wait. Any other failure of work is the caller's.
+async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, turns = { n: 0 }): Promise<boolean> {
+  const wait = o.wait ?? (async seconds => { for (let n = seconds * 4; n > 0 && !o.stopped(); n--) await new Promise(r => setTimeout(r, 250)); });
+  for (let waited = false; ; waited = true) {
+    const before = s.gaveUp;
+    try { await work(); if (waited) o.waiting(false); return waited; } catch (e) {
+      // gaveUp: KyIdentity was too busy, whatever the check that needed it made of that.
+      if (!slow(e) && s.gaveUp === before) throw e;
+      if (turns.n === OUTAGE.length) throw new Stopped(OFFLINE);
+    }
+    o.waiting(true);
+    await wait(OUTAGE[turns.n++]);
+    if (o.stopped()) throw new Stopped('You stopped it.');
+  }
+}
+const enter = async (s: VaultSession, vault: string) => { await s.open(vault); await s.loadTree(); };
+
 // plan opens each place and lists what will be saved. limit is the largest file this browser saves.
-export async function plan(s: VaultSession, places: Place[], limit: number, stopped: () => boolean): Promise<Plan> {
-  const out: Plan = { files: [], folders: [], size: 0, problems: [], closed: [], renamed: [] }, roots = new Set<string>();
+export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause): Promise<Plan> {
+  const out: Plan = { files: [], folders: [], size: 0, problems: [], closed: [], renamed: [] }, roots = new Set<string>(), turns = { n: 0 };
   for (const place of places) {
-    if (stopped()) throw new Stopped();
+    if (o.stopped()) throw new Stopped();
     try {
-      await s.open(place.vault);
-      await s.loadTree();
+      await patient(s, () => enter(s, place.vault), o, turns);
       // The files view asks before it shows such a workspace; so nothing is saved from it either.
       if (s.assurance().reduced) throw new Error('This device has nothing earlier to compare it with. Open the workspace once, then download again.');
-    } catch (e) { out.closed.push({ path: place.name, reason: text(e) }); continue; }
+    } catch (e) {
+      if (o.stopped()) throw new Stopped();
+      out.closed.push({ path: place.name, reason: text(e) });
+      continue;
+    }
     const root = safeName(place.name, roots);
     if (root !== place.name) out.renamed.push({ from: place.name, to: root });
     out.folders.push([root]);
@@ -94,12 +121,7 @@ export const saved = (done: Done, f: Wanted) => done[key(f)]?.latest === f.item.
 export type Progress = { files: number; bytes: number; name: string; waiting: boolean };
 export type Options = { done: Done; keep: (done: Done) => Promise<void>; stopped: () => boolean; on: (p: Progress) => void; wait?: (seconds: number) => Promise<void> };
 
-// OUTAGE is how long save waits, in seconds, for a server that answers nothing, before it stops.
-const OUTAGE = [5, 15, 30, 60, 60, 60, 60];
-const sleep = (seconds: number) => new Promise<void>(r => setTimeout(r, seconds * 1000));
-
 export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Promise<Report> {
-  const wait = o.wait ?? sleep;
   const report: Report = { saved: 0, earlier: 0, total: p.files.length + p.problems.length, problems: [...p.problems], closed: p.closed, renamed: [...p.renamed], stopped: '' };
   const progress: Progress = { files: 0, bytes: 0, name: '', waiting: false };
   const show = (change: Partial<Progress>) => o.on({ ...Object.assign(progress, change) });
@@ -110,23 +132,11 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
     if (path.join('/') !== f.path.join('/')) report.renamed.push({ from: f.shown, to: path.join('/') });
   };
   const check = () => { if (o.stopped()) throw new Stopped('You stopped it.'); };
-  // reachable: a server that still answers has a problem with this one file only.
-  const reachable = async (vault: string) => {
-    for (let n = 0; ; n++) {
-      try { await s.reachable(vault); show({ waiting: false }); return n; } catch (e) {
-        // A refusal: the account, this browser or the workspace has no access any more.
-        if (e instanceof HttpError && e.status < 500 && e.status !== 429) throw new Stopped(`The server refused to go on: ${e.message}.`);
-        if (!(e instanceof HttpError) && !(e instanceof TypeError)) throw e; // wiped, or another workspace is open
-        if (n === OUTAGE.length) throw new Stopped(OFFLINE);
-      }
-      show({ waiting: true });
-      await wait(OUTAGE[n]);
-      check();
-    }
-  };
-  // fetch saves one file, and says why when it can't. A second try covers a broken connection; an
-  // outage in between does not count as one.
+  const pause: Pause = { stopped: o.stopped, waiting: now => show({ waiting: now }), wait: o.wait };
+  // fetch saves one file, and says why when it can't. A second try covers a broken connection; one
+  // that ended in an outage, or at the limit of requests, does not count.
   const fetch = async (f: Wanted): Promise<string> => {
+    const turns = { n: 0 };
     for (let tries = 2; ;) {
       const from = progress.bytes;
       try {
@@ -135,7 +145,15 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       } catch (e) {
         if (e instanceof Stopped) throw e;
         show({ bytes: from });
-        const outage = await reachable(f.vault) > 0;
+        // A server that still answers has a problem with this one file only.
+        let busy = e instanceof HttpError && e.status === 429;
+        const outage = await patient(s, async () => {
+          if (busy) { busy = false; throw e; } // wait first
+          await s.reachable(f.vault);
+        }, pause, turns).catch(x => {
+          // A refusal: the account, this browser or the workspace has no access any more.
+          throw x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
+        });
         if (!outage && --tries === 0) return e instanceof HttpError ? 'The server could not send its content.' : 'Its content is damaged or incomplete.';
       }
     }
@@ -158,14 +176,12 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       report.earlier += mine.length - left.length;
       show({ files: progress.files + mine.length - left.length, bytes: progress.bytes + mine.filter(f => saved(o.done, f)).reduce((n, f) => n + (f.item.size ?? 0), 0) });
       if (!left.length) continue;
-      await s.open(vault);
-      await s.loadTree();
+      await patient(s, () => enter(s, vault), pause);
       await pass(left);
       if (!failed.length) continue;
       // Someone may have changed or deleted these files since they were listed: look again, once.
       const again = failed.splice(0);
-      await s.open(vault);
-      await s.loadTree();
+      await patient(s, () => enter(s, vault), pause);
       const now = new Map(s.all().map(i => [i.id, i]));
       const changed: Wanted[] = [];
       for (const { f, reason } of again) {

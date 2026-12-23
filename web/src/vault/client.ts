@@ -1910,6 +1910,8 @@ export class VaultSession {
     const { vault, records } = this.need(target);
     await this.api('GET', `/api/vaults/${vault}/records?after=${records.length}`);
   }
+  // gaveUp counts the requests given up because KyDrive or KyIdentity stayed too busy to take them.
+  get gaveUp(): number { return this.busy; }
   // kept is where this browser keeps what it saw of its vaults and saved of their files.
   get kept(): Histories { return this.held; }
 }

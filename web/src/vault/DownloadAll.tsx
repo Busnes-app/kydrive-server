@@ -15,10 +15,11 @@ const count = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1
 function List({ title, rows }: { title: string; rows: string[] }) {
   if (!rows.length) return null;
   return <details open={rows.length <= 20}><summary>{title} ({rows.length.toLocaleString()})</summary>
-    <ul>{rows.slice(0, 200).map((r, i) => <li key={i} style={{ overflowWrap: 'anywhere' }}>{r}</li>)}</ul>
+    <ul style={{ margin: 0, paddingLeft: '1.2em' }}>{rows.slice(0, 200).map((r, i) => <li key={i} style={{ overflowWrap: 'anywhere' }}>{r}</li>)}</ul>
     {rows.length > 200 && <p>The saved list has all of them.</p>}
   </details>;
 }
+const WAITING = 'The server is busy or does not answer. Waiting to go on…', ENDING = 'Stopping…';
 const lines = (p: Problem[]) => p.map(x => `${x.path}: ${x.reason}`);
 
 // DownloadAll saves the newest version of every file in the ticked workspaces (export.ts). It is a
@@ -39,7 +40,8 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   const [report, setReport] = useState<Report | null>(null);
   const [message, setMessage] = useState('');
   const stop = useRef({ now: false, part: () => {} });
-  const halt = () => { stop.current.now = true; stop.current.part(); };
+  const [ending, setEnding] = useState(false);
+  const halt = () => { stop.current.now = true; setEnding(true); stop.current.part(); };
   // Leaving the page's view ends the download too.
   useEffect(() => { stop.current.now = false; return halt; }, []);
   // moved: other workspaces were opened, so the page's own must be opened again.
@@ -54,9 +56,9 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
 
   const store = doneStore(session.kept, user, pick ? 'folder' : 'zip');
   const look = async () => {
-    stop.current.now = false; moved.current = true; setStep('looking'); setMessage('');
+    stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage('');
     try {
-      const p = await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ vault: w.vault!, name: w.name })), limits.file, () => stop.current.now));
+      const p = await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ vault: w.vault!, name: w.name })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }));
       setDone(await store.get()); setResume(true); setFound(p); setStep('ready');
     } catch (e) { if (!(e instanceof Stopped)) setMessage(e instanceof Error ? e.message : 'The files could not be listed.'); setStep('choose'); }
   };
@@ -99,7 +101,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
     {!pick && <p>This browser saves zip files of about {bytes(limits.zip)}, one after the other, and single files up to {bytes(limits.file)}. For a large drive, use Chrome or Edge on a computer: they save straight into a folder.</p>}
     {message && <Alert>{message}</Alert>}
   </Dialog>;
-  if (step === 'looking') return <Dialog title={title} onClose={halt} footer={<button type="button" className="btn-secondary" onClick={halt}>Stop</button>}><p role="status">Reading the lists of files…</p></Dialog>;
+  if (step === 'looking') return <Dialog title={title} onClose={halt} footer={<button type="button" className="btn-secondary" onClick={halt}>Stop</button>}><p role="status">{ending ? ENDING : progress.waiting ? WAITING : 'Reading the lists of files…'}</p></Dialog>;
   if (step === 'ready' && found) return <Dialog title={title} onClose={onClose} onSubmit={() => void start()} footer={<>
     <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
     <button disabled={!found.files.length && !found.folders.length}>{pick ? 'Choose a folder and download' : 'Start download'}</button></>}>
@@ -119,7 +121,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
     <progress style={{ width: '100%' }} max={found.size || 1} value={progress.bytes} aria-label="Download progress" />
     <p>{progress.files.toLocaleString()} of {count(found.files.length, 'file')}, {bytes(progress.bytes)} of {bytes(found.size)}</p>
     {part ? <p role="status">A zip file of {bytes(part.zip.size)} is ready. Save it to go on.</p>
-      : <p role="status" style={{ overflowWrap: 'anywhere' }}>{progress.waiting ? 'The server does not answer. Waiting to go on…' : progress.name}</p>}
+      : <p role="status" style={{ overflowWrap: 'anywhere' }}>{ending ? ENDING : progress.waiting ? WAITING : progress.name}</p>}
   </Dialog>;
   if (!report) return null;
   const left = missing(report);

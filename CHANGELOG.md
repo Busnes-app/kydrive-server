@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Download all my files.** The files view has a button that saves the newest version of every
+  file, with its real name and folders, from every encrypted workspace that is ticked. Chrome and
+  Edge on a computer save straight into a chosen folder; other browsers make zip files of about
+  1 GiB, saved one at a time. A file that is too large for the browser (3.5 GiB without a folder,
+  500 MiB on a phone) is named before the download starts. Each file is checked before it counts
+  as saved; damaged or missing ones, and names that had to change for Windows, macOS or a zip,
+  are in a list at the end that can be saved. A stopped download goes on where it was, and one
+  that meets a limit of requests or an outage waits and goes on. The files are saved without
+  encryption, and with the date of the download: encrypted files carry no other.
 - **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
   that it is empty and what to do if you expected files, and opens with **Start**. Every other first
   opening still asks, in plainer words.

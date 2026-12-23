@@ -3,9 +3,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeFolder, FakeVault, installLocks } from './fake.test-support';
 import { VaultSession, fingerprint, resetVaultSession, vaultSession } from './client';
 import type { Workspace } from '../pages/drive/client';
+import type { Report } from './export';
 
 let fake: FakeVault;
 vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
+vi.mock('./export', { spy: true });
+const exporting = await import('./export');
 const { EncryptedDrive } = await import('./EncryptedDrive');
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const ws = (over: Partial<Workspace>): Workspace => ({ id: 'w1', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 0, keep_versions: 0, editors_share: false, items: 0, ...over });
@@ -55,7 +58,7 @@ describe('Download all my files', () => {
     const { dialog } = await drive();
     expect(within(dialog).getAllByRole('checkbox')).toHaveLength(2); // only what this account can open
     expect(dialog.textContent).toContain('Not included, because their files are not end-to-end encrypted: Old papers.');
-    expect(dialog.textContent).toContain('Anyone who can use this computer or phone can read them.');
+    expect(dialog.textContent).toContain('The files are saved without encryption. Anyone who can use this computer or phone can read them.');
     expect(dialog.textContent).not.toContain('zip');
     await click('Continue');
     expect(await screen.findByText(/^3 files, /)).toBeTruthy();
@@ -68,6 +71,8 @@ describe('Download all my files', () => {
     await click('Close');
     expect(await screen.findByText('a.txt')).toBeTruthy();
     expect(screen.queryByText('c.txt')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'a.txt' })); // it is open again, not only shown
+    await waitFor(() => expect(downloads.map(d => d.name)).toEqual(['a.txt']));
   });
 
   it('downloads only what is ticked, and nothing at all after Cancel', async () => {
@@ -153,12 +158,57 @@ describe('Download all my files', () => {
   });
 
   it('ends the download when the page\'s view goes away', async () => {
+    const root = new FakeFolder(); picks(root);
     await drive();
     await click('Continue');
-    await click('Start download');
-    await screen.findByRole('button', { name: /^Save .* 1\.zip$/ });
-    const opened = vi.spyOn(VaultSession.prototype, 'read');
+    await screen.findByText(/^3 files, /);
+    const server = fake.fetch, asked: string[] = [];
+    let go = () => {};
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/versions/')) { asked.push(String(input)); await new Promise<void>(r => { go = r; }); }
+      return server(input, init);
+    });
+    const saving = vi.spyOn(exporting, 'save');
+    await click('Choose a folder and download');
+    await waitFor(() => expect(asked).toHaveLength(1));
     cleanup();
-    await waitFor(() => expect(opened).not.toHaveBeenCalled());
+    go();
+    await waitFor(async () => expect((await saving.mock.results[0].value as Report).stopped).toBe('You stopped it.'));
+    expect(asked).toHaveLength(1);
+    expect(Object.keys(root.files()).filter(f => !f.startsWith('Download list '))).toEqual([]);
+  });
+
+  it('goes on after the zip files that were saved, and starts afresh after a complete set', async () => {
+    const kept = new Map<string, unknown>(), puts: Record<string, unknown>[] = [];
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(h as Record<string, unknown>); }, forget: async () => {} });
+    await drive();
+    await click('Continue');
+    expect(screen.queryByText(/^Go on where/)).toBeNull();
+    await click('Start download');
+    await click(/^Save .* 1\.zip$/);
+    await screen.findByText('3 of 3 files saved.');
+    expect(kept.get('export-zip')).toEqual({});
+    await click('Close');
+    // As if the first two files' zip was saved, and then the download stopped.
+    kept.set('export-zip', Object.fromEntries(Object.entries(puts.find(p => Object.keys(p).length === 3)!).slice(0, 2)));
+    await click('Download all my files');
+    await click('Continue');
+    expect(await screen.findByText(/^Go on where the last download stopped: 2 files are in the zip files you saved\./)).toBeTruthy();
+    await click('Start download');
+    await click(/^Save .* continued 1\.zip$/);
+    expect(await screen.findByText('3 of 3 files saved.')).toBeTruthy();
+    expect(downloads[1].blob.size).toBeLessThan(downloads[0].blob.size / 2);
+  });
+
+  it('says so when a workspace did not open', async () => {
+    const root = new FakeFolder(); picks(root);
+    const { vaults } = await drive(), server = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes(`/vaults/${vaults[1]}/records`) ? Response.json({ error: 'Not found' }, { status: 404 }) : server(input, init));
+    await click('Continue');
+    expect(await screen.findByText('Workspaces that did not open (1)')).toBeTruthy();
+    await click('Choose a folder and download');
+    expect(await screen.findByRole('heading', { name: 'Download finished, with files missing' })).toBeTruthy();
+    expect(screen.getByText('2 of 2 files saved.')).toBeTruthy();
+    expect(screen.getByText(/^Team: /)).toBeTruthy();
   });
 });
