@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -418,7 +420,7 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 	}
 	unspent := func(t *testing.T, m *multiAPI) {
 		t.Helper()
-		if n := m.count(t, `SELECT COUNT(*) FROM sso_logout_tokens`); n != 0 {
+		if n := m.count(t, `SELECT COUNT(*) FROM sso_logout_tokens WHERE jti='j1'`); n != 0 {
 			t.Fatal("the notice was spent")
 		}
 	}
@@ -446,7 +448,26 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 				}
 				c.paused("the update")
 			}
-			if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 3, "org-a")); w.Code != http.StatusOK {
+			back := func() *httptest.ResponseRecorder {
+				return hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 3, "org-a"))
+			}
+			if sid == "" { // it may have been sent before the stop: for a minute it has to come again
+				for _, after := range []time.Duration{0, 59 * time.Second} {
+					api.SetClockForTest(m.srv, func() time.Time { return time.Now().Add(after) })
+					w := back()
+					unavailable(t, "the return, too soon", w)
+					if w.Header().Get("Retry-After") != "60" {
+						t.Fatalf("Retry-After %q", w.Header().Get("Retry-After"))
+					}
+					c.paused("the return, too soon")
+				}
+				api.SetClockForTest(m.srv, func() time.Time { return time.Now().Add(61 * time.Second) })
+			} else if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 1, "org-a")); w.Code != http.StatusOK {
+				t.Fatalf("an older update: %d %s", w.Code, w.Body)
+			} else {
+				c.paused("an older update")
+			}
+			if w := back(); w.Code != http.StatusOK {
 				t.Fatalf("the return: %d %s", w.Code, w.Body)
 			}
 			c.work("app on again")
@@ -474,18 +495,144 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 		c.work("a late notice")
 		unspent(t, m)
 	})
-	t.Run("an update comes during the question", func(t *testing.T) {
-		m, f, c := setup(t)
-		f.access = func(w http.ResponseWriter, _ *http.Request) {
-			if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 5, "org-a")); w.Code != http.StatusOK {
-				t.Errorf("the update: %d %s", w.Code, w.Body)
+	// An update that comes during the question can be older than the answer or newer: KyIdentity is
+	// asked again, and what never settles has no answer.
+	for name, tc := range map[string]struct {
+		updates int
+		open    bool
+		want    func(*testing.T, string, *credentials)
+	}{
+		"newer":     {1, true, func(_ *testing.T, when string, c *credentials) { c.work(when) }},
+		"older":     {1, false, func(_ *testing.T, when string, c *credentials) { c.paused(when) }},
+		"every one": {99, false, ended},
+	} {
+		t.Run("an update comes during the question: "+name, func(t *testing.T) {
+			m, f, c := setup(t)
+			asked := 0
+			f.access = func(w http.ResponseWriter, r *http.Request) {
+				if asked++; asked <= tc.updates {
+					if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 4+asked, "org-a")); w.Code != http.StatusOK {
+						t.Errorf("the update: %d %s", w.Code, w.Body)
+					}
+				}
+				mayOpen(t, "sub-a1", tc.open && asked > tc.updates)(w, r)
 			}
-			w.Write([]byte(`{"apps":[]}`)) // what held before it
+			if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			tc.want(t, name, c)
+			if want := min(tc.updates+1, 3); asked != want {
+				t.Fatalf("asked %d times, want %d", asked, want)
+			}
+		})
+	}
+	// KyIdentity repeats a notice it got no answer to, each time as a new token. Once carried out,
+	// a repeat ends nothing while KyIdentity cannot be asked: not what was kept, nor what was
+	// signed in and linked since.
+	for name, first := range map[string]http.HandlerFunc{"kept": mayOpen(t, "sub-a1", true), "ended": badGateway} {
+		t.Run("repeated during an outage, first "+name, func(t *testing.T) {
+			m, f, c := setup(t)
+			post := func(sid, jti string) {
+				t.Helper()
+				if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, jti, "org_not_active")); w.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", jti, w.Code, w.Body)
+				}
+			}
+			f.access = first
+			post("sid-1", "j1")
+			if name == "ended" {
+				ended(t, "the first", c)
+				time.Sleep(1100 * time.Millisecond) // the logout's cutoff rounds up a second
+				user, err := m.st.Users().GetUserByID(t.Context(), "a1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if m.session["a1"], err = api.IssueSessionForTest(m.srv, t.Context(), user); err != nil {
+					t.Fatal(err)
+				}
+				m.exec(t, `DELETE FROM drive_service_tokens`)
+				c = newCredentials(t, m)
+				m.exec(t, `UPDATE sessions SET sso_sid='sid-2' WHERE token_hash=?`, crypto.SHA256Hex([]byte(c.cookie.Value)))
+			}
+			f.access = badGateway
+			other := api.NewServer(m.cfg, m.st)
+			for i := range 3 {
+				if w := postLogout(other, f.reasonToken(t, "sub-a1", "sid-1", "again-"+strconv.Itoa(i), "org_not_active")); w.Code != http.StatusOK {
+					t.Fatalf("repeat %d: %d %s", i, w.Code, w.Body)
+				}
+				c.work("repeated")
+			}
+			if name == "ended" { // another sign-in's notice is no repeat
+				post("sid-2", "j2")
+				ended(t, "another notice", c)
+				return
+			}
+			// Nor is one that comes after KyIdentity gave up repeating.
+			for _, late := range []struct {
+				after time.Duration
+				left  int
+			}{{19 * time.Minute, 1}, {21 * time.Minute, 0}} {
+				api.SetClockForTest(m.srv, func() time.Time { return time.Now().Add(late.after) })
+				post("sid-1", "late-"+late.after.String())
+				if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE revoked_at=0`); n != late.left {
+					t.Fatalf("after %s: %d devices left, want %d", late.after, n, late.left)
+				}
+			}
+		})
+	}
+	// Many notices at once: few questions run together, and none holds its notice up for long.
+	t.Run("many at once", func(t *testing.T) {
+		m, f, c := setup(t)
+		var running, most atomic.Int32
+		f.access = func(_ http.ResponseWriter, r *http.Request) {
+			n := running.Add(1)
+			defer running.Add(-1)
+			for {
+				if old := most.Load(); n <= old || most.CompareAndSwap(old, n) {
+					break
+				}
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(20 * time.Second):
+			}
 		}
-		if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK {
-			t.Fatalf("%d %s", w.Code, w.Body)
+		start := time.Now()
+		var wg sync.WaitGroup
+		for i := range 12 {
+			notice := f.reasonToken(t, "sub-a1", "sid-1", "many-"+strconv.Itoa(i), "org_not_active")
+			wg.Go(func() {
+				if w := postLogout(m.srv, notice); w.Code != http.StatusOK {
+					t.Errorf("%d %s", w.Code, w.Body)
+				}
+			})
 		}
-		c.work("the app is on again")
+		wg.Wait()
+		if took := time.Since(start); took > 8*time.Second || most.Load() != 4 {
+			t.Fatalf("took %s with %d questions at once, want about 3 s and 4", took, most.Load())
+		}
+		ended(t, "not asked in time", c)
+	})
+	t.Run("another reading of the list hangs", func(t *testing.T) {
+		m, f, _ := setup(t)
+		reading, release := make(chan struct{}), make(chan struct{})
+		f.orgFeed = func(w http.ResponseWriter, _ *http.Request) {
+			close(reading)
+			<-release
+			w.Write([]byte(`{"orgs":[]}`))
+		}
+		done := make(chan error)
+		go func() { done <- api.PollOrgsForTest(m.srv, context.Background()) }()
+		<-reading
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		if err := api.PollOrgsForTest(m.srv, ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%v, want it to stop waiting", err)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	})
 	// No sure answer, or an account no update would ever lift a pause of: it ends, as expired.
 	for name, change := range map[string]func(*multiAPI, *fakeKySignOn){
@@ -643,6 +790,7 @@ func TestStoppedAppLogoutWithoutAnOrgList(t *testing.T) { // not parallel: newFa
 		cookie := sessionCookie(ssoLogin(t, srv, f, "ann", "sid-1"))
 		me := func() *httptest.ResponseRecorder { return send(t, srv, "GET", "/api/auth/me", "", cookie, "") }
 		for _, on := range []int{2, 4} {
+			api.SetClockForTest(srv, func() time.Time { return time.Now().Add(time.Duration(on) * time.Minute) })
 			if w := hook(t, srv, "user.updated", scimBody("ann", true, on, "")); w.Code != http.StatusOK || !signedIn(t, srv, cookie) {
 				t.Fatalf("app on at %d: %d %s", on, w.Code, w.Body)
 			}

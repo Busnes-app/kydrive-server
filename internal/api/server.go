@@ -40,21 +40,22 @@ type recoveryClient interface {
 }
 
 type Server struct {
-	ready      readiness // /readyz
-	now        func() time.Time
-	maxExport  int64 // personal export cap in bytes (export.go)
-	revokeMu   sync.Mutex
-	orgsMu     sync.Mutex // one org poll at a time: each starts from the last one's revision
-	orgsOK     time.Time  // the last successful org poll, under orgsMu
-	config     *config.Config
-	store      store.Store
-	sessions   *auth.SessionManager
-	kysignon   *sso.KySignOnClient
-	scim       *scim.Server
-	recovery   recoveryClient
-	mux        *http.ServeMux
-	attemptsMu sync.Mutex
-	attempts   map[string]attemptWindow
+	ready       readiness // /readyz
+	now         func() time.Time
+	maxExport   int64 // personal export cap in bytes (export.go)
+	revokeMu    sync.Mutex
+	orgsTurn    chan struct{} // one org poll at a time: each starts from the last one's revision
+	orgsOK      time.Time     // the last successful org poll, in a turn
+	personReads chan struct{} // at most maxPersonReads at once
+	config      *config.Config
+	store       store.Store
+	sessions    *auth.SessionManager
+	kysignon    *sso.KySignOnClient
+	scim        *scim.Server
+	recovery    recoveryClient
+	mux         *http.ServeMux
+	attemptsMu  sync.Mutex
+	attempts    map[string]attemptWindow
 	// leases holds per-replica leased chunks drawn from shared_windows via TakeBatch
 	// (allowLeased), enforcing fleet-wide ceilings without a DB round-trip per request.
 	leases map[string]budgetLease
@@ -200,19 +201,21 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	recovery := recoveryclient.NewClient(recoveryclient.Options{AllowPrivate: cfg.Backup.AllowPrivateRecovery})
 
 	s := &Server{
-		config:    cfg,
-		store:     st,
-		sessions:  sessions,
-		kysignon:  kysignon,
-		scim:      scimSrv,
-		recovery:  recovery,
-		mux:       http.NewServeMux(),
-		attempts:  make(map[string]attemptWindow),
-		leases:    make(map[string]budgetLease),
-		now:       time.Now,
-		maxExport: maxExport,
-		shared:    st.Shared(),
-		ipHasher:  iphash.New(),
+		orgsTurn:    make(chan struct{}, 1),
+		personReads: make(chan struct{}, maxPersonReads),
+		config:      cfg,
+		store:       st,
+		sessions:    sessions,
+		kysignon:    kysignon,
+		scim:        scimSrv,
+		recovery:    recovery,
+		mux:         http.NewServeMux(),
+		attempts:    make(map[string]attemptWindow),
+		leases:      make(map[string]budgetLease),
+		now:         time.Now,
+		maxExport:   maxExport,
+		shared:      st.Shared(),
+		ipHasher:    iphash.New(),
 	}
 	s.vaultBudget = defaultVaultBudget
 	if d := st.Drive(); d != nil && (cfg.Drive.CompletionCellLimit > 0 || cfg.Drive.CompletionOrgLimit > 0 || cfg.Drive.CompletionQueueLimit > 0) {

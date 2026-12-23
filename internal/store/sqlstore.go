@@ -600,6 +600,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if d.Revision != 0 {
 					q, args = q+" AND directory_rev "+newerThan(d.Active)+" ?", append(args, d.Revision)
 				}
+				if d.Revision != 0 {
+					if err = u.settlePause(ctx, tx, d); err != nil {
+						return nil, err
+					}
+				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
 					err = u.directoryRowMissing(ctx, tx, res, id, d.Revision)
@@ -636,17 +641,73 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 	return u.GetUserByID(ctx, applied.ID)
 }
 
+// settlePause refuses an update that would lift a pause of PauseDirectoryUser too soon. Any other
+// newer one replaces that pause, so its revision orders what follows.
+func (u *userStore) settlePause(ctx context.Context, tx *sql.Tx, d *DirectoryUser) error {
+	var newer bool
+	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = ? AND directory_rev `+newerThan(d.Active)+` ?)`), d.ID, drive.UserPaused, d.Revision).Scan(&newer); err != nil || !newer {
+		return err
+	}
+	if d.Active {
+		settling, err := u.store.noted(ctx, tx, pauseNote(d.ID))
+		if err == nil && settling {
+			err = ErrPauseSettling
+		}
+		return err
+	}
+	_, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM sso_logout_tokens WHERE jti = ?`), pauseNote(d.ID))
+	return err
+}
+
 func (u *userStore) DirectoryRevision(ctx context.Context, id string) (revision int64, err error) {
 	err = u.store.db.QueryRowContext(ctx, u.store.rebind(`SELECT directory_rev FROM users WHERE id = ?`), id).Scan(&revision)
 	return revision, err
 }
 
-func (u *userStore) PauseDirectoryUser(ctx context.Context, id string, revision int64) error {
-	return qmark.Retry(ctx, func() error {
-		_, err := u.store.db.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND status = 'active' AND directory_rev = ?`), drive.UserPaused, time.Now().UTC(), id, revision)
-		return err
+// pauseNote is the sso_logout_tokens entry of an account PauseDirectoryUser paused.
+func pauseNote(id string) string { return "pause:" + id }
+
+func (u *userStore) PauseDirectoryUser(ctx context.Context, id string, revision int64) (paused bool, err error) {
+	err = u.store.inTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND status = 'active' AND directory_rev = ?`), drive.UserPaused, time.Now().UTC(), id, revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if paused = n == 1; err != nil || !paused {
+			return err
+		}
+		return u.store.note(ctx, tx, LogoutToken{JTI: pauseNote(id), Expires: u.store.now().Add(PauseSettles)})
+	})
+	return paused && err == nil, err
+}
+
+// note records n until it expires.
+func (s *SQLStore) note(ctx context.Context, tx *sql.Tx, n LogoutToken) error {
+	_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO sso_logout_tokens (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO UPDATE SET expires_at = excluded.expires_at`), n.JTI, n.Expires.UTC())
+	return err
+}
+
+// noted reports whether note n was made and has not expired.
+func (s *SQLStore) noted(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, n string) (found bool, err error) {
+	err = q.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM sso_logout_tokens WHERE jti = ? AND expires_at > ?)`), n, s.now().UTC()).Scan(&found)
+	return found, err
+}
+
+func (s *sessionStore) NoteLogout(ctx context.Context, subject, sid string, until time.Time) error {
+	return s.store.inTx(ctx, func(tx *sql.Tx) error {
+		return s.store.note(ctx, tx, LogoutToken{JTI: stopNote(subject, sid), Expires: until})
 	})
 }
+
+func (s *sessionStore) LogoutNoted(ctx context.Context, subject, sid string) (bool, error) {
+	return s.store.noted(ctx, s.store.db, stopNote(subject, sid))
+}
+
+// stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
+func stopNote(subject, sid string) string { return "stop:" + subject + ":" + sid }
 
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
 	return qmark.Retry(ctx, func() error {

@@ -49,9 +49,9 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 	started := time.Now()
 	for {
 		if err := s.pollOrgs(ctx); err != nil && ctx.Err() == nil {
-			s.orgsMu.Lock()
+			s.orgsTurn <- struct{}{}
 			last := s.orgsOK
-			s.orgsMu.Unlock()
+			<-s.orgsTurn
 			if last.IsZero() {
 				last = started
 			}
@@ -119,8 +119,12 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	if !ok {
 		return errNoSuite
 	}
-	s.orgsMu.Lock()
-	defer s.orgsMu.Unlock()
+	select {
+	case s.orgsTurn <- struct{}{}:
+		defer func() { <-s.orgsTurn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	d := s.store.Drive()
 	holds, err := d.OrgHolds(ctx) // before anything is asked
 	if err != nil {

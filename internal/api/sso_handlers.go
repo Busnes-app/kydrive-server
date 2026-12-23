@@ -458,6 +458,10 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 			s.writeError(w, http.StatusUnauthorized, "Invalid webhook signature or timestamp")
 		case errors.Is(err, sso.ErrWebhookMalformed):
 			s.writeError(w, http.StatusBadRequest, "Malformed webhook payload")
+		case errors.Is(err, store.ErrPauseSettling):
+			// KyIdentity sends it again after a 503. After a 500 it could not know whether it applied.
+			w.Header().Set("Retry-After", strconv.Itoa(int(store.PauseSettles.Seconds())))
+			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
 		default:
 			log.Printf("sso: directory webhook: %s", qmark.LogText(err))
 			s.writeError(w, http.StatusInternalServerError, "Directory sync failed")
@@ -527,10 +531,20 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		s.writeError(w, http.StatusInternalServerError, "logout failed")
 		return
 	}
+	if served && !spent {
+		if err := s.noteStop(context.WithoutCancel(r.Context()), claims); err != nil {
+			log.Printf("sso: back-channel logout for a stopped org not noted: %s", qmark.LogText(err))
+		}
+	}
 	if !spent {
 		s.audit(r.Context(), rec)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// noteStop records that a stopped org's logout was carried out, for stopPerson.
+func (s *Server) noteStop(ctx context.Context, claims *sso.LogoutClaims) error {
+	return s.store.Sessions().NoteLogout(ctx, claims.Subject, claims.SessionID, s.now().Add(logoutRepeats))
 }
 
 // logoutOrg is the org a verified logout is limited to, "" on a single-tenant install.
@@ -571,6 +585,14 @@ const (
 	personReadLimit = 3 * time.Second
 )
 
+// maxPersonReads is how many of the questions about a person run at once. One that gets no turn
+// within personReadLimit has no answer.
+const maxPersonReads = 4
+
+// logoutRepeats is longer than KyIdentity repeats a logout whose answer it did not get: five
+// attempts in about a quarter of an hour, each a new token.
+const logoutRepeats = 20 * time.Minute
+
 // keepForOrg answers a logout whose only cause is that the org, or the app, was stopped, if
 // KyDrive refuses the account by now, or can from here on. Every request of it is then 403
 // org_not_active and works again later, so nothing ends, and the token is not spent: when the
@@ -596,7 +618,7 @@ func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.
 	if !own {
 		return false, false
 	}
-	d, stopped := s.store.Drive(), false
+	d, stopped, repeat := s.store.Drive(), false, false
 	if s.multi() && claims.OrgID != d.LocalOrg() { // the list does not decide the staff org
 		known, err := d.OrgStanding(base, claims.OrgID)
 		serving := err == nil
@@ -616,11 +638,16 @@ func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.
 		stopped = err != nil
 	}
 	if !stopped {
-		if served, err = s.stopPerson(base, user, claims.Subject); err != nil {
+		if served, repeat, err = s.stopPerson(base, user, claims); err != nil {
 			return false, s.logoutWaits(w, err)
 		}
 		if served {
 			return true, false
+		}
+	}
+	if !repeat {
+		if err := s.noteStop(base, claims); err != nil {
+			return false, s.logoutWaits(w, err)
 		}
 	}
 	s.audit(r.Context(), &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", Details: "reason=" + orgNotActive + " kept"})
@@ -632,34 +659,60 @@ func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.
 // what the person may open now. KyDrive among it: the stop is over, nothing is to end. Not: the
 // account is paused at once, if KyIdentity keeps it up to date, since it then sends an update when
 // the app is on again. Without a clear answer, or updates, served is true: a pause could last for
-// good.
-func (s *Server) stopPerson(ctx context.Context, user *store.User, subject string) (served bool, err error) {
-	if user.Status != "active" {
-		return false, nil
-	}
+// good. If the same logout was carried out before, it is only a repeat, and changes nothing:
+// KyIdentity repeats one whose answer it did not get.
+func (s *Server) stopPerson(ctx context.Context, user *store.User, claims *sso.LogoutClaims) (served, repeat bool, err error) {
 	users := s.store.Users()
-	revision, err := users.DirectoryRevision(ctx, user.ID) // before the question: a later update wins
-	if err != nil {
-		return false, err
-	}
-	if client, ok := s.suiteClient(); ok {
-		askCtx, cancel := context.WithTimeout(ctx, personReadLimit)
-		defer cancel()
-		apps, err := client.Apps(askCtx, subject) // none unless the person may open KyDrive
-		switch {
-		case err != nil:
+	askCtx, cancel := context.WithTimeout(ctx, personReadLimit)
+	defer cancel()
+	for range 3 { // an update that comes during the question may be older than the answer: ask again
+		if user.Status != "active" {
+			return false, false, nil
+		}
+		revision, err := users.DirectoryRevision(ctx, user.ID)
+		if err != nil {
+			return false, false, err
+		}
+		open, err := s.mayOpen(askCtx, claims.Subject)
+		if err != nil {
 			log.Printf("sso: back-channel logout for a stopped org: the person's access was not read: %s", qmark.LogText(err))
-		case len(apps) > 0:
-			return false, nil
-		case revision > 0:
-			return false, users.PauseDirectoryUser(ctx, user.ID, revision)
+			break
+		}
+		if open {
+			return false, false, nil
+		}
+		if revision == 0 {
+			return true, false, nil
+		}
+		if paused, err := users.PauseDirectoryUser(ctx, user.ID, revision); err != nil || paused {
+			return false, false, err
+		}
+		if user, err = users.GetUserByID(ctx, user.ID); err != nil {
+			return false, false, err
 		}
 	}
 	// The account's own update may have arrived meanwhile.
-	if user, err = users.GetUserByID(ctx, user.ID); err != nil {
-		return false, err
+	if user, err = users.GetUserByID(ctx, user.ID); err != nil || user.Status != "active" {
+		return false, false, err
 	}
-	return user.Status == "active", nil
+	repeat, err = s.store.Sessions().LogoutNoted(ctx, claims.Subject, claims.SessionID)
+	return !repeat, repeat, err
+}
+
+// mayOpen asks KyIdentity whether subject may open KyDrive now.
+func (s *Server) mayOpen(ctx context.Context, subject string) (bool, error) {
+	client, ok := s.suiteClient()
+	if !ok {
+		return false, errNoSuite
+	}
+	select {
+	case s.personReads <- struct{}{}:
+		defer func() { <-s.personReads }()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	apps, err := client.Apps(ctx, subject) // none unless the person may open KyDrive
+	return len(apps) > 0, err
 }
 
 // logoutWaits refuses a stopped org's logout that cannot be judged now: KyIdentity sends it again.

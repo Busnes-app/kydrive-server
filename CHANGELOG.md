@@ -19,7 +19,9 @@ Interface and behaviour changes, newest first.
   open it. If so, the notice is out of date and nothing changes; if not, the account is paused at
   once, without waiting for its own update. Where KyIdentity gives no answer, or never sends
   updates for the account, the sign-in, the linked devices and the service tokens end as expired;
-  nothing is erased. The reason
+  nothing is erased. For a minute after such a pause, an update that says "active" is answered
+  `503` and has to come again, since it may have been sent before the stop. A notice that
+  KyIdentity repeats within 20 minutes ends nothing if KyIdentity can't be asked then. The reason
   counts only when the notice names the account's own organization. `access_ended`, no reason
   or an unknown one signs the person out of everything as before, also during a pause.
   `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as

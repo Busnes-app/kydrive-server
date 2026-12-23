@@ -16,6 +16,8 @@ var (
 	ErrSSOSessionEnded = errors.New("SSO session already ended")
 	// ErrLogoutTokenSpent is a back-channel logout token already acted on.
 	ErrLogoutTokenSpent = errors.New("logout token already spent")
+	// ErrPauseSettling reports an update that says "active" too soon after PauseDirectoryUser.
+	ErrPauseSettling = errors.New("the account was just paused; the update must come again")
 	// ErrStale reports a directory event no newer than the last one applied to the account.
 	ErrStale           = errors.New("directory event is not newer than the applied state")
 	ErrInvalidUsername = errors.New("directory username must be 1-128 letters, digits or ._@+-")
@@ -66,6 +68,10 @@ type LogoutToken struct {
 	Expires time.Time
 }
 
+// PauseSettles is how long PauseDirectoryUser's pause is not lifted. KyIdentity gives up on sending
+// an update after five seconds, and a stop replaces those not sent yet.
+const PauseSettles = time.Minute
+
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
@@ -84,8 +90,10 @@ type UserStore interface {
 	// there was none.
 	DirectoryRevision(ctx context.Context, id string) (int64, error)
 	// PauseDirectoryUser pauses account id ahead of KyIdentity's own update (drive.UserPaused),
-	// unless it is not active or an update came after revision. The next update lifts the pause.
-	PauseDirectoryUser(ctx context.Context, id string, revision int64) error
+	// unless it is not active or an update came after revision, and reports whether it did. For
+	// PauseSettles an update that would lift the pause is ErrPauseSettling: it may have been sent
+	// before the stop. The stop's own update ends that wait.
+	PauseDirectoryUser(ctx context.Context, id string, revision int64) (bool, error)
 	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
 	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
@@ -169,6 +177,10 @@ type SessionStore interface {
 	// A non-empty org limits it to accounts in that org, and returns how many of the sid's
 	// sessions it left because their account is elsewhere. token is spent as EndSSOSubject's.
 	EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (otherOrg int, err error)
+	// NoteLogout records until then that a stopped org's logout of subject and sid was carried out;
+	// LogoutNoted reports whether one is.
+	NoteLogout(ctx context.Context, subject, sid string, until time.Time) error
+	LogoutNoted(ctx context.Context, subject, sid string) (bool, error)
 	// EndLinkedDevices disconnects the computers and phones the provider subject linked before
 	// cutoff, without a wipe, and revokes the service tokens it made or renewed before then; no
 	// session ends. With expire the devices end as expired, not as revoked
