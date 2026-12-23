@@ -345,10 +345,12 @@ func (t *Tree) Lengths() []int64 {
 var ErrFeedNotContinued = errors.New("The vault feed does not continue the verified one")
 
 // ContinueFeed adds what came after a tree an earlier check verified. entries are the feed after
-// Resume: the first must be the last entry t holds, so the server still has the feed t was read
-// from; the rest are verified as VerifyFeed does. The tree is then the one a new read of the
-// whole feed would give, and CheckFeed has to accept it like that one. After an error t may hold
-// part of the answer: drop it.
+// Resume: the first must be the last entry t holds; the rest are verified as VerifyFeed does. So
+// the tree holds only what this session verified, and is the one a read of the whole feed gives
+// if the server still has the entries before that one. It does not show whether the server has:
+// only a read of the whole feed notices that one of them changed. CheckFeed has to accept the
+// tree like a whole one, but its refusal is of this tree: read the whole feed before it counts.
+// After an error t may hold part of the answer: drop it.
 func (b *Session) ContinueFeed(t *Tree, entries []vault.FeedEntry) error {
 	t.confirmed = false
 	if !b.Continues(t) || len(entries) == 0 || entries[0].Seq != t.cursor || entries[0].Record() != t.last {

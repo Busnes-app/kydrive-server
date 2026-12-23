@@ -46,7 +46,9 @@ and the WebAssembly adapter.
   A tree a check verified may be kept in memory and brought up to date (`ContinueFeed`, asked for
   after `Tree.Resume`) while the vault's members are exactly the ones it was verified with
   (`Continues`). The answer must start with the last entry the tree holds, else read the whole
-  feed into a new tree; `CheckFeed` then judges it like one read whole. `vaulttest.Reference.Kept`
+  feed into a new tree; `CheckFeed` then judges it like one read whole, but a refusal counts only
+  after a read of the whole feed. A continued tree holds only what this device verified: that the
+  server changed an entry before the last one held shows at the next whole read, not before. `vaulttest.Reference.Kept`
   does this over a `FeedContinuer`, and `TestKeptFeedConformance` runs the whole suite with it.
   Floors (rollback protection spec §4.3, `docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`):
   `FeedCheck.Pin`, `Pins`, the seen-heads `Record` slot and the Session's floor are each checked

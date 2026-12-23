@@ -109,9 +109,13 @@ type Reference struct {
 	storage Storage
 	// Kept is the feed the last open verified, nil in a new Reference. A caller that holds it for
 	// the next open of the same account, in memory only, saves reading it again: over a
-	// FeedContinuer that open reads only what came after it, with the same outcome. It is nil after
-	// a refusal, so the next open reads the whole feed, except Behind (another device just wrote).
-	Kept *vaultclient.Tree
+	// FeedContinuer that open reads only what came after it, and a refusal counts only from the whole
+	// feed. It is nil after a refusal, so the next open reads the whole feed, except Behind (another
+	// device just wrote): a caller asks again, and believes that only without Kept.
+	// What a continued open shows is what this device verified. A server that changed an entry
+	// before the last one kept is refused by the next open that reads the whole feed.
+	Kept      *vaultclient.Tree
+	continued bool // the last open continued Kept
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
@@ -422,6 +426,7 @@ func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultcl
 			return nil, nil, err
 		}
 		if s.ContinueFeed(r.Kept, entries) == nil {
+			r.continued = true
 			return r.Kept, nil, nil
 		}
 	}
@@ -714,9 +719,17 @@ func (r *Reference) OpenAcknowledging(t Transport, acks []string) (Result, error
 }
 
 func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (Result, error) {
+	r.continued = false // also when a refusal comes before the feed is read
 	res, err := r.openOnce(t, acknowledge)
-	if err == nil && res.Shown == nil && res.Code != Behind {
-		r.Kept = nil
+	if err != nil || res.Shown != nil || res.Code == Behind {
+		return res, err
+	}
+	// What this answer says of a feed it continued may not be what the whole feed says: after a
+	// restore the last entry kept can stand at its place again, past a restart the kept feed lacks.
+	// Unrecorded says nothing of the feed.
+	again := r.continued && res.Code != Unrecorded
+	if r.Kept = nil; again {
+		return r.openWith(t, acknowledge) // reads the whole feed, so not again
 	}
 	return res, err
 }

@@ -125,8 +125,8 @@ type ServedTransport struct {
 	Reserved []string
 	// Floors are the generation floors the device's reads sent, in order.
 	Floors []int64
-	// WholeFeeds counts the device's reads of the whole feed.
-	WholeFeeds int
+	// WholeFeeds counts the device's reads of the whole feed, FeedsAfter those that continue one.
+	WholeFeeds, FeedsAfter int
 
 	logs       []vaultclient.SeenLogLinks
 	compacted  []vaultclient.SeenPin
@@ -193,6 +193,7 @@ func (s *ServedTransport) Feed() ([]vault.FeedEntry, error) {
 // FeedAfter serves the entries after a position, as KyDrive does whether or not it still holds
 // the ones before.
 func (s *ServedTransport) FeedAfter(after int64, _ []int64) ([]vault.FeedEntry, bool, error) {
+	s.FeedsAfter++
 	i := slices.IndexFunc(s.Served.Feed, func(e vault.FeedEntry) bool { return e.Seq > after })
 	if i < 0 {
 		return nil, false, nil
