@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FakeLocks, FakeVault, seal } from './fake.test-support';
-import { AckRequired, DeviceWiped, VaultRefused, VaultSession, fingerprint } from './client';
+import { AckRequired, DeviceWiped, MAYBE_SAVED, VaultRefused, VaultSession, fingerprint } from './client';
 import type { Transport } from './bridge';
 
 // steps counts what a write costs on a slow connection: requests, and rounds of them. A round is
@@ -170,7 +170,16 @@ it('signs nothing for the next file until a check passed after the one that got 
     placed ||= init?.method === 'POST' && String(input).includes('/items/');
     return r;
   }) as typeof fake.fetch;
-  await expect(file('one')).rejects.toThrow('network'); // the check that follows the first file
+  // The check that follows the first file, which the page then repeats by itself before it gives up.
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+  let said = '';
+  file('one').catch((e: Error) => { said = e.message; });
+  while (!said) {
+    await vi.advanceTimersByTimeAsync(5_000);
+    await new Promise<void>(r => { const t = setInterval(() => { clearInterval(t); r(); }, 5); }); // the answers come in real time
+  }
+  vi.useRealTimers();
+  expect(said).toBe(MAYBE_SAVED);
   expect(placed).toBe(true);
   const signed = seals();
   await expect(file('two')).rejects.toThrow('network');
