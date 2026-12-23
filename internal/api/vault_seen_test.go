@@ -47,7 +47,7 @@ func newSeenRelay(t *testing.T, tokens ...map[string]any) *seenRelay {
 	_, st, cfg := setupTestServer(t)
 	f := newFakeKySignOn(t)
 	cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public()}
-	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.AutoProvision = true, f.issuer, "client", true
+	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret, cfg.SSO.AutoProvision = true, f.issuer, "client", "client-secret-1", true
 	x := &seenRelay{t: t, srv: api.NewServer(cfg, st), st: st, f: f, cfg: cfg, answer: `{"entries":[]}`}
 	f.seen = func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

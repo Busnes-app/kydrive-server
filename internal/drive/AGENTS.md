@@ -66,8 +66,10 @@ Own drive schema and domain operations over the application's database and blob 
   is never called; (2) calls `refresh`; (3) stores the result (a sealed pair or `'reauth'`) and
   clears the claim in one compare-and-set write on the attempt, retried with `refreshStoreBackoff`
   on `refreshStoreTimeout`, under the lock (a row already holding the result, idle, is an earlier
-  attempt's lost answer). A `refresh` error wrapping `ErrRefreshNotPresented` releases the claim
-  and keeps the pair; any other error writes `'reauth'` (`ErrRefreshUnknown`). A completion that
+  attempt's lost answer). A `refresh` error wrapping `ErrRefreshUnspent` (the token is
+  provably unspent) or `ErrRefreshRetry` (KyIdentity could not complete the refresh; the token may
+  be spent, and the next refresh then gets `invalid_grant`) releases the claim and keeps the pair;
+  any other error writes `'reauth'` (`ErrRefreshUnknown`). A completion that
   cannot be written is `ErrRefreshNotStored`, and a crash after the claim writes nothing: the
   claim stays and every replica refuses that sign-in. `ErrRefreshClaimed`, `ErrRefreshNotStored`
   and `ErrRefreshUnknown` wrap `ErrSignInEnded` (sign in again). `ErrRefreshBusy` is a lock wait
