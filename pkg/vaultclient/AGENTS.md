@@ -181,6 +181,9 @@ and the WebAssembly adapter.
   entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
   `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
   outages) and the seen-heads witness, which it signs for with the fixture's test key.
+  `Config.ReadOnly` (the page of an export-only sign-in) makes it refuse and show the same without
+  sending or pinning anything; writes stay held (`TestReadOnlyDevice` plays every open beside an
+  ordinary device).
   `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the browser
   key names: it stays closed whenever the record cannot be read fresh (no equal-pin exception,
   and no intent is reconciled), publishes before display (§4.4), saves a cancelled write to its

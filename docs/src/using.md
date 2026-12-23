@@ -25,7 +25,8 @@ or phone can read them.
   gets a `_`, a name over 240 bytes is cut, and of two names in one folder that differ only in
   upper and lower case the second gets a number, such as `photo (2).jpg`. The list shows them.
 - The saved files carry the date of the download, because encrypted files keep no other.
-- A workspace this browser has never opened before is not included until you open it once.
+- For a workspace this browser has never opened before, or one that was restored without some
+  changes, the page says so and includes it only when you choose **Include it**.
 
 ## Permissions
 
@@ -43,17 +44,21 @@ A service token, which a workspace manager makes for a script, also ends when a 
 
 Recovery needs the sealed metadata capsule and its exact bound Restic bulk snapshot. Retain snapshots named by retained capsules. A NAS-local copy is not independent of NAS failure.
 
-## Export during hosted account deletion
+## Download your files after your organization stops
 
-The shared-service tenancy work includes a restricted KyIdentity export sign-in. When
-KyIdentity admits you during scheduled deletion, sign in to KyDrive normally: it downloads
-`My-files.zip` instead of opening the drive. The export contains your My files, including
-trash and every retained version. `manifest.json` records the folder hierarchy and current
-revision; `files/<file ID>/<revision>/<name>` contains each version. Shared workspaces and
-files that other people shared with you are outside this personal export.
+On the shared service, your organization can stop: its plan ended or was refunded, a payment is
+late, or its deletion is scheduled. For a limited time (30 days after a plan ends) you can still take
+your files out. Sign in to KyDrive as always. Instead of the drive you see **Download your files**:
 
-The session lasts at most one hour and permits only export, checking your own sign-in and
-signing out. Editing, sharing and linking new devices remain unavailable. Deletion, account
-erasure or expiry ends export access. An archive over 10 GiB is refused.
-This is tenancy groundwork; the shared-service startup and acceptance gates remain pending.
+- **Download all my files** saves the encrypted files of My files and of each shared workspace you
+  can open, as described above. If the page asks, unlock with your account first: the server can't
+  open these files.
+- **Download My files as a zip** appears when your My files is not encrypted. `My-files.zip` holds
+  every version and the trash. `manifest.json` records the folders and the current revision;
+  `files/<file ID>/<revision>/<name>` contains each version. An archive over 10 GiB is refused.
+
+You can't change, share or link anything there. The sign-in ends after one hour; sign in again and
+start the download again, and it goes on where it stopped. When your organization is deleted, or the
+time is over, this ends too. If you were signed in when your organization stopped, sign out first.
+
 Self-hosted single-tenant installs keep their existing download and sign-in behavior.

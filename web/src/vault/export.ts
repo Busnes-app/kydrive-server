@@ -1,4 +1,5 @@
 import { HttpError, bytes } from '../pages/drive/client';
+import { AckRequired } from './client';
 import type { Item, VaultSession } from './client';
 import type { Histories } from './history';
 
@@ -7,11 +8,16 @@ import type { Histories } from './history';
 // at a time. Nothing is skipped in silence: what is not saved, or saved under another name, is in
 // the Report. No dates: the server keeps none for encrypted files.
 
-export type Place = { vault: string; name: string };
+// accepted holds the questions (Problem.ask) the person answered with yes for it.
+export type Place = { vault: string; name: string; accepted?: string[] };
 // path is where the file goes, made of safe names; shown is its place in Drive.
 export type Wanted = { vault: string; item: Item; path: string[]; shown: string };
-export type Problem = { path: string; reason: string };
-export type Plan = { files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[] };
+// ask names a workspace's question that only the person can answer: 'unknown' (nothing earlier to
+// compare with), or the hash of a restart that lost changes.
+export type Problem = { path: string; reason: string; vault?: string; ask?: string };
+// accepted, by vault, answers the same questions when save opens the vault again: a read-only device
+// keeps no answer.
+export type Plan = { files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; accepted: Record<string, string[] | undefined> };
 // Report: stopped says why the download ended early ('' when it went through every file).
 export type Report = { saved: number; earlier: number; total: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; stopped: string };
 // Done is what an earlier download saved: the version, and where, by vault and file. It is kept in
@@ -77,21 +83,33 @@ async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, 
     if (o.stopped()) throw new Stopped('You stopped it.');
   }
 }
-const enter = async (s: VaultSession, vault: string) => { await s.open(vault); await s.loadTree(); };
+// enter opens a vault, past the restarts whose hashes the person accepted.
+const enter = async (s: VaultSession, vault: string, accepted: string[] = []) => {
+  await s.open(vault);
+  const left = new Set(accepted);
+  for (let go = () => s.loadTree(); ;) try { await go(); return; } catch (e) {
+    if (!(e instanceof AckRequired) || !left.delete(e.ack)) throw e;
+    go = () => s.acknowledge(e.ack);
+  }
+};
+const UNKNOWN = 'This device has nothing earlier to compare it with. Its files match what the witness holds now, but this can\'t show whether they are the newest.';
 
 // plan opens each place and lists what will be saved. limit is the largest file this browser saves.
 export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause): Promise<Plan> {
-  const out: Plan = { files: [], folders: [], size: 0, problems: [], closed: [], renamed: [] }, roots = new Set<string>(), turns = { n: 0 };
+  const out: Plan = { files: [], folders: [], size: 0, problems: [], closed: [], renamed: [], accepted: Object.fromEntries(places.map(p => [p.vault, p.accepted])) }, roots = new Set<string>(), turns = { n: 0 };
   for (const place of places) {
     if (o.stopped()) throw new Stopped();
     try {
-      await patient(s, () => enter(s, place.vault), o, turns);
-      // The files view asks before it shows such a workspace; so nothing is saved from it either.
-      if (s.assurance().reduced) throw new Error('This device has nothing earlier to compare it with. Open the workspace once, then download again.');
+      await patient(s, () => enter(s, place.vault, place.accepted), o, turns);
     } catch (e) {
       if (o.stopped()) throw new Stopped();
-      out.closed.push({ path: place.name, reason: text(e) });
+      out.closed.push({ path: place.name, reason: text(e), ...(e instanceof AckRequired && { vault: place.vault, ask: e.ack }) });
       continue;
+    }
+    // The files view asks before it shows such a workspace; so nothing is saved from it unasked either.
+    if (s.assurance().reduced) {
+      if (!place.accepted?.includes('unknown')) { out.closed.push({ path: place.name, reason: UNKNOWN, vault: place.vault, ask: 'unknown' }); continue; }
+      s.confirmReduced();
     }
     const root = safeName(place.name, roots);
     if (root !== place.name) out.renamed.push({ from: place.name, to: root });
@@ -152,7 +170,8 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
           await s.reachable(f.vault);
         }, pause, turns).catch(x => {
           // A refusal: the account, this browser or the workspace has no access any more.
-          throw x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
+          throw x instanceof HttpError && x.status === 401 && x.wipe !== true && x.message !== 'device_wipe_pending' ? new Stopped('Your sign-in ended. Sign in again, then start the download again: it goes on where it stopped.')
+            : x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
         });
         if (!outage && --tries === 0) return e instanceof HttpError ? 'The server could not send its content.' : 'Its content is damaged or incomplete.';
       }
@@ -176,12 +195,12 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       report.earlier += mine.length - left.length;
       show({ files: progress.files + mine.length - left.length, bytes: progress.bytes + mine.filter(f => saved(o.done, f)).reduce((n, f) => n + (f.item.size ?? 0), 0) });
       if (!left.length) continue;
-      await patient(s, () => enter(s, vault), pause);
+      await patient(s, () => enter(s, vault, p.accepted[vault]), pause);
       await pass(left);
       if (!failed.length) continue;
       // Someone may have changed or deleted these files since they were listed: look again, once.
       const again = failed.splice(0);
-      await patient(s, () => enter(s, vault), pause);
+      await patient(s, () => enter(s, vault, p.accepted[vault]), pause);
       const now = new Map(s.all().map(i => [i.id, i]));
       const changed: Wanted[] = [];
       for (const { f, reason } of again) {

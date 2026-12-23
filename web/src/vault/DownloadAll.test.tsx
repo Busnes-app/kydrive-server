@@ -200,6 +200,28 @@ describe('Download all my files', () => {
     expect(downloads[1].blob.size).toBeLessThan(downloads[0].blob.size / 2);
   });
 
+  it('asks about a workspace restored without some changes, and includes it past that restart alone', async () => {
+    const root = new FakeFolder(); picks(root);
+    const { vaults } = await drive();
+    const restart = (ack: string, sequence: number) => ({ code: 'ack_required', ack, acknowledge: { from: { log: `feed-${vaults[0]}`, sequence: 3 }, lost: { log: `feed-${vaults[0]}`, sequence }, epoch: 1, signer: 'u2', notice: 'r1' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Team' }));
+    fake.outcomes.push(restart('h1', 5));
+    await click('Continue');
+    expect(await screen.findByText(/^My files: u2 accepted the loss of changes made to this workspace, sequences 4 to 5/)).toBeTruthy();
+    expect(screen.queryByText(/^Workspaces that did not open/)).toBeNull();
+    // The server serves another restart after the yes: it is asked about again.
+    fake.outcomes.push(restart('h1', 5), restart('h2', 9));
+    await click('Include it');
+    expect(await screen.findByText(/^My files: .* sequences 4 to 9/)).toBeTruthy();
+    expect(fake.runs.at(-1)!.input.Acknowledge).toEqual(['h1']);
+    fake.outcomes.push(restart('h1', 5), restart('h2', 9));
+    await click('Include it');
+    expect(await screen.findByText(/^2 files, /)).toBeTruthy();
+    await click('Choose a folder and download');
+    expect(await screen.findByText('2 of 2 files saved.')).toBeTruthy();
+    expect(root.files()).toMatchObject(mine);
+  });
+
   it('says so when a workspace did not open', async () => {
     const root = new FakeFolder(); picks(root);
     const { vaults } = await drive(), server = fake.fetch;

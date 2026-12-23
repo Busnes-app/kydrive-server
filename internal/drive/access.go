@@ -14,8 +14,11 @@ import (
 // of the user's group memberships. A deleted workspace, another org's workspace, and a user
 // who is not an active principal (activePrincipal) get nothing.
 // Administration grants nothing. Service tokens are narrowed in authorize, outside SQL.
-func rankSQL(user, workspace string) string {
-	return strings.NewReplacer("$U", user, "$W", workspace, "$A", activePrincipal(user), "$O", sameOrg(user, workspace)).Replace(`(CASE
+func rankSQL(user, workspace string) string { return rankAs(activePrincipal(user), user, workspace) }
+
+// rankAs is rankSQL for the principal test member (memberSQL).
+func rankAs(member, user, workspace string) string {
+	return strings.NewReplacer("$U", user, "$W", workspace, "$A", member, "$O", sameOrg(user, workspace)).Replace(`(CASE
  WHEN NOT $O THEN 0
  WHEN EXISTS(SELECT 1 FROM drive_workspaces dw WHERE dw.id=$W AND dw.deleted_at!='') THEN 0
  WHEN NOT $A THEN 0

@@ -78,8 +78,8 @@ func (s *Server) seenRoutes() {
 	if s.seenHeadsOrigin() == "" {
 		return
 	}
-	s.mux.HandleFunc("GET /api/vault-seen-heads/token", s.vaultDevice(s.seenToken))
-	s.mux.HandleFunc("GET /api/vault-seen-heads", s.vaultDevice(s.relaySeen))
+	s.mux.HandleFunc("GET /api/vault-seen-heads/token", s.vaultRead(s.seenToken))
+	s.mux.HandleFunc("GET /api/vault-seen-heads", s.vaultRead(s.relaySeen))
 	s.mux.HandleFunc("PUT /api/vault-seen-heads", s.vaultDevice(s.relaySeen))
 	s.mux.HandleFunc("PUT /api/vault-seen-heads/pins/{device}", s.vaultDevice(s.relaySeen))
 }
@@ -250,6 +250,9 @@ func (s *Server) seenTokens(ctx context.Context, user, device string, refresh bo
 		return sso.Tokens{}, err
 	}
 	t, err := s.openSeenTokens(session, sealed)
+	if err == nil && drive.Exporting(ctx) && t.Refresh == "" && !t.Expiry.IsZero() && !time.Now().Before(t.Expiry) {
+		return sso.Tokens{}, errSeenReauth // an export-only sign-in has no refresh token
+	}
 	if err != nil || !claimed && !(refresh && seenStale(t)) {
 		return t, err
 	}

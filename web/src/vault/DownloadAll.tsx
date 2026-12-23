@@ -33,6 +33,8 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   const [ticked, setTicked] = useState(() => new Set(places.map(w => w.id)));
   const [found, setFound] = useState<Plan | null>(null);
   const [done, setDone] = useState<Done>({});
+  // accepted: the questions of each vault the person answered with yes (Problem.ask).
+  const [accepted, setAccepted] = useState<Record<string, string[]>>({});
   const [resume, setResume] = useState(true);
   const [step, setStep] = useState<'choose' | 'looking' | 'ready' | 'saving' | 'end'>('choose');
   const [progress, setProgress] = useState<Progress>({ files: 0, bytes: 0, name: '', waiting: false });
@@ -55,14 +57,20 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   }, [running]);
 
   const store = doneStore(session.kept, user, pick ? 'folder' : 'zip');
-  const look = async () => {
+  const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage('');
     try {
-      const p = await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ vault: w.vault!, name: w.name })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }));
+      const p = await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ vault: w.vault!, name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }));
       setDone(await store.get()); setResume(true); setFound(p); setStep('ready');
     } catch (e) { if (!(e instanceof Stopped)) setMessage(e instanceof Error ? e.message : 'The files could not be listed.'); setStep('choose'); }
   };
 
+  const asked = found?.closed.filter(c => c.ask) ?? [];
+  const include = () => {
+    const yes = { ...accepted };
+    for (const c of asked) yes[c.vault!] = [...yes[c.vault!] ?? [], c.ask!];
+    setAccepted(yes); void look(yes);
+  };
   const earlier = found ? found.files.filter(f => saved(done, f)).length : 0;
   const start = async () => {
     if (!found) return;
@@ -108,7 +116,10 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
     <p><strong>{count(found.files.length, 'file')}, {bytes(found.size)}</strong></p>
     <List title="Can't be saved" rows={lines(found.problems)} />
     {!pick && found.problems.length > 0 && <p>Chrome or Edge on a computer can save larger files.</p>}
-    <List title="Workspaces that did not open" rows={lines(found.closed)} />
+    <List title="Workspaces that did not open" rows={lines(found.closed.filter(c => !c.ask))} />
+    {asked.length > 0 && <div className="alert alert-warn"><div className="stack" style={{ gap: '.6rem', justifyItems: 'start' }}><p style={{ margin: 0 }}>Not included unless you say so:</p>
+      <ul style={{ margin: 0, paddingLeft: '1.2em' }}>{asked.map((c, i) => <li key={i} style={{ overflowWrap: 'anywhere' }}>{c.path}: {c.reason}</li>)}</ul>
+      <button type="button" className="btn-secondary" onClick={include}>Include {asked.length === 1 ? 'it' : 'them'}</button></div></div>}
     <List title="Get another name" rows={found.renamed.map(r => `${r.from} → ${r.to}`)} />
     {pick ? <p>{earlier > 0 ? `This browser saved ${count(earlier, 'of these file')} before. Choose the same folder to go on: files that are still there are not saved again.` : 'Files that are already in the folder you choose are not changed.'}</p>
       : earlier > 0 && <label className="check"><input type="checkbox" checked={resume} onChange={e => setResume(e.target.checked)} /><span>Go on where the last download stopped: {count(earlier, 'file')} are in the zip files you saved.</span></label>}

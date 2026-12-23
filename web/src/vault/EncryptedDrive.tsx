@@ -15,14 +15,14 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, lockVaultSession, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
-import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
-import { secureFetch } from '../api';
+import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { OtherVault } from './OtherVault';
 import { DownloadAll } from './DownloadAll';
+import { signInAfresh } from './signin';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from './client';
 
@@ -303,16 +303,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     // Only a change of workspace or vault reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role]);
 
-  // signInAgain ends this sign-in and goes to sign-in, as signing out does (App handleLogout).
-  // Ending it ends this browser's link to it too, so the browser is linked again to the new
-  // sign-in, whose KyIdentity tokens the seen-heads relay then uses.
-  const signInAgain = async () => {
-    await lockVaultSession();
-    if (keyringScope()) await clearKeyring();
-    const r = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
-    if (!r?.ok) { setMessage('Sign out failed. Try again.'); return; }
-    location.assign('/');
-  };
+  const signInAgain = () => signInAfresh().catch(e => setMessage(e instanceof Error ? e.message : 'Sign out failed. Try again.'));
   const signInPrompt = <div className="button-row"><button onClick={() => void signInAgain()}>Sign in again</button></div>;
   const unlockWithAccount = () => startSignIn(location.pathname + location.search + location.hash, keyringScope()?.[0] ?? '', true).catch(e => setMessage(e instanceof Error ? e.message : 'Could not start sign-in'));
   async function run(action: () => Promise<unknown>) {

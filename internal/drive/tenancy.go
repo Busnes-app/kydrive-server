@@ -277,7 +277,12 @@ func orgServing(o string) string {
 }
 
 func orgAvailable(o, status string) string {
-	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND NOT ` + cellHolds(o)
+	return orgStanding(o, o+`.status='`+status+`'`)
+}
+
+// orgStanding is true while this cell serves org row $O, enabled and not held, and status is true.
+func orgStanding(o, status string) string {
+	return `(` + cellServing(o) + `) AND ` + status + ` AND ` + o + `.enabled=1 AND NOT ` + cellHolds(o)
 }
 
 // cellHolds is true while this cell serves org row $O nothing for a reason of the cell's own,
@@ -540,7 +545,7 @@ const (
 	Member Principal = iota
 	// Admin is an active principal with role admin, in the staff org on a multi-tenant store.
 	Admin
-	// Exporter is exportPrincipal: an active member of a deletion-scheduled org.
+	// Exporter is exportPrincipal: an active member of an org whose data may still be taken out.
 	Exporter
 )
 
@@ -701,13 +706,17 @@ func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, 
 				}
 				continue
 			}
+			exported := 0
+			if o.Export {
+				exported = 1
+			}
 			// A deleted org stays deleted: no later answer brings it back. An org that is new here can be one
 			// that a restore of this database lost, so its report numbers start from the clock too
 			// (advanceReportSeqs).
-			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region,report_seq) VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1,
+			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region,report_seq,export_allowed) VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET status=excluded.status,export_allowed=excluded.export_allowed,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1,
 resync_since=CASE WHEN drive_orgs.resync_since>0 AND NOT(drive_orgs.status='active' AND drive_orgs.enabled=1) THEN ? ELSE drive_orgs.resync_since END
-WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion, s.nowTime().UnixMilli(), s.nowTime().Unix())
+WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion, s.nowTime().UnixMilli(), exported, s.nowTime().Unix())
 			if err != nil {
 				return err
 			}

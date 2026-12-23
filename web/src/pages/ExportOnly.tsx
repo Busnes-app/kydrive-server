@@ -1,0 +1,68 @@
+import { useEffect, useState } from 'react';
+import { Alert } from '../components/Alert';
+import { names } from '../brand';
+import { change, list, response, workspace } from './drive/client';
+import type { Workspace } from './drive/client';
+import { SignInNotice } from './HostedSignIn';
+import { vaultConfigFrom, vaultSession } from '../vault/client';
+import type { VaultSession } from '../vault/client';
+import { DownloadAll } from '../vault/DownloadAll';
+import { saveAs } from '../vault/EncryptedDrive';
+import { currentKek, keyringScope, startSignIn, wrapFor } from '../vault/keyring';
+import { signInAfresh } from '../vault/signin';
+
+// ExportOnly is all an export-only sign-in shows (GET /api/auth/me export_only): the person's
+// organization stopped, and they may still take their files out. Encrypted workspaces are opened
+// and saved by DownloadAll over a read-only session; files that were never encrypted come from
+// GET /api/export, which holds only the person's own My files.
+export function ExportOnly({ user, onLogout }: { user: string; onLogout: () => void }) {
+  const [places, setPlaces] = useState<Workspace[] | null>(null);
+  const [session, setSession] = useState<VaultSession | null>(null);
+  const [locked, setLocked] = useState(false);
+  const [message, setMessage] = useState('');
+  const [open, setOpen] = useState(false);
+  const fail = (e: unknown) => setMessage(e instanceof Error ? e.message : 'Your files could not be opened.');
+  const other = places?.filter(w => w.role && w.kind === 'shared' && !w.vault && (w.items ?? 0) > 0) ?? [];
+  const encrypted = places?.filter(w => w.role && w.vault) ?? [], plain = places?.some(w => w.kind === 'personal' && !w.vault && (w.items ?? 0) > 0);
+
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      const found = await list('/api/export/workspaces', workspace);
+      if (!live) return;
+      setPlaces(found);
+      if (!found.some(w => w.role && w.vault)) return;
+      const config = vaultConfigFrom(await response(await fetch('/api/vault/config')));
+      if (!config) throw new Error('This server can’t open encrypted files right now. Try again later.');
+      const { kek } = await currentKek();
+      if (!live) return;
+      if (!kek) { setLocked(true); return; }
+      const s = await vaultSession(user, { ...config, read_only: true });
+      s.useKeyring(wrapFor(kek));
+      if (!s.isUnlocked()) await s.unlockReading(body => change('/api/devices/approve', 'POST', body));
+      if (live) setSession(s);
+    })().catch(e => { if (live) fail(e); });
+    return () => { live = false; };
+  }, [user]);
+
+  const unlock = () => void startSignIn('/', keyringScope()?.[0] ?? '', true).catch(fail);
+  return <><SignInNotice title="Download your files" notice={encrypted.length > 0}>
+    <p>{names.drive} is no longer active for your organization. You can still download your files here, but you can’t change them.</p>
+    {message && <Alert>{message}</Alert>}
+    {!places && !message && <p role="status">Looking for your files…</p>}
+    {places && !encrypted.length && !plain && !other.length && <p role="status">There are no files to download.</p>}
+    {encrypted.length > 0 && (locked
+      ? <><p>Encrypted files open with the key {names.account} holds for you.</p><button type="button" onClick={unlock}>Unlock with {names.account}</button></>
+      : <><button type="button" disabled={!session} onClick={() => setOpen(true)}>Download all my files</button>
+        {!session && !message && <p role="status">Opening your encrypted files…</p>}</>)}
+    {plain && <><p>{encrypted.length > 0 ? 'Files in My files that are not end-to-end encrypted, with their older versions and the trash, are in a separate zip file.' : 'You get one zip file, with older versions and the trash.'}</p>
+      <a className="btn-secondary" href="/api/export">Download My files as a zip</a></>}
+    {other.length > 0 && <p>Not included, because their files are not end-to-end encrypted: {other.map(w => w.name).join(', ')}. Write to support if you need them.</p>}
+    {encrypted.length > 0 && <p>This sign-in ends after one hour. If a download stops because of that, sign in again and start it again: it goes on where it stopped.</p>}
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.6rem' }}>
+      <button type="button" className="btn-secondary" onClick={() => void signInAfresh().catch(fail)}>Sign in again</button>
+      <button type="button" className="btn-secondary" onClick={onLogout}>Sign out</button>
+    </div>
+  </SignInNotice>
+  {open && session && <DownloadAll session={session} user={user} workspaces={places ?? []} busy={work => work()} saveAs={saveAs} onClose={() => setOpen(false)} />}</>;
+}

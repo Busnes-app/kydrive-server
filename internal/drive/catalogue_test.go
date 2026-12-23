@@ -200,9 +200,11 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 62 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 63 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
+	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS export_allowed`,                                  // schema 63
+	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS export_only`,                                  // schema 63
 	`DROP TABLE IF EXISTS drive_unread_accounts`,                                                   // schema 62
 	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS restored_at, DROP COLUMN IF EXISTS resync_since`, // schema 62
 	`DROP TABLE IF EXISTS drive_removals`,                                                          // schema 61
@@ -312,11 +314,11 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP FUNCTION drive_public_links_org_exists(), drive_public_links_org_fixed(),
 			drive_public_link_usage_org_exists(), drive_public_link_usage_org_fixed(),
 			drive_public_strikes_org_exists(), drive_public_strikes_org_fixed()`,
-		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at`,
+		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at, DROP COLUMN export_allowed`,
 		`DROP INDEX drive_device_codes_session, drive_device_codes_sids, drive_device_codes_user`,
 		`DROP INDEX drive_devices_sids`,
 		`DROP INDEX drive_devices_session`,
-		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
+		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at, DROP COLUMN export_only`,
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
 		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,

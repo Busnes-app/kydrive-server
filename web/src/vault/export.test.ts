@@ -23,6 +23,8 @@ class Files {
   async open(v: string) { this.opened.push(v); this.opens(); if (this.refuse[v]) throw new Error(this.refuse[v]); this.current = v; }
   async loadTree() {}
   assurance() { return { reduced: this.reduced }; }
+  confirmed: string[] = [];
+  confirmReduced() { this.confirmed.push(this.current); }
   list(parent: string) { return this.tree[this.current].filter(i => i.parent === parent); }
   all() { return this.tree[this.current]; }
   async reachable() { this.up(); }
@@ -82,7 +84,11 @@ describe('plan', () => {
     expect(p.files.map(x => x.path.at(-1))).toEqual(['Unreadable name x']);
     expect(p.renamed).toEqual([{ from: 'My files/Unreadable name x', to: 'My files/Unreadable name x' }]);
     f.reduced = true;
-    expect((await planned(f)).closed[0].reason).toContain('nothing earlier to compare it with');
+    expect((await planned(f)).closed[0]).toMatchObject({ reason: expect.stringContaining('nothing earlier to compare it with'), vault: 'v1', ask: 'unknown' });
+    expect(f.confirmed).toEqual([]);
+    expect((await planned(f, [{ ...MINE[0], accepted: ['another question'] }])).closed).toHaveLength(1);
+    expect((await planned(f, [{ ...MINE[0], accepted: ['unknown'] }])).files).toHaveLength(2);
+    expect(f.confirmed).toEqual(['v1']); // the files view need not ask again
   });
 });
 
@@ -203,7 +209,7 @@ describe('save into a folder', () => {
 
   it.each<[string, () => unknown, string]>([
     ['the server stays away', () => new TypeError('Failed to fetch'), 'could not be reached for several minutes'],
-    ['access ended', () => new HttpError('device_revoked', 401), 'refused to go on: device_revoked'],
+    ['the sign-in ended', () => new HttpError('device_revoked', 401), 'Sign in again, then start the download again'],
     ['the browser was wiped', () => new Error('This browser was removed'), 'This browser was removed'],
   ])('stops, and says why, when %s', async (_name, error, want) => {
     const f = two();
