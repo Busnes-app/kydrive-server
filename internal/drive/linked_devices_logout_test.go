@@ -90,3 +90,58 @@ func TestEndLinkedDevices(t *testing.T) {
 	// The owner links the same computer again.
 	works("a device linked again", ctx, link(ann, "desktop"), "ann")
 }
+
+// The approval decides, not the redemption. A code approved before the sign-out and spent after
+// it, while its notice is still on the way, links a device that the late notice disconnects; one
+// still waiting is deleted. What was approved after the sign-out stays, spent or waiting.
+func TestLateDeviceLogoutGoesByApproval(t *testing.T) {
+	t.Parallel()
+	st, _, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	newSSOUser(t, st, "ann", "sub-ann")
+	ann, grants := signIn(t, d, "ann", "sid-ann"), []string{"desktop", "phone"}
+	approve := func() (spent, waiting []string) {
+		for _, grant := range grants {
+			spent, waiting = append(spent, approveFor(t, d, ann, grant)), append(waiting, approveFor(t, d, ann, grant))
+		}
+		return spent, waiting
+	}
+	nextSecond := func() time.Time {
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+		return time.Now().Truncate(time.Second)
+	}
+	redeem := func(codes []string) (tokens []string) {
+		t.Helper()
+		for i, grant := range grants {
+			token, _, err := spend(d, grant, codes[i])
+			if err != nil {
+				t.Fatalf("%s: %v", grant, err)
+			}
+			tokens = append(tokens, token)
+		}
+		return tokens
+	}
+	spentBefore, waitingBefore := approve()
+	cutoff := nextSecond() // the sign-out
+	spentAfter, waitingAfter := approve()
+	nextSecond()
+	before, after := redeem(spentBefore), redeem(spentAfter)
+
+	token := store.LogoutToken{JTI: "late", Expires: time.Now().Add(time.Minute)}
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, token); err != nil {
+		t.Fatal(err)
+	}
+	for i, grant := range grants {
+		var revoked drive.ErrDeviceRevoked
+		if _, err := d.DeviceUser(ctx, before[i], anyKey); !errors.As(err, &revoked) {
+			t.Fatalf("a %s approved before the sign-out is still connected: %v", grant, err)
+		}
+		if _, err := d.DeviceUser(ctx, after[i], anyKey); err != nil {
+			t.Fatalf("a %s approved after the sign-out was disconnected: %v", grant, err)
+		}
+		if _, _, err := spend(d, grant, waitingBefore[i]); !errors.Is(err, drive.ErrDenied) {
+			t.Fatalf("a waiting %s code from before the sign-out survived: %v", grant, err)
+		}
+	}
+	redeem(waitingAfter)
+}

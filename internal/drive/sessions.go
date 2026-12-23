@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"time"
 )
 
@@ -76,10 +77,15 @@ const (
 	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
 
-	linkCodesOfSubjectSQL     = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?)`
 	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND julianday(created)<julianday(?)`
 	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
+
+// linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved before a time in
+// whole seconds. A code's approval is its expiry less its life; only a phone's code has no platform.
+var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-(CASE WHEN platform='' THEN ` + codeLifeSQL(phoneCodeLife) + ` ELSE ` + codeLifeSQL(deviceCodeLife) + ` END)<?`
+
+func codeLifeSQL(life time.Duration) string { return strconv.FormatInt(int64(life/time.Second), 10) }
 
 // RevokeSessionGrants ends what one browser session approved, inside the caller's sign-out
 // transaction: its pending device codes of every platform and its vault-browser devices.
@@ -122,10 +128,11 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 	return err
 }
 
-// RevokeLinkedDevices ends, in the caller's transaction, the computers and phones provider's
-// subject linked before cutoff, without a wipe, and its pending link codes: the account signed
-// out everywhere. Vault browsers follow their own sign-in instead. A non-empty org limits it to
-// that org, and other counts the live devices it left because they belong elsewhere.
+// RevokeLinkedDevices ends, in the caller's transaction, the computers and phones whose link
+// provider's subject approved before cutoff, without a wipe, and its codes approved before then
+// and still waiting: the account signed out everywhere. Vault browsers follow their own sign-in
+// instead. A non-empty org limits it to that org, and other counts the live devices it left
+// because they belong elsewhere.
 func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time) (other int, err error) {
 	if s == nil || subject == "" {
 		return 0, nil
@@ -135,7 +142,12 @@ func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, s
 			return 0, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org); err != nil {
+	// Codes keep whole seconds, so one approved in the cutoff's own second goes too.
+	limit := cutoff.Unix()
+	if cutoff.Nanosecond() > 0 {
+		limit++
+	}
+	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
 		return 0, err
 	}
 	rows, err := tx.QueryContext(ctx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano))

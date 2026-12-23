@@ -7,7 +7,7 @@ Interface and behaviour changes, newest first.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the
-  account linked before that moment. Nothing is wiped: files on a computer stay, and each
+  account linked up to that moment, to the second. Nothing is wiped: files on a computer stay, and each
   device must be linked again. An ordinary sign-out still leaves devices connected. It takes
   effect with a KyIdentity release that sends the notice. No schema or configuration change.
 - **A wrong KyIdentity client secret no longer ends vault sign-ins.** When KyIdentity refuses

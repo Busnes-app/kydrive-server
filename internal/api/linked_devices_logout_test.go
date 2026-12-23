@@ -107,3 +107,43 @@ func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 		t.Fatalf("its own org's token: %d, device %d", w.Code, works())
 	}
 }
+
+// The notice counts whole seconds. A device linked a second before the sign-out or in the same
+// second is disconnected, one linked a second later stays.
+func TestDeviceLogoutCountsWholeSeconds(t *testing.T) {
+	srv, st, cfg := setupTestServer(t)
+	f := newFakeKySignOn(t)
+	cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.AutoProvision = f.issuer, "client", true
+	srv = api.NewServer(cfg, st)
+	c := sessionCookie(ssoLogin(t, srv, f, "alice", "sid-a1"))
+	for _, tt := range []struct {
+		name   string
+		offset int64 // the sign-out, relative to the second the device was linked in
+		want   int
+	}{
+		{"linked a second before the sign-out", 1, http.StatusUnauthorized},
+		{"linked in the same second", 0, http.StatusUnauthorized},
+		{"linked a second after the sign-out", -1, http.StatusOK},
+	} {
+		var device string
+		var at int64
+		for try := 0; device == ""; try++ { // approval and redemption within one second
+			stepUpSession(t, st, c, "approve")
+			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			at = time.Now().Unix()
+			device = redeemToken(t, srv, approveStepped(t, srv, c))
+			if time.Now().Unix() != at {
+				if device = ""; try == 5 {
+					t.Fatal("too slow to link a device within one second")
+				}
+			}
+		}
+		time.Sleep(time.Until(time.Unix(at+2, 0))) // the token's own iat must not be the limit
+		if w := postLogout(srv, f.logoutToken(t, "alice", "devices."+strconv.FormatInt(at+tt.offset, 10)+".r")); w.Code != http.StatusOK {
+			t.Fatalf("%s: logout %d", tt.name, w.Code)
+		}
+		if w := send(t, srv, http.MethodGet, "/api/drive/device", "", nil, device); w.Code != tt.want {
+			t.Fatalf("%s: %d, want %d", tt.name, w.Code, tt.want)
+		}
+	}
+}
