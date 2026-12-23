@@ -17,6 +17,11 @@ Interface and behaviour changes, newest first.
   account linked up to that second. A link counts from its approval. Nothing is wiped: files
   on a computer stay, and each device must be linked again. An ordinary sign-out still leaves devices connected. It takes
   effect with a KyIdentity release that sends the notice. No schema or configuration change.
+- **The Settings menu opens on the first click.** The gear was visible for a moment before it
+  worked, so a click right after a slow page load could do nothing.
+- **A finished backup or restore drill always frees its lock at once.** A program the server
+  started in the same moment could hold the lock a little longer, and a prune or repository
+  check due then was skipped until after the next backup.
 - **A KyIdentity outage is bridged for 24 hours, was one.** On a multi-tenant install,
   signed-in people, linked devices and service tokens keep working for 24 hours after
   KyIdentity's organizations were last read, then get 503 until a read succeeds; nobody is
@@ -44,6 +49,16 @@ Interface and behaviour changes, newest first.
   same way. When KyIdentity's database is briefly busy or away (503 `database_busy` or
   `temporarily_unavailable`), the sign-in is kept too and tries again after the wait KyIdentity
   asks for, 5 to 30 seconds; other sign-ins are not held up.
+- **A server start that waits no longer holds up saves on PostgreSQL.** While one server or
+  `migrate-postgres` waited for another to finish opening the database, PostgreSQL had to keep
+  the records of all transactions finished in between; after about a thousand of them, saves
+  could fail on every try until the wait ended. The wait, what a start writes while others
+  wait for it, the `migrate-postgres` copy, the personal export's listing and the list of
+  deleted vault items no longer keep those records. A drive or upload request that PostgreSQL
+  still interrupts on every try is now answered 503 with `Retry-After` instead of 500, and can
+  be sent again; the browser then offers Retry with the uploaded bytes kept. The log says
+  `category=transaction_retries_exhausted`, for an alert. A PostgreSQL error behind a 503, an
+  audit record that could not be written or an export cut off is logged by its code alone.
 - **`migrate-postgres` runs an interrupted copy again.** When PostgreSQL ends the copy with a
   serialization failure or deadlock, which other work on the same server can cause, the whole
   copy is run again, up to 10 runs. A database error is no longer reported as rows that did not

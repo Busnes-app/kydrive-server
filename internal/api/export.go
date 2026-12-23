@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // maxExport bounds a personal export's file bytes (413 above it).
@@ -38,7 +39,7 @@ func (s *Server) driveExport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		log.Printf("personal export interrupted: %v", err)
+		log.Printf("personal export interrupted: %s", qmark.LogText(err))
 		panic(http.ErrAbortHandler) // Never return a short but valid archive.
 	}
 	if err = z.Close(); err != nil {

@@ -24,6 +24,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/scim"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -1072,7 +1073,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, data any) {
 // audit records rec. The action has already happened, so a failed write is logged, not returned.
 func (s *Server) audit(ctx context.Context, rec *store.AuditRecord) {
 	if err := s.store.Audit().LogAudit(ctx, rec); err != nil {
-		log.Printf("audit %s not recorded: %v", rec.Action, err)
+		log.Printf("audit %s not recorded: %s", rec.Action, qmark.LogText(err))
 	}
 }
 
@@ -1100,7 +1101,7 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
 // cause is logged, never sent.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	log.Printf("[API] store unavailable: %v", err)
+	log.Printf("[API] store unavailable: %s", qmark.LogText(err))
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "KyDrive is temporarily unavailable; try again", "code": "unavailable"})
 }
