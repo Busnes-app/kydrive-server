@@ -431,6 +431,7 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			m, f, c := setup(t)
 			f.access = mayOpen(t, "sub-a1", false)
 			notice := f.reasonToken(t, "sub-a1", sid, "j1", "org_not_active")
+			stop := time.Now() // the pause is no earlier, however slow the steps before the return are
 			for range 2 {
 				if w := postLogout(m.srv, notice); w.Code != http.StatusOK {
 					t.Fatalf("%d %s", w.Code, w.Body)
@@ -453,7 +454,7 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			}
 			if sid == "" { // it may have been sent before the stop: for a minute it has to come again
 				for _, after := range []time.Duration{0, 59 * time.Second} {
-					api.SetClockForTest(m.srv, func() time.Time { return time.Now().Add(after) })
+					api.SetClockForTest(m.srv, func() time.Time { return stop.Add(after) })
 					w := back()
 					unavailable(t, "the return, too soon", w)
 					if w.Header().Get("Retry-After") != "60" {
