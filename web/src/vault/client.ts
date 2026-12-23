@@ -461,9 +461,10 @@ export class VaultSession {
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser key belongs to another account.');
     this.unlocked = true;
     if (!localStorage.getItem(pendingName(this.user))) return null;
-    await this.enroll();
-    return this.registerRecovery();
+    return this.register();
   }
+  // register enrols this browser's key, unless the server has it, and its recovery key.
+  private async register(): Promise<string> { await this.enroll(); return this.registerRecovery(); }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
   async restore(recovery: string, passphrase: string): Promise<void> {

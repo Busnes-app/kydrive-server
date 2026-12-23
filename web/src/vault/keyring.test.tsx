@@ -442,7 +442,7 @@ describe('hosted EncryptedDrive', () => {
   });
 
   it('keeps the key saved here when registering it again fails', async () => {
-    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; fake.failRecoveryPost = true; });
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; fake.failKeyPut = true; });
     expect(await screen.findByText('network')).toBeTruthy();
     expect(calls).toMatchObject({ approve: 1, create: 0 });
     expect(atob(localStorage.getItem('kydrive-vault-key:u1')!)).toBe(atob(before.key!).replace('sealed-under:', 'kept-under:'));

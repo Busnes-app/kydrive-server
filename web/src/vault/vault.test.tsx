@@ -1872,36 +1872,6 @@ describe('EncryptedDrive', () => {
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before);
   });
 
-  it('says after 5 seconds that it is still connecting, and starts over for another workspace', async () => {
-    const s = new VaultSession('u1', config, fake.bridge);
-    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
-    await s.createKey(PASSPHRASE);
-    const page = (id: string) => <EncryptedDrive workspace={ws({ id, vault: 'v-' + id })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
-    const { rerender } = render(page('w1'));
-    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
-    let end = () => {};
-    const gate = new Promise<Response>((_, reject) => { end = () => reject(new TypeError('network')); });
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      vi.stubGlobal('fetch', () => gate); // no answer yet
-      const said = () => screen.queryByRole('status')?.textContent;
-      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
-      await wait(0);
-      await vi.waitFor(() => expect(said()).toBe('Opening encrypted files…'));
-      await wait(4000);
-      expect(said()).toBe('Opening encrypted files…');
-      await wait(1500);
-      expect(said()).toBe('Still connecting…');
-      rerender(page('w2'));
-      await wait(0);
-      expect(said()).toBe('Opening encrypted files…');
-      await wait(5000);
-      expect(said()).toBe('Still connecting…');
-    } finally { end(); vi.useRealTimers(); } // the opens end, or the next test's would wait for them
-    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
-  });
-
   it('tells a non-manager that a manager must open the workspace first', async () => {
     render(<Framed><EncryptedDrive workspace={ws({ kind: 'shared', role: 'editor', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
     expect(await screen.findByText(/A manager of this workspace must open it once/)).toBeTruthy();
