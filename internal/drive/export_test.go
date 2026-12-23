@@ -129,6 +129,16 @@ func ExecSQL(ctx context.Context, s *Store, q string, args ...any) error {
 	return err
 }
 
+// EndAccess disables user as ApplyDirectoryUser does.
+func EndAccess(ctx context.Context, s *Store, user string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
+			return err
+		}
+		return s.EndUserAccess(ctx, tx, user)
+	})
+}
+
 // EraseAccess ends user's access as store.EraseDirectoryUser does.
 func EraseAccess(ctx context.Context, s *Store, user string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {

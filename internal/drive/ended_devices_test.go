@@ -83,6 +83,114 @@ func TestDisabledAccountWipes(t *testing.T) {
 	e.told("disabled again", laptop, true)
 }
 
+// A link past its idle or hard limit that has not been cleaned up yet counts like any other: the
+// synced copies of a disabled account go. Active again before the device asks, it only hears that
+// its link ended. One already cleaned up is unknown and keeps its files.
+func TestDisabledAccountWipesAnExpiredLink(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	t.Run("not used for 91 days", func(t *testing.T) {
+		e := endedAccount(t)
+		expire := func(token string) {
+			if err := drive.ExecSQL(context.Background(), e.d, `UPDATE drive_devices SET last_used=? WHERE hash=?`, now.AddDate(0, 0, -91).Unix(), drive.TokenHash(token)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		laptop, cleaned := e.link("desktop"), e.link("desktop")
+		expire(cleaned)
+		e.prune(now)
+		expire(laptop)
+		e.unknown("the account is active", laptop)
+		e.directory(false)
+		e.told("disabled", laptop, true)
+		e.unknown("cleaned up before", cleaned)
+		e.directory(true)
+		e.told("active again", laptop, false)
+	})
+	t.Run("past its hard limit", func(t *testing.T) { // only a hosted server has one
+		o := poolOrgs(t)
+		e := &ended{t: t, d: o.d}
+		laptop, cleaned := o.device(t, "a1", "laptop", "linux", 0, 0), o.device(t, "a1", "cleaned", "linux", 0, 0)
+		o.exec(t, `UPDATE drive_devices SET hard_expires_at=? WHERE hash=?`, now.Add(-time.Hour).Unix(), drive.TokenHash(cleaned))
+		e.prune(now)
+		o.exec(t, `UPDATE drive_devices SET hard_expires_at=? WHERE hash=?`, now.Add(-time.Hour).Unix(), drive.TokenHash(laptop))
+		e.unknown("the account is active", laptop)
+		if err := drive.EndAccess(o.ctx, o.d, "a1"); err != nil {
+			t.Fatal(err)
+		}
+		e.told("disabled", laptop, true)
+		e.unknown("cleaned up before", cleaned)
+		o.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
+		e.told("active again", laptop, false)
+	})
+}
+
+// Nothing that ends an expired link tells it to wipe while the account is active, or when the
+// account only has to sign in again: a mark left by an earlier disabling does not come back.
+func TestExpiredLinkKeepsFilesOfAnActiveAccount(t *testing.T) {
+	t.Parallel()
+	ctx, now := context.Background(), time.Now()
+	signInAgain := func(e *ended) error {
+		e.rev++
+		_, err := e.st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: e.user, Provider: "kysignon", Subject: "sub-ann", Username: "ann", Email: "ann@local.test", KeepFiles: true, Revision: e.rev})
+		return err
+	}
+	pause := func(e *ended) error {
+		e.rev++
+		_, err := e.st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: e.user, Provider: "kysignon", Subject: "sub-ann", Username: "ann", Email: "ann@local.test", Paused: true, Revision: e.rev})
+		return err
+	}
+	ends := map[string]func(e *ended, id string) error{
+		"removed without a wipe": func(e *ended, id string) error { return e.d.RevokeDevice(ctx, "ann", id, false, false) },
+		"second factor reset":    func(e *ended, _ string) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") },
+		"signed out everywhere": func(e *ended, _ string) error {
+			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", now.Add(time.Second), false, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)})
+			return err
+		},
+		"sign in again": func(e *ended, _ string) error { return signInAgain(e) },
+		"paused":        func(e *ended, _ string) error { return pause(e) },
+	}
+	keeps := func(e *ended, when, token string) {
+		e.t.Helper()
+		var got drive.ErrDeviceRevoked
+		if _, err := e.d.DeviceUser(ctx, token, anyKey); err == nil || errors.As(err, &got) && got.Wipe {
+			e.t.Fatalf("%s: %v, wipe %v, want none", when, err, got.Wipe)
+		}
+	}
+	for name, end := range ends {
+		t.Run(name, func(t *testing.T) {
+			e := endedAccount(t)
+			disabled := e.link("desktop") // disabled and active again before it asked
+			e.directory(false)
+			e.directory(true)
+			e.ann = signIn(t, e.d, "ann", "sid-2")
+			laptop, id := e.link("desktop"), ""
+			if _, err := e.d.DeviceUser(ctx, laptop, func(got string, _ *drive.DeviceKey) error { id = got; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := drive.ExecSQL(ctx, e.d, `UPDATE drive_devices SET last_used=? WHERE hash=?`, now.AddDate(0, 0, -91).Unix(), drive.TokenHash(laptop)); err != nil {
+				t.Fatal(err)
+			}
+			if err := end(e, id); err != nil {
+				t.Fatal(err)
+			}
+			keeps(e, "expired", laptop)
+			keeps(e, "disabled once, active since", disabled)
+		})
+	}
+	t.Run("disabled, then sign in again", func(t *testing.T) {
+		e := endedAccount(t)
+		laptop := e.link("desktop")
+		e.directory(false)
+		if err := signInAgain(e); err != nil {
+			t.Fatal(err)
+		}
+		e.told("still disabled", laptop, true)
+		e.directory(true)
+		e.told("active again", laptop, false)
+	})
+}
+
 // The logout that disabling sends may arrive before the news of it, and links that way.
 func TestDisabledAfterItsLogoutWipes(t *testing.T) {
 	t.Parallel()

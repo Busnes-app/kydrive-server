@@ -352,6 +352,7 @@ var noChange = map[string]string{
 	"RevokeServiceToken":         "credential",
 	"RevokeUserCredentials":      "credential",
 	"EndUserAccess":              "credential",
+	"DropOldWipes":               "credential",
 	"EraseUserAccess":            "credential",
 	"EndDeletedUser":             "credential",
 	"SealLegacyBlobs":            "same bytes under a new blob ID; digest and revision unchanged",

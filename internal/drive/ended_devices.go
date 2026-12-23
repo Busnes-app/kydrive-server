@@ -57,6 +57,21 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 	return err
 }
 
+// DropOldWipes, in the transaction that ends access for a reason that wipes nothing and before it
+// changes the account, takes back what an earlier disabling said about user's devices. That was
+// lifted when the account became active again, and must not return now. An account that is still
+// disabled keeps it. The row lock keeps another replica from changing the account meanwhile.
+func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user string) error {
+	if s == nil {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET status=status WHERE id=?`, user); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND wipe=? AND NOT (`+accessEnded("drive_devices.user_id")+`)`, wipeNone, user, wipeEnded)
+	return err
+}
+
 // EraseUserAccess is RevokeUserCredentials for an account its owner deleted, or whose organization
 // was (multi-tenant only): KyIdentity's notice does not say which, and it is final. The owner
 // decided that every app then clears their phones, so the server's wipe policy has no say, nor
