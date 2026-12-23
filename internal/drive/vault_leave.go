@@ -11,7 +11,8 @@ import (
 )
 
 // A vault outlives its founder (F9). Its quota moves to a remaining member's My files when the
-// founder's goes, and an erased member's keys, recovery copies and uploads go with them.
+// founder's goes, and an erased member's recovery copy and uploads go with them. Their public
+// keys stay while a vault's history names them (dropUnnamedKeys).
 
 var roleRank = map[string]int{vault.Manager: 3, vault.Editor: 2, vault.Reader: 1}
 
@@ -114,8 +115,22 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, i
 	if _, err := tx.ExecContext(ctx, retireRooms+` WHERE b.org_id=? AND b.vault_id=? ON CONFLICT DO NOTHING`, org, id); err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id)
-	return b, err
+	if _, err = tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id); err != nil {
+		return nil, err
+	}
+	return b, dropUnnamedKeys(ctx, tx, org)
+}
+
+// dropUnnamedKeys deletes the public keys (and their replacement chains, which cascade) of
+// accounts that are gone and that no record of a vault in org names. Every member checks a
+// vault's whole history, so a key it names stays readable until the last such vault is dropped.
+func dropUnnamedKeys(ctx context.Context, tx *sql.Tx, org string) error {
+	// An ID is letters, digits, "_" and "-" (vault.ValidUserID); LIKE takes "_" for any character.
+	_, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_user_keys WHERE org_id=?1
+AND NOT EXISTS(SELECT 1 FROM users u WHERE u.id=drive_vault_user_keys.user_id)
+AND NOT EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=?1
+ AND r.body LIKE '%"user":"'||replace(drive_vault_user_keys.user_id,'_','\_')||'"%' ESCAPE '\')`, org)
+	return err
 }
 
 // lastMember is true when user is in members and no other member has an account in org.

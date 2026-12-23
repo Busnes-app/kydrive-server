@@ -256,6 +256,13 @@ provider are assumed within five minutes of each other. Erasures recorded before
 stay undated. Provider-managed backups need their own retention policy and become
 unreadable when the org key is destroyed.
 
+A member's erasure keeps one thing about them: if an encrypted workspace of others names them in
+its signed membership history, their account ID stays there, and KyDrive keeps their public
+encryption key with the public record of its replacements. The other members need these to check
+that history and open the workspace. They cannot open anything with them. The workspace's
+`member.erased` audit entry then ends with `vault_key=kept`. The key goes when the last workspace
+that names the member is purged. The member's encrypted recovery copy goes at once.
+
 Provider durability/read-after-write, cold-fetch costs,
 restore against object storage, real desktop clients and hosted Office remain unqualified.
 The existing single-tenant Restic bulk workflow is not a backup of hosted S3 objects.

@@ -3,15 +3,19 @@ package drive_test
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
 )
 
@@ -141,5 +145,138 @@ func TestVaultRehomesWhenItsWorkspaceIsGone(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT workspace FROM drive_personal_workspaces WHERE owner='worker'`).Scan(&want); err != nil || got != want {
 		t.Fatalf("vault charged to %q, want worker's My files %q (%v)", got, want, err)
+	}
+}
+
+// Erasing an account leaves the folders it was in open for the others: whoever opens one checks
+// the whole signed history, and so needs the public key, and the replacement chain, of everyone
+// it ever named. The encrypted recovery copy goes at once, the public part with the last vault
+// that names them.
+func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	org := uuid.NewString() // clients refuse any other form
+	o.exec(t, `INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, org)
+	noErr(t, "org key", drive.CreateOrgKey(o.ctx, o.d, org))
+	grant(t, o.db, org, 1<<40)
+	for _, user := range []string{"m_0", "m_1", "m_2", "__1"} {
+		o.exec(t, `INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES(?,?,?,?,'user','active','kysignon',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, user, user, user+"@local.test", user, "sub-"+user, org)
+	}
+	witness := recoveryMust(hybridsig.Generate())
+	id := map[string]*vaultclient.Identity{}
+	for _, user := range []string{"m_0", "m_1", "m_2", "__1"} {
+		id[user] = recoveryMust(vaultclient.GenerateIdentity())
+		noErr(t, "enrol "+user, o.d.EnrollVaultKey(o.ctx, user, drive.VaultKey(id[user].PublicKey())))
+	}
+	pin := func(user string, key *vaultclient.Identity) vaultclient.MemberPin {
+		return vaultclient.MemberPin{User: user, Fingerprint: key.PublicKey().Fingerprint()}
+	}
+	// open is what a member's client does with nothing but the server's answers.
+	open := func(user, id string, me *vaultclient.Identity, founder vaultclient.MemberPin) (*vaultclient.Session, error) {
+		history, err := o.d.VaultRecords(o.ctx, user, id, 0)
+		if err != nil {
+			return nil, err
+		}
+		in := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: founder}, Records: history.Records,
+			Keys: map[string]vaultclient.MemberKey{}, Recovery: map[string][]vaultclient.RecoveryRecord{},
+			WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes()),
+			Checkpoint: recoveryMust(vault.SignCheckpoint(witness, history.Head, time.Now(), 0))}
+		for _, r := range history.Records {
+			for _, m := range r.State.Members {
+				key, err := o.d.VaultUserKey(o.ctx, user, m.User)
+				if err != nil {
+					return nil, fmt.Errorf("key of %s: %w", m.User, err)
+				}
+				if in.Keys[m.User] = vaultclient.MemberKey(key); key.Fingerprint() != m.Fingerprint && in.Recovery[m.User] == nil {
+					if in.Recovery[m.User], _, err = o.d.VaultRecoveryHistory(o.ctx, user, m.User, m.Fingerprint, 0); err != nil {
+						return nil, fmt.Errorf("chain of %s: %w", m.User, err)
+					}
+				}
+			}
+		}
+		s := recoveryMust(vaultclient.NewSession(user, org, me))
+		_, err = s.OpenHistory(in)
+		return s, err
+	}
+	commit := func(user string, r vault.Record, err error) {
+		t.Helper()
+		noErr(t, "sign", err)
+		_, err = o.d.CommitVaultRecord(o.ctx, user, r)
+		noErr(t, r.Change+" by "+user, err)
+	}
+	add := func(s *vaultclient.Session, by, user, role string) {
+		t.Helper()
+		r, err := s.ChangeMembership(vaultclient.MembershipChange{Action: "add", Target: pin(user, id[user]), Key: id[user].PublicKey(), Role: role})
+		commit(by, r, err)
+	}
+
+	// The founder m_1 replaces their key, and m_2, a second manager, puts the new one in.
+	recovery := recoveryMust(vaultclient.GenerateRecoveryKey())
+	registered := recoveryMust(vaultclient.RegisterRecovery(org, "m_1", id["m_1"], recovery))
+	noErr(t, "register", o.d.CommitVaultRecovery(o.ctx, "m_1", drive.VaultRecovery{Record: registered.Record, Copy: registered.Copy, Envelope: append([]byte{1}, make([]byte, 40)...)}))
+	founder := pin("m_1", id["m_1"])
+	create := func() string {
+		r, err := recoveryMust(vaultclient.NewSession("m_1", org, id["m_1"])).CreateVault()
+		commit("m_1", r, err)
+		return r.Vault
+	}
+	shared, second := create(), create()
+	add(recoveryMust(open("m_1", shared, id["m_1"], founder)), "m_1", "m_2", vault.Manager)
+	add(recoveryMust(open("m_1", second, id["m_1"], founder)), "m_1", "m_0", vault.Reader)
+	replaced := recoveryMust(vaultclient.GenerateIdentity())
+	replacement := recoveryMust(vaultclient.ReplaceIdentity(registered.Record, recovery, replaced))
+	noErr(t, "replace", o.d.CommitVaultRecovery(o.ctx, "m_1", drive.VaultRecovery{Record: replacement.Record, Copy: replacement.Copy, Envelope: append([]byte{1}, make([]byte, 40)...)}))
+	r, err := recoveryMust(open("m_2", shared, id["m_2"], founder)).Rekey(pin("m_1", replaced), replaced.PublicKey(), nil)
+	commit("m_2", r, err)
+
+	// No vault names __1, though as a LIKE pattern that ID would match m_1.
+	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-__1',?,1),('sub-m_1',?,2)`, org, org)
+	keys := func(user string) int {
+		return o.count(t, `SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id=?`, user)
+	}
+	_, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase m_1", err)
+	if keys("__1") != 0 {
+		t.Fatal("the key of an erased account no vault names is still here")
+	}
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='m_1'`) != 0 || keys("m_1") != 1 {
+		t.Fatalf("m_1 not erased, or without a public key: %d", keys("m_1"))
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='m_1' AND (recovery_copy IS NOT NULL OR keyring_envelope<>'')`); n != 0 {
+		t.Fatal("an erased member's encrypted recovery copy is still here")
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='member.erased' AND resource LIKE 'm_1 % vault_key=kept'`); n != 1 {
+		t.Fatal("the erasure does not say that the public key is kept")
+	}
+	s, err := open("m_2", shared, id["m_2"], founder)
+	noErr(t, "m_2 opens the shared vault after m_1's erasure", err)
+	_, err = open("m_0", second, id["m_0"], founder)
+	noErr(t, "m_0 opens the other one", err)
+
+	// m_2 goes on managing it: m_1 is removed and m_0 comes in. Their history still names m_1.
+	r, err = s.ChangeMembership(vaultclient.MembershipChange{Action: "remove", Target: pin("m_1", replaced)})
+	commit("m_2", r, err)
+	add(recoveryMust(open("m_2", shared, id["m_2"], founder)), "m_2", "m_0", vault.Editor)
+	_, err = open("m_0", shared, id["m_0"], founder)
+	noErr(t, "a newcomer opens it", err)
+
+	// The public key goes with the last vault that names them, not before.
+	for i, v := range []string{second, shared} {
+		o.exec(t, `INSERT INTO drive_workspaces(id,name,quota,org_id,deleted_at) VALUES(?,?,1,?,'2020-01-01T00:00:00Z')`, "gone-"+v, "gone-"+v, org)
+		o.exec(t, `INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES(?,?,?)`, "gone-"+v, org, v)
+		_, err := o.d.PurgeDeletedWorkspaces(o.ctx, time.Now(), 1)
+		noErr(t, "purge", err)
+		if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, v) != 0 {
+			t.Fatal("vault not purged")
+		}
+		if got, want := keys("m_1"), 1-i; got != want {
+			t.Fatalf("after purging vault %d: %d keys of the erased member, want %d", i+1, got, want)
+		}
+	}
+	if keys("m_0") != 1 || keys("m_2") != 1 {
+		t.Fatal("a member with an account lost their key")
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='m_1'`); n != 0 {
+		t.Fatal("the erased member's replacement chain outlived their key")
 	}
 }

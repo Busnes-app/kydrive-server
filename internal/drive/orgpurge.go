@@ -510,7 +510,8 @@ e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&l
 // successor: the other active member its share records name with the strongest role, then
 // the earliest account. Guest links on moved items are revoked. Everything else of the
 // member's goes: My files, credentials, devices, links they made, their shares, their
-// memberships and their account. It returns the blobs left unreferenced.
+// memberships and their account. Only their public vault keys stay, while a vault of the others
+// names them (dropUnnamedKeys). It returns the blobs left unreferenced.
 func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
@@ -630,7 +631,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 		{"", `DELETE FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_upload_receipts WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
-		{"", `DELETE FROM drive_vault_user_keys WHERE user_id=?1 AND org_id=?2`}, // their recovery rows cascade
+		{"", `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE user_id=?1 AND org_id=?2`}, // dropUnnamedKeys below takes the public rest
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
 		{"", `DELETE FROM drive_link_users WHERE link IN (SELECT id FROM drive_links WHERE created_by=?1)`},
 		{"links", `DELETE FROM drive_links WHERE created_by=?1`},
@@ -662,6 +663,16 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 			}
 			counts += fmt.Sprintf(" %s=%d", st.label, n)
 		}
+	}
+	if err := dropUnnamedKeys(ctx, tx, org); err != nil {
+		return nil, err
+	}
+	var named bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_vault_user_keys WHERE org_id=? AND user_id=?)`, org, user).Scan(&named); err != nil {
+		return nil, err
+	}
+	if named {
+		counts += " vault_key=kept"
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org); err != nil {
 		return nil, err

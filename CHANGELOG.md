@@ -16,6 +16,11 @@ Interface and behaviour changes, newest first.
   Drive schema 58 adds a table for these answers. During a rolling update, servers of the release
   before keep running and don't see it, but on PostgreSQL that release does not start again on the
   updated database. No configuration change.
+- **A shared folder stays open for its other members after one account is erased.** The others
+  check the folder's signed member history, so KyDrive keeps the erased account's ID and public
+  key while a folder names it, and deletes the key with the last such folder. The encrypted
+  recovery copy still goes at once. The audit entry says `vault_key=kept`
+  (`docs/DEPLOYMENT.md`). Hosted only; no schema change.
 - **`kydrive-server missing-files` finds files whose content is not in storage.** It only reads
   and can run beside the server. [Restore KyDrive](docs/RESTORE.md) says how to bring one back.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
