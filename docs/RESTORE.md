@@ -139,3 +139,65 @@ exposing the restored cell, let the elected worker scan KyIdentity's group feed 
 `since=0` through its tail and check that the staged changes applied. The scan does not
 archive a workspace whose group is absent rather than explicitly archived. Reconcile
 such workspaces and any restored permissions with the current directory before reopening.
+
+## Finding and bringing back missing file content
+
+`kydrive-server missing-files` looks up the content of everything the database names: file
+versions, vault versions, editor checkpoints and public links. It only reads, changes neither the
+database nor the storage, and can run beside the server, also from a newer release than the one
+running. Run it with the server's own settings:
+
+```sh
+/app/kydrive-server missing-files            # at most 20 lookups a second
+/app/kydrive-server missing-files -rate 100
+```
+
+It prints one line for each missing content, and a count at the end:
+
+```text
+missing	file	<file ID>	revision=3	current	org=<org ID>	saved=<time>	object=<key>
+checked 1204, missing 1, not checked 0
+```
+
+`current` is what people open; `older` is only in the version history. File names are never
+printed. If some could not be checked, the reason is on standard error and the exit status is 1;
+run it again.
+
+To bring one back on a hosted cell, use an operator's credentials for the bucket. The
+server's own key may not delete versions. A plain delete leaves the bytes in the bucket, behind a
+delete marker, until the lifecycle rule for noncurrent versions removes them after 35 days.
+
+1. Set the bucket and the key, copied from `object=`:
+
+   ```sh
+   BUCKET=<bucket> KEY=<key>
+   ```
+
+2. List the key's versions and delete markers:
+
+   ```sh
+   aws s3api list-object-versions --bucket "$BUCKET" --prefix "$KEY"
+   ```
+
+   Go on only if the entry under `DeleteMarkers` has `"IsLatest": true` and `Versions` holds an entry
+   for the same key. Without one the bytes are gone from the bucket. Restore them from a capsule or
+   ask the person to upload the file again.
+
+3. Remove the delete marker, naming its own `VersionId`. Never pass the `VersionId` of an entry under
+   `Versions`: that deletes the bytes for good.
+
+   ```sh
+   aws s3api delete-object --bucket "$BUCKET" --key "$KEY" --version-id <the delete marker's VersionId>
+   ```
+
+4. Check that the object is back:
+
+   ```sh
+   aws s3api head-object --bucket "$BUCKET" --key "$KEY"
+   ```
+
+5. Run `missing-files` again: the line is gone. The file opens at once, without a restart.
+
+Bring back only keys that `missing-files` prints. Other delete markers belong to content that was
+removed on purpose. On a single-tenant install the content is a file in `blobs/` in the data
+directory; copy the one with that name from a backup into `blobs/`, owned by the server's user.

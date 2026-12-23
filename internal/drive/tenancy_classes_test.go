@@ -29,7 +29,7 @@ var (
 		"drive_personal_workspaces": "drive_workspaces", "drive_grants": "drive_workspaces",
 		"drive_folders": "drive_workspaces", "drive_files": "drive_workspaces",
 		"drive_versions": "drive_files", "drive_editor_sessions": "drive_files",
-		"drive_upload_sessions": "drive_workspaces", "drive_upload_segments": "drive_upload_sessions",
+		"drive_upload_sessions": "drive_workspaces", "drive_upload_segments": "drive_upload_sessions", "drive_upload_receipts": "drive_workspaces",
 		"drive_shares": "drive_workspaces", "drive_links": "drive_workspaces",
 		"drive_link_users": "drive_links", "drive_suite_groups": "drive_workspaces",
 		"drive_public_link_segments": "drive_public_links",

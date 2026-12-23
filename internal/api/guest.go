@@ -234,7 +234,7 @@ func (s *Server) guestUpload(w http.ResponseWriter, r *http.Request) {
 		return gerr
 	})
 	if err != nil {
-		s.discardBlob(r.Context(), st, v.Blob, err)
+		drive.DiscardUnsaved(r.Context(), st, v.Blob, err)
 		s.driveError(w, err)
 		return
 	}

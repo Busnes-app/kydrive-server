@@ -59,6 +59,7 @@ func restoreStore(t *testing.T) (*SQLStore, drive.File) {
 		`INSERT INTO drive_editor_saves(key,digest,revision) VALUES('document','digest',1)`,
 		`INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires) VALUES('upload','owner','` + ws + `','','upload','name-hash','',0,4,1)`,
 		`INSERT INTO drive_upload_segments VALUES('upload',0,'segment',4)`,
+		`INSERT INTO drive_upload_receipts(session,owner,workspace,parent,name,file,revision,saved,ticket,token_hash,pairing) VALUES('saved','owner','` + ws + `','','n','` + f.ID + `',1,1,'ticket-0','spent-hash','pairing')`,
 	} {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
 			t.Fatal(q, err)
@@ -89,7 +90,7 @@ func TestResetAfterRestore(t *testing.T) {
 		if err := s.ResetAfterRestore(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for _, table := range []string{"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_ended_devices", "drive_device_codes", "drive_service_tokens", "drive_links", "drive_link_users", "drive_editor_sessions", "drive_editor_documents", "drive_editor_saves", "drive_upload_sessions", "drive_upload_segments"} {
+		for _, table := range []string{"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_ended_devices", "drive_device_codes", "drive_service_tokens", "drive_links", "drive_link_users", "drive_editor_sessions", "drive_editor_documents", "drive_editor_saves", "drive_upload_sessions", "drive_upload_segments", "drive_upload_receipts"} {
 			var n int
 			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != 0 {
 				t.Errorf("%s contains restored grants: %d, %v", table, n, err)

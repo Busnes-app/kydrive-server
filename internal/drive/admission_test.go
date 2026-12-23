@@ -558,7 +558,7 @@ func TestTicketUploadPeerRefusalNearLookupExpiryDropsTicket(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Stage the first half so the ticket has a bound upload session on disk.
-	if _, _, err := d.TicketUpload(ctx, staging, objects.Dir(blobs), tk, 0, 2, strings.NewReader("ab")); err != nil {
+	if _, _, _, err := d.TicketUpload(ctx, staging, objects.Dir(blobs), tk, 0, 2, strings.NewReader("ab")); err != nil {
 		t.Fatalf("first chunk: %v", err)
 	}
 	tk, err = d.Ticket(t.Context(), token)
@@ -582,7 +582,7 @@ func TestTicketUploadPeerRefusalNearLookupExpiryDropsTicket(t *testing.T) {
 			return false
 		},
 	}
-	_, _, err = d.TicketUpload(drive.WithPeer(t.Context(), racePeer), staging, objects.Dir(blobs), tk, 2, 2, strings.NewReader("cd"))
+	_, _, _, err = d.TicketUpload(drive.WithPeer(t.Context(), racePeer), staging, objects.Dir(blobs), tk, 2, 2, strings.NewReader("cd"))
 	if !errors.Is(err, drive.ErrPeerGone) {
 		t.Fatalf("TicketUpload peer unpair near lookup expiry = %v, want ErrPeerGone", err)
 	}
@@ -599,7 +599,7 @@ func TestTicketUploadPeerRefusalNearLookupExpiryDropsTicket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := d.TicketUpload(ctx, staging, objects.Dir(blobs), tk2, 0, 2, strings.NewReader("ab")); err != nil {
+	if _, _, _, err := d.TicketUpload(ctx, staging, objects.Dir(blobs), tk2, 0, 2, strings.NewReader("ab")); err != nil {
 		t.Fatalf("first chunk 2: %v", err)
 	}
 	tk2, err = d.Ticket(t.Context(), token2)
@@ -609,7 +609,7 @@ func TestTicketUploadPeerRefusalNearLookupExpiryDropsTicket(t *testing.T) {
 	if err := d.SetPeerSetting(t.Context(), "worker", false); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = d.TicketUpload(ctx, staging, objects.Dir(blobs), tk2, 2, 2, strings.NewReader("cd"))
+	_, _, _, err = d.TicketUpload(ctx, staging, objects.Dir(blobs), tk2, 2, 2, strings.NewReader("cd"))
 	if !errors.Is(err, drive.ErrPeerOff) {
 		t.Fatalf("TicketUpload switch off = %v, want ErrPeerOff", err)
 	}

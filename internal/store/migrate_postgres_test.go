@@ -132,6 +132,7 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_editor_saves(key,digest,revision) VALUES('document','digest',1)`,
 		`INSERT INTO drive_upload_sessions(id,owner,workspace,parent,name,name_hmac,file,expected,size,expires) VALUES('upload','member','` + w.ID + `','','n','mac','',4,4,1)`,
 		`INSERT INTO drive_upload_segments(session,start,path,size) VALUES('upload',0,'segment',4)`,
+		`INSERT INTO drive_upload_receipts(session,owner,workspace,parent,name,file,revision,saved,ticket,token_hash,pairing) VALUES('saved','owner','` + w.ID + `','','n','` + f.ID + `',1,1,'ticket-0','spent-hash','pairing')`,
 		`INSERT INTO drive_blob_kyb1(blob) VALUES('sealed')`,
 		`INSERT INTO drive_blob_retire(blob) VALUES('retired')`,
 		`INSERT INTO drive_app_passwords(id,user_id,name,hash,created,scope) VALUES('dav','owner','DAV','dav-hash','now','dav')`,

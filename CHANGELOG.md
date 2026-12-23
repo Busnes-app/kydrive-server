@@ -12,7 +12,7 @@ Interface and behaviour changes, newest first.
   person. This also holds for a removal the person asked for. No files are removed for a suspended
   organization, a sign-out everywhere, a password change or a KyIdentity or KyDrive restored from a
   backup, nor when a member deletes their own account or an organization is deleted; an
-  administrator's locked "keep files" policy applies too. Drive schema 58 adds
+  administrator's locked "keep files" policy applies too. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **A suspended organization pauses its people instead of signing them out.** While an
   organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
@@ -42,6 +42,20 @@ Interface and behaviour changes, newest first.
   counts as current. Accounts have a new status, `paused`;
   no schema change. **Update every KyDrive replica first and KyIdentity last. Before going back
   to an older KyDrive nobody may be paused** (`docs/PERMISSIONS.md`).
+- **An upload that is saved while the database connection drops keeps its content.** On
+  PostgreSQL the connection can end just as an upload is saved, as in a restart or a switch to
+  another server. KyDrive now asks the database what became of it and answers with that. If it
+  can't tell within 30 seconds, it keeps the content and answers 503 "The server can't tell yet
+  whether this was saved. Check before you try again". This covers uploads by people, apps and
+  guests, new documents, vaults and public links. An app that sends the last step of an upload
+  again gets the file that was saved, for 24 hours after the save; KyPost gets it for 15 minutes,
+  while the file is still in the person's KyPost folder.
+  Content that nothing refers to is now cleaned up after 2 hours and 35 minutes instead of one hour.
+  Drive schema 58 adds a table for these answers. During a rolling update, servers of the release
+  before keep running and don't see it, but on PostgreSQL that release does not start again on the
+  updated database. No configuration change.
+- **`kydrive-server missing-files` finds files whose content is not in storage.** It only reads
+  and can run beside the server. [Restore KyDrive](docs/RESTORE.md) says how to bring one back.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
   The browser works the size out from the signed version records it has already verified; the
   server sends nothing new.

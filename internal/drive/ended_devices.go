@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// endedDevicesSchema is drive schema 58: what a device of a deleted account or organization is
+// endedDevicesSchema is drive schema 59: what a device of a deleted account or organization is
 // told when it asks. Its own row names a person and goes with them; this one holds the hash of
 // its token, when its link ended (Unix seconds) and whether it wipes, and leaves after
 // deviceEndedKeep.

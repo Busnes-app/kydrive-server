@@ -566,24 +566,27 @@ func (b *Bucket) HidePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// Has reports whether key (relative to the app prefix) is a current object, with one HEAD.
+func (b *Bucket) Has(ctx context.Context, key string) (bool, error) {
+	full := b.app + key
+	_, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)})
+	if err = wrap("head", full, err); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // HideKey hides one key (relative to the app prefix) with a plain delete, and reports whether
 // it was current; it confirms the key is no longer current after.
 func (b *Bucket) HideKey(ctx context.Context, key string) (wasCurrent bool, err error) {
 	full := b.app + key
-	current := func() (bool, error) {
-		_, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)})
-		if err = wrap("head", full, err); errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-		return err == nil, err
-	}
-	if wasCurrent, err = current(); err != nil || !wasCurrent {
+	if wasCurrent, err = b.Has(ctx, key); err != nil || !wasCurrent {
 		return false, err
 	}
 	if _, err := b.c.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)}); err != nil {
 		return true, wrap("hide", full, err)
 	}
-	if still, err := current(); err != nil || still {
+	if still, err := b.Has(ctx, key); err != nil || still {
 		return true, cmp.Or(err, fmt.Errorf("s3 hide %s: still current", full))
 	}
 	return true, nil
