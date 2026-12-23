@@ -195,8 +195,8 @@ func TestChunkWhoseCommitAnswerIsLost(t *testing.T) {
 	}
 }
 
-// A completed upload can be completed again until its session expires: the answer is the same,
-// nothing is saved twice, and the session is closed to everything else.
+// A completed upload can be completed again for a day after it was saved: the answer is the same,
+// nothing is saved twice, and its session is gone for everything else.
 func TestCompletionSentAgain(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
@@ -258,38 +258,148 @@ func TestCompletionSentAgain(t *testing.T) {
 			noErr(t, "promote", err)
 		}
 		if c.name == "empty file" {
-			noErr(t, "expire", drive.ExecSQL(o.ctx, o.d, `UPDATE drive_upload_sessions SET expires=1`))
+			noErr(t, "a day later", drive.ExecSQL(o.ctx, o.d, `UPDATE drive_upload_receipts SET saved=saved-86400`))
 			if _, err := complete("a1"); !errors.Is(err, drive.ErrDenied) {
-				t.Errorf("expired: %v", err)
+				t.Errorf("a day later: %v", err)
 			}
 		}
 	}
-	// Completed sessions take no place among the open ones and hold no reserved bytes.
-	if n := o.count(t, `SELECT COUNT(*) FROM drive_upload_sessions WHERE reserved=true OR completing<>0`); n != 0 {
-		t.Errorf("%d completed sessions still hold something", n)
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_upload_sessions`); n != 0 {
+		t.Errorf("%d sessions left", n)
 	}
-	noErr(t, "revive", drive.ExecSQL(o.ctx, o.d, `UPDATE drive_upload_sessions SET expires=?`, time.Now().Add(time.Hour).Unix()))
-	for range 8 {
-		_, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "next", Size: 1}, 10)
-		noErr(t, "open", err)
-	}
-	noErr(t, "expire", drive.ExecSQL(o.ctx, o.d, `UPDATE drive_upload_sessions SET expires=1`))
-	if n, err := o.d.ExpireUploads(o.ctx, staging); err != nil || n != 11 {
-		t.Errorf("expired %d %v", n, err)
+	if _, err := o.d.ExpireUploads(o.ctx, staging); err != nil || o.count(t, `SELECT COUNT(*) FROM drive_upload_receipts`) != 0 {
+		t.Errorf("old receipts left: %v", err)
 	}
 }
 
-// A ticket's last bytes sent again, after an answer that was lost, answer with the saved file.
+// A completion that began before its session ended and saved after it can still be sent again,
+// also after the hourly sweep.
+func TestCompletionAtTheLastMomentIsAnsweredAgain(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	staging := objects.DirTree(filepath.Join(t.TempDir(), "staging"))
+	u, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: o.teamA.ID, Name: "late", Size: 4}, 10)
+	noErr(t, "start", err)
+	_, err = o.d.AppendUpload(o.ctx, staging, "a1", u.ID, 0, 4, strings.NewReader("late"))
+	noErr(t, "append", err)
+	now := make(chan struct{})
+	close(now)
+	first, err := o.d.CompleteUpload(o.ctx, staging, completionStartStore{objects.Dir(o.root), func() {
+		noErr(t, "too late", drive.ExecSQL(o.ctx, o.d, `UPDATE drive_upload_sessions SET expires=1`))
+	}, now}, "a1", u.ID)
+	noErr(t, "complete", err)
+	_, err = o.d.ExpireUploads(o.ctx, staging)
+	noErr(t, "sweep", err)
+	if again, err := o.d.CompleteUpload(o.ctx, staging, objects.Dir(o.root), "a1", u.ID); err != nil || again != first {
+		t.Fatalf("%+v %v, want %+v", again, err, first)
+	}
+}
+
+// A ticket's last bytes sent again, after an answer that was lost, answer with the saved file for
+// as long as a ticket lives, and never start another upload.
 func TestTicketSentAgain(t *testing.T) {
 	t.Parallel()
 	e := newPeerEnv(t)
-	tk := e.ticket(t, "worker", "again.txt", 3)()
-	_, first, err := e.put(tk, 0, "abc")
+	token, _, err := e.d.IssueTicket(e.peer, "worker", "again.txt", 3, 10)
+	noErr(t, "issue", err)
+	live, err := e.d.Ticket(e.ctx, token)
+	noErr(t, "ticket", err)
+	_, first, err := e.put(live, 0, "abc")
 	noErr(t, "put", err)
-	noErr(t, "session", drive.QueryRow(e.ctx, e.d, `SELECT id FROM drive_upload_sessions WHERE file=?`, first.ID).Scan(&tk.Session))
-	if n, again, err := e.put(tk, 0, "abc"); err != nil || n != 3 || again == nil || *again != *first {
-		t.Fatalf("%d %+v %v, want %+v", n, again, err, first)
+	saved := func() int { return e.count(t, `SELECT COUNT(*) FROM drive_versions`) }
+	events := func() int { return e.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='kypost.file_saved'`) }
+	before, told := saved(), events()
+	tk, err := e.d.Ticket(e.ctx, token)
+	noErr(t, "spent ticket", err)
+	if !tk.Spent || tk.ID != live.ID || tk.Owner != "worker" || tk.Size != 3 || tk.Session == "" {
+		t.Fatalf("%+v", tk)
 	}
+	body := strings.NewReader("abc")
+	if n, again, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, body); err != nil || n != 3 || again == nil || *again != *first || body.Len() != 0 {
+		t.Fatalf("%d %+v %v, %d bytes unread, want %+v", n, again, err, body.Len(), first)
+	}
+	if saved() != before || events() != told || e.count(t, `SELECT COUNT(*) FROM drive_upload_sessions`) != 0 {
+		t.Fatalf("%d versions, want %d; %d events, want %d", saved(), before, events(), told)
+	}
+	rotated := drive.WithPeer(e.ctx, drive.Peer{SwitchDefault: true, Live: func() bool { return true }, Pairing: "pairing-2"})
+	if _, f, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
+		t.Errorf("another pairing: %+v %v", f, err)
+	}
+	// A spent ticket takes no live one's place.
+	for range 8 {
+		e.ticket(t, "worker", "next.txt", 1)
+	}
+	noErr(t, "purge", drive.ExecSQL(e.ctx, e.d, `DELETE FROM drive_versions WHERE file_id=?`, first.ID))
+	if _, f, err := e.put(tk, 0, "abc"); !errors.Is(err, drive.ErrDenied) || f != nil || saved() != before-1 {
+		t.Errorf("its file is gone: %+v %v", f, err)
+	}
+	noErr(t, "later", drive.ExecSQL(e.ctx, e.d, `UPDATE drive_upload_receipts SET saved=saved-?`, int64(drive.TicketLife/time.Second)))
+	if _, err := e.d.Ticket(e.ctx, token); !errors.Is(err, drive.ErrNotFound) {
+		t.Errorf("after its life: %v", err)
+	}
+}
+
+// Replicas of the release before run on the same database during an update. Their queries, as in
+// 15b2294e, find nothing of a completed upload: it takes no place, can't be cancelled, and does
+// not stop its workspace from being deleted.
+func TestOlderReplicasDoNotSeeReceipts(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	staging := objects.DirTree(filepath.Join(t.TempDir(), "staging"))
+	w := drive.Workspace{ID: "old"}
+	noErr(t, "workspace", drive.ExecSQL(o.ctx, o.d, `INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES('old','Old',1048576,'org-a')`))
+	noErr(t, "grant", drive.ExecSQL(o.ctx, o.d, `INSERT INTO drive_grants VALUES('old',?,'manager')`, o.groupA))
+	for i := range 8 {
+		u, err := o.d.StartUpload(o.ctx, "a1", drive.UploadSession{Workspace: w.ID, Name: fmt.Sprint(i), Size: 0}, 10)
+		noErr(t, "start", err)
+		f, err := o.d.CompleteUpload(o.ctx, staging, objects.Dir(o.root), "a1", u.ID)
+		noErr(t, "complete", err)
+		noErr(t, "purge", drive.ExecSQL(o.ctx, o.d, `DELETE FROM drive_versions WHERE file_id=?`, f.ID))
+		noErr(t, "purge", drive.ExecSQL(o.ctx, o.d, `DELETE FROM drive_files WHERE id=?`, f.ID))
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_upload_receipts`); n != 8 {
+		t.Fatalf("%d receipts", n)
+	}
+	for what, q := range map[string]string{
+		"the limit of open uploads": `SELECT COUNT(*) FROM drive_upload_sessions WHERE owner='a1' AND expires>0`,
+		"a workspace's deletion":    `SELECT COUNT(*) FROM drive_upload_sessions WHERE workspace='` + w.ID + `' AND (expires>0 OR completing>0)`,
+		"cancelling and expiry":     `SELECT COUNT(*) FROM drive_upload_sessions`,
+	} {
+		if n := o.count(t, q); n != 0 {
+			t.Errorf("%s sees %d", what, n)
+		}
+	}
+	for _, q := range []string{
+		`DELETE FROM drive_grants WHERE workspace=?`, `DELETE FROM drive_changes WHERE workspace=?`,
+		`DELETE FROM drive_change_floor WHERE workspace=?`, `DELETE FROM drive_workspaces WHERE id=?`,
+	} {
+		noErr(t, q, drive.ExecSQL(o.ctx, o.d, q, w.ID))
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_upload_receipts`); n != 0 {
+		t.Errorf("%d receipts outlive their workspace", n)
+	}
+}
+
+// A link completed right before its upload would have ended can be completed again for a day.
+func TestLinkCompletedAtTheLastMomentIsAnsweredAgain(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	e := newPublicEnv(t, o.d)
+	noErr(t, "payment", o.d.RecordFirstPayment(o.ctx, "org-a", time.Now().Add(-8*24*time.Hour).Unix()))
+	l, err := o.d.CreatePublicLink(o.ctx, "a1", 4, 7, 100, 1<<20)
+	noErr(t, "create", err)
+	_, err = o.d.AppendPublicLink(o.ctx, e.staging, "a1", l.ID, 0, l.Size, strings.NewReader("data"))
+	noErr(t, "append", err)
+	now := make(chan struct{})
+	close(now)
+	complete := func() error {
+		_, err := o.d.CompletePublicLink(o.ctx, e.staging, completionStartStore{e.blobs, func() {
+			noErr(t, "too late", drive.ExecSQL(o.ctx, o.d, `UPDATE drive_public_links SET upload_expires=1`))
+		}, now}, "a1", l.ID)
+		return err
+	}
+	noErr(t, "complete", complete())
+	noErr(t, "again", complete())
 }
 
 // Only an error that proves a rollback lets stored bytes go.

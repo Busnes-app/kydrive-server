@@ -816,13 +816,20 @@ func (s *Store) publish(ctx context.Context, user string, f File, v Version, exp
 			}
 			// Replace the reservation with retained bytes atomically. The normal authorization
 			// and grant checks still run; any refusal rolls the session and its segments back.
-			// The row stays as the answer to a repeated completion (completedUpload).
+			// The receipt answers a repeated completion (completedUpload).
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, session); err != nil {
 				return err
 			}
-			n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_upload_sessions SET received=-1,completing=0,reserved=false,file=? WHERE id=? AND owner=? AND workspace=? AND received=size AND size=? AND completing>=?`, f.ID, session, user, f.Workspace, v.Size, time.Now().Add(-completionClaim).Unix()))
+			n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM drive_upload_sessions WHERE id=? AND owner=? AND workspace=? AND received=size AND size=? AND completing>=?`, session, user, f.Workspace, v.Size, time.Now().Add(-completionClaim).Unix()))
 			if err != nil || n != 1 {
 				return cmp.Or(err, ErrConflict)
+			}
+			name, _, err := s.sealName(ctx, tx, "drive_upload_receipts", session, f.Workspace, f.Name)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO drive_upload_receipts(session,owner,workspace,parent,name,file,revision,saved) VALUES(?,?,?,?,?,?,?,?)`, session, user, f.Workspace, f.Parent, name, f.ID, v.Revision, time.Now().Unix()); err != nil {
+				return err
 			}
 		}
 		return s.publishTX(ctx, tx, user, f, v, expected)

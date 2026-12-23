@@ -281,7 +281,10 @@ func TestKyPostTicketUpload(t *testing.T) {
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != kypostOrigin || rec.Header().Get("Access-Control-Allow-Credentials") != "" {
 		t.Errorf("CORS on the upload: %q credentials %q", got, rec.Header().Get("Access-Control-Allow-Credentials"))
 	}
-	code(t, w.put(path, "", "", "hello"), 404, "not_found") // spent
+	// Sent again, as after a lost answer: the same one, audited once (below).
+	if again := w.put(path, kypostOrigin, "", "hello"); again.Code != 201 || again.Body.String() != rec.Body.String() {
+		t.Errorf("sent again: %d %s, want %s", again.Code, again.Body.String(), rec.Body.String())
+	}
 	path2 := w.uploadURL("sub-alice", "report.pdf", 6)
 	if rec := w.put(path2, "", "bytes 0-2/6", "abc"); rec.Code != 204 || rec.Header().Get("Upload-Offset") != "3" {
 		t.Fatalf("first chunk: %d %s", rec.Code, rec.Body.String())

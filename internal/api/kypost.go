@@ -566,7 +566,9 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		w.Header().Set("Upload-Offset", strconv.FormatInt(received, 10))
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		s.audit(r.Context(), &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
+		if !t.Spent {
+			s.audit(r.Context(), &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
+		}
 		s.writeJSON(w, http.StatusCreated, map[string]any{"file_id": f.ID, "name": f.Name, "size": f.Size})
 	}
 }

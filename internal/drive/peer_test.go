@@ -81,7 +81,7 @@ func TestTicketLookupRefusals(t *testing.T) {
 	if _, err := e.d.Ticket(e.ctx, "not-a-ticket"); !errors.Is(err, drive.ErrNotFound) {
 		t.Errorf("unknown: %v", err)
 	}
-	// Spent: one complete upload, then the same token is gone.
+	// Spent: one complete upload, then the same token only leads to its file (TestTicketSentAgain).
 	token, _, err := e.d.IssueTicket(e.peer, "worker", "spent.txt", 1, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -90,8 +90,8 @@ func TestTicketLookupRefusals(t *testing.T) {
 	if _, f, err := e.put(spent, 0, "x"); err != nil || f == nil {
 		t.Fatal(f, err)
 	}
-	if _, err := e.d.Ticket(e.ctx, token); !errors.Is(err, drive.ErrNotFound) {
-		t.Errorf("spent: %v", err)
+	if tk, err := e.d.Ticket(e.ctx, token); err != nil || !tk.Spent {
+		t.Errorf("spent: %+v %v", tk, err)
 	}
 	// Expired: gone, and its partial bytes go with the session.
 	if _, _, err := e.put(tk, 0, "ab"); err != nil {
@@ -110,9 +110,8 @@ func TestTicketLookupRefusals(t *testing.T) {
 	if err := e.d.ExpireTickets(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	open := e.count(t, `SELECT COUNT(*) FROM drive_upload_sessions WHERE received>=0`)
-	if _, err := e.d.ExpireUploads(e.ctx, objects.DirTree(e.staging)); err != nil || open != 1 || e.count(t, `SELECT COUNT(*) FROM drive_upload_sessions`) != 0 {
-		t.Errorf("partial bytes not discarded: %d %v", open, err)
+	if n, err := e.d.ExpireUploads(e.ctx, objects.DirTree(e.staging)); err != nil || n != 1 {
+		t.Errorf("partial bytes not discarded: %d %v", n, err)
 	}
 	if n := e.count(t, `SELECT COUNT(*) FROM drive_peer_tickets`); n != 0 {
 		t.Errorf("%d tickets left", n)
@@ -284,7 +283,7 @@ func TestTicketSwitchOffMidUpload(t *testing.T) {
 	if n := e.count(t, `SELECT COUNT(*) FROM drive_files`); n != before {
 		t.Errorf("%d files, want %d", n, before)
 	}
-	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE received>=0)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
+	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
 		t.Errorf("%d sessions and tickets left", n)
 	}
 	// Off also refuses new tickets, and an explicit default off refuses without a row.
@@ -314,7 +313,7 @@ func TestTicketUnpairedMidUpload(t *testing.T) {
 	if _, f, err := e.d.TicketUpload(p, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 1, 2, strings.NewReader("bc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Fatalf("unpaired: %+v %v", f, err)
 	}
-	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE received>=0)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
+	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
 		t.Errorf("%d sessions and tickets left", n)
 	}
 }
@@ -336,7 +335,7 @@ func TestTicketBoundToItsPairing(t *testing.T) {
 	if _, f, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), partial(), 1, 1, strings.NewReader("b")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Errorf("partial ticket after rotation: %+v %v", f, err)
 	}
-	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions WHERE received>=0)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
+	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
 		t.Errorf("%d sessions and tickets left", n)
 	}
 	if _, _, err := e.d.IssueTicket(drive.WithPeer(e.ctx, drive.Peer{SwitchDefault: true, Live: func() bool { return true }}), "worker", "a.txt", 1, 10); !errors.Is(err, drive.ErrDenied) {

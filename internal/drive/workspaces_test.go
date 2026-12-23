@@ -171,7 +171,7 @@ func TestDeleteWorkspace(t *testing.T) {
 	if _, _, _, _, err := d.Snapshot(ctx, "worker", w.ID, "", 10); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("snapshot: %v", err)
 	}
-	for _, table := range []string{"drive_grants", "drive_shares", "drive_links", "drive_upload_sessions", "drive_changes", "drive_change_floor"} {
+	for _, table := range []string{"drive_grants", "drive_shares", "drive_links", "drive_upload_sessions", "drive_upload_receipts", "drive_changes", "drive_change_floor"} {
 		if n, err := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM `+table+` WHERE workspace=?`, w.ID); err != nil || n != 0 {
 			t.Errorf("%s keeps %d rows (%v)", table, n, err)
 		}

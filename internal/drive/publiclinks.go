@@ -378,7 +378,7 @@ func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, bl
 	defer stop()
 	l, err := s.publicUpload(lookup, user, id)
 	if errors.Is(err, ErrNotFound) {
-		// Sent again after a lost answer: an open link answers as its first completion did.
+		// Sent again after a lost answer: for uploadTTL, an open link answers as its first completion did.
 		err = s.db.QueryRowContext(lookup, `SELECT size,created,expires,max_downloads FROM drive_public_links WHERE id=? AND owner=? AND org_id=`+userOrg("?")+` AND blob<>'' AND revoked_at=0 AND released=0 AND upload_expires>?`,
 			id, user, user, time.Now().Unix()).Scan(&l.Size, &l.Created, &l.Expires, &l.MaxDownloads)
 		if err == nil {
@@ -422,7 +422,7 @@ func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, bl
 		return l, err
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET blob=?,completing=0 WHERE id=? AND owner=? AND org_id=`+userOrg("?")+` AND blob='' AND revoked_at=0 AND released=0`, v.Blob, id, user, user))
+		n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET blob=?,completing=0,upload_expires=? WHERE id=? AND owner=? AND org_id=`+userOrg("?")+` AND blob='' AND revoked_at=0 AND released=0`, v.Blob, time.Now().Add(uploadTTL).Unix(), id, user, user))
 		if err != nil || n != 1 {
 			if err == nil {
 				err = fmt.Errorf("%w: link revoked or completed", ErrConflict)

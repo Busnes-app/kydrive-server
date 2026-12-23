@@ -41,6 +41,17 @@ var (
 const fileReservationSchema = `ALTER TABLE drive_upload_sessions ADD COLUMN reserved BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX drive_upload_reserved_workspace ON drive_upload_sessions(workspace) WHERE reserved=true;`
 
+// uploadReceiptSchema is drive schema 58: what a completed upload saved, so a completion whose
+// answer was lost can be sent again. A receipt is no session: replicas of an older release count,
+// cancel and expire sessions, and never see these. ticket, token_hash and pairing are the spent
+// KyPost ticket's, ” for any other upload.
+const uploadReceiptSchema = `
+CREATE TABLE drive_upload_receipts(session TEXT PRIMARY KEY,owner TEXT NOT NULL,workspace TEXT NOT NULL REFERENCES drive_workspaces(id) ON DELETE CASCADE,parent TEXT NOT NULL,name TEXT NOT NULL,file TEXT NOT NULL,revision BIGINT NOT NULL,saved BIGINT NOT NULL,ticket TEXT NOT NULL DEFAULT '',token_hash TEXT NOT NULL DEFAULT '',pairing TEXT NOT NULL DEFAULT '');
+CREATE INDEX drive_upload_receipts_workspace ON drive_upload_receipts(workspace);
+CREATE INDEX drive_upload_receipts_saved ON drive_upload_receipts(saved);
+CREATE INDEX drive_upload_receipts_token ON drive_upload_receipts(token_hash) WHERE token_hash<>'';
+`
+
 var ErrUploadSessions = fmt.Errorf("%w: too many uploads in progress", ErrQuota)
 
 type UploadSession struct {
@@ -112,7 +123,7 @@ func (s *Store) startUpload(ctx context.Context, user string, u UploadSession, m
 			return err
 		}
 		var open int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_upload_sessions WHERE owner=? AND expires>? AND received>=0`, user, time.Now().Unix()).Scan(&open); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_upload_sessions WHERE owner=? AND expires>?`, user, time.Now().Unix()).Scan(&open); err != nil {
 			return err
 		}
 		if open >= uploadsPerUser {
@@ -147,7 +158,7 @@ func (s *Store) Upload(ctx context.Context, user, id string) (UploadSession, err
 	var stored string
 	err := s.db.QueryRowContext(ctx, `SELECT workspace,parent,name,file,expected,size,received,expires,mtime FROM drive_upload_sessions WHERE id=? AND owner=? AND expires>?`, id, user, time.Now().Unix()).
 		Scan(&u.Workspace, &u.Parent, &stored, &u.File, &u.Expected, &u.Size, &u.Received, &u.Expires, &u.Mtime)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && u.Received < 0 {
+	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrDenied
 	}
 	if err != nil {
@@ -296,28 +307,26 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	return f, nil
 }
 
-// completedUpload is the file user's session id saved, as its completion answered. publish keeps
-// the session's row, with received=-1, until the session would have expired, so a completion
-// whose answer was lost can be sent again and never saves twice.
+// completedUpload is the file user's session id saved, as its completion answered: for uploadTTL
+// after it was saved, a completion whose answer was lost can be sent again and never saves twice.
 func (s *Store) completedUpload(ctx context.Context, user, id string) (File, error) {
 	var f File
 	var stored string
-	var expected int64
-	err := s.db.QueryRowContext(ctx, `SELECT u.file,u.workspace,u.parent,u.name,u.expected,v.revision,v.size,v.digest,v.blob,v.sealed,v.created,COALESCE(NULLIF(v.mtime,''),v.created)
-FROM drive_upload_sessions u JOIN drive_versions v ON v.file_id=u.file AND v.revision=u.expected+1
-WHERE u.id=? AND u.owner=? AND u.expires>? AND u.received<0`, id, user, time.Now().Unix()).
-		Scan(&f.ID, &f.Workspace, &f.Parent, &stored, &expected, &f.Revision, &f.Size, &f.Digest, &f.Blob, &f.Sealed, &f.Modified, &f.Mtime)
+	err := s.db.QueryRowContext(ctx, `SELECT r.file,r.workspace,r.parent,r.name,r.revision,v.size,v.digest,v.blob,v.sealed,v.created,COALESCE(NULLIF(v.mtime,''),v.created)
+FROM drive_upload_receipts r JOIN drive_versions v ON v.file_id=r.file AND v.revision=r.revision
+WHERE r.session=? AND r.owner=? AND r.saved>?`, id, user, time.Now().Add(-uploadTTL).Unix()).
+		Scan(&f.ID, &f.Workspace, &f.Parent, &stored, &f.Revision, &f.Size, &f.Digest, &f.Blob, &f.Sealed, &f.Modified, &f.Mtime)
 	if errors.Is(err, sql.ErrNoRows) {
 		return File{}, ErrDenied
 	}
 	if err != nil {
 		return File{}, err
 	}
-	if f.Name, err = s.wsNames(ctx, s.db).open("drive_upload_sessions", id, f.Workspace, stored); err != nil {
+	if f.Name, err = s.wsNames(ctx, s.db).open("drive_upload_receipts", id, f.Workspace, stored); err != nil {
 		return File{}, err
 	}
 	file := f.ID
-	if expected == 0 { // a new file, so the same access as in Upload
+	if f.Revision == 1 { // a new file, so the same access as in Upload
 		ctx, file = peerOp(ctx, peerAdd), ""
 	}
 	if err := authorizeItem(ctx, s.db, user, f.Workspace, f.Parent, file, 2); err != nil {
@@ -516,7 +525,7 @@ func (s *Store) expireIn(ctx context.Context, t uploadTables, staging objects.Tr
 	return objects.ScopeTree(staging, org).RemoveAll(ctx, id)
 }
 
-// ExpireUploads removes expired file and vault sessions, then staging directories with no
+// ExpireUploads removes expired file and vault sessions and receipts, then staging directories with no
 // session that are an hour old (crash residue; the hour keeps a session that is starting up
 // safe). Staging is not user data.
 func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, error) {
@@ -534,9 +543,11 @@ func (s *Store) ExpireUploads(ctx context.Context, staging objects.Tree) (int, e
 		}
 		count += len(expired)
 	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_upload_receipts WHERE saved<=?`, time.Now().Add(-uploadTTL).Unix())
+	errs = append(errs, err)
 	cutoff := time.Now().Add(-time.Hour)
 	// Residue is removed in the org it was listed in.
-	err := objects.EachTree(ctx, staging, func(staging objects.Tree) error {
+	err = objects.EachTree(ctx, staging, func(staging objects.Tree) error {
 		return staging.List(ctx, func(name string, modified time.Time) error {
 			if modified.After(cutoff) {
 				return nil
