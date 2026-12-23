@@ -35,7 +35,7 @@ export class FakeVault {
   checkpoints = new Map<string, { head: { log: string; sequence: number; hash: string }; issued_ms: number; restored_ms?: number; signature: string }>();
   feed = new Map<string, FeedEntry[]>();
   versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array }>();
-  uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[] }>();
+  uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[]; done?: boolean }>();
   members: { user_id: string; name: string; role: string }[] = [];
   bound = new Map<string, string>();
   bindStatus = 204;
@@ -332,6 +332,7 @@ export class FakeVault {
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
+      case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); return JSON.stringify(this.versions.get(String(input.file))?.manifest) === JSON.stringify(input); }
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
       case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag' };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
@@ -503,7 +504,10 @@ export class FakeVault {
     }
     if ((m = path.match(/^\/api\/vault-uploads\/([^/]+)(\/complete)?$/))) {
       const u = this.uploads.get(m[1])!;
-      if (m[2]) { this.commit(u.vault, { intent: header('KyDrive-Vault-Intent').id }); const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
+      if (!u || u.done) return json({ error: 'not found' }, 404);
+      if (method === 'GET') return json({ received: u.parts.reduce((n, p) => n + p.length, 0) });
+      if (method === 'DELETE') { u.done = true; return json(null, 204); }
+      if (m[2]) { u.done = true; this.commit(u.vault, { intent: header('KyDrive-Vault-Intent').id }); const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
       u.parts.push(body);
       return json(null, 204, { 'Upload-Offset': String(u.parts.reduce((n, p) => n + p.length, 0)) });
     }

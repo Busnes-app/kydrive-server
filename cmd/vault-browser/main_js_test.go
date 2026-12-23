@@ -200,7 +200,20 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "treeList", map[string]string{"Parent": ""}, &items); e == "" {
 		t.Fatal("listed an unconfirmed tree")
 	}
+	if e := call(t, "treeHolds", sealed.Manifest, nil); e == "" {
+		t.Fatal("told a version of an unconfirmed tree")
+	}
 	confirm()
+	// The version itself, not another one with its number.
+	var held, other1, next bool
+	changed, later := sealed.Manifest, sealed.Manifest
+	changed.Digest, later.Number = vault.Digest([]byte("other")), 2
+	must(t, "treeHolds", sealed.Manifest, &held)
+	must(t, "treeHolds", changed, &other1)
+	must(t, "treeHolds", later, &next)
+	if !held || other1 || next {
+		t.Fatalf("treeHolds answered %v, %v, %v", held, other1, next)
+	}
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
 	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {
 		t.Fatalf("treeList sized a file of %d bytes as %+v", len(body), items)
