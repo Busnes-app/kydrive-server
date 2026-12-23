@@ -617,8 +617,10 @@ func (s *Store) OrgsSince(ctx context.Context) (int64, error) {
 // is stopped, and its list could not be read. The org is held (cellHolds) until a reading that began
 // later succeeds (OrgHolds, ReleaseOrgs).
 func (s *Store) HoldOrg(ctx context.Context, org string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, orgUnread+org, uuid.NewString(), time.Now().UTC())
-	return err
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, orgUnread+org, uuid.NewString(), time.Now().UTC())
+		return err
+	})
 }
 
 // OrgHolds names the holds there are (HoldOrg). A poll reads them before it asks KyIdentity: an
@@ -630,7 +632,10 @@ func (s *Store) OrgHolds(ctx context.Context) ([]string, error) {
 // ReleaseOrgs ends the holds a successful poll began with. One made again meanwhile stays.
 func (s *Store) ReleaseOrgs(ctx context.Context, holds []string) error {
 	for _, hold := range holds {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM server_settings WHERE key LIKE '`+orgUnread+`%' AND value=?`, hold); err != nil {
+		if err := s.transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key LIKE '`+orgUnread+`%' AND value=?`, hold)
+			return err
+		}); err != nil {
 			return err
 		}
 	}
