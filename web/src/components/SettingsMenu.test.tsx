@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createRoot } from 'react-dom/client';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { SettingsMenu } from './SettingsMenu';
 import { AppHeader } from './AppHeader';
@@ -45,6 +46,33 @@ describe('SettingsMenu', () => {
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(menu().hidden).toBe(true);
     expect(document.activeElement).toBe(gear());
+  });
+
+  // Outside act, as in a browser: a click can come as soon as the gear is in the page.
+  it('opens on a click that comes as soon as the gear is there', async () => {
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const act = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    try {
+      const clicked = new Promise<void>(done => {
+        const seen = new MutationObserver(() => {
+          seen.disconnect();
+          host.querySelector('button')!.click();
+          done();
+        });
+        seen.observe(host, { childList: true, subtree: true });
+      });
+      root.render(<SettingsMenu id="m" />);
+      await clicked;
+      expect(gear().getAttribute('aria-expanded')).toBe('true');
+      expect(menu().hidden).toBe(false);
+    } finally {
+      root.unmount();
+      host.remove();
+      env.IS_REACT_ACT_ENVIRONMENT = act;
+    }
   });
 
   it('moves with the arrows, Home and End, and wraps', () => {

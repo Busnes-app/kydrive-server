@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The Settings menu opens on the first click.** The gear was visible for a moment before it
+  worked, so a click right after a slow page load could do nothing.
+- **A finished backup or restore drill always frees its lock at once.** A program the server
+  started in the same moment could hold the lock a little longer, and a prune or repository
+  check due then was skipped until after the next backup.
 - **A wrong KyIdentity client secret no longer ends vault sign-ins.** When KyIdentity refuses
   KyDrive's own client at a token refresh (401 `invalid_client`), the sign-in keeps its tokens,
   the vault workspace check answers 503 with `Retry-After`, and the log names the problem once

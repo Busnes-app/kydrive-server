@@ -20,8 +20,8 @@ const bulkLock = "bulk.lock"
 
 // lockFile takes an exclusive advisory lock on <dataDir>/name; without wait, contention
 // returns unix.EWOULDBLOCK. Lock files are never unlinked: every process must lock the same
-// inode. Closing the file (including process exit) releases the lock.
-func lockFile(dataDir, name string, wait bool) (*os.File, error) {
+// inode. release, or the end of the process, frees it.
+func lockFile(dataDir, name string, wait bool) (release func(), err error) {
 	f, err := os.OpenFile(filepath.Join(dataDir, name), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -34,20 +34,22 @@ func lockFile(dataDir, name string, wait bool) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
-	return f, nil
+	// Unlocked, not only closed: a program that is being started has a copy of the open file
+	// until it runs, and would keep the lock that long.
+	return func() { unix.Flock(int(f.Fd()), unix.LOCK_UN); f.Close() }, nil
 }
 
 // RunDrill serializes HTTP and CLI drills sharing a data directory, and holds the bulk lock
 // across the drill so its restore never meets a prune.
 func RunDrill(ctx context.Context, cfg *config.Config, payload recoveryclient.Payload) (*recoveryclient.DrillResult, error) {
-	lock, err := lockFile(cfg.Database.DataDir, "drill.lock", false)
+	unlock, err := lockFile(cfg.Database.DataDir, "drill.lock", false)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return nil, ErrDrillBusy
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Close()
+	defer unlock()
 	root := DrillRoot(cfg)
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
@@ -55,11 +57,11 @@ func RunDrill(ctx context.Context, cfg *config.Config, payload recoveryclient.Pa
 	if err := os.Chmod(root, 0700); err != nil {
 		return nil, err
 	}
-	bulk, err := lockFile(cfg.Database.DataDir, bulkLock, true)
+	unlockBulk, err := lockFile(cfg.Database.DataDir, bulkLock, true)
 	if err != nil {
 		return nil, err
 	}
-	defer bulk.Close()
+	defer unlockBulk()
 	if cfg.Backup.DrillTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, cfg.Backup.DrillTimeout)
