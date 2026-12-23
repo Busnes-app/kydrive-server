@@ -80,9 +80,8 @@ type UserStore interface {
 	UpdateUser(ctx context.Context, u *User) error
 	// ApplyDirectoryUser is the one directory (SCIM, KySignOn) write path; see DirectoryUser.
 	ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (*User, error)
-	// DeleteDirectoryUser deletes a directory account; revision and signed order it like
-	// ApplyDirectoryUser.
-	DeleteDirectoryUser(ctx context.Context, id string, revision, signed int64) error
+	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
+	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.
 	EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error

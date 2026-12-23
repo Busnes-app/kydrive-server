@@ -189,61 +189,48 @@ func TestKySignOnWebhookRejectsForgedStaleAndMalformedRequests(t *testing.T) {
 	}
 }
 
-func TestKySignOnWebhookAppliesOnlyNewerEvents(t *testing.T) {
+func TestKySignOnWebhookAppliesOnlyNewerRevisions(t *testing.T) {
 	t.Parallel()
 	client, st := webhookClient(t)
 	ctx := context.Background()
-	start := time.Now().Add(-time.Minute)
-	event := func(second int, eventType, name string, active bool, rev int64) {
-		t.Helper()
-		body, _ := json.Marshal(scimUser("sub-2", name, active, rev))
-		if err := deliver(t, client, hmacSecret, eventType, body, start.Add(time.Duration(second)*time.Second)); err != nil {
-			t.Fatalf("%s at revision %d: %v", eventType, rev, err)
-		}
+	if err := send(t, client, "user.created", scimUser("sub-2", "carol", true, 3)); err != nil {
+		t.Fatal(err)
 	}
-	want := func(when, status, name string) {
-		t.Helper()
-		if u, err := st.Users().GetUserBySSO(ctx, "kysignon", "sub-2"); err != nil || u.Status != status || u.Username != name {
-			t.Fatalf("%s: %+v %v, want %s %s", when, u, err, status, name)
-		}
+	if err := send(t, client, "user.updated", scimUser("sub-2", "carol", false, 5)); err != nil {
+		t.Fatal(err)
 	}
-	event(0, "user.created", "carol", true, 3)
-	event(10, "user.updated", "carol", false, 5)
-	want("disabled", "inactive", "carol")
-	// What was signed earlier with a lower revision, and an activating event no newer in either
-	// way, is acknowledged and changes nothing.
-	event(5, "user.updated", "carol-late", true, 4)
-	event(10, "user.updated", "carol-tie", true, 5)
-	event(10, "user.deleted", "carol", false, 4)
-	want("late events", "inactive", "carol")
-	event(10, "user.updated", "carol", true, 6)
-	want("a higher revision in the same second", "active", "carol")
-	// KyIdentity's clock was set back: the revision still counts, and the later second stays.
-	event(8, "user.updated", "carol", false, 7)
-	want("a higher revision signed earlier", "inactive", "carol")
-	event(9, "user.updated", "carol-late", true, 1)
-	want("a lower revision signed before the latest second", "inactive", "carol")
-	// A new pairing counts from 1: its events apply, first by when they were signed.
-	event(20, "user.updated", "carol", true, 1)
-	want("a new pairing's first event", "active", "carol")
-	event(20, "user.updated", "carol", false, 2)
-	want("its second, in the same second", "inactive", "carol")
-	event(30, "user.updated", "carol", true, 2)
-	want("the same revision signed later", "active", "carol")
+	// An older "active" update delivered late, or retried with a fresh timestamp, must not
+	// reactivate the account.
+	if err := send(t, client, "user.updated", scimUser("sub-2", "carol", true, 4)); err != nil {
+		t.Fatalf("stale event should be acknowledged: %v", err)
+	}
+	u, _ := st.Users().GetUserBySSO(ctx, "kysignon", "sub-2")
+	if u.Status != "inactive" {
+		t.Fatal("out-of-order event reactivated the account")
+	}
+	// The deactivation's own revision, activating, is acknowledged but not applied.
+	if err := send(t, client, "user.updated", scimUser("sub-2", "carol-replay", true, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ = st.Users().GetUserByID(ctx, u.ID); u.Status != "inactive" || u.Username != "carol" {
+		t.Fatalf("replayed revision applied: %+v", u)
+	}
+	if err := send(t, client, "user.deleted", scimUser("sub-2", "carol", false, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Users().GetUserByID(ctx, u.ID); err != nil {
+		t.Fatal("stale delete removed the account", err)
+	}
+	if err := send(t, client, "user.updated", scimUser("sub-2", "carol", true, 6)); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ = st.Users().GetUserByID(ctx, u.ID); u.Status != "active" {
+		t.Fatal("newer event not applied")
+	}
 	// Events this version does not consume are acknowledged.
-	event(31, "group.updated", "carol", true, 7)
-	event(40, "user.deleted", "carol", false, 1)
-	if _, err := st.Users().GetUserBySSO(ctx, "kysignon", "sub-2"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatal("a new pairing's delete was ignored", err)
+	if err := send(t, client, "group.updated", scimUser("sub-2", "carol", true, 7)); err != nil {
+		t.Fatal(err)
 	}
-	// The time of the event that creates an account counts too.
-	event(45, "user.created", "carol", true, 9)
-	event(44, "user.updated", "carol-late", false, 1)
-	want("signed before the account was created", "active", "carol")
-	event(46, "user.updated", "carol", false, 1)
-	want("a new pairing after the account's first event", "inactive", "carol")
-	event(45, "user.updated", "carol", true, 1)
-	want("an earlier one", "inactive", "carol")
 }
 
 func TestKySignOnWebhookUpdatesTheSCIMAccount(t *testing.T) {

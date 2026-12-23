@@ -40,7 +40,7 @@ func TestUserDeletedDisablesInMultiTenant(t *testing.T) {
 	if w := hook(t, m.srv, "user.deleted", scimBody("dave", false, 2, "org-a")); w.Code != http.StatusOK || m.state(t, "dave") != "inactive/org-a" || m.sessions(t, "dave") != 0 {
 		t.Fatalf("user.deleted: %d %s %q", w.Code, w.Body, m.state(t, "dave"))
 	}
-	if w := hookAt(t, m.srv, "user.updated", scimBody("dave", true, 1, "org-a"), time.Now().Add(-time.Minute)); w.Code != http.StatusOK || m.state(t, "dave") != "inactive/org-a" {
+	if w := hook(t, m.srv, "user.updated", scimBody("dave", true, 1, "org-a")); w.Code != http.StatusOK || m.state(t, "dave") != "inactive/org-a" {
 		t.Fatalf("an older update reactivated: %d %q", w.Code, m.state(t, "dave"))
 	}
 	if w := hook(t, m.srv, "user.updated", scimBody("dave", true, 3, "org-a")); w.Code != http.StatusOK || m.state(t, "dave") != "active/org-a" {

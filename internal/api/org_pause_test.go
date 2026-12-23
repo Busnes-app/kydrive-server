@@ -230,13 +230,6 @@ func TestAccountUpdateReason(t *testing.T) {
 			}
 		}
 	}
-	// late is an active update signed a minute ago that arrives now.
-	late := func(t *testing.T, m *multiAPI, rev int) {
-		t.Helper()
-		if w := hookAt(t, m.srv, "user.updated", scimBody("sub-a1", true, rev, "org-a"), time.Now().Add(-time.Minute)); w.Code != http.StatusOK {
-			t.Fatalf("a late update at %d: %d %s", rev, w.Code, w.Body)
-		}
-	}
 	revoked := func(t *testing.T, when string, c *credentials) {
 		t.Helper()
 		for what, got := range c.answers() {
@@ -253,12 +246,12 @@ func TestAccountUpdateReason(t *testing.T) {
 	}
 
 	t.Run("app off, then on", func(t *testing.T) {
-		m, c, send := setup(t)
+		_, c, send := setup(t)
 		send("user.updated", false, 2, `"org_not_active"`)
 		c.paused("app off")
 		send("user.updated", false, 2, `"org_not_active"`) // redelivered
 		c.paused("app off, twice")
-		late(t, m, 1) // older than the pause
+		send("user.updated", true, 1, "") // late: older than the pause
 		c.paused("app off, a late update")
 		send("user.updated", true, 3, "")
 		c.work("app on")
@@ -283,7 +276,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.updated", true, 3, "")
 		c.work("the same return, sent again")
 		send("user.updated", false, 4, `"org_not_active"`)
-		late(t, m, 3) // repeated: it is no news about the newer pause
+		send("user.updated", true, 3, "") // repeated: it is no news about the newer pause
 		c.paused("a newer pause, the old return repeated")
 		if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 5, "org-b")); w.Code != http.StatusBadRequest || status() != "paused at 4" {
 			t.Fatalf("a return that names another org: %d, %s", w.Code, status())

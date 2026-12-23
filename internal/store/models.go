@@ -47,9 +47,6 @@ type DirectoryUser struct {
 	// pause, nor lifts a disablement, one that came in meanwhile included.
 	KeepStatus bool
 	Revision   int64
-	// Signed is when the event was signed (Unix seconds). One signed in a later second than the
-	// last applied one applies whatever its Revision (newerThan).
-	Signed int64
 	// OrgID is the account's org on a multi-tenant drive, set at creation only; "" leaves the
 	// column default (the default org; refused on a multi-tenant database).
 	OrgID string
