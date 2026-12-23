@@ -246,8 +246,8 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
 - The web app keeps the newest history it verified for each vault, with its members' public keys
   and recovery chains, in IndexedDB (`kydrive-vault-history`). When that is longer than the
   server's, it verifies and opens its own at the witness's checkpoint and sends the rest. It
-  never sends `confirm_head`: a restore that took the witness back too needs a manager's native
-  device.
+  never sends `confirm_head`, and no other app does yet: after a restore that took the witness
+  back too, a vault whose members changed since stays closed in the web app.
 - The server accepts a replay only for a restored vault. Each record must extend the log in
   order, signed by a manager as the log stood before it under the key that state pins
   (`vault.VerifyRecord`). A replayed `rekey` must match the target's stored recovery chain
