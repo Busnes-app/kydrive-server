@@ -1052,7 +1052,7 @@ describe('vault client', () => {
       expect(closed).toBeInstanceOf(SignInAgain);
       expect(closed).not.toBeInstanceOf(VaultRefused);
       // Other refusals keep their own meaning.
-      fake.outcomes.push({ code: 'forked' });
+      fake.outcomes.push({ code: 'forked' }, { code: 'forked' }); // asked again in order before it is believed
       await expect(s.loadTree()).rejects.toBeInstanceOf(VaultRefused);
     } finally { ended.mockRestore(); }
   });
@@ -1442,6 +1442,98 @@ describe('EncryptedDrive', () => {
     expect(screen.getByRole('button', { name: 'Re-check this device' })).toBeTruthy();
   });
 
+  // opened shows a workspace with the folder "Plans" holding b.txt, and a.txt beside it. after runs
+  // once the device has answered the next check, before the check asks its last questions.
+  async function opened() {
+    const { s, vault } = await readyVault();
+    const folder = crypto.randomUUID();
+    await s.change({ Action: 'create', Kind: 'folder', Item: folder, Parent: '', Name: 'Plans' }, vault);
+    await s.upload(vault, folder, new File(['two'], 'b.txt'), 'b.txt', () => {});
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    const wait = fake.bridge.wait.bind(fake.bridge);
+    const after = (what: () => void) => { fake.bridge.wait = (async (...a: Parameters<typeof wait>) => { const r = await wait(...a); what(); return r; }) as typeof fake.bridge.wait; };
+    return { vault, after, refresh: () => fireEvent.click(screen.getByRole('button', { name: 'Refresh' })) };
+  }
+  const nothingShown = () => {
+    for (const name of ['a.txt', 'b.txt', 'Plans']) expect(screen.queryByText(name)).toBeNull();
+    for (const name of ['Refresh', 'Trash', 'Upload files']) expect(screen.queryByRole('button', { name })).toBeNull();
+  };
+  const unsigned = (vault: string) => { const log = `feed-${vault}`; fake.checkpoints.set(log, { ...fake.checkpoints.get(log)!, signature: 'bWFkZQ==' }); };
+
+  it.each([['at the top', false], ['in a folder', true]])('a refresh whose last answer the witness did not sign takes the files off the screen, %s', async (_, inside) => {
+    const { vault, after, refresh } = await opened();
+    if (inside) { fireEvent.click(screen.getByRole('button', { name: 'Plans' })); expect(await screen.findByText('b.txt')).toBeTruthy(); }
+    after(() => unsigned(vault));
+    refresh();
+    expect(await screen.findByText(/encrypted history could not be checked/)).toBeTruthy();
+    nothingShown();
+  });
+
+  it.each([
+    ['older files', { code: 'rolled_back' }, 'These files are older than before'],
+    ['a restart to acknowledge', { code: 'ack_required', ack: 'x' }, 'This workspace was restored'],
+  ])('a refresh that meets %s shows that instead of the files', async (_, outcome, heading) => {
+    const { refresh } = await opened();
+    fake.outcomes.push(outcome, outcome);
+    refresh();
+    expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
+    nothingShown();
+  });
+
+  it('a refresh that loses the connection keeps the checked list, opens nothing from it, and recovers', async () => {
+    const { after, refresh } = await opened();
+    const real = fake.fetch;
+    after(() => { vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/vault-witness/feed-') ? Promise.reject(new TypeError('No connection')) : real(input, init)); });
+    refresh();
+    expect(await screen.findByText('No connection')).toBeTruthy();
+    expect(screen.getByText('a.txt')).toBeTruthy();
+    for (const name of ['Plans', 'Trash']) {
+      fireEvent.click(screen.getByRole('button', { name }));
+      expect(await screen.findByText(/can't be listed right now/)).toBeTruthy();
+      expect(screen.getByText('a.txt')).toBeTruthy();
+      expect(screen.queryByText('b.txt')).toBeNull();
+    }
+    after(() => {}); vi.stubGlobal('fetch', real);
+    refresh();
+    await waitFor(() => expect(screen.queryByText(/can't be listed right now/)).toBeNull());
+    fireEvent.click(await screen.findByRole('button', { name: 'Plans' }));
+    expect(await screen.findByText('b.txt')).toBeTruthy();
+  });
+
+  it('a refresh the account\'s record gives no answer to keeps the checked list, with why', async () => {
+    const { refresh } = await opened();
+    fake.outcomes.push({ code: 'unrecorded' });
+    refresh();
+    expect(await screen.findByText(/Can't record this workspace/)).toBeTruthy();
+    expect(screen.getByText('a.txt')).toBeTruthy();
+  });
+
+  it('a refresh that meets a record older than its witness signed takes the files off the screen', async () => {
+    const { refresh } = await opened();
+    fake.outcomes.push({ code: 'seen_behind' }, { code: 'seen_behind' });
+    refresh();
+    expect(await screen.findByText(/older than its witness says/)).toBeTruthy();
+    nothingShown();
+  });
+
+  it('a refusal in a batch of uploads stops it and takes the files off the screen', async () => {
+    const { vault, after } = await opened();
+    after(() => unsigned(vault));
+    const before = fake.runs.length;
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: ['one.txt', 'two.txt'].map(n => new File([n], n)) } });
+    expect(await screen.findByText(/encrypted history could not be checked/)).toBeTruthy();
+    nothingShown();
+    expect(document.querySelector('[data-uploads]')).toBeNull();
+    const runs = fake.runs.length;
+    await new Promise(r => setTimeout(r, 50));
+    expect([runs > before, fake.runs.length]).toEqual([true, runs]);
+  });
+
   // rolledBack serves a feed older than the one this browser saw, with an operator notice when given.
   async function rolledBack(notice: boolean, before?: (vault: string) => void): Promise<string> {
     const { s, vault } = await readyVault();
@@ -1523,6 +1615,7 @@ describe('EncryptedDrive', () => {
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
     fake.reduceUnfloored = true;
     localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+    const reduced = () => ({ code: 'ok', shown: { log: `feed-${vault}`, sequence: fake.checkpoints.get(`feed-${vault}`)!.head.sequence, hash: 'f' }, reduced: true });
     const prompt = () => screen.findByRole('heading', { name: 'Nothing earlier to compare with' });
     const page = async () => {
       cleanup(); resetVaultSession();
@@ -1555,7 +1648,7 @@ describe('EncryptedDrive', () => {
     expect(await screen.findByText('a.txt')).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Nothing earlier to compare with' })).toBeNull();
     // A background refresh whose check reports it takes the files off the screen first.
-    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, reduced: true });
+    fake.outcomes.push(reduced());
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(await prompt()).toBeTruthy();
     expect(screen.queryByText('a.txt')).toBeNull();
@@ -1566,7 +1659,7 @@ describe('EncryptedDrive', () => {
     fake.outcomes.push({ code: 'seen_refused' });
     await page();
     fireEvent.click(await screen.findByRole('button', { name: 'Re-check this device' }));
-    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, reduced: true });
+    fake.outcomes.push(reduced());
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Re-check this device' }));
     expect(await prompt()).toBeTruthy();
     expect(screen.queryByText('a.txt')).toBeNull();
@@ -1668,6 +1761,36 @@ describe('EncryptedDrive', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Mark as verified' }));
     expect(await screen.findByText('People in this workspace (1 of 1 verified)')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Mark u2 as verified' })).toBeNull();
+  });
+
+  it('lists each file of a batch as soon as it is saved, in the folder open by then', async () => {
+    const { s, vault } = await readyVault();
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Plans' }, vault);
+    resetVaultSession();
+    // Hold each file after the first until it is let go.
+    const gates: (() => void)[] = [];
+    let starts = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && /\/files\/[^/]+\/uploads$/.test(String(input)) && starts++) await new Promise<void>(r => { gates.push(r); });
+      return fake.fetch(input, init);
+    });
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByRole('button', { name: 'Plans' });
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: ['one.txt', 'two.txt', 'three.txt'].map(n => new File([n], n)) } });
+    await waitFor(() => expect(gates).toHaveLength(1));
+    const actions = (name: string) => screen.queryByRole('button', { name: `Actions for ${name}` });
+    expect(actions('one.txt')).not.toBeNull();
+    expect(actions('two.txt')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Plans' }));
+    await waitFor(() => expect(actions('one.txt')).toBeNull());
+    gates[0]();
+    await waitFor(() => expect(gates).toHaveLength(2));
+    expect(actions('two.txt')).toBeNull(); // it went to the folder that was open when the batch began
+    gates[1]();
+    await screen.findByText('3 files uploaded');
+    expect(actions('three.txt')).toBeNull();
   });
 
   it('keeps a batch upload in its own vault when the workspace changes mid-batch', async () => {

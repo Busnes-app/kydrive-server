@@ -14,6 +14,23 @@ Interface and behaviour changes, newest first.
   backup, nor when a member deletes their own account or an organization is deleted; an
   administrator's locked "keep files" policy applies too. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
+- **Encrypted workspaces with many files stay fast.** Every check downloaded and verified the
+  whole history of the workspace, three times for each uploaded file. While the page is open it
+  now asks only for what is new since its last check, starting with the last entry it verified.
+  If the answer does not start with that entry, it reads the whole history once more, and only
+  that counts. The page shows only what it verified itself; if the server changed something older,
+  the next opening, or another device, notices it. With 2,000 files on a 50 Mbit/s line a refresh
+  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s. Opening a workspace after
+  loading the page still reads all of it.
+- **Saving to an encrypted workspace takes about half as long.** The page asked for the same
+  things several times in each check, one after another. It now asks once and asks for things
+  that don't depend on each other together. A small file needs 28 rounds of requests instead of
+  56. Every check stays, and each now ends by asking once more whether anything moved meanwhile.
+  In a batch, each file is listed as soon as it is saved.
+- **An encrypted workspace that is refused leaves the screen at once.** When a refresh or a save
+  finds that a workspace has to stay closed, the page now takes its files off the screen and says
+  why, as when it is opened. If the check only got no answer, the list from the last complete
+  check stays with a message, and folders open again after a refresh that works.
 - **A suspended organization pauses its people instead of signing them out.** While an
   organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
   request of its people is refused with `403` and the code `org_not_active` (it was `401`, and
