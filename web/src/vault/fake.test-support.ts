@@ -590,3 +590,39 @@ export function installLocks(): FakeLocks {
   Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
   return locks;
 }
+
+// FakeFolder is a folder the person picked (File System Access), in memory. As the browser: what a
+// writable got shows only after close, and a missing name is a NotFoundError. full: the disk is.
+export class FakeFolder {
+  full = false;
+  private readonly at = new Map<string, Uint8Array>();
+  private readonly dirs = new Set<string>(['']);
+  constructor(files: Record<string, string> = {}) { for (const [p, c] of Object.entries(files)) this.write(p, c); }
+  write(path: string, content: string) { this.at.set(path, enc.encode(content)); for (let d = path; d; d = d.slice(0, Math.max(0, d.lastIndexOf('/')))) if (d !== path) this.dirs.add(d); }
+  remove(path: string) { this.at.delete(path); }
+  files(): Record<string, string> { return Object.fromEntries([...this.at].map(([p, c]) => [p, dec.decode(c)])); }
+  get handle(): FileSystemDirectoryHandle { return this.dir(''); }
+  private dir(path: string): FileSystemDirectoryHandle {
+    const join = (n: string) => path ? `${path}/${n}` : n, none = () => new DOMException('none', 'NotFoundError');
+    return {
+      getDirectoryHandle: async (n: string, o?: { create?: boolean }) => { const p = join(n); if (!this.dirs.has(p)) { if (!o?.create) throw none(); this.dirs.add(p); } return this.dir(p); },
+      getFileHandle: async (n: string, o?: { create?: boolean }) => {
+        const p = join(n);
+        if (this.dirs.has(p)) throw new DOMException('a folder', 'TypeMismatchError');
+        if (!this.at.has(p)) { if (!o?.create) throw none(); this.at.set(p, new Uint8Array()); }
+        return {
+          getFile: async () => ({ size: this.at.get(p)!.length }),
+          createWritable: async () => {
+            const parts: Uint8Array[] = [];
+            return {
+              write: async (b: Uint8Array | Blob) => { if (this.full) throw new DOMException('full', 'QuotaExceededError'); parts.push(ArrayBuffer.isView(b) ? b as Uint8Array : enc.encode('a list'));  },
+              abort: async () => {},
+              close: async () => { const all = new Uint8Array(parts.reduce((n2, x) => n2 + x.length, 0)); let i = 0; for (const x of parts) { all.set(x, i); i += x.length; } this.at.set(p, all); },
+            };
+          },
+        };
+      },
+      removeEntry: async (n: string) => { this.at.delete(join(n)); },
+    } as unknown as FileSystemDirectoryHandle;
+  }
+}

@@ -1879,6 +1879,14 @@ export class VaultSession {
   // it only if its manifest is the one the tree verified, and returns the plaintext only once
   // the whole ciphertext matched that manifest; anything opened before is dropped.
   async download(target: string, item: Item): Promise<Blob> {
+    const parts: Blob[] = [];
+    await this.read(target, item, async piece => { parts.push(new Blob([piece as Uint8Array<ArrayBuffer>])); });
+    return new Blob(parts);
+  }
+
+  // read hands the file's plaintext to write piece by piece. Nothing written counts until read
+  // resolves: only then has the whole content passed its check.
+  async read(target: string, item: Item, write: (piece: Uint8Array) => Promise<void>): Promise<void> {
     const { vault } = this.need(target);
     if (!Number.isSafeInteger(item.latest) || item.latest < 1) throw new Error('This file has no version yet.');
     const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/${item.latest}`);
@@ -1888,15 +1896,22 @@ export class VaultSession {
     const manifest: unknown = JSON.parse(new TextDecoder().decode(fromBase64(header)));
     if (!record(manifest) || manifest.number !== item.latest) throw new Error('The server sent another version of this file than the verified one.');
     const handle = this.b.call<number>('openBegin', { File: item.id, Number: item.latest, Manifest: manifest });
-    const parts: Blob[] = [];
     const reader = r.body?.getReader();
     try {
-      if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([this.b.bytes('openWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
-    } catch (e) { this.b.call('streamClose', { Handle: handle }); throw e; }
+      if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; await write(this.b.bytes('openWrite', handle, value)); }
+    } catch (e) { void reader?.cancel().catch(() => {}); this.b.call('streamClose', { Handle: handle }); throw e; }
     const last = this.b.call<string | null>('openEnd', { Handle: handle });
-    parts.push(new Blob([fromBase64(last ?? '')]));
-    return new Blob(parts);
+    if (last) await write(fromBase64(last));
   }
+
+  // reachable asks for the open vault's records past its end: an answer means that the server and
+  // this browser's link to it still work.
+  async reachable(target: string): Promise<void> {
+    const { vault, records } = this.need(target);
+    await this.api('GET', `/api/vaults/${vault}/records?after=${records.length}`);
+  }
+  // kept is where this browser keeps what it saw of its vaults and saved of their files.
+  get kept(): Histories { return this.held; }
 }
 
 let shared: { user: string; session: Promise<VaultSession> } | undefined;

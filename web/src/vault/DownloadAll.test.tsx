@@ -1,0 +1,164 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { FakeFolder, FakeVault, installLocks } from './fake.test-support';
+import { VaultSession, fingerprint, resetVaultSession, vaultSession } from './client';
+import type { Workspace } from '../pages/drive/client';
+
+let fake: FakeVault;
+vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
+const { EncryptedDrive } = await import('./EncryptedDrive');
+const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
+const ws = (over: Partial<Workspace>): Workspace => ({ id: 'w1', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 0, keep_versions: 0, editors_share: false, items: 0, ...over });
+
+let downloads: { name: string; blob: Blob }[];
+let phone: boolean;
+beforeEach(async () => {
+  fake = new FakeVault();
+  fake.keyFP = await fingerprint({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+  localStorage.clear(); resetVaultSession(); vi.stubGlobal('fetch', fake.fetch); installLocks();
+  downloads = []; phone = false;
+  const blobs = new Map<string, Blob>();
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: (b: Blob) => { const u = 'blob:' + blobs.size; blobs.set(u, b); return u; }, revokeObjectURL: () => {} }));
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { downloads.push({ name: this.download, blob: blobs.get(this.getAttribute('href')!)! }); });
+  vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(hover: none)' && phone, addEventListener() {}, removeEventListener() {} }));
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); Reflect.deleteProperty(window, 'showDirectoryPicker'); });
+
+// drive shows My files (a.txt, Trip/b.txt) with a second workspace, Team (c.txt), beside it.
+async function drive() {
+  const s = await vaultSession('u1', config);
+  await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+  await s.createKey('correct horse battery staple');
+  const vaults: string[] = [];
+  for (const [w, names] of [['w1', ['a.txt', 'b.txt']], ['w2', ['c.txt']]] as const) {
+    const vault = await s.createWorkspaceVault(w);
+    await s.open(vault); await s.loadTree();
+    let parent = '';
+    for (const n of names) {
+      if (n === 'b.txt') { parent = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: parent, Parent: '', Name: 'Trip' }, vault); }
+      await s.upload(vault, parent, new File(['content of ' + n], n), n, () => {});
+    }
+    vaults.push(vault);
+  }
+  const workspaces = [ws({ vault: vaults[0] }), ws({ id: 'w2', name: 'Team', kind: 'shared', vault: vaults[1] }), ws({ id: 'w3', name: 'Old papers', kind: 'shared', items: 3 }), ws({ id: 'w4', name: 'No access', role: '', vault: 'x' })];
+  render(<EncryptedDrive workspace={workspaces[0]} workspaces={workspaces} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Download all my files' }));
+  return { s, vaults, dialog: screen.getByRole('dialog') };
+}
+const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole('button', { name }));
+const picks = (root: FakeFolder) => Object.assign(window, { showDirectoryPicker: async () => root.handle });
+const mine = { 'My files/a.txt': 'content of a.txt', 'My files/Trip/b.txt': 'content of b.txt' };
+
+describe('Download all my files', () => {
+  it('saves every workspace into the chosen folder, then shows the page\'s own workspace again', async () => {
+    const root = new FakeFolder(); picks(root);
+    const { dialog } = await drive();
+    expect(within(dialog).getAllByRole('checkbox')).toHaveLength(2); // only what this account can open
+    expect(dialog.textContent).toContain('Not included, because their files are not end-to-end encrypted: Old papers.');
+    expect(dialog.textContent).toContain('Anyone who can use this computer or phone can read them.');
+    expect(dialog.textContent).not.toContain('zip');
+    await click('Continue');
+    expect(await screen.findByText(/^3 files, /)).toBeTruthy();
+    await click('Choose a folder and download');
+    expect(await screen.findByText('3 of 3 files saved.')).toBeTruthy();
+    const files = root.files(), list = Object.keys(files).filter(f => f.startsWith('Download list '));
+    expect(list).toHaveLength(1);
+    delete files[list[0]];
+    expect(files).toEqual({ ...mine, 'Team/c.txt': 'content of c.txt' });
+    await click('Close');
+    expect(await screen.findByText('a.txt')).toBeTruthy();
+    expect(screen.queryByText('c.txt')).toBeNull();
+  });
+
+  it('downloads only what is ticked, and nothing at all after Cancel', async () => {
+    const root = new FakeFolder(); picks(root);
+    await drive();
+    const before = fake.requests.length;
+    await click('Cancel');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fake.requests).toHaveLength(before);
+    await click('Download all my files');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Team' }));
+    await click('Continue');
+    await click('Choose a folder and download');
+    expect(await screen.findByText('2 of 2 files saved.')).toBeTruthy();
+    expect(Object.keys(root.files())).not.toContain('Team/c.txt');
+  });
+
+  it('starts nothing when the person closes the browser\'s folder window', async () => {
+    Object.assign(window, { showDirectoryPicker: async () => { throw new DOMException('closed', 'AbortError'); } });
+    await drive();
+    await click('Continue');
+    await click('Choose a folder and download');
+    expect(await screen.findByRole('button', { name: 'Choose a folder and download' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('gives a browser that can\'t write into a folder one zip file to save, and waits for it', async () => {
+    const { dialog } = await drive();
+    expect(dialog.textContent).toContain('use Chrome or Edge on a computer');
+    await click('Continue');
+    await click('Start download');
+    const save = await screen.findByRole('button', { name: /^Save .* 1\.zip$/ });
+    expect(screen.queryByText('3 of 3 files saved.')).toBeNull();
+    fireEvent.click(save);
+    expect(await screen.findByText('3 of 3 files saved.')).toBeTruthy();
+    expect(downloads.map(d => d.name)).toEqual([expect.stringMatching(/ \d{4}-\d\d-\d\d 1\.zip$/)]);
+    expect(downloads[0].blob.type).toBe('application/zip');
+    await click('Save this list');
+    expect(downloads[1].name).toMatch(/^Download list .*\.txt$/);
+  });
+
+  it('counts nothing as saved when the person stops before saving the zip file', async () => {
+    await drive();
+    await click('Continue');
+    await click('Start download');
+    await screen.findByRole('button', { name: /^Save .* 1\.zip$/ });
+    await click('Stop');
+    expect(await screen.findByText(/0 of 3 files saved\. You stopped it\./)).toBeTruthy();
+    expect(downloads).toEqual([]);
+    await click('Go on');
+    expect(await screen.findByText(/^3 files, /)).toBeTruthy();
+  });
+
+  it('says before the start which files a phone can\'t save', async () => {
+    phone = true;
+    const s = await (async () => { const real = fake.bridge.call; fake.bridge.call = <T,>(a: string, i?: unknown): T => { const v = real<T>(a, i); return a === 'treeList' ? (v as { kind: string; size: number }[]).map(x => x.kind === 'file' ? { ...x, size: 6e8 } : x) as T : v; }; return drive(); })();
+    expect(s.dialog.textContent).toContain('single files up to');
+    await click('Continue');
+    expect(await screen.findByText('Can\'t be saved (3)')).toBeTruthy();
+    expect(screen.getByText(/^My files\/a\.txt: It is .* and this browser can save files up to/)).toBeTruthy();
+    expect(screen.getByText('Chrome or Edge on a computer can save larger files.')).toBeTruthy();
+  });
+
+  it('names a file whose content the server lost, and offers another try', async () => {
+    const root = new FakeFolder(); picks(root);
+    await drive();
+    await click('Continue');
+    await screen.findByText(/^3 files, /);
+    const server = fake.fetch;
+    let first = '';
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const m = String(input).match(/\/files\/([^/]+)\/versions\//);
+      if (m && !first) first = m[1];
+      return m && m[1] === first ? Response.json({ error: 'Vault unavailable' }, { status: 503 }) : server(input, init);
+    });
+    await click('Choose a folder and download');
+    expect(await screen.findByText('2 of 3 files saved.')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Download finished, with files missing' })).toBeTruthy();
+    expect(screen.getByText('My files/Trip/b.txt: The server could not send its content.')).toBeTruthy();
+    vi.stubGlobal('fetch', server);
+    await click('Try the missing files again');
+    expect(await screen.findByText(/^3 files, /)).toBeTruthy();
+  });
+
+  it('ends the download when the page\'s view goes away', async () => {
+    await drive();
+    await click('Continue');
+    await click('Start download');
+    await screen.findByRole('button', { name: /^Save .* 1\.zip$/ });
+    const opened = vi.spyOn(VaultSession.prototype, 'read');
+    cleanup();
+    await waitFor(() => expect(opened).not.toHaveBeenCalled());
+  });
+});
