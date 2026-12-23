@@ -37,10 +37,12 @@ func (l Login) proved() time.Time {
 
 // grantedAt is the time a credential issued at now counts from for a sign-out everywhere: the
 // last proof behind the request. A session can go on after that sign-out until its own logout
-// arrives, so the time of the request alone proves nothing.
+// arrives, so the time of the request alone proves nothing. KyIdentity signed that proof's time
+// (the ID token's iat or auth_time) as it did the sign-out's, so this server's clock, fast or
+// slow, has no part in their order. now is for a request without a sign-in, which issues none.
 func grantedAt(ctx context.Context, now time.Time) time.Time {
 	login, _ := ctx.Value(loginKey{}).(Login)
-	if at := login.proved().UTC(); !at.IsZero() && at.Before(now) {
+	if at := login.proved().UTC(); !at.IsZero() {
 		return at
 	}
 	return now
@@ -127,13 +129,15 @@ const (
 	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
 
-	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (julianday(created)<julianday(?) OR (login_at>0 AND login_at<?))`
+	// By login_at, KyIdentity's time of the proof behind the approval, never by created, this
+	// server's. A link from before login_at was kept for these has 0 and counts as older than any.
+	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
 	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
 
-// linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved before a time in
-// whole seconds, or through a sign-in last proved before it. A code's approval is its expiry less its life; only a phone's code has no platform.
-var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (expires-CASE WHEN platform='' THEN ` + codeLifeSQL(phoneCodeLife) + ` ELSE ` + codeLifeSQL(deviceCodeLife) + ` END<? OR (login_at>0 AND login_at<?))`
+// linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved through a
+// sign-in last proved before a time in whole seconds.
+var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
 
 // serviceTokensOfSubjectSQL finds the service tokens made or renewed before a time in whole
 // seconds, expired ones too, so none is left to renew. The time a token counts from is its expiry
@@ -142,6 +146,13 @@ var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AN
 var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?`
 
 const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND expires>? AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
+
+// KeepsAccess reports whether user has a linked computer or phone, or a service token, that works
+// without a browser sign-in.
+func (s *Store) KeepsAccess(ctx context.Context, user string) (keeps bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_devices WHERE user_id=? AND platform<>? AND revoked_at=0) OR EXISTS(SELECT 1 FROM drive_service_tokens WHERE user_id=? AND revoked=false AND expires>?)`, user, VaultBrowserPlatform, user, s.nowTime().Unix()).Scan(&keeps)
+	return keeps, err
+}
 
 func codeLifeSQL(life time.Duration) string { return strconv.FormatInt(int64(life/time.Second), 10) }
 
@@ -218,10 +229,10 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 	if cutoff.Nanosecond() > 0 {
 		limit++
 	}
-	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit, limit); err != nil {
+	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
 		return 0, err
 	}
-	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano), limit)
+	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit)
 	if err != nil {
 		return 0, err
 	}

@@ -369,11 +369,8 @@ func TestLogoutOfAStoppedOrg(t *testing.T) { // not parallel: newFakeKySignOn
 	unavailable(t, "logout while held", post("j3", "org_not_active"))
 	m.exec(t, `UPDATE server_settings SET value=? WHERE key=?`, polledNow(), drive.OrgsFreshUntil)
 
-	// Active again: the login still works. A late logout of the pause changes nothing.
+	// Active again: the login still works.
 	f.orgs = orgList("org-a", "active", 91, `{}`)
-	if w := post("j4", "org_not_active"); w.Code != http.StatusOK {
-		t.Fatalf("late logout: %d", w.Code)
-	}
 	m.exec(t, `UPDATE drive_orgs SET status='active',revision=91 WHERE id='org-a'`)
 	if !signedIn(t, m.srv, cookie) {
 		t.Fatal("the login did not outlive its org's pause")
@@ -382,6 +379,112 @@ func TestLogoutOfAStoppedOrg(t *testing.T) { // not parallel: newFakeKySignOn
 	if w := postLogout(m.srv, f.sign(t, "logout+jwt", map[string]any{"sub": "ann", "sid": "sid-1", "jti": "j1", "org_id": "org-a", "events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}}})); w.Code != http.StatusOK || signedIn(t, m.srv, cookie) {
 		t.Fatalf("logout without a reason: %d, still signed in", w.Code)
 	}
+}
+
+// The logout of a stopped org can come before the account's own update, or without it. While
+// KyDrive still serves the account, the sign-in it names ends at once, as expired, and cannot come
+// back. The computers and service tokens it does not name go on, so it is not taken as done until
+// the update pauses them. Nothing is told that it was revoked.
+func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKySignOn
+	setup := func(t *testing.T) (*multiAPI, *fakeKySignOn, *credentials) {
+		m, f := multiSSO(t)
+		f.org = "org-a"
+		m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+		c := newCredentials(t, m)
+		m.exec(t, `UPDATE sessions SET sso_sid='sid-1' WHERE token_hash=?`, crypto.SHA256Hex([]byte(c.cookie.Value)))
+		c.work("before")
+		return m, f, c
+	}
+	// left checks the answers: a session that ended, and devices and service tokens as want says.
+	left := func(t *testing.T, when string, c *credentials, want func(what string, got *httptest.ResponseRecorder)) {
+		t.Helper()
+		for what, got := range c.answers() {
+			if strings.Contains(got.Body.String(), "device_revoked") {
+				t.Fatalf("%s, %s is told that it was revoked: %s", when, what, got.Body)
+			}
+			if !strings.HasPrefix(what, "session") {
+				want(when+", "+what, got)
+			} else if got.Code != http.StatusUnauthorized && !strings.Contains(got.Body.String(), `"authenticated":false`) {
+				t.Fatalf("%s, %s: %d %s, want signed out", when, what, got.Code, got.Body)
+			}
+		}
+	}
+	served := func(t *testing.T) func(string, *httptest.ResponseRecorder) {
+		return func(what string, got *httptest.ResponseRecorder) {
+			if got.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", what, got.Code, got.Body)
+			}
+		}
+	}
+
+	t.Run("its sign-in", func(t *testing.T) {
+		m, f, c := setup(t)
+		first := f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")
+		unavailable(t, "with a computer linked", postLogout(m.srv, first))
+		left(t, "update withheld", c, served(t))
+		unavailable(t, "the same token again", postLogout(m.srv, first))
+		if n := m.count(t, `SELECT COUNT(*) FROM audit_records WHERE action='auth.sso_backchannel_logout'`); n != 1 {
+			t.Fatalf("%d records of one logout", n)
+		}
+		if got := ssoLogin(t, m.srv, f, "sub-a1", "sid-1"); sessionCookie(got) != nil {
+			t.Fatal("the ended sign-in came back")
+		}
+		if w := hook(t, m.srv, "user.updated", reasonBody("sub-a1", false, 2, "org-a", `"org_not_active"`)); w.Code != http.StatusOK {
+			t.Fatalf("the update: %d %s", w.Code, w.Body)
+		}
+		if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j2", "org_not_active")); w.Code != http.StatusOK {
+			t.Fatalf("after the update: %d %s", w.Code, w.Body)
+		}
+		left(t, "paused", c, func(what string, got *httptest.ResponseRecorder) { orgNotActive(t, what, got) })
+		if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 3, "org-a")); w.Code != http.StatusOK {
+			t.Fatalf("the return: %d %s", w.Code, w.Body)
+		}
+		left(t, "app on again", c, served(t))
+	})
+	for _, c := range []struct {
+		left   string // of what works without a browser
+		change []string
+		code   int
+	}{
+		{"nothing", []string{`UPDATE drive_devices SET revoked_at=1`, `UPDATE drive_service_tokens SET revoked=true`}, http.StatusOK},
+		{"an expired service token", []string{`DELETE FROM drive_devices`, `UPDATE drive_service_tokens SET expires=1`}, http.StatusOK},
+		{"the browser's own vault device", []string{`UPDATE drive_devices SET platform='vault-browser'`, `DELETE FROM drive_service_tokens`}, http.StatusOK},
+		{"a computer", []string{`DELETE FROM drive_service_tokens`}, http.StatusServiceUnavailable},
+		{"a service token", []string{`DELETE FROM drive_devices`}, http.StatusServiceUnavailable},
+	} {
+		t.Run("its sign-in, with "+c.left, func(t *testing.T) {
+			m, f, creds := setup(t)
+			for _, q := range c.change {
+				m.exec(t, q)
+			}
+			if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")); w.Code != c.code || signedIn(t, m.srv, creds.cookie) {
+				t.Fatalf("%d, want %d and signed out", w.Code, c.code)
+			}
+		})
+	}
+	t.Run("the update comes meanwhile", func(t *testing.T) {
+		m, f, c := setup(t)
+		f.orgFeed = func(w http.ResponseWriter, _ *http.Request) {
+			m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
+			w.Write([]byte(f.orgs))
+		}
+		if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		c.paused("paused during the notice")
+	})
+	t.Run("its devices", func(t *testing.T) {
+		m, f, c := setup(t)
+		sid := "devices." + strconv.FormatInt(time.Now().Add(time.Second).Unix(), 10) + ".a"
+		if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, "j1", "org_not_active")); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		for what, got := range c.answers() {
+			if session := strings.HasPrefix(what, "session"); (got.Code == http.StatusOK) != session || strings.Contains(got.Body.String(), "device_revoked") {
+				t.Fatalf("%s: %d %s", what, got.Code, got.Body)
+			}
+		}
+	})
 }
 
 // Only the account's own org can pause it. A logout that names another org, or an account KyDrive
@@ -408,7 +511,9 @@ func TestPauseIsForTheAccountsOwnOrg(t *testing.T) { // not parallel: newFakeKyS
 	}
 
 	cookie := login("sid-1")
+	m.exec(t, `UPDATE users SET status='paused' WHERE sso_subject='ann'`)
 	post("org-a", "ann", "sid-1", "own")
+	m.exec(t, `UPDATE users SET status='active' WHERE sso_subject='ann'`)
 	if kept() != 1 || spent("own") || !signedIn(t, m.srv, cookie) {
 		t.Fatalf("its own org: %d kept, spent %v, signed in %v", kept(), spent("own"), signedIn(t, m.srv, cookie))
 	}
@@ -583,19 +688,23 @@ func TestLogoutWithAnotherReason(t *testing.T) { // not parallel: newFakeKySignO
 	}
 }
 
-// A single-tenant KyDrive has no org status to read: the logout is kept, and the account update
-// that comes with an app turned off refuses the person.
+// A single-tenant KyDrive has no org status to read, so the account's update alone says whether a
+// logout for an app turned off is kept.
 func TestSingleTenantLogoutOfATurnedOffApp(t *testing.T) { // not parallel: newFakeKySignOn
 	srv, st, cfg := setupTestServer(t)
 	f := newFakeKySignOn(t)
 	cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnHMACSecret, cfg.SSO.AutoProvision = f.issuer, "client", webhookSecret, true
 	srv = api.NewServer(cfg, st)
 	cookie := sessionCookie(ssoLogin(t, srv, f, "ann", "sid-1"))
-	if w := postLogout(srv, f.reasonToken(t, "ann", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK || !signedIn(t, srv, cookie) || f.polls != 0 {
-		t.Fatalf("logout: %d", w.Code)
+	if w := postLogout(srv, f.reasonToken(t, "ann", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK || signedIn(t, srv, cookie) || f.polls != 0 {
+		t.Fatalf("logout before the update: %d, still signed in", w.Code)
 	}
+	cookie = sessionCookie(ssoLogin(t, srv, f, "ann", "sid-2"))
 	if w := hook(t, srv, "user.updated", reasonBody("ann", false, 2, "", `"org_not_active"`)); w.Code != http.StatusOK {
 		t.Fatalf("app off: %d %s", w.Code, w.Body)
+	}
+	if w := postLogout(srv, f.reasonToken(t, "ann", "sid-2", "j2", "org_not_active")); w.Code != http.StatusOK {
+		t.Fatalf("logout after the update: %d", w.Code)
 	}
 	orgNotActive(t, "app off", send(t, srv, "GET", "/api/auth/me", "", cookie, ""))
 	if w := hook(t, srv, "user.updated", scimBody("ann", true, 3, "")); w.Code != http.StatusOK || !signedIn(t, srv, cookie) {
@@ -616,7 +725,10 @@ func TestLinkedDevicesByLogoutReason(t *testing.T) { // not parallel: newFakeKyS
 		return serve(m.srv, device.request(http.MethodGet, "/api/drive/device", nil))
 	}
 	sid := "devices." + strconv.FormatInt(time.Now().Unix(), 10) + "."
-	if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid+"a", "j1", "org_not_active")); w.Code != http.StatusOK || ask().Code != http.StatusOK {
+	m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
+	w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid+"a", "j1", "org_not_active"))
+	m.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
+	if w.Code != http.StatusOK || ask().Code != http.StatusOK {
 		t.Fatalf("a stopped org's: %d, device %d", w.Code, ask().Code)
 	}
 	if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid+"b", "j2", "sign_in_again")); w.Code != http.StatusOK {

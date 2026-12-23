@@ -205,21 +205,22 @@ func issuers(d *drive.Store, w drive.Workspace) map[string]func(ctx context.Cont
 	}
 }
 
-// grants are ann's issuers through a login without a time, so each grant counts from its own
-// moment, and the count of those it left alive from before a time in whole seconds.
-func grants(t *testing.T, st store.Store, w drive.Workspace) (names []string, issue map[string]func(n int) error, alive func(limit time.Time) int) {
+// grants are ann's issuers through a sign-in last proved at proved(), and alive counts what is
+// left of a proof before limit.
+func grants(t *testing.T, st store.Store, w drive.Workspace, proved func() time.Time) (names []string, issue map[string]func(n int) error, alive func(limit time.Time) int) {
 	t.Helper()
 	d, ctx := st.Drive(), context.Background()
 	ssoManagers(t, st, w, "ann", "bob")
 	ann := signIn(t, d, "ann", "sid-ann")
-	login := drive.WithLogin(ctx, drive.Login{TokenHash: ann.hash, SSOSID: ann.sid})
 	issue = map[string]func(n int) error{}
 	for name, f := range issuers(d, w) {
-		issue[name] = func(n int) error { return f(login, n) }
+		issue[name] = func(n int) error {
+			return f(drive.WithLogin(ctx, drive.Login{TokenHash: ann.hash, SSOSID: ann.sid, At: proved()}), n)
+		}
 	}
 	return []string{"create", "renew", "computer", "phone"}, issue, func(limit time.Time) int {
 		t.Helper()
-		n, err := drive.QueryInt(ctx, d, `SELECT (SELECT COUNT(*) FROM drive_service_tokens WHERE user_id='ann' AND revoked=false AND expires-7776000<?)+(SELECT COUNT(*) FROM drive_device_codes WHERE user_id='ann' AND expires-(CASE WHEN platform='' THEN 120 ELSE 60 END)<?)`, limit.Unix(), limit.Unix())
+		n, err := drive.QueryInt(ctx, d, `SELECT (SELECT COUNT(*) FROM drive_service_tokens WHERE user_id='ann' AND revoked=false AND expires-7776000<?)+(SELECT COUNT(*) FROM drive_device_codes WHERE user_id='ann' AND login_at<?)`, limit.Unix(), limit.Unix())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -246,9 +247,9 @@ func TestSignOutEverywhereMeetsAnOpenGrant(t *testing.T) {
 				for held := int64(1); ; held++ {
 					st, w, _ := fixture(t)
 					d := st.Drive()
-					_, issue, alive := grants(t, st, w)
-					bobsToken(t, d, w, 0)
 					at := time.Now().Truncate(time.Second)
+					_, issue, alive := grants(t, st, w, func() time.Time { return at })
+					bobsToken(t, d, w, 0)
 					limit := at.Add(time.Second)
 					var readings atomic.Int64
 					var signedOut atomic.Bool
@@ -298,10 +299,10 @@ func TestSignOutEverywhereRefusesItsOwnSecond(t *testing.T) {
 	t.Parallel()
 	st, w, _ := fixture(t)
 	d := st.Drive()
-	names, issue, alive := grants(t, st, w)
-	bobsToken(t, d, w, 0)
 	at := time.Now().Truncate(time.Second)
 	limit, clock := at.Add(time.Second), at
+	names, issue, alive := grants(t, st, w, func() time.Time { return clock })
+	bobsToken(t, d, w, 0)
 	d.SetClock(func() time.Time { return clock })
 	signOutEverywhere(t, st, "ann", "everywhere", limit)
 	signOutEverywhere(t, st, "ann", "an older one, late", limit.Add(-time.Hour))
@@ -313,14 +314,6 @@ func TestSignOutEverywhereRefusesItsOwnSecond(t *testing.T) {
 	}
 	if _, err := d.CreateServiceToken(context.Background(), "bob", w.ID, "Bob", "reader", "bob"); err != nil {
 		t.Errorf("another account: %v", err)
-	}
-	// KyIdentity's clock may run ahead of this one: a step-up it dates later changes nothing.
-	ann := signIn(t, d, "ann", "sid-ahead")
-	ahead := drive.WithLogin(context.Background(), drive.Login{TokenHash: ann.hash, SSOSID: ann.sid, Proved: limit.Add(time.Second)})
-	for name, f := range issuers(d, w) {
-		if err := f(ahead, 0); !errors.Is(err, drive.ErrDenied) {
-			t.Errorf("%s in the sign-out's second, confirmed ahead: %v, want ErrDenied", name, err)
-		}
 	}
 	clock = limit
 	for _, name := range names {
@@ -338,18 +331,20 @@ func TestSignOutEverywhereRefusesItsOwnSecond(t *testing.T) {
 
 // What a session issues counts from the last proof of who is behind it, so a session from before
 // a sign-out everywhere leaves nothing behind, whether its own logout or the notice comes late.
-// A session from after the sign-out works, and so does an older one confirmed again since.
+// A session from after the sign-out works, and so does an older one confirmed again since. This
+// server's clock, minutes ahead of KyIdentity's or behind it, changes none of that.
 func TestSignOutEverywhereCoversOlderSessions(t *testing.T) {
 	t.Parallel()
-	for _, noticeFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("noticeFirst=%v", noticeFirst), func(t *testing.T) {
+	for i := range 6 {
+		noticeFirst, ahead := i%2 == 0, []time.Duration{0, 4 * time.Minute, -4 * time.Minute}[i/2]
+		t.Run(fmt.Sprintf("noticeFirst=%v/clock=%v", noticeFirst, ahead), func(t *testing.T) {
 			t.Parallel()
 			st, w, _ := fixture(t)
 			d, ctx := st.Drive(), context.Background()
 			ssoManagers(t, st, w, "ann", "bob")
 			limit := time.Now().Truncate(time.Second) // the end of the sign-out's second
 			clock := limit.Add(-time.Minute)
-			d.SetClock(func() time.Time { return clock })
+			d.SetClock(func() time.Time { return clock.Add(ahead) })
 			old := signInAt(t, d, "ann", "sid-old", limit.Add(-time.Hour))
 			confirmed := drive.WithLogin(ctx, drive.Login{TokenHash: old.hash, SSOSID: old.sid, At: limit.Add(-time.Hour), Proved: limit.Add(-time.Second)})
 			if noticeFirst {
@@ -382,6 +377,10 @@ func TestSignOutEverywhereCoversOlderSessions(t *testing.T) {
 					}
 					linked = append(linked, token)
 				}
+				// One linked before devices kept the time of their sign-in has 0.
+				if err := drive.ExecSQL(ctx, d, `UPDATE drive_devices SET login_at=0 WHERE id=(SELECT MIN(id) FROM drive_devices WHERE user_id='ann')`); err != nil {
+					t.Fatal(err)
+				}
 				signOutEverywhere(t, st, "ann", "everywhere", limit)
 			}
 			left := func() int {
@@ -412,10 +411,23 @@ func TestSignOutEverywhereCoversOlderSessions(t *testing.T) {
 				t.Fatal(err)
 			}
 			all(old.ctx, drive.ErrDenied)
-			all(signInAt(t, d, "ann", "sid-new", limit).ctx, nil)
+			later := signInAt(t, d, "ann", "sid-new", limit)
+			all(later.ctx, nil)
+			for _, grant := range []string{"desktop", "phone"} {
+				token, _, err := redeemFor(t, d, later, grant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				linked = append(linked, token)
+			}
 			signOutEverywhere(t, st, "ann", "again", limit)
-			if n := left(); n != 6 { // the logout took the two codes of the confirmed session
-				t.Errorf("%d grants, want 6", n)
+			if n := left(); n != 10 { // two devices and their spent codes more; the logout took the confirmed session's two
+				t.Errorf("%d grants, want 10", n)
+			}
+			for _, token := range linked[len(linked)-2:] {
+				if _, err := d.DeviceUser(ctx, token, anyKey); err != nil {
+					t.Errorf("a device linked after the sign-out: %v", err)
+				}
 			}
 		})
 	}
@@ -426,7 +438,7 @@ func TestSignOutEverywhereRacesGrants(t *testing.T) {
 	t.Parallel()
 	st, w, _ := fixture(t)
 	d := st.Drive()
-	names, issue, alive := grants(t, st, w)
+	names, issue, alive := grants(t, st, w, time.Now)
 	const rounds, each = 4, 3
 	for n := range rounds * each {
 		bobsToken(t, d, w, n)

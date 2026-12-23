@@ -12,7 +12,9 @@ Interface and behaviour changes, newest first.
   and Sign out. An upload under way in the browser waits and goes on from where it was; an
   unfinished one still expires 24 hours after its start. KyDrive reads KyIdentity's `ky_reason`
   for this, on logout notices and on account updates: `org_not_active` ends nothing, and a
-  logout for it is answered `503` until the organization's status can be read. The reason
+  logout for it is answered `503` until the organization's status can be read. If such a logout
+  comes before the account's own update, the sign-in it names ends as expired at once, and it is
+  answered `503` while the account still has a linked device or a service token. The reason
   counts only when the notice names the account's own organization. `access_ended`, no reason
   or an unknown one signs the person out of everything as before, also during a pause.
   `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
@@ -31,7 +33,9 @@ Interface and behaviour changes, newest first.
   in KyIdentity, changes or resets its password there, or an administrator revokes its
   sessions, KyDrive now also revokes the service tokens the account made or renewed up to that
   second. A token counts from the moment its maker last signed in or confirmed it was them, at
-  most five minutes before it was made, and its 90 days run from there. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
+  most five minutes before it was made, and its 90 days run from there. KyIdentity dates both
+  that moment and the sign-out, so a wrong clock on KyDrive's server doesn't change which came
+  first. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
   people's tokens are not affected. A service token or link approval that is under way at that
   moment is covered too: it is refused or ended. Workspace settings and the docs now list what
   ends a token. No schema or configuration change.

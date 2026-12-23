@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -472,7 +473,8 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 // POSTs a signed logout_token when a login ends, and every local session of it ends here. When
 // the account signs out everywhere, one more token disconnects its linked devices and
 // revokes its service tokens. A token whose reason is the account's own org's
-// (sso.ReasonOrgNotActive) ends nothing (keepForOrg).
+// (sso.ReasonOrgNotActive) ends nothing once KyDrive refuses the account itself (keepForOrg);
+// before that, what it names ends as expired.
 // Not rate-limited: a KyIdentity restore sends a burst, and a 429 spends its few retries.
 func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -482,8 +484,12 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		s.writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if claims.Reason == sso.ReasonOrgNotActive && s.keepForOrg(w, r, claims) {
-		return
+	served := "" // the account a stopped org's token names, while KyDrive still serves it
+	if claims.Reason == sso.ReasonOrgNotActive {
+		var done bool
+		if served, done = s.keepForOrg(w, r, claims); done {
+			return
+		}
 	}
 	// A token acts once, spent with the revocation it carries: a replay answers like the first
 	// delivery and changes nothing, and a failed revocation leaves it for the retry.
@@ -498,9 +504,10 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	if !claims.DevicesBefore.IsZero() {
 		rec.Resource = "device"
 		// A KyIdentity restored from a backup asks for a new sign-in (sso.ReasonSignInAgain): the
-		// devices end as expired, since a phone erases its copy when it is told it was revoked.
-		// Sessions and vault browsers end alike for every reason: neither is ever wiped.
-		expire := claims.Reason == sso.ReasonSignInAgain
+		// devices end as expired, since a phone erases its copy when it is told it was revoked. So
+		// they do for a stopped org. Sessions and vault browsers end alike for every reason:
+		// neither is ever wiped.
+		expire := claims.Reason == sso.ReasonSignInAgain || served != ""
 		// Whole seconds again: round up so a device or service token from that same second goes too.
 		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, org, claims.DevicesBefore.Add(time.Second), expire, token)
 		if other > 0 {
@@ -530,42 +537,57 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 			}
 		}
 	}
-	if errors.Is(err, store.ErrLogoutTokenSpent) {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if err != nil {
+	spent := errors.Is(err, store.ErrLogoutTokenSpent)
+	if err != nil && !spent {
 		log.Printf("sso: back-channel logout: %s", qmark.LogText(err))
 		s.writeError(w, http.StatusInternalServerError, "logout failed")
 		return
 	}
-	s.audit(r.Context(), rec)
+	if !spent {
+		s.audit(r.Context(), rec)
+	}
+	if served != "" {
+		// Nothing here names the account's computers, phones and service tokens. The notice is not
+		// taken as done while they still work: KyIdentity sends it again, a few times.
+		if keeps, err := s.store.Drive().KeepsAccess(r.Context(), served); err != nil || keeps {
+			s.logoutWaits(w, cmp.Or(err, errStillServed))
+			return
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 }
+
+var errStillServed = errors.New("the account's own update has not arrived, and its devices and service tokens still work")
 
 // orgReadLimit bounds the org reading a logout waits for: KyIdentity gives up on a delivery
 // after ten seconds.
 const orgReadLimit = 8 * time.Second
 
-// keepForOrg answers a logout whose only cause is that the org, or the app, was stopped. It
-// reports false, with nothing answered, unless the token names the org its account is in: any
-// other is a logout like one without a reason. Nothing ends: every request of the org's is
-// refused with 403 org_not_active while the mirror says so, and works again when it does not. So
-// the mirror must say it before the token is acknowledged: KyIdentity sends it again after a 503.
-// One org's app being off, or a person's own update (sso.HandleSyncWebhook), can leave the org
-// active; the login stays either way. The token is not spent: when the person's own access ends,
-// the same logout comes without a reason.
-func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims) bool {
+// keepForOrg answers a logout whose only cause is that the org, or the app, was stopped, if
+// KyDrive refuses the account by now: its org is not active, or its own update said that it is
+// paused or ended. Every request of it is then 403 org_not_active and works again later, so
+// nothing ends, and the token is not spent: when the person's own access ends, the same logout
+// comes without a reason. The org is read from KyIdentity first; KyIdentity sends a token again
+// after a 503.
+//
+// While KyDrive still serves the account it reports served, the account, with nothing answered: its
+// update may be late or lost, so the sign-in the token names ends, as expired. A late token, one
+// that arrives when the app is on again, costs that sign-in too. Pausing the account instead could
+// last for good then, since only a later update lifts a pause.
+//
+// A token that does not name the org its account is in is a logout like one without a reason.
+func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims) (served string, done bool) {
+	ctx, cancel := context.WithTimeout(r.Context(), orgReadLimit)
+	defer cancel()
+	user, own, err := s.ownOrg(ctx, claims)
+	if err != nil {
+		return "", s.logoutWaits(w, err)
+	}
+	if !own {
+		return "", false
+	}
+	stopped := false
 	if s.multi() {
-		ctx, cancel := context.WithTimeout(r.Context(), orgReadLimit)
-		defer cancel()
-		own, err := s.ownOrg(ctx, claims)
-		if err != nil {
-			return s.logoutWaits(w, err)
-		}
-		if !own {
-			return false
-		}
 		known, err := s.store.Drive().OrgStanding(ctx, claims.OrgID)
 		if err == nil || !known && errors.Is(err, drive.ErrDenied) {
 			if err = s.pollOrgs(ctx); err == nil {
@@ -573,35 +595,46 @@ func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.
 			}
 		}
 		if err != nil && !errors.Is(err, drive.ErrOrgNotActive) && !errors.Is(err, drive.ErrDenied) {
-			return s.logoutWaits(w, err)
+			return "", s.logoutWaits(w, err)
+		}
+		stopped = err != nil
+	}
+	if !stopped {
+		// Read last: the account's update may have arrived meanwhile.
+		if user, err = s.store.Users().GetUserByID(ctx, user.ID); err != nil {
+			return "", s.logoutWaits(w, err)
+		}
+		if user.Status == "active" {
+			return user.ID, false
 		}
 	}
 	s.audit(r.Context(), &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", Details: "reason=" + orgNotActive + " kept"})
 	w.WriteHeader(http.StatusOK)
-	return true
+	return "", true
 }
 
-// logoutWaits refuses a stopped org's logout that cannot be judged now: KyIdentity sends it again.
+// logoutWaits refuses a stopped org's logout that cannot be judged, or is not done, now:
+// KyIdentity sends it again.
 func (s *Server) logoutWaits(w http.ResponseWriter, err error) bool {
-	log.Printf("sso: back-channel logout for a stopped org waits for its status: %s", qmark.LogText(err))
+	log.Printf("sso: back-channel logout for a stopped org waits: %s", qmark.LogText(err))
 	w.Header().Set("Retry-After", "30")
 	s.writeError(w, http.StatusServiceUnavailable, "unavailable")
 	return true
 }
 
-// ownOrg reports whether a verified logout names an account here and the org that account is in.
+// ownOrg reports the account a verified logout names, and whether that is in the org it names.
 // KyIdentity always names the account (sub).
-func (s *Server) ownOrg(ctx context.Context, claims *sso.LogoutClaims) (bool, error) {
+func (s *Server) ownOrg(ctx context.Context, claims *sso.LogoutClaims) (*store.User, bool, error) {
 	if claims.Subject == "" {
-		return false, nil
+		return nil, false, nil
 	}
 	user, err := store.DirectorySubject(ctx, s.store.Users(), claims.Subject)
 	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
+		return nil, false, nil
 	}
-	if err != nil {
-		return false, err
+	if err != nil || !s.multi() {
+		return user, err == nil, err
 	}
 	org, err := s.store.Drive().UserOrg(ctx, user.ID)
-	return org == claims.OrgID, err
+	return user, org == claims.OrgID, err
 }
