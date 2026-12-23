@@ -390,6 +390,25 @@ func mayOpen(t *testing.T, sub string, kydrive bool) http.HandlerFunc {
 	}
 }
 
+// countingTransport counts the questions about a person under way: the most at once.
+type countingTransport struct {
+	http.RoundTripper
+	running, most atomic.Int32
+}
+
+func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/api/suite/apps" {
+		n := c.running.Add(1)
+		defer c.running.Add(-1)
+		for {
+			if old := c.most.Load(); n <= old || c.most.CompareAndSwap(old, n) {
+				break
+			}
+		}
+	}
+	return c.RoundTripper.RoundTrip(r)
+}
+
 // The logout of a stopped org can come before the account's own update, without it, or late, and
 // while KyIdentity's org list cannot be read. The person's sign-ins, computers, phones and service
 // tokens are refused from the first notice on, together, and nothing is told that it was revoked.
@@ -632,20 +651,17 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 	// Many notices at once: few questions run together, and none holds its notice up for long.
 	t.Run("many at once", func(t *testing.T) {
 		m, f, c := setup(t)
-		var running, most atomic.Int32
 		f.access = func(_ http.ResponseWriter, r *http.Request) {
-			n := running.Add(1)
-			defer running.Add(-1)
-			for {
-				if old := most.Load(); n <= old || most.CompareAndSwap(old, n) {
-					break
-				}
-			}
 			select {
 			case <-r.Context().Done():
 			case <-time.After(20 * time.Second):
 			}
 		}
+		// Counted where KyDrive asks: the handler above notices late that a question was given up,
+		// when the next one may be there already.
+		asking := &countingTransport{RoundTripper: http.DefaultTransport}
+		http.DefaultTransport = asking
+		t.Cleanup(func() { http.DefaultTransport = asking.RoundTripper })
 		start := time.Now()
 		var wg sync.WaitGroup
 		for i := range 12 {
@@ -657,8 +673,8 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			})
 		}
 		wg.Wait()
-		if took := time.Since(start); took > 8*time.Second || most.Load() != 4 {
-			t.Fatalf("took %s with %d questions at once, want about 3 s and 4", took, most.Load())
+		if took := time.Since(start); took > 8*time.Second || asking.most.Load() != 4 {
+			t.Fatalf("took %s with %d questions at once, want about 3 s and 4", took, asking.most.Load())
 		}
 		ended(t, "not asked in time", c)
 	})
