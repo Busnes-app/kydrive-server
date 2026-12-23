@@ -868,6 +868,11 @@ func TestAuditDetailsAlwaysCarriesTheOutcome(t *testing.T) {
 	if len(got) > 210 {
 		t.Fatalf("AuditDetails length = %d, want bounded: %q", len(got), got)
 	}
+	// The recovery library puts an error into the details as text.
+	got = api.AuditDetails(map[string]any{"outcome": "failure", "error": `store: ERROR: invalid input: "a.person@example.test" (SQLSTATE 22P02)`})
+	if got != `outcome="failure" error="PostgreSQL error (SQLSTATE 22P02)"` {
+		t.Fatalf("AuditDetails kept the database's text: %q", got)
+	}
 }
 
 // cancellingDepositor cancels the request while the upload is in flight, the way a closed

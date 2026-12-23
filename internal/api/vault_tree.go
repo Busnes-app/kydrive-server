@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -37,7 +38,7 @@ func (s *Server) applyVaultOp(w http.ResponseWriter, r *http.Request, user, item
 	}
 	// Metadata committed first; the orphan sweep retries a failed removal.
 	if err := drive.RemoveBlobs(objects.Scope(s.blobRoot(), op.Org), blobs); err != nil {
-		log.Printf("vault purge blob cleanup: %v", err)
+		log.Printf("vault purge blob cleanup: %s", qmark.LogText(err))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

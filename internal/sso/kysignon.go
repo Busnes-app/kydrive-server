@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/oauth2"
 )
@@ -204,7 +205,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 // auditMismatch records that the directory named account user in another org.
 func (k *KySignOnClient) auditMismatch(ctx context.Context, user string) {
 	if err := k.store.Audit().LogAudit(ctx, &store.AuditRecord{UserID: user, Action: "tenancy.org_mismatch", Resource: "user", Details: "entry=webhook"}); err != nil {
-		log.Printf("audit tenancy.org_mismatch not recorded: %v", err)
+		log.Printf("audit tenancy.org_mismatch not recorded: %s", qmark.LogText(err))
 	}
 }
 

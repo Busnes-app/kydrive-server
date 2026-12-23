@@ -269,7 +269,7 @@ func (s *Server) onShared(what string, call func(context.Context) error) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), sharedTimeout)
 	defer cancel()
 	if err := call(ctx); err != nil {
-		log.Printf("shared state %s: %v", what, err)
+		log.Printf("shared state %s: %s", what, qmark.LogText(err))
 		return false
 	}
 	return true
@@ -1067,7 +1067,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		log.Printf("response not written: %v", err)
+		log.Printf("response not written: %s", qmark.LogText(err))
 	}
 }
 

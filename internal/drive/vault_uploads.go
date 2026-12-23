@@ -13,6 +13,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
@@ -204,7 +205,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	case err == nil:
 		done = true
 		if err := objects.ScopeTree(staging, r.Org).RemoveAll(ctx, id); err != nil {
-			log.Printf("vault upload %s: committed, cleanup failed: %v", id, err)
+			log.Printf("vault upload %s: committed, cleanup failed: %s", id, qmark.LogText(err))
 		}
 		return nil
 	case ctx.Err() != nil:

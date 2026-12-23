@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -42,7 +43,7 @@ func (s *Server) driveTrashRetention(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.trash_retention", Resource: "drive", Details: fmt.Sprintf("trash_days=%d", *in.TrashDays)}); err != nil {
-			log.Printf("trash retention audit not recorded: %v", err)
+			log.Printf("trash retention audit not recorded: %s", qmark.LogText(err))
 		}
 	}
 	days, err := s.trashDays(r.Context())
@@ -66,42 +67,42 @@ func (s *Server) RunRetention(ctx context.Context) {
 	for {
 		days, err := s.trashDays(ctx)
 		if err != nil {
-			log.Printf("retention: trash purge off, unreadable %s: %v", trashDaysSetting, err)
+			log.Printf("retention: trash purge off, unreadable %s: %s", trashDaysSetting, qmark.LogText(err))
 			days = 0
 		}
 		blobs, err := s.store.Drive().ApplyRetention(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("retention: %v", err)
+			log.Printf("retention: %s", qmark.LogText(err))
 		}
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
-			log.Printf("retention blob cleanup: %v", err)
+			log.Printf("retention blob cleanup: %s", qmark.LogText(err))
 		}
 		blobs, err = s.store.Drive().ApplyVaultRetention(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("vault retention: %v", err)
+			log.Printf("vault retention: %s", qmark.LogText(err))
 		}
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
-			log.Printf("vault retention blob cleanup: %v", err)
+			log.Printf("vault retention blob cleanup: %s", qmark.LogText(err))
 		}
 		// Deleted workspaces wait the drive-wide trash age too; 0 keeps them until restored.
 		blobs, err = s.store.Drive().PurgeDeletedWorkspaces(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("workspace purge: %v", err)
+			log.Printf("workspace purge: %s", qmark.LogText(err))
 		}
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
-			log.Printf("workspace purge blob cleanup: %v", err)
+			log.Printf("workspace purge blob cleanup: %s", qmark.LogText(err))
 		}
 		blobs, err = s.store.Drive().SweepPublicLinks(ctx, s.stagingRoot())
 		if err != nil && ctx.Err() == nil {
-			log.Printf("public link sweep: %v", err)
+			log.Printf("public link sweep: %s", qmark.LogText(err))
 		}
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
-			log.Printf("public link blob cleanup: %v", err)
+			log.Printf("public link blob cleanup: %s", qmark.LogText(err))
 		}
 		swept := time.Now()
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil {
 			if ctx.Err() == nil {
-				log.Printf("orphan sweep: %v", err)
+				log.Printf("orphan sweep: %s", qmark.LogText(err))
 			}
 		} else {
 			if n > 0 {
@@ -109,31 +110,31 @@ func (s *Server) RunRetention(ctx context.Context) {
 			}
 			// Member erasures wait for this: it hides what an in-flight upload left (drive.WriteFence).
 			if err := s.store.Drive().RecordOrphanSweep(ctx, swept, time.Hour); err != nil && ctx.Err() == nil {
-				log.Printf("orphan sweep record: %v", err)
+				log.Printf("orphan sweep record: %s", qmark.LogText(err))
 			}
 		}
 		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); err != nil && ctx.Err() == nil {
-			log.Printf("viewing copy sweep: %v", err)
+			log.Printf("viewing copy sweep: %s", qmark.LogText(err))
 		} else if n > 0 {
 			log.Printf("viewing copy sweep: removed %d files", n)
 		}
 		if n, err := s.store.Drive().ExpireUploads(ctx, s.stagingRoot()); err != nil && ctx.Err() == nil {
-			log.Printf("upload expiry: %v", err)
+			log.Printf("upload expiry: %s", qmark.LogText(err))
 		} else if n > 0 {
 			log.Printf("upload expiry: removed %d sessions", n)
 		}
 		if err := s.store.Drive().ExpireTickets(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("kypost ticket expiry: %v", err)
+			log.Printf("kypost ticket expiry: %s", qmark.LogText(err))
 		}
 		if err := s.store.Drive().PruneChanges(ctx, time.Now().Add(-changeRetention)); err != nil && ctx.Err() == nil {
-			log.Printf("change log prune: %v", err)
+			log.Printf("change log prune: %s", qmark.LogText(err))
 		}
 		if err := s.store.Drive().PruneDevices(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			log.Printf("device prune: %v", err)
+			log.Printf("device prune: %s", qmark.LogText(err))
 		}
 		if err := s.store.Drive().PruneVaultIntents(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			log.Printf("vault intent prune: %v", err)
+			log.Printf("vault intent prune: %s", qmark.LogText(err))
 		}
 		select {
 		case <-ctx.Done():
@@ -159,13 +160,13 @@ func (s *Server) RunBlobSealing(ctx context.Context) {
 	for {
 		n, err := s.store.Drive().SealLegacyBlobs(ctx, local.Root(), s.config.Security.EncryptionKey)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("blob sealing: %v", err)
+			log.Printf("blob sealing: %s", qmark.LogText(err))
 		}
 		if n > 0 {
 			log.Printf("blob sealing: sealed %d legacy blobs", n)
 		}
 		if _, err = s.store.Drive().UpgradeBlobs(ctx, local.Root(), s.config.Security.EncryptionKey, blobUpgradeRate); err != nil && ctx.Err() == nil {
-			log.Printf("blob format: %v", err)
+			log.Printf("blob format: %s", qmark.LogText(err))
 		}
 		select {
 		case <-ctx.Done():

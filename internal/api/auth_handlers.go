@@ -14,6 +14,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -137,7 +138,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
 			UserID: user.ID, Action: "auth.break_glass_login", Resource: "session",
 		}); err != nil {
-			log.Printf("break-glass sign-in refused: audit not recorded: %v", err)
+			log.Printf("break-glass sign-in refused: audit not recorded: %s", qmark.LogText(err))
 			s.refundGuess(r, req.Username)
 			s.writeError(w, http.StatusInternalServerError, "Authentication error")
 			return
