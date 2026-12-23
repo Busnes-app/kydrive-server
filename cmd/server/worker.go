@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -56,7 +57,7 @@ func startJobs(ctx context.Context, st store.Store, jobs ...func(context.Context
 				return
 			}
 			if err != nil {
-				log.Printf("[WORKER] scheduled-worker lock: %v", err)
+				log.Printf("[WORKER] scheduled-worker lock: %s", qmark.LogText(err))
 			} else if won {
 				log.Print("[WORKER] lost the scheduled-worker lock; jobs stopped")
 			}

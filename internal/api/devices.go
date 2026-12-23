@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -311,7 +312,7 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.device_policy", Resource: "drive", Details: fmt.Sprintf("wipe_default=%v wipe_locked=%v", *in.WipeDefault, *in.WipeLocked)}); err != nil {
-		log.Printf("device policy audit not recorded: %v", err)
+		log.Printf("device policy audit not recorded: %s", qmark.LogText(err))
 	}
 	s.writeJSON(w, 200, map[string]bool{"wipe_default": *in.WipeDefault, "wipe_locked": *in.WipeLocked})
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -90,7 +91,7 @@ func (s *Server) recordKeyringBinding(r *http.Request, sess *store.Session, user
 		err = s.store.Sessions().SetKeyringBinding(r.Context(), sess.TokenHash, string(raw), delivered, s.now().Add(keyringhandoff.BindingTTL))
 	}
 	if err != nil {
-		log.Printf("sso: keyring binding not recorded: %v", err)
+		log.Printf("sso: keyring binding not recorded: %s", qmark.LogText(err))
 	}
 }
 

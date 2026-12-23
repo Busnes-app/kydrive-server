@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The log names a PostgreSQL error by its code alone, everywhere.** A line reads
+  `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
+  left out. This also holds for the bulk check and prune results on the Backup page. Other errors
+  read as before. A command or a start that fails still prints the whole error.
 - **A KyIdentity outage is bridged for 24 hours, was one.** On a multi-tenant install,
   signed-in people, linked devices and service tokens keep working for 24 hours after
   KyIdentity's organizations were last read, then get 503 until a read succeeds; nobody is

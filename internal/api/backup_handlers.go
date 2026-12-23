@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/appversion"
 	"github.com/Busnes-app/kydrive-server/internal/backup"
 	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -99,7 +100,7 @@ func (s *Server) auditBackup(ctx context.Context, userID string, r *http.Request
 		Details:   details,
 		IPAddress: ip,
 	}); err != nil {
-		log.Printf("[BACKUP] audit %s for %s not recorded: %v", action, resource, err)
+		log.Printf("[BACKUP] audit %s for %s not recorded: %s", action, resource, qmark.LogText(err))
 	}
 }
 
@@ -120,7 +121,7 @@ func (s *Server) handleBackupDrill(w http.ResponseWriter, r *http.Request) {
 	}
 	// Collecting and restoring a large repository can outlast KY_WRITE_TIMEOUT.
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(backupWriteBudget(s.config.Backup, true))); err != nil {
-		log.Printf("[BACKUP] drill response keeps the default write timeout: %v", err)
+		log.Printf("[BACKUP] drill response keeps the default write timeout: %s", qmark.LogText(err))
 	}
 	ctx := r.Context()
 	payload, err := backup.Collect(ctx, s.config, appversion.String(), backup.PurposeDrill)
@@ -155,7 +156,7 @@ func (s *Server) handleExportCapsule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(backupWriteBudget(s.config.Backup, false))); err != nil {
-		log.Printf("[BACKUP] export response keeps the default write timeout: %v", err)
+		log.Printf("[BACKUP] export response keeps the default write timeout: %s", qmark.LogText(err))
 	}
 	ctx := r.Context()
 	actor := s.actorID(r)
@@ -186,7 +187,7 @@ func (s *Server) handleExportCapsule(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Logged because writeError only reaches the browser: without this an export that has
 		// outgrown the capsule limits is a bare 500 with nothing anywhere naming the cause.
-		log.Printf("[BACKUP] export capsule: seal failed: %s", recoveryclient.AuditSafe(err.Error()))
+		log.Printf("[BACKUP] export capsule: seal failed: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 		if errors.Is(err, capsule.ErrCapsuleTooLarge) {
 			s.writeError(w, http.StatusRequestEntityTooLarge, recoveryclient.TooLargeMessage)
 			return
@@ -201,7 +202,7 @@ func (s *Server) handleExportCapsule(w http.ResponseWriter, r *http.Request) {
 	s.auditBackup(ctx, actor, r, "admin.backup_export", m.CapsuleID, AuditDetails(map[string]any{"size_bytes": len(raw)}), false)
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(raw); err != nil {
-		log.Printf("[BACKUP] capsule %s download incomplete: %v", m.CapsuleID, err)
+		log.Printf("[BACKUP] capsule %s download incomplete: %s", m.CapsuleID, qmark.LogText(err))
 	}
 }
 
@@ -301,7 +302,7 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(backupWriteBudget(s.config.Backup, false))); err != nil {
-		log.Printf("[BACKUP] deposit response keeps the default write timeout: %v", err)
+		log.Printf("[BACKUP] deposit response keeps the default write timeout: %s", qmark.LogText(err))
 	}
 	// The acting admin is resolved while the request is still live; the audit row is written
 	// on the same detached context as the run, so a dropped connection cannot decide whether
@@ -330,7 +331,7 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, recoveryclient.ErrReceiptUnrecorded) {
 		// The store has the capsule; only this side's record is missing. This is the one path
 		// where the two sides disagree about what exists, so the cause goes on record here too.
-		log.Printf("[BACKUP] run %s: receipt not recorded: %s", res.Manifest.CapsuleID, recoveryclient.AuditSafe(err.Error()))
+		log.Printf("[BACKUP] run %s: receipt not recorded: %s", res.Manifest.CapsuleID, recoveryclient.AuditSafe(qmark.LogText(err)))
 		s.writeJSON(w, http.StatusOK, struct {
 			recoveryclient.Result
 			ReceiptUnrecorded bool `json:"receipt_unrecorded"`
@@ -361,7 +362,7 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusRequestEntityTooLarge, recoveryclient.TooLargeMessage)
 		case errors.Is(err, recoveryclient.ErrRemote):
 			// The cause is audited; the browser gets only that the store did not take it.
-			log.Printf("[BACKUP] run failed: %s", recoveryclient.AuditSafe(err.Error()))
+			log.Printf("[BACKUP] run failed: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 			msg := "KyRecovery did not accept the deposit"
 			if res.LocalPath != "" {
 				msg += "; the local copy was written"
@@ -373,7 +374,7 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request) {
 		default:
 			// Anything raised before a byte left: a stored URL the client refuses, a store
 			// read, a collector error. The cause is audited; the message does not guess.
-			log.Printf("[BACKUP] run failed (local): %s", recoveryclient.AuditSafe(err.Error()))
+			log.Printf("[BACKUP] run failed (local): %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 			s.writeError(w, http.StatusInternalServerError, "Backup failed before reaching KyRecovery")
 		}
 		return
@@ -394,7 +395,7 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 	settings := backup.Settings(ctx, s.store.Settings())
 	target, err := s.store.Settings().GetSetting(ctx, "kyrecovery_url")
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		log.Printf("[BACKUP] unpair: recovery URL unreadable: %v", err)
+		log.Printf("[BACKUP] unpair: recovery URL unreadable: %s", qmark.LogText(err))
 	}
 	target = recoveryclient.AuditSafe(target)
 	if err := recoveryclient.ClearPairing(settings); err != nil {
@@ -549,7 +550,7 @@ func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	// Each field is best effort: an unreadable one is logged and left out.
 	unreadable := func(what string, err error) {
-		log.Printf("[BACKUP] status: %s unreadable: %s", what, recoveryclient.AuditSafe(err.Error()))
+		log.Printf("[BACKUP] status: %s unreadable: %s", what, recoveryclient.AuditSafe(qmark.LogText(err)))
 	}
 	if u, err := s.store.Settings().GetSetting(ctx, "kyrecovery_url"); err == nil {
 		out["recovery_url"] = u

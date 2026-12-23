@@ -11,6 +11,8 @@ import (
 	"log"
 	"os"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // UpgradeBlobs rewrites every KYB1 blob listed in drive_blob_kyb1 as KYB2 under the same ID,
@@ -24,7 +26,7 @@ func (s *Store) UpgradeBlobs(ctx context.Context, root string, key []byte, rate 
 		left, err := s.kyb1Left(context.WithoutCancel(ctx))
 		switch {
 		case err != nil:
-			log.Printf("blob format: %v", err)
+			log.Printf("blob format: %s", qmark.LogText(err))
 		case done > 0 && left == 0:
 			log.Printf("blob format: rewrote %d KYB1 blobs as KYB2; none remain", done)
 		case done > 0 || failed > 0:
@@ -48,7 +50,7 @@ func (s *Store) UpgradeBlobs(ctx context.Context, root string, key []byte, rate 
 			}
 			if err != nil {
 				failed++
-				log.Printf("blob format: %s: %v", id, err)
+				log.Printf("blob format: %s: %s", id, qmark.LogText(err))
 			}
 			if time.Since(last) > 5*time.Minute {
 				last = time.Now()
