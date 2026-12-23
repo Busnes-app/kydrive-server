@@ -764,6 +764,7 @@ export class VaultSession {
       records.push(...page.records as VaultRecord[]);
       receipts.push(...page.receipts as Receipt[]);
       head = page.head as Head;
+      this.pending.membership = page.restored === true;
     } while (records.length < head.sequence);
     const held = await this.held.get(this.user, vault).catch(() => null) as History<VaultRecord, Key> | null | undefined;
     const lost = held && held.records.length > records.length ? held : null;
@@ -908,6 +909,8 @@ export class VaultSession {
     if (this.role() !== 'manager') return [];
     const v = await this.api('GET', `/api/vaults/${vault}/workspace-members`);
     if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && typeof m.user_id === 'string' && typeof m.role === 'string')) throw invalid();
+    // A restored server takes no change of the members before it knows that it has the newest list.
+    if (this.pending.membership) await this.replayUnchanged(await this.fresh());
     const entitled = v.members as Entitled[], waiting: Entitled[] = [];
     const change = async (input: Record<string, unknown>) => { await this.commit(vault, this.b.call('changeMembership', input)); await this.open(vault); };
     for (const m of entitled) {

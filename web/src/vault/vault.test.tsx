@@ -1735,6 +1735,22 @@ describe('vault client', () => {
     expect(last.state.members.map(m => m.user)).toEqual(['u1']);
   });
 
+  it('finishes a restore although the people of the workspace changed since the backup', async () => {
+    const { s, vault } = await readyVault();
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
+    await s.reconcile();
+    await s.loadTree();
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }]; // Bea left meanwhile
+    fake.restored.add(vault); fake.feedFenced.add(vault);
+    await s.open(vault);
+    await s.reconcile();
+    expect(fake.records.get(vault)!.at(-1)!.change).toBe('remove');
+    expect(fake.replays).toEqual([expect.objectContaining({ records: [], keys: [] })]); // before the change, once
+    await s.loadTree();
+    expect(fake.restored.has(vault) || fake.feedFenced.has(vault)).toBe(false);
+  });
+
   it('shows each other member\'s safety number, verified only for the exact key the user compared', async () => {
     const { s, vault } = await readyVault();
     fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });

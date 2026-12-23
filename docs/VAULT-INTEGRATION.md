@@ -235,7 +235,9 @@ checks the pins independently and creates and opens each age wrap locally.
 The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time).
 A restored vault can still be read, but it refuses every write until a member replays it:
 records, versions, uploads, deletions, editor binding and relay checks all answer 409
-`Vault restored from a backup; replay its log`.
+`Vault restored from a backup; replay its log`. `GET /api/vaults/{id}/records` then says
+`"restored": true`, so that a manager's page replays first and only then brings the members up to
+date with the workspace.
 
 - `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
   the server's head (at most 256 per call, with a 1 MiB signed JSON limit), the signing
