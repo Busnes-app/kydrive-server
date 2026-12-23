@@ -635,12 +635,11 @@ func (s *Store) OrgHolds(ctx context.Context) ([]string, error) {
 	return column(ctx, s.db, `SELECT value FROM server_settings WHERE key LIKE '`+orgUnread+`%'`)
 }
 
-// ReleaseOrgs ends the holds (OrgHolds, ErasureHolds) a successful poll read before it asked for
-// the orgs. One made again meanwhile stays.
+// ReleaseOrgs ends the holds a successful poll began with. One made again meanwhile stays.
 func (s *Store) ReleaseOrgs(ctx context.Context, holds []string) error {
 	for _, hold := range holds {
 		if err := s.transaction(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE (key LIKE '`+orgUnread+`%' OR key LIKE '`+erasedUnread+`%') AND value=?`, hold)
+			_, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key LIKE '`+orgUnread+`%' AND value=?`, hold)
 			return err
 		}); err != nil {
 			return err

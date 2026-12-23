@@ -223,7 +223,8 @@ func (o *orgs) device(t *testing.T, user, name, platform string, revoked, wipe i
 }
 
 // A member's own deletion of their account, and that of a whole org, unlink the computers and
-// leave their files (erasureWipes; an org's phones: TestDeletedOrgErasesPhones). Whoever was to wipe before that still is.
+// leave their files. Whoever was to wipe before that still is. The phones: TestErasedAccountPhones,
+// TestDeletedOrgErasesPhones.
 func TestErasedAccountKeepsFiles(t *testing.T) {
 	t.Parallel()
 	device := func(o *orgs, user, name string, revoked, wipe int64) string {
@@ -269,6 +270,47 @@ func TestErasedAccountKeepsFiles(t *testing.T) {
 	})
 }
 
+// A member's own deletion of their account erases their phones, and only theirs, whatever was said
+// about them before and whatever the wipe policy.
+func TestErasedAccountPhones(t *testing.T) {
+	t.Parallel()
+	o, _, _, _, _ := eraseFixture(t)
+	o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'false',CURRENT_TIMESTAMP),(?,'true',CURRENT_TIMESTAMP)`, drive.DeviceWipeDefaultSetting, drive.DeviceWipeLockedSetting)
+	now := time.Now()
+	ago := func(days int) int64 { return now.AddDate(0, 0, -days).Unix() }
+	phones := map[string]string{
+		"in use":                o.device(t, "a1", "live", "android", 0, 0),
+		"unlinked before":       o.device(t, "a1", "kept", "ios", ago(29), 0),
+		"wipe not confirmed":    o.device(t, "a1", "queued", "android", ago(29), 2),
+		"disabled long before":  o.device(t, "a1", "disabled", "android", ago(300), 3),
+		"told to wipe long ago": o.device(t, "a1", "wiped", "ios", ago(300), 1),
+	}
+	computer, before, other := o.device(t, "a1", "computer", "windows", 0, 0), o.device(t, "a1", "before", "ios", ago(31), 0), o.device(t, "a2", "other", "android", 0, 0)
+	if err := drive.EraseAccess(o.ctx, o.d, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	e := &ended{t: t, d: o.d}
+	check := func(when string) {
+		t.Helper()
+		for what, token := range phones {
+			e.told(when+", "+what, token, true)
+		}
+		e.told(when+", a computer", computer, false)
+		if _, err := o.d.DeviceUser(o.ctx, other, anyKey); err != nil {
+			t.Fatalf("a colleague's phone: %v", err)
+		}
+	}
+	check("erased")
+	e.unknown("a link that ended long before", before)
+	if _, err := o.d.EraseMembers(o.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_devices WHERE user_id='a1'`); n != 0 {
+		t.Fatalf("%d device rows left", n)
+	}
+	check("erased for good")
+}
+
 // Every phone of a deleted org is told to erase its files, whatever was said about it before and
 // whatever the wipe policy, for a year from the purge.
 func TestDeletedOrgErasesPhones(t *testing.T) {
@@ -279,11 +321,10 @@ func TestDeletedOrgErasesPhones(t *testing.T) {
 	}
 	long := start.AddDate(0, 0, -29).Unix()
 	phones := map[string]string{
-		"in use":              o.device(t, "b1", "live", "android", 0, 0),
-		"unlinked long ago":   o.device(t, "b1", "kept", "ios", long, 0),
-		"wipe not confirmed":  o.device(t, "b1", "queued", "android", long, 2),
-		"of a disabled one":   o.device(t, "b2", "disabled", "ios", long, 3),
-		"of an erased member": o.device(t, "b2", "erased", "android", long, 4),
+		"in use":             o.device(t, "b1", "live", "android", 0, 0),
+		"unlinked long ago":  o.device(t, "b1", "kept", "ios", long, 0),
+		"wipe not confirmed": o.device(t, "b1", "queued", "android", long, 2),
+		"of a disabled one":  o.device(t, "b2", "disabled", "ios", long, 3),
 	}
 	computer, other := o.device(t, "b1", "computer", "darwin", 0, 0), o.device(t, "a1", "other", "android", 0, 0)
 	check := func(when string) {

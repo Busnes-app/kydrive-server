@@ -514,8 +514,7 @@ e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&l
 }
 
 // EraseMembers carries out every recorded Delete everything (drive_erasures) whose account is
-// still here and whose org is active and enabled (D11) and was read since the erasure
-// (erasedUnread: it may be gone with its members), one member per transaction. Each
+// still here and whose org is active and enabled (D11), one member per transaction. Each
 // topmost shared item of the member's My files moves, with its subtree and its person and group
 // shares, into a "Handover from" folder in the My files of its
 // successor: the other active member its share records name with the strongest role, then
@@ -530,7 +529,7 @@ func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 		return nil, err // a bulk restore holds the fence: erase after it (restorefence.go)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
-JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND NOT `+orgErasedUnread("o.id")+` AND `+orgsRead(OrgsPurgeAge)+` ORDER BY e.revision`)
+JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+` ORDER BY e.revision`)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +572,7 @@ func (s *Store) erase(ctx context.Context, tx *sql.Tx, subject, user string) (bl
 	var org, owner string
 	err = tx.QueryRowContext(ctx, `SELECT u.org_id,`+ownerLabel+` FROM users u LEFT JOIN drive_personal_workspaces p ON p.owner=u.id
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
-AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND NOT `+orgErasedUnread("o.id")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org, &owner)
+AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // erased or the org stopped meanwhile
 	}

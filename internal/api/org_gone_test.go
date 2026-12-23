@@ -107,13 +107,13 @@ func TestPhonesOfADeletedOrganization(t *testing.T) { // not parallel: newFakeKy
 			g.told(status, g.phone, "stopped")
 		}
 		g.erased()
-		g.told("a member's erasure arrived first", g.phone, "later")
+		g.told("a member's erasure arrived first", g.phone, "wipe")
 		g.f.orgFeed = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }
 		if err := api.PollOrgsForTest(g.m.srv, t.Context()); err == nil {
 			t.Fatal("the poll read nothing and succeeded")
 		}
 		g.purge()
-		g.told("the org list can't be read", g.phone, "later")
+		g.told("the org list can't be read", g.phone, "wipe")
 		g.f.orgFeed = nil
 		g.poll("deleted")
 		check := func(when string) {
@@ -141,14 +141,15 @@ func TestPhonesOfADeletedOrganization(t *testing.T) { // not parallel: newFakeKy
 		g.m.exec(t, `ALTER TABLE drive_ended_devices RENAME TO unreadable`)
 		g.told("the records can't be read", g.phone, "later")
 	})
-	// No notice about the member came before the list did, and the org was active until then.
+	// Nothing was said about the member; the org list alone tells.
 	for _, before := range []string{"active", "suspended"} {
 		t.Run("from "+before+" straight to deleted", func(t *testing.T) {
 			g := newGoneOrg(t)
 			g.poll(before)
-			g.f.erased = fmt.Sprintf(`{"subjects":[{"sub":"fay","org_id":%q,"revision":5}]}`, erasedOrg)
 			g.poll("deleted")
 			g.told("deleted", g.phone, "wipe")
+			g.poll("active") // KyIdentity restored from a backup
+			g.told("deleted, then listed as active", g.phone, "wipe")
 			g.purge()
 			g.told("purged", g.phone, "wipe")
 			g.told("purged", g.computer, "keep")
@@ -165,44 +166,36 @@ func TestPhonesOfADeletedOrganization(t *testing.T) { // not parallel: newFakeKy
 	})
 }
 
-// A member who deletes only their own account keeps their files, but the phone hears it once the
-// org list, asked for after the erasure, has shown that the org is still there.
+// A member who deletes their own account: their phones erase at once and for good, whether or not the
+// org goes on and whatever the server's removal policy. Their computers are only unlinked.
 func TestPhoneOfAnErasedMember(t *testing.T) { // not parallel: newFakeKySignOn
-	t.Run("the org is still there", func(t *testing.T) {
+	check := func(g *goneOrg, when string) {
+		g.t.Helper()
+		g.told(when, g.phone, "wipe")
+		g.told(when, g.computer, "keep")
+	}
+	t.Run("its own notice", func(t *testing.T) {
 		g := newGoneOrg(t)
+		for k, v := range map[string]string{drive.DeviceWipeDefaultSetting: "false", drive.DeviceWipeLockedSetting: "true"} {
+			g.m.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v)
+		}
 		g.erased()
-		g.purge()
-		g.told("erased", g.phone, "later")
-		g.told("erased", g.computer, "keep")
+		check(g, "erased")
+		g.m.exec(t, `UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil)
+		check(g, "erased, then an outage")
 		g.poll("active")
-		g.told("the org is active", g.phone, "keep")
+		check(g, "the org is active")
 		g.purge()
 		if n := g.m.count(t, `SELECT COUNT(*) FROM users WHERE sso_subject='fay'`); n != 0 {
 			t.Fatal("the account was not erased")
 		}
-		g.told("erased for good", g.phone, "keep")
+		check(g, "erased for good")
 	})
-	t.Run("listed by the poll itself", func(t *testing.T) {
+	t.Run("listed", func(t *testing.T) {
 		g := newGoneOrg(t)
 		g.f.erased = fmt.Sprintf(`{"subjects":[{"sub":"fay","org_id":%q,"revision":5}]}`, erasedOrg)
 		g.poll("active")
-		g.told("one poll", g.phone, "keep")
-	})
-	t.Run("while the orgs are being read", func(t *testing.T) {
-		g := newGoneOrg(t)
-		list := orgList(erasedOrg, "active", 11, `{}`)
-		g.f.orgFeed = func(w http.ResponseWriter, _ *http.Request) {
-			g.erased() // the answer is from before it
-			w.Write([]byte(list))
-		}
-		if err := api.PollOrgsForTest(g.m.srv, t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		g.purge()
-		g.told("an older answer", g.phone, "later")
-		g.f.orgFeed, g.rev = nil, 11
-		g.poll("deleted")
-		g.told("the next one", g.phone, "wipe")
+		check(g, "one poll")
 	})
 }
 

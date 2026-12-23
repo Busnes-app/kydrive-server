@@ -530,11 +530,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended, gone, unread bool
+	var active, fenced, ended, gone bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+phoneOf("d")+` AND `+orgGone("d")+`,d.wipe=4 AND `+orgErasedUnread("d.org_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &gone, &unread)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+phoneOf("d")+` AND `+orgGone("d")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &gone)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
@@ -561,8 +561,8 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: true}
 	}
 	if revokedAt != 0 {
-		if unread || wipe == wipeEnded && bar == HeldByCell {
-			return DevicePrincipal{}, ErrHeld // whether the org is gone, or the access back, cannot be told now
+		if wipe == wipeEnded && bar == HeldByCell {
+			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
 		}
 		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
 			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || wipe == wipeEnded && ended, WipePending: wipe == wipeQueued}
@@ -635,15 +635,13 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 
 // The drive_devices.wipe states: a revoked device is told to wipe only in wipeNow. wipeQueued is
 // a wipe the user asked for and has not yet confirmed with a step-up. wipeEnded is a wipe while
-// the owner's own access is ended (EndUserAccess), decided each time the device asks. wipeErased is
-// a phone whose owner's account was erased (EraseUserAccess): it wipes if the org is gone too, and
-// hears nothing until that is known. Whatever the state, a phone wipes once its org is gone.
+// the owner's own access is ended (EndUserAccess), decided each time the device asks.
+// Whatever the state, a phone wipes once its org is gone (orgGone).
 const (
 	wipeNone   = 0
 	wipeNow    = 1
 	wipeQueued = 2
 	wipeEnded  = 3
-	wipeErased = 4
 )
 
 // revokedKeep is how long a revoked device is told so.

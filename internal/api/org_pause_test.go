@@ -308,13 +308,45 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.deleted", false, 3, `"org_not_active"`) // never has one; it would change nothing
 		revoked(t, "deleted", c, true)
 	})
-	t.Run("erased", func(t *testing.T) { // the member's own doing; an org's is TestPhonesOfADeletedOrganization
+	t.Run("erased", func(t *testing.T) { // more in TestPhoneOfAnErasedMember
 		m, c, send := setup(t)
 		send("user.erased", false, 2, "")
 		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		revoked(t, "erased", c, false)
+		revoked(t, "erased", c, true)
+	})
+	// Offline through both, the phone hears only that it must be linked again. The person reaches their
+	// files (encrypted ones: TestEditorIsBackAfterBeingDisabled) and links it.
+	t.Run("disabled, then enabled again", func(t *testing.T) {
+		m, f := multiSSO(t)
+		m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+		c, d := newCredentials(t, m), m.st.Drive()
+		mine, err := d.EnsurePersonalWorkspace(t.Context(), "a1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, active := range []bool{false, true} {
+			if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", active, 2+i, "org-a")); w.Code != http.StatusOK {
+				t.Fatalf("active %v: %d %s", active, w.Code, w.Body)
+			}
+		}
+		revoked(t, "enabled again", c, false)
+		f.org = "org-a"
+		cookie := sessionCookie(ssoLogin(t, m.srv, f, "sub-a1", "sid-2"))
+		if cookie == nil {
+			t.Fatal("no sign-in")
+		}
+		for _, path := range []string{"/api/drive/workspaces/" + mine + "/files", "/api/drive/files/" + m.ids["org-a"]["file"]} {
+			if got := send(t, m.srv, "GET", path, "", cookie, ""); got.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", path, got.Code, got.Body)
+			}
+		}
+		stepUpSession(t, m.st, cookie, "")
+		phone := linkSigned(t, m.srv, cookie, api.DeviceOriginForTest(m.srv))
+		if got := serve(m.srv, phone.request("GET", "/api/drive/device", nil)); got.Code != http.StatusOK {
+			t.Fatalf("linked again: %d %s", got.Code, got.Body)
+		}
 	})
 	t.Run("whether the access is back cannot be read", func(t *testing.T) {
 		m, c, send := setup(t)

@@ -137,10 +137,6 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	if err := s.applyErased(ctx, &client, replaying, started); err != nil {
 		return err
 	}
-	erased, err := d.ErasureHolds(ctx) // before the orgs are asked for
-	if err != nil {
-		return err
-	}
 	var staffNotActive bool
 	for {
 		since, err := d.OrgsSince(ctx)
@@ -170,7 +166,7 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 			replayProgress(started, "orgs", next)
 		}
 	}
-	if err := d.ReleaseOrgs(ctx, append(holds, erased...)); err != nil {
+	if err := d.ReleaseOrgs(ctx, holds); err != nil {
 		return err
 	}
 	s.orgsOK = time.Now()
