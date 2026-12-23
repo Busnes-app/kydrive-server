@@ -1,18 +1,22 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -548,6 +552,12 @@ func TestSeenHeadsRefreshRefusalIsUnknown(t *testing.T) {
 	}{
 		"rate limited":    {http.StatusTooManyRequests, `{"error":"slow_down"}`},
 		"invalid_request": {http.StatusBadRequest, `{"error":"invalid_request"}`},
+		// Not KyIdentity's refusal of the client: only a 401 with the code invalid_client is.
+		"401 without a code":  {http.StatusUnauthorized, `<html>Unauthorized</html>`},
+		"invalid_client, 400": {http.StatusBadRequest, `{"error":"invalid_client"}`},
+		"a proxy's 429":       {http.StatusTooManyRequests, `Too Many Requests`},
+		"request_timeout":     {http.StatusServiceUnavailable, `{"error":"request_timeout"}`},
+		"a proxy's 503":       {http.StatusServiceUnavailable, `Service Unavailable`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newSeenRelay(t, staleLogin)
@@ -567,6 +577,285 @@ func TestSeenHeadsRefreshRefusalIsUnknown(t *testing.T) {
 				t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
 			}
 		})
+	}
+}
+
+// TestSeenHeadsRefreshClientRefused: KyIdentity refuses KyDrive's own client (a wrong secret)
+// before it looks at the refresh token. The sign-in keeps its pair, the requests get 503, and
+// KyIdentity is not asked again for a while: a 429 without KyIdentity's code, as a proxy's limit
+// would answer, says nothing about the token. Once the secret is right the same sign-in refreshes.
+func TestSeenHeadsRefreshClientRefused(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	var refused atomic.Int32
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		if refused.Add(1) > 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"invalid_client","error_description":"refresh-1"}`)
+	}
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	for i := range 3 {
+		w := serve(x.srv, x.tokenRequest())
+		if w.Code != http.StatusServiceUnavailable || !retryWithin(w, 30) || strings.Contains(w.Body.String(), "sign_in_again") {
+			t.Fatalf("request %d with a refused client: %d %s", i, w.Code, w.Body)
+		}
+	}
+	if n := refused.Load(); n != 1 {
+		t.Fatalf("KyIdentity was asked %d times, want 1", n)
+	}
+	if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
+		t.Fatalf("row after a refused client: %+v, before %+v", got, before)
+	}
+	log.SetOutput(prev)
+	if out := logs.String(); strings.Count(out, "invalid_client") != 1 || strings.Contains(out, "refresh-1") || strings.Contains(out, "access-1") || strings.Contains(out, x.cfg.SSO.KySignOnSecret) {
+		t.Fatalf("log: %s", out)
+	}
+
+	x.f.refresh = p.serve // the secret is right again
+	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
+	if got := x.tokens([]*api.Server{x.replica()}, 1); got[0] != want { // a restart, or another replica
+		t.Fatalf("with the right secret: %s", got[0])
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+	}
+}
+
+// TestSeenHeadsRefreshClientRefusedEnds: the pause after a refused client ends without a restart.
+func TestSeenHeadsRefreshClientRefusedEnds(t *testing.T) {
+	api.SetSeenRefreshPauseForTest(t, 50*time.Millisecond)
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
+	}
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("with a refused client: %d %s", w.Code, w.Body)
+	}
+	x.f.refresh = p.serve
+	time.Sleep(60 * time.Millisecond)
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tokenHash("access-2")) {
+		t.Fatalf("after the pause: %d %s", w.Code, w.Body)
+	}
+}
+
+// TestSeenHeadsRefreshRateLimited: KyIdentity's own 429 comes before it looks at the refresh token.
+// The sign-in keeps its pair, the requests get 503, nothing is refreshed until the pause ends, and
+// then the same sign-in refreshes.
+func TestSeenHeadsRefreshRateLimited(t *testing.T) {
+	api.SetSeenRefreshPauseForTest(t, time.Hour)
+	x := newSeenRelay(t, staleLogin)
+	p := newRotatingRefresh("refresh-1")
+	var limited atomic.Int32
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		limited.Add(1)
+		http.Error(w, `{"error":"rate_limit_exceeded","error_description":"Too many requests"}`, http.StatusTooManyRequests)
+	}
+	session := x.sessionHash()
+	before := x.loginRow(session)
+	for i := range 3 {
+		w := serve(x.srv, x.tokenRequest())
+		if w.Code != http.StatusServiceUnavailable || !retryWithin(w, 3600) || strings.Contains(w.Body.String(), "sign_in_again") {
+			t.Fatalf("request %d while limited: %d %s", i, w.Code, w.Body)
+		}
+	}
+	if n := limited.Load(); n != 1 {
+		t.Fatalf("KyIdentity was asked %d times, want 1", n)
+	}
+	if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
+		t.Fatalf("row while limited: %+v, before %+v", got, before)
+	}
+	x.f.refresh = p.serve
+	want := "200 " + `{"sub":"seen-user","token_sha256":"` + tokenHash("access-2") + `"}`
+	if got := x.tokens([]*api.Server{x.replica()}, 1); got[0] != want { // the pause is this replica's own
+		t.Fatalf("after the limit: %s", got[0])
+	}
+	if calls, revoked := p.count(); calls != 1 || revoked {
+		t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+	}
+}
+
+// retryWithin reports a Retry-After of at most limit seconds, and more than none.
+func retryWithin(w *httptest.ResponseRecorder, limit int) bool {
+	s, err := strconv.Atoi(w.Header().Get("Retry-After"))
+	return err == nil && s > 0 && s <= limit
+}
+
+// TestSeenHeadsRefreshTryLater: KyIdentity answers 503 temporarily_unavailable or database_busy.
+// The sign-in keeps its pair, the request gets 503, and it is not refreshed before KyIdentity's
+// Retry-After. The next refresh presents the same token. If that is still good, the sign-in goes
+// on; if it was spent after all (a connection lost during KyIdentity's commit), invalid_grant ends
+// the sign-in, once, and nothing presents the token again.
+func TestSeenHeadsRefreshTryLater(t *testing.T) {
+	for name, c := range map[string]struct {
+		code, after string
+		spent       bool
+	}{
+		"temporarily_unavailable, then 200":           {"temporarily_unavailable", "5", false},
+		"database_busy, then 200":                     {"database_busy", "7", false},
+		"temporarily_unavailable, then invalid_grant": {"temporarily_unavailable", "5", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newSeenRelay(t, staleLogin)
+			p := newRotatingRefresh("refresh-1")
+			var asked atomic.Int32
+			x.f.refresh = func(w http.ResponseWriter, r *http.Request) {
+				asked.Add(1)
+				if c.spent {
+					p.serve(httptest.NewRecorder(), r) // the rotation was saved, its answer lost
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", c.after)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"refresh-1"}`, c.code)
+			}
+			session := x.sessionHash()
+			before := x.loginRow(session)
+			limit, _ := strconv.Atoi(c.after)
+			start := time.Now()
+			if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable || !retryWithin(w, limit) || strings.Contains(w.Body.String(), "sign_in_again") {
+				t.Fatalf("answer: %d %v %s", w.Code, w.Header(), w.Body)
+			}
+			if got := x.loginRow(session); got.tokens != before.tokens || got.state != "idle" || got.attempt != before.attempt+1 {
+				t.Fatalf("row: %+v, before %+v", got, before)
+			}
+			// A longer wait, so that the next request falls in it however slow this test is.
+			if end := api.SetSeenWaitLeftForTest(x.srv, session, time.Hour); end.Before(start.Add(time.Duration(limit) * time.Second)) {
+				t.Fatalf("the wait ended %v after the request, before Retry-After", end.Sub(start))
+			}
+			if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable || asked.Load() != 1 {
+				t.Fatalf("before Retry-After: %d %s, KyIdentity asked %d times", w.Code, w.Body, asked.Load())
+			}
+
+			x.f.refresh = p.serve
+			api.SetSeenWaitLeftForTest(x.srv, session, 0)
+			w := serve(x.srv, x.tokenRequest())
+			if !c.spent {
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tokenHash("access-2")) {
+					t.Fatalf("retry: %d %s", w.Code, w.Body)
+				}
+				if calls, revoked := p.count(); calls != 1 || revoked {
+					t.Fatalf("%d refreshes (revoked %v), want 1", calls, revoked)
+				}
+				return
+			}
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "sign_in_again") {
+				t.Fatalf("retry of a spent token: %d %s", w.Code, w.Body)
+			}
+			x.refusesEverywhere(x.srv, x.replica())
+			if got := x.loginRow(session); got.tokens != "reauth" || got.state != "idle" {
+				t.Fatalf("row after invalid_grant: %+v", got)
+			}
+			if calls, _ := p.count(); calls != 2 {
+				t.Fatalf("the token was presented %d times, want 2", calls)
+			}
+		})
+	}
+}
+
+// TestSeenHeadsWaitIsPerSignIn: KyIdentity could not complete one sign-in's refresh. Another
+// sign-in on the same replica refreshes at once; the first asks again only when its wait is over,
+// and then goes on.
+func TestSeenHeadsWaitIsPerSignIn(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	a := x.sessionHash()
+	var asked atomic.Int32
+	pa := newRotatingRefresh("refresh-1")
+	x.f.refresh = func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"temporarily_unavailable"}`)
+	}
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("sign-in A: %d %s", w.Code, w.Body)
+	}
+	api.SetSeenWaitLeftForTest(x.srv, a, time.Hour) // however slow this test is
+
+	x.f.tokens = []map[string]any{{"access_token": "access-b", "refresh_token": "refresh-b", "expires_in": 30}}
+	b := sessionCookie(ssoLogin(t, x.srv, x.f, "seen-user-b", "sid-seen-b"))
+	if b == nil {
+		t.Fatal("second sign-in issued no session")
+	}
+	stepUpSession(t, x.st, b, "approve")
+	db := linkBrowserStepped(t, x.srv, b, x.app)
+	x.f.refresh = newRotatingRefresh("refresh-b").serve
+	if w := serve(x.srv, db.request("GET", "/api/vault-seen-heads/token", nil, "Origin", x.app)); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tokenHash("access-2")) {
+		t.Fatalf("sign-in B while A waits: %d %s", w.Code, w.Body)
+	}
+
+	x.f.refresh = pa.serve
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusServiceUnavailable || !retryWithin(w, 3600) {
+		t.Fatalf("sign-in A in its wait: %d %s", w.Code, w.Body)
+	}
+	if calls, _ := pa.count(); calls != 0 || asked.Load() != 1 {
+		t.Fatalf("KyIdentity was asked for A %d times, want 1", int(asked.Load())+calls)
+	}
+	api.SetSeenWaitLeftForTest(x.srv, a, 0)
+	if w := serve(x.srv, x.tokenRequest()); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), tokenHash("access-2")) {
+		t.Fatalf("sign-in A after its wait: %d %s", w.Code, w.Body)
+	}
+}
+
+// TestSeenHeadsWaitsAreBounded: a full table of waits drops those that are over, or else the one
+// that ends first; and one log line in seenRefreshPause covers every sign-in.
+func TestSeenHeadsWaitsAreBounded(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	const most = api.SeenWaitsMaxForTest
+	held := func(session string, want bool) {
+		t.Helper()
+		if n, ok := api.SeenWaitsForTest(x.srv, session); ok != want || n > most {
+			t.Fatalf("%s held %v of %d waits, want %v", session, ok, n, want)
+		}
+	}
+	reports := 0
+	for i := range most {
+		if api.WaitSeenForTest(x.srv, fmt.Sprint(i), time.Hour+time.Duration(i)*time.Second) {
+			reports++
+		}
+	}
+	if reports != 1 {
+		t.Fatalf("%d waits logged, want 1", reports)
+	}
+	if n, _ := api.SeenWaitsForTest(x.srv, ""); n != most {
+		t.Fatalf("%d waits, want %d", n, most)
+	}
+	api.WaitSeenForTest(x.srv, "one more", 2*time.Hour)
+	held("0", false)
+	held("1", true)
+	held("one more", true)
+	api.SetSeenWaitLeftForTest(x.srv, "7", 0)
+	api.WaitSeenForTest(x.srv, "another", 2*time.Hour)
+	held("7", false)
+	held("1", true)
+	held("another", true)
+}
+
+// TestSeenHeadsLongerPauseWins: a sign-in's short wait does not end the pause of a refused client,
+// nor the pause a sign-in's longer wait.
+func TestSeenHeadsLongerPauseWins(t *testing.T) {
+	x := newSeenRelay(t, staleLogin)
+	for name, c := range map[string][2]time.Duration{"pause": {time.Hour, time.Second}, "wait": {time.Second, time.Hour}} {
+		api.SetSeenRefreshPauseForTest(t, c[0])
+		api.PauseSeenForTest(x.srv)
+		api.WaitSeenForTest(x.srv, x.sessionHash(), c[1])
+		w := serve(x.srv, x.tokenRequest())
+		if s, err := strconv.Atoi(w.Header().Get("Retry-After")); w.Code != http.StatusServiceUnavailable || err != nil || s < 3000 {
+			t.Fatalf("longer %s: %d, Retry-After %q", name, w.Code, w.Header().Get("Retry-After"))
+		}
 	}
 }
 

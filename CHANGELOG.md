@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A wrong KyIdentity client secret no longer ends vault sign-ins.** When KyIdentity refuses
+  KyDrive's own client at a token refresh (401 `invalid_client`), the sign-in keeps its tokens,
+  the vault workspace check answers 503 with `Retry-After`, and the log names the problem once
+  every 30 seconds at most. Once the secret is right the same sign-ins go on. This needs a
+  KyIdentity that answers `invalid_client`; an older one answers `invalid_grant`, which still
+  asks for a new sign-in. KyIdentity's own rate limit (429 `rate_limit_exceeded`) is handled the
+  same way. When KyIdentity's database is briefly busy or away (503 `database_busy` or
+  `temporarily_unavailable`), the sign-in is kept too and tries again after the wait KyIdentity
+  asks for, 5 to 30 seconds; other sign-ins are not held up.
 - **`migrate-postgres` runs an interrupted copy again.** When PostgreSQL ends the copy with a
   serialization failure or deadlock, which other work on the same server can cause, the whole
   copy is run again, up to 10 runs. A database error is no longer reported as rows that did not

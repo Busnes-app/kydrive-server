@@ -163,11 +163,29 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the store refused after retries; `drive.ErrSignInEnded`) answers 403 `sign_in_again` on every
   replica and never presents the token again. KyIdentity's `invalid_grant`
   (`sso.RefreshRevoked`), or a failure that leaves its side unknown (anything
-  `sso.RefreshNotPresented` does not prove unsent: any answer from the token endpoint,
-  429 and 4xx OAuth errors included, a timeout or reset after a connection, an unreadable
+  `sso.RefreshNotPresented` does not prove unsent: any other answer from the token endpoint,
+  other 429s, 503s and 4xx OAuth errors included, a timeout or reset after a connection, an unreadable
   answer), writes `drive.LoginTokensReauth`; only a refresh whose request was never sent
   (discovery, or no connection to the token endpoint) releases the claim, keeps the pair and
-  answers 502. From then on the token route and the relay
+  answers 502. Two answers prove the token unspent, because KyIdentity gives them before it
+  looks at the token: its 401 `invalid_client` (`sso.RefreshClientRefused`: KyDrive's own secret is
+  wrong) and its 429 with the code `rate_limit_exceeded` (`sso.RefreshRateLimited`). Both release
+  the claim, keep the pair, answer 503 with `Retry-After`, log one line without the answer's text
+  (an alert for the client), and pause every refresh on that replica for `seenRefreshPause` (30 s,
+  `seenState.pausedUntil`), since the next sign-in's refresh would get the same answer
+  (`TestSeenHeadsRefreshClientRefused`, `TestSeenHeadsRefreshRateLimited`). KyIdentity's 503
+  `temporarily_unavailable` or `database_busy` (`sso.RefreshTryLater`) also releases the claim,
+  keeps the pair and answers 503 with `Retry-After`, but only that sign-in waits
+  (`seenState.waits`, on that replica): its `Retry-After`, clamped to 5 to 30 s. The table holds at most
+  `seenWaitsMax` sign-ins; a full one drops the waits that are over, or else the one that ends first,
+  and that sign-in only asks again sooner (`TestSeenHeadsWaitIsPerSignIn`,
+  `TestSeenHeadsWaitsAreBounded`). One log line per `seenRefreshPause` covers every sign-in. The first code does not
+  prove the token unspent: KyIdentity also gives it when its connection broke during the commit
+  that spends the token. The next refresh presents the same token and gets a new pair, or
+  `invalid_grant`, which ends the sign-in, so it cannot loop (`TestSeenHeadsRefreshTryLater`). The
+  longer of the pause and the sign-in's wait holds. A 429 or 503 without these codes, `request_timeout`
+  included, is an unknown outcome. After
+  `invalid_grant` or an unknown outcome the token route and the relay
   answer 403 `{"code":"sign_in_again"}` without contacting KyIdentity; nothing refreshes that
   sign-in again, and a new sign-in (a new row) works as usual (`TestSeenHeadsRefresh*`, two
   replicas on two store handles; PostgreSQL in CI). The token route also answers

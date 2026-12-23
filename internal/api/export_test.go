@@ -42,6 +42,43 @@ func SetSeenRefreshTimingForTest(t interface{ Cleanup(func()) }, wait, call time
 	t.Cleanup(func() { seenRefreshWait, seenRefreshTimeout = w, c })
 }
 
+// SetSeenRefreshPauseForTest sets how long nothing is refreshed after KyIdentity refused KyDrive's
+// client or limited its rate, until t's cleanup. Test-only; not for parallel tests.
+func SetSeenRefreshPauseForTest(t interface{ Cleanup(func()) }, d time.Duration) {
+	old := seenRefreshPause
+	seenRefreshPause = d
+	t.Cleanup(func() { seenRefreshPause = old })
+}
+
+// SetSeenWaitLeftForTest makes the sign-in's wait on s end in d and returns when it would have.
+func SetSeenWaitLeftForTest(s *Server, session string, d time.Duration) time.Time {
+	s.seen.mu.Lock()
+	defer s.seen.mu.Unlock()
+	old := s.seen.waits[session]
+	s.seen.waits[session] = time.Now().Add(d)
+	return old
+}
+
+// PauseSeenForTest pauses all of s's refreshes, as a refused client does.
+func PauseSeenForTest(s *Server) { s.seen.pause() }
+
+// WaitSeenForTest makes the sign-in wait for d on s, as KyIdentity's 503 does, and reports whether
+// it is to be logged.
+func WaitSeenForTest(s *Server, session string, d time.Duration) bool {
+	_, report := s.seen.wait(session, d)
+	return report
+}
+
+// SeenWaitsForTest is how many sign-ins s holds a wait for, and whether session is one.
+func SeenWaitsForTest(s *Server, session string) (int, bool) {
+	s.seen.mu.Lock()
+	defer s.seen.mu.Unlock()
+	_, ok := s.seen.waits[session]
+	return len(s.seen.waits), ok
+}
+
+const SeenWaitsMaxForTest = seenWaitsMax
+
 // DeviceOriginForTest is the origin devices sign (devicesig.go). Test-only.
 func DeviceOriginForTest(s *Server) string { return canonicalOrigin(s.config.Server.AppURL) }
 
