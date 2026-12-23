@@ -174,7 +174,30 @@ export class FakeVault {
     if (this.record) { await t.seenHeads('{"pin":null,"floor":0}'); await t.seenCheckpoint(seenLog); }
     if (this.recordCode) return { code: this.recordCode };
     await t.membership('');
-    const entries = (JSON.parse(await t.feed('')) as { entries: FeedEntry[] }).entries;
+    // As the adapter: it continues the feed its last check left, if the answer starts with that
+    // feed's last entry, else it asks once more for all of it.
+    const kept = input.Whole ? [] : this.keptOf(v), at0 = this.from(kept);
+    this.kept = null;
+    type Answer = { entries: FeedEntry[]; whole?: boolean };
+    let answer = JSON.parse(await t.feed(JSON.stringify(at0)).catch(e => { this.kept = { vault: v, sequence: this.active?.sequence, entries: kept }; throw e; })) as Answer;
+    if (at0 && !answer.whole) {
+      if (JSON.stringify(answer.entries[0]) === JSON.stringify(kept.at(-1))) answer.entries.unshift(...kept.slice(0, -1));
+      else answer = JSON.parse(await t.feed('null')) as Answer;
+    }
+    const entries = answer.entries, r = await this.compare(action, input, t, v, seenLog, entries);
+    if (action === 'rollbackOpen' && (r.shown || r.code === 'behind')) this.kept = { vault: v, sequence: this.active?.sequence, entries };
+    return r;
+  }
+
+  private kept: { vault: string; sequence?: number; entries: FeedEntry[] } | null = null;
+  private keptOf = (v?: string) => this.kept && this.kept.vault === v && this.kept.sequence === this.active?.sequence ? this.kept.entries : [];
+  private from(entries: FeedEntry[]) {
+    const lengths = [1];
+    for (const e of entries) { while (e.restart && lengths.length <= e.restart.epoch) lengths.push(1); lengths[lengths.length - 1]++; }
+    return entries.length ? { after: entries.at(-1)!.seq - 1, lengths } : null;
+  }
+
+  private async compare(action: string, input: Record<string, unknown>, t: Transport, v: string, seenLog: string, entries: FeedEntry[]): Promise<Record<string, unknown>> {
     this.call('treeReset', {});
     this.call('treeVerify', { Entries: entries });
     const at = this.cursor - this.epochStart + 1, log = feedLog(v, this.epoch);
@@ -230,7 +253,7 @@ export class FakeVault {
 
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
-      case 'lock': this.locked = true; this.active = undefined; this.handles.clear(); return null;
+      case 'lock': this.locked = true; this.active = undefined; this.kept = null; this.handles.clear(); return null;
       case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
       case 'seenSign': return {};
       case 'seenOp': return { signature: 'op', record_key: 'rk' };
@@ -254,7 +277,8 @@ export class FakeVault {
         if (this.restoreAs) this.foreign.set(sealed, this.restoreAs);
         return sealed;
       }
-      case 'closeVault': this.active = undefined; return null;
+      case 'closeVault': this.active = undefined; this.kept = null; return null;
+      case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }

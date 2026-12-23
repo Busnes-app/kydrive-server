@@ -3,7 +3,9 @@ package vaulttest
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +43,141 @@ func reference(t *testing.T, cfg Config) Device { return NewReference(cfg, NewMe
 // The reference client passes every scenario through the in-memory adapter.
 func TestReferenceConformance(t *testing.T) {
 	Run(t, exported(t), reference)
+}
+
+// keeper is a client that keeps each open's verified feed for the next one (Reference.Kept), as
+// the web app does while its page is open.
+type keeper struct {
+	*Reference
+	continued *int
+	// read is how much of the next feed it has read before, of n entries, when it kept none.
+	read func(n int) int
+}
+
+func (k keeper) Open(t Transport, ack bool) (Result, error) {
+	st := t.(*ServedTransport)
+	if feed := st.Served.Feed; k.Kept == nil && k.read != nil && len(feed) > 0 {
+		before := st.Served
+		before.Feed = feed[:k.read(len(feed))]
+		tr, err := NewServedTransport(before)
+		if err != nil {
+			return Result{}, err
+		}
+		if before.Seen == nil || !before.Seen.FromPrevious {
+			r := NewReference(k.cfg, NewMemoryStorage())
+			_, _, _ = r.open(tr) // what it refuses leaves nothing kept
+			k.Kept = r.Kept
+		}
+	}
+	r, err := k.Reference.Open(t, ack)
+	if st.FeedsAfter > 0 {
+		*k.continued++
+	}
+	return r, err
+}
+
+// Keeping the feed changes no outcome: the same answers, records and stored state, whether the
+// device kept it from the step before or had read any part of the feed that is served now.
+func TestKeptFeedConformance(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("the WebAssembly device keeps its feed in cmd/vault-browser's TestWebConformance")
+	}
+	for _, c := range []struct {
+		name string
+		read func(n int) int
+		want int
+	}{{"the step before", nil, 30}, {"all of it", func(n int) int { return n }, 200}, {"all but the last", func(n int) int { return n - 1 }, 100}, {"the first entry", func(int) int { return 1 }, 100}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			continued := 0
+			for _, name := range failures(exported(t), func(cfg Config) Device { return keeper{NewReference(cfg, NewMemoryStorage()), &continued, c.read} }) {
+				t.Error(name)
+			}
+			if continued < c.want {
+				t.Errorf("only %d opens continued a kept feed", continued)
+			}
+		})
+	}
+}
+
+// swapped is KyDrive with the witness of its step, answering a continuation with after's return.
+type swapped struct {
+	*ServedTransport
+	after func() ([]vault.FeedEntry, bool, error)
+	asked int
+}
+
+func (s *swapped) FeedAfter(int64, []int64) ([]vault.FeedEntry, bool, error) {
+	s.asked++
+	return s.after()
+}
+
+// An answer that does not continue the kept feed is worth one read of the whole feed, whose
+// outcome counts. What is kept after an open is what the next one may continue.
+func TestKeptFeedIsReadWholeOnce(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: uuid.NewString(), Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.push(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := w.entries
+	lost := errors.New("lost")
+	for name, c := range map[string]struct {
+		served []vault.FeedEntry
+		after  func() ([]vault.FeedEntry, bool, error)
+		code   string
+		err    error
+		whole  int
+		kept   bool
+	}{
+		"nothing new":                      {all, func() ([]vault.FeedEntry, bool, error) { return all[len(all)-1:], false, nil }, OK, nil, 0, true},
+		"no answer, the feed is there":     {all, func() ([]vault.FeedEntry, bool, error) { return nil, false, nil }, OK, nil, 1, true},
+		"no answer, the feed is older":     {all[:len(all)-1], func() ([]vault.FeedEntry, bool, error) { return nil, false, nil }, RolledBack, nil, 1, false},
+		"the page read it whole":           {all, func() ([]vault.FeedEntry, bool, error) { return all, true, nil }, OK, nil, 0, true},
+		"the page read an older one whole": {all, func() ([]vault.FeedEntry, bool, error) { return all[:len(all)-1], true, nil }, RolledBack, nil, 0, false},
+		"the request failed":               {all, func() ([]vault.FeedEntry, bool, error) { return nil, false, lost }, "", lost, 0, true},
+	} {
+		served := w.honest(all)
+		served.Seen = w.noRecord()
+		tr, err := NewServedTransport(served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewReference(w.config(editorUser), NewMemoryStorage())
+		if res, err := r.Open(tr, false); err != nil || res.Code != OK || r.Kept == nil {
+			t.Fatalf("%s: first open %+v %v", name, res, err)
+		}
+		tr.Served.Feed, tr.WholeFeeds = c.served, 0
+		s := &swapped{ServedTransport: tr, after: c.after}
+		res, err := r.Open(s, false)
+		if res.Code != c.code || !errors.Is(err, c.err) || tr.WholeFeeds != c.whole || s.asked != 1 || (r.Kept != nil) != c.kept {
+			t.Errorf("%s: %s %v, %d whole reads, %d continued, kept %v", name, res.Code, err, tr.WholeFeeds, s.asked, r.Kept != nil)
+		}
+	}
+	// Another device's write the witness has first: the feed is read again, from where it was.
+	served := w.honest(all)
+	served.Seen = w.noRecord()
+	tr, err := NewServedTransport(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Served.Feed = renumber(all[:len(all)-1])
+	r := NewReference(w.config(editorUser), NewMemoryStorage())
+	if res, err := r.Open(tr, false); err != nil || res.Code != Behind || r.Kept == nil {
+		t.Fatalf("behind: %+v %v", res, err)
+	}
+	tr.Served.Feed = all
+	if res, err := r.Open(tr, false); err != nil || res.Code != OK || tr.WholeFeeds != 1 {
+		t.Fatalf("after behind: %+v %v, %d whole reads", res, err, tr.WholeFeeds)
+	}
 }
 
 // The suite covers the threat-model cases rows 6 and 7 of the build plan name.
@@ -661,4 +798,99 @@ type otherLog struct {
 
 func (o otherLog) SeenCheckpoint(string) (vault.Checkpoint, bool, bool, error) {
 	return o.ServedTransport.SeenCheckpoint(o.log)
+}
+
+// keptAt is a device that read entries whole and keeps them, and the transport it read them from.
+func keptAt(t *testing.T, w *world, entries []vault.FeedEntry) (*Reference, *ServedTransport) {
+	t.Helper()
+	served := w.honest(entries)
+	served.Seen = w.noRecord()
+	tr, err := NewServedTransport(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewReference(w.config(editorUser), NewMemoryStorage())
+	if res, err := r.Open(tr, false); err != nil || res.Code != OK || r.Kept == nil {
+		t.Fatalf("first open %+v %v", res, err)
+	}
+	return r, tr
+}
+
+// A server that changes an entry before the last one a device kept, and nothing else: the device
+// goes on showing, and signs over, exactly what it verified, and the next read of the whole feed
+// refuses the change, on this device or another.
+func TestKeptFeedShowsOnlyWhatItVerified(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := uuid.NewString()
+	for _, id := range []string{folder, uuid.NewString()} {
+		e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: id, Name: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.push(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, tr := keptAt(t, w, w.entries)
+	op := *w.entries[0].Op
+	op.File = uuid.NewString()
+	changed := slices.Clone(w.entries)
+	changed[0].Op = &op
+	tr.Served.Feed, tr.WholeFeeds = changed, 0
+	res, err := r.Open(tr, false)
+	if err != nil || res.Code != OK || tr.WholeFeeds != 0 {
+		t.Fatalf("%+v %v, %d whole reads", res, err, tr.WholeFeeds)
+	}
+	if _, ok := res.Tree.Item(folder); !ok {
+		t.Error("the folder it verified is gone")
+	}
+	if _, ok := res.Tree.Item(op.File); ok {
+		t.Error("it shows the changed entry")
+	}
+	if head, err := res.Session.FeedHead(res.Tree); err != nil || head != w.headOf(w.entries) {
+		t.Errorf("it would sign over %+v, %v", head, err)
+	}
+	r.Kept = nil // this device after a reload
+	for name, r := range map[string]*Reference{"after a reload": r, "another device": NewReference(w.config(editorUser), NewMemoryStorage())} {
+		if res, err := r.Open(tr, false); err != nil || res.Shown != nil {
+			t.Errorf("%s: %+v %v", name, res, err)
+		}
+	}
+}
+
+// After a restore the last entry a device kept can stand at its place again, in the next epoch:
+// the answer continues what it kept, and only the whole feed shows the restart it has to ask about.
+func TestKeptFeedAsksAfterARestoreThatEndsAlike(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []vault.FeedEntry
+	for range 3 { // first versions of three files: none depends on another
+		e, err := w.version(uuid.NewString(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, e)
+	}
+	all = renumber(all)
+	r, tr := keptAt(t, w, all)
+	lost := w.headOf(all)
+	restart, err := w.restart(all[:1], lost, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := renumber([]vault.FeedEntry{all[0], restart, all[2]})
+	served := w.served(restored, map[int64]vault.Head{0: lost, 1: w.heads(restored)[1]})
+	tr.Served.Feed, tr.Served.Checkpoints, tr.WholeFeeds = served.Feed, served.Checkpoints, 0
+	res, err := r.Open(tr, false)
+	if err != nil || res.Code != AckRequired || res.Ack != restartLink(w.mlog(), *restart.Restart) || tr.WholeFeeds != 1 || r.Kept != nil {
+		t.Fatalf("%+v %v, %d whole reads, kept %v", res, err, tr.WholeFeeds, r.Kept != nil)
+	}
+	if res, err := r.Open(tr, true); err != nil || res.Code != OK || *res.Shown != w.heads(restored)[1] {
+		t.Fatalf("accepted: %+v %v", res, err)
+	}
 }

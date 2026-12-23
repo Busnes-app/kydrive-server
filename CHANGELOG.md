@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Encrypted workspaces with many files stay fast.** Every check downloaded and verified the
+  whole history of the workspace, three times for each uploaded file. While the page is open it
+  now asks only for what is new since its last check, starting with the last entry it verified.
+  If the answer does not start with that entry, it reads the whole history once more, and only
+  that counts. The page shows only what it verified itself; if the server changed something older,
+  the next opening, or another device, notices it. With 2,000 files on a 50 Mbit/s line a refresh
+  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s. Opening a workspace after
+  loading the page still reads all of it.
 - **Saving to an encrypted workspace takes about half as long.** The page asked for the same
   things several times in each check, one after another. It now asks once and asks for things
   that don't depend on each other together. A small file needs 28 rounds of requests instead of

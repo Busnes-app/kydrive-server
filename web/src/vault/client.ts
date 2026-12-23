@@ -40,6 +40,8 @@ type Receipt = { log: string; link: { sequence: number } };
 type State = { generation: number; members: Member[] };
 type Manifest = { number: number; size: number };
 type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
+// FeedFrom is where the device continues a feed it verified (cmd/vault-browser feedFrom).
+type FeedFrom = { after: number; lengths: number[] };
 type Restart = { signer: string; from: Head; lost: Head; epoch: number; notice?: string };
 // noticed is internal/vault FeedRestart.Noticed: a discard restart names no notice, or NoNotice.
 const NO_NOTICE = '0'.repeat(64);
@@ -900,11 +902,13 @@ export class VaultSession {
     const kept = <T,>(work: (arg: string) => Promise<T>) => async (arg: string) => {
       try { return JSON.stringify(await work(arg)); } catch (e) { this.failure = e; throw e; }
     };
-    let first: { members?: ReturnType<VaultSession['membership']>; feed?: Promise<unknown[]> } = {};
+    let first: { members?: ReturnType<VaultSession['membership']>; feed?: ReturnType<VaultSession['feed']> } = {};
+    // Asked before the run: during it the device has the kept feed.
+    const from = early ? this.b.call<FeedFrom | null>('treeKept') : null;
     const take = <K extends 'members' | 'feed'>(k: K) => { const p = first[k]; first[k] = undefined; return p; };
     return {
       membership: kept(async () => take('members') ?? this.membership(vault)),
-      feed: kept(async () => ({ entries: await (take('feed') ?? this.feed(vault)) })),
+      feed: kept(async arg => take('feed') ?? this.feed(vault, JSON.parse(arg) as FeedFrom | null)),
       checkpoint: kept(async arg => {
         const log = JSON.parse(arg) as string;
         if (!this.newest.has(log)) { // the device asks for each of the feed's logs in turn
@@ -925,7 +929,7 @@ export class VaultSession {
       }),
       seenHeads: arg => {
         if (early && !early.asked.length) {
-          first = { members: this.membership(vault, early.stop), feed: this.feed(vault, early.stop) };
+          first = { members: this.membership(vault, early.stop), feed: this.feed(vault, from, early.stop) };
           early.asked.push(first.members!, first.feed!);
           void Promise.allSettled(early.asked); // a failure is the device's to meet, when it asks
         }
@@ -974,14 +978,17 @@ export class VaultSession {
     return true;
   }
 
-  // feed reads every page of the vault's feed and gives the witness the receipts it lacks for
-  // every epoch up to the newest restart's, skipped ones included.
-  private async feed(vault: string, stop?: AbortSignal): Promise<unknown[]> {
+  // feed reads the vault's feed and gives the witness the receipts it lacks for every epoch up to
+  // the newest restart's, skipped ones included. With from it reads only what follows the feed the
+  // last check verified, that feed's last entry first: the device refuses an answer that does not
+  // start with it, and asks for the whole feed. A restore the server reports is read whole too.
+  private async feed(vault: string, from?: FeedFrom | null, stop?: AbortSignal): Promise<{ entries: unknown[]; whole: boolean }> {
     const entries: unknown[] = [];
-    for (let after = 0; ;) {
+    for (let after = from?.after ?? 0; ;) {
       const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop);
       if (!record(page) || !Array.isArray(page.entries)) throw invalid();
       this.pending = { feed: page.restored === true, membership: page.membership_restored === true };
+      if (from && (this.pending.feed || this.pending.membership)) return this.feed(vault, null, stop);
       entries.push(...page.entries);
       const next = Number(page.next);
       if (!page.entries.length || page.more !== true) break;
@@ -989,13 +996,13 @@ export class VaultSession {
       after = next;
     }
     // Each epoch's log is its anchor and its entries; a restart is the first of the next epoch.
-    const lengths = [1];
-    for (const e of entries) {
+    const lengths = from ? [...from.lengths] : [1];
+    for (const [i, e] of entries.entries()) {
       const epoch = record(e) && record(e.restart) ? e.restart.epoch : 0;
       // Nothing of the feed is verified yet: its number must not decide how long this runs.
       if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0 || epoch >= MAX_FEED_EPOCHS) throw invalid();
       while (lengths.length <= epoch) lengths.push(1);
-      lengths[lengths.length - 1]++;
+      if (!from || i > 0) lengths[lengths.length - 1]++; // from counts its last entry already
     }
     this.newest.clear();
     const logs = [...lengths, 0].map((_, Epoch) => this.b.call<string>('treeFeedLog', { Epoch })), next = logs[lengths.length];
@@ -1005,7 +1012,7 @@ export class VaultSession {
       // An epoch the feed does not hold but the witness knows is a restart the server hides.
       this.known(next, stop).then(cp => { this.newest.set(next, cp); }),
     ]);
-    return entries;
+    return { entries, whole: !from };
   }
 
   // check runs the WebAssembly's device (rollback spec §4.3–§5.2): every floor, the cancelled list,
@@ -1045,7 +1052,7 @@ export class VaultSession {
       let r: Outcome;
       try {
         r = await this.recordLocked(async () => {
-          const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [] }, this.transport(vault, seen, ordered ? undefined : { asked: early, stop: unused.signal }));
+          const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [], Whole: ordered }, this.transport(vault, seen, ordered ? undefined : { asked: early, stop: unused.signal }));
           if (SHOWN.has(r.code) && r.shown) this.reportPin(seen);
           return r;
         });
@@ -1056,8 +1063,8 @@ export class VaultSession {
       }
       await settled();
       // Another device's write between two of the early answers can look like a rollback. Only
-      // answers asked for in order are believed when they refuse or ask to acknowledge a restart,
-      // also the last that is behind. An unrecorded vault is one whose record had no answer,
+      // answers asked for in order, with the whole feed, are believed when they refuse or ask to
+      // acknowledge a restart, also the last that is behind. An unrecorded vault is one whose record had no answer,
       // whatever the order.
       const refused = r.code === 'behind' ? attempt > 0 : r.code !== 'unrecorded' && !(SHOWN.has(r.code) && r.shown);
       if (refused && early.length) { ordered = true; attempt--; continue; }
