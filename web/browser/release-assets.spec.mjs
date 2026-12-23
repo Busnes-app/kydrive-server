@@ -41,6 +41,9 @@ test('the embedded server serves every manifest byte and enforces SRI on the ent
     const script = page.locator('script');
     await expect(script).toHaveCount(1);
     await expect(script).toHaveAttribute('integrity', manifest.files[await script.getAttribute('src')]);
+    const style = page.locator('link[rel=stylesheet]');
+    await expect(style).toHaveCount(1);
+    await expect(style).toHaveAttribute('integrity', manifest.files[await style.getAttribute('href')]);
   }
 });
 

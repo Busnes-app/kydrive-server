@@ -425,7 +425,8 @@ func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultcl
 		if entries, whole, err = c.FeedAfter(r.Kept.Resume(), r.Kept.Lengths()); err != nil {
 			return nil, nil, err
 		}
-		if s.ContinueFeed(r.Kept, entries) == nil {
+		// A whole answer is only the first part: that it also continues Kept says nothing of the rest.
+		if !whole && s.ContinueFeed(r.Kept, entries) == nil {
 			r.continued = true
 			return r.Kept, nil, nil
 		}

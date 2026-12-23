@@ -45,8 +45,8 @@ func TestEntryDocumentRevalidates(t *testing.T) {
 	}
 }
 
-// Only a name with a hash of its content may be kept: after an upgrade any other name can mean
-// other bytes. A packed answer unpacks to the same file and says that it is packed.
+// Only a file with a hash of its content in its name and an integrity value may be kept: after an
+// upgrade any other name can mean other bytes, and wrong ones of a font would stay unnoticed. A packed answer unpacks to the same file and says that it is packed.
 func TestAssetsAreKeptAndPacked(t *testing.T) {
 	zip := func(s string) []byte {
 		var b bytes.Buffer
@@ -61,6 +61,8 @@ func TestAssetsAreKeptAndPacked(t *testing.T) {
 		"_gz/assets/vault-0123456789abcdef.wasm": {Data: zip(module)},
 		"assets/plain.js":                        {Data: []byte("1")},
 		"assets/index-BTTZkJCi.css":              {Data: []byte("a{}")},
+		"assets/index-BN8X-1_S.js":               {Data: []byte("1")},
+		"assets/Font-gm-uSS1B.woff2":             {Data: []byte("wOF2")},
 		"fonts/a.nosuchtype":                     {Data: []byte(font)},
 		"_gz/fonts/a.nosuchtype":                 {Data: zip(font)},
 	}}
@@ -79,7 +81,8 @@ func TestAssetsAreKeptAndPacked(t *testing.T) {
 	}
 	year := "public, max-age=31536000, immutable"
 	for name, want := range map[string]string{
-		"assets/vault-0123456789abcdef.wasm": year, "assets/index-BTTZkJCi.css": year, "assets/plain.js": "no-cache", "fonts/a.nosuchtype": "no-cache",
+		"assets/vault-0123456789abcdef.wasm": year, "assets/index-BTTZkJCi.css": year, "assets/index-BN8X-1_S.js": year,
+		"assets/Font-gm-uSS1B.woff2": "no-cache", "assets/plain.js": "no-cache", "fonts/a.nosuchtype": "no-cache",
 	} {
 		if got := get(name).Header().Get("Cache-Control"); got != want {
 			t.Errorf("%s: Cache-Control %q, want %q", name, got, want)
@@ -115,7 +118,7 @@ func TestAssetsAreKeptAndPacked(t *testing.T) {
 	}
 }
 
-// The built page: every hashed file is kept, a file of another release is not remembered as
+// The built page: every script, stylesheet and module is kept and no other file, a file of another release is not remembered as
 // missing, and the packed copies have no address of their own.
 func TestBuiltAssets(t *testing.T) {
 	names, _ := fs.Glob(distFS, "dist/assets/*")
@@ -130,8 +133,8 @@ func TestBuiltAssets(t *testing.T) {
 	}
 	for _, name := range names {
 		rec := get(strings.TrimPrefix(name, "dist"))
-		if !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
-			t.Errorf("%s is not kept: its name has no hash", name)
+		if kept := strings.Contains(rec.Header().Get("Cache-Control"), "immutable"); kept == strings.HasSuffix(name, ".woff2") {
+			t.Errorf("%s: kept %v", name, kept)
 		}
 		if strings.HasSuffix(name, ".wasm") && rec.Header().Get("Content-Encoding") != "gzip" {
 			t.Errorf("%s is sent unpacked", name)

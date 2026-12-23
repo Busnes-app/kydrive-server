@@ -471,3 +471,37 @@ it.each(['lost', 'refused', 'changed'])('shows nothing when the third page of a 
   expect(pages).toBe(3);
   expect(s.list('')).toHaveLength(5);
 });
+
+// moving serves a feed of six entries two a page, each page saying about the restore what say answers
+// for it: how many it is of all, and of the feed (1 to 3; the entry kept last is on the third).
+async function moving(say: (nth: number, page: number) => boolean) {
+  const { s, vault, add } = await ready();
+  for (const name of ['a', 'b', 'c', 'd', 'e']) await add(name);
+  let nth = 0;
+  fake.restored.add(vault);
+  fake.fetch = paged(fake.fetch, (after, body) => Response.json({ ...body, membership_restored: say(++nth, Math.floor(after / 2) + 1) && fake.restored.has(vault) }));
+  asked = [];
+  return { s, vault, replays: () => count(/^POST .*\/replay$/), pages: () => asked.filter(a => a.includes('/feed?after=')).map(a => a.at(-1)).join('') };
+}
+
+it.each([
+  ['the first page of the whole feed', false, 2, '505024'], ['the second page', true, 2, '02024'], ['the last page', true, 3, '024024'],
+] as const)('reads the feed again when %s says something else about a restore, and then finishes it', async (_, opened, other, want) => {
+  const { s, vault, replays, pages } = await moving(nth => nth !== other);
+  if (opened) await s.open(vault); // nothing is kept
+  await s.loadTree();
+  expect(pages()).toBe(want);
+  expect(s.list('')).toHaveLength(6);
+  expect(replays()).toBe(1);
+  expect(fake.restored.has(vault)).toBe(false);
+});
+
+it.each([1, 2, 3])('shows nothing and finishes nothing while only page %i tells of a restore, and gives up after five reads', async told => {
+  const { s, vault, replays } = await moving((_, page) => page === told);
+  await s.open(vault);
+  await expect(s.loadTree()).rejects.toThrow('changed while it was read');
+  expect(() => s.list('')).toThrow();
+  expect(replays()).toBe(0);
+  expect(fake.restored.has(vault)).toBe(true);
+  expect(count(/feed\?after=0$/)).toBe(5);
+});

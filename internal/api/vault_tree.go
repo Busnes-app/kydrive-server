@@ -76,7 +76,7 @@ func (s *Server) vaultFeed(w http.ResponseWriter, r *http.Request, user string) 
 	h.Add("Vary", "Accept-Encoding")
 	var out io.Writer = w
 	// Packing 10,000 files' history takes a third of a second of processor time. Past an account's budget
-	// for a minute pages go out as they are. A page holds no secret that packing could give away: its
+	// for a minute, counted on each server as it protects that one's processor, pages go out as they are. A page holds no secret that packing could give away: its
 	// entries are signed statements and encrypted names, all of them readable to every member.
 	if len(entries) >= feedPackEntries && web.AcceptsGzip(r) && s.allowLocal("vault-feed-gzip:"+user, feedPacksPerMinute, time.Minute) {
 		h.Set("Content-Encoding", "gzip")

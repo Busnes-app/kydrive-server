@@ -42,6 +42,8 @@ type Manifest = { number: number; size: number };
 type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
 // FeedFrom is where the device continues a feed it verified (cmd/vault-browser feedFrom).
 type FeedFrom = { after: number; lengths: number[] };
+// Pending is what the server says about a restore from a backup that is not finished.
+type Pending = { feed: boolean; membership: boolean };
 type Restart = { signer: string; from: Head; lost: Head; epoch: number; notice?: string };
 // noticed is internal/vault FeedRestart.Noticed: a discard restart names no notice, or NoNotice.
 const NO_NOTICE = '0'.repeat(64);
@@ -209,6 +211,9 @@ const HELD = 'An earlier change to this workspace is not yet recorded for your o
 const NO_LOCKS = 'This browser can\'t keep two tabs from changing this workspace\'s records at once, so encrypted files don\'t open here. Use a current browser.';
 // MEMBERS_MOVED: the membership head moved during a check; the vault is opened again first.
 const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
+// RESTORE_MOVED: the server said something else about a restore on one page of the feed than on
+// another; the check runs again from the first.
+const RESTORE_MOVED = 'What the server says about a restore of this workspace changed while it was read. Try again in a moment.';
 // BUSY: other devices wrote during every run of a check, so no run ended at the heads it began with.
 const BUSY = 'This workspace keeps changing on another device right now. Try again in a moment.';
 // UNCHECKED: no check has passed since the last one began, so there is no verified tree to list.
@@ -275,7 +280,7 @@ export class VaultSession {
   private active?: { vault: string; checkpoint: Checkpoint; state: State; records: VaultRecord[]; keys: Record<string, Key>; recovery: Record<string, unknown[]>; owner: Pin };
   // restore: what the server still holds back after a restore from a backup (GET .../feed): the
   // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
-  private pending = { feed: false, membership: false };
+  private pending: Pending = { feed: false, membership: false };
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
@@ -1001,12 +1006,15 @@ export class VaultSession {
   // last check verified, that feed's last entry first: the device refuses an answer that does not
   // start with it, and asks for the whole feed. A restore the server reports is read whole too.
   // The whole feed comes in parts: this answers with the first, and rest gives the others.
+  // What the first page says about a restore (pending) holds for the whole read: a page that says
+  // something else ends it (RESTORE_MOVED), as its pages would be of two states.
   private async feed(vault: string, from?: FeedFrom | null, run?: Run): Promise<{ entries: unknown[]; whole: boolean; rest?: AsyncGenerator<unknown[]> }> {
     if (from) {
       const entries: unknown[] = [];
       for (let after = from.after; ;) {
         const page = await this.feedPage(vault, after, run?.stop);
-        if (this.pending.feed || this.pending.membership) return this.feed(vault, null, run);
+        if (page.pending.feed || page.pending.membership) return this.restored(vault, page.pending, run);
+        this.pending = page.pending;
         entries.push(...page.entries);
         if (page.next === null) break;
         after = page.next;
@@ -1016,17 +1024,24 @@ export class VaultSession {
       await this.receipts(countFeed(lengths, entries), run?.stop);
       return { entries, whole: false };
     }
-    const rest = this.wholeFeed(vault, run);
+    return this.restored(vault, null, run);
+  }
+
+  // restored reads the whole feed, of which an answer before may have said that it was restored.
+  private async restored(vault: string, said: Pending | null, run?: Run) {
+    const rest = this.wholeFeed(vault, said, run);
     return { entries: (await rest.next()).value ?? [], whole: true, rest };
   }
 
   // wholeFeed gives the feed from its start in parts small enough that the page goes on receiving
   // while the device verifies one. Of the pages it reads only one ahead, and none that nothing
   // could stop (run). The witness has its receipts before the last page's parts.
-  private async *wholeFeed(vault: string, run?: Run): AsyncGenerator<unknown[]> {
+  private async *wholeFeed(vault: string, said: Pending | null, run?: Run): AsyncGenerator<unknown[]> {
     const lengths = [1];
     let page = await this.feedPage(vault, 0, run?.stop);
+    this.pending = said ?? page.pending;
     for (;;) {
+      if (page.pending.feed !== this.pending.feed || page.pending.membership !== this.pending.membership) throw new Error(RESTORE_MOVED);
       const { entries, next } = page, ahead = next !== null && run ? this.feedPage(vault, next, run.stop) : null;
       if (ahead) { run!.asked.push(ahead); ahead.catch(() => {}); } // a failure counts when the device gets there
       countFeed(lengths, entries);
@@ -1041,14 +1056,14 @@ export class VaultSession {
   }
 
   // feedPage reads one page; next is where the following one starts, null after the last.
-  private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null }> {
+  private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null; pending: Pending }> {
     const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop);
     if (!record(page) || !Array.isArray(page.entries)) throw invalid();
-    this.pending = { feed: page.restored === true, membership: page.membership_restored === true };
-    if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null };
+    const pending = { feed: page.restored === true, membership: page.membership_restored === true };
+    if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null, pending };
     const next = Number(page.next);
     if (!(next > after)) throw invalid();
-    return { entries: page.entries, next };
+    return { entries: page.entries, next, pending };
   }
 
   // receipts gives the witness the receipts it lacks for every epoch up to the newest restart's,
@@ -1108,6 +1123,7 @@ export class VaultSession {
       } catch (e) {
         await settled();
         if (this.failure instanceof Error && this.failure.message === MEMBERS_MOVED && attempt < 2) { await this.open(vault); continue; }
+        if (this.failure instanceof Error && this.failure.message === RESTORE_MOVED && ++moved <= 4) { attempt--; continue; }
         throw this.failure ?? e;
       }
       await settled();

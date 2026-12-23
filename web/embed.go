@@ -89,15 +89,16 @@ func Handler(cryptPadOrigins ...string) http.Handler {
 // packedDir holds the gzip copies release-assets.mjs makes of the files that shrink.
 const packedDir = "_gz/"
 
-// hashed matches the names the build derives from a file's own content.
-var hashed = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
+// checked matches the files whose name has a hash of their content and whose bytes the browser checks
+// against an integrity value (release-assets.mjs, src/vault/bridge.ts).
+var checked = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.(js|css|wasm)$`)
 
-// assets serves the page's files other than its documents. A name with a hash always means the
-// same bytes, so browsers keep it for a year; any other file is asked for again each time and
-// answered 304 while it is the same.
+// assets serves the page's files other than its documents. Browsers keep the checked ones for a year:
+// the name always means the same bytes, and wrong ones are refused. Any other file, whose wrong bytes
+// nobody would notice, is asked for again each time and answered 304 while it is the same.
 type assets struct {
 	fs   fs.FS
-	tags sync.Map // an unhashed file's path: its ETag
+	tags sync.Map // the path of a file that is not checked: its ETag
 }
 
 func (a *assets) serve(w http.ResponseWriter, r *http.Request, name string) {
@@ -117,7 +118,7 @@ func (a *assets) serve(w http.ResponseWriter, r *http.Request, name string) {
 		}
 	}
 	keep := "public, max-age=31536000, immutable"
-	if !hashed.MatchString(name) {
+	if !checked.MatchString(name) {
 		keep = "no-cache"
 		h.Set("ETag", a.tag(from, file))
 	}

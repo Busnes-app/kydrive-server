@@ -220,7 +220,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `GET .../feed` pages the change feed and `GET .../tree` the snapshot. The path's vault and
   item must match the statement's. A feed page is written an entry at a time, never held a second
   time as JSON; one of `feedPackEntries` or more is gzipped for clients that take it, at most
-  `feedPacksPerMinute` for an account, else sent as it is (`TestVaultFeedPacked`).
+  `feedPacksPerMinute` for an account on each server, else sent as it is (`TestVaultFeedPacked`).
   `GET .../feed/receipts?epoch=&after=` signs publisher
   receipts for at most 32 links of one feed epoch (`{log, receipts}`, the anchor first, 404 for
   an epoch past the feed's) and `POST .../feed/restart` (`{restart, checkpoint,

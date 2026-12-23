@@ -11,6 +11,7 @@ const dist = 'dist';
 const policyFile = join(dist, '.kyverify-csp');
 const sri = (bytes) => `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
 const isScript = (path) => /\.m?js$/i.test(path);
+const isStyle = (path) => /\.css$/i.test(path);
 
 // The packed copies embed.go sends to browsers that take gzip. They are the server's, not part of
 // the page: never served under a name of their own, and not in the release manifest. pako, not
@@ -29,7 +30,9 @@ const paths = readdirSync(dist, { recursive: true, withFileTypes: true }).flatMa
 const read = (path) => readFileSync(join(dist, path));
 const content = Object.fromEntries(paths.map((path) => [path, sri(read(path))]));
 const scripts = new Set(paths.filter(isScript));
+const styles = new Set(paths.filter(isStyle));
 const entryScripts = new Set();
+const entryStyles = new Set();
 const documents = {};
 for (const path of paths.filter((path) => path.endsWith('.html'))) {
   const dom = new JSDOM(read(path));
@@ -51,6 +54,13 @@ for (const path of paths.filter((path) => path.endsWith('.html'))) {
       if (command === 'prepare') tag.setAttribute('integrity', content[src]);
       assert.equal(tag.getAttribute('integrity'), content[src], `${path}: wrong or missing script integrity`);
     }
+    for (const tag of doc.querySelectorAll('link[rel~="stylesheet" i]')) {
+      const href = tag.getAttribute('href');
+      assert(styles.has(href), `${path}: expected a built stylesheet`);
+      entryStyles.add(href);
+      if (command === 'prepare') tag.setAttribute('integrity', content[href]);
+      assert.equal(tag.getAttribute('integrity'), content[href], `${path}: wrong or missing stylesheet integrity`);
+    }
     if (command === 'prepare') writeFileSync(join(dist, path), dom.serialize());
     documents[path] = sri(read(path));
   } finally {
@@ -59,6 +69,8 @@ for (const path of paths.filter((path) => path.endsWith('.html'))) {
 }
 assert(documents['/index.html'] && documents['/whiteboard.html'], 'Missing entry document');
 assert.deepEqual(entryScripts, scripts, 'All scripts must be entry modules (no extra chunks or workers)');
+// embed.go lets browsers keep these for a year, so each needs an integrity value that they check.
+assert.deepEqual(entryStyles, styles, 'All stylesheets must be linked by an entry document');
 for (const path of ['/', '/g', '/g/', '/s', '/s/', '/link']) documents[path] = documents['/index.html'];
 
 const csp = [
@@ -89,6 +101,10 @@ if (command === 'prepare') {
 } else {
   assert.equal(command, 'manifest', 'Expected prepare or manifest');
   assert.equal(readFileSync(policyFile, 'utf8'), csp, 'Served CSP does not match the built scripts');
+  // A copy too many would be sent as well, for a file nobody packed.
+  const copies = readdirSync(packed, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory())
+    .map((entry) => '/' + join(entry.parentPath, entry.name).slice(packed.length + 1)).sort();
+  assert.deepEqual(copies, packable, 'The packed copies are not exactly those of the files that shrink');
   for (const path of packable) assert(gunzipSync(readFileSync(join(packed, path))).equals(read(path)), `${path}: the packed copy differs`);
   assert(/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version), 'Expected version X.Y.Z[.N]');
   assert(channel === 'stable' || channel === 'beta', 'Expected stable or beta channel');
