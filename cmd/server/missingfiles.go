@@ -35,17 +35,11 @@ func missingFiles(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 	pg := cfg.Database.Driver != "sqlite"
-	var db *sql.DB
-	if pg {
-		db, err = qmark.Open(cfg.Database.DSN)
-	} else {
-		db, err = sql.Open("sqlite", (&url.URL{Scheme: "file", Path: cfg.Database.SQLitePath(), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}).String())
-	}
+	db, err := openUnmigrated(cfg)
 	if err != nil {
-		return errors.New("cannot open the database") // its error can quote the DSN
+		return err
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
 	has, where, err := storedLookup(cfg)
 	if err != nil {
 		return err
@@ -72,6 +66,34 @@ func missingFiles(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return errors.New("some could not be checked; run it again")
 	}
 	return nil
+}
+
+// openUnmigrated opens cfg's database as it is, on one connection; SQLite read-only.
+func openUnmigrated(cfg *config.Config) (db *sql.DB, err error) {
+	if cfg.Database.Driver != "sqlite" {
+		db, err = qmark.Open(cfg.Database.DSN)
+	} else {
+		db, err = sql.Open("sqlite", (&url.URL{Scheme: "file", Path: cfg.Database.SQLitePath(), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}).String())
+	}
+	if err != nil {
+		return nil, errors.New("cannot open the database") // its error can quote the DSN
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// openReadOnly is openUnmigrated on a session that cannot write.
+func openReadOnly(ctx context.Context, cfg *config.Config) (*sql.DB, error) {
+	db, err := openUnmigrated(cfg)
+	if err != nil || cfg.Database.Driver == "sqlite" {
+		return db, err
+	}
+	db.SetConnMaxLifetime(0) // the one connection stays, and with it the setting
+	db.SetConnMaxIdleTime(0)
+	if _, err := db.ExecContext(ctx, `SET default_transaction_read_only=on`); err != nil {
+		return nil, errors.Join(errors.New("cannot open the database: "+qmark.LogText(err)), db.Close())
+	}
+	return db, nil
 }
 
 // storedLookup looks one object up where cfg's server keeps it, and names that place.

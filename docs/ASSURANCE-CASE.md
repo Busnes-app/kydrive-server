@@ -245,7 +245,11 @@ membership. During restore, a fresh exact terminal record can authorize staging 
 later-joining member. Public recovery proofs verify historical pin changes from the
 previously pinned account key under the recovery era rules. Live access uses the restored
 head until replay validates and installs the witnessed head. Public proofs create no
-account or recovery state.
+account or recovery state. On a multi-tenant server that head opens no content: the vault stays
+closed for reading until its members and files are confirmed, because the restored list may be
+older than a removal (`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A hosted database
+restored in place is reset by `fence-restored-database` before a server runs on it; that order is
+the operator's (`docs/RESTORE.md`).
 
 A publisher can withhold receipts or submit unusable hashes to the witness. This can interrupt
 service. A trusted client must verify the signed log against pinned member keys before it

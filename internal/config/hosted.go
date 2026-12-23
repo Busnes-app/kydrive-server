@@ -16,7 +16,7 @@ var hostedIssuerHosts = []string{"id.krotri.app", "id.staging.krotri.app"}
 // hostedCommands are what a hosted build runs besides the server: the probe, version, the
 // multi-tenant maintenance commands and the capsule backup and recovery path (multi-tenant
 // aware). The others act on a single-tenant install, its local accounts or its directory.
-var hostedCommands = []string{"healthcheck", "version", "accept-replica-config", "storage-seq", "missing-files",
+var hostedCommands = []string{"healthcheck", "version", "accept-replica-config", "storage-seq", "missing-files", "fence-restored-database",
 	"backup-drill", "export-capsule", "deposit", "restore", "restore-reset", "bulk-restore"}
 
 // hostedBulkRestoreEnv turns hosted bulk-restore on; it is off unless set to "on".

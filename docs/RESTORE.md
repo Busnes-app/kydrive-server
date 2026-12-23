@@ -42,7 +42,8 @@ row. A future multi-mode startup records its effective configuration afresh.
 
 ## Vaults and documents after a restore
 
-The restore reset also marks every vault restored. Members can still read a restored vault,
+The restore reset also marks every vault restored. Members can still read a restored vault (not on
+a hosted server: "Restoring a hosted database in place" below),
 but it takes no new version, upload, deletion, membership change or editing session until a
 member's device replays the vault records written after the snapshot
 (`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A removal made after the snapshot is
@@ -158,6 +159,58 @@ exposing the restored cell, let the elected worker scan KyIdentity's group feed 
 `since=0` through its tail and check that the staged changes applied. The scan does not
 archive a workspace whose group is absent rather than explicitly archived. Reconcile
 such workspaces and any restored permissions with the current directory before reopening.
+
+## Restoring a hosted database in place
+
+When the database service itself goes back to an earlier point in time, no capsule is opened and
+nothing resets the database. `kydrive-server fence-restored-database` does. **No KyDrive server may
+start on the restored database before this command has finished**: it would serve sign-ins, links
+and member lists from the time of the backup.
+
+1. Stop every KyDrive server of the cell, and keep whatever starts them (a deployment, a scaler)
+   from doing so. Then restore the database.
+2. Look first. This only reads, on a session that cannot write, and ends with exit status 1:
+
+   ```sh
+   /app/kydrive-server fence-restored-database
+   ```
+
+   Run it with the server's own settings, `KY_CELLS` included. It prints the cells, the schema, the
+   newest activity (is that the time you restored to?), what it would end, and what the
+   witness says about each encrypted folder: `ahead` lists the folders that changed after the
+   backup, `no answer` those it could not check. Folders appear only as IDs.
+3. Do it:
+
+   ```sh
+   /app/kydrive-server fence-restored-database -confirm <cell> \
+     -restore-id <label of the backup> -reason "<why it was restored>"
+   ```
+
+   In one transaction it ends every session, linked computer and phone, service token, sharing
+   link, public link and unfinished upload; closes every encrypted folder; makes KyDrive read
+   KyIdentity's organizations and erasures again from the start; starts new numbers for the storage
+   reports of every organization (as `storage-seq -all` does); and records the restore in the
+   platform log. It is done completely or not at all. The same `-restore-id` a second time changes
+   nothing, so a run whose end you did not see can be repeated.
+
+   It refuses when another session is connected to the database, when the cells are not
+   the ones the database served, when none of the files it looks for is in the configured storage,
+   and when the database is from a newer release. If the witness is ahead of no folder, nothing shows
+   that this database was restored; add `-without-evidence` if you know that it was. The
+   platform log keeps that.
+4. Run `missing-files` to the end (below) and bring back what the database names.
+5. Start KyDrive. It serves customers once it has read both lists to their end (it logs its
+   progress, and alerts after 30 minutes).
+
+Then tell the people of the cell: everyone signs in again and links their computers and
+phones again, and sharing links have to be made again. Files uploaded after the restored time are
+gone from the lists.
+
+**Encrypted folders on a hosted server stay closed after a restore**, also for reading, until a
+manager of the folder has opened it in the web app; until then the others see that a manager has to
+open it. If the folder's members changed after the backup, first someone who saw the last change
+opens it in the same browser as before ("Vaults and documents after a restore" above). On a
+self-hosted server restored folders can be read meanwhile.
 
 ## Finding and bringing back missing file content
 

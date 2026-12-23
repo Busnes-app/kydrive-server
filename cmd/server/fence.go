@@ -1,0 +1,217 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+)
+
+// errNotFenced is the report's end: a script that only looks must not go on as if it had fenced.
+var errNotFenced = errors.New("report only; nothing was changed")
+
+// bucketSample is how many stored objects the fence looks for: a database whose files are not in
+// this bucket is not this cell's.
+const bucketSample = 25
+
+// fenceRestored makes a restored hosted database safe to serve, before any server runs on it: it
+// ends every sign-in, device, token and link of the backup's time, closes each encrypted folder
+// until a member's device has checked it, has KyIdentity's lists read again from the start and
+// starts new report numbers, in one transaction. Without -confirm it only reports.
+func fenceRestored(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("fence-restored-database", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	confirm := fs.String("confirm", "", "the cells this database serves (KY_CELLS); without it, only report")
+	restore := fs.String("restore-id", "", "with -confirm: which restore this is, as the label of the backup")
+	reason := fs.String("reason", "", "with -confirm: why, for the activity log")
+	force := fs.Bool("without-evidence", false, "with -confirm: go on although nothing shows that this database was restored")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *confirm == "" && (*restore != "" || *reason != "" || *force) {
+		return errors.New("fence-restored-database takes no arguments, or -confirm with -restore-id and -reason")
+	}
+	if *confirm != "" && (strings.TrimSpace(*restore) == "" || strings.TrimSpace(*reason) == "") {
+		return errors.New("-confirm needs -restore-id and -reason")
+	}
+	cfg, err := config.LoadExisting()
+	if err != nil {
+		return err
+	}
+	return fenceOn(ctx, cfg, fenceRequest{*confirm, drive.RestoredFence{Restore: *restore, Reason: *reason}, *force}, stdout)
+}
+
+type fenceRequest struct {
+	confirm string
+	fence   drive.RestoredFence
+	force   bool
+}
+
+func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Writer) error {
+	if cfg.Database.Tenancy != drive.TenancyMulti {
+		return errors.New("only for a multi-tenant database; after a capsule restore run restore-reset")
+	}
+	// The name tells this command's own connections from anybody else's (pg_stat_activity).
+	app := "kydrive-fence-" + uuid.NewString()
+	if err := os.Setenv("PGAPPNAME", app); err != nil {
+		return err
+	}
+	r, groups, err := fenceReport(ctx, cfg, app, out)
+	if err != nil {
+		return err
+	}
+	if in.confirm == "" {
+		return errNotFenced
+	}
+	cells := slices.Clone(cfg.Database.Cells)
+	slices.Sort(cells)
+	if in.confirm != strings.Join(cells, ",") {
+		return fmt.Errorf("-confirm %s: this configuration serves %s", in.confirm, cmp.Or(strings.Join(cells, ","), "no cell"))
+	}
+	if !slices.Equal(r.Cells, cells) {
+		return fmt.Errorf("the database served %s, this configuration %s: is it the right one?", cmp.Or(strings.Join(r.Cells, ","), "no cell"), in.confirm)
+	}
+	if r.Fence != nil && r.Fence.Restore == in.fence.Restore {
+		fmt.Fprintf(out, "Already done for %s on %s. Nothing was changed.\n", r.Fence.Restore, r.Fence.At.Format(time.RFC3339))
+		return nil
+	}
+	in.fence.Evidence = fmt.Sprintf("the witness is ahead of %d encrypted folders", len(groups.Ahead))
+	if len(groups.Ahead) == 0 {
+		if !in.force {
+			return errors.New("nothing shows that this database was restored. If you know that it was, add -without-evidence")
+		}
+		in.fence.Evidence = "none; the operator went on without"
+	}
+	if err := inBucket(ctx, cfg); err != nil {
+		return err
+	}
+	in.fence.At = time.Now().UTC()
+	st, err := store.Open(ctx, cfg.Database, cfg.Security.EncryptionKey) // brings an older schema up to date
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	done, err := st.FenceRestored(ctx, in.fence, fmt.Sprintf("ended=%q witness_ahead=%d witness_unsure=%d folders=%d", strings.Join(r.Ends, ", "), len(groups.Ahead), len(groups.Unsure), r.Folders), app)
+	if errors.Is(err, store.ErrFenceSessions) {
+		return fmt.Errorf("%w. Stop every KyDrive server and anything else that uses it, then run this again", err)
+	}
+	if err != nil {
+		return err
+	}
+	if !done {
+		fmt.Fprintln(out, "Already done by another run. Nothing was changed.")
+		return nil
+	}
+	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start.")
+	return nil
+}
+
+// fenceReport prints what a fence would do, on a session that cannot write.
+func fenceReport(ctx context.Context, cfg *config.Config, app string, out io.Writer) (r drive.RestoredReport, g drive.WitnessGroups, err error) {
+	db, err := openReadOnly(ctx, cfg)
+	if err != nil {
+		return r, g, err
+	}
+	defer db.Close()
+	if cfg.Database.Driver != "sqlite" {
+		var name string
+		if err := db.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&name); err != nil {
+			return r, g, err
+		}
+		if name != app {
+			return r, g, errors.New("remove application_name from the database address: this command tells its own connections by that name")
+		}
+	}
+	have, known, err := drive.SchemaVersions(ctx, db)
+	if err != nil {
+		return r, g, err
+	}
+	if have > known {
+		return r, g, fmt.Errorf("the database has schema %d and this release knows %d: use the release that served it, or a newer one", have, known)
+	}
+	if r, err = drive.ReadRestoredReport(ctx, db); err != nil {
+		return r, g, err
+	}
+	fmt.Fprintf(out, "Cells: %s\nSchema: %d (this release: %d)\nNewest activity: %s\nCustomers: %d\n", strings.Join(r.Cells, ","), r.Schema, r.Known, r.LastEvent, r.Customers)
+	if r.Fence != nil {
+		fmt.Fprintf(out, "Last fenced: %s, for %s\n", r.Fence.At.Format(time.RFC3339), r.Fence.Restore)
+	}
+	fmt.Fprintf(out, "Would end: %s\nWould close: %d encrypted folders\n", strings.Join(r.Ends, ", "), r.Folders)
+	switch {
+	case r.Folders == 0:
+	case cfg.Vault.Witness == nil || cfg.Vault.WitnessURL == "":
+		fmt.Fprintln(out, "The witness was not asked: it is not configured.")
+	case have < known:
+		fmt.Fprintln(out, "The witness was not asked: the database has an older schema.")
+	default:
+		g, err = drive.CompareWithWitness(ctx, db, drive.VaultSelfCheckInput{
+			Fetch: vault.WitnessGetter(cfg.Vault.WitnessURL, cfg.Vault.WitnessPins, 5*time.Second), Witness: cfg.Vault.Witness})
+		if err != nil {
+			return r, g, err
+		}
+		fmt.Fprintf(out, "The witness agrees with %d folders, is ahead of %d and gave no usable answer for %d.\n", g.Agree, len(g.Ahead), len(g.Unsure))
+		for _, f := range g.Ahead {
+			fmt.Fprintln(out, "ahead\t"+f)
+		}
+		for _, f := range g.Unsure {
+			fmt.Fprintln(out, "no answer\t"+f)
+		}
+	}
+	return r, g, nil
+}
+
+// inBucket refuses a database none of whose stored files is where this configuration keeps them.
+// Some may be missing: they were purged since the backup (missing-files lists them).
+func inBucket(ctx context.Context, cfg *config.Config) error {
+	db, err := openReadOnly(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	has, _, err := storedLookup(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	asked, found := 0, 0
+	var failed error
+	_, err = drive.FindMissing(ctx, db, cfg.Database.Driver != "sqlite", time.Millisecond, func(ctx context.Context, s drive.Stored) (bool, error) {
+		ok, err := has(ctx, s)
+		if err != nil {
+			failed = err
+			stop()
+			return false, err
+		}
+		if asked++; ok {
+			found++
+		}
+		if asked == bucketSample {
+			stop()
+		}
+		return true, nil
+	}, func(drive.Stored) {}, func(drive.Stored, error) {})
+	switch {
+	case failed != nil:
+		return errors.New("cannot look into the file storage: " + qmark.LogText(failed))
+	case err != nil && !errors.Is(err, context.Canceled):
+		return err
+	case asked > 0 && found == 0:
+		return fmt.Errorf("none of %d files of this database is in this file storage: they don't belong together", asked)
+	}
+	return nil
+}

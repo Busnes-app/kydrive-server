@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
+  point in time.** It runs before any server starts on it, and does in one step what a capsule restore
+  does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
+  the start, and storage reports get new numbers. Without `-confirm` it only reports
+  (`docs/RESTORE.md`, "Restoring a hosted database in place").
+- **On a hosted server, encrypted folders stay closed after a restore until a manager opens them.**
+  The page says so to everybody else. On a self-hosted server restored folders can be read meanwhile,
+  as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
   restore**, instead of one command for each.
 - **Retry no longer saves a file twice in an encrypted workspace.** When the connection was lost

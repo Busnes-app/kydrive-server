@@ -60,6 +60,8 @@ type Store interface {
 	Close() error
 	// ResetAfterRestore invalidates restored bearer grants without changing accounts or content.
 	ResetAfterRestore(context.Context) error
+	// FenceRestored is ResetAfterRestore for a restored multi-tenant database, once per restore.
+	FenceRestored(ctx context.Context, f drive.RestoredFence, report, app string) (bool, error)
 }
 
 // LogoutToken is a back-channel logout token's jti and expiry. The zero value spends nothing.
