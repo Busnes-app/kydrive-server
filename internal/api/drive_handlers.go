@@ -708,7 +708,7 @@ func (s *Server) driveCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, 201, map[string]any{"id": id, "token": token, "expires": s.now().UTC().Add(drive.ServiceTokenMaxTTL).Unix()})
+	s.writeJSON(w, 201, map[string]any{"id": id, "token": token, "expires": drive.ServiceTokenExpiry(r.Context(), s.now())})
 }
 
 func (s *Server) driveRenewToken(w http.ResponseWriter, r *http.Request) {

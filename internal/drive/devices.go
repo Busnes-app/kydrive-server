@@ -98,9 +98,13 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
 		return "", ErrDenied
 	}
-	login, loginAt, err := approvingLogin(ctx)
+	login, err := approvingLogin(ctx)
 	if err != nil {
 		return "", err
+	}
+	loginAt := unixOrZero(login.proved())
+	if platform == VaultBrowserPlatform {
+		loginAt = unixOrZero(login.At)
 	}
 	var hardExp int64
 	if platform == VaultBrowserPlatform && s.Multi() {
@@ -120,7 +124,7 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 		}
 		now := s.nowTime().UTC()
 		if platform != VaultBrowserPlatform { // a vault browser follows its own sign-in
-			if err := signedOutEverywhere(ctx, tx, user, "", now); err != nil {
+			if err := signedOutEverywhere(ctx, tx, user, "", grantedAt(ctx, now)); err != nil {
 				return err
 			}
 		}
@@ -132,16 +136,19 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 
 // approvingLogin is the browser sign-in a device code binds to, so a logout of it deletes the
 // code and redemption needs it live. A code without one is never issued.
-func approvingLogin(ctx context.Context) (Login, int64, error) {
+func approvingLogin(ctx context.Context) (Login, error) {
 	login, _ := ctx.Value(loginKey{}).(Login)
 	if login.TokenHash == "" {
-		return Login{}, 0, ErrDenied
+		return Login{}, ErrDenied
 	}
-	var at int64
-	if !login.At.IsZero() {
-		at = login.At.Unix()
+	return login, nil
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
 	}
-	return login, at, nil
+	return t.Unix()
 }
 
 // ApprovePhone returns a one-time code, valid 120 seconds, that the signed-in user shows as a
@@ -151,7 +158,7 @@ func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
 		return "", ErrDenied
 	}
-	login, loginAt, err := approvingLogin(ctx)
+	login, err := approvingLogin(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -164,10 +171,10 @@ func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 			return err
 		}
 		now := s.nowTime().UTC()
-		if err := signedOutEverywhere(ctx, tx, user, "", now); err != nil {
+		if err := signedOutEverywhere(ctx, tx, user, "", grantedAt(ctx, now)); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,org_id) VALUES(?,?,'','','',?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, now.Add(phoneCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, user)
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,org_id) VALUES(?,?,'','','',?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, now.Add(phoneCodeLife).Unix(), login.SSOSID, unixOrZero(login.proved()), login.TokenHash, user)
 		return err
 	})
 	return code, err
@@ -337,12 +344,13 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		}
 		token = DevicePrefix + secret256()
 		deviceID = uuid.NewString()
-		// Only a vault browser lives and dies with the sign-in; a linked computer or phone outlives it.
-		bindSID, bindHash, bindAt := ssoSID, sessionHash, loginAt
+		// Only a vault browser lives and dies with the sign-in; a linked computer or phone outlives
+		// it. Their login_at only tells a sign-out everywhere when that sign-in was last proved.
+		bindSID, bindHash := ssoSID, sessionHash
 		if platform != VaultBrowserPlatform {
-			bindSID, bindHash, bindAt = "", "", 0
+			bindSID, bindHash = "", ""
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, bindAt, bindHash, hardExp, user); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, loginAt, bindHash, hardExp, user); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "device.linked", deviceID)

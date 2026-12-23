@@ -878,7 +878,11 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 		if !s.allowDedicated(w, r, a.Installer, a.InstallerErr) {
 			return
 		}
-		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, HardExpiresAt: sess.HardExpiresAt})
+		proved := sess.StepUpAt
+		if sess.BoundStepUpAt.After(proved) {
+			proved = sess.BoundStepUpAt
+		}
+		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, Proved: proved, HardExpiresAt: sess.HardExpiresAt})
 		ctx = context.WithValue(ctx, sessionKey{}, sess)
 		h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 	}

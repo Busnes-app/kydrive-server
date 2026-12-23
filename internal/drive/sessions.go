@@ -19,12 +19,31 @@ func tokenHash(token string) string {
 type loginKey struct{}
 
 // Login is the browser sign-in a request acts through: its session token hash, the identity
-// provider's sid ("" for a local sign-in), when its credentials were verified, and its absolute
-// ceiling (zero in single mode).
+// provider's sid ("" for a local sign-in), when its credentials were verified, when its person
+// was last confirmed (a step-up, or zero), and its absolute ceiling (zero in single mode).
 type Login struct {
 	TokenHash, SSOSID string
-	At                time.Time
+	At, Proved        time.Time
 	HardExpiresAt     time.Time
+}
+
+// proved is the last proof of who is behind the sign-in.
+func (l Login) proved() time.Time {
+	if l.Proved.After(l.At) {
+		return l.Proved
+	}
+	return l.At
+}
+
+// grantedAt is the time a credential issued at now counts from for a sign-out everywhere: the
+// last proof behind the request. A session can go on after that sign-out until its own logout
+// arrives, so the time of the request alone proves nothing.
+func grantedAt(ctx context.Context, now time.Time) time.Time {
+	login, _ := ctx.Value(loginKey{}).(Login)
+	if at := login.proved().UTC(); !at.IsZero() && at.Before(now) {
+		return at
+	}
+	return now
 }
 
 // WithLogin binds the credentials minted through ctx to l: liveLogin refuses them once that
@@ -61,7 +80,8 @@ func (s *Store) liveLogin(ctx context.Context, tx *sql.Tx) error {
 }
 
 // everywhereFence outlives what a sign-out everywhere can still race: a transaction that is open,
-// and this server's clock running behind KyIdentity's.
+// this server's clock running behind KyIdentity's, and the five minutes a step-up from before it
+// stays usable in an older session (api.stepUpWindow).
 const everywhereFence = 10 * time.Minute
 
 // everywhereProvider is the sso_subject_logouts provider of a sign-out everywhere in org ("" for
@@ -69,8 +89,8 @@ const everywhereFence = 10 * time.Minute
 // deletes it with the other expired fences.
 func everywhereProvider(provider, org string) string { return "everywhere/" + provider + "/" + org }
 
-// signedOutEverywhere refuses, inside tx, a service token or link code that user issues at a time
-// a sign-out everywhere already covers. RevokeLinkedDevices ends only the rows it sees; reading
+// signedOutEverywhere refuses, inside tx, a service token or link code that user issues and that
+// counts from a time (grantedAt) a sign-out everywhere already covers. RevokeLinkedDevices ends only the rows it sees; reading
 // its fence here makes a serializable database put one of the two transactions first. The
 // credential belongs to workspace's org, or to user's own when workspace is "".
 func signedOutEverywhere(ctx context.Context, tx *sql.Tx, user, workspace string, at time.Time) error {
@@ -107,17 +127,17 @@ const (
 	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
 
-	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND julianday(created)<julianday(?)`
+	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (julianday(created)<julianday(?) OR (login_at>0 AND login_at<?))`
 	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
 
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved before a time in
-// whole seconds. A code's approval is its expiry less its life; only a phone's code has no platform.
-var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-(CASE WHEN platform='' THEN ` + codeLifeSQL(phoneCodeLife) + ` ELSE ` + codeLifeSQL(deviceCodeLife) + ` END)<?`
+// whole seconds, or through a sign-in last proved before it. A code's approval is its expiry less its life; only a phone's code has no platform.
+var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (expires-CASE WHEN platform='' THEN ` + codeLifeSQL(phoneCodeLife) + ` ELSE ` + codeLifeSQL(deviceCodeLife) + ` END<? OR (login_at>0 AND login_at<?))`
 
 // serviceTokensOfSubjectSQL finds the service tokens made or renewed before a time in whole
-// seconds, expired ones too, so none is left to renew. A token's creation is its expiry less
-// ServiceTokenMaxTTL. It scans the table, which holds a few rows per workspace and has no index
+// seconds, expired ones too, so none is left to renew. The time a token counts from is its expiry
+// less ServiceTokenMaxTTL (ServiceTokenExpiry). It scans the table, which holds a few rows per workspace and has no index
 // by user.
 var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?`
 
@@ -198,10 +218,10 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 	if cutoff.Nanosecond() > 0 {
 		limit++
 	}
-	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
+	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit, limit); err != nil {
 		return 0, err
 	}
-	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano))
+	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano), limit)
 	if err != nil {
 		return 0, err
 	}

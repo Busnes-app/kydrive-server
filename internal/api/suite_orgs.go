@@ -139,7 +139,8 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 			return err
 		}
 		if len(orgs) == 0 || next <= since || !replaying && next >= orgs[len(orgs)-1].Revision {
-			// The feed's head: the mirror is fresh.
+			// The feed's head: the mirror is fresh. A read that stopped at the client's page cap
+			// returns one less than its last revision, so it is not taken for the head.
 			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since))
 			if err != nil {
 				return err
