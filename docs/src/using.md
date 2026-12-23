@@ -12,7 +12,9 @@ Shared workspaces belong to the workspace, so files survive employee offboarding
 
 Use versions and trash to recover earlier content; both count toward quota. Linked desktop and Android clients have their own enrolment and revocation workflows. Confirm server/client compatibility before depending on automatic desktop saves.
 
-Signing out everywhere (KyIdentity's Sign out other sessions, a password change or reset, or an administrator revoking your sessions) disconnects every linked computer and phone, and each must be linked again. Files on a computer stay. An ordinary sign-out disconnects nothing.
+Signing out everywhere (KyIdentity's Sign out other sessions, a password change or reset, or an administrator revoking your sessions) disconnects every linked computer and phone, and each must be linked again. Files on a computer stay. It also ends the service tokens you made or renewed. An ordinary sign-out ends none of these.
+
+A service token, which a workspace manager makes for a script, also ends when a manager revokes it, after 90 days, and when you lose the access to the workspace that it uses.
 
 ## Backups
 
