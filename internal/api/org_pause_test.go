@@ -277,6 +277,9 @@ func TestAccountUpdateReason(t *testing.T) {
 		// served once the app is on.
 		send("user.updated", false, 3, `"org_not_active"`)
 		revoked(t, "app off after access ended", c)
+		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='inactive'`); n != 1 {
+			t.Fatal("a pause replaced an ended access")
+		}
 		send("user.updated", true, 4, "")
 		revoked(t, "active again", c)
 		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='active'`); n != 1 {
