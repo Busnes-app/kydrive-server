@@ -110,13 +110,34 @@ const isCheckpoint = (v: unknown): v is Checkpoint => record(v) && record(v.head
 // restored in between.
 const sameCheckpoint = (a: Checkpoint | null, b: Checkpoint | null) => a?.head.hash === b?.head.hash && (a?.restored_ms ?? 0) === (b?.restored_ms ?? 0);
 const invalid = () => new Error('Invalid vault response');
+const digest = async (data: string | ArrayBuffer) => toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', typeof data === 'string' ? new TextEncoder().encode(data) : data)));
 
 // Stale is an upload sealed against a head or generation the server no longer holds.
 class Stale extends Error { constructor() { super('The encrypted workspace changed while this was prepared. Try again.'); } }
 
+// Sessionless is an upload whose version is not saved and never will be, and whose session is gone
+// with its content: it is sealed again.
+class Sessionless extends Error {}
+
 // Sending is a sealed upload and how far it came: its session, the bytes the server has, whether
-// its version is saved, and whether placing its file was tried.
-type Sending = { id: string; manifest: Manifest; sealed: Blob; url: string; offset: number; saved: boolean; placing: boolean };
+// its version was sent and is not known to be saved or refused (asked), is saved, and whether placing
+// its file was tried. sealed goes once the server has all of it: what is left needs the manifest only.
+// counted is false while offset is what a refusal named, which confirms no part.
+type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; asked: boolean; saved: boolean; placing: boolean };
+// Kept is what a retry of the same upload goes on with (upload). content is a digest of the file as it
+// was read first: sealed again, it has to be the same.
+export type Kept = { sending?: Sending; content?: string };
+// FILE_CHANGED: the browser holds a file by reference, so what is there can change or go.
+export const FILE_CHANGED = 'The file on this computer was changed, moved or deleted, or can no longer be read, so it was not saved. Choose it again to upload it.';
+// CHECKING is shown while an upload that may be saved is checked again, and MAYBE_SAVED once the
+// page stops trying by itself.
+export const CHECKING = 'This file may already be saved. Checking again…';
+export const MAYBE_SAVED = 'This file may already be saved, but the connection was lost before that could be checked. Retry checks first and never saves it twice.';
+// NOT_THERE: the answer said saved, and the checked history does not have it, as when a proxy answers by itself.
+const NOT_THERE = 'The server said this was saved, but it is not in the workspace. Try again.';
+const CHECK_AGAIN = [2_000, 5_000, 15_000];
+// unanswered tells a request or check that got no answer from one that was refused.
+const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRecorded || e instanceof Held || e instanceof HttpError && e.status >= 500;
 
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
@@ -187,7 +208,7 @@ const REFUSALS: Record<string, string> = {
   reserve_missing: NO_RESERVE_CONFIG,
 };
 const REFUSED = 'This workspace\'s encrypted history could not be checked. Do not add files; tell your administrator.';
-const HELD = 'An earlier change to this workspace is not yet recorded for your other devices. Try again shortly.';
+class Held extends Error { constructor() { super('An earlier change to this workspace is not yet recorded for your other devices. Try again shortly.'); } }
 const NO_LOCKS = 'This browser can\'t keep two tabs from changing this workspace\'s records at once, so encrypted files don\'t open here. Use a current browser.';
 // MEMBERS_MOVED: the membership head moved during a check; the vault is opened again first.
 const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
@@ -1183,11 +1204,18 @@ export class VaultSession {
       if (this.verified !== vault) await this.check();
       this.verified = '';
       const members = async () => Date.now() - this.membersAt < 30_000 ? this.need(vault).checkpoint : this.fresh();
-      if (this.assured.held) throw new Error(this.assured.warning || (this.assured.signIn ? SIGN_IN_AGAIN : HELD));
+      this.settled();
       const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry(members) });
       localStorage.setItem(intent.key, intent.intent);
       try { return await send(intent.header, members); } finally { await this.check(); }
     }));
+  }
+
+  // settled refuses while the last check left an intent of this browser without an answer.
+  private settled() {
+    if (!this.assured.held) return;
+    const why = this.assured.warning || this.assured.signIn && SIGN_IN_AGAIN;
+    throw why ? new Error(why) : new Held();
   }
 
   // forwardFeed gives the witness the receipts it lacks of one feed epoch, whose log is length long
@@ -1315,12 +1343,22 @@ export class VaultSession {
     const { vault } = this.need(expect);
     for (let attempt = 0; ; attempt++) {
       let checkpoint: Checkpoint | undefined, op: unknown;
-      const r = await this.write(vault, async members => {
-        // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
-        checkpoint = await members();
-        op = this.b.call('treeChange', input);
-        return { Op: op };
-      }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
+      // In one hold of the lock: another check must not run before this one's tree is asked.
+      const r = await this.locked(vault, async () => {
+        const r = await this.write(vault, async members => {
+          // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
+          checkpoint = await members();
+          op = this.b.call('treeChange', input);
+          return { Op: op };
+        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
+        if (input.Action !== 'create') return r;
+        // The check that ends the write has passed: only what it found makes the answer a success or a refusal (landed).
+        if (this.all().some(i => i.id === input.Item)) return null;
+        this.settled();
+        if (r.ok) throw new TypeError(NOT_THERE);
+        return r;
+      });
+      if (!r) return;
       if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
       await response(r);
       return;
@@ -1333,8 +1371,12 @@ export class VaultSession {
   // A stopped org pauses it (paused hears): it asks again every ORG_PAUSE and goes on where it
   // was. turn runs its work among the page's other work; while it waits it holds neither a turn
   // nor a lock, so whatever else the user does gets the server's refusal at once.
-  async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work()): Promise<void> {
-    let sending: Sending | undefined, resealed = false, reopen = false, waited = false, waiting = false;
+  // Once its version was sent an upload may be saved, whatever the answer was: a proxy's can come in
+  // place of the server's. Sealed again it would be another file, so it goes on with what it sealed
+  // until a check tells: a few times by itself (paused hears why), then in the next call with the
+  // same kept. A refusal before that point starts over.
+  async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean, why?: string) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work(), kept: Kept = {}): Promise<void> {
+    let resealed = false, reopen = false, waited = false, waiting = false, checks = 0;
     const went = () => { if (waiting) { waiting = false; paused(false); } };
     return this.saved(async () => {
       for (;;) {
@@ -1344,12 +1386,23 @@ export class VaultSession {
             if (this.active) this.need(target);
             // An open the stop cut short, here or by the user, leaves no vault open.
             if (reopen || waited && !this.active) { await this.reopen(target); reopen = false; }
-            sending ??= await this.seal(target, file, progress, replace);
-            await this.send(target, sending, done => { went(); progress(0.5 + done / sending!.sealed.size / 2); }, replace ? undefined : { parent, name });
+            const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
+            await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name });
+            kept.sending = undefined;
           });
         } catch (e) {
-          if (e instanceof Stale && !resealed) { resealed = reopen = true; sending = undefined; continue; }
-          if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) throw e;
+          const s = kept.sending, maybe = !!s && (s.asked || s.saved);
+          if (e instanceof Sessionless) { kept.sending = undefined; continue; }
+          if (e instanceof Stale && !resealed) { resealed = reopen = true; kept.sending = undefined; continue; }
+          if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) {
+            if (!maybe) kept.sending = undefined;
+            if (!maybe || !unanswered(e)) throw e;
+            if (checks === CHECK_AGAIN.length) throw new Error(MAYBE_SAVED);
+            waited = waiting = true;
+            paused(true, CHECKING);
+            await pause(CHECK_AGAIN[checks++]);
+            continue;
+          }
         }
         waited = waiting = true;
         paused(true);
@@ -1358,7 +1411,7 @@ export class VaultSession {
     }).finally(went);
   }
 
-  private async seal(target: string, file: File, progress: (fraction: number) => void, replace?: Item): Promise<Sending> {
+  private async seal(target: string, file: File, progress: (fraction: number) => void, replace: Item | undefined, kept: Kept): Promise<Sending> {
     this.need(target);
     // Nothing is signed after a check that did not pass, such as the one that closed the file before.
     if (this.checked !== target) await this.sync();
@@ -1366,17 +1419,21 @@ export class VaultSession {
     await this.fresh(); // the manifest names the head of the newest verified checkpoint
     const handle = this.b.call<number>('sealBegin', { File: id, Number: replace ? replace.latest + 1 : 1 });
     const parts: Blob[] = [];
+    let content = '';
     try {
       for (let at = 0; at < file.size; at += SLICE) {
-        parts.push(new Blob([this.b.bytes('sealWrite', handle, new Uint8Array(await file.slice(at, at + SLICE).arrayBuffer())) as Uint8Array<ArrayBuffer>]));
+        const slice = await file.slice(at, at + SLICE).arrayBuffer().catch(() => { throw new Error(FILE_CHANGED); });
+        content = await digest(content + await digest(slice));
+        parts.push(new Blob([this.b.bytes('sealWrite', handle, new Uint8Array(slice)) as Uint8Array<ArrayBuffer>]));
         progress(Math.min(at + SLICE, file.size) / file.size / 2);
       }
+      if ((kept.content ??= content) !== content) throw new Error(FILE_CHANGED);
     } catch (e) { this.b.call('streamClose', { Handle: handle }); throw e; }
     const end = this.b.call<{ manifest: Manifest; tail: string }>('sealEnd', { Handle: handle });
     parts.push(new Blob([fromBase64(end.tail ?? '')]));
     const sealed = new Blob(parts);
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
-    return { id, manifest: end.manifest, sealed, url: '', offset: 0, saved: false, placing: false };
+    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, asked: false, saved: false, placing: false };
   }
 
   // send uploads the ciphertext through a resumable session and completes it as a feed write,
@@ -1387,12 +1444,24 @@ export class VaultSession {
   // completion's first check runs, which then serves as that write's check. s holds how far it
   // came: a paused upload is sent again from there.
   private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }) {
+    const size = s.manifest.size;
+    if (s.asked) {
+      await this.sync();
+      this.landed(s);
+      if (!s.saved) {
+        // The server may have dropped the session with the cancelled intent. Until it says so itself
+        // the upload stays as it is (asked).
+        s.asked = true;
+        if (await this.sessionGone(s.url, size)) throw new Sessionless();
+        s.asked = false;
+      }
+    }
     if (!s.url && !s.saved) {
       const begun = await this.request('POST', `/api/vaults/${vault}/files/${s.id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(s.manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
       if (begun.status === 409) throw new Stale();
       const start = await response(begun);
       if (!record(start)) throw invalid();
-      if (start.committed === true) s.saved = true;
+      if (start.committed === true) s.saved = true; // the check below decides
       else {
         if (typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();
         s.url = `/api/vault-uploads/${start.id}`;
@@ -1402,46 +1471,80 @@ export class VaultSession {
     }
     let failures = 0;
     const put = async (until: number) => { while (s.offset < until) {
-      const end = Math.min(s.offset + CHUNK, s.sealed.size);
+      if (!s.sealed) throw new Sessionless();
+      const end = Math.min(s.offset + CHUNK, size);
       const chunk = new Uint8Array(await s.sealed.slice(s.offset, end).arrayBuffer());
       let r: Response;
-      try { r = await this.request('PUT', s.url, chunk, { 'Content-Range': `bytes ${s.offset}-${end - 1}/${s.sealed.size}` }); } catch (e) {
+      try { r = await this.request('PUT', s.url, chunk, { 'Content-Range': `bytes ${s.offset}-${end - 1}/${size}` }); } catch (e) {
         if (e instanceof DeviceWiped || ++failures > 3) throw e;
         await pause(1000 * 2 ** failures);
         const at = await this.api('GET', s.url).catch(() => null);
-        if (record(at) && typeof at.received === 'number') s.offset = at.received;
+        if (record(at) && typeof at.received === 'number') { s.offset = at.received; s.counted = true; }
         continue;
       }
       const resume = Number(r.headers.get('Upload-Offset'));
-      if (r.status === 409 && r.headers.has('Upload-Offset') && Number.isSafeInteger(resume) && resume !== s.offset) { s.offset = resume; continue; }
+      if (r.status === 409 && r.headers.has('Upload-Offset') && Number.isSafeInteger(resume) && resume !== s.offset) { s.offset = resume; s.counted = false; continue; }
       await response(r);
-      s.offset = end; failures = 0;
+      s.offset = end; s.counted = true; failures = 0;
       progress(s.offset);
     } };
-    if (!s.saved) await put(s.sealed.size - CHUNK);
+    if (!s.saved) await put(size - CHUNK);
     await this.locked(vault, async () => {
       if (s.saved) {
-        // Saved before a pause, which may have cut short the check that follows a write, and the
-        // server may have taken the item too.
+        // Saved before a pause or a lost answer, which may have cut short the check that follows a
+        // write, and the server may have taken the item too. Someone may have moved it since.
         await this.check();
-        if (s.placing && place && this.list(place.parent).some(i => i.id === s.id)) return;
+        this.landed(s);
+        if (!s.saved) throw invalid();
+        if (s.placing && this.all().some(i => i.id === s.id)) return;
       } else {
         // Both settle before either's failure is passed on, so no request or device run is left going.
-        const [checked, sent] = await Promise.allSettled([this.check(), put(s.sealed.size)]);
+        const [checked, sent] = await Promise.allSettled([this.check(), put(size)]);
         if (checked.status === 'rejected') throw checked.reason;
         if (sent.status === 'rejected') throw sent.reason;
         // The completion is the version's feed write: it carries the version's intent.
         const done = await this.write(vault, async () => ({ Revision: s.manifest }), async (header, members) => {
-          const r = await this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await members()), 'KyDrive-Vault-Intent': header });
-          s.saved = r.ok;
-          return r;
+          const checkpoint = jsonHeader(await members());
+          s.asked = true;
+          if (s.offset === size && s.counted) s.sealed = undefined; // the server confirmed every part
+          return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header });
         });
-        await response(done);
+        // The check that ends the write has passed: only what it found makes the answer a success or a refusal.
+        this.landed(s);
+        if (!s.saved) {
+          s.asked = done.ok || done.status >= 500; // asked again (upload)
+          await response(done);
+          throw new TypeError(NOT_THERE);
+        }
       }
       if (!place) return;
       s.placing = true;
       await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault);
     });
+  }
+
+  // sessionGone asks for an upload session that has every byte, and ends one that lost some of them.
+  // Only KyDrive's own answer counts: one that can't be read, as a proxy's, is no answer.
+  private async sessionGone(url: string, size: number): Promise<boolean> {
+    const known = async (r: Response) => {
+      const said: unknown = await r.clone().json().catch(() => null);
+      if (r.status === 404 && record(said) && typeof said.error === 'string') return null;
+      if (r.status === 404 || r.ok && r.status !== 204 && !(record(said) && typeof said.received === 'number')) throw new TypeError('No readable answer');
+      await response(r);
+      return said as { received: number } | null;
+    };
+    const at = await known(await this.request('GET', url));
+    if (at && at.received !== size) await known(await this.request('DELETE', url));
+    return !at || at.received !== size;
+  }
+
+  // landed tells from the tree of the check that just passed whether the version in s, whose
+  // completion was sent, is saved. Once its intent is settled the version is in the feed or can never
+  // be; until then it stays open (settled).
+  private landed(s: Sending) {
+    s.saved = this.b.call<boolean>('treeHolds', s.manifest);
+    if (!s.saved) this.settled();
+    s.asked = false;
   }
 
   // download streams the version the verified tree names through the WebAssembly, which opens

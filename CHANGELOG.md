@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Retry no longer saves a file twice in an encrypted workspace.** When the connection was lost
+  just as a file was saved, the upload showed an error, and Retry saved the file a second time.
+  The page now says that the file may already be saved and checks that by itself. If it can't,
+  Retry looks for the file first and only does what is missing. This also holds when a proxy
+  answers in place of the server, with an error or with a success.
 - **Encrypted workspaces with many files stay fast.** Every check downloaded and verified the
   whole history of the workspace, three times for each uploaded file. While the page is open it
   now asks only for what is new since its last check, starting with the last entry it verified.

@@ -357,3 +357,34 @@ func TestMembershipRoles(t *testing.T) {
 		t.Fatal("a demoted member began a revision")
 	}
 }
+
+// A file sealed again has nothing of the first try: a page does so when that one was lost.
+func TestSealAgainIsFresh(t *testing.T) {
+	v := newTreeVault(t)
+	file := uuid.NewString()
+	seal := func() ([]byte, SealedRevision) {
+		s, err := v.ed.BeginSeal(RevisionInput{File: file, Number: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := s.Write(bytes.Repeat([]byte("private"), 20_000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		end, err := s.End()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(out, end.Body...), end
+	}
+	a, first := seal()
+	b, second := seal()
+	if first.Manifest.Digest == second.Manifest.Digest || bytes.Equal(first.Manifest.Signature, second.Manifest.Signature) {
+		t.Fatal("two seals share a manifest")
+	}
+	// The recipient's stanza holds the file key, and each 64 KiB chunk is sealed under a key of its own.
+	at := bytes.Index(a, []byte("\n--- "))
+	if at < 0 || bytes.Equal(a[:at], b[:at]) || bytes.Equal(a[len(a)-1000:], b[len(b)-1000:]) {
+		t.Fatal("two seals share a key")
+	}
+}
