@@ -28,7 +28,7 @@ import type { Entitled, Item, Kept, VaultConfig, VaultSession } from './client';
 // The "Code not verified" notice shows boxed under the app frame's legal footer (useCodeNotice).
 export { NOTICE } from '../components/LegalFooter';
 
-type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
+type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'relink' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<void> };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Tree = { dirs: string[][]; files: Entry[] };
@@ -52,9 +52,9 @@ function deviceMessage(e: unknown): string | null {
   if (!refused(e)) return null;
   if (keyringScope() && staleDevice(e)) return 'This browser could not be linked to your drive again. Reload the page; if this keeps happening, tell your administrator.';
   if (e.message === 'device_wipe_pending' || (e.message === 'device_revoked' && e.wipe !== false)) return 'This browser was removed from your account, so it cannot open encrypted files.';
-  if (e.message === 'device_revoked') return 'The link between this browser and your drive has ended (signing out or removing the browser ends it), so it cannot open encrypted files.';
+  if (e.message === 'device_revoked') return 'The link between this browser and your drive has ended (signing out or removing the browser ends it).';
   if (!staleDevice(e)) return null;
-  return 'The server no longer recognises this browser (it was removed, or the server was restored). Your encryption key is still saved in this browser, so do not clear its site data; tell your administrator.';
+  return 'The server no longer recognises this browser (it was removed, or the server was restored).';
 }
 
 const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
@@ -188,6 +188,12 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
       return;
+    }
+    // Self-hosted: the user links the browser again with the passphrase (hosted accounts: relink).
+    if (staleDevice(e) && !keyringScope()) {
+      setItems([]); setFolders([]); setPeople([]); setWaiting([]);
+      setNewFolder(null); setEdit(null); setSharing(null);
+      setPhase('relink');
     }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
   }, []);
@@ -353,8 +359,9 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     setPassphrase(''); setAgain(''); setRecoveryInput('');
     if (typeof shown === 'string') { setRecovery(shown); setPhase('recovery'); } else await open(session);
   });
+  const approve = (body: Record<string, string>) => stepUp(() => change('/api/devices/approve', 'POST', body));
   const link = () => session && run(async () => {
-    const kind = await session.link(body => stepUp(() => change('/api/devices/approve', 'POST', body)));
+    const kind = await session.link(approve);
     setPhase(kind === 'new' ? 'new-key' : 'restore');
   });
 
@@ -539,6 +546,10 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       <p>Enter the passphrase that protects your encryption key on this browser.</p>
       {passphraseFields(false)}
       <div className="button-row"><button disabled={busy || !passphrase}>Unlock</button></div></form>)
+    : phase === 'relink' ? keyPanel('Link this browser again', <form className="form" onSubmit={e => { e.preventDefault(); if (passphrase) void keyStep(s => s.relinkKept(approve, passphrase)); }}>
+      <p>Your encryption key is still saved in this browser, so do not clear its site data. Enter its passphrase to link the browser to your account again. If the server lost your key, it gets the same one back, and you get a new recovery key in place of the old one.</p>
+      {passphraseFields(false)}
+      <div className="button-row"><button disabled={busy || !passphrase}>Link this browser again</button></div></form>)
     : phase === 'recovery' ? keyPanel('Save your recovery key', <>
       <p>This is the only time your recovery key is shown. Store it somewhere safe, away from this device: on paper or in a password manager.</p>
       <p className="alert alert-warn">If you lose every device with your encryption key and this recovery key, nobody can open your personal files again, not even your administrator.</p>

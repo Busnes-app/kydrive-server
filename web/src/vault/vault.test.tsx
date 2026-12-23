@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
+import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
 import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Kept } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
+import type { Histories } from './history';
 import { PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
@@ -787,6 +788,123 @@ describe('vault client', () => {
     recs.pop(); // the server and witness are restored to the older head
     await expect(s.open(vault)).rejects.toThrow('rolled back');
     expect(head().sequence).toBe(first + 1);
+  });
+
+  // memory is a browser's saved histories (IndexedDB, which jsdom lacks).
+  const memory = () => {
+    const kept = new Map<string, unknown>();
+    const store: Histories = {
+      get: async (u, v) => structuredClone(kept.get(`${u}:${v}`)),
+      put: async (u, v, h) => { kept.set(`${u}:${v}`, structuredClone(h)); },
+      forget: async u => { for (const k of kept.keys()) if (k.startsWith(u + ':')) kept.delete(k); },
+    };
+    return { kept, store };
+  };
+  // changedAfterBackup: u9 joined after the backup, this browser opened the workspace since, and
+  // the server was restored: it lost that record and u9's key. The witness lost nothing.
+  async function changedAfterBackup(seen = true) {
+    await readyVault();
+    const vault = [...fake.records.keys()][0], { kept, store } = memory();
+    const s = new VaultSession('u1', config, fake.bridge, location.origin, store);
+    await s.open(vault);
+    const before = fake.records.get(vault)!, last = before.at(-1)!;
+    const added = { vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } };
+    fake.records.set(vault, [...before, added]);
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    if (seen) await s.open(vault);
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
+    fake.records.set(vault, before);
+    fake.keys.delete('u9');
+    fake.restored.add(vault);
+    // The witness never moves back, whatever the restored server forwards to it.
+    const checkpoint = fake.checkpoints.get('log-' + vault)!;
+    const server = fake.fetch;
+    fake.fetch = async (input, init) => { const r = await server(input, init); fake.checkpoints.set('log-' + vault, checkpoint); return String(input).startsWith('/api/vault-witness/log-') ? Response.json(checkpoint) : r; };
+    vi.stubGlobal('fetch', fake.fetch);
+    return { s, vault, kept, store, added, before };
+  }
+
+  it('gives a restored server back the membership changes this browser saw, and opens', async () => {
+    const { s, vault, added } = await changedAfterBackup();
+    await s.open(vault);
+    expect(fake.replays).toEqual([expect.objectContaining({ records: [added] })]);
+    expect(fake.records.get(vault)!.at(-1)).toEqual(added);
+    expect(fake.restored.has(vault)).toBe(false);
+    await s.loadTree();
+    expect(s.members().map(m => m.user)).toContain('u9');
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {}); // writable again
+    // Everyone else opens it now; nothing is given twice.
+    await s.open(vault);
+    expect(fake.replays).toHaveLength(1);
+  });
+
+  it('opens without the key of a member whom the restored server forgot, when this browser holds it', async () => {
+    const { s, vault, added } = await changedAfterBackup();
+    fake.records.get(vault)!.push(added); fake.restored.delete(vault); // another browser gave the record back
+    await s.open(vault);
+    expect(fake.replays).toHaveLength(0);
+    const fresh = new VaultSession('u1', config, fake.bridge, location.origin, memory().store);
+    await expect(fresh.open(vault)).rejects.toThrow('that person must open Drive once');
+  });
+
+  it('says what brings back membership changes this browser never saw', async () => {
+    const { s, vault } = await changedAfterBackup(false);
+    await expect(s.open(vault)).rejects.toThrow('Someone who opened the workspace after the last change must open it once more');
+    expect(fake.replays).toHaveLength(0);
+  });
+
+  it('reads the history again when another device gave the records back first', async () => {
+    const { s, vault, added } = await changedAfterBackup();
+    const server = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/replay') && fake.restored.delete(vault)) fake.records.get(vault)!.push(added);
+      return server(input, init);
+    });
+    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    expect((await s.open(vault)).members.map(m => m.user)).toContain('u9');
+    expect(fake.records.get(vault)!.filter(r => r.sequence === added.sequence)).toHaveLength(1);
+  });
+
+  it('refuses a shorter list of members from a server that was not restored', async () => {
+    const { s, vault, before } = await changedAfterBackup();
+    fake.restored.delete(vault);
+    await expect(s.open(vault)).rejects.toThrow('older than this browser has seen');
+    expect(fake.replays).toHaveLength(2); // once more after reading again
+    expect(fake.records.get(vault)).toEqual(before);
+    expect(() => s.members()).toThrow(); // nothing stays open
+  });
+
+  it('refuses a server log this browser\'s history does not extend, and sends it nothing', async () => {
+    const { s, vault } = await changedAfterBackup();
+    const server = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await server(input, init);
+      if (!String(input).includes('/records')) return r;
+      const page = await r.json() as { head: { hash: string } };
+      page.head.hash = 'fork';
+      return Response.json(page);
+    });
+    await expect(s.open(vault)).rejects.toThrow('older than this browser has seen');
+    expect(fake.replays).toHaveLength(0);
+  });
+
+  it('keeps the history it saw while the server is briefly unavailable, and forgets it on a wipe', async () => {
+    const { s, vault, kept } = await changedAfterBackup();
+    const server = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/replay') ? Response.json({ error: 'Try again' }, { status: 503 }) : server(input, init));
+    await expect(s.open(vault)).rejects.toThrow('Try again');
+    expect((kept.get('u1:' + vault) as { records: unknown[] }).records).toHaveLength(fake.records.get(vault)!.length + 1);
+    kept.set('u2:' + vault, {});
+    s.useKeyring({ seal: async (_p, b) => b, open: async (_p, b) => b }); // hosted: a wipe deletes
+    vi.stubGlobal('fetch', async () => Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }));
+    await expect(s.open(vault)).rejects.toThrow('removed from your account');
+    expect([...kept.keys()]).toEqual(['u2:' + vault]);
+  });
+
+  it('opens a workspace when the browser cannot save its history', async () => {
+    const { vault } = await readyVault();
+    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); } };
+    await new VaultSession('u1', config, fake.bridge, location.origin, broken).open(vault);
   });
 
   it('refuses files rolled back behind the device\'s floor and lists nothing', async () => {
@@ -1676,6 +1794,98 @@ describe('EncryptedDrive', () => {
     expect(fake.bound.get([...fake.records.keys()][0])).toBe('w1');
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBeTruthy();
     expect(JSON.stringify(localStorage)).not.toContain(PASSPHRASE);
+  });
+
+  // relinking renders a self-hosted browser with a key, whose device the server no longer knows
+  // until it is linked again.
+  async function relinking(lostKey = false) {
+    const { vault } = await readyVault();
+    const before = localStorage.getItem('kydrive-vault-key:u1');
+    resetVaultSession(); fake.locked = true; fake.requests.length = 0;
+    if (lostKey) fake.keys.clear();
+    let linked = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/vault-browser/token') linked = true;
+      if (!linked && /^\/api\/vault(s|-keys|-recovery|-witness)/.test(url)) return Response.json({ error: 'Invalid device credential' }, { status: 401 });
+      return fake.fetch(input, init);
+    });
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    const enter = async (button: string, passphrase: string) => {
+      fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: passphrase } });
+      fireEvent.click(screen.getByRole('button', { name: button }));
+    };
+    await enter('Unlock', PASSPHRASE);
+    expect(await screen.findByRole('heading', { name: 'Link this browser again' })).toBeTruthy();
+    expect(screen.getByText(/no longer recognises this browser/)).toBeTruthy();
+    return { enter, before, approvals: () => fake.requests.filter(r => r.url === '/api/devices/approve').length };
+  }
+
+  it('links a self-hosted browser again after a restore, with the key it holds', async () => {
+    const { enter, approvals } = await relinking();
+    const recoveries = fake.recoveryPosts.length;
+    await enter('Link this browser again', PASSPHRASE);
+    expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+    expect(approvals()).toBe(1);
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(keptFor(PASSPHRASE)); // sealed with the new link
+    expect(fake.recoveryPosts).toHaveLength(recoveries); // the server held the key: nothing new to save
+  });
+
+  it('gives a restored server that lost the key the same one, and shows the new recovery key', async () => {
+    const { enter } = await relinking(true);
+    await enter('Link this browser again', PASSPHRASE);
+    expect((await screen.findByLabelText('Recovery key')).textContent).toBe(RECOVERY + '-2');
+    expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+    fireEvent.click(screen.getByRole('button', { name: 'I saved my recovery key' }));
+    expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+  });
+
+  it('asks for no approval and changes nothing while the passphrase is wrong', async () => {
+    const { enter, before, approvals } = await relinking();
+    await enter('Link this browser again', 'not the passphrase');
+    expect(await screen.findByText(/Could not unlock/)).toBeTruthy();
+    expect(approvals()).toBe(0);
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before);
+    await enter('Link this browser again', PASSPHRASE);
+    expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+  });
+
+  it('keeps the saved key when the server holds another one for the account', async () => {
+    const { enter, before } = await relinking();
+    fake.keys.set('u1', { recipient: 'age1other', signing: 'b3RoZXI=' });
+    await enter('Link this browser again', PASSPHRASE);
+    expect(await screen.findByText(/does not match this browser/)).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before);
+  });
+
+  it('says after 5 seconds that it is still connecting, and starts over for another workspace', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    await s.createKey(PASSPHRASE);
+    const page = (id: string) => <EncryptedDrive workspace={ws({ id, vault: 'v-' + id })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
+    const { rerender } = render(page('w1'));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    let end = () => {};
+    const gate = new Promise<Response>((_, reject) => { end = () => reject(new TypeError('network')); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      vi.stubGlobal('fetch', () => gate); // no answer yet
+      const said = () => screen.queryByRole('status')?.textContent;
+      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+      await wait(0);
+      await vi.waitFor(() => expect(said()).toBe('Opening encrypted files…'));
+      await wait(4000);
+      expect(said()).toBe('Opening encrypted files…');
+      await wait(1500);
+      expect(said()).toBe('Still connecting…');
+      rerender(page('w2'));
+      await wait(0);
+      expect(said()).toBe('Opening encrypted files…');
+      await wait(5000);
+      expect(said()).toBe('Still connecting…');
+    } finally { end(); vi.useRealTimers(); } // the opens end, or the next test's would wait for them
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
   it('tells a non-manager that a manager must open the workspace first', async () => {
