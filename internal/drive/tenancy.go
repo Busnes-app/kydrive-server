@@ -135,8 +135,11 @@ var (
 // recordTenancy records the tenancy mode, and a multi-tenant database's staff org, at first
 // start and refuses a database recorded otherwise, before the drive schema runs: schema 27
 // seeds the default org from the record.
+//
+// This and seedStaffOrg run READ COMMITTED: each statement stands alone (insert if absent, then
+// read what is recorded), and a start can wait here for table locks other servers hold.
 func recordTenancy(ctx context.Context, db *sql.DB, t Tenancy) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -176,7 +179,7 @@ func (s *Store) seedStaffOrg(ctx context.Context) error {
 	if !s.Multi() {
 		return nil
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
+	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, orgKeysDDL); err != nil {
 			return err
 		}

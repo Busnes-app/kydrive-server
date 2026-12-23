@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A server start that waits no longer holds up saves on PostgreSQL.** While one server or
+  `migrate-postgres` waited for another to finish opening the database, PostgreSQL had to keep
+  the records of all transactions finished in between; after about a thousand of them, saves
+  could fail on every try until the wait ended. The wait, what a start writes while others
+  wait for it, the `migrate-postgres` copy, the personal export's listing and the list of
+  deleted vault items no longer keep those records. A drive or upload request that PostgreSQL
+  still interrupts on every try is now answered 503 with `Retry-After` instead of 500, and can
+  be sent again; the browser then offers Retry with the uploaded bytes kept. The log says
+  `category=transaction_retries_exhausted`, for an alert.
 - **A wrong KyIdentity client secret no longer ends vault sign-ins.** When KyIdentity refuses
   KyDrive's own client at a token refresh (401 `invalid_client`), the sign-in keeps its tokens,
   the vault workspace check answers 503 with `Retry-After`, and the log names the problem once

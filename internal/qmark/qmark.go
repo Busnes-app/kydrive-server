@@ -8,6 +8,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -86,7 +87,16 @@ func Retry(ctx context.Context, f func() error) error { return RetryN(ctx, MaxAt
 func RetryN(ctx context.Context, attempts int, f func() error) error {
 	for attempt := 1; ; attempt++ {
 		err := f()
-		if attempt >= attempts || !retryable(err) || ctx.Err() != nil {
+		if !Retryable(err) || ctx.Err() != nil {
+			return err
+		}
+		if attempt >= attempts {
+			// Fixed text for an alert to match: nothing from the error, which can name data.
+			code := "40001"
+			if strings.Contains(err.Error(), "(SQLSTATE 40P01)") {
+				code = "40P01"
+			}
+			log.Printf("[DATABASE] category=transaction_retries_exhausted sqlstate=%s attempts=%d", code, attempts)
 			return err
 		}
 		timer := time.NewTimer(time.Duration(rand.Int64N(int64(min(attempt, 20)) * int64(time.Millisecond))))
@@ -116,7 +126,10 @@ func SQLState(err error) string {
 	return ""
 }
 
-func retryable(err error) bool {
+// Retryable reports whether err is a serialization failure or deadlock: PostgreSQL kept nothing
+// of the transaction, and the same one can succeed later. Retry returns such an error once its
+// attempts are used up.
+func Retryable(err error) bool {
 	msg := fmt.Sprint(err)
 	return strings.Contains(msg, "(SQLSTATE 40001)") || strings.Contains(msg, "(SQLSTATE 40P01)")
 }

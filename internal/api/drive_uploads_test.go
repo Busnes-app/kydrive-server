@@ -13,6 +13,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -299,6 +300,53 @@ func TestFileUploadCompletionBusyIsRetried(t *testing.T) {
 		if got := send(t, srv, "POST", "/api/drive/upload-sessions/"+sid+"/complete", "", user, ""); got.Code != 201 {
 			t.Fatalf("retry %s: %d %s", sid, got.Code, got.Body.String())
 		}
+	}
+}
+
+// A save PostgreSQL ends with a serialization failure on every attempt is answered 503 with
+// Retry-After, so the same upload is sent to completion later instead of reported as broken.
+func TestSaveInterruptedOnEveryAttemptIsRetryable(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite has one writer")
+	}
+	srv, st, cfg := setupTestServer(t)
+	user := loginAs(t, srv, st, "interrupted", "user")
+	var mine, session struct{ ID string }
+	if out := send(t, srv, "POST", "/api/drive/personal-workspace", "{}", user, ""); json.Unmarshal(out.Body.Bytes(), &mine) != nil || mine.ID == "" {
+		t.Fatalf("personal workspace: %d %s", out.Code, out.Body.String())
+	}
+	if out := send(t, srv, "POST", "/api/drive/workspaces/"+mine.ID+"/upload-sessions", `{"name":"a.txt","size":5}`, user, ""); json.Unmarshal(out.Body.Bytes(), &session) != nil || session.ID == "" {
+		t.Fatalf("start: %d %s", out.Code, out.Body.String())
+	}
+	if got := putChunk(t, srv, user, session.ID, "bytes 0-4/5", "hello"); got.Code != 204 {
+		t.Fatalf("chunk: %d %s", got.Code, got.Body.String())
+	}
+	db := testdb.Open(t, cfg.Database)
+	for _, q := range []string{
+		`CREATE SEQUENCE calls`,
+		`CREATE FUNCTION interrupt() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM nextval('calls'); RAISE EXCEPTION 'x' USING ERRCODE='40001'; END$$`,
+		`CREATE TRIGGER interrupt BEFORE INSERT ON drive_files FOR EACH ROW EXECUTE FUNCTION interrupt()`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	complete := func() *httptest.ResponseRecorder {
+		return send(t, srv, "POST", "/api/drive/upload-sessions/"+session.ID+"/complete", "", user, "")
+	}
+	if got := complete(); got.Code != 503 || got.Header().Get("Retry-After") != "5" || !strings.Contains(got.Body.String(), `"unavailable"`) {
+		t.Errorf("interrupted: %d Retry-After=%q %s, want 503 unavailable", got.Code, got.Header().Get("Retry-After"), got.Body.String())
+	}
+	var calls int
+	if err := db.QueryRow(`SELECT last_value FROM calls`).Scan(&calls); err != nil || calls != qmark.MaxAttempts {
+		t.Errorf("%d attempts (%v), want %d", calls, err, qmark.MaxAttempts)
+	}
+	if _, err := db.Exec(`DROP TRIGGER interrupt ON drive_files`); err != nil {
+		t.Fatal(err)
+	}
+	if got := complete(); got.Code != 201 {
+		t.Errorf("the same upload afterwards: %d %s", got.Code, got.Body.String())
 	}
 }
 

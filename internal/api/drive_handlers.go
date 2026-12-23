@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -140,6 +141,9 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
 		status, message = 503, storageGrantPending(w)
+	case qmark.Retryable(err): // every attempt was interrupted and nothing was kept
+		s.writeUnavailable(w, err)
+		return
 	}
 	s.writeError(w, status, message)
 }
