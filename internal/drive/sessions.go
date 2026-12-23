@@ -121,7 +121,7 @@ var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AN
 // by user.
 var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?`
 
-const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
+const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND expires>? AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 
 func codeLifeSQL(life time.Duration) string { return strconv.FormatInt(int64(life/time.Second), 10) }
 
@@ -186,7 +186,7 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 			return 0, err
 		}
 		var tokens int
-		if err = tx.QueryRowContext(ctx, otherOrgServiceTokensSQL, subject, provider, provider, org).Scan(&tokens); err != nil {
+		if err = tx.QueryRowContext(ctx, otherOrgServiceTokensSQL, s.nowTime().Unix(), subject, provider, provider, org).Scan(&tokens); err != nil {
 			return 0, err
 		}
 		other += tokens

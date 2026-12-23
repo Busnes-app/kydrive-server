@@ -109,6 +109,48 @@ func TestSignOutEverywhereRevokesServiceTokens(t *testing.T) {
 	check("repeated notice")
 }
 
+// A notice for another organisation counts the live tokens it left, not those that have expired
+// or were revoked: they are no reason for an alert.
+func TestSignOutElsewhereCountsLiveServiceTokens(t *testing.T) {
+	t.Parallel()
+	st, w, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	ssoManagers(t, st, w, "ann")
+	now := time.Now()
+	elsewhere := func(jti string) int {
+		t.Helper()
+		d.SetClock(func() time.Time { return now })
+		left, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "another-org", now, store.LogoutToken{JTI: jti, Expires: now.Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return left
+	}
+	create := func(name string, at time.Time) string {
+		t.Helper()
+		d.SetClock(func() time.Time { return at })
+		id, err := d.CreateServiceToken(ctx, "ann", w.ID, name, "reader", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	create("expired", now.Add(-drive.ServiceTokenMaxTTL-time.Hour))
+	if left := elsewhere("1"); left != 0 {
+		t.Fatalf("%d left with only an expired token, want 0", left)
+	}
+	live := create("live", now.Add(-time.Hour))
+	if left := elsewhere("2"); left != 1 {
+		t.Fatalf("%d left with one live token, want 1", left)
+	}
+	if err := d.RevokeServiceToken(ctx, "ann", live); err != nil {
+		t.Fatal(err)
+	}
+	if left := elsewhere("3"); left != 0 {
+		t.Fatalf("%d left after the token was revoked, want 0", left)
+	}
+}
+
 // An ordinary sign-out, of one login or of the account's browser sessions, ends no service token.
 func TestOrdinarySignOutKeepsServiceTokens(t *testing.T) {
 	t.Parallel()
