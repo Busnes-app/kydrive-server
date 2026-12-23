@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"time"
 )
 
@@ -75,11 +76,20 @@ const (
 	browsersOfSessionSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND session_hash<>'' AND session_hash=?`
 	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
+
+	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND julianday(created)<julianday(?)`
+	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
+
+// linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved before a time in
+// whole seconds. A code's approval is its expiry less its life; only a phone's code has no platform.
+var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-(CASE WHEN platform='' THEN ` + codeLifeSQL(phoneCodeLife) + ` ELSE ` + codeLifeSQL(deviceCodeLife) + ` END)<?`
+
+func codeLifeSQL(life time.Duration) string { return strconv.FormatInt(int64(life/time.Second), 10) }
 
 // RevokeSessionGrants ends what one browser session approved, inside the caller's sign-out
 // transaction: its pending device codes of every platform and its vault-browser devices.
-// Linked native devices stay. Nil store or empty hash is a no-op.
+// Linked native devices stay; only RevokeLinkedDevices ends them. Nil store or empty hash is a no-op.
 func (s *Store) RevokeSessionGrants(ctx context.Context, tx *sql.Tx, sessionHash string) error {
 	if s == nil || sessionHash == "" {
 		return nil
@@ -116,6 +126,55 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 	}
 	_, err := tx.ExecContext(ctx, browsersOfSubjectSQL, s.nowTime().Unix(), VaultBrowserPlatform, subject, provider, provider, cutoff.Unix(), cutoff.Format(time.RFC3339Nano))
 	return err
+}
+
+// RevokeLinkedDevices ends, in the caller's transaction, the computers and phones whose link
+// provider's subject approved before cutoff, without a wipe, and its codes approved before then
+// and still waiting: the account signed out everywhere. Vault browsers follow their own sign-in
+// instead. A non-empty org limits it to that org, and other counts the live devices it left
+// because they belong elsewhere.
+func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time) (other int, err error) {
+	if s == nil || subject == "" {
+		return 0, nil
+	}
+	if org != "" {
+		if err = tx.QueryRowContext(ctx, otherOrgDevicesSQL, VaultBrowserPlatform, subject, provider, provider, org).Scan(&other); err != nil {
+			return 0, err
+		}
+	}
+	// Codes keep whole seconds, so one approved in the cutoff's own second goes too.
+	limit := cutoff.Unix()
+	if cutoff.Nanosecond() > 0 {
+		limit++
+	}
+	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
+		return 0, err
+	}
+	rows, err := tx.QueryContext(ctx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, err
+	}
+	type linked struct{ id, user, org string }
+	var devices []linked
+	for rows.Next() {
+		var d linked
+		if err = rows.Scan(&d.id, &d.user, &d.org); err != nil {
+			break
+		}
+		devices = append(devices, d)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	for _, d := range devices {
+		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=? AND revoked_at=0`, s.nowTime().Unix(), wipeNone, d.id, d.org); err != nil {
+			return 0, err
+		}
+		if err = event(ctx, tx, d.user, "device.revoked", d.id+" wipe=false"); err != nil {
+			return 0, err
+		}
+	}
+	return other, nil
 }
 
 // fenceBatch bounds the fences of each kind one prune transaction reconciles.
