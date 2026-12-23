@@ -260,7 +260,7 @@ export class FakeVault {
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = this.pinned(action, input); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
       // As the adapter: only a checkpoint of the head that was verified and opened.
-      case 'refreshCheckpoint': if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
+      case 'refreshCheckpoint': if ((input as unknown as { signature: string }).signature !== 'c2ln' || Date.now() - (input as unknown as { issued_ms: number }).issued_ms >= 300_000) throw new Error('The vault witness checkpoint did not verify'); if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
       case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
       case 'changeMembership': {
         const recs = this.records.get(this.active!.vault)!, last = recs[recs.length - 1];

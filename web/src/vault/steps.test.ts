@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FakeLocks, FakeVault, seal } from './fake.test-support';
-import { DeviceWiped, VaultSession, fingerprint } from './client';
+import { DeviceWiped, VaultRefused, VaultSession, fingerprint } from './client';
 import type { Transport } from './bridge';
 
 // steps counts what a write costs on a slow connection: requests, and rounds of them. A round is
@@ -191,10 +191,51 @@ it.each([
   expect(s.list('').map(i => i.name).sort()).toEqual(names);
 });
 
-it.each([['the witness did not sign', { signature: 'bWFkZQ==' }], ['of the feed that is five minutes old', { issued_ms: Date.now() - 300_000 }]])('refuses a last answer %s', async (_, change) => {
+// A check that stops after the device showed the feed leaves nothing listed, whatever stopped it.
+// Only a refusal is a VaultRefused: a page may keep showing what an earlier check verified after
+// the others (EncryptedDrive).
+const change = (log: string, to: object) => { fake.checkpoints.set(log, { ...fake.checkpoints.get(log)!, ...to }); };
+const last = (answer: (url: string) => Response | null) => {
+  const real = fake.fetch;
+  fake.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => answer(String(input)) ?? real(input, init)) as typeof fake.fetch;
+  return () => { fake.fetch = real; };
+};
+const lost = () => { throw new TypeError('network'); };
+it.each([
+  ['a last answer about the feed the witness did not sign', (v: string) => { change(`feed-${v}`, { signature: 'bWFkZQ==' }); }, 'could not be checked', true],
+  ['a last answer about the feed that is five minutes old', (v: string) => { change(`feed-${v}`, { issued_ms: Date.now() - 300_000 }); }, 'could not be checked', true],
+  ['a last answer about the members the witness did not sign', (v: string) => { change(`log-${v}`, { signature: 'bWFkZQ==' }); }, 'could not be checked', true],
+  ['a lost connection', () => last(url => url.includes('/vault-witness/feed-') ? lost() : null), 'network', false],
+  ['a lost connection to the members\' witness', () => last(url => url.includes('/vault-witness/log-') ? lost() : null), 'network', false],
+  ['a server that is down', () => last(url => url.includes('/vault-witness/feed-') ? new Response('{"error":"unavailable"}', { status: 503 }) : null), 'unavailable', false],
+  ['an answer that is not one', () => last(url => url.includes('/vault-witness/feed-') ? new Response('{}') : null), 'Invalid vault response', false],
+  ['a workspace that keeps moving', (v: string) => { other(v, 'theirs'); }, 'keeps changing', false],
+  ['a full browser storage', () => { const set = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('storage'); }); return () => set.mockRestore(); }, 'storage', false],
+] as const)('lists nothing after %s', async (_, stop, message, refused) => {
   const { s, vault } = await ready();
-  afterRun(() => { const log = `feed-${vault}`; fake.checkpoints.set(log, { ...fake.checkpoints.get(log)!, ...change }); });
-  await expect(s.loadTree()).rejects.toThrow('checkpoint did not verify');
+  const folder = s.list('')[0].id, wait = fake.bridge.wait;
+  const undo: (void | (() => void))[] = [];
+  afterRun(() => { undo.push(stop(vault)); });
+  const e = await s.refresh().catch((x: unknown) => x) as Error;
+  for (const back of undo) back?.();
+  expect(e.message).toContain(message);
+  expect(e instanceof VaultRefused).toBe(refused);
+  for (const list of [() => s.list(''), () => s.list(folder), () => s.all()]) expect(list).toThrow('can\'t be listed right now');
+  expect(() => fake.bridge.call('treeList', { Parent: '' })).toThrow('unconfirmed tree');
+  // Once the answers are good again, so is the list.
+  fake.bridge.wait = wait;
+  for (const log of [`feed-${vault}`, `log-${vault}`]) change(log, { signature: 'c2ln', issued_ms: Date.now() });
+  await s.refresh();
+  expect(s.list('').map(i => i.name)).toContain('first');
+});
+
+it('lists nothing after a first answer about the members the witness did not sign', async () => {
+  const { s, vault } = await ready();
+  change(`log-${vault}`, { signature: 'bWFkZQ==' });
+  for (const check of [() => s.refresh(), () => s.loadTree()]) {
+    await expect(check()).rejects.toBeInstanceOf(VaultRefused);
+    expect(() => s.list('')).toThrow('can\'t be listed right now');
+  }
 });
 
 it('refuses a hidden epoch the witness learns of after the device asked', async () => {

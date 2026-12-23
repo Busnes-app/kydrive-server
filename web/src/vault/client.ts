@@ -187,6 +187,8 @@ const NO_LOCKS = 'This browser can\'t keep two tabs from changing this workspace
 const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
 // BUSY: other devices wrote during every run of a check, so no run ended at the heads it began with.
 const BUSY = 'This workspace keeps changing on another device right now. Try again in a moment.';
+// UNCHECKED: no check has passed since the last one began, so there is no verified tree to list.
+const UNCHECKED = 'This workspace is being checked, or its last check did not finish, so its files can\'t be listed right now. Refresh to try again.';
 // MAX_FEED_EPOCHS is internal/vault MaxFeedEpochs: no restart names this epoch or a later one.
 const MAX_FEED_EPOCHS = 256;
 
@@ -196,8 +198,11 @@ async function together<T>(work: Promise<T>[]): Promise<T[]> {
   return done.map(d => { if (d.status === 'rejected') throw d.reason; return d.value; });
 }
 
-// VaultRefused is a vault the rollback check closed: nothing is shown.
+// VaultRefused is a vault the rollback check closed: nothing is shown, and what was goes.
 export class VaultRefused extends Error {}
+// NotRecorded is a check that got no answer from the account's record. Like a lost connection it
+// says nothing about the files: an earlier check's list may stay on the screen.
+export class NotRecorded extends VaultRefused {}
 // SeenRefused is the account's record refusing this device (seen_refused): a restore or a reset
 // of the record at the identity provider, or a changed server. The user may re-check the device
 // (VaultSession.recheck), which reads the record again from its current log.
@@ -273,6 +278,8 @@ export class VaultSession {
   // since. A write made in that same hold uses that check as its first one (write); releasing the
   // lock, closing the vault or starting another check clears it.
   private verified = '';
+  // checked is the vault whose tree the last check confirmed, '' from the moment another begins.
+  private checked = '';
   // seenToken: the hash of the KyIdentity access token KyDrive's relay attaches and the account's
   // subject, kept for every check of this page until a 401 (re-read) or sign_in_again (forgotten).
   private readonly seenToken: SeenToken = { tokenSHA256: '', sub: '' };
@@ -656,7 +663,7 @@ export class VaultSession {
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
 
-  close() { this.b.call('closeVault'); this.active = undefined; this.verified = ''; }
+  close() { this.b.call('closeVault'); this.active = undefined; this.verified = this.checked = ''; }
 
   // open verifies the vault's whole signed history from its pinned founder, gets the witness
   // a checkpoint of its head and opens it at that checkpoint.
@@ -738,7 +745,7 @@ export class VaultSession {
   }
 
   // lock forgets the account, its keys and the open vault on this page (sign-out).
-  lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
+  lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
 
   // isSaving is true while a write or an upload is under way: leaving the page then could lose it
   // (an upload whose item is not yet placed), so EncryptedDrive asks before the page unloads.
@@ -760,9 +767,20 @@ export class VaultSession {
       await this.loadTree();
       return this.need(active.vault).checkpoint;
     }
-    this.b.call('refreshCheckpoint', cp);
+    this.renewed(active.vault, cp);
     active.checkpoint = cp;
     return cp;
+  }
+
+  // renewed has the WebAssembly verify the witness's newest checkpoint of the members.
+  private renewed(vault: string, cp: Checkpoint) {
+    try { this.b.call('refreshCheckpoint', cp); } catch { this.uncheck(vault); throw new VaultRefused(REFUSED); }
+  }
+
+  // uncheck drops the verified tree: nothing is listed or signed until a check passes.
+  private uncheck(vault: string) {
+    this.verified = this.checked = '';
+    this.b.call('treeReset', { Vault: vault });
   }
 
   // refresh picks up membership and tree changes made elsewhere.
@@ -911,7 +929,7 @@ export class VaultSession {
     const a = this.need(vault), asked = Date.now();
     const cp = await this.checkpoint(a.checkpoint.head.log, stop);
     if (cp.head.sequence !== a.checkpoint.head.sequence || cp.head.hash !== a.checkpoint.head.hash) throw new Error(MEMBERS_MOVED);
-    this.b.call('refreshCheckpoint', cp);
+    this.renewed(vault, cp);
     a.checkpoint = cp;
     this.membersAt = asked;
     return { records: a.records, checkpoint: cp };
@@ -936,7 +954,8 @@ export class VaultSession {
     const [heads, ...same] = await together<unknown>([together(given.map(([log]) => this.known(log))), seen.unmoved(), members]) as [(Checkpoint | null)[], boolean, boolean];
     if (!same.every(Boolean) || !given.every(([, cp], i) => sameCheckpoint(cp, heads[i]))) return false;
     // The device asked for every epoch in turn, then for the next one, which has none.
-    this.b.call('treeCheckFeed', { Pin: shown, Checkpoints: heads.slice(0, -1), NextUnknown: heads[heads.length - 1] === null });
+    // The device answers one that does not verify the same way (REFUSED).
+    try { this.b.call('treeCheckFeed', { Pin: shown, Checkpoints: heads.slice(0, -1), NextUnknown: heads[heads.length - 1] === null }); } catch { throw new VaultRefused(REFUSED); }
     return true;
   }
 
@@ -979,16 +998,29 @@ export class VaultSession {
   // browser's storage. A witness ahead may be another device's write: the feed is read again, twice
   // at most. A passing run counts only if nothing it compared has moved by its end (unmoved); else
   // the device runs again, four times at most. Run it holding the vault's lock.
+  // Until it has passed there is no verified tree, and one that fails leaves none, whatever
+  // stopped it: a refusal, a lost connection or a workspace that kept moving. A list an earlier
+  // check verified may stay on the screen for the last two (EncryptedDrive fail).
   private async check(): Promise<void> {
     const { vault } = this.need();
+    try {
+      await this.checkOnce(vault);
+      // Set last: a write in this hold that skips its first check relies on everything this one set.
+      this.verified = this.checked = vault;
+    } catch (e) {
+      if (this.active?.vault === vault) this.uncheck(vault);
+      throw e;
+    }
+  }
+
+  private async checkOnce(vault: string): Promise<void> {
     // A vault this device holds no feed floor for is a first open: mark it before the device
     // saves one, so the prompt survives a crash between that save and the answer.
     const mark = reducedName(this.user, vault), first = localStorage.getItem(feedName(this.user, vault)) === null;
     if (first && localStorage.getItem(mark) === null) localStorage.setItem(mark, 'first');
     let ordered = false, moved = 0;
     for (let attempt = 0; ; attempt++) {
-      this.verified = '';
-      this.b.call('treeReset', { Vault: vault });
+      this.uncheck(vault);
       this.checkpoints.clear();
       this.failure = null;
       const seen = this.seenRecord(), early: Promise<unknown>[] = [], unused = new AbortController();
@@ -1032,8 +1064,6 @@ export class VaultSession {
       if (r.code !== 'ack_required') this.acked = null;
       await this.settle(vault, r, seen.full, seen.signInAgain);
       this.markReduced(vault, r, first);
-      // Set last: a write in this hold that skips its first check relies on everything this one set.
-      this.verified = vault;
       return;
     }
   }
@@ -1059,7 +1089,7 @@ export class VaultSession {
     if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
     void vault;
     if (r.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
-    throw new VaultRefused(REFUSALS[r.code] ?? REFUSED);
+    throw new (r.code === 'unrecorded' || r.code === 'seen_behind' ? NotRecorded : VaultRefused)(REFUSALS[r.code] ?? REFUSED);
   }
 
   // markReduced keeps reduced assurance until the user opens: a shown head the device called
@@ -1192,7 +1222,7 @@ export class VaultSession {
   // the device used, which the server checks too.
   private async offer(notice: Notice | null): Promise<RestoreOffer | null> {
     const { vault } = this.need();
-    this.b.call('treeReset', { Vault: vault });
+    this.uncheck(vault);
     this.checkpoints.clear();
     this.failure = null;
     this.offered = notice;
@@ -1242,6 +1272,7 @@ export class VaultSession {
   }
 
   list(parent: string): Item[] {
+    if (!this.checked) throw new Error(UNCHECKED);
     const items = this.b.call<unknown[]>('treeList', { Parent: parent });
     if (!Array.isArray(items) || !items.every(isItem)) throw invalid();
     return items;

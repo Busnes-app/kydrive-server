@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, lockVaultSession, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, lockVaultSession, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
 import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
@@ -71,6 +71,9 @@ export function saveAs(blob: Blob, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
+
+// closes: the error takes the workspace's files off the screen (fail).
+const closes = (e: unknown) => [DeviceWiped, FeedRolledBack, SignInAgain, AckRequired, PinChanged].some(c => e instanceof c) || e instanceof VaultRefused && !(e instanceof NotRecorded);
 
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
 // are sealed and opened in this browser, and the tree is the verified feed's.
@@ -156,16 +159,23 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   }, [canEdit]);
 
   const fail = useCallback((e: unknown) => {
-    if (e instanceof PinChanged) { setPin(e); return; }
-    if (e instanceof FeedRolledBack) { setRolled(e); return; }
-    if (e instanceof SignInAgain) { setSignIn(true); return; }
-    if (e instanceof AckRequired) { setAck(e); return; }
-    // A refusal (on open, or on a later refresh) takes the workspace off the screen: its files are
-    // no longer checked, so the view drops them and shows only the re-check panel.
-    if (e instanceof SeenRefused && shown.current.vault) {
+    // What closes the workspace (on open, or on a later refresh or write) takes it off the screen:
+    // its files are no longer vouched for, so the view drops them, the folder's name with them, and
+    // shows only why. A check that got no answer (a lost connection, NotRecorded, a workspace that
+    // keeps moving) says nothing about them: the list the last passed check verified stays, with
+    // the message.
+    if (closes(e) && !(e instanceof DeviceWiped)) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
+      setParent(''); setPath([]); setTrash(false); setUploads([]);
       setNewFolder(null); setEdit(null); setSharing(null);
-      setRefused(e); setPhase('opening');
+      setClash(c => { c?.answer('cancel'); return null; });
+      setPhase('opening');
+      if (e instanceof PinChanged) setPin(e);
+      else if (e instanceof FeedRolledBack) setRolled(e);
+      else if (e instanceof SignInAgain) setSignIn(true);
+      else if (e instanceof AckRequired) setAck(e);
+      else if (e instanceof SeenRefused && shown.current.vault) setRefused(e);
+      else setMessage((e as Error).message);
       return;
     }
     // Every confirmed hosted wipe lands here: VaultSession already forgot the key and the open vault,
@@ -351,11 +361,17 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const go = (id: string, name?: string) => {
     if (!session) return;
     const next = id === '' ? [] : path.some(p => p.id === id) ? path.slice(0, path.findIndex(p => p.id === id) + 1) : [...path, { id, name: name ?? '' }];
-    setPath(next); setParent(id); setTrash(false);
-    show(session, id, false);
+    if (look(id, false)) setPath(next);
   };
-  const enterTrash = () => { if (session) { setTrash(true); show(session, parent, true); } };
-  const leaveTrash = () => { if (session) { setTrash(false); show(session, parent, false); } };
+  // look lists a folder or the trash. Without a verified tree the view stays where it is.
+  const look = (id: string, inTrash: boolean): boolean => {
+    if (!session) return false;
+    try { show(session, id, inTrash); } catch (e) { fail(e); return false; }
+    setParent(id); setTrash(inTrash);
+    return true;
+  };
+  const enterTrash = () => { look(parent, true); };
+  const leaveTrash = () => { look(parent, false); };
 
   const saveFile = (item: Item) => {
     const vault = shown.current.vault;
@@ -405,8 +421,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
             });
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) {
-            // A wipe stops the whole batch: fail drops the queue and the vault.
-            if (err instanceof DeviceWiped) throw err;
+            // A wipe or a refusal stops the whole batch: fail takes the vault off the screen.
+            if (closes(err)) throw err;
             setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u));
           }
         };
@@ -546,7 +562,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <span title={u.name}>{u.name}</span>
         <progress max={1} value={u.fraction} aria-label={`Upload progress for ${u.name}`} />
         <span>{u.done ? 'Done' : u.error ? '' : u.fraction >= 1 ? 'Saving…' : `${Math.round(u.fraction * 100)}%`}</span>
-        {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => session && show(session), fail)}>Retry</button></div>}
+        {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => { if (session) show(session); }).catch(fail)}>Retry</button></div>}
       </li>)}</ul></section>}
     {items.length > 0 ? <div className="drive-table"><table>
       <thead><tr><th>Name</th><th className="num">Size</th><th className="col-actions"><span className="sr-only">Actions</span></th></tr></thead>

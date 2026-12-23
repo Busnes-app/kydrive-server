@@ -9,6 +9,10 @@ Interface and behaviour changes, newest first.
   that don't depend on each other together. A small file needs 28 rounds of requests instead of
   56. Every check stays, and each now ends by asking once more whether anything moved meanwhile.
   In a batch, each file is listed as soon as it is saved.
+- **An encrypted workspace that is refused leaves the screen at once.** When a refresh or a save
+  finds that a workspace has to stay closed, the page now takes its files off the screen and says
+  why, as when it is opened. If the check only got no answer, the list from the last complete
+  check stays with a message, and folders open again after a refresh that works.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
   The browser works the size out from the signed version records it has already verified; the
   server sends nothing new.
