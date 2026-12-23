@@ -4,10 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **The log names a PostgreSQL error by its code alone, everywhere.** A line reads
-  `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
-  left out. This also holds for the bulk check and prune results on the Backup page. Other errors
-  read as before. A command or a start that fails still prints the whole error.
+- **The log and the audit table name a PostgreSQL error by its code alone, everywhere.** It
+  reads `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
+  left out. This also holds for the errors on the Backup page. Other errors read as before. A
+  command or a start that fails still prints the whole error.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the

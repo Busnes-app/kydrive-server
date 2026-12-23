@@ -579,7 +579,7 @@ func pruneBulk(ctx, runCtx context.Context, cfg *config.Config, st store.Store) 
 	}
 	details := map[string]any{"outcome": "success", "forgotten": res.Forgotten}
 	if err != nil {
-		details["outcome"], details["error"] = "failure", err.Error()
+		details["outcome"], details["error"] = "failure", qmark.LogText(err)
 		log.Printf("[BACKUP] bulk prune: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 	}
 	if err := st.Audit().LogAudit(runCtx, &store.AuditRecord{UserID: "system", Action: "backup.bulk_prune", Details: api.AuditDetails(details)}); err != nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -39,8 +40,21 @@ func TestLogText(t *testing.T) {
 // errName is an error by this module's naming: err, rerr, orgErr.
 var errName = regexp.MustCompile(`^[a-z]*(err|Err)$`)
 
-// rawErrors finds the errors a log.Print, Printf or Println call in src prints other than through
-// LogText: a variable named as an error, or a call of an Error method.
+// audits reports a call that writes an audit row or its text.
+func audits(fun ast.Expr) bool {
+	name := ""
+	switch f := fun.(type) {
+	case *ast.Ident:
+		name = f.Name
+	case *ast.SelectorExpr:
+		name = f.Sel.Name
+	}
+	return name == "LogAudit" || name == "auditBackup" || name == "AuditDetails"
+}
+
+// rawErrors finds the errors a log.Print, Printf or Println call in src prints, or an audit row
+// keeps (audits, a value put into details), other than through LogText: a variable named as
+// an error, or a call of an Error method.
 func rawErrors(t *testing.T, name string, src any) (found []string) {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -76,27 +90,45 @@ func rawErrors(t *testing.T, name string, src any) (found []string) {
 		return true
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
-		if c, ok := n.(*ast.CallExpr); ok && selected(c.Fun, "log", "Print") {
-			for _, a := range c.Args {
-				ast.Inspect(a, printed)
+		var kept []ast.Expr
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if selected(n.Fun, "log", "Print") || audits(n.Fun) {
+				kept = n.Args
 			}
+		case *ast.AssignStmt:
+			if slices.ContainsFunc(n.Lhs, func(e ast.Expr) bool {
+				i, ok := e.(*ast.IndexExpr)
+				if !ok {
+					return false
+				}
+				id, ok := i.X.(*ast.Ident)
+				return ok && id.Name == "details"
+			}) {
+				kept = n.Rhs
+			}
+		}
+		for _, a := range kept {
+			ast.Inspect(a, printed)
 		}
 		return true
 	})
 	return found
 }
 
-// Every log line of the running server names its errors with LogText, so none can quote a value
+// Every log line and audit row of the running server names its errors with LogText, so none can quote a value
 // from the database. LogText leaves other errors as they are, so the rule needs no exceptions.
 // An error under another name, or first put into a string, is not found. log.Fatal is a start or
 // an operator's command that failed, and is left alone.
 func TestLogLinesNameErrors(t *testing.T) {
-	for _, src := range []string{`log.Printf("x: %v", err)`, `log.Print(orgErr)`, `log.Printf("x: %s", safe(err.Error()))`, `log.Println("x", res.Err.Error())`} {
+	for _, src := range []string{`log.Printf("x: %v", err)`, `log.Print(orgErr)`, `log.Printf("x: %s", safe(err.Error()))`, `log.Println("x", res.Err.Error())`,
+		`s.auditBackup(ctx, "x", "error="+err.Error())`, `st.Audit().LogAudit(ctx, &store.AuditRecord{Details: err.Error()})`, `AuditDetails(map[string]any{"error": err})`, `details["outcome"], details["error"] = "failure", err.Error()`} {
 		if len(rawErrors(t, "x.go", "package x\nfunc f() { "+src+" }")) != 1 {
 			t.Errorf("not found: %s", src)
 		}
 	}
-	for _, src := range []string{`log.Printf("x: %s", qmark.LogText(err))`, `log.Printf("x: %s", safe(qmark.LogText(err)))`, `log.Printf("ok=%t", err == nil)`, `log.Fatal(err)`, `log.Print(res.Error)`} {
+	for _, src := range []string{`log.Printf("x: %s", qmark.LogText(err))`, `log.Printf("x: %s", safe(qmark.LogText(err)))`, `log.Printf("ok=%t", err == nil)`, `log.Fatal(err)`, `log.Print(res.Error)`, `out["error"] = err.Error()`,
+		`s.auditBackup(ctx, "x", "error="+qmark.LogText(err))`, `details["error"] = qmark.LogText(err)`} {
 		if got := rawErrors(t, "x.go", "package x\nfunc f() { "+src+" }"); got != nil {
 			t.Errorf("found: %s", src)
 		}
@@ -109,7 +141,7 @@ func TestLogLinesNameErrors(t *testing.T) {
 			}
 			files++
 			for _, at := range rawErrors(t, path, nil) {
-				t.Errorf("%s: a log line prints an error itself; use qmark.LogText", at)
+				t.Errorf("%s: a log line or audit row has an error itself; use qmark.LogText", at)
 			}
 			return nil
 		})

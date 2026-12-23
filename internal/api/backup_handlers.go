@@ -79,8 +79,10 @@ func AuditDetails(m map[string]any) string {
 	return recoveryclient.AuditSafe(b.String())
 }
 
+// auditValue is v for the audit table. An error the library put into the details as text is named
+// as in a log line (qmark.LogText).
 func auditValue(v any) string {
-	return strings.ReplaceAll(fmt.Sprintf("%q", fmt.Sprint(v)), "=", `\x3d`)
+	return strings.ReplaceAll(fmt.Sprintf("%q", qmark.LogText(fmt.Errorf("%v", v))), "=", `\x3d`)
 }
 
 // auditBackup records a backup event against the acting admin. Details never carry the
@@ -250,7 +252,7 @@ func (s *Server) handlePairRemoteRecovery(w http.ResponseWriter, r *http.Request
 	// capsule's manifest is checked against, so it is the same AppName the collector seals under.
 	result, err := s.recovery.ClaimPairing(ctx, req.RecoveryURL, req.PairingCode, s.config.Server.AppName, s.config.Server.AppName)
 	if err != nil {
-		s.auditBackup(ctx, actor, r, "backup.pair_failed", target, "error="+err.Error(), true)
+		s.auditBackup(ctx, actor, r, "backup.pair_failed", target, "error="+qmark.LogText(err), true)
 		s.writeError(w, http.StatusBadRequest, "Recovery pairing failed")
 		return
 	}
@@ -274,7 +276,7 @@ func (s *Server) handlePairRemoteRecovery(w http.ResponseWriter, r *http.Request
 	// next: a write-once pin that exists nowhere in the audit trail is the gap this closes.
 	if err := recoveryclient.StorePairing(settings, sealer, req.RecoveryURL, result.APIToken); err != nil {
 		s.auditBackup(ctx, actor, r, "backup.pair_failed", target,
-			"error=key pinned but the pairing was not stored: "+err.Error(), true)
+			"error=key pinned but the pairing was not stored: "+qmark.LogText(err), true)
 		s.writeError(w, http.StatusInternalServerError, "Failed to save recovery pairing")
 		return
 	}
@@ -403,7 +405,7 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusPreconditionFailed, "Not paired with KyRecovery")
 			return
 		}
-		s.auditBackup(ctx, actor, r, "admin.backup_unpair", target, "error="+err.Error(), true)
+		s.auditBackup(ctx, actor, r, "admin.backup_unpair", target, "error="+qmark.LogText(err), true)
 		s.writeError(w, http.StatusInternalServerError, "Failed to remove the pairing")
 		return
 	}
@@ -593,7 +595,7 @@ func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if os.Getenv("KYDRIVE_BULK_BACKUP_REPOSITORY") != "" {
 		if loc, err := backup.BulkLocation(s.config.Database.DataDir); err != nil {
-			out["bulk_repository_error"] = recoveryclient.AuditSafe(err.Error())
+			out["bulk_repository_error"] = recoveryclient.AuditSafe(qmark.LogText(err))
 		} else {
 			out["bulk_repository"] = loc
 		}
@@ -607,7 +609,7 @@ func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 		if copies, err := recoveryclient.ListLocalCopies(s.config.Backup.Dir, s.config.Server.AppName); err == nil {
 			out["local_copies"] = copies
 		} else {
-			out["local_error"] = recoveryclient.AuditSafe(err.Error())
+			out["local_error"] = recoveryclient.AuditSafe(qmark.LogText(err))
 		}
 	}
 	if interval, err := recoveryclient.Interval(s.config.Backup.DepositInterval, settings); err != nil {
