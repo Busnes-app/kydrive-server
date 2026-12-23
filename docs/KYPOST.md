@@ -89,6 +89,7 @@ Every request is checked in this order; refusals are `{"error","code"}`:
 | 200 | (`{"outcome":"duplicate"}`) | A verified replay of an event ID already accepted: not acted on again. |
 | 400 | `bad_body` | Not JSON, or no `sub`/`issuer`. Multi-tenant: or no `org_id`. |
 | 404 | `no_user` | `issuer` is not KyDrive's KyIdentity, or no active account is linked to `sub` (sign-in or SCIM), or it is a dedicated installer administrator. Multi-tenant: or the account is in another org than `org_id` (also audited as `tenancy.org_mismatch`, `entry=kypost`). |
+| 403 | `org_not_active` | The account exists, but its organization is not active in KyDrive (suspended, deletion scheduled) or the app is turned off for it. It works again when the organization does, so keep the connection. An upload to a ticket gets the same answer. |
 | 429 | `rate_limited` | Per user: tickets 60 a minute, status 120. |
 | 409 | `sharing_off` | The person's switch is off (not for status). |
 

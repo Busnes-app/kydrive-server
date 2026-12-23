@@ -12,9 +12,9 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
-// A suspended org ends its members' browser sessions and refuses their password sign-in, as
-// for an inactive account; on resume they sign in again.
-func TestSuspendedOrgEndsSessionsAndSignIn(t *testing.T) {
+// A suspended org refuses its members' browser sessions and password sign-in with its own code;
+// on resume the sessions work again.
+func TestSuspendedOrgPausesSessionsAndSignIn(t *testing.T) {
 	srv, st, cfg := setupTestServer(t)
 	cookie := loginAs(t, srv, st, "member", "user")
 	db := testdb.Open(t, cfg.Database)
@@ -34,13 +34,14 @@ func TestSuspendedOrgEndsSessionsAndSignIn(t *testing.T) {
 		return w.Code
 	}
 	setStatus("suspended")
-	if w := do(t, srv, http.MethodGet, "/api/auth/me", cookie); !bytes.Contains(w.Body.Bytes(), []byte(`"authenticated":false`)) {
-		t.Fatalf("suspended org kept its session: %s", w.Body.String())
-	}
-	if code := signIn(); code != http.StatusUnauthorized {
+	orgNotActive(t, "suspended", do(t, srv, http.MethodGet, "/api/auth/me", cookie))
+	if code := signIn(); code != http.StatusForbidden {
 		t.Fatalf("suspended org signed in: %d", code)
 	}
 	setStatus("active")
+	if !signedIn(t, srv, cookie) {
+		t.Fatal("the session did not outlive the suspension")
+	}
 	if code := signIn(); code != http.StatusOK {
 		t.Fatalf("resumed org cannot sign in: %d", code)
 	}

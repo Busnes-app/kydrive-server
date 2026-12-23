@@ -4,6 +4,34 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A suspended organization pauses its people instead of signing them out.** While an
+  organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
+  request of its people is refused with `403` and the code `org_not_active` (it was `401`, and
+  the session was deleted). Browser sessions, linked computers and phones, and service tokens
+  are kept and work again when the organization does; the web page says so and offers Try again
+  and Sign out. An upload under way in the browser waits, without holding up anything
+  else on the page, and goes on from where it was; an unfinished one still expires 24 hours after its start. KyDrive reads KyIdentity's `ky_reason`
+  for this, on logout notices and on account updates: `org_not_active` ends nothing. If
+  KyIdentity's list of organizations can't be read when such a logout arrives, KyDrive stops
+  trusting what it knew about that organization: every request of its people is answered `503`,
+  on every replica and also from linked devices and service tokens, until the list is read again.
+  If the list says that the organization is active, KyDrive asks KyIdentity whether the person may
+  open it. If so, the notice is out of date and nothing changes; if not, the account is paused at
+  once, without waiting for its own update. Where KyIdentity gives no answer, or never sends
+  updates for the account, the sign-in, the linked devices and the service tokens end as expired;
+  nothing is erased. For a minute after such a pause, an update that says "active" is answered
+  `503` and has to come again, since it may have been sent before the stop. A notice that
+  KyIdentity repeats within 20 minutes ends nothing if KyIdentity can't be asked then. The reason
+  counts only when the notice names the account's own organization. `access_ended`, no reason
+  or an unknown one signs the person out of everything as before, also during a pause.
+  `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
+  expired, so no phone erases its copy. A signed KyPost request for a paused person gets
+  `403 org_not_active`, not `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
+  access; a `PUT` without it used to enable the account. A paused person's vaults stay charged
+  to their storage. A poll of KyIdentity's organizations reads the list to its end before it
+  counts as current. Accounts have a new status, `paused`;
+  no schema change. **Update every KyDrive replica first and KyIdentity last. Before going back
+  to an older KyDrive nobody may be paused** (`docs/PERMISSIONS.md`).
 - **An upload that is saved while the database connection drops keeps its content.** On
   PostgreSQL the connection can end just as an upload is saved, as in a restart or a switch to
   another server. KyDrive now asks the database what became of it and answers with that. If it
@@ -28,14 +56,19 @@ Interface and behaviour changes, newest first.
 - **Signing out everywhere ends service tokens.** When an account signs out its other sessions
   in KyIdentity, changes or resets its password there, or an administrator revokes its
   sessions, KyDrive now also revokes the service tokens the account made or renewed up to that
-  second. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
+  second. A token counts from the moment its maker last signed in or confirmed it was them, at
+  most five minutes before it was made, and its 90 days run from there. KyIdentity dates both
+  that moment and the sign-out, so a wrong clock on KyDrive's server doesn't change which came
+  first. A token from before this release was dated by KyDrive's own clock, so it ends with the
+  next such sign-out, whenever it was made. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
   people's tokens are not affected. A service token or link approval that is under way at that
   moment is covered too: it is refused or ended. Workspace settings and the docs now list what
   ends a token. No schema or configuration change.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the
-  account linked up to that second. A link counts from its approval. Nothing is wiped: files
+  account linked up to that second. A link counts from its approval, or from the sign-in or
+  confirmation that the approval rested on. Nothing is wiped: files
   on a computer stay, and each device must be linked again. An ordinary sign-out still leaves devices connected. It takes
   effect with a KyIdentity release that sends the notice. No schema or configuration change.
 - **The Settings menu opens on the first click.** The gear was visible for a moment before it

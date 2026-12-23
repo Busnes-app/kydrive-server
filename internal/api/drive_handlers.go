@@ -101,8 +101,8 @@ func (s *Server) driveUser(r *http.Request) *store.User {
 	return r.Context().Value(driveUserKey{}).(*store.User)
 }
 func (s *Server) driveError(w http.ResponseWriter, err error) {
-	if errors.Is(err, drive.ErrHeld) {
-		s.writeUnavailable(w, err) // the cell's state, never an answer about the caller
+	if errors.Is(err, drive.ErrHeld) || errors.Is(err, drive.ErrOrgNotActive) {
+		s.writeUnavailable(w, err) // the cell's state or the org's, never an answer about the caller
 		return
 	}
 	status := 500
@@ -687,7 +687,7 @@ func (s *Server) driveCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, 201, map[string]any{"id": id, "token": token, "expires": s.now().UTC().Add(drive.ServiceTokenMaxTTL).Unix()})
+	s.writeJSON(w, 201, map[string]any{"id": id, "token": token, "expires": drive.ServiceTokenExpiry(r.Context(), s.now())})
 }
 
 func (s *Server) driveRenewToken(w http.ResponseWriter, r *http.Request) {

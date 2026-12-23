@@ -85,6 +85,63 @@ func TestUserErasedIsFinal(t *testing.T) {
 	}
 }
 
+// The list of erasures is not what ends an erased person's access: KyIdentity sends user.erased for
+// each, and that alone ends their session, computer and service token, with the list unreadable.
+// One poll reads the list past its page of 500, too.
+func TestErasedPersonLosesAccessAtOnce(t *testing.T) { // not parallel: newFakeKySignOn
+	t.Run("its own notice", func(t *testing.T) {
+		m, f := multiSSO(t)
+		m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+		c := newCredentials(t, m)
+		c.work("before")
+		f.down = true
+		if w := hook(t, m.srv, "user.erased", scimBody("sub-a1", false, 2, "org-a")); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		for what, got := range c.answers() {
+			if got.Code != http.StatusUnauthorized && !strings.Contains(got.Body.String(), `"authenticated":false`) {
+				t.Fatalf("%s: %d %s, want ended", what, got.Code, got.Body)
+			}
+		}
+		if len(f.asked) != 0 {
+			t.Fatal("the list was read")
+		}
+	})
+	t.Run("the 501st of the list", func(t *testing.T) {
+		m, f := multiSSO(t)
+		recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+		f.org = erasedOrg
+		cookie := sessionCookie(ssoLogin(t, m.srv, f, "fay", "sid-1"))
+		if !signedIn(t, m.srv, cookie) {
+			t.Fatal("not signed in")
+		}
+		f.erasedFeed = func(since, limit int64) string {
+			var page []string
+			for rev := since + 1; rev <= 501 && int64(len(page)) < limit; rev++ {
+				sub := fmt.Sprint("gone-", rev)
+				if rev == 501 {
+					sub = "fay"
+				}
+				page = append(page, fmt.Sprintf(`{"sub":%q,"org_id":%q,"revision":%d}`, sub, erasedOrg, rev))
+			}
+			next := ""
+			if int64(len(page)) == limit {
+				next = fmt.Sprintf(`,"next":"%d"`, since+limit)
+			}
+			return `{"subjects":[` + strings.Join(page, ",") + `]` + next + `}`
+		}
+		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_erasures`); n != 501 {
+			t.Fatalf("%d erasures after one poll, want 501", n)
+		}
+		if signedIn(t, m.srv, cookie) {
+			t.Fatal("still signed in")
+		}
+	})
+}
+
 // The poll reads KyIdentity's erased list before the orgs, applies each entry, and resumes
 // after the last revision. An entry naming an account in another org is not applied, and a
 // failed read stops the poll before the orgs.
@@ -302,6 +359,53 @@ func TestLiveCellKeepsServingThroughAFailingFeed(t *testing.T) {
 	}
 	if !served() || freshFor() > before {
 		t.Fatalf("a failed poll took the cell out of service or renewed it: served %t", served())
+	}
+}
+
+// A routine poll reads the org feed to its head, past the client's cap of 100 pages, before the
+// mirror counts as fresh; what it read is kept when the rest fails.
+func TestRoutinePollReadsTheOrgFeedToItsHead(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	ctx := context.Background()
+	const first, last = 1001, 1120 // one org a page; the last page suspends erasedOrg
+	down := true
+	f.orgFeed = func(w http.ResponseWriter, r *http.Request) {
+		after, _ := strconv.ParseInt(r.URL.Query().Get("cursor"), 10, 64)
+		if since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64); after == 0 {
+			after = max(since, first-1)
+		}
+		rev, id, status := after+1, fmt.Sprintf("org-%d", after+1), "active"
+		if down && rev > first+100 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		next := fmt.Sprint(rev)
+		if rev >= last {
+			id, status, next = erasedOrg, "suspended", ""
+		}
+		if rev > last {
+			_, _ = w.Write([]byte(`{"orgs":[]}`))
+			return
+		}
+		fmt.Fprintf(w, `{"orgs":[{"id":%q,"status":%q,"revision":%d,"enabled":true,"quotas":{}}],"next":%q}`, id, status, rev, next)
+	}
+	m.exec(t, `UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`)
+	fresh := func() bool {
+		return m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='orgs_fresh_until' AND CAST(value AS BIGINT)>?`, time.Now().Unix()) == 1
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err == nil || fresh() || m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-1100'`) != 1 {
+		t.Fatalf("the tail fails: %v, fresh %t", err, fresh())
+	}
+	down = false
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil || !fresh() {
+		t.Fatalf("the rest: %v, fresh %t", err, fresh())
+	}
+	// And all of it in one poll.
+	m.exec(t, `UPDATE server_settings SET value='1000' WHERE key='orgs_since'`)
+	m.exec(t, `UPDATE drive_orgs SET status='active',revision=1 WHERE id=?`, erasedOrg)
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil || m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id=? AND status='suspended'`, erasedOrg) != 1 {
+		t.Fatalf("a suspension past the page cap was not read: %v", err)
 	}
 }
 

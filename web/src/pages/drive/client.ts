@@ -24,6 +24,11 @@ export class HttpError extends Error { constructor(message: string, readonly sta
 export const ownFilesRefused = (e: unknown) => e instanceof HttpError && e.status === 403 && e.message.startsWith('Use your everyday identity');
 const text = (v: unknown, k: string) => record(v) && typeof v[k] === 'string' ? v[k] : '';
 export async function response(r: Response): Promise<unknown> { const v: unknown = await r.json().catch(() => null); if (!r.ok) throw new HttpError(text(v, 'error') || 'Drive request failed', r.status, text(v, 'code'), text(v, 'method'), text(v, 'action'), record(v) && typeof v.wipe === 'boolean' ? v.wipe : null); return v; }
+// A stopped org (org_not_active) refuses every request for now and ends nothing: an upload under
+// way waits, asking every ORG_PAUSE, and goes on where it was. PAUSED is what its row says.
+export const ORG_PAUSE = 30_000;
+export const PAUSED = 'Paused while your organization is not active. It goes on by itself; keep this page open.';
+export async function orgStopped(r: Response): Promise<boolean> { return r.status === 403 && text(await r.clone().json().catch(() => null), 'code') === 'org_not_active'; }
 export async function list<T>(url: string, guard: (v: unknown) => v is T): Promise<T[]> { const v = await response(await fetch(url)); if (!Array.isArray(v) || !v.every(guard)) throw new Error('Invalid server response'); return v; }
 export async function change(url: string, method: string, body: unknown): Promise<unknown> { return response(await secureFetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })); }
 export const bytes = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MiB` : `${(n / 1073741824).toFixed(1)} GiB`;

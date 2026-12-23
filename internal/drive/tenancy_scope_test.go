@@ -311,7 +311,7 @@ func TestInactiveOrgStopsItsMembers(t *testing.T) {
 		if ok, err := d.ActivePrincipal(ctx, "a1"); err != nil || ok {
 			t.Errorf("%s: a1 still an active principal (%v)", change, err)
 		}
-		if err := d.Authorize(ctx, "a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrDenied) {
+		if err := d.Authorize(ctx, "a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrOrgNotActive) {
 			t.Errorf("%s: a1 reads their team: %v", change, err)
 		}
 		if _, err := d.People(ctx, "b1", "person a"); err != nil {

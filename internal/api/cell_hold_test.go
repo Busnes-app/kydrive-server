@@ -20,7 +20,7 @@ import (
 // org mirror is stale, a restore replays or the restore fence does not let the cell serve,
 // every session, linked device and service token is answered 503 and kept, and once the hold
 // ends each works again with nothing signed in or linked anew. An org the next fresh reading
-// shows suspended is refused then, and only then.
+// shows suspended is refused as such then, and only then.
 func TestCellHoldEndsNothing(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
@@ -129,16 +129,13 @@ func TestCellHoldEndsNothing(t *testing.T) {
 	delete(requests, "public link")
 	held("suspended during a stale reading")
 	set(drive.OrgsFreshUntil, polledNow())
-	if got := send(t, m.srv, "GET", files, "", user, ""); got.Code != http.StatusUnauthorized {
-		t.Fatalf("suspended, fresh: %d %s, want 401", got.Code, got.Body.String())
-	}
-	if got := serve(m.srv, device.request("GET", "/api/drive/workspaces", nil)); got.Code != http.StatusUnauthorized {
-		t.Fatalf("suspended, fresh, device: %d %s, want 401", got.Code, got.Body.String())
-	}
+	orgNotActive(t, "suspended, fresh", send(t, m.srv, "GET", files, "", user, ""))
+	orgNotActive(t, "suspended, fresh, device", serve(m.srv, device.request("GET", "/api/drive/workspaces", nil)))
+	kept("suspended, fresh")
 }
 
-// A hold that begins between a request's authentication and its read is still never a
-// refusal: each check that would refuse, or list nothing, reads the hold with it.
+// A hold, or a pause, that begins between a request's authentication and its read is still
+// never a refusal: each check that would refuse, or list nothing, reads it too.
 func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
@@ -149,10 +146,7 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
-		t.Fatal(err)
-	}
-	for what, call := range map[string]func() error{
+	calls := map[string]func() error{
 		"authorize":      func() error { return d.Authorize(ctx, "a1", ids["workspace"], 1) },
 		"files":          func() error { _, err := d.Files(ctx, "a1", ids["workspace"], false); return err },
 		"workspaces":     func() error { _, err := d.Workspaces(ctx, "a1", false); return err },
@@ -180,15 +174,26 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 		"move folder":  func() error { _, err := d.MoveFolder(ctx, "a1", ids["folder"], "", "Renamed"); return err },
 		"trash file":   func() error { return d.SetTrash(ctx, "a1", ids["file"], 1, true) },
 		"trash folder": func() error { return d.SetFolderTrash(ctx, "a1", ids["folder"], true) },
+		"vault key":    func() error { _, err := d.VaultUserKey(ctx, "a1", "a2"); return err },
+		"vault relay":  func() error { return d.CheckVaultRelay(ctx, "org-a", "v", "f", "a1", "d", "b", "r", "", false) },
+	}
+	for _, bar := range []struct {
+		on, off string
+		want    error
+	}{
+		{`UPDATE server_settings SET value='1' WHERE key='` + drive.OrgsFreshUntil + `'`, `UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key='` + drive.OrgsFreshUntil + `'`, drive.ErrHeld},
+		{`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`, drive.ErrOrgNotActive},
+		{`UPDATE users SET status='paused' WHERE id IN ('a1','a2')`, `UPDATE users SET status='active' WHERE id IN ('a1','a2')`, drive.ErrOrgNotActive},
 	} {
-		if err := call(); !errors.Is(err, drive.ErrHeld) {
-			t.Errorf("%s while held: %v, want ErrHeld", what, err)
+		m.exec(t, bar.on)
+		for what, call := range calls {
+			if err := call(); !errors.Is(err, bar.want) {
+				t.Errorf("%s after %s: %v, want %v", what, bar.on, err, bar.want)
+			}
 		}
+		m.exec(t, bar.off)
 	}
-	// Someone else's workspace is still refused as such once the reading is fresh.
-	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
-		t.Fatal(err)
-	}
+	// Someone else's workspace is still refused as such once nothing bars its people.
 	if err := d.Authorize(ctx, "b1", ids["workspace"], 1); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("another org's workspace: %v, want ErrDenied", err)
 	}
@@ -284,7 +289,7 @@ func TestStaffRecoveryDuringACellHold(t *testing.T) {
 }
 
 // KyPost asking for a member of a held org is told the cell is unavailable, never that the
-// account does not exist; a fresh reading of a suspended org answers no_user.
+// account does not exist; a fresh reading of a suspended org answers org_not_active.
 func TestKyPostDuringACellHold(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
@@ -315,6 +320,8 @@ func TestKyPostDuringACellHold(t *testing.T) {
 	if _, err := m.db.Exec(`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
+	code(t, status(), http.StatusForbidden, "org_not_active")
+	m.exec(t, `UPDATE users SET status='inactive' WHERE id='a1'`)
 	code(t, status(), http.StatusNotFound, "no_user")
 }
 

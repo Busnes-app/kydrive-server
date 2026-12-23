@@ -16,6 +16,8 @@ var (
 	ErrSSOSessionEnded = errors.New("SSO session already ended")
 	// ErrLogoutTokenSpent is a back-channel logout token already acted on.
 	ErrLogoutTokenSpent = errors.New("logout token already spent")
+	// ErrPauseSettling reports an update that says "active" too soon after PauseDirectoryUser.
+	ErrPauseSettling = errors.New("the account was just paused; the update must come again")
 	// ErrStale reports a directory event no newer than the last one applied to the account.
 	ErrStale           = errors.New("directory event is not newer than the applied state")
 	ErrInvalidUsername = errors.New("directory username must be 1-128 letters, digits or ._@+-")
@@ -24,8 +26,10 @@ var (
 	ErrErased = errors.New("directory subject was erased")
 	// ErrOtherOrg is an erasure naming an account that is in another org.
 	ErrOtherOrg = errors.New("account is in another org")
-	// ErrHeld is drive.ErrHeld: the cell, not the person, refuses (Authenticated.Held).
+	// ErrHeld is drive.ErrHeld: the cell, not the person, refuses (Authenticated.Bar).
 	ErrHeld = drive.ErrHeld
+	// ErrOrgNotActive is drive.ErrOrgNotActive: the org or the app is stopped for the person.
+	ErrOrgNotActive = drive.ErrOrgNotActive
 )
 
 // ErasedSince is the server_settings key holding the revision the next read of KyIdentity's
@@ -64,6 +68,10 @@ type LogoutToken struct {
 	Expires time.Time
 }
 
+// PauseSettles is how long PauseDirectoryUser's pause is not lifted. KyIdentity gives up on sending
+// an update after five seconds, and a stop replaces those not sent yet.
+const PauseSettles = time.Minute
+
 // UserStore defines repository operations for accounts.
 type UserStore interface {
 	CreateUser(ctx context.Context, u *User) error
@@ -78,6 +86,14 @@ type UserStore interface {
 	UpdateUser(ctx context.Context, u *User) error
 	// ApplyDirectoryUser is the one directory (SCIM, KySignOn) write path; see DirectoryUser.
 	ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (*User, error)
+	// DirectoryRevision is the revision of the last KyIdentity update applied to account id, 0 if
+	// there was none.
+	DirectoryRevision(ctx context.Context, id string) (int64, error)
+	// PauseDirectoryUser pauses account id ahead of KyIdentity's own update (drive.UserPaused),
+	// unless it is not active or an update came after revision, and reports whether it did. For
+	// PauseSettles an update that would lift the pause is ErrPauseSettling: it may have been sent
+	// before the stop. The stop's own update ends that wait.
+	PauseDirectoryUser(ctx context.Context, id string, revision int64) (bool, error)
 	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
 	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
@@ -112,10 +128,10 @@ type Authenticated struct {
 	// Active: the account may use the session (ActivePrincipal, or drive's ExportPrincipal for
 	// an export-only session).
 	Active bool
-	// Held: the account's org is held by its cell (drive.ErrHeld: a stale directory reading,
-	// a restore replay or a restore fence), so Active says nothing about the person. The session
-	// is refused with ErrHeld, and kept.
-	Held bool
+	// Bar is why an account that is not Active is refused for no reason of its own: its cell
+	// holds the org (ErrHeld), or the org or the app is stopped (ErrOrgNotActive). The session is
+	// refused with that error, and kept.
+	Bar drive.Bar
 	// Installer is InstallerAdministrator for the account; InstallerErr is set instead when an
 	// installer record is unreadable, as InstallerAdministrator would fail.
 	Installer    bool
@@ -161,11 +177,18 @@ type SessionStore interface {
 	// A non-empty org limits it to accounts in that org, and returns how many of the sid's
 	// sessions it left because their account is elsewhere. token is spent as EndSSOSubject's.
 	EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (otherOrg int, err error)
+	// NoteLogout records until then that a stopped org's logout of subject was carried out;
+	// LogoutNoted reports whether one is. notice is the sid it names, "" for the whole account, or
+	// what the caller calls another kind.
+	NoteLogout(ctx context.Context, subject, notice string, until time.Time) error
+	LogoutNoted(ctx context.Context, subject, notice string) (bool, error)
 	// EndLinkedDevices disconnects the computers and phones the provider subject linked before
 	// cutoff, without a wipe, and revokes the service tokens it made or renewed before then; no
-	// session ends. A non-empty org limits it to that org, and returns how many live devices and
-	// service tokens it left because they belong elsewhere. token is spent as EndSSOSubject's.
-	EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, token LogoutToken) (otherOrg int, err error)
+	// session ends. With expire the devices end as expired, not as revoked
+	// (drive.RevokeLinkedDevices). A non-empty org limits it to that org, and returns how many
+	// live devices and service tokens it left because they belong elsewhere. token is spent as
+	// EndSSOSubject's.
+	EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (otherOrg int, err error)
 	EndSession(ctx context.Context, tokenHash string) error
 	CleanExpiredSessions(ctx context.Context) error
 	CleanExpiredMFAChallenges(ctx context.Context) error
@@ -224,12 +247,15 @@ const (
 	Exporter = drive.Exporter
 )
 
-// Standing reports whether u passes p, and whether u's cell holds u's org (drive.Standing),
-// from one read: while held, a false ok is the cell's state, not an answer about u, and the
-// caller answers ErrHeld. A store without a drive (PostgreSQL) has no orgs and holds nothing.
-func Standing(ctx context.Context, st Store, u *User, p Principal) (ok, held bool, err error) {
-	if st.Drive() == nil {
-		return u.Status == "active" && (p != Admin || u.Role == "admin") && p != Exporter, false, nil
+// Standing is nil when u passes p, else why not (drive.Standing): ErrHeld, ErrOrgNotActive or
+// drive.ErrDenied, or the store's failure. A store without a drive (PostgreSQL) has no orgs and
+// holds nothing.
+func Standing(ctx context.Context, st Store, u *User, p Principal) error {
+	if st.Drive() != nil {
+		return st.Drive().Standing(ctx, u.ID, p)
 	}
-	return st.Drive().Standing(ctx, u.ID, p)
+	if u.Status == "active" && (p != Admin || u.Role == "admin") && p != Exporter {
+		return nil
+	}
+	return drive.ErrDenied
 }

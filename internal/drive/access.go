@@ -33,7 +33,7 @@ END)`)
 // folder is the item's own folder (for a folder) or its parent (for a file, "" at the root);
 // file is the file's ID, or empty for a folder.
 func itemRankSQL(user, workspace, folder, file string) string {
-	grants := strings.NewReplacer("$U", user, "$W", workspace, "$D", folder, "$F", file, "$A", activePrincipal(user), "$P", activePrincipal("sp.owner"), "$O", sameOrg(user, workspace)).Replace(`COALESCE((SELECT MAX(CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END) FROM (
+	grants := strings.NewReplacer("$U", user, "$W", workspace, "$D", folder, "$F", file, "$A", activePrincipal(user), "$P", presentPrincipal("sp.owner"), "$O", sameOrg(user, workspace)).Replace(`COALESCE((SELECT MAX(CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END) FROM (
   SELECT s.resource_kind AS kind,s.resource_id AS rid,s.role FROM drive_shares s WHERE s.workspace=$W
    AND ((s.principal_kind='user' AND s.principal_id=$U) OR (s.principal_kind='group' AND EXISTS(SELECT 1 FROM group_members sm WHERE sm.group_id=s.principal_id AND sm.user_id=$U)))
  ) x
@@ -67,14 +67,14 @@ func authorizeItem(ctx context.Context, q queryer, user, workspace, folder, file
 	return nil
 }
 
-// itemRank is user's rank on the item, or ErrHeld when it has none while user's org is held
-// (cellHolds), read in the same statement: a hold never reads as a refusal.
+// itemRank is user's rank on the item, or the error of user's Bar when it has none, read in the
+// same statement: a bar never reads as a refusal.
 func itemRank(ctx context.Context, q queryer, user, workspace, folder, file string) (int, error) {
 	var rank int
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT `+itemRankSQL("q.u", "q.w", "q.d", "q.f")+`,`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w, CAST(? AS TEXT) AS d, CAST(? AS TEXT) AS f) q`, user, workspace, folder, file).Scan(&rank, &held)
-	if err == nil && rank == 0 && held {
-		return 0, ErrHeld
+	var bar Bar
+	err := q.QueryRowContext(ctx, `SELECT `+itemRankSQL("q.u", "q.w", "q.d", "q.f")+`,`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w, CAST(? AS TEXT) AS d, CAST(? AS TEXT) AS f) q`, user, workspace, folder, file).Scan(&rank, &bar)
+	if err == nil && rank == 0 {
+		err = bar.Or(nil)
 	}
 	return rank, err
 }
@@ -158,22 +158,19 @@ func peerAllows(ctx context.Context, q queryer, user, workspace, folder, file st
 	}
 	item := `NOT EXISTS(SELECT 1 FROM drive_files f WHERE f.id=q.f)`
 	var ok int
-	var held bool
-	// The hold in the same statement, whatever transaction q is.
+	var bar Bar
+	// The bar in the same statement, whatever transaction q is.
 	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w, CAST(? AS TEXT) AS d, CAST(? AS TEXT) AS f) q
  JOIN drive_personal_workspaces pw ON pw.workspace=q.w AND pw.owner=q.u
  JOIN drive_workspaces w ON w.id=q.w AND w.deleted_at=''
  JOIN drive_peer_folders pf ON pf.owner=q.u AND pf.folder=q.d
  JOIN drive_folders d ON d.id=q.d AND d.workspace=q.w AND d.trashed=false
- WHERE `+activePrincipal("q.u")+` AND `+sameOrg("q.u", "q.w")+` AND `+item+`),`+userHeld("?"), user, workspace, folder, file, user).Scan(&ok, &held)
+ WHERE `+activePrincipal("q.u")+` AND `+sameOrg("q.u", "q.w")+` AND `+item+`),`+userBar("?"), user, workspace, folder, file, user).Scan(&ok, &bar)
 	if err != nil {
 		return err
 	}
-	if ok != 1 && held {
-		return ErrHeld
-	}
 	if ok != 1 {
-		return ErrDenied
+		return bar.Or(ErrDenied)
 	}
 	return nil
 }

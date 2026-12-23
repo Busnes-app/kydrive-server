@@ -155,8 +155,8 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 }
 
 func (s *Server) vaultError(w http.ResponseWriter, err error) {
-	if errors.Is(err, drive.ErrHeld) {
-		s.writeUnavailable(w, err) // the cell's state, never an answer about the caller
+	if errors.Is(err, drive.ErrHeld) || errors.Is(err, drive.ErrOrgNotActive) {
+		s.writeUnavailable(w, err) // the cell's state or the org's, never an answer about the caller
 		return
 	}
 	switch {
