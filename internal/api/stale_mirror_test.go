@@ -259,10 +259,13 @@ func TestStaleMirrorIsNeverLostAccessToADesktop(t *testing.T) {
 // Within the day a refusal the server already knows still ends access at once.
 func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 	t.Parallel()
-	for name, change := range map[string]string{
-		"account disabled": `UPDATE users SET status='disabled' WHERE id='a1'`,
-		"org suspended":    `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`,
-		"org disabled":     `UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`,
+	for name, c := range map[string]struct {
+		change string
+		want   int
+	}{
+		"account disabled": {`UPDATE users SET status='disabled' WHERE id='a1'`, http.StatusUnauthorized},
+		"org suspended":    {`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`, http.StatusForbidden},
+		"org disabled":     {`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`, http.StatusForbidden},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -284,14 +287,14 @@ func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 			if got := upload(); got != http.StatusCreated {
 				t.Fatalf("upload before: %d", got)
 			}
-			if _, err := m.db.Exec(change); err != nil {
+			if _, err := m.db.Exec(c.change); err != nil {
 				t.Fatal(err)
 			}
-			if d, s := ask(); d != http.StatusUnauthorized || s != http.StatusUnauthorized {
-				t.Fatalf("after: device %d, session %d, want 401", d, s)
+			if d, s := ask(); d != c.want || s != c.want {
+				t.Fatalf("after: device %d, session %d, want %d", d, s, c.want)
 			}
-			if got := upload(); got != http.StatusUnauthorized {
-				t.Fatalf("upload after: %d, want 401", got)
+			if got := upload(); got != c.want {
+				t.Fatalf("upload after: %d, want %d", got, c.want)
 			}
 		})
 	}

@@ -762,15 +762,12 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 			s.writeAuthFailure(w, err)
 			return
 		}
-		// Role and hold in one read: a hold that begins or ends meanwhile is never a 403.
-		if ok, held, err := store.Standing(r.Context(), s.store, user, store.Admin); err != nil {
-			s.writeUnavailable(w, err)
-			return
-		} else if !ok && held {
-			s.writeUnavailable(w, store.ErrHeld) // the cell's state, not the role's
-			return
-		} else if !ok {
+		// Role and bar in one read: a hold that begins or ends meanwhile never reads as a missing role.
+		if err := store.Standing(r.Context(), s.store, user, store.Admin); errors.Is(err, drive.ErrDenied) {
 			s.writeError(w, http.StatusForbidden, "Administrator role required")
+			return
+		} else if err != nil {
+			s.writeUnavailable(w, err) // the cell's state or the org's, not the role's
 			return
 		}
 		// The session rides along for requireStepUp.
@@ -1083,7 +1080,8 @@ func (s *Server) writeError(w http.ResponseWriter, status int, message string) {
 
 // writeAuthFailure answers a request whose session check failed: 403 for a valid session this
 // route refuses, 401 only when there is no valid session (auth.SignedOut), and 503 when the
-// store could not answer, so an outage never signs anyone out.
+// store could not answer, so an outage never signs anyone out. A session whose org is not active
+// is valid and kept: 403 org_not_active (writeUnavailable).
 func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, auth.ErrExportOnly):
@@ -1097,10 +1095,20 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 	}
 }
 
+// orgNotActive is the code of a request refused because its org, or the app for this person, is
+// not active in KyDrive (drive.ErrOrgNotActive). A client keeps its session, credentials and
+// copies, and waits.
+const orgNotActive = "org_not_active"
+
 // writeUnavailable answers a request the store could not serve while checking who sent it:
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
-// cause is logged, never sent.
+// cause is logged, never sent. ErrOrgNotActive, the refusal that ends nothing either, is a 403
+// with its own code.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
+	if errors.Is(err, drive.ErrOrgNotActive) {
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "KyDrive is not active for your organization", "code": orgNotActive})
+		return
+	}
 	log.Printf("[API] store unavailable: %s", qmark.LogText(err))
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "KyDrive is temporarily unavailable; try again", "code": "unavailable"})

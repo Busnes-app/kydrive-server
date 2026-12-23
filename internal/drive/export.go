@@ -44,15 +44,13 @@ func (s *Store) PersonalExport(ctx context.Context, user string, maxBytes int64)
 	}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out = PersonalExport{Folders: []Folder{}, Files: []File{}, Versions: []Version{}}
-		var ok, held bool
-		if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+` OR `+exportPrincipal("?1")+`,`+userHeld("?1"), user).Scan(&ok, &held); err != nil {
+		var ok bool
+		var bar Bar
+		if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+` OR `+exportPrincipal("?1")+`,`+userBar("?1"), user).Scan(&ok, &bar); err != nil {
 			return err
 		}
-		if !ok && held {
-			return ErrHeld
-		}
 		if !ok {
-			return ErrDenied
+			return bar.Or(ErrDenied)
 		}
 		var ws string
 		err := tx.QueryRowContext(ctx, `SELECT p.workspace FROM drive_personal_workspaces p JOIN drive_workspaces w ON w.id=p.workspace WHERE p.owner=? AND w.org_id=`+userOrg("?"), user, user).Scan(&ws)

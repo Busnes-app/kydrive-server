@@ -101,8 +101,8 @@ func (s *Server) driveUser(r *http.Request) *store.User {
 	return r.Context().Value(driveUserKey{}).(*store.User)
 }
 func (s *Server) driveError(w http.ResponseWriter, err error) {
-	if errors.Is(err, drive.ErrHeld) {
-		s.writeUnavailable(w, err) // the cell's state, never an answer about the caller
+	if errors.Is(err, drive.ErrHeld) || errors.Is(err, drive.ErrOrgNotActive) {
+		s.writeUnavailable(w, err) // the cell's state or the org's, never an answer about the caller
 		return
 	}
 	status := 500
@@ -422,7 +422,7 @@ func (s *Server) discardBlob(ctx context.Context, st objects.Store, id string, p
 	// A transport error at COMMIT can mean it succeeded. Only remove blobs after known rollbacks.
 	switch {
 	case errors.Is(publishErr, drive.ErrConflict), errors.Is(publishErr, drive.ErrQuota),
-		errors.Is(publishErr, drive.ErrDenied), errors.Is(publishErr, drive.ErrNotFound),
+		errors.Is(publishErr, drive.ErrDenied), errors.Is(publishErr, drive.ErrOrgNotActive), errors.Is(publishErr, drive.ErrNotFound),
 		errors.Is(publishErr, drive.ErrInvalid), errors.Is(publishErr, drive.ErrPassword),
 		errors.Is(publishErr, drive.ErrPoolRefreshing):
 	default:

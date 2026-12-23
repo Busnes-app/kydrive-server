@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -18,6 +19,8 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/oauth2"
@@ -181,6 +184,19 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 			s.writeError(w, status, message)
 		}
 	}
+	// refused answers a standing read of the org or the account that did not pass.
+	refused := func(err error) {
+		switch {
+		case errors.Is(err, store.ErrHeld):
+			fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
+		case errors.Is(err, store.ErrOrgNotActive) && !browser:
+			s.writeUnavailable(w, err) // 403 with its code
+		case errors.Is(err, store.ErrOrgNotActive), errors.Is(err, drive.ErrDenied):
+			fail(http.StatusForbidden, "Account is inactive")
+		default:
+			fail(http.StatusInternalServerError, "Authentication error")
+		}
+	}
 	// KY_SSO_ENABLED=false closes sign-in, not just the button; back-channel logout stays open.
 	if !s.config.SSO.Enabled {
 		fail(http.StatusNotFound, "Sign-on is disabled")
@@ -245,14 +261,8 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		}
 		if !exportOnly {
 			// Served and held in one read: a hold that ends meanwhile is never "inactive".
-			if active, held, err := s.orgActive(r.Context(), org); err != nil {
-				fail(http.StatusInternalServerError, "Authentication error")
-				return
-			} else if !active && held {
-				fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
-				return
-			} else if !active {
-				fail(http.StatusForbidden, "Account is inactive")
+			if err := s.orgStanding(r.Context(), org); err != nil {
+				refused(err)
 				return
 			}
 		}
@@ -295,14 +305,8 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	if exportOnly {
 		need = store.Exporter
 	}
-	if active, held, err := store.Standing(r.Context(), s.store, user, need); err != nil {
-		fail(http.StatusInternalServerError, "Authentication error")
-		return
-	} else if !active && held {
-		fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
-		return
-	} else if !active {
-		fail(http.StatusForbidden, "Account is inactive")
+	if err := store.Standing(r.Context(), s.store, user, need); err != nil {
+		refused(err)
 		return
 	}
 	var issued *store.Session
@@ -466,7 +470,8 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 
 // handleKySignOnBackchannelLogout is the OpenID Connect Back-Channel Logout receiver: KySignOn
 // POSTs a signed logout_token when a login ends, and every local session of it ends here. When
-// the account signs out everywhere, one more token disconnects its linked devices.
+// the account signs out everywhere, one more token disconnects its linked devices. A token whose
+// reason is the org's (sso.ReasonOrgNotActive) ends nothing (keepForOrg).
 // Not rate-limited: a KyIdentity restore sends a burst, and a 429 spends its few retries.
 func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -474,6 +479,10 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	claims, err := s.kysignon.VerifyLogoutToken(r.Context(), r.PostFormValue("logout_token"))
 	if err != nil || (s.multi() && claims.OrgID == "") {
 		s.writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if claims.Reason == sso.ReasonOrgNotActive {
+		s.keepForOrg(w, r, claims)
 		return
 	}
 	// A token acts once, spent with the revocation it carries: a replay answers like the first
@@ -488,8 +497,12 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	var other int
 	if !claims.DevicesBefore.IsZero() {
 		rec.Resource = "device"
+		// A KyIdentity restored from a backup asks for a new sign-in (sso.ReasonSignInAgain): the
+		// devices end as expired, since a phone erases its copy when it is told it was revoked.
+		// Sessions and vault browsers end alike for every reason: neither is ever wiped.
+		expire := claims.Reason == sso.ReasonSignInAgain
 		// Whole seconds again: round up so a device linked in that same second goes too.
-		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, org, claims.DevicesBefore.Add(time.Second), token)
+		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, org, claims.DevicesBefore.Add(time.Second), expire, token)
 		if other > 0 {
 			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) elsewhere; left them", claims.OrgID, other)
 		}
@@ -527,5 +540,36 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		return
 	}
 	s.audit(r.Context(), rec)
+	w.WriteHeader(http.StatusOK)
+}
+
+// orgReadLimit bounds the org reading a logout waits for: KyIdentity gives up on a delivery
+// after ten seconds.
+const orgReadLimit = 8 * time.Second
+
+// keepForOrg acknowledges a logout whose only cause is that the org, or the app, was stopped.
+// Nothing ends: every request of the org's is refused with 403 org_not_active while the mirror
+// says so, and works again when it does not. So the mirror must say it before the token is
+// acknowledged: KyIdentity sends it again after a 503. One org's app being off, or a person's
+// own update (sso.HandleSyncWebhook), can leave the org active; the login stays either way. The
+// token is not spent: when the person's own access ends, the same logout comes without a reason.
+func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims) {
+	if s.multi() {
+		ctx, cancel := context.WithTimeout(r.Context(), orgReadLimit)
+		defer cancel()
+		known, err := s.store.Drive().OrgStanding(ctx, claims.OrgID)
+		if err == nil || !known && errors.Is(err, drive.ErrDenied) {
+			if err = s.pollOrgs(ctx); err == nil {
+				_, err = s.store.Drive().OrgStanding(ctx, claims.OrgID)
+			}
+		}
+		if err != nil && !errors.Is(err, drive.ErrOrgNotActive) && !errors.Is(err, drive.ErrDenied) {
+			log.Printf("sso: back-channel logout for a stopped org waits for its status: %s", qmark.LogText(err))
+			w.Header().Set("Retry-After", "30")
+			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+	}
+	s.audit(r.Context(), &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", Details: "reason=" + orgNotActive + " kept"})
 	w.WriteHeader(http.StatusOK)
 }

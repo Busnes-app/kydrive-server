@@ -200,8 +200,18 @@ func asDenied(err error) error {
 
 // activePrincipal is true while user $U is active and their org is active and enabled: the
 // one test every credential and grant reads. $U is a column reference.
-func activePrincipal(user string) string {
-	return `EXISTS(SELECT 1 FROM users apu JOIN drive_orgs apo ON apo.id=apu.org_id WHERE apu.id=` + user + ` AND apu.status='active' AND ` + orgServing("apo") + `)`
+func activePrincipal(user string) string { return principal(user, `='active'`) }
+
+// presentPrincipal is activePrincipal, or user $U is only paused (UserPaused): the test of what
+// is theirs, a share they gave or a place they inherit, never of what they may do. KyIdentity
+// turns the app off for each person in turn, so for a while some of an org are paused and some
+// are not.
+func presentPrincipal(user string) string {
+	return principal(user, ` IN ('active','`+UserPaused+`')`)
+}
+
+func principal(user, status string) string {
+	return `EXISTS(SELECT 1 FROM users apu JOIN drive_orgs apo ON apo.id=apu.org_id WHERE apu.id=` + user + ` AND apu.status` + status + ` AND ` + orgServing("apo") + `)`
 }
 
 // orgRetains is true while the org of row $W (any org-owned alias) is served (orgServing) and,
@@ -272,33 +282,70 @@ func cellHolds(o string) string {
 		` OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreFenceSetting + `' AND NOT ` + fenceServes(`COALESCE(value,' ')`) + `))`
 }
 
-// userHeld is true while user $U's org is held by this cell (cellHolds), whatever the account's
-// or the org's own state. An org homed in another cell is not held: it is refused.
-func userHeld(user string) string {
-	return `EXISTS(SELECT 1 FROM users hu JOIN drive_orgs ho ON ho.id=hu.org_id WHERE hu.id=` + user + ` AND (` + cellServing("ho") + `) AND ` + cellHolds("ho") + `)`
-}
+// Bar is why an account that is not an active principal is refused for a reason that is not the
+// person's own: nothing about it is lost, and every session, device and token is kept.
+type Bar int
 
-// heldOr is ErrHeld while user's org is held (cellHolds), else refusal: for a refusal, or an
-// empty answer, read apart from the hold. Read it through the transaction that read the
-// refusal, so both see one moment.
-func heldOr(ctx context.Context, q queryer, user string, refusal error) error {
-	var held bool
-	if err := q.QueryRowContext(ctx, `SELECT `+userHeld("?"), user).Scan(&held); err != nil {
-		return err
-	}
-	if held {
+const (
+	// NotBarred: the refusal, if any, is an answer about the person.
+	NotBarred Bar = iota
+	// HeldByCell: this cell holds the org (cellHolds); Or answers ErrHeld.
+	HeldByCell
+	// OrgStopped: the org is not active here, or KyIdentity turned the app off for the person
+	// (UserPaused); Or answers ErrOrgNotActive.
+	OrgStopped
+)
+
+// Or is the error to refuse with: the bar's, else refusal.
+func (b Bar) Or(refusal error) error {
+	switch b {
+	case HeldByCell:
 		return ErrHeld
+	case OrgStopped:
+		return ErrOrgNotActive
 	}
 	return refusal
 }
 
-// UserHeldSQL is userHeld as a boolean SQL expression of the user ID expression user, for a
-// caller that reads it together with other rows.
-func UserHeldSQL(user string) string { return userHeld(user) }
+// UserPaused is the users.status of an account KyIdentity turned the app off for, its own access
+// unchanged (ky_reason org_not_active). It is no active principal, so nothing serves it, and
+// nothing it holds is revoked. A release that does not know it reads it as inactive.
+const UserPaused = "paused"
+
+// userBar is user $U's Bar as an integer SQL expression, naming $U once. Read it in the statement
+// that reads the test it explains, so both see one moment: it says nothing while the test passes.
+//
+// A hold wins: while the cell holds the org, its mirror is no answer (cellHolds). An org homed in
+// another cell is not held but stopped. A deleted org, and an account whose own access ended
+// (status inactive), are not barred: they are refused as such.
+func userBar(user string) string {
+	return `COALESCE((SELECT CASE WHEN (` + cellServing("bo") + `) AND ` + cellHolds("bo") + ` THEN ` + strconv.Itoa(int(HeldByCell)) +
+		` WHEN bo.status<>'deleted' AND (bu.status='` + UserPaused + `' OR (bu.status='active' AND NOT ((` + cellServing("bo") + `) AND bo.status='active' AND bo.enabled=1))) THEN ` + strconv.Itoa(int(OrgStopped)) +
+		` ELSE 0 END FROM users bu JOIN drive_orgs bo ON bo.id=bu.org_id WHERE bu.id=` + user + `),0)`
+}
+
+// barredOr is user's Bar.Or(refusal), for a refusal, or an empty answer, read apart from it.
+// Read it through the transaction that read the refusal, so both see one moment.
+func barredOr(ctx context.Context, q queryer, user string, refusal error) error {
+	var bar Bar
+	if err := q.QueryRowContext(ctx, `SELECT `+userBar("?"), user).Scan(&bar); err != nil {
+		return err
+	}
+	return bar.Or(refusal)
+}
+
+// UserBarSQL is userBar for a caller that reads it together with other rows; scan it into a Bar.
+func UserBarSQL(user string) string { return userBar(user) }
 
 // ErrHeld is a refusal for a reason of the cell's, never of the person's (cellHolds): a stale
 // directory reading, a restore replay or a restore fence. It is answered 503 and ends nothing.
 var ErrHeld = errors.New("drive: this cell serves no organization until its directory reading is current; try again")
+
+// ErrOrgNotActive refuses a person whose org is not active here (suspended, deletion scheduled,
+// turned off, homed elsewhere) or for whom KyIdentity turned the app off. It is answered 403
+// with code org_not_active and ends nothing: sessions, devices and tokens work again when the
+// org does. It is not ErrDenied, which a linked computer reads as access lost for good.
+var ErrOrgNotActive = errors.New("drive: the organization is not active")
 
 // sameOrg is true when workspace $W is in user $U's org. Both are column references.
 func sameOrg(user, workspace string) string {
@@ -447,17 +494,27 @@ func (s *Store) UserOrg(ctx context.Context, user string) (string, error) {
 	return org.String, err
 }
 
-// OrgStanding reports whether org is registered, whether it is served (OrgActive), and whether
-// this cell holds it (cellHolds), from one statement: one snapshot, so a hold that begins or
-// ends meanwhile never turns a held org into an inactive one. While held, a false active says
-// nothing about the org.
-func (s *Store) OrgStanding(ctx context.Context, org string) (known, active, held bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT 1,`+orgServing("o")+`,(`+cellServing("o")+`) AND `+cellHolds("o")+` FROM drive_orgs o WHERE o.id=?`, org).Scan(&known, &active, &held)
+// OrgStanding reports whether org is registered, and with a nil error that it is served
+// (OrgActive). Otherwise the error is ErrHeld while this cell holds it (cellHolds), ErrDenied
+// for a deleted or unknown org, and else ErrOrgNotActive. One statement: one snapshot, so a hold
+// that begins or ends meanwhile never turns a held org into an inactive one.
+func (s *Store) OrgStanding(ctx context.Context, org string) (known bool, err error) {
+	var active, held, deleted bool
+	err = s.db.QueryRowContext(ctx, `SELECT 1,`+orgServing("o")+`,(`+cellServing("o")+`) AND `+cellHolds("o")+`,o.status='deleted' FROM drive_orgs o WHERE o.id=?`, org).Scan(&known, &active, &held, &deleted)
 	s.pauseAt("org-standing")
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, false, false, nil
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, ErrDenied
+	case err != nil:
+		return false, err
+	case active:
+		return true, nil
+	case held:
+		return true, ErrHeld
+	case deleted:
+		return true, ErrDenied
 	}
-	return known, active, held, err
+	return true, ErrOrgNotActive
 }
 
 // Principal is the test a standing read applies to an account.
@@ -472,11 +529,10 @@ const (
 	Exporter
 )
 
-// Standing reports whether user passes p, and whether this cell holds user's org (userHeld),
-// from one statement: one snapshot, so a hold that begins or ends meanwhile never makes the
-// failed test a refusal. While held, a false ok says nothing about the account: the caller
-// answers ErrHeld.
-func (s *Store) Standing(ctx context.Context, user string, p Principal) (ok, held bool, err error) {
+// Standing is nil when user passes p, else why not, from one statement: ErrHeld while this cell
+// holds user's org, ErrOrgNotActive while the org or the app is stopped for them, else ErrDenied.
+// One snapshot, so a hold that begins or ends meanwhile never makes the failed test a refusal.
+func (s *Store) Standing(ctx context.Context, user string, p Principal) error {
 	var test string
 	switch p {
 	case Member:
@@ -486,11 +542,16 @@ func (s *Store) Standing(ctx context.Context, user string, p Principal) (ok, hel
 	case Exporter:
 		test = exportPrincipal("q.u")
 	default:
-		return false, false, fmt.Errorf("drive: unknown principal test %d", p)
+		return fmt.Errorf("drive: unknown principal test %d", p)
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT `+test+`,`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&ok, &held)
+	var ok bool
+	var bar Bar
+	err := s.db.QueryRowContext(ctx, `SELECT `+test+`,`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&ok, &bar)
 	s.pauseAt("standing")
-	return ok, held, err
+	if err != nil || ok {
+		return err
+	}
+	return bar.Or(ErrDenied)
 }
 
 // OrgActive reports whether org is registered, and whether it is active and enabled.

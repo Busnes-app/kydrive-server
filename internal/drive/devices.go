@@ -438,16 +438,14 @@ func parseDeviceCreated(raw string) (time.Time, error) {
 
 // deviceSlot requires an active principal with fewer than 20 live devices.
 func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
-	var active, held bool
+	var active bool
+	var bar Bar
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+`,`+userHeld("?1"), user).Scan(&active, &held); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+`,`+userBar("?1"), user).Scan(&active, &bar); err != nil {
 		return err
 	}
-	if !active && held {
-		return ErrHeld
-	}
 	if !active {
-		return ErrDenied
+		return bar.Or(ErrDenied)
 	}
 	clause, args := s.deviceLiveClause(s.nowTime().UTC())
 	qArgs := append([]any{user}, args...)
@@ -510,12 +508,13 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDenied
 	}
 	t := s.nowTime().UTC()
-	var id, user, org, status, pubkey, platform, created string
+	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var fenced, held bool
+	var active, fenced bool
+	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,CASE WHEN `+activePrincipal("d.user_id")+` THEN 'active' ELSE '' END,`+fencedSQL+`,`+userHeld("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &status, &fenced, &held)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, ErrDenied
 	}
@@ -548,9 +547,8 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	if fenced {
 		return DevicePrincipal{}, ErrDenied
 	}
-	// A hold is the cell's state, not the device's: status says nothing then, and the device
-	// is told to retry below, once its use is recorded.
-	if (status != "active" && !held) || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
+	// A bar is not the person's: the device is refused with it below, once its use is recorded.
+	if (!active && bar == NotBarred) || t.Sub(time.Unix(lastUsed, 0)) >= idleLimit {
 		return DevicePrincipal{}, ErrDenied
 	}
 	if hardLimit > 0 {
@@ -573,15 +571,15 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 			return DevicePrincipal{}, err
 		}
 	}
-	// A held device that keeps asking is in use: its idle clock, and PruneDevices, never end it
-	// for a hold it could not get past.
+	// A barred device that keeps asking is in use: its idle clock, and PruneDevices, never end it
+	// for a bar it could not get past.
 	if t.Sub(time.Unix(lastUsed, 0)) >= deviceTouch {
 		if _, err = s.db.ExecContext(ctx, `UPDATE drive_devices SET last_used=? WHERE id=?`, t.Unix(), id); err != nil {
 			return DevicePrincipal{}, err
 		}
 	}
-	if held {
-		return DevicePrincipal{}, ErrHeld
+	if !active {
+		return DevicePrincipal{}, bar.Or(ErrDenied)
 	}
 	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org}, nil
 }

@@ -702,11 +702,12 @@ func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org, ow
 		}
 	}
 	// Share records, read whether or not they work now. A deactivated owner's shares still
-	// count; links do not (organisation links are removed, guest links name nobody).
+	// count, and an heir the app is turned off for is still an heir; links do not (organisation
+	// links are removed, guest links name nobody).
 	rows, err := tx.QueryContext(ctx, `SELECT x.resource_id,u.id FROM (
 SELECT s.resource_id,s.principal_id AS uid,s.role FROM drive_shares s WHERE s.workspace=?1 AND s.principal_kind='user'
 UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN group_members m ON m.group_id=s.principal_id WHERE s.workspace=?1 AND s.principal_kind='group') x
-JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND u.status='active'
+JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND u.status IN ('active','`+UserPaused+`')
 ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END DESC,u.created_at,u.id`, workspace, user, org)
 	if err != nil {
 		return 0, err
@@ -759,7 +760,7 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 	slices.Sort(heirs)
 	moved := 0
 	for _, heir := range heirs {
-		target, err := ensurePersonal(ctx, tx, heir)
+		target, err := ensurePersonalIf(ctx, tx, heir, presentPrincipal("u.id"))
 		if err != nil {
 			return 0, err
 		}

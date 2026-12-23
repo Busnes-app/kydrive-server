@@ -330,6 +330,9 @@ func (s *Server) kypostVerify(r *http.Request, event string, limit int, h func(*
 		if errors.Is(err, store.ErrNotFound) {
 			return "", hd.EventID, refuse(404, "no_user")
 		}
+		if errors.Is(err, store.ErrOrgNotActive) {
+			return "", hd.EventID, refuse(403, orgNotActive)
+		}
 		log.Printf("kypost %s: account lookup: %v", event, err)
 		return "", hd.EventID, refuse(503, "unavailable")
 	}
@@ -374,12 +377,10 @@ func (s *Server) kypostAccount(ctx context.Context, who kypostUser) (*store.User
 	if err != nil {
 		return nil, err
 	}
-	if active, held, err := store.Standing(ctx, s.store, user, store.Member); err != nil {
-		return nil, err
-	} else if !active && held {
-		return nil, store.ErrHeld // answered unavailable, never no_user
-	} else if !active {
+	if err := store.Standing(ctx, s.store, user, store.Member); errors.Is(err, drive.ErrDenied) {
 		return nil, store.ErrNotFound
+	} else if err != nil {
+		return nil, err // a hold or a stopped org is never no_user
 	}
 	dedicated, err := s.store.InstallerAdministrator(ctx, user.ID)
 	if err != nil {
@@ -423,6 +424,8 @@ func (s *Server) kypostTicket(r *http.Request, user *store.User, _ *kypostPeer, 
 		return refuse(429, "too_many_tickets")
 	case errors.Is(err, drive.ErrDenied):
 		return refuse(404, "no_user")
+	case errors.Is(err, drive.ErrOrgNotActive):
+		return refuse(403, orgNotActive)
 	case err != nil:
 		log.Printf("kypost ticket: %v", err)
 		return refuse(503, "unavailable")
@@ -558,6 +561,8 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		s.ticketRefuse(w, http.StatusInsufficientStorage, "quota")
 	case errors.Is(err, drive.ErrDenied):
 		s.ticketRefuse(w, http.StatusNotFound, "not_found")
+	case errors.Is(err, drive.ErrOrgNotActive):
+		s.ticketRefuse(w, http.StatusForbidden, orgNotActive)
 	case err != nil:
 		log.Printf("ticket upload %s: %v", t.ID, err)
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")

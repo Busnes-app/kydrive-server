@@ -4,6 +4,20 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A suspended organization pauses its people instead of signing them out.** While an
+  organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
+  request of its people is refused with `403` and the code `org_not_active` (it was `401`, and
+  the session was deleted). Browser sessions, linked computers and phones, and service tokens
+  are kept and work again when the organization does; the web page says so and offers Try again
+  and Sign out. KyDrive reads KyIdentity's `ky_reason` for this, on logout notices and on
+  account updates: `org_not_active` ends nothing, and a logout for it is answered `503` until
+  the organization's status can be read. `access_ended`, no reason or an unknown one signs the
+  person out of everything as before, also during a pause. `sign_in_again` (KyIdentity was
+  restored from a backup) ends sessions and linked devices as expired, so no phone erases its
+  copy. A signed KyPost request for a paused person gets `403 org_not_active`, not
+  `404 no_user`. Accounts have a new status, `paused`; no schema change. **Update every KyDrive
+  replica before a KyIdentity release that sends the reasons, and don't go back to an older
+  KyDrive while anyone is paused.** See `docs/PERMISSIONS.md`.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the

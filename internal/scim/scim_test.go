@@ -214,6 +214,42 @@ func TestSCIMPatchAcceptsSchemaURNPaths(t *testing.T) {
 	}
 }
 
+// A PATCH that says nothing of active leaves an account KyIdentity turned the app off for as it
+// is, with what it holds; active false ends it, as for anyone.
+func TestSCIMPatchKeepsAPausedAccountPaused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t), testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv := scim.NewServer(st, config.SCIMConfig{Enabled: true, BearerToken: "tok"}, "http://localhost")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	user, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "scim", Subject: "ann", Username: "ann", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: user.ID, Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		value map[string]any
+		want  string
+	}{{map[string]any{"displayName": "Ann"}, "paused"}, {map[string]any{"active": false}, "inactive"}, {map[string]any{"displayName": "Ann"}, "inactive"}, {map[string]any{"active": true}, "active"}} {
+		body, _ := json.Marshal(map[string]any{"schemas": []string{scim.SchemaPatchOp}, "Operations": []any{map[string]any{"op": "replace", "value": c.value}}})
+		req := httptest.NewRequest("PATCH", "/scim/v2/Users/"+user.ID, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.AuthMiddleware(mux).ServeHTTP(w, req)
+		if got, err := st.Users().GetUserByID(ctx, user.ID); w.Code != http.StatusOK || err != nil || got.Status != c.want {
+			t.Fatalf("after %v: %d %s, status %q (%v), want %q", c.value, w.Code, w.Body, got.Status, err, c.want)
+		}
+	}
+}
+
 func TestSCIMUserCreateAuditUsesOpaqueUserID(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

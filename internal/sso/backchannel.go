@@ -23,6 +23,29 @@ type LogoutClaims struct {
 	// DevicesBefore is set when the token ends no login but the computers and phones Subject
 	// linked before it: the account signed out everywhere. SessionID is then empty.
 	DevicesBefore time.Time
+	// Reason is the token's ky_reason, why the login ended when the person is not the cause:
+	// ReasonOrgNotActive, ReasonSignInAgain, or "" for anything else, which ends it as ever.
+	Reason string
+}
+
+// The values of KyIdentity's ky_reason (its docs/INTEGRATIONS.md and docs/PROVISIONING.md). An
+// unknown value counts as none.
+const (
+	// ReasonOrgNotActive: the org was suspended, its deletion was scheduled, or the app was turned
+	// off. Nothing is revoked; the org's or the account's status refuses the requests.
+	ReasonOrgNotActive = "org_not_active"
+	// ReasonSignInAgain: KyIdentity was restored from a backup. The login ends as expired.
+	ReasonSignInAgain = "sign_in_again"
+)
+
+// knownReason is raw's value when this version knows it, else "": an unknown value, a wrong type
+// included, never fails the event that carries it.
+func knownReason(raw json.RawMessage) string {
+	var reason string
+	if json.Unmarshal(raw, &reason) != nil || reason != ReasonOrgNotActive && reason != ReasonSignInAgain {
+		return ""
+	}
+	return reason
 }
 
 // devicesSID starts the sid of a token about linked devices: "devices.<unix seconds>.<random>",
@@ -65,6 +88,7 @@ func (f *oauthFlow) verifyLogout(ctx context.Context, raw string) (*LogoutClaims
 		OrgID  string                     `json:"org_id"`
 		JTI    string                     `json:"jti"`
 		IAT    int64                      `json:"iat"`
+		Reason json.RawMessage            `json:"ky_reason"`
 		Nonce  *json.RawMessage           `json:"nonce"`
 		Events map[string]json.RawMessage `json:"events"`
 	}
@@ -75,7 +99,7 @@ func (f *oauthFlow) verifyLogout(ctx context.Context, raw string) (*LogoutClaims
 	if err := json.Unmarshal(claims.Events[backchannelLogoutEvent], &event); err != nil || event == nil {
 		return nil, ErrInvalidLogoutToken
 	}
-	out := &LogoutClaims{Subject: claims.Sub, SessionID: claims.SID, IssuedAt: time.Unix(claims.IAT, 0).UTC(), OrgID: claims.OrgID, JTI: claims.JTI, Expires: token.Expiry.UTC()}
+	out := &LogoutClaims{Subject: claims.Sub, SessionID: claims.SID, IssuedAt: time.Unix(claims.IAT, 0).UTC(), OrgID: claims.OrgID, JTI: claims.JTI, Expires: token.Expiry.UTC(), Reason: knownReason(claims.Reason)}
 	if rest, ok := strings.CutPrefix(claims.SID, devicesSID); ok {
 		if out.SessionID = ""; claims.Sub == "" {
 			return nil, ErrInvalidLogoutToken

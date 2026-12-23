@@ -132,8 +132,10 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 // provider's subject approved before cutoff, without a wipe, and its codes approved before then
 // and still waiting: the account signed out everywhere. Vault browsers follow their own sign-in
 // instead. A non-empty org limits it to that org, and other counts the live devices it left
-// because they belong elsewhere.
-func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time) (other int, err error) {
+// because they belong elsewhere. With expire the devices end as if their time were up instead:
+// their rows go, so each is told a plain 401 and asks to be linked again, never that it was
+// revoked, which a phone answers by erasing its copy.
+func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time, expire bool) (other int, err error) {
 	if s == nil || subject == "" {
 		return 0, nil
 	}
@@ -167,6 +169,15 @@ func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, s
 		return 0, err
 	}
 	for _, d := range devices {
+		if expire {
+			if _, err = tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=? AND org_id=? AND revoked_at=0`, d.id, d.org); err != nil {
+				return 0, err
+			}
+			if err = event(ctx, tx, d.user, "device.expired", d.id); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=? AND revoked_at=0`, s.nowTime().Unix(), wipeNone, d.id, d.org); err != nil {
 			return 0, err
 		}

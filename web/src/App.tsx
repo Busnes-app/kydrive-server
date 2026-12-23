@@ -48,6 +48,7 @@ export const App: React.FC = () => {
   const [hostedSignedOut, setHostedSignedOut] = useState(false);
   // The server could not check the session (503 or another failure): not a sign-out.
   const [unavailable, setUnavailable] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
@@ -72,7 +73,14 @@ export const App: React.FC = () => {
     try {
       const authResp = await fetch('/api/auth/me');
       if (!authResp.ok) {
-        // An outage is not a sign-out: keep the session and the cached key, and offer a retry.
+        // Neither an outage nor an organization that is not active is a sign-out: keep the
+        // session and the cached key, and offer a retry.
+        const refusal: unknown = authResp.status === 403 ? await authResp.json().catch(() => null) : null;
+        if (isRecord(refusal) && refusal.code === 'org_not_active') {
+          setPaused(true);
+          await loadSettings(); // the public ones: signing out needs the keyring's issuer
+          return;
+        }
         setUnavailable(true);
         return;
       }
@@ -158,6 +166,7 @@ export const App: React.FC = () => {
     // Drop everything the previous account loaded; settings may hold admin-only fields.
     setHostedSignedOut(settings?.sso_required === true);
     setNotice('');
+    setPaused(false);
     setUser(null);
     setWorkspaces([]);
     setSelectedWorkspace('');
@@ -178,6 +187,12 @@ export const App: React.FC = () => {
     );
   }
 
+  if (!user && paused) return <SignInNotice title={`${names.drive} isn’t active for your organization`}>
+    {notice && <p role="alert">{notice}</p>}
+    <p>You stay signed in, and it works again once your organization is active. If your organization is being deleted, sign out and sign in again to export your files.</p>
+    <button type="button" onClick={() => location.reload()}>Try again</button>
+    <button type="button" onClick={() => void handleLogout()}>Sign out</button>
+  </SignInNotice>;
   if (!user && unavailable) return <SignInNotice title={`${names.drive} is temporarily unavailable`}>
     <button type="button" onClick={() => location.reload()}>Try again</button>
   </SignInNotice>;

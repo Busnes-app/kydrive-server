@@ -88,11 +88,10 @@ func TestExportOnlySessionAndPersonalArchive(t *testing.T) {
 	if w := do(t, m.srv, "GET", "/api/export", normal); w.Code != 200 {
 		t.Fatalf("active member's export: %d", w.Code)
 	}
-	// A normal session is ended by scheduled deletion; the verified claim is required.
+	// Scheduled deletion pauses a normal session, exports included; the verified claim is required.
 	exportStatus(t, m, "deletion_scheduled")
-	if w := do(t, m.srv, "GET", "/api/drive/workspaces", normal); w.Code != 401 {
-		t.Fatalf("ordinary session survived: %d", w.Code)
-	}
+	orgNotActive(t, "ordinary session", do(t, m.srv, "GET", "/api/drive/workspaces", normal))
+	orgNotActive(t, "ordinary session's export", do(t, m.srv, "GET", "/api/export", normal))
 	if w := ssoLogin(t, m.srv, f, "alice", "ordinary-scheduled"); w.Code != 403 || sessionCookie(w) != nil {
 		t.Fatalf("ordinary sign-in during deletion: %d", w.Code)
 	}
@@ -285,16 +284,20 @@ func TestExportOnlyAdmissionAndLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// A stale reading holds the cell: unavailable, the session kept, never refused.
-			want, wantSignIn := 401, 403
-			if state == "stale" {
+			// A stale reading holds the cell: unavailable, the session kept, never refused. A stopped
+			// org refuses the export and keeps the session, which still ends within its hour.
+			want, wantSignIn, kept := 401, 403, state == "stale"
+			switch state {
+			case "stale":
 				want, wantSignIn = 503, 503
+			case "suspended", "disabled":
+				want, kept = 403, true
 			}
 			if w := do(t, m.srv, "GET", "/api/export", cookie); w.Code != want {
 				t.Fatalf("%s kept export access: %d %s", state, w.Code, w.Body)
 			}
-			if state == "stale" && m.count(t, `SELECT COUNT(*) FROM sessions WHERE token_hash=?`, crypto.SHA256Hex([]byte(cookie.Value))) != 1 {
-				t.Fatal("a stale reading ended the export session")
+			if kept && m.count(t, `SELECT COUNT(*) FROM sessions WHERE token_hash=?`, crypto.SHA256Hex([]byte(cookie.Value))) != 1 {
+				t.Fatalf("%s ended the export session", state)
 			}
 			if state != "expired" && state != "logout" {
 				if w := ssoLogin(t, m.srv, f, "alice", "refused-"+state); w.Code != wantSignIn || sessionCookie(w) != nil {

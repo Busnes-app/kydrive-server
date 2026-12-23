@@ -27,8 +27,9 @@ func TestAccessChangesRefuseTheNextRequest(t *testing.T) {
 		{"session revoked", []string{`DELETE FROM sessions WHERE user_id='a1'`}, http.StatusUnauthorized, true},
 		{"account disabled", []string{`UPDATE users SET status='disabled' WHERE id='a1'`}, http.StatusUnauthorized, true},
 		{"workspace access removed", []string{`DELETE FROM group_members WHERE user_id='a1'`}, http.StatusForbidden, false},
-		{"org disabled", []string{`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`}, http.StatusUnauthorized, true},
-		{"org suspended", []string{`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`}, http.StatusUnauthorized, true},
+		{"org disabled", []string{`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`}, http.StatusForbidden, false},
+		{"app turned off for the person", []string{`UPDATE users SET status='paused' WHERE id='a1'`}, http.StatusForbidden, false},
+		{"org suspended", []string{`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`}, http.StatusForbidden, false},
 		{"org mirror stale", []string{`UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`}, http.StatusServiceUnavailable, false},
 		{"password replacement required", []string{`UPDATE users SET must_change_password=true WHERE id='a1'`}, http.StatusForbidden, false},
 		{"sign-in ended by sid", []string{`UPDATE sessions SET sso_sid='sid-a1' WHERE user_id='a1'`, `INSERT INTO sso_logouts(sid,org_id,expires_at) VALUES('sid-a1','',?)`}, http.StatusUnauthorized, false},
@@ -56,8 +57,8 @@ func TestAccessChangesRefuseTheNextRequest(t *testing.T) {
 			if c.deleted && left != 0 {
 				t.Fatal("the refused session was kept", left)
 			}
-			if c.code == http.StatusServiceUnavailable && left == 0 {
-				t.Fatal("a held cell ended the session")
+			if (c.code == http.StatusServiceUnavailable || c.code == http.StatusForbidden) && left == 0 {
+				t.Fatal("a refusal that is not the session's ended it")
 			}
 		})
 	}

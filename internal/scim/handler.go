@@ -16,6 +16,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -181,7 +182,7 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 		}
 		applyUserValue(user, strings.ToLower(op.Path.String()), op.Value)
 	}
-	user, err = h.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{ID: id, Username: user.Username, Email: user.Email, DisplayName: user.DisplayName, Active: user.Status == "active"})
+	user, err = h.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{ID: id, Username: user.Username, Email: user.Email, DisplayName: user.DisplayName, Active: user.Status == "active", Paused: user.Status == drive.UserPaused})
 	if err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}

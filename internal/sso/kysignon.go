@@ -83,7 +83,9 @@ type directoryUser struct {
 	Active bool `json:"active"`
 	// OrgID is the account's org, sent by a multi-tenant KyIdentity only.
 	OrgID string `json:"org_id"`
-	Meta  *struct {
+	// Reason is why Active is false (ky_reason): only ReasonOrgNotActive changes anything.
+	Reason json.RawMessage `json:"ky_reason"`
+	Meta   *struct {
 		Version string `json:"version"`
 	} `json:"meta"`
 }
@@ -154,7 +156,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 			return nil // nothing local to disable
 		}
 		du := &store.DirectoryUser{Provider: "kysignon", Subject: user.ID, Username: user.UserName, Email: user.email(),
-			DisplayName: user.displayName(), Active: user.Active, Revision: revision, OrgID: org}
+			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, Revision: revision, OrgID: org}
 		if existing != nil {
 			du.ID = existing.ID
 		}

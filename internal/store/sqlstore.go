@@ -527,8 +527,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				return nil, ErrInvalidUsername
 			}
 			status := "inactive"
-			if d.Active {
+			switch {
+			case d.Active:
 				status = "active"
+			case d.Paused:
+				status = drive.UserPaused
 			}
 			now := time.Now().UTC()
 			tx, err := u.store.db.BeginTx(ctx, nil)
@@ -570,6 +573,9 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if !d.Active {
 					set, args = "status = ?", []any{status}
 				}
+				if status == drive.UserPaused {
+					set = "status = CASE WHEN status = 'inactive' THEN status ELSE ? END"
+				}
 				set, args = set+", updated_at = ?", append(args, now)
 				if d.Revision != 0 {
 					set, args = set+", directory_rev = ?", append(args, d.Revision)
@@ -592,7 +598,8 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
-			if !d.Active {
+			// A pause is not the person's: what it refuses works again when it is lifted.
+			if status == "inactive" {
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
@@ -1076,13 +1083,13 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, token LogoutToken) (other int, err error) {
+func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (other int, err error) {
 	err = s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
 		var err error
-		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff)
+		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, expire)
 		return err
 	})
 	return other, err
@@ -1219,22 +1226,23 @@ func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Sessi
 // snapshot, so a password change or revocation that committed before it is seen whole (it
 // clears the flag and deletes the sessions together).
 func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Authenticated, error) {
-	active, export, heldSQL := `au.status='active'`, `0=1`, `0=1`
+	active, export, bar := `au.status='active'`, `0=1`, `0`
 	if s.store.drive != nil {
-		active, export, heldSQL = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id"), drive.UserHeldSQL("sessions.user_id")
+		active, export, bar = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id"), drive.UserBarSQL("sessions.user_id")
 	}
 	// Not rebound: drive's SQL is written for qmark, which numbers the placeholder itself.
 	q := `SELECT ` + sessionColumns + `, ` + userColumns("au") +
-		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` + heldSQL + `, ` +
+		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` + bar + `, ` +
 		s.store.installerAdminSQL("sessions.user_id") + `, ` + installerUnreadableSQL +
 		` FROM sessions JOIN users au ON au.id = sessions.user_id WHERE sessions.token_hash = ? AND NOT ` + drive.SessionFencedSQL
 	var sess Session
 	var user User
 	var lastLogin sql.NullTime
-	var ok, held, installer bool
+	var ok, installer bool
+	var barred drive.Bar
 	var unreadable sql.NullString
 	fields, done := sessionScan(&sess)
-	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &held, &installer, &unreadable)
+	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &barred, &installer, &unreadable)
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
 	done()
 	if err != nil {
@@ -1249,7 +1257,7 @@ func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Auth
 	if err := s.expired(ctx, &sess); err != nil {
 		return Authenticated{}, err
 	}
-	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Held: held, Installer: installer}
+	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Bar: barred, Installer: installer}
 	if unreadable.Valid {
 		a.InstallerErr = &InstallerRecordError{Key: unreadable.String}
 	}

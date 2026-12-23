@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -32,7 +33,8 @@ var ErrExportOnly = errors.New("export-only session")
 
 // SignedOut reports whether an Authenticate error means the request has no valid session: no
 // cookie, no such session, or one that expired or was refused. Any other error that is not
-// Restricted is the store failing to answer, which must never read as signed out.
+// Restricted must never read as signed out: the store failing to answer, or a session kept while
+// its org is held (store.ErrHeld) or not active (store.ErrOrgNotActive).
 func SignedOut(err error) bool {
 	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionExpired)
 }
@@ -211,10 +213,10 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 		sess.HardExpiresAt = hard
 	}
 
-	// A hold is the cell's state, not the account's: Active says nothing then, so the session
-	// stays, and the request is told to try again below, once its use is recorded. Only a fresh
-	// reading may end it as inactive.
-	if !a.Active && !a.Held {
+	// A bar is the cell's state or the org's, not the person's: the session stays, and the
+	// request is refused with it below, once its use is recorded. Only an answer about the person
+	// ends a session as inactive.
+	if !a.Active && a.Bar == drive.NotBarred {
 		if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
 			log.Printf("session of inactive account not deleted: %v", err)
 		}
@@ -247,9 +249,9 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 			sess.HardExpiresAt = hard
 		}
 	}
-	// A held session that keeps asking is in use: the idle limit never ends it for a hold.
-	if a.Held {
-		return store.Authenticated{}, store.ErrHeld
+	// A barred session that keeps asking is in use: the idle limit never ends it for the bar.
+	if !a.Active {
+		return store.Authenticated{}, a.Bar.Or(store.ErrNotFound)
 	}
 	return a, nil
 }

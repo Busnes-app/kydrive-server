@@ -45,7 +45,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, _, err := s.sessions.AuthenticateRequest(r)
-	if err != nil && !auth.SignedOut(err) && !auth.Restricted(err) {
+	// A session whose org is not active gets the public tier too: the page says so in its own theme.
+	if err != nil && !auth.SignedOut(err) && !auth.Restricted(err) && !errors.Is(err, store.ErrOrgNotActive) {
 		s.writeUnavailable(w, err)
 		return
 	}

@@ -74,6 +74,15 @@ func TestVerifyLogoutToken(t *testing.T) {
 		t.Fatalf("untyped subject-wide token: claims=%+v error=%v", got, err)
 	}
 
+	// ky_reason: a known value is read, and anything else is no reason, never a refusal.
+	for raw, want := range map[any]string{"org_not_active": sso.ReasonOrgNotActive, "sign_in_again": sso.ReasonSignInAgain, "access_ended": "", "ORG_NOT_ACTIVE": "", "": "", 7: "", true: "", nil: ""} {
+		c := valid()
+		c["ky_reason"] = raw
+		if got, err := client.VerifyLogoutToken(ctx, signJWT(t, key, logoutHeader, c)); err != nil || got.Reason != want || got.SessionID != "sid-1" {
+			t.Fatalf("ky_reason %v: claims=%+v error=%v, want %q", raw, got, err, want)
+		}
+	}
+
 	cases := map[string]func(h map[string]string, c map[string]any) *rsa.PrivateKey{
 		"foreign key":    func(h map[string]string, c map[string]any) *rsa.PrivateKey { return other },
 		"wrong audience": func(h map[string]string, c map[string]any) *rsa.PrivateKey { c["aud"] = "other"; return key },

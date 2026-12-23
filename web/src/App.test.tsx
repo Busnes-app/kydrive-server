@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { brandLine, names } from './brand';
+import * as keyring from './vault/keyring';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 const admin = { id: 'admin-test', username: 'admin', display_name: 'Administrator', role: 'admin' };
@@ -226,6 +227,31 @@ it('shows unavailable, not the signed-in page, when the session cannot be read r
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Server settings' })).toBeNull();
+});
+
+it('says the organization is not active, keeps the browser key, and signs out only when asked', async () => {
+  const clear = vi.spyOn(keyring, 'clearKeyring').mockResolvedValue(undefined);
+  const { App } = await import('./App');
+  let ended = false, failing = true;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === '/api/auth/me') return Response.json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, { status: 403 });
+    if (url === '/api/auth/logout') { ended = !failing; return Response.json({}, { status: failing ? 503 : 200 }); }
+    if (url.startsWith('/api/settings')) return Response.json({ sso_required: true, sso_enabled: true, keyring_issuer: 'https://id.example' });
+    throw new Error(`Unexpected request ${url}`);
+  }));
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: `${names.drive} isn’t active for your organization` })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+  expect(clear).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('still signed in');
+  failing = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  expect(await screen.findByRole('heading', { name: 'Signed out' })).toBeTruthy();
+  expect(ended).toBe(true);
+  expect(clear).toHaveBeenCalled();
+  clear.mockRestore();
 });
 
 it('recovers a sign-out from a lost CSRF cookie through /api/auth/me, and never fakes one', async () => {
