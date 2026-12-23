@@ -646,11 +646,12 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			t.Run(name+", sid "+sid, func(t *testing.T) {
 				m, f, c := setup(t)
 				change(m, f)
+				before := time.Now()
 				if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, "j1", "org_not_active")); w.Code != http.StatusOK {
 					t.Fatalf("%d %s", w.Code, w.Body)
 				}
 				ended(t, name, c)
-				if got := ssoLogin(t, m.srv, f, "sub-a1", "sid-1"); sessionCookie(got) != nil {
+				if got := ssoLoginAt(t, m.srv, f, "sub-a1", "sid-1", before); sessionCookie(got) != nil {
 					t.Fatal("the ended sign-in came back")
 				}
 				if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='active'`); n != 1 {
