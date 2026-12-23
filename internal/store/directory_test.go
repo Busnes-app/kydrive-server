@@ -151,6 +151,21 @@ func TestDirectoryDeactivatesLegacyUsername(t *testing.T) {
 	if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: "legacy", Username: "jürgen", Active: true}); !errors.Is(err, store.ErrInvalidUsername) {
 		t.Fatalf("legacy reactivation skipped validation: %v", err)
 	}
+	// Edited while disabled or paused: the username it has may stay, another must be valid.
+	for _, status := range []string{"inactive", "paused"} {
+		if err := st.Users().UpdateUser(ctx, &store.User{ID: "legacy", Username: "jürgen", Role: "user", Status: status, SSOProvider: "scim", SSOSubject: "j"}); err != nil {
+			t.Fatal(err)
+		}
+		if u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: "legacy", Username: "jürgen", Email: status + "@example.com", KeepStatus: true, Active: true}); err != nil || u.Status != status || u.Username != "jürgen" || u.Email != status+"@example.com" {
+			t.Fatalf("edit of a %s account with an older username: %+v %v", status, u, err)
+		}
+		if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: "legacy", Username: "jörgen", KeepStatus: true}); !errors.Is(err, store.ErrInvalidUsername) {
+			t.Fatalf("new invalid username on a %s account: %v", status, err)
+		}
+	}
+	if u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: "legacy", Username: "jurgen", KeepStatus: true}); err != nil || u.Username != "jurgen" || u.Status != "paused" {
+		t.Fatalf("older username made valid: %+v %v", u, err)
+	}
 }
 
 // A login that read the account before its stored totp_enabled changed must not get a session after it.

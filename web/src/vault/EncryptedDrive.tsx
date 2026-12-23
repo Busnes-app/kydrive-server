@@ -393,7 +393,11 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
           try {
             if (left()) throw new VaultChanged();
-            await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, paused => setUploads(us => us.map(u => u.key === key ? { ...u, paused } : u))));
+            await s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, paused => {
+              // Paused, it holds nothing up: the page's other actions are free.
+              if (paused) setBusy(false);
+              setUploads(us => us.map(u => u.key === key ? { ...u, paused } : u));
+            }, serial);
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) {
             // A wipe stops the whole batch: fail drops the queue and the vault.

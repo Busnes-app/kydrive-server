@@ -522,8 +522,10 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 	err = qmark.Retry(ctx, func() error {
 		var e error
 		applied, e = func() (*User, error) {
-			// Disabling an existing account changes only its status, so it works whatever its username.
-			if (d.ID == "" || d.Active || d.KeepStatus) && !directoryUsername.MatchString(d.Username) {
+			// Disabling an existing account changes only its status, so it works whatever its username;
+			// an edit that leaves the status alone may keep an older username, not give a new one.
+			badName := !directoryUsername.MatchString(d.Username)
+			if badName && (d.ID == "" || d.Active && !d.KeepStatus) {
 				return nil, ErrInvalidUsername
 			}
 			status := "inactive"
@@ -573,6 +575,15 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 					if status == "" {
+						if badName {
+							var same bool
+							if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND username = ?)`), id, d.Username).Scan(&same); err != nil {
+								return nil, err
+							}
+							if !same {
+								return nil, ErrInvalidUsername
+							}
+						}
 						set, args = "username = ?, email = ?, display_name = ?", args[:3]
 					}
 				case drive.UserPaused:

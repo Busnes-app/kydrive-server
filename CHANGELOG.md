@@ -9,8 +9,8 @@ Interface and behaviour changes, newest first.
   request of its people is refused with `403` and the code `org_not_active` (it was `401`, and
   the session was deleted). Browser sessions, linked computers and phones, and service tokens
   are kept and work again when the organization does; the web page says so and offers Try again
-  and Sign out. An upload under way in the browser waits and goes on from where it was; an
-  unfinished one still expires 24 hours after its start. KyDrive reads KyIdentity's `ky_reason`
+  and Sign out. An upload under way in the browser waits, without holding up anything
+  else on the page, and goes on from where it was; an unfinished one still expires 24 hours after its start. KyDrive reads KyIdentity's `ky_reason`
   for this, on logout notices and on account updates: `org_not_active` ends nothing, and a
   logout for it is answered `503` until the organization's status can be read. If such a logout
   comes before the account's own update, or while KyIdentity's list of organizations can't be

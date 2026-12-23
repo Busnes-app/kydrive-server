@@ -24,6 +24,7 @@ function Framed({ children }: { children: ReactNode }) {
 // identity_origin is KyIdentity's origin: without it no vault opens (NO_RECORD_CONFIG).
 const config: { enabled: boolean; witness_key: string; origin: string; identity_origin?: string } = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const enc = new TextEncoder();
+const STOPPED = () => Response.json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, { status: 403 });
 const PASSPHRASE = 'correct horse battery staple';
 
 beforeEach(async () => {
@@ -188,7 +189,7 @@ describe('vault client', () => {
     const stoppedAt: string[] = [], heard: boolean[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const step = `${init?.method ?? 'GET'} ${String(input).replace(/\/[0-9a-f-]{36}/g, '/:id')}`;
-      if (!stoppedAt.includes(step)) { stoppedAt.push(step); return Response.json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, { status: 403 }); }
+      if (!stoppedAt.includes(step)) { stoppedAt.push(step); return STOPPED(); }
       return fake.fetch(input, init);
     });
     const call = vi.spyOn(fake.bridge, 'call');
@@ -204,9 +205,86 @@ describe('vault client', () => {
     expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
     expect([heard[0], heard.at(-1)]).toEqual([true, false]);
     expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
-    // With no upload under way a refusal is told at once.
-    vi.stubGlobal('fetch', async () => Response.json({ error: 'stopped', code: 'org_not_active' }, { status: 403 }));
-    expect((await s.request('GET', '/api/vaults')).status).toBe(403);
+    expect(fake.uploads.size).toBe(1);
+  });
+
+  // The pause may start right after the server took a write: what it took is not sent again.
+  for (const [what, step] of [['version', /\/complete$/], ['item', /\/items\//]] as const) it(`does not save the ${what} again when the org stops right after it was saved`, async () => {
+    const { s, vault } = await readyVault();
+    let stopped = false;
+    const sent: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (stopped) return STOPPED();
+      const r = await fake.fetch(input, init);
+      if (init?.method === 'POST' && step.test(String(input))) { sent.push(String(input)); stopped = sent.length === 1; }
+      return r;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      let paused = false;
+      const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, on => { paused = on; });
+      done.catch(() => {});
+      await vi.waitFor(() => expect(paused).toBe(true));
+      stopped = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await done;
+    } finally { vi.useRealTimers(); }
+    expect(sent).toHaveLength(1);
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  it('refuses everything else at once while an upload is paused, and holds no lock', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const [item] = s.list('');
+    for (const step of [/\/uploads$/, /\/vault-uploads\/[^/]+$/, /\/complete$/, /\/items\//]) {
+      let stopped = false, turns = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (step.test(String(input)) && init?.method !== 'GET') stopped = true;
+        return stopped ? STOPPED() : fake.fetch(input, init);
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        let paused = false;
+        const done = s.upload(vault, '', new File(['two'], 'b.txt'), `${turns}${step.source.length}.txt`, () => {}, undefined, on => { paused = on; }, async work => { turns++; try { await work(); } finally { turns--; } });
+        done.catch(() => {});
+        await vi.waitFor(() => expect(paused).toBe(true));
+        expect(turns).toBe(0);
+        const refused = { status: 403, code: 'org_not_active' };
+        await expect(s.download(vault, item)).rejects.toMatchObject(refused);
+        await expect(s.sync()).rejects.toMatchObject(refused);
+        await expect(s.change({ Action: 'trash', Kind: 'file', Item: item.id })).rejects.toMatchObject(refused);
+        await expect(s.open(vault)).rejects.toMatchObject(refused); // leaves no vault open
+        vi.stubGlobal('fetch', fake.fetch);
+        await vi.advanceTimersByTimeAsync(30_000);
+        await done;
+        expect(paused).toBe(false);
+      } finally { vi.useRealTimers(); }
+    }
+    expect(s.list('')).toHaveLength(5);
+    expect(await (await s.download(vault, item)).text()).toBe('one');
+  });
+
+  it('stops a paused upload once another workspace is open', async () => {
+    const { s, vault } = await readyVault();
+    const other = await s.createWorkspaceVault('w2');
+    await s.open(vault);
+    await s.loadTree();
+    vi.stubGlobal('fetch', async () => STOPPED());
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      let paused = false;
+      const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, on => { paused = on; });
+      const refused = expect(done).rejects.toBeInstanceOf(VaultChanged);
+      await vi.waitFor(() => expect(paused).toBe(true));
+      vi.stubGlobal('fetch', fake.fetch);
+      await s.open(other);
+      await s.loadTree();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await refused;
+    } finally { vi.useRealTimers(); }
+    expect(s.list('')).toEqual([]);
+    expect(fake.uploads.size).toBe(0);
   });
 
   it('drops everything opened when the end check fails', async () => {
@@ -1606,6 +1684,10 @@ describe('EncryptedDrive', () => {
       fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
       await vi.waitFor(() => expect(screen.getByText(PAUSED)).toBeTruthy());
       expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      // The rest of the page is free, and is told the refusal at once.
+      expect(screen.queryByText('stopped')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      await vi.waitFor(() => expect(screen.getByText('stopped')).toBeTruthy());
       stopped = false;
       await act(() => vi.advanceTimersByTimeAsync(30_000));
       await vi.waitFor(() => expect(screen.getByRole('button', { name: 'one.txt' })).toBeTruthy());
