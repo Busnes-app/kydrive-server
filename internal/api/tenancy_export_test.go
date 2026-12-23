@@ -235,7 +235,7 @@ func TestExportOnlyAdmissionAndLifecycle(t *testing.T) {
 	for _, state := range []string{"active", "suspended", "deleted", "disabled", "stale", "expired", "inactive", "logout", "erased"} {
 		t.Run(state, func(t *testing.T) {
 			exportStatus(t, m, "deletion_scheduled")
-			if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key='orgs_fresh_until'`); err != nil {
+			if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key='orgs_fresh_until'`); err != nil {
 				t.Fatal(err)
 			}
 			w := ssoLogin(t, m.srv, f, "alice", state)
@@ -258,7 +258,7 @@ func TestExportOnlyAdmissionAndLifecycle(t *testing.T) {
 				_, err = m.db.Exec(`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`)
 			case "stale":
 				_, err = m.db.Exec(`DELETE FROM server_settings WHERE key='orgs_fresh_until'`)
-				defer m.st.Settings().SetSetting(context.Background(), "orgs_fresh_until", "99999999999")
+				defer m.st.Settings().SetSetting(context.Background(), "orgs_fresh_until", polledNow())
 			case "expired":
 				_, err = m.db.Exec(`UPDATE sessions SET expires_at=? WHERE token_hash=?`, time.Now().Add(-time.Hour), crypto.SHA256Hex([]byte(cookie.Value)))
 			case "inactive":

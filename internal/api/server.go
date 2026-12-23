@@ -96,8 +96,10 @@ type Server struct {
 	// ipHasher produces ephemeral 24-hour rotating keyed IP hashes for failure/denial audit rows.
 	ipHasher *iphash.Hasher
 	// reportFrom is the org the next storage report pass begins after (reportStorage): where
-	// the last pass stopped when a call hit its page cap, "" (or nil) from the first org.
+	// the last pass stopped at a failed request or a call's page cap, "" (or nil) from the first
+	// org. reportFull is a check of every org that has not reached the last one yet.
 	reportFrom atomic.Pointer[string]
+	reportFull atomic.Bool
 
 	// installerLogged is when each unreadable installer record's key was last logged
 	// (reportInstallerRecord), under installerLogMu.

@@ -287,7 +287,7 @@ func TestVaultUploadBoundToDevice(t *testing.T) {
 		args  []any
 	}{
 		{`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, []any{other}},
-		{`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, []any{drive.OrgsFreshUntil, "9999999999"}},
+		{`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, []any{drive.OrgsFreshUntil, polledNow()}},
 		{`INSERT INTO users(id,username,status,created_at,updated_at,org_id) VALUES('usr_upother','upother','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, []any{other}},
 	} {
 		if _, err := db.ExecContext(t.Context(), q.query, q.args...); err != nil {

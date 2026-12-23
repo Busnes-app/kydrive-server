@@ -51,7 +51,10 @@ func (s *Server) RunStoragePool(ctx context.Context) {
 }
 
 // reportStorage sends the frozen reports in batches and applies each answer. A failed request
-// changes nothing: its reports stay unanswered and are sent again unchanged.
+// changes nothing: its reports stay unanswered and are sent again unchanged. It ends the pass,
+// and the next pass begins after that batch, so neither an outage nor a batch KyIdentity keeps
+// refusing holds up the orgs past it. full begins a check of every org at the first one, unless
+// one is under way; the check goes on over as many passes as it takes to reach the last org.
 func (s *Server) reportStorage(ctx context.Context, full bool) error {
 	client, ok := s.suiteClient()
 	if !ok {
@@ -62,6 +65,16 @@ func (s *Server) reportStorage(ctx context.Context, full bool) error {
 	after := ""
 	if from := s.reportFrom.Load(); from != nil {
 		after = *from
+	}
+	if full && !s.reportFull.Swap(true) {
+		after = ""
+	}
+	full = s.reportFull.Load()
+	stopAt := func(next string) {
+		s.reportFrom.Store(&next)
+		if next == "" { // every org tried
+			s.reportFull.Store(false)
+		}
 	}
 	for {
 		reports, next, err := d.BeginReports(ctx, full, after)
@@ -79,6 +92,7 @@ func (s *Server) reportStorage(ctx context.Context, full bool) error {
 		if len(batch) > 0 {
 			results, err := client.ReportStorage(ctx, batch)
 			if err != nil {
+				stopAt(next)
 				return errors.Join(append(errs, err)...)
 			}
 			stale, err := d.ApplyReports(ctx, results)
@@ -86,14 +100,14 @@ func (s *Server) reportStorage(ctx context.Context, full bool) error {
 				log.Printf("ALERT storage pool: KyIdentity holds a newer report sequence for org %s; it keeps its grant until expiry and is not reported again until kydrive-server storage-seq advances it", org)
 			}
 			if err != nil {
+				stopAt(next)
 				return errors.Join(append(errs, err)...)
 			}
 		}
 		if next == "" || len(reports) < 500 {
 			// Every org tried, or the call stopped at its page cap: the next pass begins after
-			// the last org it tried, so the orgs past it get their turn. A pass whose reports
-			// were not sent returned above, and the next one begins where it did.
-			s.reportFrom.Store(&next)
+			// the last org it tried, so the orgs past it get their turn.
+			stopAt(next)
 			return errors.Join(errs...)
 		}
 		after = next
