@@ -450,6 +450,14 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_at BIGINT NOT NUL
 		Name:     "purge_address_limiter_keys",
 		Postgres: `DELETE FROM shared_windows WHERE split_part(key, ':', 1) IN ('login', 'login-user', 'password-change', 'keyring-start', 'kypost-signed', 'ticket-upload', 'device-token', 'guest', 'guest-upload', 'public-link', 'vault-relay', 'vault-gateway', 'sso-route', 'tls-pin') AND key NOT LIKE '%:office';`,
 	},
+	{
+		// When the last applied directory event was signed (Unix seconds). A new pairing or a
+		// restored KyIdentity counts revisions from a lower number (store.DirectoryUser.Signed).
+		Version:  24,
+		Name:     "directory_signed",
+		SQLite:   `ALTER TABLE users ADD COLUMN directory_signed BIGINT NOT NULL DEFAULT 0;`,
+		Postgres: `ALTER TABLE users ADD COLUMN IF NOT EXISTS directory_signed BIGINT NOT NULL DEFAULT 0;`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

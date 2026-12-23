@@ -58,7 +58,7 @@ func TestApplyDirectoryUserRefusesBadInputAndLocalAccounts(t *testing.T) {
 	if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: "local", Username: "Admin", Active: false}); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("updated the local account: %v", err)
 	}
-	if err := st.Users().DeleteDirectoryUser(ctx, "local", 0); !errors.Is(err, store.ErrNotFound) {
+	if err := st.Users().DeleteDirectoryUser(ctx, "local", 0, 0); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("deleted the local account: %v", err)
 	}
 	if u, err := st.Users().GetUserByID(ctx, "local"); err != nil || u.Status != "active" {
@@ -127,7 +127,7 @@ func TestDirectoryRevisionTieFavoursTheRestrictiveEvent(t *testing.T) {
 	if _, err = st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: u.ID, Username: "tie", Active: true, Revision: at}); !errors.Is(err, store.ErrStale) {
 		t.Fatalf("same-revision reactivation applied: %v", err)
 	}
-	if err = st.Users().DeleteDirectoryUser(ctx, u.ID, at); err != nil {
+	if err = st.Users().DeleteDirectoryUser(ctx, u.ID, at, 0); err != nil {
 		t.Fatalf("same-revision delete: %v", err)
 	}
 }

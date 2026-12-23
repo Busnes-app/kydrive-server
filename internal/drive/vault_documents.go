@@ -376,8 +376,9 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	}
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
-		ws.String, err = ensurePersonal(ctx, tx, genesis.Signer)
-		if errors.Is(err, ErrDenied) || errors.Is(err, ErrOrgNotActive) {
+		// A paused founder keeps the charge: a move is for good, a pause is not.
+		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, "u.status IN ('active','"+UserPaused+"')")
+		if errors.Is(err, ErrDenied) {
 			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
 		}
 	}

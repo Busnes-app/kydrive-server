@@ -18,9 +18,16 @@ Interface and behaviour changes, newest first.
   `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
   expired, so no phone erases its copy. A signed KyPost request for a paused person gets
   `403 org_not_active`, not `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
-  access; a `PUT` without it used to enable the account. Accounts have a new status, `paused`;
-  no schema change. **Update every KyDrive replica first and KyIdentity last. Before going back
+  access; a `PUT` without it used to enable the account. A paused person's vaults stay charged
+  to their storage. A poll of KyIdentity's organizations reads the list to its end before it
+  counts as current. Accounts have a new status, `paused`, and migration 24 adds a column that
+  an older release ignores. **Update every KyDrive replica first and KyIdentity last. Before going back
   to an older KyDrive nobody may be paused** (`docs/PERMISSIONS.md`).
+- **Account updates from KyIdentity apply after a new pairing or a restore.** KyIdentity then
+  numbers an account's updates from a lower number, and KyDrive acknowledged each of them
+  without applying it, also one that disabled the account. An update now applies when its number
+  is higher or when it was signed later than the last one applied. An account that missed an
+  update follows KyIdentity again with the next update KyIdentity sends about it.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the

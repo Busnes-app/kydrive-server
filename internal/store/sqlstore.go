@@ -560,11 +560,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err = caseVariantTaken(ctx, tx, u.store.rebind, d.Username, id); err != nil {
 					return nil, err
 				}
-				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, d.Revision, now, now}
+				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, d.Revision, d.Signed, now, now}
 				if d.OrgID != "" {
 					cols, vals, args = ", org_id", ", ?", append(args, d.OrgID)
 				}
-				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
+				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, directory_signed, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?, ?`+vals+`)`), args...)
 			} else {
 				set, args := "username = ?, email = ?, display_name = ?, status = ?", []any{d.Username, d.Email, d.DisplayName, status}
 				switch status {
@@ -582,12 +582,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				}
 				set, args = set+", updated_at = ?", append(args, now)
 				if d.Revision != 0 {
-					set, args = set+", directory_rev = ?", append(args, d.Revision)
+					set, args = set+", directory_rev = ?, directory_signed = CASE WHEN directory_signed < ? THEN ? ELSE directory_signed END", append(args, d.Revision, d.Signed, d.Signed)
 				}
 				q := "UPDATE users SET " + set + " WHERE id = ? AND sso_provider IN ('scim', 'kysignon')"
 				args = append(args, id)
 				if d.Revision != 0 {
-					q, args = q+" AND directory_rev "+newerThan(d.Active)+" ?", append(args, d.Revision)
+					q, args = q+newerThan(d.Active), append(args, d.Revision, d.Signed)
 				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
@@ -625,7 +625,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 	return u.GetUserByID(ctx, applied.ID)
 }
 
-func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
+func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision, signed int64) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -634,7 +634,7 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 		defer tx.Rollback()
 		q, args := `DELETE FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`, []any{id}
 		if revision != 0 {
-			q, args = q+" AND directory_rev "+newerThan(false)+" ?", append(args, revision)
+			q, args = q+newerThan(false), append(args, revision, signed)
 		}
 		res, err := tx.ExecContext(ctx, u.store.rebind(q), args...)
 		if err != nil {
@@ -743,14 +743,16 @@ func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, id string) e
 	})
 }
 
-// newerThan compares an event's revision to the account's last one. An equal revision is a
-// redelivery, so a tie goes to the restrictive event: disabling or deleting applies, enabling does not.
-
+// newerThan is the condition that an event (its revision, then its signing second) follows the
+// account's last one: a higher revision, or a later second, because KyIdentity sends an account's
+// events strictly in order and signs each attempt anew, while a new pairing counts revisions from
+// a lower number. Within one second a tie goes to the restrictive event: disabling or deleting
+// applies, enabling does not.
 func newerThan(enables bool) string {
 	if enables {
-		return "<"
+		return " AND (directory_rev < ? OR directory_signed < ?)"
 	}
-	return "<="
+	return " AND (directory_rev <= ? OR directory_signed < ?)"
 }
 
 // directoryRowMissing explains a directory write that touched no row: stale or absent.

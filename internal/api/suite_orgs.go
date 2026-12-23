@@ -108,12 +108,11 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 // pollOrgs applies KyIdentity's erasures, then the orgs changed since the last poll. A failed
 // call changes nothing. Erasures come first, so a fresh org mirror means they are applied.
 //
-// A routine poll of a live cell reads each feed once (the client returns up to its page cap,
-// and the next poll goes on from there) and renews the mirror's freshness, so a slow or
-// failing KyIdentity tail never takes a healthy cell's orgs out of service. A restored cell
-// (drive.RestoreReplaySetting) instead replays both feeds to their head, saving progress per
-// batch, and serves no customer org until it has: only then does ApplyOrgs make the mirror
-// fresh and end the replay.
+// The mirror is fresh only once the org feed is read to its head: the client cuts a long answer
+// at its page cap, and what follows may be a pause. A routine poll of a live cell reads the
+// erasures once, and the next poll goes on from there. A restored cell
+// (drive.RestoreReplaySetting) replays both feeds to their head, and serves no customer org
+// until it has. Progress is saved per batch.
 func (s *Server) pollOrgs(ctx context.Context) error {
 	client, ok := s.suiteClient()
 	if !ok {
@@ -139,8 +138,8 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if !replaying || len(orgs) == 0 || next <= since {
-			// A routine poll, or the replay at the feed's head: the mirror is fresh.
+		if len(orgs) == 0 || next <= since || !replaying && next >= orgs[len(orgs)-1].Revision {
+			// The feed's head: the mirror is fresh.
 			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since))
 			if err != nil {
 				return err
@@ -153,7 +152,9 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 			return err
 		}
 		staffNotActive = staffNotActive || notActive
-		replayProgress(started, "orgs", next)
+		if replaying {
+			replayProgress(started, "orgs", next)
+		}
 	}
 	s.orgsOK = time.Now()
 	if replaying {

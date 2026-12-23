@@ -155,8 +155,9 @@ Own drive schema and domain operations over the application's database and blob 
   History reads are pages of `RecoveryPage`.
 - Schema 37 (whole-drive E2E decision 11A) charges each vault to a workspace quota: the
   founder's My files, recorded at create (`vaultWorkspace` fills older rows). When that
-  workspace is gone, or a legacy founder has no active account, `vaultWorkspace` charges a
-  remaining active member's My files (`rehomeVault`, F9). Multi-tenant `vaultFits` charges
+  workspace is gone, or a legacy founder's account has ended, `vaultWorkspace` charges a
+  remaining active member's My files (`rehomeVault`, F9), for good; so a paused founder keeps the
+  charge (`TestPausedFounderKeepsTheVaultCharge`). Multi-tenant `vaultFits` charges
   the org pool by `org_id` and reads no workspace (`TestHostedVaultFitsTheOrgPool`). `usedBytes`
   includes vault versions, live checkpoints and open vault upload sessions. Hosted
   organizations use the org pool. `vault_uploads.go` adds resumable ciphertext sessions bound

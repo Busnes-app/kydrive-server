@@ -40,7 +40,7 @@ func TestUserDeletedDisablesInMultiTenant(t *testing.T) {
 	if w := hook(t, m.srv, "user.deleted", scimBody("dave", false, 2, "org-a")); w.Code != http.StatusOK || m.state(t, "dave") != "inactive/org-a" || m.sessions(t, "dave") != 0 {
 		t.Fatalf("user.deleted: %d %s %q", w.Code, w.Body, m.state(t, "dave"))
 	}
-	if w := hook(t, m.srv, "user.updated", scimBody("dave", true, 1, "org-a")); w.Code != http.StatusOK || m.state(t, "dave") != "inactive/org-a" {
+	if w := hookAt(t, m.srv, "user.updated", scimBody("dave", true, 1, "org-a"), time.Now().Add(-time.Minute)); w.Code != http.StatusOK || m.state(t, "dave") != "inactive/org-a" {
 		t.Fatalf("an older update reactivated: %d %q", w.Code, m.state(t, "dave"))
 	}
 	if w := hook(t, m.srv, "user.updated", scimBody("dave", true, 3, "org-a")); w.Code != http.StatusOK || m.state(t, "dave") != "active/org-a" {
@@ -302,6 +302,53 @@ func TestLiveCellKeepsServingThroughAFailingFeed(t *testing.T) {
 	}
 	if !served() || freshFor() > before {
 		t.Fatalf("a failed poll took the cell out of service or renewed it: served %t", served())
+	}
+}
+
+// A routine poll reads the org feed to its head, past the client's cap of 100 pages, before the
+// mirror counts as fresh; what it read is kept when the rest fails.
+func TestRoutinePollReadsTheOrgFeedToItsHead(t *testing.T) {
+	m, f := multiSSO(t)
+	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
+	ctx := context.Background()
+	const first, last = 1001, 1120 // one org a page; the last page suspends erasedOrg
+	down := true
+	f.orgFeed = func(w http.ResponseWriter, r *http.Request) {
+		after, _ := strconv.ParseInt(r.URL.Query().Get("cursor"), 10, 64)
+		if since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64); after == 0 {
+			after = max(since, first-1)
+		}
+		rev, id, status := after+1, fmt.Sprintf("org-%d", after+1), "active"
+		if down && rev > first+100 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		next := fmt.Sprint(rev)
+		if rev >= last {
+			id, status, next = erasedOrg, "suspended", ""
+		}
+		if rev > last {
+			_, _ = w.Write([]byte(`{"orgs":[]}`))
+			return
+		}
+		fmt.Fprintf(w, `{"orgs":[{"id":%q,"status":%q,"revision":%d,"enabled":true,"quotas":{}}],"next":%q}`, id, status, rev, next)
+	}
+	m.exec(t, `UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`)
+	fresh := func() bool {
+		return m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='orgs_fresh_until' AND CAST(value AS BIGINT)>?`, time.Now().Unix()) == 1
+	}
+	if err := api.PollOrgsForTest(m.srv, ctx); err == nil || fresh() || m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-1100'`) != 1 {
+		t.Fatalf("the tail fails: %v, fresh %t", err, fresh())
+	}
+	down = false
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil || !fresh() {
+		t.Fatalf("the rest: %v, fresh %t", err, fresh())
+	}
+	// And all of it in one poll.
+	m.exec(t, `UPDATE server_settings SET value='1000' WHERE key='orgs_since'`)
+	m.exec(t, `UPDATE drive_orgs SET status='active',revision=1 WHERE id=?`, erasedOrg)
+	if err := api.PollOrgsForTest(m.srv, ctx); err != nil || m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id=? AND status='suspended'`, erasedOrg) != 1 {
+		t.Fatalf("a suspension past the page cap was not read: %v", err)
 	}
 }
 

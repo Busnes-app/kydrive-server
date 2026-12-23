@@ -182,11 +182,17 @@ func TestMultiTenantLogoutNeedsTheOrg(t *testing.T) {
 	}
 }
 
-// hook posts a signed suite webhook event.
+// hook posts a suite webhook event signed now.
 func hook(t *testing.T, srv *api.Server, event, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return hookAt(t, srv, event, body, time.Now())
+}
+
+// hookAt posts a suite webhook event signed at at.
+func hookAt(t *testing.T, srv *api.Server, event, body string, at time.Time) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/sso/kysignon/sync", strings.NewReader(body))
-	h, err := syncauth.Sign([]byte(webhookSecret), time.Now(), event, "evt-"+crypto.RandomHex(4), []byte(body))
+	h, err := syncauth.Sign([]byte(webhookSecret), at, event, "evt-"+crypto.RandomHex(4), []byte(body))
 	if err != nil {
 		t.Fatal(err)
 	}

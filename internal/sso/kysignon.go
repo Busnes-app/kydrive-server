@@ -101,8 +101,9 @@ var ErrWebhookUnauthorized = errors.New("webhook signature or timestamp rejected
 var ErrWebhookMalformed = errors.New("malformed webhook payload")
 
 // HandleSyncWebhook applies one syncauth-signed user event from KyIdentity's suite webhook.
-// Events apply only when their revision is newer than the account's last applied one; a
-// redelivery or an out-of-order older event is acknowledged without effect.
+// Events apply only when they follow the account's last applied one, by revision or by when they
+// were signed (store.DirectoryUser.Signed); a copy or an out-of-order older event is acknowledged
+// without effect.
 func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth.Headers, body []byte) error {
 	if len(k.config.KySignOnHMACSecret) < crypto.MinHMACKeyBytes {
 		return ErrWebhookUnauthorized
@@ -156,7 +157,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 			return nil // nothing local to disable
 		}
 		du := &store.DirectoryUser{Provider: "kysignon", Subject: user.ID, Username: user.UserName, Email: user.email(),
-			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, Revision: revision, OrgID: org}
+			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, Revision: revision, Signed: event.At.Unix(), OrgID: org}
 		if existing != nil {
 			du.ID = existing.ID
 		}
@@ -168,10 +169,10 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		if multi {
 			// A multi-tenant KyIdentity means "disable": its files stay, and only an erasure
 			// (user.erased) removes the person.
-			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Revision: revision, OrgID: org})
+			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Revision: revision, Signed: event.At.Unix(), OrgID: org})
 			break
 		}
-		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision)
+		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision, event.At.Unix())
 	case "user.erased":
 		// Delete everything, multi-tenant only. The record outlives the account, so the person
 		// can never sign in or be provisioned again.

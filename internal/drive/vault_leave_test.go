@@ -143,3 +143,35 @@ func TestVaultRehomesWhenItsWorkspaceIsGone(t *testing.T) {
 		t.Fatalf("vault charged to %q, want worker's My files %q (%v)", got, want, err)
 	}
 }
+
+// Single-tenant: a vault without a recorded workspace is charged to its founder's My files, also
+// while the founder is paused, since a move is for good. It moves when their account has ended,
+// and never to somebody paused.
+func TestPausedFounderKeepsTheVaultCharge(t *testing.T) {
+	t.Parallel()
+	ctx, cfg := context.Background(), testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	d, db := st.Drive(), testdb.Open(t, cfg)
+	for status, owner := range map[string]string{"active": "founder", drive.UserPaused: "founder", "inactive": "worker"} {
+		name := func(u string) string { return u + "-" + status }
+		for u, s := range map[string]string{"founder": status, "heir": drive.UserPaused, "worker": "active"} {
+			if err := st.Users().CreateUser(ctx, &store.User{ID: name(u), Username: name(u), Role: "user", Status: s, SSOProvider: "scim"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		id := plantVault(t, db, drive.DefaultOrg, "", [2]string{name("founder"), vault.Manager}, [2]string{name("heir"), vault.Manager}, [2]string{name("worker"), vault.Reader})
+		for range 2 { // recorded by the first write, read by the second
+			if err := drive.VaultFits(ctx, d, drive.DefaultOrg, id, 1); err != nil {
+				t.Fatalf("%s founder: %v", status, err)
+			}
+			var got string
+			if err := db.QueryRow(`SELECT p.owner FROM drive_vaults v JOIN drive_personal_workspaces p ON p.workspace=v.workspace WHERE v.id=?`, id).Scan(&got); err != nil || got != name(owner) {
+				t.Fatalf("%s founder: charged to %q, want %q (%v)", status, got, name(owner), err)
+			}
+		}
+	}
+}

@@ -26,10 +26,11 @@ type fakeKySignOn struct {
 	key        *rsa.PrivateKey
 	issuer     string
 	idToken    string
-	exportOnly bool   // export_only in the next ID token
-	org        string // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
-	orgs       string // the /api/suite/orgs answer
-	polls      int    // /api/suite/orgs calls
+	exportOnly bool             // export_only in the next ID token
+	org        string           // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
+	orgs       string           // the /api/suite/orgs answer
+	polls      int              // /api/suite/orgs calls
+	orgFeed    http.HandlerFunc // answers /api/suite/orgs instead of orgs, when set
 	groupFeed  http.HandlerFunc
 
 	erased     string                          // the /api/suite/erased answer (its entries after since), else none
@@ -103,6 +104,10 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			f.answerStorage(w, r)
 		case "/api/suite/orgs":
 			f.polls++
+			if f.orgFeed != nil {
+				f.orgFeed(w, r)
+				return
+			}
 			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 			_, _ = w.Write([]byte(after(f.orgs, "orgs", since)))
 		case "/token":
