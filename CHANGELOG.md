@@ -6,8 +6,9 @@ Interface and behaviour changes, newest first.
 
 - **Saving to an encrypted workspace takes about half as long.** The page asked for the same
   things several times in each check, one after another. It now asks once and asks for things
-  that don't depend on each other together. A small file needs 27 rounds of requests instead of
-  56. Every check stays. In a batch, each file is listed as soon as it is saved.
+  that don't depend on each other together. A small file needs 28 rounds of requests instead of
+  56. Every check stays, and each now ends by asking once more whether anything moved meanwhile.
+  In a batch, each file is listed as soon as it is saved.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
   The browser works the size out from the signed version records it has already verified; the
   server sends nothing new.

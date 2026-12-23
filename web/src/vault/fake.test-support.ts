@@ -181,12 +181,14 @@ export class FakeVault {
     if (this.record) {
       if (cp && cp.head.sequence < at) return { code: 'rolled_back' }; // it takes the feed's own head only
       const next = JSON.stringify(feedLog(v, this.epoch + 1)); // the device asks that no later epoch exists
-      if ('checkpoint' in (JSON.parse(await t.checkpoint(next)) as object)) return { code: 'rolled_back' };
+      const hidden = async () => 'checkpoint' in (JSON.parse(await t.checkpoint(next)) as object);
+      if (await hidden()) return { code: 'rolled_back' };
       await t.checkpoint(JSON.stringify(log)); await t.checkpoint(next);
       if (this.recorded.get(log) !== at) {
         await t.putSeen(JSON.stringify({ log: 0, link: { link: { sequence: this.seenHead + 1, previous: 'h' + this.seenHead, record: 'r' }, sealed: 's' }, generation: 1 }));
         await t.seenHeads('{"pin":null,"floor":0}'); await t.seenCheckpoint(seenLog);
-        await t.checkpoint(JSON.stringify(log)); await t.checkpoint(next);
+        await t.checkpoint(JSON.stringify(log));
+        if (await hidden()) return { code: 'rolled_back' };
         this.recorded.set(log, at);
       }
     }

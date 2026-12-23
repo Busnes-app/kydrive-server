@@ -250,6 +250,21 @@ describe('seen-heads record', () => {
     expect(asked).toEqual(['GET', 'POST', 'GET']);
   });
 
+  it('says whether the witness still holds the head it gave, and takes no answer for no', async () => {
+    serve(() => json(page(0, [2, 3, 4], false, 4)));
+    let answer: () => Promise<Response>;
+    const at = (sequence: number) => async () => json({ head: { log: 'seen-0', sequence, hash: 'h' + sequence } }), none = async () => json({ error: 'Not found' }, 404);
+    const r = new SeenRecord(bridge, ORIGIN, request('tok'), () => answer());
+    expect(await r.unmoved()).toBe(true); // the device compared none
+    for (const [given, now, want] of [[at(4), at(4), true], [at(4), at(5), false], [at(4), none, false], [none, none, true], [none, at(1), false],
+      [at(4), async () => json({}, 503), false], [at(4), async () => { throw new TypeError('network'); }, false]] as const) {
+      answer = given;
+      await r.checkpoint(JSON.stringify('seen-0'));
+      answer = now;
+      expect(await r.unmoved()).toBe(want);
+    }
+  });
+
   it('appends on the head it read at the generation it was given, offering the record key until one is pinned, and forwards the receipt', async () => {
     let status = 412;
     serve((_url, init) => {
