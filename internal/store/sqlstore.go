@@ -128,7 +128,7 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 		for _, table := range []string{
 			"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes",
 			"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
-			"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions",
+			"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
 			"drive_vault_upload_segments", "drive_vault_uploads",
 			// Public links are bearer grants too; their blobs become orphans the sweep removes.
 			"drive_public_link_segments", "drive_public_links",
@@ -522,13 +522,20 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 	err = qmark.Retry(ctx, func() error {
 		var e error
 		applied, e = func() (*User, error) {
-			// Disabling an existing account changes only its status, so it works whatever its username.
-			if (d.ID == "" || d.Active) && !directoryUsername.MatchString(d.Username) {
+			// Disabling an existing account changes only its status, so it works whatever its username;
+			// an edit that leaves the status alone may keep an older username, not give a new one.
+			badName := !directoryUsername.MatchString(d.Username)
+			if badName && (d.ID == "" || d.Active && !d.KeepStatus) {
 				return nil, ErrInvalidUsername
 			}
 			status := "inactive"
-			if d.Active {
+			switch {
+			case d.KeepStatus && d.ID != "":
+				status = ""
+			case d.Active:
 				status = "active"
+			case d.Paused:
+				status = drive.UserPaused
 			}
 			now := time.Now().UTC()
 			tx, err := u.store.db.BeginTx(ctx, nil)
@@ -562,12 +569,26 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
 			} else {
 				set, args := "username = ?, email = ?, display_name = ?, status = ?", []any{d.Username, d.Email, d.DisplayName, status}
-				if d.Active {
+				switch status {
+				case "active", "":
 					if err = caseVariantTaken(ctx, tx, u.store.rebind, d.Username, id); err != nil {
 						return nil, err
 					}
-				}
-				if !d.Active {
+					if status == "" {
+						if badName {
+							var same bool
+							if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND username = ?)`), id, d.Username).Scan(&same); err != nil {
+								return nil, err
+							}
+							if !same {
+								return nil, ErrInvalidUsername
+							}
+						}
+						set, args = "username = ?, email = ?, display_name = ?", args[:3]
+					}
+				case drive.UserPaused:
+					set, args = "status = CASE WHEN status = 'inactive' THEN status ELSE ? END", []any{status}
+				default:
 					set, args = "status = ?", []any{status}
 				}
 				set, args = set+", updated_at = ?", append(args, now)
@@ -578,6 +599,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				args = append(args, id)
 				if d.Revision != 0 {
 					q, args = q+" AND directory_rev "+newerThan(d.Active)+" ?", append(args, d.Revision)
+				}
+				if d.Revision != 0 {
+					if err = u.settlePause(ctx, tx, d); err != nil {
+						return nil, err
+					}
 				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
@@ -592,7 +618,8 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
-			if !d.Active {
+			// A pause is not the person's: what it refuses works again when it is lifted.
+			if status == "inactive" {
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
@@ -613,6 +640,74 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 	// Read after the retry: a failed read must not rerun the committed write.
 	return u.GetUserByID(ctx, applied.ID)
 }
+
+// settlePause refuses an update that would lift a pause of PauseDirectoryUser too soon. Any other
+// newer one replaces that pause, so its revision orders what follows.
+func (u *userStore) settlePause(ctx context.Context, tx *sql.Tx, d *DirectoryUser) error {
+	var newer bool
+	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = ? AND directory_rev `+newerThan(d.Active)+` ?)`), d.ID, drive.UserPaused, d.Revision).Scan(&newer); err != nil || !newer {
+		return err
+	}
+	if d.Active {
+		settling, err := u.store.noted(ctx, tx, pauseNote(d.ID))
+		if err == nil && settling {
+			err = ErrPauseSettling
+		}
+		return err
+	}
+	_, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM sso_logout_tokens WHERE jti = ?`), pauseNote(d.ID))
+	return err
+}
+
+func (u *userStore) DirectoryRevision(ctx context.Context, id string) (revision int64, err error) {
+	err = u.store.db.QueryRowContext(ctx, u.store.rebind(`SELECT directory_rev FROM users WHERE id = ?`), id).Scan(&revision)
+	return revision, err
+}
+
+// pauseNote is the sso_logout_tokens entry of an account PauseDirectoryUser paused.
+func pauseNote(id string) string { return "pause:" + id }
+
+func (u *userStore) PauseDirectoryUser(ctx context.Context, id string, revision int64) (paused bool, err error) {
+	err = u.store.inTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND status = 'active' AND directory_rev = ?`), drive.UserPaused, time.Now().UTC(), id, revision)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if paused = n == 1; err != nil || !paused {
+			return err
+		}
+		return u.store.note(ctx, tx, LogoutToken{JTI: pauseNote(id), Expires: u.store.now().Add(PauseSettles)})
+	})
+	return paused && err == nil, err
+}
+
+// note records n until it expires.
+func (s *SQLStore) note(ctx context.Context, tx *sql.Tx, n LogoutToken) error {
+	_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO sso_logout_tokens (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO UPDATE SET expires_at = excluded.expires_at`), n.JTI, n.Expires.UTC())
+	return err
+}
+
+// noted reports whether note n was made and has not expired.
+func (s *SQLStore) noted(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, n string) (found bool, err error) {
+	err = q.QueryRowContext(ctx, s.rebind(`SELECT EXISTS(SELECT 1 FROM sso_logout_tokens WHERE jti = ? AND expires_at > ?)`), n, s.now().UTC()).Scan(&found)
+	return found, err
+}
+
+func (s *sessionStore) NoteLogout(ctx context.Context, subject, sid string, until time.Time) error {
+	return s.store.inTx(ctx, func(tx *sql.Tx) error {
+		return s.store.note(ctx, tx, LogoutToken{JTI: stopNote(subject, sid), Expires: until})
+	})
+}
+
+func (s *sessionStore) LogoutNoted(ctx context.Context, subject, sid string) (bool, error) {
+	return s.store.noted(ctx, s.store.db, stopNote(subject, sid))
+}
+
+// stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
+func stopNote(subject, sid string) string { return "stop:" + subject + ":" + sid }
 
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
 	return qmark.Retry(ctx, func() error {
@@ -1076,13 +1171,13 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, token LogoutToken) (other int, err error) {
+func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (other int, err error) {
 	err = s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
 		var err error
-		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff)
+		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, expire)
 		return err
 	})
 	return other, err
@@ -1219,22 +1314,23 @@ func (s *sessionStore) GetSession(ctx context.Context, tokenHash string) (*Sessi
 // snapshot, so a password change or revocation that committed before it is seen whole (it
 // clears the flag and deletes the sessions together).
 func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Authenticated, error) {
-	active, export, heldSQL := `au.status='active'`, `0=1`, `0=1`
+	active, export, bar := `au.status='active'`, `0=1`, `0`
 	if s.store.drive != nil {
-		active, export, heldSQL = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id"), drive.UserHeldSQL("sessions.user_id")
+		active, export, bar = drive.ActivePrincipalSQL("sessions.user_id"), drive.ExportPrincipalSQL("sessions.user_id"), drive.UserBarSQL("sessions.user_id")
 	}
 	// Not rebound: drive's SQL is written for qmark, which numbers the placeholder itself.
 	q := `SELECT ` + sessionColumns + `, ` + userColumns("au") +
-		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` + heldSQL + `, ` +
+		`, CASE WHEN sessions.export_only THEN ` + export + ` ELSE ` + active + ` END, ` + bar + `, ` +
 		s.store.installerAdminSQL("sessions.user_id") + `, ` + installerUnreadableSQL +
 		` FROM sessions JOIN users au ON au.id = sessions.user_id WHERE sessions.token_hash = ? AND NOT ` + drive.SessionFencedSQL
 	var sess Session
 	var user User
 	var lastLogin sql.NullTime
-	var ok, held, installer bool
+	var ok, installer bool
+	var barred drive.Bar
 	var unreadable sql.NullString
 	fields, done := sessionScan(&sess)
-	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &held, &installer, &unreadable)
+	fields = append(append(fields, userFields(&user, &lastLogin)...), &ok, &barred, &installer, &unreadable)
 	err := s.store.db.QueryRowContext(ctx, q, tokenHash).Scan(fields...)
 	done()
 	if err != nil {
@@ -1249,7 +1345,7 @@ func (s *sessionStore) Authenticate(ctx context.Context, tokenHash string) (Auth
 	if err := s.expired(ctx, &sess); err != nil {
 		return Authenticated{}, err
 	}
-	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Held: held, Installer: installer}
+	a := Authenticated{Session: &sess, User: &user, Active: ok && user.Status == "active", Bar: barred, Installer: installer}
 	if unreadable.Valid {
 		a.InstallerErr = &InstallerRecordError{Key: unreadable.String}
 	}

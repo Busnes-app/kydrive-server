@@ -111,7 +111,7 @@ func TestHostedBuildMode(t *testing.T) {
 // or its directory is refused.
 func TestHostedBuildCommands(t *testing.T) {
 	setMultiEnv(t, "https://id.krotri.app")
-	for _, args := range [][]string{nil, {"healthcheck"}, {"version"}, {"accept-replica-config"}, {"storage-seq", "-h"},
+	for _, args := range [][]string{nil, {"healthcheck"}, {"version"}, {"accept-replica-config"}, {"storage-seq", "-h"}, {"missing-files"},
 		{"backup-drill"}, {"export-capsule"}, {"deposit"}, {"restore"}, {"restore-reset"}} {
 		if err := HostedCommand(args); err != nil {
 			t.Errorf("%v: %v", args, err)

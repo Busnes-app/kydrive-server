@@ -331,6 +331,9 @@ func (s *Server) kypostVerify(r *http.Request, event string, limit int, h func(*
 		if errors.Is(err, store.ErrNotFound) {
 			return "", hd.EventID, refuse(404, "no_user")
 		}
+		if errors.Is(err, store.ErrOrgNotActive) {
+			return "", hd.EventID, refuse(403, orgNotActive)
+		}
 		log.Printf("kypost %s: account lookup: %s", event, qmark.LogText(err))
 		return "", hd.EventID, refuse(503, "unavailable")
 	}
@@ -375,12 +378,10 @@ func (s *Server) kypostAccount(ctx context.Context, who kypostUser) (*store.User
 	if err != nil {
 		return nil, err
 	}
-	if active, held, err := store.Standing(ctx, s.store, user, store.Member); err != nil {
-		return nil, err
-	} else if !active && held {
-		return nil, store.ErrHeld // answered unavailable, never no_user
-	} else if !active {
+	if err := store.Standing(ctx, s.store, user, store.Member); errors.Is(err, drive.ErrDenied) {
 		return nil, store.ErrNotFound
+	} else if err != nil {
+		return nil, err // a hold or a stopped org is never no_user
 	}
 	dedicated, err := s.store.InstallerAdministrator(ctx, user.ID)
 	if err != nil {
@@ -424,6 +425,8 @@ func (s *Server) kypostTicket(r *http.Request, user *store.User, _ *kypostPeer, 
 		return refuse(429, "too_many_tickets")
 	case errors.Is(err, drive.ErrDenied):
 		return refuse(404, "no_user")
+	case errors.Is(err, drive.ErrOrgNotActive):
+		return refuse(403, orgNotActive)
 	case err != nil:
 		log.Printf("kypost ticket: %s", qmark.LogText(err))
 		return refuse(503, "unavailable")
@@ -541,7 +544,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 	}
 	peerCtx := s.peerContext(r.Context(), p)
 	stagedBody := http.MaxBytesReader(w, r.Body, chunkLimit+1)
-	received, f, err := d.TicketUpload(peerCtx, s.stagingRoot(), s.blobRoot(), t, start, length, stagedBody)
+	received, f, first, err := d.TicketUpload(peerCtx, s.stagingRoot(), s.blobRoot(), t, start, length, stagedBody)
 	switch {
 	case errors.Is(err, drive.ErrPeerOff):
 		s.ticketRefuse(w, http.StatusConflict, "sharing_off")
@@ -559,6 +562,8 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		s.ticketRefuse(w, http.StatusInsufficientStorage, "quota")
 	case errors.Is(err, drive.ErrDenied):
 		s.ticketRefuse(w, http.StatusNotFound, "not_found")
+	case errors.Is(err, drive.ErrOrgNotActive):
+		s.ticketRefuse(w, http.StatusForbidden, orgNotActive)
 	case err != nil:
 		log.Printf("ticket upload %s: %s", t.ID, qmark.LogText(err))
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
@@ -566,7 +571,12 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		w.Header().Set("Upload-Offset", strconv.FormatInt(received, 10))
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		s.audit(r.Context(), &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
+		if first {
+			// The file is saved, whether or not the client is still there.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			s.audit(ctx, &store.AuditRecord{UserID: t.Owner, Action: "kypost.file_saved", Resource: "file:" + f.ID, Details: "ticket=" + t.ID})
+		}
 		s.writeJSON(w, http.StatusCreated, map[string]any{"file_id": f.ID, "name": f.Name, "size": f.Size})
 	}
 }

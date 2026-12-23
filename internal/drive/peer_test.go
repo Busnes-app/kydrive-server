@@ -37,7 +37,8 @@ func (e *peerEnv) count(t *testing.T, q string, args ...any) int {
 }
 
 func (e *peerEnv) put(tk drive.Ticket, start int64, body string) (int64, *drive.File, error) {
-	return e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, start, int64(len(body)), strings.NewReader(body))
+	n, f, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, start, int64(len(body)), strings.NewReader(body))
+	return n, f, err
 }
 
 func TestTicketIssueRefusals(t *testing.T) {
@@ -81,7 +82,7 @@ func TestTicketLookupRefusals(t *testing.T) {
 	if _, err := e.d.Ticket(e.ctx, "not-a-ticket"); !errors.Is(err, drive.ErrNotFound) {
 		t.Errorf("unknown: %v", err)
 	}
-	// Spent: one complete upload, then the same token is gone.
+	// Spent: one complete upload, then the same token only leads to its file (TestTicketSentAgain).
 	token, _, err := e.d.IssueTicket(e.peer, "worker", "spent.txt", 1, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -90,8 +91,8 @@ func TestTicketLookupRefusals(t *testing.T) {
 	if _, f, err := e.put(spent, 0, "x"); err != nil || f == nil {
 		t.Fatal(f, err)
 	}
-	if _, err := e.d.Ticket(e.ctx, token); !errors.Is(err, drive.ErrNotFound) {
-		t.Errorf("spent: %v", err)
+	if tk, err := e.d.Ticket(e.ctx, token); err != nil || !tk.Spent {
+		t.Errorf("spent: %+v %v", tk, err)
 	}
 	// Expired: gone, and its partial bytes go with the session.
 	if _, _, err := e.put(tk, 0, "ab"); err != nil {
@@ -152,7 +153,7 @@ func TestTicketExactSize(t *testing.T) {
 	t.Parallel()
 	e := newPeerEnv(t)
 	fresh := e.ticket(t, "worker", "a.txt", 3)
-	if _, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), fresh(), 0, 3, strings.NewReader("ab")); err == nil {
+	if _, _, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), fresh(), 0, 3, strings.NewReader("ab")); err == nil {
 		t.Error("short body accepted")
 	}
 	if _, f, err := e.put(fresh(), 0, "abc"); err != nil || f == nil {
@@ -276,7 +277,7 @@ func TestTicketSwitchOffMidUpload(t *testing.T) {
 	e := newPeerEnv(t)
 	tk := e.ticket(t, "worker", "late.txt", 3)()
 	before := e.count(t, `SELECT COUNT(*) FROM drive_files`)
-	_, f, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, &flipReader{e: e, t: t, r: strings.NewReader("abc")})
+	_, f, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, &flipReader{e: e, t: t, r: strings.NewReader("abc")})
 	if !errors.Is(err, drive.ErrPeerOff) || f != nil {
 		t.Fatalf("published after the switch went off: %+v %v", f, err)
 	}
@@ -302,7 +303,7 @@ func TestTicketUnpairedMidUpload(t *testing.T) {
 	tk := e.ticket(t, "worker", "late.txt", 3)()
 	live := true
 	p := drive.WithPeer(e.ctx, drive.Peer{SwitchDefault: true, Live: func() bool { return live }, Pairing: "pairing-1"})
-	if _, _, err := e.d.TicketUpload(p, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 1, strings.NewReader("a")); err != nil {
+	if _, _, _, err := e.d.TicketUpload(p, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 1, strings.NewReader("a")); err != nil {
 		t.Fatal(err)
 	}
 	live = false
@@ -310,7 +311,7 @@ func TestTicketUnpairedMidUpload(t *testing.T) {
 	if err := drive.QueryRow(e.ctx, e.d, `SELECT session FROM drive_peer_tickets WHERE id=?`, tk.ID).Scan(&tk.Session); err != nil {
 		t.Fatal(err)
 	}
-	if _, f, err := e.d.TicketUpload(p, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 1, 2, strings.NewReader("bc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
+	if _, f, _, err := e.d.TicketUpload(p, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 1, 2, strings.NewReader("bc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Fatalf("unpaired: %+v %v", f, err)
 	}
 	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {
@@ -329,10 +330,10 @@ func TestTicketBoundToItsPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	rotated := drive.WithPeer(e.ctx, drive.Peer{SwitchDefault: true, Live: func() bool { return true }, Pairing: "pairing-2"})
-	if _, f, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), unused, 0, 1, strings.NewReader("x")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
+	if _, f, _, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), unused, 0, 1, strings.NewReader("x")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Errorf("unused ticket after rotation: %+v %v", f, err)
 	}
-	if _, f, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), partial(), 1, 1, strings.NewReader("b")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
+	if _, f, _, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), partial(), 1, 1, strings.NewReader("b")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Errorf("partial ticket after rotation: %+v %v", f, err)
 	}
 	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM drive_upload_sessions)+(SELECT COUNT(*) FROM drive_peer_tickets)`); n != 0 {

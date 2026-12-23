@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 )
 
 func events(t *testing.T, d *drive.Store, action string) []string {
@@ -132,7 +133,14 @@ func TestDeleteWorkspace(t *testing.T) {
 		t.Fatal("purging the folder left its file")
 	}
 
-	// An upload in progress blocks the delete; an expired one does not.
+	// An upload in progress blocks the delete; an expired or a completed one does not.
+	done, err := d.StartUpload(ctx, "worker", drive.UploadSession{Workspace: w.ID, Name: "done.txt"}, 100)
+	must(err)
+	saved, err := d.CompleteUpload(ctx, objects.DirTree(t.TempDir()), objects.Dir(blobs), "worker", done.ID)
+	must(err)
+	must(d.SetTrash(ctx, "worker", saved.ID, 1, true))
+	_, err = d.PurgeFile(ctx, "worker", saved.ID)
+	must(err)
 	u, err := d.StartUpload(ctx, "worker", drive.UploadSession{Workspace: w.ID, Name: "late.txt", Size: 4}, 100)
 	must(err)
 	refuse(drive.ErrConflict, "upload in progress")
@@ -163,7 +171,7 @@ func TestDeleteWorkspace(t *testing.T) {
 	if _, _, _, _, err := d.Snapshot(ctx, "worker", w.ID, "", 10); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("snapshot: %v", err)
 	}
-	for _, table := range []string{"drive_grants", "drive_shares", "drive_links", "drive_upload_sessions", "drive_changes", "drive_change_floor"} {
+	for _, table := range []string{"drive_grants", "drive_shares", "drive_links", "drive_upload_sessions", "drive_upload_receipts", "drive_changes", "drive_change_floor"} {
 		if n, err := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM `+table+` WHERE workspace=?`, w.ID); err != nil || n != 0 {
 			t.Errorf("%s keeps %d rows (%v)", table, n, err)
 		}

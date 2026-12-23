@@ -22,8 +22,13 @@ type approver struct {
 // signIn inserts a live SSO session for user, logged in a minute ago.
 func signIn(t *testing.T, d *drive.Store, user, sid string) approver {
 	t.Helper()
+	return signInAt(t, d, user, sid, time.Now().Add(-time.Minute))
+}
+
+func signInAt(t *testing.T, d *drive.Store, user, sid string, at time.Time) approver {
+	t.Helper()
 	hash := fmt.Sprintf("pending-%s-%d", user, signIns.Add(1))
-	at := time.Now().UTC().Add(-time.Minute)
+	at = at.UTC()
 	if err := drive.ExecSQL(context.Background(), d, `INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at,sso_sid) VALUES(?,?,'','',?,?,?)`, hash, user, at, at.Add(24*time.Hour), sid); err != nil {
 		t.Fatal(err)
 	}

@@ -151,7 +151,8 @@ func (h *userResourceHandler) Replace(r *http.Request, id string, attrs protocol
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
 	username, _ := attrs["userName"].(string)
-	user, err := h.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{ID: id, Username: username, Email: primaryValue(attrs["emails"]), DisplayName: stringValue(attrs, "displayName", username), Active: statusFromActive(attrs) == "active"})
+	_, saysActive := attrs["active"].(bool)
+	user, err := h.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{ID: id, Username: username, Email: primaryValue(attrs["emails"]), DisplayName: stringValue(attrs, "displayName", username), Active: statusFromActive(attrs) == "active", KeepStatus: !saysActive})
 	if err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
@@ -170,6 +171,7 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 	if err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}
+	user.Status = "" // until an operation sets it
 	for _, op := range operations {
 		if op.Op == protocol.PatchOperationRemove {
 			continue
@@ -182,7 +184,7 @@ func (h *userResourceHandler) Patch(r *http.Request, id string, operations []pro
 		}
 		applyUserValue(user, strings.ToLower(op.Path.String()), op.Value)
 	}
-	user, err = h.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{ID: id, Username: user.Username, Email: user.Email, DisplayName: user.DisplayName, Active: user.Status == "active"})
+	user, err = h.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{ID: id, Username: user.Username, Email: user.Email, DisplayName: user.DisplayName, Active: user.Status == "active", KeepStatus: user.Status == ""})
 	if err != nil {
 		return protocol.Resource{}, scimStoreError(err, id)
 	}

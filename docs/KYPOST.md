@@ -89,6 +89,7 @@ Every request is checked in this order; refusals are `{"error","code"}`:
 | 200 | (`{"outcome":"duplicate"}`) | A verified replay of an event ID already accepted: not acted on again. |
 | 400 | `bad_body` | Not JSON, or no `sub`/`issuer`. Multi-tenant: or no `org_id`. |
 | 404 | `no_user` | `issuer` is not KyDrive's KyIdentity, or no active account is linked to `sub` (sign-in or SCIM), or it is a dedicated installer administrator. Multi-tenant: or the account is in another org than `org_id` (also audited as `tenancy.org_mismatch`, `entry=kypost`). |
+| 403 | `org_not_active` | The account exists, but its organization is not active in KyDrive (suspended, deletion scheduled) or the app is turned off for it. It works again when the organization does, so keep the connection. An upload to a ticket gets the same answer. |
 | 429 | `rate_limited` | Per user: tickets 60 a minute, status 120. |
 | 409 | `sharing_off` | The person's switch is off (not for status). |
 
@@ -128,10 +129,10 @@ partial bytes.
 
 | Status | Code / body | When |
 |---|---|---|
-| 201 | `{"file_id":"…","name":"report (2).pdf","size":7340032}` | The last bytes: the file is published and the ticket spent. |
+| 201 | `{"file_id":"…","name":"report (2).pdf","size":7340032}` | The last bytes: the file is published and the ticket spent. If this answer is lost, send the same last request again: for 15 minutes after the save it gets the same answer while the file is still in the person's KyPost folder, and nothing is saved twice. |
 | 204 | `Upload-Offset: <received>` | A chunk stored; send the next. |
 | 403 | `bad_origin` | An `Origin` other than the paired KyPost's. |
-| 404 | `kypost_off` / `not_found` | Not paired / ticket unknown, spent or expired. |
+| 404 | `kypost_off` / `not_found` | Not paired / ticket unknown, expired, or spent more than 15 minutes ago, or its file is saved and was since moved out of the folder or deleted. After a last request whose answer was lost, this can mean the file is saved: do not start again without asking the person. |
 | 409 | `sharing_off` | The person's switch is off. |
 | 409 | `conflict` | A chunk not at the received offset (`Upload-Offset` says where to resume). |
 | 400 | `bad_range` / `size_mismatch` | A malformed range or one whose total is not `size` / a body that is not exactly its declared length. |

@@ -42,7 +42,7 @@ var (
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed", "CancelVaultIntent", "ApplyVaultRetention",
 		"VaultNotices", "LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport", "VaultRestartReportBacklog", "CheckVaultFeeds", "RecordVaultSelfCheck",
 		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StoragePrefixes", "FenceWrites", "RecordPendingWrite", "ClearPendingWrite", "ReconcileWrites",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgStanding", "Standing", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceAuth", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
+		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgStanding", "Standing", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "HoldOrg", "OrgHolds", "ReleaseOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "ApplyRetention", "DeviceAuth", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
 		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
@@ -114,7 +114,7 @@ func (e *peerEnv) save(t *testing.T, user, name, body string) drive.File {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, f, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, int64(len(body)), strings.NewReader(body))
+	_, f, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, int64(len(body)), strings.NewReader(body))
 	if err != nil || f == nil {
 		t.Fatalf("ticket upload: %v %v", f, err)
 	}

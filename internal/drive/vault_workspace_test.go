@@ -176,6 +176,40 @@ func TestBoundWorkspaceDeletion(t *testing.T) {
 	}
 }
 
+// TestWorkspaceMembersKeepsThePaused: a manager's browser removes whoever the list leaves out and
+// rotates the key, so an entitled member the app is turned off for stays on it, with their role
+// in the vault. One who lost the workspace or whose access ended does not, nor one not yet in it.
+func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
+	t.Parallel()
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wed", vault.Reader}, [2]string{"wmgr", vault.Manager}, [2]string{"wout", vault.Editor})
+	list := func() string {
+		t.Helper()
+		_, members, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
+		noErr(t, "members", err)
+		out := ""
+		for _, m := range members {
+			out += m.User + "=" + m.Role + " "
+		}
+		return out
+	}
+	status := func(to string) {
+		t.Helper()
+		if _, err := f.db.Exec(`UPDATE users SET status=? WHERE id IN ('wed','wrd','wout')`, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ status, want string }{
+		{"active", "wed=editor wmgr=manager wrd=reader "},
+		{drive.UserPaused, "wed=reader wmgr=manager "},
+		{"inactive", "wmgr=manager "},
+	} {
+		if status(c.status); list() != c.want {
+			t.Fatalf("%s: %q, want %q", c.status, list(), c.want)
+		}
+	}
+}
+
 // TestBindingGoesWithItsVault: a vault deleted (its last member erased) frees its workspace.
 func TestBindingGoesWithItsVault(t *testing.T) {
 	t.Parallel()

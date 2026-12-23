@@ -144,7 +144,7 @@ var mutators = []mutatorCase{
 			t.Fatal(err)
 		}
 		return func() ([]string, error) {
-			_, f, err := e.d.TicketUpload(drive.WithPeer(e.ctx, livePeer), objects.DirTree(staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc"))
+			_, f, _, err := e.d.TicketUpload(drive.WithPeer(e.ctx, livePeer), objects.DirTree(staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc"))
 			if err != nil {
 				return nil, err
 			}
@@ -298,6 +298,9 @@ var noChange = map[string]string{
 	"ApplyOrgs":                  "the org registry is not items",
 	"ApplyOrgPage":               "the org registry is not items",
 	"RestoreReplay":              "read",
+	"OrgHolds":                   "read",
+	"HoldOrg":                    "a hold on the org is not items",
+	"ReleaseOrgs":                "a hold on the org is not items",
 	"ApproveLink":                "device credential bookkeeping",
 	"ApprovePhone":               "device credential bookkeeping",
 	"Authorize":                  "read",

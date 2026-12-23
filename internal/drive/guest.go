@@ -146,13 +146,14 @@ func (s *Store) guest(ctx context.Context, token, secret string) (guestAccess, e
 		return g, err
 	}
 	_, folder, file, trashed, err := resource(ctx, s.db, g.creator, g.kind, g.root)
-	if errors.Is(err, ErrDenied) || errors.Is(err, ErrInvalid) || (err == nil && trashed) {
+	// The creator's bar tells a guest nothing: the link is not served, and works again after it.
+	if errors.Is(err, ErrDenied) || errors.Is(err, ErrOrgNotActive) || errors.Is(err, ErrInvalid) || (err == nil && trashed) {
 		return g, ErrNotFound
 	}
 	if err != nil {
 		return g, err
 	}
-	if err = guestRights(ctx, s.db, g.creator, g.workspace, folder, file, g.uploadOnly); errors.Is(err, ErrDenied) {
+	if err = guestRights(ctx, s.db, g.creator, g.workspace, folder, file, g.uploadOnly); errors.Is(err, ErrDenied) || errors.Is(err, ErrOrgNotActive) {
 		return g, ErrNotFound
 	} else if err != nil {
 		return g, err
@@ -317,6 +318,7 @@ func (s *Store) GuestUpload(ctx context.Context, token, secret, name string, v V
 		}
 		return event(WithOrg(ctx, g.org), tx, "guest-link:"+g.link, "guest_link.uploaded", f.ID)
 	})
+	err = s.settle(ctx, err, s.versionSaved(f.Workspace, v, ""))
 	f.Revision, f.Size, f.Digest, f.Blob, f.Sealed, f.Modified, f.Mtime = 1, v.Size, v.Digest, v.Blob, v.Sealed, v.Created, v.Created
 	return f, err
 }

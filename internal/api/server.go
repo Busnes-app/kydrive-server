@@ -40,21 +40,22 @@ type recoveryClient interface {
 }
 
 type Server struct {
-	ready      readiness // /readyz
-	now        func() time.Time
-	maxExport  int64 // personal export cap in bytes (export.go)
-	revokeMu   sync.Mutex
-	orgsMu     sync.Mutex // one org poll at a time: each starts from the last one's revision
-	orgsOK     time.Time  // the last successful org poll, under orgsMu
-	config     *config.Config
-	store      store.Store
-	sessions   *auth.SessionManager
-	kysignon   *sso.KySignOnClient
-	scim       *scim.Server
-	recovery   recoveryClient
-	mux        *http.ServeMux
-	attemptsMu sync.Mutex
-	attempts   map[string]attemptWindow
+	ready       readiness // /readyz
+	now         func() time.Time
+	maxExport   int64 // personal export cap in bytes (export.go)
+	revokeMu    sync.Mutex
+	orgsTurn    chan struct{} // one org poll at a time: each starts from the last one's revision
+	orgsOK      time.Time     // the last successful org poll, in a turn
+	personReads chan struct{} // at most maxPersonReads at once
+	config      *config.Config
+	store       store.Store
+	sessions    *auth.SessionManager
+	kysignon    *sso.KySignOnClient
+	scim        *scim.Server
+	recovery    recoveryClient
+	mux         *http.ServeMux
+	attemptsMu  sync.Mutex
+	attempts    map[string]attemptWindow
 	// leases holds per-replica leased chunks drawn from shared_windows via TakeBatch
 	// (allowLeased), enforcing fleet-wide ceilings without a DB round-trip per request.
 	leases map[string]budgetLease
@@ -200,19 +201,21 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	recovery := recoveryclient.NewClient(recoveryclient.Options{AllowPrivate: cfg.Backup.AllowPrivateRecovery})
 
 	s := &Server{
-		config:    cfg,
-		store:     st,
-		sessions:  sessions,
-		kysignon:  kysignon,
-		scim:      scimSrv,
-		recovery:  recovery,
-		mux:       http.NewServeMux(),
-		attempts:  make(map[string]attemptWindow),
-		leases:    make(map[string]budgetLease),
-		now:       time.Now,
-		maxExport: maxExport,
-		shared:    st.Shared(),
-		ipHasher:  iphash.New(),
+		orgsTurn:    make(chan struct{}, 1),
+		personReads: make(chan struct{}, maxPersonReads),
+		config:      cfg,
+		store:       st,
+		sessions:    sessions,
+		kysignon:    kysignon,
+		scim:        scimSrv,
+		recovery:    recovery,
+		mux:         http.NewServeMux(),
+		attempts:    make(map[string]attemptWindow),
+		leases:      make(map[string]budgetLease),
+		now:         time.Now,
+		maxExport:   maxExport,
+		shared:      st.Shared(),
+		ipHasher:    iphash.New(),
 	}
 	s.vaultBudget = defaultVaultBudget
 	if d := st.Drive(); d != nil && (cfg.Drive.CompletionCellLimit > 0 || cfg.Drive.CompletionOrgLimit > 0 || cfg.Drive.CompletionQueueLimit > 0) {
@@ -762,15 +765,12 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 			s.writeAuthFailure(w, err)
 			return
 		}
-		// Role and hold in one read: a hold that begins or ends meanwhile is never a 403.
-		if ok, held, err := store.Standing(r.Context(), s.store, user, store.Admin); err != nil {
-			s.writeUnavailable(w, err)
-			return
-		} else if !ok && held {
-			s.writeUnavailable(w, store.ErrHeld) // the cell's state, not the role's
-			return
-		} else if !ok {
+		// Role and bar in one read: a hold that begins or ends meanwhile never reads as a missing role.
+		if err := store.Standing(r.Context(), s.store, user, store.Admin); errors.Is(err, drive.ErrDenied) {
 			s.writeError(w, http.StatusForbidden, "Administrator role required")
+			return
+		} else if err != nil {
+			s.writeUnavailable(w, err) // the cell's state or the org's, not the role's
 			return
 		}
 		// The session rides along for requireStepUp.
@@ -881,7 +881,11 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 		if !s.allowDedicated(w, r, a.Installer, a.InstallerErr) {
 			return
 		}
-		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, HardExpiresAt: sess.HardExpiresAt})
+		proved := sess.StepUpAt
+		if sess.BoundStepUpAt.After(proved) {
+			proved = sess.BoundStepUpAt
+		}
+		ctx := drive.WithLogin(r.Context(), drive.Login{TokenHash: sess.TokenHash, SSOSID: sess.SSOSID, At: sess.CreatedAt, Proved: proved, HardExpiresAt: sess.HardExpiresAt})
 		ctx = context.WithValue(ctx, sessionKey{}, sess)
 		h(w, r.WithContext(context.WithValue(ctx, driveUserKey{}, user)))
 	}
@@ -1083,7 +1087,8 @@ func (s *Server) writeError(w http.ResponseWriter, status int, message string) {
 
 // writeAuthFailure answers a request whose session check failed: 403 for a valid session this
 // route refuses, 401 only when there is no valid session (auth.SignedOut), and 503 when the
-// store could not answer, so an outage never signs anyone out.
+// store could not answer, so an outage never signs anyone out. A session whose org is not active
+// is valid and kept: 403 org_not_active (writeUnavailable).
 func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, auth.ErrExportOnly):
@@ -1097,10 +1102,20 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 	}
 }
 
+// orgNotActive is the code of a request refused because its org, or the app for this person, is
+// not active in KyDrive (drive.ErrOrgNotActive). A client keeps its session, credentials and
+// copies, and waits.
+const orgNotActive = "org_not_active"
+
 // writeUnavailable answers a request the store could not serve while checking who sent it:
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
-// cause is logged, never sent.
+// cause is logged, never sent. ErrOrgNotActive, the refusal that ends nothing either, is a 403
+// with its own code.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
+	if errors.Is(err, drive.ErrOrgNotActive) {
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "KyDrive is not active for your organization", "code": orgNotActive})
+		return
+	}
 	log.Printf("[API] store unavailable: %s", qmark.LogText(err))
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "KyDrive is temporarily unavailable; try again", "code": "unavailable"})

@@ -24,6 +24,7 @@ const labels: Record<string, string> = {
   'backup.pair_failed': 'KyRecovery pairing failed',
   'device.linked': 'Computer linked',
   'device.revoked': 'Computer revoked',
+  'device.expired': 'Computer signed out',
   'file.moved': 'File moved',
   'file.purged': 'File deleted permanently',
   'file.retention_purged': 'File removed by retention',

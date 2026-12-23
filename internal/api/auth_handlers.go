@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/appversion"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -120,16 +121,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// The account's status and its org's hold in one read: during a restore replay the row may
 	// not be current yet, and its status is no answer until the hold ends.
-	if active, held, err := store.Standing(r.Context(), s.store, user, need); err != nil {
+	switch err := store.Standing(r.Context(), s.store, user, need); {
+	case errors.Is(err, drive.ErrDenied):
+		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
+		return
+	case errors.Is(err, store.ErrHeld), errors.Is(err, store.ErrOrgNotActive):
+		s.refundGuess(r, req.Username) // the password was right: retrying is not guessing
+		s.writeUnavailable(w, err)
+		return
+	case err != nil:
 		s.refundGuess(r, req.Username) // not a guess
 		s.writeError(w, http.StatusInternalServerError, "Authentication error")
-		return
-	} else if !active && held {
-		s.refundGuess(r, req.Username) // the password was right: retrying is not guessing
-		s.writeUnavailable(w, store.ErrHeld)
-		return
-	} else if !active {
-		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	if breakGlass {

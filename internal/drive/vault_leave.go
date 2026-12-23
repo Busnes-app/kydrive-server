@@ -52,7 +52,7 @@ func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving string) (stri
 			continue
 		}
 		ws, err := ensurePersonal(ctx, tx, m.User)
-		if errors.Is(err, ErrDenied) {
+		if errors.Is(err, ErrDenied) || errors.Is(err, ErrOrgNotActive) {
 			continue // no active account in this org
 		}
 		if err != nil {

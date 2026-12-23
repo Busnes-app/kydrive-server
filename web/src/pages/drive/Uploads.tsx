@@ -1,12 +1,12 @@
 import { useCallback, useRef, useState } from 'react';
 import { secureFetch } from '../../api';
-import { HttpError, bytes, file, folder, list } from './client';
+import { HttpError, PAUSED, bytes, file, folder, list } from './client';
 import type { DriveFile, Folder } from './client';
 import { UploadInterrupted, freeName, makeFolders, sendUpload, startUpload } from './upload';
 import type { Entry, Session, Target } from './upload';
 import { names } from '../../brand';
 
-type Upload = { key: number; file: File; workspace: string; parent: string; target: Target; done: number; finished: boolean; error: string; conflict: boolean; session?: Session };
+type Upload = { key: number; file: File; workspace: string; parent: string; target: Target; done: number; finished: boolean; error: string; conflict: boolean; paused?: boolean; session?: Session };
 
 // Choice is what to do with files whose name is already taken in their folder.
 export type Choice = 'replace' | 'keep' | 'cancel';
@@ -45,9 +45,10 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
     queue.current = queue.current.then(async () => {
       let session = u.session, acked = 0;
       try {
-        session ??= await startUpload(u.workspace, u.parent, u.file, u.target);
+        const onPaused = (paused: boolean) => update(u.key, { paused });
+        session ??= await startUpload(u.workspace, u.parent, u.file, u.target, { onPaused });
         update(u.key, { session, error: '', conflict: false });
-        await sendUpload(session, u.file, done => { acked = done; update(u.key, { done }); });
+        await sendUpload(session, u.file, done => { acked = done; update(u.key, { done }); }, { onPaused });
         update(u.key, { finished: true, done: u.file.size, session: undefined });
       } catch (e) {
         if (e instanceof UploadInterrupted) {
@@ -134,6 +135,7 @@ export function UploadList({ items, retry, resolve, clear }: Pick<ReturnType<typ
       <span title={u.target.name}>{u.target.name}{u.target.replace ? ' · new version' : ''}</span>
       <progress max={u.file.size || 1} value={u.finished ? u.file.size || 1 : u.done} aria-label={`Upload progress for ${u.target.name}`} />
       <span>{u.finished ? 'Done' : u.error || u.conflict ? '' : `${bytes(u.done)} of ${bytes(u.file.size)}`}</span>
+      {u.paused && <span role="status">{PAUSED}</span>}
       {u.conflict && <div className="drive-upload-problem"><span role="alert">A file named {u.target.name} already exists here.</span>
         <button className="btn-sm" onClick={() => void resolve(u, 'replace')}>Replace (new version)</button>
         <button className="btn-secondary btn-sm" onClick={() => void resolve(u, 'keep')}>Keep both</button>

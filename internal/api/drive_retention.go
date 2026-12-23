@@ -100,7 +100,7 @@ func (s *Server) RunRetention(ctx context.Context) {
 			log.Printf("public link blob cleanup: %s", qmark.LogText(err))
 		}
 		swept := time.Now()
-		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), time.Hour); err != nil {
+		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), drive.OrphanGrace()); err != nil {
 			if ctx.Err() == nil {
 				log.Printf("orphan sweep: %s", qmark.LogText(err))
 			}
@@ -109,7 +109,7 @@ func (s *Server) RunRetention(ctx context.Context) {
 				log.Printf("orphan sweep: removed %d files", n)
 			}
 			// Member erasures wait for this: it hides what an in-flight upload left (drive.WriteFence).
-			if err := s.store.Drive().RecordOrphanSweep(ctx, swept, time.Hour); err != nil && ctx.Err() == nil {
+			if err := s.store.Drive().RecordOrphanSweep(ctx, swept, drive.OrphanGrace()); err != nil && ctx.Err() == nil {
 				log.Printf("orphan sweep record: %s", qmark.LogText(err))
 			}
 		}

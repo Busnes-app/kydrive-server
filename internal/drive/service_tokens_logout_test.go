@@ -31,7 +31,7 @@ func ssoManagers(t *testing.T, st store.Store, w drive.Workspace, users ...strin
 func signOutEverywhere(t *testing.T, st store.Store, user, jti string, cutoff time.Time) {
 	t.Helper()
 	token := store.LogoutToken{JTI: jti, Expires: time.Now().Add(time.Hour)}
-	if _, err := st.Sessions().EndLinkedDevices(context.Background(), "kysignon", "sub-"+user, "", cutoff, token); err != nil {
+	if _, err := st.Sessions().EndLinkedDevices(context.Background(), "kysignon", "sub-"+user, "", cutoff, false, token); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -120,7 +120,7 @@ func TestSignOutElsewhereCountsLiveServiceTokens(t *testing.T) {
 	elsewhere := func(jti string) int {
 		t.Helper()
 		d.SetClock(func() time.Time { return now })
-		left, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "another-org", now, store.LogoutToken{JTI: jti, Expires: now.Add(time.Hour)})
+		left, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "another-org", now, false, store.LogoutToken{JTI: jti, Expires: now.Add(time.Hour)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,6 +148,50 @@ func TestSignOutElsewhereCountsLiveServiceTokens(t *testing.T) {
 	}
 	if left := elsewhere("3"); left != 0 {
 		t.Fatalf("%d left after the token was revoked, want 0", left)
+	}
+}
+
+// A token of an older release was dated by this server's clock, which may have been ahead. It ends
+// with any sign-out everywhere, however late its date; one of this release goes by its proof.
+func TestSignOutEverywhereRevokesOlderServiceTokens(t *testing.T) {
+	t.Parallel()
+	st, w, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	ssoManagers(t, st, w, "ann", "bob")
+	limit := time.Now().Truncate(time.Second)
+	for i, ahead := range []time.Duration{-time.Hour, 0, 5 * time.Minute, 24 * time.Hour} {
+		for _, user := range []string{"ann", "bob"} {
+			id := fmt.Sprintf("0c5f0e7e-0000-4000-8000-00000000000%d", i) // as uuid.NewString makes them
+			if err := drive.ExecSQL(ctx, d, `INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) VALUES(?,?,?,'Old','reader',?,?,(SELECT org_id FROM drive_workspaces WHERE id=?))`, id+user, user, w.ID, id+user, limit.Add(ahead+drive.ServiceTokenMaxTTL).Unix(), w.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	later := signInAt(t, d, "ann", "sid-new", limit)
+	if _, err := d.CreateServiceToken(later.ctx, "ann", w.ID, "New", "reader", "new"); err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := d.RenewServiceToken(later.ctx, "ann", "0c5f0e7e-0000-4000-8000-000000000000ann", "renewed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, jti := range []string{"first", "repeated"} {
+		signOutEverywhere(t, st, "ann", jti, limit)
+		for q, want := range map[string]int{
+			`SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id='ann' AND name='Old' AND id<>'` + renewed.ID + `'`: 0,
+			`SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id='ann'`:                                             2,
+			`SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id='bob'`:                                             4,
+			`SELECT COUNT(*) FROM drive_events WHERE user_id='ann' AND action='service.token_revoked'`:                                    3,
+		} {
+			if n, err := drive.QueryInt(ctx, d, q); err != nil || n != want {
+				t.Errorf("%s: %s: %d, want %d: %v", jti, q, n, want, err)
+			}
+		}
+	}
+	for _, token := range []string{"new", "renewed"} {
+		if _, _, err := d.ServiceToken(ctx, token); err != nil {
+			t.Errorf("%s, from after the sign-out: %v", token, err)
+		}
 	}
 }
 
@@ -185,32 +229,42 @@ func TestOrdinarySignOutKeepsServiceTokens(t *testing.T) {
 	}
 }
 
-// grants are the ways an account issues what a sign-out everywhere ends, each made by ann, and
-// the count of those it left alive from before a time in whole seconds.
-func grants(t *testing.T, st store.Store, w drive.Workspace) (names []string, issue map[string]func(n int) error, alive func(limit time.Time) int) {
+// issuers are the ways ann issues what a sign-out everywhere ends, through the sign-in in ctx.
+func issuers(d *drive.Store, w drive.Workspace) map[string]func(ctx context.Context, n int) error {
+	return map[string]func(ctx context.Context, n int) error{
+		"create": func(ctx context.Context, n int) error {
+			_, err := d.CreateServiceToken(ctx, "ann", w.ID, "Script", "reader", fmt.Sprint("created-", n))
+			return err
+		},
+		// Bob's token: revoking ann's tokens does not touch its row.
+		"renew": func(ctx context.Context, n int) error {
+			_, err := d.RenewServiceToken(ctx, "ann", fmt.Sprint("bobs-", n), fmt.Sprint("renewed-", n))
+			return err
+		},
+		"computer": func(ctx context.Context, _ int) error {
+			_, err := d.ApproveLink(ctx, "ann", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
+			return err
+		},
+		"phone": func(ctx context.Context, _ int) error { _, err := d.ApprovePhone(ctx, "ann"); return err },
+	}
+}
+
+// grants are ann's issuers through a sign-in last proved at proved(), and alive counts what is
+// left of a proof before limit.
+func grants(t *testing.T, st store.Store, w drive.Workspace, proved func() time.Time) (names []string, issue map[string]func(n int) error, alive func(limit time.Time) int) {
 	t.Helper()
 	d, ctx := st.Drive(), context.Background()
 	ssoManagers(t, st, w, "ann", "bob")
 	ann := signIn(t, d, "ann", "sid-ann")
-	issue = map[string]func(n int) error{
-		"create": func(n int) error {
-			_, err := d.CreateServiceToken(ann.ctx, "ann", w.ID, "Script", "reader", fmt.Sprint("created-", n))
-			return err
-		},
-		// Bob's token: revoking ann's tokens does not touch its row.
-		"renew": func(n int) error {
-			_, err := d.RenewServiceToken(ann.ctx, "ann", fmt.Sprint("bobs-", n), fmt.Sprint("renewed-", n))
-			return err
-		},
-		"computer": func(int) error {
-			_, err := d.ApproveLink(ann.ctx, "ann", "Laptop", "linux", challengeOf(verifier), "http://127.0.0.1:8080/cb")
-			return err
-		},
-		"phone": func(int) error { _, err := d.ApprovePhone(ann.ctx, "ann"); return err },
+	issue = map[string]func(n int) error{}
+	for name, f := range issuers(d, w) {
+		issue[name] = func(n int) error {
+			return f(drive.WithLogin(ctx, drive.Login{TokenHash: ann.hash, SSOSID: ann.sid, At: proved()}), n)
+		}
 	}
 	return []string{"create", "renew", "computer", "phone"}, issue, func(limit time.Time) int {
 		t.Helper()
-		n, err := drive.QueryInt(ctx, d, `SELECT (SELECT COUNT(*) FROM drive_service_tokens WHERE user_id='ann' AND revoked=false AND expires-7776000<?)+(SELECT COUNT(*) FROM drive_device_codes WHERE user_id='ann' AND expires-(CASE WHEN platform='' THEN 120 ELSE 60 END)<?)`, limit.Unix(), limit.Unix())
+		n, err := drive.QueryInt(ctx, d, `SELECT (SELECT COUNT(*) FROM drive_service_tokens WHERE user_id='ann' AND revoked=false AND expires-7776000<?)+(SELECT COUNT(*) FROM drive_device_codes WHERE user_id='ann' AND login_at<?)`, limit.Unix(), limit.Unix())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,9 +291,9 @@ func TestSignOutEverywhereMeetsAnOpenGrant(t *testing.T) {
 				for held := int64(1); ; held++ {
 					st, w, _ := fixture(t)
 					d := st.Drive()
-					_, issue, alive := grants(t, st, w)
-					bobsToken(t, d, w, 0)
 					at := time.Now().Truncate(time.Second)
+					_, issue, alive := grants(t, st, w, func() time.Time { return at })
+					bobsToken(t, d, w, 0)
 					limit := at.Add(time.Second)
 					var readings atomic.Int64
 					var signedOut atomic.Bool
@@ -289,10 +343,10 @@ func TestSignOutEverywhereRefusesItsOwnSecond(t *testing.T) {
 	t.Parallel()
 	st, w, _ := fixture(t)
 	d := st.Drive()
-	names, issue, alive := grants(t, st, w)
-	bobsToken(t, d, w, 0)
 	at := time.Now().Truncate(time.Second)
 	limit, clock := at.Add(time.Second), at
+	names, issue, alive := grants(t, st, w, func() time.Time { return clock })
+	bobsToken(t, d, w, 0)
 	d.SetClock(func() time.Time { return clock })
 	signOutEverywhere(t, st, "ann", "everywhere", limit)
 	signOutEverywhere(t, st, "ann", "an older one, late", limit.Add(-time.Hour))
@@ -319,12 +373,116 @@ func TestSignOutEverywhereRefusesItsOwnSecond(t *testing.T) {
 	}
 }
 
+// What a session issues counts from the last proof of who is behind it, so a session from before
+// a sign-out everywhere leaves nothing behind, whether its own logout or the notice comes late.
+// A session from after the sign-out works, and so does an older one confirmed again since. This
+// server's clock, minutes ahead of KyIdentity's or behind it, changes none of that.
+func TestSignOutEverywhereCoversOlderSessions(t *testing.T) {
+	t.Parallel()
+	for i := range 6 {
+		noticeFirst, ahead := i%2 == 0, []time.Duration{0, 4 * time.Minute, -4 * time.Minute}[i/2]
+		t.Run(fmt.Sprintf("noticeFirst=%v/clock=%v", noticeFirst, ahead), func(t *testing.T) {
+			t.Parallel()
+			st, w, _ := fixture(t)
+			d, ctx := st.Drive(), context.Background()
+			ssoManagers(t, st, w, "ann", "bob")
+			limit := time.Now().Truncate(time.Second) // the end of the sign-out's second
+			clock := limit.Add(-time.Minute)
+			d.SetClock(func() time.Time { return clock.Add(ahead) })
+			old := signInAt(t, d, "ann", "sid-old", limit.Add(-time.Hour))
+			confirmed := drive.WithLogin(ctx, drive.Login{TokenHash: old.hash, SSOSID: old.sid, At: limit.Add(-time.Hour), Proved: limit.Add(-time.Second)})
+			if noticeFirst {
+				signOutEverywhere(t, st, "ann", "everywhere", limit)
+			}
+			clock = limit.Add(2 * time.Second)
+			n := 0
+			all := func(ctx context.Context, want error) {
+				t.Helper()
+				for name, f := range issuers(d, w) {
+					n++
+					bobsToken(t, d, w, n)
+					if err := f(ctx, n); !errors.Is(err, want) {
+						t.Errorf("%s: %v, want %v", name, err, want)
+					}
+				}
+			}
+			var denied error
+			if noticeFirst {
+				denied = drive.ErrDenied
+			}
+			all(old.ctx, denied)
+			all(confirmed, denied)
+			var linked []string
+			if !noticeFirst {
+				for _, grant := range []string{"desktop", "phone"} {
+					token, _, err := redeemFor(t, d, old, grant)
+					if err != nil {
+						t.Fatal(err)
+					}
+					linked = append(linked, token)
+				}
+				// One linked before devices kept the time of their sign-in has 0.
+				if err := drive.ExecSQL(ctx, d, `UPDATE drive_devices SET login_at=0 WHERE id=(SELECT MIN(id) FROM drive_devices WHERE user_id='ann')`); err != nil {
+					t.Fatal(err)
+				}
+				signOutEverywhere(t, st, "ann", "everywhere", limit)
+			}
+			left := func() int {
+				t.Helper()
+				n, err := drive.QueryInt(ctx, d, `SELECT (SELECT COUNT(*) FROM drive_service_tokens WHERE user_id='ann' AND revoked=false)+(SELECT COUNT(*) FROM drive_device_codes WHERE user_id='ann')+(SELECT COUNT(*) FROM drive_devices WHERE user_id='ann' AND revoked_at=0)`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			if n := left(); n != 0 {
+				t.Errorf("%d grant(s) of the older session are alive", n)
+			}
+			for _, token := range linked {
+				if _, err := d.DeviceUser(ctx, token, anyKey); !errors.As(err, new(drive.ErrDeviceRevoked)) {
+					t.Errorf("a device the older session linked: %v, want revoked", err)
+				}
+			}
+			all(drive.WithLogin(ctx, drive.Login{TokenHash: old.hash, SSOSID: old.sid, At: limit.Add(-time.Hour), Proved: limit}), nil)
+			if n := left(); n != 4 {
+				t.Errorf("%d grants after the older session was confirmed again, want 4", n)
+			}
+			signOutEverywhere(t, st, "ann", "repeated", limit)
+			if n := left(); n != 4 {
+				t.Errorf("%d of them after the notice was repeated, want 4", n)
+			}
+			if _, err := st.Sessions().EndSSOSession(ctx, "sid-old", "", time.Now().Add(store.SSOLogoutFence), store.LogoutToken{}); err != nil {
+				t.Fatal(err)
+			}
+			all(old.ctx, drive.ErrDenied)
+			later := signInAt(t, d, "ann", "sid-new", limit)
+			all(later.ctx, nil)
+			for _, grant := range []string{"desktop", "phone"} {
+				token, _, err := redeemFor(t, d, later, grant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				linked = append(linked, token)
+			}
+			signOutEverywhere(t, st, "ann", "again", limit)
+			if n := left(); n != 10 { // two devices and their spent codes more; the logout took the confirmed session's two
+				t.Errorf("%d grants, want 10", n)
+			}
+			for _, token := range linked[len(linked)-2:] {
+				if _, err := d.DeviceUser(ctx, token, anyKey); err != nil {
+					t.Errorf("a device linked after the sign-out: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // The same with nothing held: grants made by several requests at once while sign-outs arrive.
 func TestSignOutEverywhereRacesGrants(t *testing.T) {
 	t.Parallel()
 	st, w, _ := fixture(t)
 	d := st.Drive()
-	names, issue, alive := grants(t, st, w)
+	names, issue, alive := grants(t, st, w, time.Now)
 	const rounds, each = 4, 3
 	for n := range rounds * each {
 		bobsToken(t, d, w, n)
@@ -349,5 +507,23 @@ func TestSignOutEverywhereRacesGrants(t *testing.T) {
 		if n := alive(limit); n != 0 {
 			t.Fatalf("round %d: %d grant(s) from before the sign-out are alive", round, n)
 		}
+	}
+}
+
+// A KyIdentity restored from a backup (expire) revokes them as well.
+func TestSignInAgainRevokesServiceTokens(t *testing.T) {
+	t.Parallel()
+	st, w, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	ssoManagers(t, st, w, "ann")
+	if _, err := d.CreateServiceToken(ctx, "ann", w.ID, "backup", "reader", "backup"); err != nil {
+		t.Fatal(err)
+	}
+	token := store.LogoutToken{JTI: "restored", Expires: time.Now().Add(time.Hour)}
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(2*time.Second), true, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.ServiceToken(ctx, "backup"); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("the token still works: %v", err)
 	}
 }

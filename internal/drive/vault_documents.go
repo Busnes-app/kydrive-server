@@ -263,22 +263,14 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	}
 	if blob.Digest != r.Digest || blob.Size != r.Size {
 		// No commit was attempted, so nothing can name this blob.
-		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
+		DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, vault.ErrInvalid)
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
-	// refused means the last attempt returned before COMMIT, so the rollback is certain and no
-	// row names the blob. A failed COMMIT is ambiguous: keep the bytes for the orphan sweep.
-	var refused bool
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		refused = false
-		err := s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
-		refused = err != nil
-		return err
+		return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
 	})
-	if err != nil && refused {
-		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
-	}
+	DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, err)
 	return err
 }
 
@@ -376,7 +368,8 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	}
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
-		ws.String, err = ensurePersonal(ctx, tx, genesis.Signer)
+		// A paused founder keeps the charge: a move is for good, a pause is not.
+		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, "u.status IN ('active','"+UserPaused+"')")
 		if errors.Is(err, ErrDenied) {
 			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
 		}
@@ -581,9 +574,10 @@ func (s *Store) CheckVaultRelay(ctx context.Context, org, id, file, user, device
 }
 
 func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device, binding, room, blob string, edit bool) error {
-	var ok, held bool
-	// The hold in the same statement: CheckVaultRelay reads on the pool, so a second statement
-	// could see a hold that ended and answer a refusal.
+	var ok bool
+	var bar Bar
+	// The bar in the same statement: CheckVaultRelay reads on the pool, so a second statement
+	// could see a bar that ended and answer a refusal.
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM drive_vault_bindings b
  JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0
@@ -591,16 +585,13 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
  WHERE b.org_id=? AND b.vault_id=? AND b.file_id=? AND b.binding_id=?
  AND (EXISTS(SELECT 1 FROM drive_vault_rooms r WHERE r.binding_id=b.binding_id AND r.room=?)
    OR EXISTS(SELECT 1 FROM drive_vault_editor_blobs x WHERE x.binding_id=b.binding_id AND x.blob=?))
- AND d.revoked_at=0 AND d.last_used>? AND `+activePrincipal("d.user_id")+`),`+userHeld("?"),
-		user, device, org, id, file, binding, room, blob, time.Now().Add(-deviceIdle).Unix(), user).Scan(&ok, &held)
+ AND d.revoked_at=0 AND d.last_used>? AND `+activePrincipal("d.user_id")+`),`+userBar("?"),
+		user, device, org, id, file, binding, room, blob, time.Now().Add(-deviceIdle).Unix(), user).Scan(&ok, &bar)
 	if err != nil {
 		return err
 	}
-	if !ok && held {
-		return ErrHeld
-	}
 	if !ok {
-		return vault.ErrDenied
+		return bar.Or(vault.ErrDenied)
 	}
 	// A member who lost the bound workspace, or was demoted below editor for a write, is
 	// refused at once, as vaultAccess refuses them, whatever grant they still hold.

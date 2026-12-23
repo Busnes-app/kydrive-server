@@ -951,7 +951,9 @@ func TestServiceTokensListRenewAndExpiryReason(t *testing.T) {
 	}
 	stepUpA1()
 
-	// 1. Create service token -> returns expires capped at 90d.
+	// 1. Create service token -> returns expires capped at 90d, counted from the step-up.
+	wantExp := cur.Add(drive.ServiceTokenMaxTTL).Unix()
+	cur = cur.Add(2 * time.Second)
 	createResp := send(t, m.srv, http.MethodPost, "/api/drive/workspaces/"+wsA+"/tokens", `{"name":"CI runner","role":"reader"}`, a1, "")
 	var created struct {
 		ID      string `json:"id"`
@@ -961,7 +963,6 @@ func TestServiceTokensListRenewAndExpiryReason(t *testing.T) {
 	if createResp.Code != http.StatusCreated || json.Unmarshal(createResp.Body.Bytes(), &created) != nil || created.ID == "" || created.Token == "" {
 		t.Fatalf("create token: %d %s", createResp.Code, createResp.Body)
 	}
-	wantExp := cur.Add(drive.ServiceTokenMaxTTL).Unix()
 	if created.Expires != wantExp {
 		t.Fatalf("created expires = %d, want %d (90d)", created.Expires, wantExp)
 	}
@@ -981,7 +982,7 @@ func TestServiceTokensListRenewAndExpiryReason(t *testing.T) {
 		m.srv.ServeHTTP(w, req)
 		return w
 	}
-	cur = cur.Add(drive.ServiceTokenMaxTTL - time.Second)
+	cur = time.Unix(wantExp-1, 0).UTC()
 	if w := callWithToken(created.Token); w.Code != http.StatusOK {
 		t.Fatalf("token at 90d-1s: %d %s", w.Code, w.Body)
 	}

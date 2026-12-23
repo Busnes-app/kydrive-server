@@ -48,10 +48,12 @@ func TestEndLinkedDevices(t *testing.T) {
 	}
 	pending := approveFor(t, d, ann, "phone")
 	cutoff := time.Now()
-	later := link(ann, "desktop")
+	time.Sleep(time.Until(cutoff.Truncate(time.Second).Add(time.Second))) // approvals keep whole seconds
+	annAgain := signInAt(t, d, "ann", "sid-again", cutoff.Add(time.Second))
+	later := link(annAgain, "desktop")
 
 	token := store.LogoutToken{JTI: "everywhere", Expires: time.Now().Add(time.Minute)}
-	if other, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, token); err != nil || other != 0 {
+	if other, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, false, token); err != nil || other != 0 {
 		t.Fatalf("%d %v", other, err)
 	}
 	revoked := func(what, token string, want drive.ErrDeviceRevoked) {
@@ -79,16 +81,16 @@ func TestEndLinkedDevices(t *testing.T) {
 	if n, err := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_events WHERE user_id='ann' AND action='device.revoked' AND resource LIKE '% wipe=false'`); err != nil || n != 2 {
 		t.Fatalf("%d revocation events, want 2: %v", n, err)
 	}
-	if n, err := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM sessions WHERE user_id='ann'`); err != nil || n != 1 {
-		t.Fatalf("a logout of devices left %d sessions, want 1: %v", n, err)
+	if n, err := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM sessions WHERE user_id='ann'`); err != nil || n != 2 {
+		t.Fatalf("a logout of devices left %d sessions, want 2: %v", n, err)
 	}
 	// Delivered again, even as if for a later time, it changes nothing.
-	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Hour), token); !errors.Is(err, store.ErrLogoutTokenSpent) {
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Hour), false, token); !errors.Is(err, store.ErrLogoutTokenSpent) {
 		t.Fatalf("a replay was not recognised: %v", err)
 	}
 	works("a device linked later, after a replay", ctx, later, "ann")
 	// The owner links the same computer again.
-	works("a device linked again", ctx, link(ann, "desktop"), "ann")
+	works("a device linked again", ctx, link(annAgain, "desktop"), "ann")
 }
 
 // The approval decides, not the redemption. A code approved before the sign-out and spent after
@@ -100,7 +102,7 @@ func TestLateDeviceLogoutGoesByApproval(t *testing.T) {
 	d, ctx := st.Drive(), context.Background()
 	newSSOUser(t, st, "ann", "sub-ann")
 	ann, grants := signIn(t, d, "ann", "sid-ann"), []string{"desktop", "phone"}
-	approve := func() (spent, waiting []string) {
+	approve := func(ann approver) (spent, waiting []string) {
 		for _, grant := range grants {
 			spent, waiting = append(spent, approveFor(t, d, ann, grant)), append(waiting, approveFor(t, d, ann, grant))
 		}
@@ -121,14 +123,14 @@ func TestLateDeviceLogoutGoesByApproval(t *testing.T) {
 		}
 		return tokens
 	}
-	spentBefore, waitingBefore := approve()
+	spentBefore, waitingBefore := approve(ann)
 	cutoff := nextSecond() // the sign-out
-	spentAfter, waitingAfter := approve()
+	spentAfter, waitingAfter := approve(signInAt(t, d, "ann", "sid-again", cutoff))
 	nextSecond()
 	before, after := redeem(spentBefore), redeem(spentAfter)
 
 	token := store.LogoutToken{JTI: "late", Expires: time.Now().Add(time.Minute)}
-	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, token); err != nil {
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, false, token); err != nil {
 		t.Fatal(err)
 	}
 	for i, grant := range grants {
@@ -144,4 +146,30 @@ func TestLateDeviceLogoutGoesByApproval(t *testing.T) {
 		}
 	}
 	redeem(waitingAfter)
+}
+
+// A vault browser follows the sign-in it was approved in: a later step-up does not carry it past
+// a logout that ends that sign-in.
+func TestVaultBrowserCountsFromItsSignIn(t *testing.T) {
+	t.Parallel()
+	st, _, _ := fixture(t)
+	d, ctx := st.Drive(), context.Background()
+	newSSOUser(t, st, "ann", "sub-ann")
+	now := time.Now()
+	ann := signInAt(t, d, "ann", "sid-ann", now.Add(-time.Hour))
+	login := drive.WithLogin(ctx, drive.Login{TokenHash: ann.hash, SSOSID: ann.sid, At: now.Add(-time.Hour), Proved: now})
+	code, err := d.ApproveLink(login, "ann", "Browser", drive.VaultBrowserPlatform, challengeOf(verifier), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := drive.WithVaultBrowserDevice(ctx)
+	if _, _, err = d.RedeemLink(vault, code, verifier, devKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sessions().EndSSOSubject(ctx, "kysignon", "sub-ann", now.Add(-time.Minute), now.Add(store.SSOLogoutFence), store.LogoutToken{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_devices WHERE user_id='ann' AND revoked_at=0`); err != nil || n != 0 {
+		t.Fatalf("%d vault browser(s) outlived their sign-in: %v", n, err)
+	}
 }

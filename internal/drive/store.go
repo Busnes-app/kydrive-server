@@ -51,6 +51,8 @@ type Store struct {
 	// one read of Standing and OrgStanding ("standing", "org-standing"), where a split read
 	// would put its second half. For tests.
 	pause atomic.Pointer[func(at string)]
+	// settleFor replaces the constant. For tests.
+	settleFor time.Duration
 }
 
 func (s *Store) pauseAt(at string) {
@@ -285,19 +287,16 @@ func authorize(ctx context.Context, q queryer, user, workspace string, need int)
 	if a, ok := ctx.Value(serviceAccessKey{}).(ServiceAccess); ok && (a.Workspace != workspace || a.Rank < need) {
 		return ErrDenied
 	}
-	// The hold is read in the same statement, so a refusal it causes is never ErrDenied: a
-	// linked computer drops its copy of a workspace on a 403.
+	// The bar is read in the same statement, so a refusal it causes is never ErrDenied: a
+	// linked computer drops its copy of a workspace on that.
 	var rank int
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "q.w")+`,`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w) q`, user, workspace).Scan(&rank, &held)
+	var bar Bar
+	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "q.w")+`,`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w) q`, user, workspace).Scan(&rank, &bar)
 	if err != nil {
 		return err
 	}
-	if rank < need && held {
-		return ErrHeld
-	}
 	if rank < need {
-		return ErrDenied
+		return bar.Or(ErrDenied)
 	}
 	return nil
 }
@@ -306,16 +305,13 @@ func admin(ctx context.Context, q queryer, user string) error {
 		return ErrDenied
 	}
 	var n int
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.id=q.u AND u.role='admin' AND `+activePrincipal("u.id")+` AND `+staffSQL("u.id")+`),`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&n, &held)
+	var bar Bar
+	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.id=q.u AND u.role='admin' AND `+activePrincipal("u.id")+` AND `+staffSQL("u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&n, &bar)
 	if err != nil {
 		return err
 	}
-	if n != 1 && held {
-		return ErrHeld
-	}
 	if n != 1 {
-		return ErrDenied
+		return bar.Or(ErrDenied)
 	}
 	return nil
 }
@@ -367,7 +363,7 @@ func (s *Store) beginTxOnce(ctx context.Context, opts *sql.TxOptions, f func(*sq
 	if err = f(tx); err != nil {
 		return asDenied(err)
 	}
-	return tx.Commit()
+	return s.commitErr(tx.Commit())
 }
 
 // readCommittedTransaction runs f in a READ COMMITTED transaction on PostgreSQL (retried on
@@ -455,8 +451,8 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 			return err
 		}
 		if len(out) == 0 {
-			// A held cell lists nothing, and a linked computer drops what a list leaves out.
-			return heldOr(ctx, tx, user, nil)
+			// A barred account lists nothing, and a linked computer drops what a list leaves out.
+			return barredOr(ctx, tx, user, nil)
 		}
 		return nil
 	})
@@ -482,10 +478,15 @@ func (s *Store) EnsurePersonalWorkspace(ctx context.Context, user string) (strin
 
 // ensurePersonal records the owner's name so a deleted account's workspace stays labelled.
 func ensurePersonal(ctx context.Context, tx *sql.Tx, user string) (string, error) {
+	return ensurePersonalIf(ctx, tx, user, activePrincipal("u.id"))
+}
+
+// ensurePersonalIf is ensurePersonal for a user u who passes test, a principal test on u.id.
+func ensurePersonalIf(ctx context.Context, tx *sql.Tx, user, test string) (string, error) {
 	var name string
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(u.display_name,''),u.username) FROM users u WHERE u.id=? AND `+activePrincipal("u.id"), user).Scan(&name)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(u.display_name,''),u.username) FROM users u WHERE u.id=? AND `+test, user).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", heldOr(ctx, tx, user, ErrDenied)
+		return "", barredOr(ctx, tx, user, ErrDenied)
 	}
 	if err != nil {
 		return "", err
@@ -814,6 +815,7 @@ func (s *Store) publish(ctx context.Context, user string, f File, v Version, exp
 			}
 			// Replace the reservation with retained bytes atomically. The normal authorization
 			// and grant checks still run; any refusal rolls the session and its segments back.
+			// The receipt answers a repeated completion (completedUpload).
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, session); err != nil {
 				return err
 			}
@@ -821,10 +823,17 @@ func (s *Store) publish(ctx context.Context, user string, f File, v Version, exp
 			if err != nil || n != 1 {
 				return cmp.Or(err, ErrConflict)
 			}
+			name, _, err := s.sealName(ctx, tx, "drive_upload_receipts", session, f.Workspace, f.Name)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO drive_upload_receipts(session,owner,workspace,parent,name,file,revision,saved) VALUES(?,?,?,?,?,?,?,?)`, session, user, f.Workspace, f.Parent, name, f.ID, v.Revision, time.Now().Unix()); err != nil {
+				return err
+			}
 		}
 		return s.publishTX(ctx, tx, user, f, v, expected)
 	})
-	if err != nil {
+	if err = s.settle(ctx, err, s.versionSaved(f.Workspace, v, session)); err != nil {
 		return f, err
 	}
 	f.Revision = v.Revision

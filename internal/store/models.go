@@ -38,7 +38,15 @@ type DirectoryUser struct {
 	Email       string
 	DisplayName string
 	Active      bool
-	Revision    int64
+	// Paused, with Active false: the app was turned off for the person, whose own access did not
+	// end. The account is refused (drive.ErrOrgNotActive) and nothing it holds is revoked. One
+	// whose access already ended stays ended.
+	Paused bool
+	// KeepStatus: this update of an account says nothing about its access (Active and Paused are
+	// not read). Its status stays as the row has it, so an edit of a name never ends or lifts a
+	// pause, nor lifts a disablement, one that came in meanwhile included.
+	KeepStatus bool
+	Revision   int64
 	// OrgID is the account's org on a multi-tenant drive, set at creation only; "" leaves the
 	// column default (the default org; refused on a multi-tenant database).
 	OrgID string
