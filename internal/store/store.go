@@ -177,10 +177,11 @@ type SessionStore interface {
 	// A non-empty org limits it to accounts in that org, and returns how many of the sid's
 	// sessions it left because their account is elsewhere. token is spent as EndSSOSubject's.
 	EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (otherOrg int, err error)
-	// NoteLogout records until then that a stopped org's logout of subject and sid was carried out;
-	// LogoutNoted reports whether one is.
-	NoteLogout(ctx context.Context, subject, sid string, until time.Time) error
-	LogoutNoted(ctx context.Context, subject, sid string) (bool, error)
+	// NoteLogout records until then that a stopped org's logout of subject was carried out;
+	// LogoutNoted reports whether one is. notice is the sid it names, "" for the whole account, or
+	// what the caller calls another kind.
+	NoteLogout(ctx context.Context, subject, notice string, until time.Time) error
+	LogoutNoted(ctx context.Context, subject, notice string) (bool, error)
 	// EndLinkedDevices disconnects the computers and phones the provider subject linked before
 	// cutoff, without a wipe, and revokes the service tokens it made or renewed before then; no
 	// session ends. With expire the devices end as expired, not as revoked

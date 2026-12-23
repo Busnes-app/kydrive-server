@@ -544,7 +544,16 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 
 // noteStop records that a stopped org's logout was carried out, for stopPerson.
 func (s *Server) noteStop(ctx context.Context, claims *sso.LogoutClaims) error {
-	return s.store.Sessions().NoteLogout(ctx, claims.Subject, claims.SessionID, s.now().Add(logoutRepeats))
+	return s.store.Sessions().NoteLogout(ctx, claims.Subject, noticeOf(claims), s.now().Add(logoutRepeats))
+}
+
+// noticeOf tells apart a subject's notices about one sign-in, the whole account ("") and its linked
+// devices. No sign-in has a sid like the last (sso.LogoutClaims.DevicesBefore).
+func noticeOf(claims *sso.LogoutClaims) string {
+	if !claims.DevicesBefore.IsZero() {
+		return "devices."
+	}
+	return claims.SessionID
 }
 
 // logoutOrg is the org a verified logout is limited to, "" on a single-tenant install.
@@ -695,7 +704,7 @@ func (s *Server) stopPerson(ctx context.Context, user *store.User, claims *sso.L
 	if user, err = users.GetUserByID(ctx, user.ID); err != nil || user.Status != "active" {
 		return false, false, err
 	}
-	repeat, err = s.store.Sessions().LogoutNoted(ctx, claims.Subject, claims.SessionID)
+	repeat, err = s.store.Sessions().LogoutNoted(ctx, claims.Subject, noticeOf(claims))
 	return !repeat, repeat, err
 }
 
