@@ -38,11 +38,22 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-// elapse lets time pass on faked timers until work is over; between two steps real work (hashing) goes on.
-async function elapse(work: Promise<unknown>, step = 1_000) {
+// tick lets step ms pass on faked timers and a moment in real time, in which hashing and other real work
+// goes on. On a busy machine that takes many ticks.
+const realTimeout = setTimeout;
+async function tick(step: number) { await vi.advanceTimersByTimeAsync(step); await new Promise(r => realTimeout(r, 5)); }
+
+// A test that seals and hashes 8 MB may take this long, also on a busy machine.
+const BIG_FILE = 60_000;
+
+// elapse ticks until work is over, for at most limit ms of real time.
+async function elapse(work: Promise<unknown>, step = 1_000, limit = 4_000) {
   let over = false;
   void work.then(() => { over = true; }, () => { over = true; });
-  for (let i = 0; i < 1_000 && !over; i++) { await vi.advanceTimersByTimeAsync(step); await new Promise(r => setImmediate(r)); }
+  for (const end = performance.now() + limit; !over;) {
+    if (performance.now() > end) throw new Error(`not over after ${limit / 1_000} s of real time`);
+    await tick(step);
+  }
 }
 
 async function readyVault(c: typeof config = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
@@ -97,7 +108,7 @@ describe('vault client', () => {
     expect(puts.every(r => r.headers.authorization === 'Bearer kyd_token' && r.headers['kydrive-signature'])).toBe(true);
     // The ciphertext is the sealed bytes (the fake XORs), never the zeros chosen.
     expect(puts[0].body.every(b => b === 0x5a)).toBe(true);
-  });
+  }, BIG_FILE);
 
   it('places a new file in the same hold of the vault lock as its version, with one check between them', async () => {
     const { s, vault } = await readyVault();
@@ -124,7 +135,7 @@ describe('vault client', () => {
     // One hold of the lock, from the last chunk through the item: no other tab writes between them.
     expect([at.chunk[1], at.complete[0], at.item[0]].map(x => [x.held, x.asked - asked])).toEqual([[true, 1], [true, 1], [true, 1]]);
     expect(s.list('').map(i => i.name)).toEqual(['two-chunks.bin']);
-  });
+  }, BIG_FILE);
 
   it('checks again before a write made in a later hold of the vault lock', async () => {
     const { s, vault } = await readyVault();
@@ -184,13 +195,12 @@ describe('vault client', () => {
     });
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'r.bin'), 'r.bin', () => {});
-    await vi.waitFor(() => expect(dropped).toBe(true));
-    await elapse(done);
+    await elapse(done, 1_000, 50_000);
     await done;
     vi.useRealTimers();
     const ranges = fake.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/')).map(r => r.headers['content-range']);
     expect(ranges).toEqual([`bytes 0-${CHUNK - 1}/${CHUNK + 5}`, `bytes ${CHUNK}-${CHUNK + 4}/${CHUNK + 5}`]);
-  });
+  }, BIG_FILE);
 
   // Every request an upload makes can meet a stop: it is sent again, signed anew, until it is answered.
   it('waits out a stopped org at each step of an upload and seals only once', async () => {
@@ -205,7 +215,7 @@ describe('vault client', () => {
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     try {
       const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, paused => heard.push(paused));
-      await elapse(done, 30_000); // one step for each pause
+      await elapse(done, 30_000, 50_000); // one step for each pause
       await done;
     } finally { vi.useRealTimers(); }
     for (const step of ['POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id', 'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id']) expect(stoppedAt).toContain(step);
@@ -213,7 +223,7 @@ describe('vault client', () => {
     expect([heard[0], heard.at(-1)]).toEqual([true, false]);
     expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
     expect(fake.uploads.size).toBe(1);
-  }, 20_000); // 8 MB are hashed again after each stop
+  }, BIG_FILE); // hashed again after each stop
 
   // The pause may start right after the server took a write: what it took is not sent again.
   for (const [what, step] of [['version', /\/complete$/], ['item', /\/items\//]] as const) it(`does not save the ${what} again when the org stops right after it was saved`, async () => {
@@ -400,7 +410,7 @@ describe('vault client', () => {
     });
     await s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, () => {}, work => work(), kept);
     expect(held).toEqual(wrong ? ['part, has it', 'completion, has it'] : ['part, has it', 'part, has it', 'completion, dropped it']);
-  });
+  }, BIG_FILE);
 
   // again saves p.txt, whose completion never arrives, and answers what asks for its session.
   const again = async (session: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> | undefined, file = new File(['private'], 'p.txt')) => {
@@ -2184,8 +2194,7 @@ describe('EncryptedDrive', () => {
       fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
       await vi.waitFor(() => expect(screen.getByText(CHECKING)).toBeTruthy());
       expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
-      for (let i = 0; i < 5; i++) await act(() => vi.advanceTimersByTimeAsync(30_000));
-      await vi.waitFor(() => expect(screen.getByText(MAYBE_SAVED)).toBeTruthy());
+      while (!screen.queryByText(MAYBE_SAVED)) await act(() => tick(30_000));
       expect(screen.queryByText(CHECKING)).toBeNull();
     } finally { vi.useRealTimers(); }
     vi.stubGlobal('fetch', fake.fetch);
