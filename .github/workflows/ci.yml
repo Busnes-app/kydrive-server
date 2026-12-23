@@ -87,10 +87,10 @@ jobs:
           docker logs s3; exit 1
       # Every test drops its own schema, about 2,000 locks each; the default table holds 6,400 for
       # all of them together. Predicate locks have a table of their own, 6,400 too: those of a
-      # finished serializable transaction stay while one that overlapped it is open, and here a
-      # test always waits for the lock every start takes. The limit per relation stays what it is
-      # by default, so tests see the same conflicts. A service container cannot take a setting, so
-      # it restarts here.
+      # finished serializable transaction stay while one that overlapped it is open, and with the
+      # packages side by side one mostly is. The limit per relation stays what it is by default,
+      # so tests see the same conflicts. A service container cannot take a setting, so it restarts
+      # here.
       - name: enlarge PostgreSQL's lock tables
         env:
           PG: ${{ job.services.postgres.id }}

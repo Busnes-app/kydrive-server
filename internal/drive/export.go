@@ -42,7 +42,7 @@ func (s *Store) PersonalExport(ctx context.Context, user string, maxBytes int64)
 	if !s.Multi() {
 		return out, ErrNotFound
 	}
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out = PersonalExport{Folders: []Folder{}, Files: []File{}, Versions: []Version{}}
 		var ok, held bool
 		if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+` OR `+exportPrincipal("?1")+`,`+userHeld("?1"), user).Scan(&ok, &held); err != nil {
