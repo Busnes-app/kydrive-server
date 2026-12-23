@@ -233,6 +233,35 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
   });
 
+  // The stop interrupts the check that follows the save: it runs before the upload is done.
+  for (const refused of [false, true]) it(`checks a replacement whose check the stop interrupted${refused ? ', and passes its refusal on' : ''}`, async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    let stopped = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (stopped) return STOPPED();
+      const r = await fake.fetch(input, init);
+      if (String(input).endsWith('/complete')) stopped = true;
+      return r;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      let paused = false;
+      const done = s.upload(vault, '', new File(['two!'], 'a.txt'), 'a.txt', () => {}, s.list('')[0], on => { paused = on; });
+      const settled = done.then(() => 'done', (e: unknown) => e);
+      await vi.waitFor(() => expect(paused).toBe(true));
+      const runs = fake.runs.length;
+      vi.stubGlobal('fetch', fake.fetch);
+      if (refused) fake.outcomes = [{ code: 'rolled_back' }];
+      await vi.advanceTimersByTimeAsync(30_000);
+      if (refused) expect(await settled).toBeInstanceOf(FeedRolledBack);
+      else expect(await settled).toBe('done');
+      expect(fake.runs.length).toBeGreaterThan(runs);
+    } finally { vi.useRealTimers(); }
+    if (!refused) expect(s.list('').map(i => i.name)).toEqual(['a.txt']); // listed only after a check
+    expect(fake.requests.filter(r => r.url.endsWith('/complete'))).toHaveLength(2);
+  });
+
   it('refuses everything else at once while an upload is paused, and holds no lock', async () => {
     const { s, vault } = await readyVault();
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});

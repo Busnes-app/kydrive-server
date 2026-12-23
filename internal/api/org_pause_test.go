@@ -486,15 +486,23 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			t.Fatal("a device outlived the person's access")
 		}
 	})
-	t.Run("late: the stop is over", func(t *testing.T) {
-		m, f, c := setup(t)
-		f.access = mayOpen(t, "sub-a1", true)
-		if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK {
-			t.Fatalf("%d %s", w.Code, w.Body)
-		}
-		c.work("a late notice")
-		unspent(t, m)
-	})
+	for name, access := range map[string]http.HandlerFunc{
+		"": mayOpen(t, "sub-a1", true),
+		// Someone who may not open KyDrive gets an empty list, whatever else they may open.
+		", KyDrive hidden in the launcher": func(w http.ResponseWriter, _ *http.Request) {
+			w.Write([]byte(`{"apps":[{"id":"kypost","name":"KyPost","url":"https://mail.example.test/"}]}`))
+		},
+	} {
+		t.Run("late: the stop is over"+name, func(t *testing.T) {
+			m, f, c := setup(t)
+			f.access = access
+			if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", "sid-1", "j1", "org_not_active")); w.Code != http.StatusOK {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			c.work("a late notice")
+			unspent(t, m)
+		})
+	}
 	// An update that comes during the question can be older than the answer or newer: KyIdentity is
 	// asked again, and what never settles has no answer.
 	for name, tc := range map[string]struct {

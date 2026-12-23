@@ -1258,7 +1258,12 @@ export class VaultSession {
     } };
     if (!s.saved) await put(s.sealed.size - CHUNK);
     await this.locked(vault, async () => {
-      if (!s.saved) {
+      if (s.saved) {
+        // Saved before a pause, which may have cut short the check that follows a write, and the
+        // server may have taken the item too.
+        await this.check();
+        if (s.placing && place && this.list(place.parent).some(i => i.id === s.id)) return;
+      } else {
         // Both settle before either's failure is passed on, so no request or device run is left going.
         const [checked, sent] = await Promise.allSettled([this.check(), put(s.sealed.size)]);
         if (checked.status === 'rejected') throw checked.reason;
@@ -1272,11 +1277,6 @@ export class VaultSession {
         await response(done);
       }
       if (!place) return;
-      if (s.placing) {
-        // Tried before the pause: the server may have taken it.
-        await this.check();
-        if (this.list(place.parent).some(i => i.id === s.id)) return;
-      }
       s.placing = true;
       await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault);
     });

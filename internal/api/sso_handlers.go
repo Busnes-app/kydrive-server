@@ -699,7 +699,10 @@ func (s *Server) stopPerson(ctx context.Context, user *store.User, claims *sso.L
 	return !repeat, repeat, err
 }
 
-// mayOpen asks KyIdentity whether subject may open KyDrive now.
+// mayOpen asks KyIdentity whether subject may open KyDrive now. KyIdentity lists nothing at all
+// for someone who may not open the app that asks (its docs/SUITE-DIRECTORY.md), so any entry is a
+// yes. KyDrive's own entry is no better sign: the launcher's settings can hide it from someone who
+// may open KyDrive.
 func (s *Server) mayOpen(ctx context.Context, subject string) (bool, error) {
 	client, ok := s.suiteClient()
 	if !ok {
@@ -711,7 +714,7 @@ func (s *Server) mayOpen(ctx context.Context, subject string) (bool, error) {
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
-	apps, err := client.Apps(ctx, subject) // none unless the person may open KyDrive
+	apps, err := client.Apps(ctx, subject)
 	return len(apps) > 0, err
 }
 
