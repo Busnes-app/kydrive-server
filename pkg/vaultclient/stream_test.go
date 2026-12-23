@@ -121,6 +121,9 @@ func TestStreamRevisionRoundTrip(t *testing.T) {
 			if st, _ := f.Stat(); st.Size() != manifest.Size || manifest.Verify(v.ed.signing.Public()) != nil {
 				t.Fatalf("ciphertext %d bytes, manifest %d", st.Size(), manifest.Size)
 			}
+			if got := PlainSize(manifest.Size); got != size {
+				t.Fatalf("PlainSize(%d) = %d, sealed %d", manifest.Size, got, size)
+			}
 			for _, reader := range []*Session{v.mgr, rd} {
 				f.Seek(0, io.SeekStart)
 				got, n, err := openStream(reader, RevisionRead{File: file, Number: int64(i + 1), Manifest: manifest}, f, &peak)

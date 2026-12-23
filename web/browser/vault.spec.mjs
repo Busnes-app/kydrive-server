@@ -99,6 +99,8 @@ test('set up a key, see the recovery key once, create My files vault, upload and
 
   await page.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: content });
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  // Its size, once: a narrow screen shows it under the name, a wide one in its column.
+  await expect(page.getByRole('row').filter({ hasText: name }).getByText(`${(content.length / 1024).toFixed(1)} KiB`).filter({ visible: true })).toHaveCount(1);
   const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name, exact: true }).click()]);
   expect(download.suggestedFilename()).toBe(name);
   expect(Buffer.compare(await readFile(await download.path()), content)).toBe(0);

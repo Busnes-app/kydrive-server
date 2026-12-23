@@ -645,6 +645,22 @@ describe('hosted EncryptedDrive', () => {
     expectWiped();
   });
 
+  it('shows the size of a file, and a dash for a folder and a file without a version', async () => {
+    const real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => {
+      const out = real<T>(action, input);
+      return action === 'treeList' ? (out as { name: string }[]).map(i => i.name === 'new.txt' ? { ...i, latest: 0, size: undefined } : i) as T : out;
+    };
+    await openDrive([
+      { file: 'a', kind: 'folder', parent: '', name: 'Accounts' },
+      { file: 'b', kind: 'file', parent: '', name: 'q1.txt' },
+      { file: 'c', kind: 'file', parent: '', name: 'new.txt' },
+    ], () => null);
+    const cell = async (name: string) => (await screen.findByRole('row', { name: new RegExp(name) })).querySelector('td.num')!.textContent;
+    expect([await cell('Accounts'), await cell('q1.txt'), await cell('new.txt')]).toEqual(['—', '1.5 KiB', '—']);
+    expect(screen.getByText('Encrypted file · 1.5 KiB')).toBeTruthy();
+  });
+
   it('resets the folder path and closes open dialogs on a wipe inside a nested folder', async () => {
     let wipe = false;
     await openDrive([

@@ -25,7 +25,7 @@ export function vaultConfigFrom(v: unknown): VaultConfig | null {
     seen_witness_key: text(v.seen_witness_key), identity_origin: text(v.identity_origin) };
 }
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
-export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; name: string; name_error?: boolean };
+export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; size?: number; name: string; name_error?: boolean };
 export type Entitled = { user_id: string; name: string; role: string };
 export type TreeChange = { Action: 'create' | 'move' | 'trash' | 'restore' | 'purge'; Kind: 'file' | 'folder'; Item: string; Parent?: string; Name?: string; Revision?: number };
 type Key = { recipient: string; signing: string };
@@ -102,7 +102,7 @@ const b64url = (bytes: Uint8Array) => toBase64(bytes).replace(/\+/g, '-').replac
 const isMember = (v: unknown): v is Member => record(v) && typeof v.user === 'string' && typeof v.fingerprint === 'string' && typeof v.role === 'string';
 const isKey = (v: unknown): v is Key => record(v) && typeof v.recipient === 'string' && typeof v.signing === 'string';
 export const isItem = (v: unknown): v is Item => record(v) && typeof v.id === 'string' && (v.kind === 'file' || v.kind === 'folder') && typeof v.parent === 'string' &&
-  typeof v.state === 'string' && typeof v.latest === 'number' && typeof v.name === 'string' && (v.name_error === undefined || typeof v.name_error === 'boolean');
+  typeof v.state === 'string' && typeof v.latest === 'number' && (v.size === undefined || typeof v.size === 'number') && typeof v.name === 'string' && (v.name_error === undefined || typeof v.name_error === 'boolean');
 const isCheckpoint = (v: unknown): v is Checkpoint => record(v) && record(v.head) && typeof v.head.log === 'string' && typeof v.head.sequence === 'number';
 const invalid = () => new Error('Invalid vault response');
 

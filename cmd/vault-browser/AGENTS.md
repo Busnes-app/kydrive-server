@@ -27,7 +27,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   logs plus the next one's, `treeFeedLog` names one epoch's log, `treeCheckFeed` takes a
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
   restart into the given epoch. `treeList`, `treeChange` and `openBegin` refuse a
-  tree `treeCheckFeed` has not confirmed since its last `treeVerify`.
+  tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
+  the plaintext size of its latest version, worked out from the verified manifest's ciphertext
+  size (`vaultclient.PlainSize`); no server field carries it.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
   json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every
