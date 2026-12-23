@@ -38,6 +38,9 @@ export function wrap(g: Exports): Bridge {
   };
 }
 
+// OTHER_RELEASE: the page names its release's module, and the server now has another release's.
+export const OTHER_RELEASE = 'The server was updated after this page was opened. Reload the page to open encrypted files.';
+
 let loading: Promise<Bridge> | undefined;
 
 // loadBridge fetches the WebAssembly with the integrity the entry script carries, so the
@@ -46,9 +49,10 @@ export function loadBridge(): Promise<Bridge> {
   loading ??= (async () => {
     if (!url || !integrity) throw new Error('This build has no vault WebAssembly');
     const response = await fetch(url, { integrity, credentials: 'omit', redirect: 'error' });
+    if (response.status === 404) throw new Error(OTHER_RELEASE);
     if (!response.ok) throw new Error('Could not load the encryption module');
     const go = new Go();
-    const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), go.importObject);
+    const { instance } = await WebAssembly.instantiateStreaming(response, go.importObject);
     void go.run(instance);
     return wrap(globalThis as unknown as Exports);
   })().catch(e => { loading = undefined; throw e; });

@@ -113,6 +113,13 @@ type FeedContinuer interface {
 	FeedAfter(after int64, lengths []int64) (entries []vault.FeedEntry, whole bool, err error)
 }
 
+// FeedParts is a Transport that gives a feed read from its start in parts, so the device verifies
+// one while the next is on its way. Feed, or a FeedAfter that answers whole, gives the first part
+// and MoreFeed each part after it; an empty one is the end.
+type FeedParts interface {
+	MoreFeed() ([]vault.FeedEntry, error)
+}
+
 // ServedTransport plays the servers of one step: KyDrive and the feed witness answer from the
 // fixture; KyIdentity and the seen-heads witness start from it and take the device's appends.
 type ServedTransport struct {

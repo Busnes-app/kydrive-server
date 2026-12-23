@@ -2,14 +2,20 @@ package api
 
 import (
 	"cmp"
+	"compress/gzip"
+	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/web"
 )
 
 // postVaultOp applies one member-signed tree statement about the item in the path.
@@ -60,7 +66,63 @@ func (s *Server) vaultFeed(w http.ResponseWriter, r *http.Request, user string) 
 	if len(entries) > 0 {
 		next = entries[len(entries)-1].Seq
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership})
+	rest, err := json.Marshal(map[string]any{"tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership})
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Add("Vary", "Accept-Encoding")
+	var out io.Writer = w
+	// Packing 10,000 files' history takes a third of a second of processor time. Past an account's budget
+	// for a minute, counted on each server as it protects that one's processor, pages go out as they are. A page holds no secret that packing could give away: its
+	// entries are signed statements and encrypted names, all of them readable to every member.
+	if len(entries) >= feedPackEntries && web.AcceptsGzip(r) && s.allowLocal("vault-feed-gzip:"+user, feedPacksPerMinute, time.Minute) {
+		h.Set("Content-Encoding", "gzip")
+		z := feedPackers.Get().(*gzip.Writer)
+		z.Reset(w)
+		defer func() {
+			if err := z.Close(); err != nil {
+				log.Printf("vault feed not written: %s", qmark.LogText(err))
+			}
+			z.Reset(io.Discard)
+			feedPackers.Put(z)
+		}()
+		out = z
+	}
+	if err := writeFeed(out, entries, rest); err != nil {
+		log.Printf("vault feed not written: %s", qmark.LogText(err))
+	}
+}
+
+const (
+	feedPackEntries    = 16  // about 80 KB: a smaller page is not worth packing
+	feedPacksPerMinute = 200 // pages of at most 1,000 entries, about 15 ms each
+)
+
+var feedPackers = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+
+// writeFeed writes a feed page an entry at a time, so a page is not in memory a second time as
+// JSON. rest is the page's other fields, a JSON object.
+func writeFeed(w io.Writer, entries []vault.FeedEntry, rest []byte) error {
+	if _, err := io.WriteString(w, `{"entries":[`); err != nil {
+		return err
+	}
+	for i, e := range entries {
+		data, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		if i > 0 {
+			data = append([]byte{','}, data...)
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(append([]byte("],"), rest[1:]...))
+	return err
 }
 
 // vaultFeedReceipts signs receipts for one epoch's feed log after a sequence, at most

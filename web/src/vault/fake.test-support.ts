@@ -188,6 +188,11 @@ export class FakeVault {
       if (JSON.stringify(answer.entries[0]) === JSON.stringify(kept.at(-1))) answer.entries.unshift(...kept.slice(0, -1));
       else answer = JSON.parse(await t.feed('null')) as Answer;
     }
+    // Each part is verified before the next is asked for: here only that its entries follow each other.
+    for (let part = answer.entries, at = 0; part.length; answer.entries.push(...part)) {
+      if (part.some(e => e.seq !== ++at)) return { code: 'forked' };
+      part = (JSON.parse(await t.moreFeed('null')) as Answer).entries;
+    }
     const entries = answer.entries, r = await this.compare(action, input, t, v, seenLog, entries);
     if (action === 'rollbackOpen' && (r.shown || r.code === 'behind')) this.kept = { vault: v, sequence: this.active?.sequence, entries };
     return r;
