@@ -32,7 +32,7 @@ export class FakeVault {
   keyFP = 'f'.repeat(64);
   keys = new Map<string, { recipient: string; signing: string }>();
   records = new Map<string, Rec[]>();
-  checkpoints = new Map<string, { head: { log: string; sequence: number; hash: string }; issued_ms: number; signature: string }>();
+  checkpoints = new Map<string, { head: { log: string; sequence: number; hash: string }; issued_ms: number; restored_ms?: number; signature: string }>();
   feed = new Map<string, FeedEntry[]>();
   versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array }>();
   uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[] }>();
@@ -138,6 +138,7 @@ export class FakeVault {
   recordCode: string | null = null;
   seenHead = 2;
   private seenWitness = 2;
+  seenRestored = 0; // the seen-heads witness's restored_ms
   private recorded = new Map<string, number>();
   // reduceUnfloored: as the device with a record that has no slot for the vault (§4.5), a check
   // of a vault this browser holds no feed floor for answers reduced assurance, after saving the
@@ -177,7 +178,9 @@ export class FakeVault {
     this.call('treeReset', {});
     this.call('treeVerify', { Entries: entries });
     const at = this.cursor - this.epochStart + 1, log = feedLog(v, this.epoch);
+    for (let e = 0; e < this.epoch; e++) await t.checkpoint(JSON.stringify(feedLog(v, e))); // every epoch, in turn
     const cp = (JSON.parse(await t.checkpoint(JSON.stringify(log))) as { checkpoint?: { head: Head } }).checkpoint;
+    if (!this.record) await t.checkpoint(JSON.stringify(feedLog(v, this.epoch + 1)));
     if (this.record) {
       if (cp && cp.head.sequence < at) return { code: 'rolled_back' }; // it takes the feed's own head only
       const next = JSON.stringify(feedLog(v, this.epoch + 1)); // the device asks that no later epoch exists
@@ -274,6 +277,15 @@ export class FakeVault {
         const v = String(input.Vault), id = Date.now().toString(16).padStart(12, '0') + crypto.randomUUID().replaceAll('-', '').slice(0, 20);
         if (Object.keys(localStorage).some(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) throw new Error('An earlier change is still being checked. Try again shortly.');
         return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
+      }
+      // As the adapter (Session.CheckFeed): a genuine, fresh checkpoint of every epoch, the last one
+      // naming the feed's own head, and none of the next epoch.
+      case 'treeCheckFeed': {
+        const cps = input.Checkpoints as { head: Head; issued_ms: number; signature: string }[], v = this.active!.vault, at = this.cursor - this.epochStart + 1;
+        if (cps.length !== this.epoch + 1) throw new Error('Ask the witness about every epoch of the feed');
+        if (cps.some((cp, e) => cp.signature !== 'c2ln' || Date.now() - cp.issued_ms >= 300_000 || cp.head.log !== feedLog(v, e))) throw new Error('The vault witness checkpoint did not verify');
+        if ((input.Pin as Head).sequence !== at || cps[this.epoch].head.sequence !== at || input.NextUnknown !== true) throw new Error('The vault feed is older than one the device or the witness has seen');
+        return input.Pin;
       }
       case 'treeFeedLog': return feedLog(this.active!.vault, Number(input.Epoch));
       case 'treeVerify': {
@@ -393,7 +405,7 @@ export class FakeVault {
     }
     if (path.startsWith('/api/vault-seen-witness/')) {
       if (method === 'POST') this.seenWitness = (text() as { link: { sequence: number } }[]).at(-1)!.link.sequence;
-      return json({ head: { log: 'seen-0', sequence: this.seenWitness, hash: 'h' + this.seenWitness }, issued_ms: Date.now(), signature: 'c2ln' });
+      return json({ head: { log: 'seen-0', sequence: this.seenWitness, hash: 'h' + this.seenWitness }, issued_ms: Date.now(), ...this.seenRestored && { restored_ms: this.seenRestored }, signature: 'c2ln' });
     }
     if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
       const log = decodeURIComponent(m[1]);

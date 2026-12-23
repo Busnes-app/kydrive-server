@@ -1388,6 +1388,7 @@ describe('EncryptedDrive', () => {
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
     fake.reduceUnfloored = true;
     localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+    const reduced = () => ({ code: 'ok', shown: { log: `feed-${vault}`, sequence: fake.checkpoints.get(`feed-${vault}`)!.head.sequence, hash: 'f' }, reduced: true });
     const prompt = () => screen.findByRole('heading', { name: 'Nothing earlier to compare with' });
     const page = async () => {
       cleanup(); resetVaultSession();
@@ -1420,7 +1421,7 @@ describe('EncryptedDrive', () => {
     expect(await screen.findByText('a.txt')).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Nothing earlier to compare with' })).toBeNull();
     // A background refresh whose check reports it takes the files off the screen first.
-    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, reduced: true });
+    fake.outcomes.push(reduced());
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(await prompt()).toBeTruthy();
     expect(screen.queryByText('a.txt')).toBeNull();
@@ -1431,7 +1432,7 @@ describe('EncryptedDrive', () => {
     fake.outcomes.push({ code: 'seen_refused' });
     await page();
     fireEvent.click(await screen.findByRole('button', { name: 'Re-check this device' }));
-    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, reduced: true });
+    fake.outcomes.push(reduced());
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Re-check this device' }));
     expect(await prompt()).toBeTruthy();
     expect(screen.queryByText('a.txt')).toBeNull();

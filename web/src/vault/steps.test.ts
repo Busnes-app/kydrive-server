@@ -166,6 +166,7 @@ function afterRun(what: (run: number) => void) {
   return () => run;
 }
 const ahead = (log: string, sequence: number) => { fake.checkpoints.set(log, { head: { log, sequence, hash: 'h' + sequence }, issued_ms: Date.now(), signature: 'c2ln' }); };
+const restored = (log: string) => { fake.checkpoints.set(log, { ...fake.checkpoints.get(log)!, restored_ms: 5 }); };
 // other is another device's new folder in the feed, its receipt already with the witness.
 function other(vault: string, name: string) {
   const feed = fake.feed.get(vault)!, log = `feed-${vault}`;
@@ -177,12 +178,23 @@ it.each([
   ['the feed', (vault: string) => other(vault, 'theirs'), ['first', 'theirs']],
   ['the members', (vault: string) => { const r = fake.records.get(vault)!; r.push({ ...r[r.length - 1], sequence: r.length + 1 }); ahead(`log-${vault}`, r.length); }, ['first']],
   ['the record', () => { fake.seenHead++; void fake.fetch('/api/vault-seen-witness/seen-0', { method: 'POST', body: JSON.stringify([{ link: { sequence: fake.seenHead } }]) }); }, ['first']],
+  ['the feed\'s last entry', (vault: string) => { const log = `feed-${vault}`; ahead(log, fake.checkpoints.get(log)!.head.sequence); }, ['first']],
+  // A witness restored meanwhile signs the same head with a new stamp, which the device must judge.
+  ['the feed\'s witness was restored: it', (vault: string) => restored(`feed-${vault}`), ['first']],
+  ['the members\' witness was restored: it', (vault: string) => restored(`log-${vault}`), ['first']],
+  ['the record\'s witness was restored: it', () => { fake.seenRestored = 5; }, ['first']],
 ] as const)('runs again when %s moved after the device compared it', async (_, move, names) => {
   const { s, vault } = await ready();
   const runs = afterRun(run => { if (run === 1) move(vault); });
   await s.loadTree();
   expect(runs()).toBe(2);
   expect(s.list('').map(i => i.name).sort()).toEqual(names);
+});
+
+it.each([['the witness did not sign', { signature: 'bWFkZQ==' }], ['of the feed that is five minutes old', { issued_ms: Date.now() - 300_000 }]])('refuses a last answer %s', async (_, change) => {
+  const { s, vault } = await ready();
+  afterRun(() => { const log = `feed-${vault}`; fake.checkpoints.set(log, { ...fake.checkpoints.get(log)!, ...change }); });
+  await expect(s.loadTree()).rejects.toThrow('checkpoint did not verify');
 });
 
 it('refuses a hidden epoch the witness learns of after the device asked', async () => {

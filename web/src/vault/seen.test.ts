@@ -253,10 +253,11 @@ describe('seen-heads record', () => {
   it('says whether the witness still holds the head it gave, and takes no answer for no', async () => {
     serve(() => json(page(0, [2, 3, 4], false, 4)));
     let answer: () => Promise<Response>;
-    const at = (sequence: number) => async () => json({ head: { log: 'seen-0', sequence, hash: 'h' + sequence } }), none = async () => json({ error: 'Not found' }, 404);
+    const at = (sequence: number, restored_ms?: number) => async () => json({ head: { log: 'seen-0', sequence, hash: 'h' + sequence }, restored_ms }), none = async () => json({ error: 'Not found' }, 404);
     const r = new SeenRecord(bridge, ORIGIN, request('tok'), () => answer());
     expect(await r.unmoved()).toBe(true); // the device compared none
     for (const [given, now, want] of [[at(4), at(4), true], [at(4), at(5), false], [at(4), none, false], [none, none, true], [none, at(1), false],
+      [at(4), at(4, 7), false], [at(4, 7), at(4, 7), true], [at(4, 7), at(4, 8), false], // restored meanwhile, or before
       [at(4), async () => json({}, 503), false], [at(4), async () => { throw new TypeError('network'); }, false]] as const) {
       answer = given;
       await r.checkpoint(JSON.stringify('seen-0'));

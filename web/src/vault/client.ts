@@ -104,6 +104,9 @@ const isKey = (v: unknown): v is Key => record(v) && typeof v.recipient === 'str
 export const isItem = (v: unknown): v is Item => record(v) && typeof v.id === 'string' && (v.kind === 'file' || v.kind === 'folder') && typeof v.parent === 'string' &&
   typeof v.state === 'string' && typeof v.latest === 'number' && (v.size === undefined || typeof v.size === 'number') && typeof v.name === 'string' && (v.name_error === undefined || typeof v.name_error === 'boolean');
 const isCheckpoint = (v: unknown): v is Checkpoint => record(v) && record(v.head) && typeof v.head.log === 'string' && typeof v.head.sequence === 'number';
+// sameCheckpoint: the same head (or none in both; a hash covers its sequence), from a witness not
+// restored in between.
+const sameCheckpoint = (a: Checkpoint | null, b: Checkpoint | null) => a?.head.hash === b?.head.hash && (a?.restored_ms ?? 0) === (b?.restored_ms ?? 0);
 const invalid = () => new Error('Invalid vault response');
 
 // Stale is an upload sealed against a head or generation the server no longer holds.
@@ -921,14 +924,20 @@ export class VaultSession {
   // witnesses all stood as the device compared them at one moment: the one this began. That is the
   // moment a check vouches for, whatever the order of the answers before it. What moves later is
   // the next check's to find, and the server refuses a write on an older head.
-  // The device verified the same heads' signatures during the run. A server that answers falsely
-  // here gains nothing it does not have by holding a checkpoint back, which its age bounds.
-  private async unmoved(vault: string, seen: SeenRecord): Promise<boolean> {
-    const given = [...this.checkpoints];
+  // A witness restored meanwhile (restored_ms) counts as moved: the device judges that stamp.
+  // The WebAssembly verifies the members' and the feed's last checkpoints like the first ones. It
+  // has no call for the seen-heads witness's alone, and a 404 is never signed: there a server that
+  // answers falsely gains nothing over giving the device the same answer during the run, a genuine
+  // checkpoint less than five minutes old or that 404.
+  private async unmoved(vault: string, seen: SeenRecord, shown: Head): Promise<boolean> {
+    const given = [...this.checkpoints], before = this.need(vault).checkpoint;
     // Members that moved are found again, and opened, by the next run.
-    const members = this.membership(vault).then(() => true, e => { if (e instanceof Error && e.message === MEMBERS_MOVED) return false; throw e; });
+    const members = this.membership(vault).then(m => sameCheckpoint(before, m.checkpoint), e => { if (e instanceof Error && e.message === MEMBERS_MOVED) return false; throw e; });
     const [heads, ...same] = await together<unknown>([together(given.map(([log]) => this.known(log))), seen.unmoved(), members]) as [(Checkpoint | null)[], boolean, boolean];
-    return same.every(Boolean) && given.every(([, cp], i) => cp?.head.sequence === heads[i]?.head.sequence && cp?.head.hash === heads[i]?.head.hash);
+    if (!same.every(Boolean) || !given.every(([, cp], i) => sameCheckpoint(cp, heads[i]))) return false;
+    // The device asked for every epoch in turn, then for the next one, which has none.
+    this.b.call('treeCheckFeed', { Pin: shown, Checkpoints: heads.slice(0, -1), NextUnknown: heads[heads.length - 1] === null });
+    return true;
   }
 
   // feed reads every page of the vault's feed and gives the witness the receipts it lacks for
@@ -1006,7 +1015,7 @@ export class VaultSession {
       if (refused && early.length) { ordered = true; attempt--; continue; }
       if (r.code === 'behind' && attempt < 2) continue;
       if (SHOWN.has(r.code) && r.shown) {
-        if (!await this.unmoved(vault, seen)) {
+        if (!await this.unmoved(vault, seen, r.shown)) {
           // This run saved its floors, so the next one no longer sees that it opened with none.
           if (r.reduced === true) this.markReduced(vault, r, false);
           if (++moved > 4) throw new Error(BUSY);
