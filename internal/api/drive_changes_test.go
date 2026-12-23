@@ -89,9 +89,14 @@ func TestChangesAuthorize(t *testing.T) {
 	if _, err = d.CreateServiceToken(ctx, "usr_member", other.ID, "Sync", "reader", token); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{feed, snap} {
+	// The desktop client (kydrive-desktop, api.Error.WorkspaceDenied) takes exactly this answer,
+	// and no other, as lost access: with another text it would keep the workspace paused and its
+	// synced copies for good. Released clients depend on it, so it cannot change.
+	const denied = `{"error":"Document access denied"}`
+	gone := "/api/drive/workspaces/no-such-workspace"
+	for _, path := range []string{feed, snap, gone + "/changes", gone + "/snapshot"} {
 		for who, cookie := range map[string]*http.Cookie{"outsider": outsider, "admin without a grant": admin} {
-			if got := send(t, srv, "GET", path, "", cookie, ""); got.Code != 403 {
+			if got := send(t, srv, "GET", path, "", cookie, ""); got.Code != 403 || strings.TrimSpace(got.Body.String()) != denied {
 				t.Fatalf("%s %s: %d %s", who, path, got.Code, got.Body.String())
 			}
 		}

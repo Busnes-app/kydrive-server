@@ -22,7 +22,7 @@ import (
 // grant gives org a grant up to ceiling bytes, valid for an hour, as an answered report leaves it.
 func grant(t *testing.T, db *sql.DB, org string, ceiling int64) {
 	t.Helper()
-	if _, err := db.Exec(`UPDATE drive_orgs SET grant_ceiling=?,grant_expires=unixepoch()+3600,report_inflight=0 WHERE id=?`, ceiling, org); err != nil {
+	if _, err := db.Exec(`UPDATE drive_orgs SET grant_ceiling=?,grant_expires=unixepoch()+900,report_inflight=0 WHERE id=?`, ceiling, org); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -85,8 +85,8 @@ func poolOrgs(t *testing.T) *orgs {
 	return o
 }
 
-// A write that adds bytes needs an unexpired grant with room, checked in its transaction. An
-// unanswered report's snapshot is the limit until its answer.
+// A write that adds bytes needs a grant with room, checked in its transaction. A new report's
+// snapshot is the limit while its answer may still come.
 func TestPoolGrantAdmitsGrowth(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
@@ -130,29 +130,141 @@ func TestPoolGrantAdmitsGrowth(t *testing.T) {
 	}
 }
 
-// A grant expires GrantTTL after its report was frozen, however late the answer: one sent 15
-// minutes ago grants nothing. KyIdentity's ttl is never longer.
-func TestPoolGrantExpiresFromSend(t *testing.T) {
+// answered makes the last answered report of org as old as ago, by database time, and an
+// unanswered one after it, if any, a minute younger (an outage that began then).
+func (o *orgs) answered(t *testing.T, org string, ago time.Duration) {
+	t.Helper()
+	sec := int64(ago / time.Second)
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()-?+?,report_sent=unixepoch()-?+CASE WHEN report_inflight=1 THEN 60 ELSE 0 END WHERE id=?`, sec, drive.GrantTTL, sec, org); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantWaiting(t *testing.T, what string, err error) {
+	t.Helper()
+	if !errors.Is(err, drive.ErrPoolRefreshing) || errors.Is(err, drive.ErrQuota) {
+		t.Fatalf("%s: %v, want ErrPoolRefreshing", what, err)
+	}
+}
+
+// While KyIdentity answers no report, its last ceiling counts for OrgsMaxAge after the report
+// it answered, and not a byte past it; then growth waits (503) and everything else goes on.
+func TestPoolGrantOutlastsAnOutage(t *testing.T) {
+	t.Parallel()
+	for _, sent := range []bool{true, false} { // the next report is out, or was never frozen
+		t.Run(fmt.Sprintf("unanswered=%v", sent), func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			r, _ := o.freeze(t, true, "org-a")
+			long := okAnswer(r, 20)
+			long.TTLSeconds = drive.GrantTTL + 1
+			if _, err := o.d.ApplyReports(o.ctx, []suitedir.StorageResult{long}); err == nil {
+				t.Fatal("a ttl over 900 s was accepted")
+			}
+			o.apply(t, okAnswer(r, 20))
+			if sent {
+				if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
+					t.Fatal(err)
+				}
+				r, _ = o.freeze(t, false, "org-a")
+			}
+			o.answered(t, "org-a", 20*time.Minute)
+			noErr(t, "20 minutes into the outage", o.put("a1", o.teamA.ID, 5))
+			o.answered(t, "org-a", 23*time.Hour)
+			wantQuota(t, "past the ceiling after 23 hours", o.put("a1", o.teamA.ID, 16))
+			noErr(t, "after 23 hours", o.put("a1", o.teamA.ID, 5))
+			o.answered(t, "org-a", drive.OrgsMaxAge-time.Minute)
+			noErr(t, "a minute before the day is over", o.put("a1", o.teamA.ID, 5))
+			for _, ago := range []time.Duration{drive.OrgsMaxAge, 25 * time.Hour, 90 * 24 * time.Hour} {
+				o.answered(t, "org-a", ago)
+				wantWaiting(t, "growth after "+ago.String(), o.put("a1", o.teamA.ID, 1))
+			}
+			moved, err := o.d.MoveFile(o.ctx, "a1", o.fileA.ID, o.fileA.Revision, drive.Location{Workspace: o.teamA.ID, Name: "moved.txt"})
+			noErr(t, "move after the day", err)
+			noErr(t, "trash after the day", o.d.SetTrash(o.ctx, "a1", moved.ID, moved.Revision, true))
+			_, err = o.d.PurgeFile(o.ctx, "a1", moved.ID)
+			noErr(t, "purge after the day", err)
+			// KyIdentity is back. It answers the old report first; that answer is as old as its
+			// report, so the org is due again on the next fast pass.
+			if sent {
+				if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=0 WHERE id='org-a'`); err != nil {
+					t.Fatal(err) // the uploads above made it due themselves
+				}
+				o.apply(t, okAnswer(r, 100))
+				wantWaiting(t, "a grant as old as its report", o.put("a1", o.teamA.ID, 1))
+			}
+			if r, ok := o.freeze(t, !sent, "org-a"); !ok {
+				t.Fatal("not due right after the outage")
+			} else {
+				o.apply(t, okAnswer(r, 100))
+			}
+			noErr(t, "after the outage", o.put("a1", o.teamA.ID, 1))
+		})
+	}
+}
+
+// What KyIdentity answered last is what counts in an outage: a lower ceiling, none left, or
+// no pool at all is never undone by an earlier, higher answer, and stays a refusal.
+func TestPoolLastAnswerHoldsInAnOutage(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		answer func(drive.PoolReport) suitedir.StorageResult
+		room   int
+	}{
+		{"lower", func(r drive.PoolReport) suitedir.StorageResult { return okAnswer(r, 10) }, 10},
+		{"none left", func(r drive.PoolReport) suitedir.StorageResult { return okAnswer(r, 0) }, 0},
+		{"withdrawn", func(r drive.PoolReport) suitedir.StorageResult {
+			return suitedir.StorageResult{OrgID: r.OrgID, Result: "unknown_org"}
+		}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			due := func() drive.PoolReport {
+				t.Helper()
+				if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
+					t.Fatal(err)
+				}
+				r, ok := o.freeze(t, false, "org-a")
+				if !ok {
+					t.Fatal("no report")
+				}
+				return r
+			}
+			first := due()
+			o.apply(t, okAnswer(first, 1000))
+			second := due()
+			o.apply(t, c.answer(second))
+			o.apply(t, okAnswer(first, 1000), okAnswer(second, 1000)) // late and repeated
+			due()                                                     // the outage: never answered
+			o.apply(t, okAnswer(first, 1000), okAnswer(second, 1000))
+			o.answered(t, "org-a", 23*time.Hour)
+			wantQuota(t, "past the last answer", o.put("a1", o.teamA.ID, c.room+1))
+			if c.room > 0 {
+				noErr(t, "to the last answer", o.put("a1", o.teamA.ID, c.room))
+				wantQuota(t, "one more", o.put("a1", o.teamA.ID, 1))
+			}
+		})
+	}
+}
+
+// A stale answer is an answer: that org's grant ends with its own expiry, not a day later.
+func TestPoolStaleGrantHasNoOutage(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
 	r, _ := o.freeze(t, true, "org-a")
-	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_sent=report_sent-? WHERE id='org-a'`, drive.GrantTTL); err != nil {
+	o.apply(t, okAnswer(r, 100))
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	o.apply(t, okAnswer(r, 1<<20))
-	wantQuota(t, "a grant answered 15 minutes after its report", o.put("a1", o.teamA.ID, 1))
-	r, _ = o.freeze(t, true, "org-a")
-	long := okAnswer(r, 1<<20)
-	long.TTLSeconds = drive.GrantTTL + 1
-	if _, err := o.d.ApplyReports(o.ctx, []suitedir.StorageResult{long}); err == nil {
-		t.Fatal("a ttl over 900 s was accepted")
+	r, _ = o.freeze(t, false, "org-a")
+	o.apply(t, suitedir.StorageResult{OrgID: "org-a", Result: "stale", Seq: r.Seq + 5, TTLSeconds: 900})
+	noErr(t, "within the grant", o.put("a1", o.teamA.ID, 1))
+	o.answered(t, "org-a", drive.GrantTTL*time.Second)
+	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrGrantExpired) {
+		t.Fatalf("a stale org's expired grant: %v", err)
 	}
-	o.apply(t, okAnswer(r, 1<<20))
-	noErr(t, "a fresh grant", o.put("a1", o.teamA.ID, 1))
-	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch() WHERE id='org-a'`); err != nil {
-		t.Fatal(err)
-	}
-	wantQuota(t, "an expired grant", o.put("a1", o.teamA.ID, 1))
 }
 
 // Over the pool (grant 0, the downgrade rule), writes that add bytes are refused and nothing
@@ -294,6 +406,28 @@ func TestPoolRacingReplicasKeepTheGrant(t *testing.T) {
 	if landed := race(20, 10); landed != 20 {
 		t.Fatalf("%d of 20 uploads landed with room for all", landed)
 	}
+	// In an outage too, both check the one last ceiling, and a day after it both stop. The
+	// report is frozen by one replica and answered through the other.
+	r, ok := o.freeze(t, true, "org-a")
+	if !ok {
+		t.Fatal("no report")
+	}
+	if _, err := d2.ApplyReports(o.ctx, []suitedir.StorageResult{okAnswer(r, 70)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
+		t.Fatal(err)
+	}
+	o.freeze(t, false, "org-a")
+	o.answered(t, "org-a", 23*time.Hour)
+	if landed := race(8, 61); landed != 1 {
+		t.Fatalf("%d of 8 uploads landed in an outage with room for one", landed)
+	}
+	o.answered(t, "org-a", 25*time.Hour)
+	for i, d := range []*drive.Store{o.d, d2} {
+		_, err := d.Publish(o.ctx, "a1", drive.File{Workspace: o.teamA.ID, Name: fmt.Sprintf("late-%d.bin", i)}, blob(t, o.root, "z"), 0)
+		wantWaiting(t, "25 hours after the last answer", err)
+	}
 }
 
 // Every path that adds file bytes ends in fits: publishTX adds versions, startUpload
@@ -411,11 +545,16 @@ func TestPoolRefreshingError(t *testing.T) {
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()-1 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
-		t.Fatalf("expired grant while inflight: want ErrPoolRefreshing, got %v", err)
-	}
+	wantWaiting(t, "expired grant while the answer may still come", o.put("a1", o.teamA.ID, 1))
 
-	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=unixepoch()+3600 WHERE id='org-a'`); err != nil {
+	// Unanswered for longer than a request takes: an outage, so the last ceiling counts again.
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_sent=report_sent-10 WHERE id='org-a'`); err != nil {
+		t.Fatal(err)
+	}
+	wantQuota(t, "over the ceiling in an outage", o.put("a1", o.teamA.ID, 501))
+	noErr(t, "within the ceiling in an outage", o.put("a1", o.teamA.ID, 400))
+
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=unixepoch()+900 WHERE id='org-a'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := o.put("a1", o.teamA.ID, 1); !errors.Is(err, drive.ErrPoolRefreshing) {
@@ -438,8 +577,7 @@ func TestCompleteUploadWaitsForGrantWithoutRewritingBlob(t *testing.T) {
 	noErr(t, "start", err)
 	_, err = o.d.AppendUpload(o.ctx, staging, "a1", u.ID, 0, 4, strings.NewReader("data"))
 	noErr(t, "append", err)
-	_, err = o.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()-1 WHERE id='org-a'`)
-	noErr(t, "expire grant", err)
+	o.answered(t, "org-a", drive.OrgsMaxAge)
 	rep, ok := o.freeze(t, true, "org-a")
 	if !ok {
 		t.Fatal("no report")
@@ -576,4 +714,153 @@ func TestPoolReconcilesUploadReservations(t *testing.T) {
 	if renew, ok := o.freeze(t, true, "org-a"); !ok || renew.UsedBytes != removed.UsedBytes {
 		t.Fatalf("unchanged org near grant expiry was not renewed: %+v", renew)
 	}
+}
+
+// When an outage ends, KyIdentity first answers the report frozen as it began. Its ceiling
+// counts from what was stored then, so it can be below what is stored now. That is not a
+// refusal of today's bytes: growth waits until the next report, due at once, is answered.
+func TestPoolAnswerFromBeforeTheOutageIsNoRefusal(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	r, _ := o.freeze(t, true, "org-a")
+	o.apply(t, okAnswer(r, 100))
+	if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := o.freeze(t, false, "org-a")
+	o.answered(t, "org-a", 23*time.Hour)
+	noErr(t, "stored in the outage", o.put("a1", o.teamA.ID, 60))
+	wantQuota(t, "past the last ceiling in the outage", o.put("a1", o.teamA.ID, 41))
+	o.apply(t, okAnswer(old, 30))
+	wantWaiting(t, "after the old report's answer", o.put("a1", o.teamA.ID, 1))
+	next, ok := o.freeze(t, false, "org-a")
+	if !ok || next.UsedBytes < old.UsedBytes+60 {
+		t.Fatalf("next report %+v, %v", next, ok)
+	}
+	wantWaiting(t, "while the next report is out", o.put("a1", o.teamA.ID, 1))
+	o.apply(t, okAnswer(next, 5))
+	noErr(t, "within the new ceiling", o.put("a1", o.teamA.ID, 5))
+	wantQuota(t, "past the new ceiling", o.put("a1", o.teamA.ID, 1))
+}
+
+// The wait after an outage ends: with the next report's answer when that leaves no room, and,
+// when KyIdentity is away again, once that report is out for longer than its request can take.
+func TestPoolWaitAfterAnOutageEnds(t *testing.T) {
+	t.Parallel()
+	for _, answered := range []bool{true, false} {
+		t.Run(fmt.Sprintf("answered=%v", answered), func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			r, _ := o.freeze(t, true, "org-a")
+			o.apply(t, okAnswer(r, 60))
+			if _, err := o.db.Exec(`UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`); err != nil {
+				t.Fatal(err)
+			}
+			old, _ := o.freeze(t, false, "org-a")
+			o.answered(t, "org-a", 23*time.Hour)
+			noErr(t, "to the last ceiling in the outage", o.put("a1", o.teamA.ID, 60))
+			wantQuota(t, "a full ceiling in the outage", o.put("a1", o.teamA.ID, 1))
+			o.apply(t, okAnswer(old, 0))
+			wantWaiting(t, "after the old report's answer", o.put("a1", o.teamA.ID, 1))
+			next, ok := o.freeze(t, false, "org-a")
+			if !ok {
+				t.Fatal("not due right after the outage")
+			}
+			if answered {
+				o.apply(t, okAnswer(next, 0))
+			} else if _, err := o.db.Exec(`UPDATE drive_orgs SET report_sent=report_sent-11 WHERE id='org-a'`); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				wantQuota(t, "once the wait is over", o.put("a1", o.teamA.ID, 1))
+			}
+		})
+	}
+}
+
+// The database clock set back leaves a grant that expires further ahead than any answer makes
+// it. Growth waits (503), it is not refused, and the next pass reports the org though nothing
+// else is due. A report frozen before the step is answered with the same impossible time, so
+// another follows it at once.
+func TestPoolGrantFromAClockSetBackWaits(t *testing.T) {
+	t.Parallel()
+	for _, inflight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inflight=%v", inflight), func(t *testing.T) {
+			t.Parallel()
+			o := poolOrgs(t)
+			r, _ := o.freeze(t, true, "org-a")
+			o.apply(t, okAnswer(r, 100))
+			o.exec(t, `UPDATE drive_orgs SET grant_expires=grant_expires+240 WHERE id='org-a'`)
+			noErr(t, "a step of 4 minutes", o.put("a1", o.teamA.ID, 1))
+			r, _ = o.freeze(t, true, "org-a") // nothing stored since the last report, below
+			o.apply(t, okAnswer(r, 100))
+			if inflight {
+				o.exec(t, `UPDATE drive_orgs SET report_due=1 WHERE id='org-a'`)
+				r, _ = o.freeze(t, false, "org-a")
+			}
+			const step = 30 * 24 * 3600
+			o.exec(t, `UPDATE drive_orgs SET grant_expires=grant_expires+?,report_sent=report_sent+? WHERE id='org-a'`, step, step)
+			wantWaiting(t, "within the ceiling", o.put("a1", o.teamA.ID, 1))
+			wantWaiting(t, "past the ceiling", o.put("a1", o.teamA.ID, 500))
+			if inflight {
+				o.apply(t, okAnswer(r, 100))
+				wantWaiting(t, "after the answer to the old report", o.put("a1", o.teamA.ID, 1))
+			}
+			next, ok := o.freeze(t, !inflight, "org-a")
+			if !ok || next.Seq == r.Seq {
+				t.Fatalf("not reported again: %+v %v", next, ok)
+			}
+			o.apply(t, okAnswer(next, 100))
+			noErr(t, "after the next answer", o.put("a1", o.teamA.ID, 100))
+			wantQuota(t, "past the new ceiling", o.put("a1", o.teamA.ID, 1))
+		})
+	}
+}
+
+// A full ceiling in an outage is a refusal, but not at once: while a report is due, and for the
+// first 10 seconds after it is sent, its answer may still raise the ceiling, so growth waits.
+// After that it is refused for the rest of the outage, however often the report is sent again.
+func TestPoolFullCeilingInAnOutage(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	r, _ := o.freeze(t, true, "org-a")
+	o.apply(t, okAnswer(r, 60))
+	noErr(t, "to the ceiling", o.put("a1", o.teamA.ID, 60)) // past half the grant: due
+	o.answered(t, "org-a", 20*time.Minute)
+	wantWaiting(t, "due and not sent", o.put("a1", o.teamA.ID, 1))
+	sent, ok := o.freeze(t, false, "org-a")
+	if !ok {
+		t.Fatal("not reported")
+	}
+	wantWaiting(t, "just sent", o.put("a1", o.teamA.ID, 1))
+	o.exec(t, `UPDATE drive_orgs SET report_sent=report_sent-11 WHERE id='org-a'`)
+	for range 3 {
+		wantQuota(t, "unanswered", o.put("a1", o.teamA.ID, 1))
+		if again, _ := o.freeze(t, true, "org-a"); again.Seq != sent.Seq {
+			t.Fatalf("a new report %+v while %+v is unanswered", again, sent)
+		}
+	}
+	o.answered(t, "org-a", 23*time.Hour)
+	wantQuota(t, "23 hours in", o.put("a1", o.teamA.ID, 1))
+}
+
+// A grant shorter than KyIdentity's usual 900 s ends the day of an outage as much sooner.
+func TestPoolShortGrantInAnOutage(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	r, _ := o.freeze(t, true, "org-a")
+	short := okAnswer(r, 100)
+	short.TTLSeconds = 300
+	o.apply(t, short)
+	past := time.Duration(0)
+	at := func(ago time.Duration) { // since the report it answers
+		t.Helper()
+		o.exec(t, `UPDATE drive_orgs SET grant_expires=grant_expires-?1,report_sent=report_sent-?1 WHERE id='org-a'`, int64((ago-past)/time.Second))
+		past = ago
+	}
+	end := drive.OrgsMaxAge - (drive.GrantTTL-300)*time.Second // 10 minutes sooner
+	at(end - time.Minute)
+	noErr(t, "a minute before its end", o.put("a1", o.teamA.ID, 1))
+	at(end + time.Minute)
+	wantWaiting(t, "a minute after its end", o.put("a1", o.teamA.ID, 1))
 }

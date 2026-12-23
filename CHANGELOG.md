@@ -9,6 +9,24 @@ Interface and behaviour changes, newest first.
 - **A finished backup or restore drill always frees its lock at once.** A program the server
   started in the same moment could hold the lock a little longer, and a prune or repository
   check due then was skipped until after the next backup.
+- **A KyIdentity outage is bridged for 24 hours, was one.** On a multi-tenant install,
+  signed-in people, linked devices and service tokens keep working for 24 hours after
+  KyIdentity's organizations were last read, then get 503 until a read succeeds; nobody is
+  signed out and no linked computer removes files. Uploads go on too, up to the last storage
+  ceiling KyIdentity gave, for 24 hours after it last answered a storage report; they stopped
+  within about a minute. A lower or withdrawn ceiling already received holds, and after the 24
+  hours an upload gets 503, no longer 413, and keeps what it sent. An organization at its
+  ceiling gets 413, after at most a short 503 around a new report. A storage report batch that
+  fails no longer holds up the organizations after it. A shared pool can be
+  exceeded a little meanwhile, and a suspension made during the outage can be up to 24 hours
+  late. A disabled account or suspended organization KyDrive has
+  already read is refused at once. Deleting for good does not get the 24 hours: trash, version
+  and vault retention and the purge of deleted workspaces, organizations and members need the
+  organizations read within the last hour, so content of an organization suspended during an
+  outage is kept. Right after an outage an upload that does not fit the first, old answer gets
+  503 until the next one, not 413. A recorded time too far ahead, after the database clock was
+  set back, counts as stale. No setting changes; do not deploy or roll back during an outage
+  (docs/SUITE.md).
 - **A wrong KyIdentity client secret no longer ends vault sign-ins.** When KyIdentity refuses
   KyDrive's own client at a token refresh (401 `invalid_client`), the sign-in keeps its tokens,
   the vault workspace check answers 503 with `Retry-After`, and the log names the problem once

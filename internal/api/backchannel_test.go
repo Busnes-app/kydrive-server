@@ -100,22 +100,7 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 				f.storage(w, r)
 				return
 			}
-			var req struct {
-				Reports []struct {
-					OrgID string `json:"org_id"`
-					Used  int64  `json:"used_bytes"`
-					Seq   int64  `json:"seq"`
-					Want  int64  `json:"want_bytes"`
-				} `json:"reports"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			var out []map[string]any
-			for _, x := range req.Reports {
-				f.stored++
-				out = append(out, map[string]any{"org_id": x.OrgID, "result": "ok", "seq": x.Seq, "ceiling_bytes": x.Used + x.Want,
-					"ttl_seconds": 900, "pool_bytes": 1 << 40, "org_used_bytes": x.Used, "over_since": nil})
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": out})
+			f.answerStorage(w, r)
 		case "/api/suite/orgs":
 			f.polls++
 			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
@@ -415,4 +400,24 @@ func after(body, list string, since int64) string {
 	}
 	out, _ := json.Marshal(page)
 	return string(out)
+}
+
+// answerStorage grants every report in the request what it asks for.
+func (f *fakeKySignOn) answerStorage(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reports []struct {
+			OrgID string `json:"org_id"`
+			Used  int64  `json:"used_bytes"`
+			Seq   int64  `json:"seq"`
+			Want  int64  `json:"want_bytes"`
+		} `json:"reports"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	var out []map[string]any
+	for _, x := range req.Reports {
+		f.stored++
+		out = append(out, map[string]any{"org_id": x.OrgID, "result": "ok", "seq": x.Seq, "ceiling_bytes": x.Used + x.Want,
+			"ttl_seconds": 900, "pool_bytes": 1 << 40, "org_used_bytes": x.Used, "over_since": nil})
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"results": out})
 }

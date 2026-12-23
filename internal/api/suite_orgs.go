@@ -18,7 +18,8 @@ import (
 const suiteOrgsPoll = 60 * time.Second
 
 // orgsAlertAfter is how long org polls may fail before each failure is logged as an alert
-// (question 4). drive.OrgsMaxAge later stops serving the orgs.
+// (question 4). A day (drive.OrgsMaxAge) after the last good poll the orgs are held: every
+// request for them is 503, and nobody is signed out.
 const orgsAlertAfter = 10 * time.Minute
 
 // suiteClient is KyIdentity's suite directory, or false without KySignOn.
@@ -71,8 +72,9 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 var errNoSuite = errors.New("KySignOn is not configured")
 
 // purgeLifecycle purges the orgs recorded deleted and carries out recorded erasures, then
-// removes the blobs they left. It runs after every org poll, failed ones included, since both
-// act on what the registry already holds. PurgeOrgs retries a purged org's object cleanup.
+// removes the blobs they left. It runs after every org poll, failed ones included: PurgeOrgs
+// retries a purged org's object cleanup. Neither deletes anything more once the last successful
+// poll is older than drive.OrgsPurgeAge.
 func (s *Server) purgeLifecycle(ctx context.Context) {
 	d := s.store.Drive()
 	for _, p := range []struct {
