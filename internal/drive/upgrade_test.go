@@ -274,6 +274,8 @@ func TestUpgradeBlobsThrottles(t *testing.T) {
 	if stopped := time.Since(<-cancelled); !errors.Is(err, context.Canceled) || n > 1 || stopped > 5*time.Second {
 		t.Fatalf("throttled run: %d %v, %v after the cancel", n, err, stopped)
 	}
+	// The queue says how many were rewritten. n can be 0: on PostgreSQL others see the first
+	// rewrite just before its commit returns, and a cancel in between leaves it uncounted.
 	if left := count(t, d, `SELECT COUNT(*) FROM drive_blob_kyb1`); left != len(blobs)-1 {
 		t.Fatalf("%d queued after one blob", left)
 	}
