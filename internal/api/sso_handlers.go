@@ -471,7 +471,7 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 // handleKySignOnBackchannelLogout is the OpenID Connect Back-Channel Logout receiver: KySignOn
 // POSTs a signed logout_token when a login ends, and every local session of it ends here. When
 // the account signs out everywhere, one more token disconnects its linked devices. A token whose
-// reason is the org's (sso.ReasonOrgNotActive) ends nothing (keepForOrg).
+// reason is the account's own org's (sso.ReasonOrgNotActive) ends nothing (keepForOrg).
 // Not rate-limited: a KyIdentity restore sends a burst, and a 429 spends its few retries.
 func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -481,8 +481,7 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		s.writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if claims.Reason == sso.ReasonOrgNotActive {
-		s.keepForOrg(w, r, claims)
+	if claims.Reason == sso.ReasonOrgNotActive && s.keepForOrg(w, r, claims) {
 		return
 	}
 	// A token acts once, spent with the revocation it carries: a replay answers like the first
@@ -547,16 +546,25 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 // after ten seconds.
 const orgReadLimit = 8 * time.Second
 
-// keepForOrg acknowledges a logout whose only cause is that the org, or the app, was stopped.
-// Nothing ends: every request of the org's is refused with 403 org_not_active while the mirror
-// says so, and works again when it does not. So the mirror must say it before the token is
-// acknowledged: KyIdentity sends it again after a 503. One org's app being off, or a person's
-// own update (sso.HandleSyncWebhook), can leave the org active; the login stays either way. The
-// token is not spent: when the person's own access ends, the same logout comes without a reason.
-func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims) {
+// keepForOrg answers a logout whose only cause is that the org, or the app, was stopped. It
+// reports false, with nothing answered, unless the token names the org its account is in: any
+// other is a logout like one without a reason. Nothing ends: every request of the org's is
+// refused with 403 org_not_active while the mirror says so, and works again when it does not. So
+// the mirror must say it before the token is acknowledged: KyIdentity sends it again after a 503.
+// One org's app being off, or a person's own update (sso.HandleSyncWebhook), can leave the org
+// active; the login stays either way. The token is not spent: when the person's own access ends,
+// the same logout comes without a reason.
+func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.LogoutClaims) bool {
 	if s.multi() {
 		ctx, cancel := context.WithTimeout(r.Context(), orgReadLimit)
 		defer cancel()
+		own, err := s.ownOrg(ctx, claims)
+		if err != nil {
+			return s.logoutWaits(w, err)
+		}
+		if !own {
+			return false
+		}
 		known, err := s.store.Drive().OrgStanding(ctx, claims.OrgID)
 		if err == nil || !known && errors.Is(err, drive.ErrDenied) {
 			if err = s.pollOrgs(ctx); err == nil {
@@ -564,12 +572,35 @@ func (s *Server) keepForOrg(w http.ResponseWriter, r *http.Request, claims *sso.
 			}
 		}
 		if err != nil && !errors.Is(err, drive.ErrOrgNotActive) && !errors.Is(err, drive.ErrDenied) {
-			log.Printf("sso: back-channel logout for a stopped org waits for its status: %s", qmark.LogText(err))
-			w.Header().Set("Retry-After", "30")
-			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
-			return
+			return s.logoutWaits(w, err)
 		}
 	}
 	s.audit(r.Context(), &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", Details: "reason=" + orgNotActive + " kept"})
 	w.WriteHeader(http.StatusOK)
+	return true
+}
+
+// logoutWaits refuses a stopped org's logout that cannot be judged now: KyIdentity sends it again.
+func (s *Server) logoutWaits(w http.ResponseWriter, err error) bool {
+	log.Printf("sso: back-channel logout for a stopped org waits for its status: %s", qmark.LogText(err))
+	w.Header().Set("Retry-After", "30")
+	s.writeError(w, http.StatusServiceUnavailable, "unavailable")
+	return true
+}
+
+// ownOrg reports whether a verified logout names an account here and the org that account is in.
+// KyIdentity always names the account (sub).
+func (s *Server) ownOrg(ctx context.Context, claims *sso.LogoutClaims) (bool, error) {
+	if claims.Subject == "" {
+		return false, nil
+	}
+	user, err := store.DirectorySubject(ctx, s.store.Users(), claims.Subject)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	org, err := s.store.Drive().UserOrg(ctx, user.ID)
+	return org == claims.OrgID, err
 }

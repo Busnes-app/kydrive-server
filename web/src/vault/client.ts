@@ -1,4 +1,4 @@
-import { HttpError, record, response } from '../pages/drive/client';
+import { HttpError, ORG_PAUSE, orgStopped, record, response } from '../pages/drive/client';
 import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
@@ -277,8 +277,25 @@ export class VaultSession {
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
-  // request signs method, path and body with the device key and sends them without cookies.
-  async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<Response> {
+  // uploading hears, for each upload under way, when a stopped org pauses it and when it goes on.
+  private readonly uploading = new Set<(paused: boolean) => void>();
+
+  // request signs method, path and body with the device key and sends them without cookies. While
+  // an upload is under way it waits out a stopped org (ORG_PAUSE) and sends the request again: the
+  // refusal changed nothing. extra may be made anew for each time it is sent.
+  async request(method: string, path: string, body?: unknown, extra: Record<string, string> | (() => Promise<Record<string, string>>) = {}): Promise<Response> {
+    let paused = false;
+    try {
+      for (;;) {
+        const r = await this.requestOnce(method, path, body, typeof extra === 'function' ? await extra() : extra);
+        if (!this.uploading.size || !await orgStopped(r)) return r;
+        paused = true;
+        this.uploading.forEach(hear => hear(true));
+        await pause(ORG_PAUSE);
+      }
+    } finally { if (paused) this.uploading.forEach(hear => hear(false)); }
+  }
+  private async requestOnce(method: string, path: string, body: unknown, extra: Record<string, string>): Promise<Response> {
     if (this.isWiped()) throw new DeviceWiped();
     const binary = ArrayBuffer.isView(body);
     const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
@@ -1157,7 +1174,10 @@ export class VaultSession {
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
   // resumable session and places it (a new file) or adds it as the next version (replace).
   // A 409 when the upload starts reopens the vault and seals again, under the current generation.
-  async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
+  // A stopped org pauses it (paused hears); it goes on where it was.
+  async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean) => void = () => {}): Promise<void> {
+    const hear = (on: boolean) => paused(on); // its own entry, also for a listener used twice
+    this.uploading.add(hear);
     return this.saved(async () => {
       for (let attempt = 0; ; attempt++) {
         try { return await this.uploadOnce(target, parent, file, name, progress, replace); } catch (e) {
@@ -1165,7 +1185,7 @@ export class VaultSession {
           await this.reopen(target);
         }
       }
-    });
+    }).finally(() => { this.uploading.delete(hear); });
   }
 
   private async uploadOnce(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item): Promise<void> {
@@ -1196,7 +1216,7 @@ export class VaultSession {
   // the last goes before the lock is taken, so another tab waits at most for one chunk; the last
   // goes while the completion's first check runs, which then serves as that write's check.
   private async send(vault: string, id: string, manifest: Manifest, sealed: Blob, progress: (done: number) => void, then?: () => Promise<void>) {
-    const begun = await this.request('POST', `/api/vaults/${vault}/files/${id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+    const begun = await this.request('POST', `/api/vaults/${vault}/files/${id}/uploads`, undefined, async () => ({ 'KyDrive-Vault-Revision': jsonHeader(manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) }));
     if (begun.status === 409) throw new Stale();
     const start = await response(begun);
     if (!record(start)) throw invalid();
@@ -1229,7 +1249,7 @@ export class VaultSession {
       if (sent.status === 'rejected') throw sent.reason;
       // The completion is the version's feed write: it carries the version's intent.
       const done = await this.write(vault, async () => ({ Revision: manifest }),
-        async header => this.request('POST', `${url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()), 'KyDrive-Vault-Intent': header }));
+        async header => this.request('POST', `${url}/complete`, undefined, async () => ({ 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()), 'KyDrive-Vault-Intent': header })));
       await response(done);
       await then?.();
     });

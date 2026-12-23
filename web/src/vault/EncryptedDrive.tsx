@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Link2, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { Tabs } from '@base-ui/react/tabs';
-import { HttpError, change } from '../pages/drive/client';
+import { HttpError, PAUSED, change } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { FileIcon, FolderIcon } from '../pages/drive/FileIcon';
 import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/upload';
@@ -29,7 +29,7 @@ import type { Entitled, Item, VaultConfig, VaultSession } from './client';
 export { NOTICE } from '../components/LegalFooter';
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
-type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; run: () => Promise<void> };
+type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; paused?: boolean; run: () => Promise<void> };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Tree = { dirs: string[][]; files: Entry[] };
 
@@ -391,7 +391,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
           try {
             if (left()) throw new VaultChanged();
-            await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace));
+            await serial(() => s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, paused => setUploads(us => us.map(u => u.key === key ? { ...u, paused } : u))));
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) {
             // A wipe stops the whole batch: fail drops the queue and the vault.
@@ -535,6 +535,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <span title={u.name}>{u.name}</span>
         <progress max={1} value={u.fraction} aria-label={`Upload progress for ${u.name}`} />
         <span>{u.done ? 'Done' : u.error ? '' : u.fraction >= 1 ? 'Saving…' : `${Math.round(u.fraction * 100)}%`}</span>
+        {u.paused && <span role="status">{PAUSED}</span>}
         {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => session && show(session), fail)}>Retry</button></div>}
       </li>)}</ul></section>}
     {items.length > 0 ? <div className="drive-table"><table>

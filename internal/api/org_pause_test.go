@@ -3,9 +3,11 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,6 +16,10 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
 )
 
 // credentials is one person's session, linked phone and service token, and the requests that
@@ -347,6 +353,192 @@ func TestLogoutOfAStoppedOrg(t *testing.T) { // not parallel: newFakeKySignOn
 	// The person signs out, or their own access ends: the same token ID even, without a reason.
 	if w := postLogout(m.srv, f.sign(t, "logout+jwt", map[string]any{"sub": "ann", "sid": "sid-1", "jti": "j1", "org_id": "org-a", "events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}}})); w.Code != http.StatusOK || signedIn(t, m.srv, cookie) {
 		t.Fatalf("logout without a reason: %d, still signed in", w.Code)
+	}
+}
+
+// Only the account's own org can pause it. A logout that names another org, or an account KyDrive
+// does not know, is judged as one without a reason, and so is an account update.
+func TestPauseIsForTheAccountsOwnOrg(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-b'`)
+	kept := func() int {
+		return m.count(t, `SELECT COUNT(*) FROM audit_records WHERE action='auth.sso_backchannel_logout' AND details LIKE '%kept%'`)
+	}
+	login := func(sid string) *http.Cookie {
+		f.org = "org-a"
+		return sessionCookie(ssoLogin(t, m.srv, f, "ann", sid))
+	}
+	post := func(org, sub, sid, jti string) {
+		t.Helper()
+		f.org = org
+		if w := postLogout(m.srv, f.reasonToken(t, sub, sid, jti, "org_not_active")); w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", jti, w.Code, w.Body)
+		}
+	}
+	spent := func(jti string) bool {
+		return m.count(t, `SELECT COUNT(*) FROM sso_logout_tokens WHERE jti=?`, jti) == 1
+	}
+
+	cookie := login("sid-1")
+	post("org-a", "ann", "sid-1", "own")
+	if kept() != 1 || spent("own") || !signedIn(t, m.srv, cookie) {
+		t.Fatalf("its own org: %d kept, spent %v, signed in %v", kept(), spent("own"), signedIn(t, m.srv, cookie))
+	}
+	post("org-b", "ann", "sid-1", "of-login")
+	if kept() != 1 || !spent("of-login") || !signedIn(t, m.srv, cookie) { // the mismatch rule: another org's login is left alone
+		t.Fatalf("another org, one login: %d kept, spent %v, signed in %v", kept(), spent("of-login"), signedIn(t, m.srv, cookie))
+	}
+	if w := hook(t, m.srv, "user.updated", reasonBody("ann", false, 50, "org-b", `"org_not_active"`)); w.Code != http.StatusBadRequest || !signedIn(t, m.srv, cookie) {
+		t.Fatalf("an account update that names another org: %d %s", w.Code, w.Body)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM users WHERE sso_subject='ann' AND status='active'`); n != 1 {
+		t.Fatal("another org's update changed the account")
+	}
+	post("org-b", "ann", "devices."+strconv.FormatInt(time.Now().Unix(), 10)+".a", "of-devices")
+	post("org-a", "nobody", "sid-2", "of-nobody")
+	if kept() != 1 || !spent("of-devices") || !spent("of-nobody") {
+		t.Fatalf("devices or an unknown account: %d kept", kept())
+	}
+	post("org-b", "ann", "", "of-account")
+	if kept() != 1 || !spent("of-account") || signedIn(t, m.srv, cookie) { // the mismatch rule: it still ends the account's logins
+		t.Fatalf("another org, the account: %d kept, spent %v", kept(), spent("of-account"))
+	}
+}
+
+// A stop during an upload fails nothing: each step is refused with 403 org_not_active, the parts
+// stay, and the upload goes on where it was.
+func TestUploadGoesOnAfterAPause(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses (hosted_plaintext.go)
+	cookie := m.session["a1"]
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		return send(t, m.srv, method, path, body, cookie, "")
+	}
+	var u struct {
+		ID       string `json:"id"`
+		Received int64  `json:"received"`
+	}
+	if w := do("POST", "/api/drive/workspaces/"+m.ids["org-a"]["workspace"]+"/upload-sessions", `{"name":"big.bin","size":10}`); json.Unmarshal(w.Body.Bytes(), &u) != nil || u.ID == "" {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	path := "/api/drive/upload-sessions/" + u.ID
+	stopped := func(when string, received int) {
+		t.Helper()
+		m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
+		orgNotActive(t, when+", status", do("GET", path, ""))
+		orgNotActive(t, when+", chunk", putChunk(t, m.srv, cookie, u.ID, "bytes 5-9/10", "world"))
+		orgNotActive(t, when+", complete", do("POST", path+"/complete", ""))
+		orgNotActive(t, when+", cancel", do("DELETE", path, ""))
+		if n := m.count(t, `SELECT COALESCE(SUM(size),0) FROM drive_upload_segments WHERE session=?`, u.ID); n != received {
+			t.Fatalf("%s: %d bytes are staged, want %d", when, n, received)
+		}
+		m.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
+	}
+	if w := putChunk(t, m.srv, cookie, u.ID, "bytes 0-4/10", "hello"); w.Code != http.StatusNoContent {
+		t.Fatalf("chunk: %d %s", w.Code, w.Body)
+	}
+	stopped("half sent", 5)
+	if w := do("GET", path, ""); json.Unmarshal(w.Body.Bytes(), &u) != nil || u.Received != 5 {
+		t.Fatalf("after the return: %d %s", w.Code, w.Body)
+	}
+	if w := putChunk(t, m.srv, cookie, u.ID, "bytes 5-9/10", "world"); w.Code != http.StatusNoContent {
+		t.Fatalf("the rest: %d %s", w.Code, w.Body)
+	}
+	stopped("all sent", 10)
+	var f struct{ ID string }
+	if w := do("POST", path+"/complete", ""); w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &f) != nil {
+		t.Fatalf("complete: %d %s", w.Code, w.Body)
+	}
+	if w := do("GET", "/api/drive/files/"+f.ID+"/download", ""); w.Body.String() != "helloworld" {
+		t.Fatalf("saved: %d %q", w.Code, w.Body)
+	}
+}
+
+// pausingStage stops the person's access when a completion first reads the staged parts.
+type pausingStage struct {
+	objects.Tree
+	pause func()
+}
+
+type pausingParts struct {
+	objects.Store
+	pause func()
+}
+
+func (s pausingStage) Sub(id string) objects.Store { return pausingParts{s.Tree.Sub(id), s.pause} }
+
+func (s pausingParts) Open(ctx context.Context, name string) (objects.Object, error) {
+	s.pause()
+	return s.Store.Open(ctx, name)
+}
+
+// The same for an encrypted upload, also with the stop in the middle of its completion: the
+// commit is refused, the claim given back, and the completion after the return saves the file.
+func TestVaultUploadGoesOnAfterAPause(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	db := testdb.Open(t, v.cfg.Database)
+	status := func(to string) {
+		if _, err := db.Exec(`UPDATE users SET status=? WHERE id='usr_upmgr'`, to); err != nil {
+			t.Error(err)
+		}
+	}
+	body := v.seal([]byte("half of it, then the rest"))
+	size, half := int64(len(body)), int64(len(body)/2)
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size), 201)
+	path := "/api/vault-uploads/" + u.ID
+	v.chunk(v.mgrA, u.ID, 0, body[:half], size, 204)
+	status(drive.UserPaused)
+	orgNotActive(t, "status", v.call(v.mgrA, "GET", path, nil, 403))
+	orgNotActive(t, "chunk", v.chunk(v.mgrA, u.ID, half, body[half:], size, 403))
+	orgNotActive(t, "complete", v.call(v.mgrA, "POST", path+"/complete", nil, 403, "KyDrive-Vault-Checkpoint", header(v.cp)))
+	orgNotActive(t, "cancel", v.call(v.mgrA, "DELETE", path, nil, 403))
+	status("active")
+	var got drive.VaultUpload
+	if json.Unmarshal(v.call(v.mgrA, "GET", path, nil, 200).Body.Bytes(), &got) != nil || got.Received != half {
+		t.Fatalf("after the return: %d received, want %d", got.Received, half)
+	}
+	v.chunk(v.mgrA, u.ID, half, body[half:], size, 204)
+
+	var device string
+	if err := db.QueryRow(`SELECT device FROM drive_vault_uploads WHERE id=?`, u.ID).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	stage := pausingStage{objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging")), func() { status(drive.UserPaused) }}
+	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
+	if err := v.st.Drive().CompleteVaultUpload(t.Context(), stage, blobs, "usr_upmgr", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); !errors.Is(err, drive.ErrOrgNotActive) {
+		t.Fatalf("stopped during the completion: %v", err)
+	}
+	status("active")
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
+		t.Fatal("saved for a stopped org")
+	}
+	v.complete(v.mgrA, u.ID, 204)
+
+	// A plain upload stopped in the middle of its completion.
+	cookie := loginAsExisting(t, v.srv, v.st, "upmgr")
+	w := send(t, v.srv, "GET", "/api/drive/workspaces", "", cookie, "")
+	var ws []struct{ ID string }
+	if json.Unmarshal(w.Body.Bytes(), &ws) != nil || len(ws) == 0 {
+		t.Fatalf("workspaces: %d %s", w.Code, w.Body)
+	}
+	if w = send(t, v.srv, "POST", "/api/drive/workspaces/"+ws[0].ID+"/upload-sessions", `{"name":"plain.txt","size":5}`, cookie, ""); w.Code != http.StatusCreated {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	var p struct{ ID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	if w = putChunk(t, v.srv, cookie, p.ID, "bytes 0-4/5", "hello"); w.Code != http.StatusNoContent {
+		t.Fatalf("chunk: %d %s", w.Code, w.Body)
+	}
+	if _, err := v.st.Drive().CompleteUpload(t.Context(), stage, blobs, "usr_upmgr", p.ID); !errors.Is(err, drive.ErrOrgNotActive) {
+		t.Fatalf("plain, stopped during the completion: %v", err)
+	}
+	status("active")
+	if w = send(t, v.srv, "POST", "/api/drive/upload-sessions/"+p.ID+"/complete", "", cookie, ""); w.Code != http.StatusCreated {
+		t.Fatalf("plain, after the return: %d %s", w.Code, w.Body)
 	}
 }
 

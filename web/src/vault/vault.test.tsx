@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
 import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
+import { PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -179,6 +180,33 @@ describe('vault client', () => {
     vi.useRealTimers();
     const ranges = fake.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/')).map(r => r.headers['content-range']);
     expect(ranges).toEqual([`bytes 0-${CHUNK - 1}/${CHUNK + 5}`, `bytes ${CHUNK}-${CHUNK + 4}/${CHUNK + 5}`]);
+  });
+
+  // Every request an upload makes can meet a stop: it is sent again, signed anew, until it is answered.
+  it('waits out a stopped org at each step of an upload and seals only once', async () => {
+    const { s, vault } = await readyVault();
+    const stoppedAt: string[] = [], heard: boolean[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const step = `${init?.method ?? 'GET'} ${String(input).replace(/\/[0-9a-f-]{36}/g, '/:id')}`;
+      if (!stoppedAt.includes(step)) { stoppedAt.push(step); return Response.json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, { status: 403 }); }
+      return fake.fetch(input, init);
+    });
+    const call = vi.spyOn(fake.bridge, 'call');
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      let settled = false;
+      const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, paused => heard.push(paused)).finally(() => { settled = true; });
+      done.catch(() => {});
+      for (let i = 0; !settled && i < 100; i++) await vi.advanceTimersByTimeAsync(30_000);
+      await done;
+    } finally { vi.useRealTimers(); }
+    for (const step of ['POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id', 'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id']) expect(stoppedAt).toContain(step);
+    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+    expect([heard[0], heard.at(-1)]).toEqual([true, false]);
+    expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
+    // With no upload under way a refusal is told at once.
+    vi.stubGlobal('fetch', async () => Response.json({ error: 'stopped', code: 'org_not_active' }, { status: 403 }));
+    expect((await s.request('GET', '/api/vaults')).status).toBe(403);
   });
 
   it('drops everything opened when the end check fails', async () => {
@@ -1562,6 +1590,27 @@ describe('EncryptedDrive', () => {
     expect(fake.requests.filter(r => r.url.startsWith(`/api/vaults/${team}/files/`) || r.url.startsWith(`/api/vaults/${team}/items/`))).toEqual([]);
     expect([...fake.uploads.values()].map(u => u.vault)).toEqual([vault]);
     expect(fake.feed.get(team) ?? []).toEqual([]);
+  });
+
+  it('shows an upload paused while the org is stopped, and finishes it after the return', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    let stopped = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => stopped ? Response.json({ error: 'stopped', code: 'org_not_active' }, { status: 403 }) : fake.fetch(input, init));
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
+      await vi.waitFor(() => expect(screen.getByText(PAUSED)).toBeTruthy());
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      stopped = false;
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: 'one.txt' })).toBeTruthy());
+    } finally { vi.useRealTimers(); }
+    expect(screen.queryByText(PAUSED)).toBeNull();
   });
 
   it('asks before the page unloads while an upload is still saving, and says so', async () => {
