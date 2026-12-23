@@ -348,10 +348,60 @@ describe('vault client', () => {
       expect(kept.sending).toBeUndefined();
     });
 
+  // What each change leaves of a file that was a.txt at the top.
+  const CHANGES = {
+    move: [{ Name: 'b.txt' }, ['b.txt', 'live']],
+    trash: [{}, ['a.txt', 'trashed']],
+    restore: [{}, ['a.txt', 'live']],
+    purge: [{ Revision: 0 }, undefined],
+  } as const;
+  const changing = async (action: keyof typeof CHANGES) => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const [{ id }] = s.list('');
+    if (action === 'restore' || action === 'purge') await s.change({ Action: 'trash', Kind: 'file', Item: id });
+    const at = () => { const i = s.list('').find(i => i.id === id); return i && [i.name, i.state]; };
+    return { s, vault, at, before: at(), send: () => s.change({ Action: action, Kind: 'file', Item: id, ...action === 'move' && { Parent: '' }, ...CHANGES[action][0] }) };
+  };
+  const answers = (answer: (sent: () => Promise<Response>) => Promise<Response>) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === 'POST' && String(input).includes('/items/') ? answer(() => fake.fetch(input, init)) : fake.fetch(input, init));
+
+  it.each(Object.keys(CHANGES) as (keyof typeof CHANGES)[])('does not believe an answer that says a %s was saved, and does it on the next try', async action => {
+    const { s, at, before, send } = await changing(action);
+    answers(async () => new Response(null, { status: 204 }));
+    await expect(send()).rejects.toThrow('the workspace does not have it');
+    expect(at()).toEqual(before);
+    expect(s.assurance().held).toBe(false);
+    vi.stubGlobal('fetch', fake.fetch);
+    await send();
+    expect(at()).toEqual(CHANGES[action][1]);
+  });
+
+  it.each((Object.keys(CHANGES) as (keyof typeof CHANGES)[]).flatMap(action => ['lost', 'a proxy\'s'].map(answer => [action, answer] as const)))('knows a %s that landed although its answer was %s', async (action, answer) => {
+    const { vault, at, send } = await changing(action);
+    const before = fake.feed.get(vault)!.length;
+    answers(async sent => { await sent(); if (answer === 'lost') throw new TypeError('network'); return new Response('<html>', { status: 502 }); });
+    await send();
+    expect(at()).toEqual(CHANGES[action][1]);
+    expect(fake.feed.get(vault)).toHaveLength(before + 1); // once
+  });
+
+  it('does not take somebody else\'s same change for its own', async () => {
+    const { vault, at, send } = await changing('move');
+    // The same new name, from another device, while this one's request gets a refusal.
+    answers(async () => {
+      const list = fake.feed.get(vault)!, op = fake.bridge.call<typeof list[0]['op']>('treeChange', { Action: 'move', Kind: 'file', Item: list.find(e => e.op)!.op!.file, Parent: '', Name: 'b.txt' });
+      fake.feed.set(vault, [...list, { seq: list.length + 1, op }]);
+      return Response.json({ error: 'Not allowed' }, { status: 403 });
+    });
+    await expect(send()).rejects.toThrow('Not allowed');
+    expect(at()).toEqual(['b.txt', 'live']);
+  });
+
   it('says so when a new folder that was answered with a success is not there', async () => {
     const { s } = await readyVault(), folder = { Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Folder' } as const;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).includes('/items/') ? new Response(null, { status: 204 }) : fake.fetch(input, init));
-    await expect(s.change(folder)).rejects.toThrow('it is not in the workspace');
+    await expect(s.change(folder)).rejects.toThrow('the workspace does not have it');
     vi.stubGlobal('fetch', fake.fetch);
     await s.change(folder);
     expect(s.list('').map(i => i.name)).toEqual(['Folder']);
@@ -885,10 +935,10 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name)).toEqual(['one']);
   });
 
-  it('crash after the server committed, before the reply: the next check finds it and publishes it', async () => {
+  it('a reply lost after the server committed: the next check finds it and publishes it', async () => {
     const { s, vault } = await readyVault();
     fake.loseReply = true;
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
     expect(fake.cancels).toEqual([]);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toEqual([]);
     expect(s.list('').map(i => i.name)).toEqual(['one']);
@@ -912,7 +962,7 @@ describe('vault client', () => {
       if (/\/items\//.test(String(input))) throw new TypeError('network');
       return fake.fetch(input, init);
     });
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('not yet recorded');
     vi.stubGlobal('fetch', fake.fetch);
     expect(s.assurance().held).toBe(true);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toHaveLength(1);

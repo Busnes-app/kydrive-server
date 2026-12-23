@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An encrypted workspace says truthfully whether a change was saved.** Renaming, moving, deleting,
+  restoring and deleting for good, and a new folder, went by the server's answer. When the connection
+  was lost, the page could show an error although the change was saved, and a proxy that answered in
+  place of the server could make a change look saved that was not. The page now looks in the checked
+  history for exactly the change it signed, and only that decides.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
