@@ -118,7 +118,13 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 		if err := s.deviceSlot(ctx, tx, user); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, name, platform, challenge, s.nowTime().Add(deviceCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, hardExp, user)
+		now := s.nowTime().UTC()
+		if platform != VaultBrowserPlatform { // a vault browser follows its own sign-in
+			if err := signedOutEverywhere(ctx, tx, user, "", now); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, name, platform, challenge, now.Add(deviceCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, hardExp, user)
 		return err
 	})
 	return code, err
@@ -157,7 +163,11 @@ func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 		if err := s.deviceSlot(ctx, tx, user); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,org_id) VALUES(?,?,'','','',?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, s.nowTime().Add(phoneCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, user)
+		now := s.nowTime().UTC()
+		if err := signedOutEverywhere(ctx, tx, user, "", now); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_device_codes(code_hash,user_id,name,platform,challenge,expires,sso_sid,login_at,session_hash,org_id) VALUES(?,?,'','','',?,?,?,?,`+userOrg("?")+`)`, tokenHash(code), user, now.Add(phoneCodeLife).Unix(), login.SSOSID, loginAt, login.TokenHash, user)
 		return err
 	})
 	return code, err

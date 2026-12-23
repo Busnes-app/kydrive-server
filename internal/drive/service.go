@@ -53,7 +53,11 @@ func (s *Store) CreateServiceToken(ctx context.Context, user, workspace, name, r
 		if err := authorize(ctx, tx, user, workspace, 3); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) VALUES(?,?,?,?,?,?,?,`+workspaceOrg("?")+`)`, id, user, workspace, name, role, tokenHash(token), s.nowTime().UTC().Add(ServiceTokenMaxTTL).Unix(), workspace)
+		now := s.nowTime().UTC()
+		if err := signedOutEverywhere(ctx, tx, user, workspace, now); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) VALUES(?,?,?,?,?,?,?,`+workspaceOrg("?")+`)`, id, user, workspace, name, role, tokenHash(token), now.Add(ServiceTokenMaxTTL).Unix(), workspace)
 		if err != nil {
 			return err
 		}
@@ -142,8 +146,12 @@ func (s *Store) RenewServiceToken(ctx context.Context, user, id, newToken string
 		if n != 1 {
 			return ErrInvalid
 		}
+		now := s.nowTime().UTC()
+		if err := signedOutEverywhere(ctx, tx, user, workspace, now); err != nil {
+			return err
+		}
 		newID := uuid.NewString()
-		expires := s.nowTime().UTC().Add(ServiceTokenMaxTTL).Unix()
+		expires := now.Add(ServiceTokenMaxTTL).Unix()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) VALUES(?,?,?,?,?,?,?,`+workspaceOrg("?")+`)`, newID, user, workspace, name, role, tokenHash(newToken), expires, workspace); err != nil {
 			return err
 		}

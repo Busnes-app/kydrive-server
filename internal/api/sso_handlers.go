@@ -470,8 +470,9 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 
 // handleKySignOnBackchannelLogout is the OpenID Connect Back-Channel Logout receiver: KySignOn
 // POSTs a signed logout_token when a login ends, and every local session of it ends here. When
-// the account signs out everywhere, one more token disconnects its linked devices. A token whose
-// reason is the account's own org's (sso.ReasonOrgNotActive) ends nothing (keepForOrg).
+// the account signs out everywhere, one more token disconnects its linked devices and
+// revokes its service tokens. A token whose reason is the account's own org's
+// (sso.ReasonOrgNotActive) ends nothing (keepForOrg).
 // Not rate-limited: a KyIdentity restore sends a burst, and a 429 spends its few retries.
 func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -500,10 +501,10 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		// devices end as expired, since a phone erases its copy when it is told it was revoked.
 		// Sessions and vault browsers end alike for every reason: neither is ever wiped.
 		expire := claims.Reason == sso.ReasonSignInAgain
-		// Whole seconds again: round up so a device linked in that same second goes too.
+		// Whole seconds again: round up so a device or service token from that same second goes too.
 		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, org, claims.DevicesBefore.Add(time.Second), expire, token)
 		if other > 0 {
-			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) elsewhere; left them", claims.OrgID, other)
+			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) or service token(s) elsewhere; left them", claims.OrgID, other)
 		}
 		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil && other == 0 {
 			rec.UserID = user.ID

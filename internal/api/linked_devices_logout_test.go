@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
 
 // KyIdentity's sign-out everywhere disconnects the account's linked devices; the sign-out of
@@ -89,6 +92,15 @@ func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 	if _, err := m.db.Exec(`UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.db.Exec(`INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,org_id) SELECT 'svc','a1',id,'Robot','reader',?,?,org_id FROM drive_workspaces WHERE org_id='org-a' LIMIT 1`, "svc-hash", time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	tokens := func() int {
+		return m.count(t, `SELECT COUNT(*) FROM drive_service_tokens WHERE id='svc' AND revoked=false`)
+	}
+	if tokens() != 1 {
+		t.Fatal("no service token to end")
+	}
 	stepUpSession(t, m.st, m.session["a1"], "")
 	device := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
 	works := func() int {
@@ -99,12 +111,27 @@ func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 		t.Fatalf("no org: %d, want 400", w.Code)
 	}
 	f.org = "org-b"
-	if w := postLogout(m.srv, f.logoutToken(t, "sub-a1", sid+".b")); w.Code != http.StatusOK || works() != http.StatusOK {
-		t.Fatalf("another org's token: %d, device %d", w.Code, works())
+	if w := postLogout(m.srv, f.logoutToken(t, "sub-a1", sid+".b")); w.Code != http.StatusOK || works() != http.StatusOK || tokens() != 1 {
+		t.Fatalf("another org's token: %d, device %d, %d service tokens", w.Code, works(), tokens())
+	}
+	// Nor does it hold up what the account issues in its own org, even in the same second.
+	d := m.st.Drive()
+	login := drive.WithLogin(context.Background(), drive.Login{TokenHash: crypto.SHA256Hex([]byte(m.session["a1"].Value))})
+	approveEarlier := func() error { // as if before the sign-out
+		d.SetClock(func() time.Time { return time.Now().Add(-time.Minute) })
+		defer d.SetClock(nil)
+		_, err := d.ApprovePhone(login, "a1")
+		return err
+	}
+	if err := approveEarlier(); err != nil {
+		t.Fatalf("another org's token refused a link: %v", err)
 	}
 	f.org = "org-a"
-	if w := postLogout(m.srv, f.logoutToken(t, "sub-a1", sid+".a")); w.Code != http.StatusOK || works() != http.StatusUnauthorized {
-		t.Fatalf("its own org's token: %d, device %d", w.Code, works())
+	if w := postLogout(m.srv, f.logoutToken(t, "sub-a1", sid+".a")); w.Code != http.StatusOK || works() != http.StatusUnauthorized || tokens() != 0 {
+		t.Fatalf("its own org's token: %d, device %d, %d service tokens", w.Code, works(), tokens())
+	}
+	if err := approveEarlier(); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("a link approved before its own org's sign-out: %v, want ErrDenied", err)
 	}
 }
 
