@@ -8,6 +8,12 @@ Interface and behaviour changes, newest first.
   `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
   left out. This also holds for the bulk check and prune results on the Backup page. Other errors
   read as before. A command or a start that fails still prints the whole error.
+- **Signing out everywhere disconnects linked computers and phones.** When an account signs
+  out its other sessions in KyIdentity, changes or resets its password there, or an
+  administrator revokes its sessions, KyDrive now disconnects every computer and phone the
+  account linked up to that second. A link counts from its approval. Nothing is wiped: files
+  on a computer stay, and each device must be linked again. An ordinary sign-out still leaves devices connected. It takes
+  effect with a KyIdentity release that sends the notice. No schema or configuration change.
 - **The Settings menu opens on the first click.** The gear was visible for a moment before it
   worked, so a click right after a slow page load could do nothing.
 - **A finished backup or restore drill always frees its lock at once.** A program the server

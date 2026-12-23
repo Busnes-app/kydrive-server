@@ -764,8 +764,11 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	}
 
 	// --- Part 2: Subject-wide back-channel logout ---
-	// Reset cur back to wall-clock base so SSO iat/cutoff match the logout token's wall-clock iat.
+	// Reset cur to base. The logout token is issued at base too, not when this line runs, so its
+	// cutoff falls between bob's two logins however long the test takes.
 	cur = base
+	bobLogout := f.sign(t, "logout+jwt", map[string]any{"sub": "bob", "jti": "bob", "org_id": f.org, "iat": base.Unix(),
+		"events": map[string]any{"http://schemas.openid.net/event/backchannel-logout": map[string]any{}}})
 	sBobOld := sessionCookie(ssoLoginAt(t, m.srv, f, "bob", "sid-sub-old", base.Add(-10*time.Second)))
 	stepUp(sBobOld, "approve")
 	stepUp(sBobOld, "")
@@ -787,7 +790,7 @@ func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T)
 	subDone := make(chan struct{})
 	go func() {
 		defer close(subDone)
-		postLogoutWithCtx(subCtx, f.logoutToken(t, "bob", ""))
+		postLogoutWithCtx(subCtx, bobLogout)
 	}()
 	subReleased := false
 	defer func() {

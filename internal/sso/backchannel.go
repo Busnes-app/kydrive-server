@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,6 +20,28 @@ type LogoutClaims struct {
 	OrgID     string    // multi-tenant KyIdentity only
 	JTI       string    // the token's own ID, spent once (store.LogoutToken)
 	Expires   time.Time // when the token stops verifying, so its JTI can be forgotten
+	// DevicesBefore is set when the token ends no login but the computers and phones Subject
+	// linked before it: the account signed out everywhere. SessionID is then empty.
+	DevicesBefore time.Time
+}
+
+// devicesSID starts the sid of a token about linked devices: "devices.<unix seconds>.<random>",
+// the seconds being when the account signed out everywhere (KyIdentity docs/INTEGRATIONS.md).
+// KyIdentity gives no login a sid with a dot.
+const devicesSID = "devices."
+
+// devicesBefore reads the time out of a linked-devices sid's part after devicesSID. A token
+// speaks for nothing later than its own iat.
+func devicesBefore(rest string, iat time.Time) (time.Time, error) {
+	seconds, random, ok := strings.Cut(rest, ".")
+	at, err := strconv.ParseInt(seconds, 10, 64)
+	if err != nil || !ok || random == "" || at <= 0 {
+		return time.Time{}, ErrInvalidLogoutToken
+	}
+	if at < iat.Unix() {
+		return time.Unix(at, 0).UTC(), nil
+	}
+	return iat, nil
 }
 
 // verifyLogout checks a logout token per OpenID Connect Back-Channel Logout 1.0 §2.6:
@@ -52,7 +75,16 @@ func (f *oauthFlow) verifyLogout(ctx context.Context, raw string) (*LogoutClaims
 	if err := json.Unmarshal(claims.Events[backchannelLogoutEvent], &event); err != nil || event == nil {
 		return nil, ErrInvalidLogoutToken
 	}
-	return &LogoutClaims{Subject: claims.Sub, SessionID: claims.SID, IssuedAt: time.Unix(claims.IAT, 0).UTC(), OrgID: claims.OrgID, JTI: claims.JTI, Expires: token.Expiry.UTC()}, nil
+	out := &LogoutClaims{Subject: claims.Sub, SessionID: claims.SID, IssuedAt: time.Unix(claims.IAT, 0).UTC(), OrgID: claims.OrgID, JTI: claims.JTI, Expires: token.Expiry.UTC()}
+	if rest, ok := strings.CutPrefix(claims.SID, devicesSID); ok {
+		if out.SessionID = ""; claims.Sub == "" {
+			return nil, ErrInvalidLogoutToken
+		}
+		if out.DevicesBefore, err = devicesBefore(rest, out.IssuedAt); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // jwtType reads the protected header's typ; call it only after the signature verified.

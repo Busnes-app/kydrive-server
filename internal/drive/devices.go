@@ -314,6 +314,17 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 				hardExp = nowT.Add(HostedNativeDeviceHard).Unix()
 			}
 		}
+		// A device counts from its approval, not its redemption: signing out everywhere in between
+		// then disconnects it, however late the notice arrives. Codes keep whole seconds, so one
+		// spent within the second it was approved in counts from now.
+		life := deviceCodeLife
+		if challenge == "" {
+			life = phoneCodeLife
+		}
+		created := nowT
+		if approved := time.Unix(expires, 0).Add(-life).UTC(); nowT.Sub(approved) >= time.Second {
+			created = approved
+		}
 		token = DevicePrefix + secret256()
 		deviceID = uuid.NewString()
 		// Only a vault browser lives and dies with the sign-in; a linked computer or phone outlives it.
@@ -321,7 +332,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		if platform != VaultBrowserPlatform {
 			bindSID, bindHash, bindAt = "", "", 0
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), nowT.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, bindAt, bindHash, hardExp, user); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, bindAt, bindHash, hardExp, user); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "device.linked", deviceID)
