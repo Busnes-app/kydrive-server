@@ -108,7 +108,16 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 		records, cp, err := t.Membership()
 		return map[string]any{"records": records, "checkpoint": cp}, err
 	})
-	method("feed", func(json.RawMessage) (any, error) {
+	method("feed", func(arg json.RawMessage) (any, error) {
+		var from *feedFrom
+		if err := json.Unmarshal(arg, &from); err != nil {
+			return nil, err
+		}
+		if c, ok := t.(vaulttest.FeedContinuer); ok && from != nil {
+			continued++
+			entries, whole, err := c.FeedAfter(from.After, from.Lengths)
+			return map[string]any{"entries": entries, "whole": whole}, err
+		}
 		entries, err := t.Feed()
 		return map[string]any{"entries": entries}, err
 	})
@@ -308,6 +317,9 @@ func readPath(t vaulttest.Transport, res vaulttest.Result) error {
 	return nil
 }
 
+// continued counts the reads that continued the feed the page kept from the step before.
+var continued int
+
 // readsChecked counts the opens whose read path was checked, and heldReads the files read in a
 // held (read-only) vault, so TestWebConformance knows the read path ran.
 var readsChecked, heldReads int
@@ -352,6 +364,9 @@ func TestWebConformance(t *testing.T) {
 	}
 	if readsChecked == 0 || heldReads == 0 {
 		t.Fatalf("the read path ran after %d opens, and read %d files in held vaults", readsChecked, heldReads)
+	}
+	if continued < 30 {
+		t.Fatalf("only %d opens continued a kept feed", continued)
 	}
 	ls.Call("clear")
 }

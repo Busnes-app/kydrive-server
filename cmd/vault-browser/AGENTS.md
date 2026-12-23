@@ -38,7 +38,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   promise-returning methods, awaited from a goroutine). The account, org and keys come from the
   linked account and unlocked identity, never from the page. An open that shows a head (`ok`, or a
   held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
-  confirmed tree as the open vault; anything else leaves an unconfirmed tree. `jsTransport.PutSeen`
+  confirmed tree as the open vault; anything else leaves an unconfirmed tree. The feed it verified
+  stays (`browser.kept`) for the next `rollbackOpen` to continue (`feedFrom`; `Whole` reads all of
+  it): `treeKept` says from where, or null, before that run. `closeVault`, `lock`, `unlock`,
+  `rollbackRestore` and every refusal but `behind` drop it. `jsTransport.PutSeen`
   passes `full` (KyIdentity's `409 seen_heads_full`) and `refused` (`403 record_key_refused`)
   through, with the generation the open signs with, and sends the cancellation reserve tier an
   append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's fifth
