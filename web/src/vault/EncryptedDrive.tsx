@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Link2, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { Tabs } from '@base-ui/react/tabs';
-import { HttpError, change } from '../pages/drive/client';
+import { HttpError, bytes, change } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { FileIcon, FolderIcon } from '../pages/drive/FileIcon';
 import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/upload';
@@ -58,6 +58,8 @@ function deviceMessage(e: unknown): string | null {
 }
 
 const label = (item: Item) => item.name_error ? 'Name could not be verified' : item.name;
+// size is the latest version's, from its verified manifest; '' for a folder or a file without a version.
+const size = (item: Item) => item.size === undefined ? '' : bytes(item.size);
 const NONE: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
 // range is what a restart loses, for the manager's confirmation and the acknowledgement.
 const range = (o: RestoreOffer) => `changes after sequence ${o.restart.from.sequence}, up to sequence ${o.restart.lost.sequence}`;
@@ -543,8 +545,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <td><span className="drive-name-cell">{item.kind === 'folder' ? <FolderIcon /> : <FileIcon file={item} />}<span className="drive-name-text">
           {trash ? <span className="drive-file-name">{label(item)}</span>
             : <button className="drive-file-name btn-link" onClick={() => item.kind === 'folder' ? go(item.id, item.name) : void saveFile(item)}>{label(item)}</button>}
-          <span className="drive-row-meta">{item.kind === 'folder' ? 'Folder' : 'Encrypted file'}</span></span></span></td>
-        <td className="num">—</td>
+          <span className="drive-row-meta">{item.kind === 'folder' ? 'Folder' : `Encrypted file${size(item) ? ` · ${size(item)}` : ''}`}</span></span></span></td>
+        <td className="num">{size(item) || '—'}</td>
         <td className="col-actions">{trash ? <div className="button-row">
           {canEdit && <button className="btn-secondary" disabled={busy} onClick={() => void act(s => s.change({ Action: 'restore', Kind: item.kind, Item: item.id }))}><RotateCcw size={16} aria-hidden="true" />Restore</button>}
           {canPurge && <button className="btn-danger-quiet" disabled={busy} onClick={() => void purge(item)}>Delete permanently</button>}</div>

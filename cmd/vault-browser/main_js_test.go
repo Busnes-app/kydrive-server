@@ -202,7 +202,11 @@ func TestBrowserVaultActions(t *testing.T) {
 	}
 	confirm()
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
-	if len(items) != 1 || items[0] != (treeEntry{ID: file, Kind: vault.FileItem, State: "live", Latest: 1, Name: "notes.txt"}) {
+	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {
+		t.Fatalf("treeList sized a file of %d bytes as %+v", len(body), items)
+	}
+	items[0].Size = nil
+	if items[0] != (treeEntry{ID: file, Kind: vault.FileItem, State: "live", Latest: 1, Name: "notes.txt"}) {
 		t.Fatalf("treeList returned %+v", items)
 	}
 
@@ -216,7 +220,7 @@ func TestBrowserVaultActions(t *testing.T) {
 	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 3, Op: &op}}}, &verified)
 	confirm()
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
-	if len(items) != 2 || items[0].ID != other || !items[0].NameError || items[0].Name != "" {
+	if len(items) != 2 || items[0].ID != other || !items[0].NameError || items[0].Name != "" || items[0].Size != nil {
 		t.Fatalf("an unopened name was not flagged: %+v", items)
 	}
 

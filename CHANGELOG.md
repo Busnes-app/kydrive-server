@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
+  The browser works the size out from the signed version records it has already verified; the
+  server sends nothing new.
 - **The Settings menu opens on the first click.** The gear was visible for a moment before it
   worked, so a click right after a slow page load could do nothing.
 - **A finished backup or restore drill always frees its lock at once.** A program the server
