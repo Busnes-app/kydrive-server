@@ -218,7 +218,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `ApplyVaultRetention`.
 - `vault_tree.go`: `POST /api/vaults/{id}/items/{item}` applies one signed tree statement,
   `GET .../feed` pages the change feed and `GET .../tree` the snapshot. The path's vault and
-  item must match the statement's. `GET .../feed/receipts?epoch=&after=` signs publisher
+  item must match the statement's. A feed page is written an entry at a time, never held a second
+  time as JSON; one of `feedPackEntries` or more is gzipped for clients that take it, at most
+  `feedPacksPerMinute` for an account on each server, else sent as it is (`TestVaultFeedPacked`).
+  `GET .../feed/receipts?epoch=&after=` signs publisher
   receipts for at most 32 links of one feed epoch (`{log, receipts}`, the anchor first, 404 for
   an epoch past the feed's) and `POST .../feed/restart` (`{restart, checkpoint,
   feed_checkpoint}`, 204) takes a manager's restart; `POST .../feed/confirm` (`{checkpoint}`, 204)

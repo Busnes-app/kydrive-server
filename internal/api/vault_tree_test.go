@@ -1,10 +1,16 @@
 package api_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -355,4 +361,68 @@ VALUES(?,?,?,?,0,'{}','folder',?,?,'{}')`, drive.DefaultOrg, v.head.Vault, id, s
 	v.create(vault.FolderItem, folder, "", "x", 204)
 	insert(uuid.NewString(), folder, "purged")
 	v.move(folder, parent, "x", 409)
+}
+
+// TestVaultFeedPacked: a long page goes out packed to who asks for it, with the same content, and
+// an account that asks for very many gets them as they are.
+func TestVaultFeedPacked(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	path := "/api/vaults/" + v.head.Vault + "/feed"
+	page := func(query, accept string) (*httptest.ResponseRecorder, []byte) {
+		t.Helper()
+		rec := v.call(v.ed, "GET", path+query, nil, 200, "Accept-Encoding", accept)
+		if got := rec.Header().Values("Vary"); !slices.Contains(got, "Accept-Encoding") || !slices.Contains(got, "Origin") {
+			t.Errorf("Vary %q", got)
+		}
+		if rec.Header().Get("Content-Encoding") == "" {
+			return rec, rec.Body.Bytes()
+		}
+		z, err := gzip.NewReader(rec.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, data
+	}
+	if _, body := page("", "gzip"); !bytes.Contains(body, []byte(`"entries":[],`)) {
+		t.Fatalf("an empty feed: %s", body)
+	}
+	for i := range 16 {
+		v.create(vault.FolderItem, uuid.NewString(), "", fmt.Sprint(i), 204)
+	}
+	plain, want := page("", "")
+	packed, got := page("", "gzip, br")
+	small, _ := page("?after=1", "gzip")
+	if plain.Header().Get("Content-Encoding") != "" || packed.Header().Get("Content-Encoding") != "gzip" || small.Header().Get("Content-Encoding") != "" || !bytes.Equal(got, want) {
+		t.Fatalf("encodings %q, %q, %q; same content %v", plain.Header().Get("Content-Encoding"), packed.Header().Get("Content-Encoding"), small.Header().Get("Content-Encoding"), bytes.Equal(got, want))
+	}
+	if packed.Header().Get("Content-Type") != "application/json" || packed.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("headers %v", packed.Header())
+	}
+	var out struct {
+		Entries []vault.FeedEntry `json:"entries"`
+		Tree    vault.TreeHead    `json:"tree"`
+		Next    int64             `json:"next"`
+		More    *bool             `json:"more"`
+		Feed    *bool             `json:"restored"`
+		Members *bool             `json:"membership_restored"`
+	}
+	d := json.NewDecoder(bytes.NewReader(got))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&out); err != nil || len(out.Entries) != 16 || out.Tree.Sequence != 16 || out.Next != 16 || out.More == nil || out.Feed == nil || out.Members == nil {
+		t.Fatalf("page %+v, %v", out, err)
+	}
+	for range 200 {
+		if rec, _ := page("", "gzip"); rec.Header().Get("Content-Encoding") == "" {
+			if other := v.call(v.mgrA, "GET", path, nil, 200, "Accept-Encoding", "gzip"); other.Header().Get("Content-Encoding") != "gzip" {
+				t.Error("one account used up another's packed pages")
+			}
+			return
+		}
+	}
+	t.Error("an account's packed pages have no end")
 }

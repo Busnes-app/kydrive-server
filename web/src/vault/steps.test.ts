@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FakeLocks, FakeVault, seal } from './fake.test-support';
-import { AckRequired, DeviceWiped, MAYBE_SAVED, VaultRefused, VaultSession, fingerprint } from './client';
+import { AckRequired, DeviceWiped, MAYBE_SAVED, VaultRefused, VaultSession, fingerprint, resetVaultSession } from './client';
 import type { Transport } from './bridge';
 
 // steps counts what a write costs on a slow connection: requests, and rounds of them. A round is
@@ -13,6 +13,7 @@ beforeEach(async () => {
   fake = new FakeVault();
   fake.keyFP = await fingerprint({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
   localStorage.clear();
+  resetVaultSession();
   const locks = new FakeLocks();
   Object.defineProperty(navigator, 'locks', { configurable: true, get: () => locks });
   waiting = []; asked = []; rounds = 0;
@@ -408,4 +409,110 @@ it('obeys a wipe that only a request the device did not use was answered with', 
   Object.assign(s, { keys: {} }); // a hosted browser
   fake.recordCode = 'unrecorded';
   await expect(s.loadTree()).rejects.toThrow(DeviceWiped);
+});
+
+// paged serves the feed two entries a page.
+function paged(real: typeof fake.fetch, page: (after: number, body: { entries: { seq: number }[]; more: boolean; next: number }) => Response | Promise<Response>) {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const after = /\/feed\?after=(\d+)$/.exec(String(input)), r = await real(input, init);
+    if (!after || !r.ok) return r;
+    const body = await r.json() as { entries: { seq: number }[]; more: boolean; next: number };
+    const entries = body.entries.slice(0, 2);
+    return page(+after[1], { ...body, entries, more: body.entries.length > 2, next: entries.at(-1)?.seq ?? +after[1] });
+  }) as typeof fake.fetch;
+}
+
+it('asks for the next page of a long feed before the device took the one before, and gives the receipts once', async () => {
+  const { s, vault, add } = await ready();
+  for (const name of ['a', 'b', 'c', 'd']) await add(name);
+  const order: string[] = [], real = fake.fetch;
+  fake.fetch = paged(real, (after, body) => { order.push(`page ${after}`); return Response.json(body); });
+  const wait = fake.bridge.wait.bind(fake.bridge);
+  vi.spyOn(fake.bridge, 'wait').mockImplementation(((action: string, input: unknown, t: Transport) => wait(action, input, { ...t,
+    feed: async a => { const r = await t.feed(a); order.push('device feed'); return r; },
+    moreFeed: async a => { const r = await t.moreFeed(a); order.push(`device ${(JSON.parse(r) as { entries: unknown[] }).entries.length}`); return r; } })) as typeof wait);
+  await s.open(vault);
+  asked = [];
+  await s.loadTree();
+  expect(s.list('').map(i => i.name).sort()).toEqual(['a', 'b', 'c', 'd', 'first']);
+  expect(order).toEqual(['page 0', 'page 2', 'device feed', 'device 2', 'page 4', 'device 1', 'device 0']);
+  expect(count(/feed\/receipts/)).toBeLessThanOrEqual(1);
+  vi.restoreAllMocks();
+});
+
+it('stops the page read ahead when the device refuses the one before it', async () => {
+  const { s, vault, add } = await ready();
+  for (const name of ['a', 'b', 'c', 'd']) await add(name);
+  let stopped = 0;
+  const pages = paged(fake.fetch, (_, body) => Response.json({ ...body, entries: body.entries.map(e => ({ ...e, seq: 99 })) }));
+  fake.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).endsWith('/feed?after=2')) return pages(input, init);
+    // This page never comes: only a stop ends it.
+    return new Promise<Response>((_, fail) => {
+      const end = () => { stopped++; fail(init!.signal!.reason); };
+      if (init?.signal?.aborted) end(); else init?.signal?.addEventListener('abort', end);
+    });
+  }) as typeof fake.fetch;
+  await s.open(vault);
+  await expect(s.loadTree()).rejects.toThrow();
+  expect(stopped).toBe(2); // asked for together, then once more in order
+});
+
+it.each(['lost', 'refused', 'changed'])('shows nothing when the third page of a long feed is %s, and leaves no request going', async how => {
+  const { s, vault, add } = await ready();
+  for (const name of ['a', 'b', 'c', 'd']) await add(name);
+  const real = fake.fetch;
+  let pages = 0, broken = true;
+  fake.fetch = paged(real, (after, body) => {
+    pages++;
+    if (!broken || after < 4) return Response.json(body);
+    if (how === 'lost') throw new TypeError('network');
+    return how === 'refused' ? Response.json({ error: 'gone' }, { status: 503 }) : Response.json({ ...body, entries: body.entries.map(e => ({ ...e, seq: 99 })), more: false });
+  });
+  await s.open(vault);
+  await expect(s.loadTree()).rejects.toThrow();
+  expect(() => s.list('')).toThrow();
+  expect(waiting).toEqual([]);
+  // The next check starts from the first page.
+  broken = false; pages = 0; asked = [];
+  await s.loadTree();
+  expect(asked.filter(a => a.includes('/feed?after='))).toEqual(['GET /api/vaults/:id/feed?after=0', 'GET /api/vaults/:id/feed?after=2', 'GET /api/vaults/:id/feed?after=4']);
+  expect(pages).toBe(3);
+  expect(s.list('')).toHaveLength(5);
+});
+
+// moving serves a feed of six entries two a page, each page saying about the restore what say answers
+// for it: how many it is of all, and of the feed (1 to 3; the entry kept last is on the third).
+async function moving(say: (nth: number, page: number) => boolean, field = 'membership_restored') {
+  const { s, vault, add } = await ready();
+  for (const name of ['a', 'b', 'c', 'd', 'e']) await add(name);
+  let nth = 0;
+  fake.restored.add(vault);
+  fake.fetch = paged(fake.fetch, (after, body) => Response.json({ ...body, [field]: say(++nth, Math.floor(after / 2) + 1) && fake.restored.has(vault) }));
+  asked = [];
+  return { s, vault, replays: () => count(/^POST .*\/replay$/), pages: () => asked.filter(a => a.includes('/feed?after=')).map(a => a.at(-1)).join('') };
+}
+
+it.each([
+  ['the first page of the whole feed', false, 2, '505024'], ['the second page', true, 2, '02024'], ['the last page', true, 3, '024024'],
+] as const)('reads the feed again when %s says something else about a restore, and then finishes it', async (_, opened, other, want) => {
+  const { s, vault, replays, pages } = await moving(nth => nth !== other);
+  if (opened) await s.open(vault); // nothing is kept
+  await s.loadTree();
+  expect(pages()).toBe(want);
+  expect(s.list('')).toHaveLength(6);
+  expect(replays()).toBe(1);
+  expect(fake.restored.has(vault)).toBe(false);
+});
+
+it.each([
+  [1, 'membership_restored'], [2, 'membership_restored'], [3, 'membership_restored'], [2, 'restored'], [3, 'restored'],
+] as const)('shows nothing and finishes nothing while only page %i says %s, and gives up after five reads', async (told, field) => {
+  const { s, vault, replays } = await moving((_, page) => page === told, field);
+  await s.open(vault);
+  await expect(s.loadTree()).rejects.toThrow('changed while it was read');
+  expect(() => s.list('')).toThrow();
+  expect(replays()).toBe(0);
+  expect(fake.restored.has(vault)).toBe(true);
+  expect(count(/feed\?after=0$/)).toBe(5);
 });
