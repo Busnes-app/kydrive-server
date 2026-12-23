@@ -2,6 +2,7 @@ package backup_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"slices"
@@ -334,8 +335,18 @@ func TestReadLedgerSeesARecorderItWaitedFor(t *testing.T) {
 
 // touchFence commits a write to the fence row from another session, so a fence transaction
 // whose snapshot is older fails to lock it with a serialization failure (SQLSTATE 40001).
+// It is read committed: a serializable one could itself be the one refused.
 func (e *restoreEnv) touchFence(t *testing.T) {
-	if _, err := e.live.Exec(`UPDATE server_settings SET updated_at=CURRENT_TIMESTAMP WHERE key='restore_fence'`); err != nil {
+	tx, err := e.live.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE server_settings SET updated_at=CURRENT_TIMESTAMP WHERE key='restore_fence'`); err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
 		t.Error(err)
 	}
 }

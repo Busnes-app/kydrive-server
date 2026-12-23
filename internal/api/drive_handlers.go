@@ -415,7 +415,7 @@ func (s *Server) viewRoot() objects.Store {
 func (s *Server) discardBlob(ctx context.Context, st objects.Store, id string, publishErr error) {
 	if s.bucket == nil {
 		if err := drive.RemoveBlobs(st, []string{id}); err != nil {
-			log.Printf("discard blob %s: %v", id, err)
+			log.Printf("discard blob %s: %s", id, qmark.LogText(err))
 		}
 		return
 	}
@@ -543,7 +543,7 @@ func (s *Server) writeBlobWithKeys(ctx context.Context, k drive.Keys, r io.Reade
 func (s *Server) openFile(ctx context.Context, w http.ResponseWriter, f drive.File) (io.ReadSeekCloser, bool) {
 	file, err := s.openBlob(ctx, f)
 	if err != nil {
-		log.Printf("serve blob %s: %v", f.Blob, err)
+		log.Printf("serve blob %s: %s", f.Blob, qmark.LogText(err))
 		s.writeError(w, 503, "Document bytes unavailable")
 		return nil, false
 	}
@@ -899,7 +899,7 @@ func (s *Server) purged(w http.ResponseWriter, r *http.Request, blobs []string, 
 		err = drive.RemoveBlobs(objects.Scope(s.blobRoot(), org), blobs)
 	}
 	if err != nil {
-		log.Printf("purged blob cleanup: %v", err)
+		log.Printf("purged blob cleanup: %s", qmark.LogText(err))
 	}
 	s.writeJSON(w, 200, map[string]bool{"purged": true})
 }

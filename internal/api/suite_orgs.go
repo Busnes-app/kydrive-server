@@ -10,6 +10,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -55,9 +56,9 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 				last = started
 			}
 			if failing := time.Since(last); failing > orgsAlertAfter {
-				log.Printf("ALERT suite orgs: no successful poll for %s; orgs stop being served %s after the last one: %v", failing.Round(time.Second), drive.OrgsMaxAge, err)
+				log.Printf("ALERT suite orgs: no successful poll for %s; orgs stop being served %s after the last one: %s", failing.Round(time.Second), drive.OrgsMaxAge, qmark.LogText(err))
 			} else {
-				log.Printf("suite orgs: %v", err) // suitedir errors carry no secret
+				log.Printf("suite orgs: %s", qmark.LogText(err)) // suitedir errors carry no secret
 			}
 		}
 		s.purgeLifecycle(ctx)
@@ -84,24 +85,24 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 		what := p.what
 		blobs, err := p.purge(ctx)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("%s: %v", what, err)
+			log.Printf("%s: %s", what, qmark.LogText(err))
 		}
 		if what == "member erasure" {
 			continue // recorded; HideErasureBlobs removes them below
 		}
 		if err := drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
-			log.Printf("%s blob cleanup: %v", what, err)
+			log.Printf("%s blob cleanup: %s", what, qmark.LogText(err))
 		}
 	}
 	// Every pass, so a failed removal is retried; each erasure is dated once all its blobs are
 	// confirmed gone.
 	if err := d.HideErasureBlobs(ctx, s.blobRoot(), s.stagingRoot()); err != nil && ctx.Err() == nil {
-		log.Printf("member erasure blob cleanup: %v", err)
+		log.Printf("member erasure blob cleanup: %s", qmark.LogText(err))
 	}
 	// Publishes whose outcome is unknown: hidden once settled, rechecked, and an alert raised
 	// if one turns current. Dates in their org wait for them.
 	if err := d.ReconcileWrites(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("unresolved publish reconcile: %v", err)
+		log.Printf("unresolved publish reconcile: %s", qmark.LogText(err))
 	}
 }
 
@@ -244,7 +245,7 @@ func (s *Server) orgActive(ctx context.Context, org string) (active, held bool, 
 		return active, held, err
 	}
 	if err := s.pollOrgs(ctx); err != nil {
-		log.Printf("suite orgs: %v", err)
+		log.Printf("suite orgs: %s", qmark.LogText(err))
 	}
 	_, active, held, err = d.OrgStanding(ctx, org)
 	return active, held, err

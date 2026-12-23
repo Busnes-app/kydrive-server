@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // Public links (docs/PUBLIC-LINKS.md, whole-drive E2E 6 "Guest links A"): the owner's browser
@@ -419,7 +420,7 @@ func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, bl
 	cleanup, cancel := completionCleanup(ctx)
 	defer cancel()
 	if err := objects.ScopeTree(staging, k.org).RemoveAll(cleanup, id); err != nil {
-		log.Printf("public link %s: uploaded, cleanup failed: %v", id, err)
+		log.Printf("public link %s: uploaded, cleanup failed: %s", id, qmark.LogText(err))
 	}
 	l.Received, l.Status = l.Size, "active"
 	return l, nil

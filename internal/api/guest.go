@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -77,7 +78,7 @@ func (s *Server) driveSetGuestPolicy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: s.driveUser(r).ID, Action: "admin.guest_links", Resource: "drive", Details: fmt.Sprintf("enabled=%v max_days=%d", *in.Enabled, in.MaxDays)}); err != nil {
-		log.Printf("guest link policy audit not recorded: %v", err)
+		log.Printf("guest link policy audit not recorded: %s", qmark.LogText(err))
 	}
 	s.writeJSON(w, 200, map[string]any{"enabled": *in.Enabled, "max_days": in.MaxDays})
 }

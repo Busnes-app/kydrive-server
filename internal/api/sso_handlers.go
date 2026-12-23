@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/oauth2"
@@ -116,7 +117,7 @@ func (s *Server) startKySignOn(w http.ResponseWriter, r *http.Request, o ssoStar
 		authURL, err = keyringhandoff.WithKeyringPK(authURL, o.keyringPK)
 	}
 	if err != nil {
-		log.Printf("sso: authorization URL: %v", err)
+		log.Printf("sso: authorization URL: %s", qmark.LogText(err))
 		fail(http.StatusBadGateway, "Sign-on provider unavailable")
 		return
 	}
@@ -277,7 +278,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if err != nil {
-			log.Printf("sso: auto-provision: %v", err)
+			log.Printf("sso: auto-provision: %s", qmark.LogText(err))
 			fail(http.StatusInternalServerError, "Failed to provision SSO user")
 			return
 		}
@@ -455,7 +456,7 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, sso.ErrWebhookMalformed):
 			s.writeError(w, http.StatusBadRequest, "Malformed webhook payload")
 		default:
-			log.Printf("sso: directory webhook: %v", err)
+			log.Printf("sso: directory webhook: %s", qmark.LogText(err))
 			s.writeError(w, http.StatusInternalServerError, "Directory sync failed")
 		}
 		return
@@ -512,7 +513,7 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 			// A subject is one account in one org, so a mismatch is a KyIdentity bug. The logout
 			// still applies: it only takes access away.
 			if ok, orgErr := s.inOrg(r, user, claims.OrgID, "logout"); orgErr != nil {
-				log.Printf("sso: back-channel logout for %s: org not checked: %v", user.ID, orgErr)
+				log.Printf("sso: back-channel logout for %s: org not checked: %s", user.ID, qmark.LogText(orgErr))
 			} else if !ok {
 				log.Printf("ALERT sso: back-channel logout for %s names another org", user.ID)
 			}
@@ -523,7 +524,7 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		return
 	}
 	if err != nil {
-		log.Printf("sso: back-channel logout: %v", err)
+		log.Printf("sso: back-channel logout: %s", qmark.LogText(err))
 		s.writeError(w, http.StatusInternalServerError, "logout failed")
 		return
 	}

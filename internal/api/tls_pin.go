@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // tlsPinContext domain-separates the signed bytes. Clients build the same string; change both
@@ -156,7 +157,7 @@ func (s *Server) handleTLSPin(w http.ResponseWriter, r *http.Request) {
 		// network path presents, an interceptor's included.
 		var err error
 		if pin, err = filePin(file, host, s.now()); err != nil {
-			log.Printf("tls pin: KYDRIVE_TLS_CERT_FILE: %v", err)
+			log.Printf("tls pin: KYDRIVE_TLS_CERT_FILE: %s", qmark.LogText(err))
 		}
 	} else if s.config.Security.TLSPinProbe {
 		pin = s.probedPin(base)
@@ -235,7 +236,7 @@ func (s *Server) probedPin(base *url.URL) string {
 		s.pinProbeMu.Lock()
 		s.pinProbeFailedAt = time.Now()
 		s.pinProbeMu.Unlock()
-		log.Printf("tls pin: could not read the certificate served at %s: %v", base.Host, err)
+		log.Printf("tls pin: could not read the certificate served at %s: %s", base.Host, qmark.LogText(err))
 		return ""
 	}
 	return pin

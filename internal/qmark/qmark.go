@@ -3,7 +3,6 @@
 package qmark
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -11,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -137,13 +137,19 @@ func Interrupted(err error) string {
 	return ""
 }
 
-// LogText is err for a log line. PostgreSQL's text can quote a value, so its errors are named
-// by their code alone, whatever wraps them.
+// sqlState finds the code in the text of a PostgreSQL error, also one flattened into another
+// error's text.
+var sqlState = regexp.MustCompile(`\(SQLSTATE ([0-9A-Z]{5})\)`)
+
+// LogText is err for a log line; every log line names its errors with it (TestLogLinesNameErrors).
+// PostgreSQL's text can quote a value, so its errors are named by their code alone, whatever
+// wraps them. Any other error is its own text.
 func LogText(err error) string {
-	if code := cmp.Or(Interrupted(err), SQLState(err)); code != "" {
-		return "PostgreSQL error (SQLSTATE " + code + ")"
+	text := fmt.Sprint(err)
+	if m := sqlState.FindStringSubmatch(text); m != nil {
+		return "PostgreSQL error (SQLSTATE " + m[1] + ")"
 	}
-	return fmt.Sprint(err)
+	return text
 }
 
 // Is reports whether db was opened by Open.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -204,7 +205,7 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 		}
 		if !now.Before(hard) || !now.Before(lastActive.Add(HostedSessionIdleTTL)) {
 			if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
-				log.Printf("expired hosted session not deleted: %v", err)
+				log.Printf("expired hosted session not deleted: %s", qmark.LogText(err))
 			}
 			return store.Authenticated{}, store.ErrSessionExpired
 		}
@@ -216,7 +217,7 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 	// reading may end it as inactive.
 	if !a.Active && !a.Held {
 		if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
-			log.Printf("session of inactive account not deleted: %v", err)
+			log.Printf("session of inactive account not deleted: %s", qmark.LogText(err))
 		}
 		return store.Authenticated{}, store.ErrNotFound
 	}
@@ -240,7 +241,7 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 				return store.Authenticated{}, store.ErrNotFound
 			}
 			// The session was already checked above; the touch only extends its life, so the request goes on.
-			log.Printf("session touch failed: %v", err)
+			log.Printf("session touch failed: %s", qmark.LogText(err))
 		} else {
 			sess.LastActiveAt = now
 			sess.ExpiresAt = nextExpires

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/google/uuid"
 )
 
@@ -298,7 +299,7 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 		err = s.dropUpload(cleanup, staging, id, nil)
 	}
 	if err != nil {
-		log.Printf("upload %s: published, cleanup failed: %v", id, err)
+		log.Printf("upload %s: published, cleanup failed: %s", id, qmark.LogText(err))
 	}
 	return f, nil
 }

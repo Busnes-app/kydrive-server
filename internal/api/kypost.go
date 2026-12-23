@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -177,7 +178,7 @@ func (s *Server) resolveKyPost(ctx context.Context) bool {
 		return s.unlinkKyPost(kypostUnauthorized, err)
 	case err != nil:
 		if s.kypost.peer.Load() != nil {
-			log.Printf("[KYPOST] KyIdentity lookup failed, keeping the current link: %v", err)
+			log.Printf("[KYPOST] KyIdentity lookup failed, keeping the current link: %s", qmark.LogText(err))
 			return false
 		}
 		return s.unlinkKyPost(kypostUnreachable, err)
@@ -208,7 +209,7 @@ func (s *Server) resolveKyPost(ctx context.Context) bool {
 func (s *Server) unlinkKyPost(reason string, err error) bool {
 	if prev, _ := s.kypost.state(); prev != reason {
 		if err != nil {
-			log.Printf("[KYPOST] not linked through KyIdentity (%s): %v", reason, err)
+			log.Printf("[KYPOST] not linked through KyIdentity (%s): %s", reason, qmark.LogText(err))
 		} else {
 			log.Printf("[KYPOST] not linked through KyIdentity (%s)", reason)
 		}
@@ -330,11 +331,11 @@ func (s *Server) kypostVerify(r *http.Request, event string, limit int, h func(*
 		if errors.Is(err, store.ErrNotFound) {
 			return "", hd.EventID, refuse(404, "no_user")
 		}
-		log.Printf("kypost %s: account lookup: %v", event, err)
+		log.Printf("kypost %s: account lookup: %s", event, qmark.LogText(err))
 		return "", hd.EventID, refuse(503, "unavailable")
 	}
 	if ok, err := s.inOrg(r, user, who.OrgID, "kypost"); err != nil {
-		log.Printf("kypost %s: org: %v", event, err)
+		log.Printf("kypost %s: org: %s", event, qmark.LogText(err))
 		return "", hd.EventID, refuse(503, "unavailable")
 	} else if !ok {
 		return "", hd.EventID, refuse(404, "no_user") // as an unknown subject, and audited
@@ -344,7 +345,7 @@ func (s *Server) kypostVerify(r *http.Request, event string, limit int, h func(*
 		return "", hd.EventID, refuse(404, "no_cell_peer")
 	}
 	if err != nil {
-		log.Printf("kypost %s: cell: %v", event, err)
+		log.Printf("kypost %s: cell: %s", event, qmark.LogText(err))
 		return "", hd.EventID, refuse(503, "unavailable")
 	}
 	if !s.allowAttempt("kypost:"+event+":"+user.ID, limit, time.Minute) {
@@ -353,7 +354,7 @@ func (s *Server) kypostVerify(r *http.Request, event string, limit int, h func(*
 	if event != kypostEventStatus {
 		on, err := s.kypostEnabled(r.Context(), user.ID, p)
 		if err != nil {
-			log.Printf("kypost %s: switch: %v", event, err)
+			log.Printf("kypost %s: switch: %s", event, qmark.LogText(err))
 			return user.ID, hd.EventID, refuse(503, "unavailable")
 		}
 		if !on {
@@ -424,7 +425,7 @@ func (s *Server) kypostTicket(r *http.Request, user *store.User, _ *kypostPeer, 
 	case errors.Is(err, drive.ErrDenied):
 		return refuse(404, "no_user")
 	case err != nil:
-		log.Printf("kypost ticket: %v", err)
+		log.Printf("kypost ticket: %s", qmark.LogText(err))
 		return refuse(503, "unavailable")
 	}
 	return kypostReply{status: 201, body: map[string]any{
@@ -441,7 +442,7 @@ func (s *Server) kypostStatusRoute(r *http.Request, user *store.User, p *kypostP
 		free, err = s.store.Drive().PeerFree(r.Context(), user.ID)
 	}
 	if err != nil {
-		log.Printf("kypost status: %v", err)
+		log.Printf("kypost status: %s", qmark.LogText(err))
 		return refuse(503, "unavailable")
 	}
 	return kypostReply{status: 200, body: map[string]any{"enabled": on, "free_bytes": free, "max_file_bytes": s.config.Drive.MaxFileSize}}
@@ -486,7 +487,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		return
 	}
 	if err != nil {
-		log.Printf("ticket upload: lookup: %v", err)
+		log.Printf("ticket upload: lookup: %s", qmark.LogText(err))
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
@@ -501,7 +502,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		return
 	}
 	if err != nil {
-		log.Printf("ticket upload: cell: %v", err)
+		log.Printf("ticket upload: cell: %s", qmark.LogText(err))
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
@@ -510,7 +511,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 		return
 	}
 	if on, err := s.kypostEnabled(r.Context(), t.Owner, p); err != nil {
-		log.Printf("ticket upload: switch: %v", err)
+		log.Printf("ticket upload: switch: %s", qmark.LogText(err))
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	} else if !on {
@@ -559,7 +560,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 	case errors.Is(err, drive.ErrDenied):
 		s.ticketRefuse(w, http.StatusNotFound, "not_found")
 	case err != nil:
-		log.Printf("ticket upload %s: %v", t.ID, err)
+		log.Printf("ticket upload %s: %s", t.ID, qmark.LogText(err))
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "unavailable")
 	case f == nil:
 		w.Header().Set("Upload-Offset", strconv.FormatInt(received, 10))

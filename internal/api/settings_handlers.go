@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/netallow"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -21,7 +22,7 @@ type ThemeUpdateRequest struct {
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	theme, err := s.store.Settings().GetSetting(r.Context(), "site_theme")
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		log.Printf("site theme unreadable, serving the default: %v", err)
+		log.Printf("site theme unreadable, serving the default: %s", qmark.LogText(err))
 	}
 	if theme == "" {
 		theme = "patina"
@@ -128,7 +129,7 @@ func (s *Server) loadExemptNetworks() {
 		list, err = s.combineExemptNetworks(stored)
 	}
 	if err != nil {
-		log.Printf("[SECURITY] stored rate-limit exempt networks ignored: %v", err)
+		log.Printf("[SECURITY] stored rate-limit exempt networks ignored: %s", qmark.LogText(err))
 		list, _ = s.combineExemptNetworks("")
 	}
 	s.exempt.Store(list)
