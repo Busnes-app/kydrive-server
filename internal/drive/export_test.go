@@ -447,6 +447,63 @@ const LeftBatch = leftBatch
 // FenceBatch is how many fences of each kind one prune transaction reconciles.
 const FenceBatch = fenceBatch
 
+// BusyBudget is how long one BeginReports call waits on busy orgs in all, BusyWait on one,
+// and PageWait the deadline of one page's transaction; PageAttempts is the most pages a call
+// tries, and TxGrace how far past a freeze's deadline its transaction_timeout lies.
+const (
+	BusyBudget   = busyBudget
+	BusyWait     = busyWait
+	PageWait     = pageWait
+	PageAttempts = pageAttempts
+	TxGrace      = txGrace
+)
+
+// SetTxTimeoutForTest turns the freezes' transaction_timeout off, so only the client's
+// deadline bounds them, or back on where the server has it.
+func SetTxTimeoutForTest(s *Store, on bool) { s.txTimeout = on && s.pg && serverHasTxTimeout(s) }
+
+func serverHasTxTimeout(s *Store) bool {
+	var v int
+	return s.db.QueryRow(`SELECT CAST(current_setting('server_version_num') AS INTEGER)`).Scan(&v) == nil && v >= 170000
+}
+
+// OrgBytes is orgBytes for org, read on its own.
+func OrgBytes(ctx context.Context, s *Store, org string) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, orgBytes, org).Scan(&n)
+	return n, err
+}
+
+// OrgUsages is orgBytes through orgUsageJoin: for every org, as BeginReports's full pass reads
+// it, or limited to orgs, as freezeReports reads a page.
+func OrgUsages(ctx context.Context, s *Store, orgs ...string) (map[string]int64, error) {
+	query, args := `SELECT o.id,`+orgUsageJoined+` FROM drive_orgs o`+orgUsageJoin(""), []any(nil)
+	if len(orgs) > 0 {
+		in := `?` + strings.Repeat(`,?`, len(orgs)-1)
+		for range 3 {
+			for _, org := range orgs {
+				args = append(args, org)
+			}
+		}
+		query = `SELECT o.id,` + orgUsageJoined + ` FROM drive_orgs o` + orgUsageJoin(in) + ` WHERE o.id IN (` + in + `)`
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var org string
+		var n int64
+		if err := rows.Scan(&org, &n); err != nil {
+			return nil, err
+		}
+		out[org] = n
+	}
+	return out, rows.Err()
+}
+
 // OrgPurgeTables are the tables purgeOrg deletes an org's rows from by org_id: each orgRows
 // step, the org key, and drive_workspaces, each through purgeWorkspace.
 func OrgPurgeTables() map[string]bool {

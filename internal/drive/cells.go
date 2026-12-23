@@ -74,35 +74,79 @@ func (s *Store) OrgHomeRegion(ctx context.Context, org string) (string, error) {
 
 var homeSlug = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
+// orgCell reads an org's home cell and whether drive_cells serves it, for ObjectPrefix.
+const orgCell = `SELECT o.id,o.home_region,EXISTS(SELECT 1 FROM drive_cells c WHERE c.cell=o.home_region) FROM drive_orgs o`
+
 // ObjectPrefix binds every hosted byte to its cell and organization.
 func (s *Store) ObjectPrefix(ctx context.Context, org string) (string, error) {
-	home, err := s.OrgHomeRegion(ctx, org)
+	var id, home string
+	var served bool
+	err := s.db.QueryRowContext(ctx, orgCell+` WHERE o.id=?`, org).Scan(&id, &home, &served)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
 	if err != nil {
 		return "", err
 	}
+	return s.objectPrefix(org, home, served)
+}
+
+// objectPrefix is ObjectPrefix's answer for org with home cell home, served when drive_cells
+// holds it.
+func (s *Store) objectPrefix(org, home string, served bool) (string, error) {
 	if !canonicalOrg(org) || !homeSlug.MatchString(home) || (!slices.Contains(s.tenancy.Cells, home) && org != s.tenancy.StaffOrg) {
 		return "", ErrDenied
 	}
-	if org != s.tenancy.StaffOrg {
-		var served int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_cells WHERE cell=?`, home).Scan(&served); err != nil {
-			return "", err
-		}
-		if served != 1 {
-			return "", ErrDenied
-		}
+	if org != s.tenancy.StaffOrg && !served {
+		return "", ErrDenied
 	}
 	return fmt.Sprintf("cells/%s/orgs/%s/", home, org), nil
 }
+
+// OrgPrefix is one org's ObjectPrefix answer: Prefix, or the error ObjectPrefix returns.
+type OrgPrefix struct {
+	Org, Prefix string
+	Err         error
+}
+
+// storagePage is how many orgs StoragePrefixes reads per query.
+const storagePage = 500
+
+// StoragePrefixes is ObjectPrefix for every org with storage in a served cell, in ID order,
+// reading 500 orgs a query instead of two queries an org. It includes tombstones, so sweeps
+// still remove what a purged org's cleanup missed.
+func (s *Store) StoragePrefixes(ctx context.Context) ([]OrgPrefix, error) {
+	var out []OrgPrefix
+	for after := ""; ; {
+		rows, err := s.db.QueryContext(ctx, orgCell+` WHERE o.home_region<>'' AND (`+cellServing("o")+`) AND o.id>? ORDER BY o.id LIMIT ?`, after, storagePage)
+		if err != nil {
+			return nil, err
+		}
+		n := 0
+		for rows.Next() {
+			var org, home string
+			var served bool
+			if err := rows.Scan(&org, &home, &served); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			p, err := s.objectPrefix(org, home, served)
+			out = append(out, OrgPrefix{Org: org, Prefix: p, Err: err})
+			after, n = org, n+1
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if n < storagePage {
+			return out, nil
+		}
+	}
+}
+
 func canonicalOrg(org string) bool {
 	id, err := uuid.Parse(org)
 	return err == nil && id.String() == org
-}
-
-// StorageOrgs is every org with storage in a served cell. It includes tombstones, so sweeps
-// still remove what a purged org's cleanup missed.
-func (s *Store) StorageOrgs(ctx context.Context) ([]string, error) {
-	return column(ctx, s.db, `SELECT id FROM drive_orgs WHERE home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
 }
 
 func searchOrgTriggers(d dialect) string {

@@ -30,7 +30,7 @@ func grant(t *testing.T, db *sql.DB, org string, ceiling int64) {
 // freeze freezes the reports and returns org's.
 func (o *orgs) freeze(t *testing.T, full bool, org string) (drive.PoolReport, bool) {
 	t.Helper()
-	reports, err := o.d.BeginReports(o.ctx, full, "")
+	reports, _, err := o.d.BeginReports(o.ctx, full, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestPoolOneBadOrgDoesNotStarveTheRest(t *testing.T) {
 	if _, err := o.db.Exec(`INSERT INTO drive_orgs(id,status,report_seq) VALUES('org-0','active',9223372036854775807)`); err != nil {
 		t.Fatal(err)
 	}
-	reports, err := o.d.BeginReports(o.ctx, true, "")
+	reports, _, err := o.d.BeginReports(o.ctx, true, "")
 	if err == nil || !strings.Contains(err.Error(), "org-0") {
 		t.Fatalf("no error for the unreportable org: %v", err)
 	}
