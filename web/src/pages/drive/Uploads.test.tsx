@@ -109,7 +109,7 @@ describe('upload queue', () => {
     expect(await screen.findByText('Done')).toBeTruthy();
   });
 
-  it.each([['in transit', 'network'], ['behind a proxy timeout', 504], ['while the server still completes it', 409]] as const)('keeps the staged bytes when completion fails %s, so Retry completes them', async (_, failure) => {
+  it.each([['in transit', 'network'], ['behind a proxy timeout', 504], ['while the storage grant is refreshed', 503], ['while the server still completes it', 409]] as const)('keeps the staged bytes when completion fails %s, so Retry completes them', async (_, failure) => {
     const { starts, calls } = server({ completeFails: [failure] });
     render(<Harness files={[new File(['ok'], 'ok.txt')]} onIdle={() => {}} />);
     fireEvent.click(screen.getByRole('button', { name: 'Go' }));

@@ -42,7 +42,7 @@ func recordOrgs(t *testing.T, d *drive.Store, db *sql.DB, ids ...string) {
 		t.Fatal(err)
 	}
 	for _, id := range ids {
-		if _, err := db.Exec(`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=99999999999 WHERE id=?`, id); err != nil {
+		if _, err := db.Exec(`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=unixepoch()+900 WHERE id=?`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -102,7 +102,7 @@ func setupMultiServer(t *testing.T) *multiAPI {
 	}
 	hash := testPasswordHash(t, "SuperSecretPass123!")
 	recordOrgs(t, st.Drive(), raw, "org-a", "org-b")
-	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until','99999999999',CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`) // as a successful poll leaves it
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`) // as a successful poll leaves it
 	users := [][4]string{{"staff", "admin", "active", testStaffOrg}}
 	for _, o := range []string{"a", "b"} {
 		users = append(users, [4]string{o + "1", "user", "active", "org-" + o}, [4]string{o + "2", "user", "active", "org-" + o}, [4]string{o + "-gone", "user", "active", "org-" + o})

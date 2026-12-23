@@ -46,7 +46,7 @@ func multiPostgres(t *testing.T) (config.DatabaseConfig, store.Store, *sql.DB, s
 	if _, err := d.ApplyOrgs(ctx, []suitedir.Org{{ID: "org-a", Status: suitedir.OrgActive, Revision: 1, Enabled: true}, {ID: "org-b", Status: suitedir.OrgActive, Revision: 1, Enabled: true}}, 1); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=99999999999 WHERE id IN ('org-a','org-b')`)
+	exec(`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=unixepoch()+900 WHERE id IN ('org-a','org-b')`)
 	root := t.TempDir()
 	var fileA string
 	for _, o := range []string{"a", "b"} {

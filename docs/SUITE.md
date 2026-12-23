@@ -39,6 +39,46 @@ the directory still lists the opposite state. In multi mode the directory owns t
 suite group's editor grant and an explicit archive; staff cannot override those two
 settings locally.
 
+### When KyIdentity cannot be reached
+
+On a multi-tenant install, people who are signed in keep reading, uploading, moving and
+deleting files for up to 24 hours after the last successful read of `GET /api/suite/orgs`, as
+do linked computers and service tokens. After that every request for a customer org answers 503 until a
+read succeeds. Nobody is signed out or unlinked, no local copy is removed, and everything
+works again by itself.
+
+- **Uploads go on up to the last storage ceiling KyIdentity gave the org**, for 24 hours after
+  it last answered a storage report. The first uploads may wait about 10 seconds. An org that
+  reaches that ceiling gets 413 until KyIdentity is back, even if its pool has room; around a
+  new storage report it can get 503 first, for about 20 seconds (longer with over 500
+  organizations). A lower
+  or withdrawn ceiling KyDrive has already received holds. After the 24 hours anything that
+  adds bytes answers 503 with `Retry-After`; an upload under way keeps what it sent and can
+  complete once KyIdentity answers, within its 24-hour session.
+- **A shared pool can be exceeded a little**, when another app is given room KyDrive's last
+  ceiling still covers. The next answered report settles it.
+- **Nobody can sign in anew**, and a hosted session still ends after 8 hours idle or 24 hours.
+- **A suspension made in KyIdentity meanwhile is late**, by up to 24 hours. What KyDrive has
+  already read (a disabled account, a suspended org) refuses at once.
+- **Nothing is deleted for good after the first hour.** Emptying old trash, versions and vault
+  trash, and purging deleted workspaces, orgs and members, pause until the next successful
+  read, so an org suspended meanwhile keeps its content. Trash and versions people delete
+  themselves still go at once.
+- **The upload limit is 24 hours, up to 15 minutes less if KyIdentity gives a shorter grant**
+  than its usual 15 minutes.
+- **All of it goes by the database clock.** If that clock is set back by more than 5 minutes,
+  KyDrive answers 503 until the next successful read or storage report, normally within about
+  a minute. A smaller step makes the limits longer by as much.
+- The log carries `ALERT suite orgs` from 10 minutes without a successful read.
+
+The 24 hours hold once every replica runs a release that has them. Until then an older replica
+stops uploads 15 minutes into an outage, and its reads shorten the limit to one hour for all.
+Do not deploy or roll back during an outage: an older release takes the recorded time as it
+is, and can go on emptying trash and purging for up to 24 hours after the last read. If you
+must, stop every replica, run
+`DELETE FROM server_settings WHERE key='orgs_fresh_until'` on the database, then start the
+older release: customer orgs answer 503 until it has read them.
+
 ### Multi-tenant polling
 
 Only the elected `scheduled-worker` reads the bulk `GET /api/suite/groups` feed, through

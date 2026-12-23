@@ -18,11 +18,12 @@ import (
 
 // The org storage pool (multi-tenant only, tenancy design D7 "Quotas"; contract KyIdentity's
 // POST /api/suite/storage). KyDrive reports each org's drive bytes and receives a ceiling it may
-// fill until the grant expires. Every grant figure lives on the org's drive_orgs row, so every
-// replica checks the same one inside the write's own transaction.
+// fill until the next answer, or for grantOutage while none comes. Every grant figure lives on
+// the org's drive_orgs row, so every replica checks the same one inside the write's own
+// transaction.
 
-// ErrPoolRefreshing reports that a write is waiting for an unanswered storage report,
-// not that a confirmed grant has run out of room.
+// ErrPoolRefreshing reports that a write is waiting for KyIdentity's answer to a storage
+// report, not that KyIdentity refused it or that a confirmed grant has run out of room.
 var ErrPoolRefreshing = errors.New("storage grant refreshing")
 
 var (
@@ -98,6 +99,29 @@ func orgTurn(ctx context.Context, org string) (release func(), err error) {
 // GrantTTL is the longest a grant lives, in seconds (KyIdentity answers ttl_seconds 900). It
 // counts from when the report was frozen, by database time, so a slow answer only shortens it.
 const GrantTTL = 900
+
+// grantOutage is how long, in seconds, the last ceiling KyIdentity gave still counts past its
+// expiry when no report has been answered since: OrgsMaxAge after the report it answered, so
+// uploads outlast a KyIdentity outage as long as everything else does.
+// A grant shorter than GrantTTL ends this much sooner: with KyIdentity's 900 s it is the full
+// 24 hours, and with any shorter one at most 15 minutes less.
+const grantOutage = int64(OrgsMaxAge/time.Second) - GrantTTL
+
+// slackSeconds is clockSlack in seconds; grantAhead is the furthest a grant this code recorded
+// can expire from now, with it. Further ahead, the database clock was set back.
+const (
+	slackSeconds = int64(clockSlack / time.Second)
+	grantAhead   = GrantTTL + slackSeconds
+)
+
+// answerWait is how long, in seconds, growth waits for a report's answer at the report's own
+// figure, so that the grant the answer replaces is not spent twice. It is the suite client's
+// request timeout and ends within poolRetryCap. A report unanswered for longer is an outage:
+// the last ceiling counts again. It counts from the freeze, not from each request: an outage
+// sends the report again every 10 s, and waiting each time would stop uploads for all of it.
+// So when a resent report is answered, writes made since the first 10 s may have used the old
+// ceiling: a bounded overshoot of the shared pool, never of the last ceiling.
+const answerWait = 10
 
 // reportWant is the headroom asked for: 1 GiB, or twice the growth since the last report.
 const reportWant = 1 << 30
@@ -216,9 +240,14 @@ type execQueryer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-// poolFits admits extra > 0 more bytes for org only within an unexpired grant. While a report
-// is unanswered its frozen snapshot is the limit, so the grant that answer replaces is never
-// spent twice. A missing or expired grant can be retried while its report is unanswered.
+// poolFits admits extra > 0 more bytes for org only within the last ceiling KyIdentity gave,
+// for grantOutage past its expiry at most; database time decides. For answerWait after a report
+// is frozen its snapshot is the limit. An answer replaces the ceiling at once, a lower one or
+// none (unknown_org) included. ErrPoolRefreshing means KyIdentity has not answered, or not for
+// too long, or only a report from before an outage that just ended, or with an expiry that only
+// a clock set back explains; an answer that leaves no room is ErrQuota, and so is a stale org's
+// expired grant, because KyIdentity did answer. In an outage a full ceiling is ErrQuota too,
+// after a short ErrPoolRefreshing around each new report: until it is frozen and for answerWait.
 //
 // When commit is true on PostgreSQL, poolFits acquires the org's transaction-scoped quota
 // advisory lock before reading drive_orgs (FOR SHARE) and orgBytes. In READ COMMITTED, the
@@ -236,31 +265,38 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, r
 			return err
 		}
 	}
-	var seeded, inflight, due bool
+	var seeded, inflight, due, stale bool
 	var ceiling sql.NullInt64
-	var expires, reported, now int64
+	var expires, reported, sent, now int64
 	forShare := ""
 	if lock {
 		forShare = " FOR SHARE"
 	}
-	err := q.QueryRowContext(ctx, `SELECT seeded=1,grant_ceiling,grant_expires,report_inflight=1,report_used,report_due=1,unixepoch() FROM drive_orgs WHERE id=?`+forShare, org).Scan(&seeded, &ceiling, &expires, &inflight, &reported, &due, &now)
+	err := q.QueryRowContext(ctx, `SELECT seeded=1,grant_ceiling,grant_expires,report_inflight=1,report_used,report_sent,report_due=1,report_stale>0,unixepoch() FROM drive_orgs WHERE id=?`+forShare, org).Scan(&seeded, &ceiling, &expires, &inflight, &reported, &sent, &due, &stale, &now)
 	if err != nil {
 		return err
 	}
 	if seeded { // the staff org holds no customer content and has no pool
 		return nil
 	}
-	if !ceiling.Valid || expires <= now {
-		if inflight {
-			return ErrPoolRefreshing
-		}
-		if !ceiling.Valid {
-			return ErrGrantMissing
-		}
+	if ceiling.Valid && expires == 0 { // answered unknown_org: refused, however long ago
+		return ErrGrantMissing
+	}
+	if !ceiling.Valid && !inflight {
+		return ErrGrantMissing
+	}
+	if expires > now+grantAhead { // the database clock was set back: no telling how old it is
+		return ErrPoolRefreshing
+	}
+	if stale && expires <= now {
 		return ErrGrantExpired
 	}
+	if !ceiling.Valid || expires+grantOutage <= now {
+		return ErrPoolRefreshing
+	}
 	budget := ceiling.Int64
-	if inflight {
+	waiting := inflight && now-sent < answerWait
+	if waiting {
 		budget = min(budget, reported)
 	}
 	var used int64
@@ -268,7 +304,13 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, r
 		return err
 	}
 	if extra > budget-used {
-		if inflight && extra <= ceiling.Int64-used {
+		if waiting && extra <= ceiling.Int64-used {
+			return ErrPoolRefreshing
+		}
+		// Past its expiry with a new report due or just sent, the ceiling answers a report from
+		// before an outage and does not speak for what was stored since: wait for the next answer.
+		// While the outage lasts that wait ends answerWait after the report is frozen.
+		if expires <= now && (waiting || due && !inflight) {
 			return ErrPoolRefreshing
 		}
 		return ErrGrantExhausted
@@ -314,6 +356,10 @@ const reportPage = 500
 // every page freezes, and a bound on the call when they time out.
 const pageAttempts = reportPage / freezePage
 
+// grantLasts reports that a grant with left seconds to its expiry needs no renewal yet. One
+// that expires too far ahead (grantAhead) needs it: until then it admits nothing.
+func grantLasts(left int64) bool { return left > GrantTTL/2 && left <= grantAhead }
+
 // freezePage is the most orgs one freezeReports transaction locks: its quota locks are entries
 // in PostgreSQL's shared lock table, and each org's writers wait while the page holds them.
 const freezePage = 100
@@ -345,7 +391,7 @@ var errOrgBusy = errors.New("drive: org busy")
 
 // BeginReports freezes up to 500 reports (the contract's batch): every unanswered one, and,
 // for orgs not fenced by a stale answer, each one due (report_due) or, when full, each whose
-// drive bytes changed, that has no grant, or whose grant has less than half its life left.
+// drive bytes changed, that has no grant, or whose grant has less than half its life left (grantLasts).
 // The candidates are read in one query, and each page of up to freezePage freezes in one
 // transaction (freezeReports) that takes no lock it would wait for and ends within pageWait:
 // an org a writer holds is left to freezeReport afterwards, in its own transaction that ends
@@ -370,8 +416,8 @@ func (s *Store) BeginReports(ctx context.Context, full bool, after string) ([]Po
 	query, args := candidates+live+`(`+due+`) ORDER BY o.id`, []any{after}
 	if full {
 		// Batch the idle reconciliation reads; only candidates need a transaction.
-		query = candidates + orgUsageJoin("") + live + `(CASE WHEN ` + due + ` OR o.grant_ceiling IS NULL OR o.grant_expires-unixepoch()<=? THEN true ELSE ` + orgUsageJoined + `<>o.report_used END) ORDER BY o.id`
-		args = append(args, GrantTTL/2)
+		query = candidates + orgUsageJoin("") + live + `(CASE WHEN ` + due + ` OR o.grant_ceiling IS NULL OR o.grant_expires-unixepoch()<=? OR o.grant_expires-unixepoch()>? THEN true ELSE ` + orgUsageJoined + `<>o.report_used END) ORDER BY o.id`
+		args = append(args, GrantTTL/2, grantAhead)
 	}
 	orgs, err := column(ctx, s.db, query, args...)
 	if err != nil && full && ctx.Err() == nil {
@@ -539,7 +585,7 @@ func (s *Store) freezeReports(ctx context.Context, orgs []string) (out []PoolRep
 				continue
 			}
 			u := used[r.OrgID]
-			if !o.due && u == r.UsedBytes && !o.nogrant && o.left > GrantTTL/2 {
+			if !o.due && u == r.UsedBytes && !o.nogrant && grantLasts(o.left) {
 				continue
 			}
 			if u > maxReportBytes || r.Seq == 1<<63-1 {
@@ -637,7 +683,7 @@ func (s *Store) freezeReport(parent context.Context, org string, wait time.Durat
 		if err := tx.QueryRowContext(ctx, orgBytes, org).Scan(&used); err != nil {
 			return err
 		}
-		if !due && used == r.UsedBytes && !nogrant && left > GrantTTL/2 {
+		if !due && used == r.UsedBytes && !nogrant && grantLasts(left) {
 			return nil
 		}
 		if used > maxReportBytes || r.Seq == 1<<63-1 {
@@ -657,7 +703,8 @@ func (s *Store) freezeReport(parent context.Context, org string, wait time.Durat
 }
 
 // ErrStaleReport is a stale answer: KyIdentity holds a higher sequence (a restored database).
-// The org keeps its grant until it expires and is not reported again until an operator runs
+// The org keeps its grant until it expires (this is an answer, so no grantOutage) and is not
+// reported again until an operator runs
 // AdvanceReportSeq past the sequence KyIdentity holds; KyDrive never jumps to it on its own.
 var ErrStaleReport = errors.New("drive: storage report is stale")
 
@@ -679,7 +726,9 @@ func (s *Store) ApplyReports(ctx context.Context, results []suitedir.StorageResu
 				}
 				// A ceiling outside [used, used+want] breaks the contract: no grant, fail closed,
 				// and the next pass reports again. Over the pool the grant is 0: ceiling=used.
-				_, err = tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=CASE WHEN report_used<=?1 AND ?1-report_used<=report_want THEN ?1 END,grant_expires=CASE WHEN report_used<=?1 AND ?1-report_used<=report_want THEN report_sent+?2 ELSE 0 END,report_inflight=0,report_due=CASE WHEN report_used<=?1 AND ?1-report_used<=report_want THEN report_due ELSE 1 END WHERE id=?3 AND seeded=0 AND report_inflight=1 AND report_seq=?4`, r.CeilingBytes, r.TTLSeconds, r.OrgID, r.Seq)
+				// An answer to a report older than its ttl (an outage just ended), or sent in what is
+				// now the future (the clock was set back), is due again at once.
+				_, err = tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=CASE WHEN report_used<=?1 AND ?1-report_used<=report_want THEN ?1 END,grant_expires=CASE WHEN report_used<=?1 AND ?1-report_used<=report_want THEN report_sent+?2 ELSE 0 END,report_inflight=0,report_due=CASE WHEN report_used<=?1 AND ?1-report_used<=report_want AND report_sent+?2>unixepoch() AND report_sent<=unixepoch()+?5 THEN report_due ELSE 1 END WHERE id=?3 AND seeded=0 AND report_inflight=1 AND report_seq=?4`, r.CeilingBytes, r.TTLSeconds, r.OrgID, r.Seq, slackSeconds)
 			case "stale":
 				var res sql.Result
 				// The answer carries KyIdentity's sequence, at least the one sent.
@@ -691,7 +740,8 @@ func (s *Store) ApplyReports(ctx context.Context, results []suitedir.StorageResu
 				}
 			case "unknown_org":
 				// The answer carries no sequence; only one report per org is ever unanswered.
-				_, err = tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0 WHERE id=? AND seeded=0 AND report_inflight=1`, r.OrgID)
+				// Ceiling 0 without an expiry records the refusal: NULL is an org without an answer.
+				_, err = tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=0,grant_expires=0,report_inflight=0 WHERE id=? AND seeded=0 AND report_inflight=1`, r.OrgID)
 			default:
 				err = fmt.Errorf("drive: storage answer %q", r.Result)
 			}

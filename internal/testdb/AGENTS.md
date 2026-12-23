@@ -18,6 +18,7 @@ Owns test-only database provisioning and teardown. Never imported by production 
 ## Verification
 - `go test ./...` (SQLite)
 - `KY_TEST_POSTGRES_DSN=... go test -count=1 ./...` (PostgreSQL; CI's `postgres` job)
+- That server needs `max_locks_per_transaction=1024`, `max_pred_locks_per_transaction=1024` and `max_pred_locks_per_relation=32` (the default's 32), as CI's sets them: the tests share both lock tables, and with the defaults a parallel run can end in `out of shared memory` (SQLSTATE 53200).
 
 ## Child DOX Index
 - `migrated/` — SQLite fixture templates. Keep it separate so migration tests can import `testdb` without importing their own package.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -86,6 +87,34 @@ func TestMultiTenantSubjectIsOneAccount(t *testing.T) {
 	}
 	if err := insert("s1", "scim"); err != nil {
 		t.Fatalf("index reaches past kysignon: %v", err)
+	}
+}
+
+// A successful poll is trusted for 24 hours: an org is served a minute before they are over and
+// held a minute after. A suspension the mirror has read counts at once in between.
+func TestOrgMirrorIsTrustedForADay(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	ctx, d := o.ctx, o.d
+	for _, c := range []struct {
+		ago    time.Duration
+		served bool
+	}{{0, true}, {24*time.Hour - time.Minute, true}, {24*time.Hour + time.Minute, false}} {
+		if _, err := d.ApplyOrgs(ctx, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		o.exec(t, `UPDATE server_settings SET value=CAST(CAST(value AS BIGINT)-? AS TEXT) WHERE key='orgs_fresh_until'`, int64(c.ago/time.Second))
+		if ok, held, err := d.Standing(ctx, "a1", drive.Member); err != nil || ok != c.served || held == c.served {
+			t.Fatalf("%s after the poll: ok=%v held=%v %v, want served=%v", c.ago, ok, held, err, c.served)
+		}
+		if !c.served {
+			continue
+		}
+		o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
+		if ok, held, err := d.Standing(ctx, "a1", drive.Member); err != nil || ok || held {
+			t.Fatalf("%s after the poll, suspended: ok=%v held=%v %v, want a refusal", c.ago, ok, held, err)
+		}
+		o.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
 	}
 }
 
