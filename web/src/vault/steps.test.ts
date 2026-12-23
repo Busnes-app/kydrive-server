@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FakeLocks, FakeVault, seal } from './fake.test-support';
-import { DeviceWiped, VaultRefused, VaultSession, fingerprint } from './client';
+import { AckRequired, DeviceWiped, VaultRefused, VaultSession, fingerprint } from './client';
 import type { Transport } from './bridge';
 
 // steps counts what a write costs on a slow connection: requests, and rounds of them. A round is
@@ -138,6 +138,48 @@ it('believes a refusal only from answers asked for in order', async () => {
     expect([code, fake.runs.length - before]).toEqual([code, runs]);
   }
   expect(count(/^POST .*\/items\//)).toBe(0);
+});
+
+it('asks to acknowledge a restart only after answers asked for in order, also the one it acknowledges itself', async () => {
+  const { s, vault, add } = await ready();
+  fake.outcomes.push({ code: 'ack_required', ack: 'h' });
+  await s.loadTree();
+  expect(asked.filter(a => /\/feed\?/.test(a))).toHaveLength(2); // the second run asked in order, and asks nothing of the user
+  fake.outcomes.push({ code: 'ack_required', ack: 'h' }, { code: 'ack_required', ack: 'h' });
+  await expect(s.loadTree()).rejects.toBeInstanceOf(AckRequired);
+  // A restart this page posted: the early answer about it is not acknowledged either.
+  await s.loadTree();
+  await add('second');
+  fake.feed.get(vault)!.pop();
+  await expect(s.loadTree()).rejects.toThrow('older than');
+  const before = fake.runs.length;
+  await s.acceptRestart(await s.discardOffer());
+  expect(fake.runs.slice(before).filter(r => r.action === 'rollbackOpen').map(r => r.input.Acknowledge)).toEqual([[], [], ['restart-1']]);
+});
+
+it('signs nothing for the next file until a check passed after the one that got no answer', async () => {
+  const { s, vault } = await ready();
+  const file = (name: string) => s.upload(vault, '', new File([name], name), name, () => {});
+  const sealed = vi.spyOn(fake.bridge, 'call');
+  const seals = () => sealed.mock.calls.filter(([a]) => a === 'sealBegin' || a === 'intentCreate').length;
+  let placed = false;
+  const real = fake.fetch;
+  fake.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (placed && String(input).includes('/vault-witness/feed-')) throw new TypeError('network');
+    const r = await real(input, init);
+    placed ||= init?.method === 'POST' && String(input).includes('/items/');
+    return r;
+  }) as typeof fake.fetch;
+  await expect(file('one')).rejects.toThrow('network'); // the check that follows the first file
+  expect(placed).toBe(true);
+  const signed = seals();
+  await expect(file('two')).rejects.toThrow('network');
+  expect(seals()).toBe(signed);
+  fake.fetch = real;
+  await file('three');
+  expect(seals()).toBeGreaterThan(signed);
+  expect(s.list('').map(i => i.name).sort()).toEqual(['first', 'one', 'three']);
+  vi.restoreAllMocks();
 });
 
 it('leaves no early request going when a check ends', async () => {

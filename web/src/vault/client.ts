@@ -180,7 +180,7 @@ const REFUSALS: Record<string, string> = {
   cancelled_damaged: CANCELLED_DAMAGED,
   intent_damaged: 'A change this device stored for this workspace is damaged. The workspace stays closed; tell your administrator.',
   seen_refused: 'Can\'t check this workspace against your other devices. Tell your administrator.',
-  seen_behind: UNRECORDED,
+  seen_behind: 'Your account\'s record of this workspace is older than its witness says. Try again shortly. If this stays, tell your administrator.',
   unrecorded: UNRECORDED,
   reserve_missing: NO_RESERVE_CONFIG,
 };
@@ -204,7 +204,8 @@ async function together<T>(work: Promise<T>[]): Promise<T[]> {
 
 // VaultRefused is a vault the rollback check closed: nothing is shown, and what was goes.
 export class VaultRefused extends Error {}
-// NotRecorded is a check that got no answer from the account's record. Like a lost connection it
+// NotRecorded is a check that got no answer from the account's record (unrecorded; an older record
+// than its witness signed, seen_behind, is a refusal). Like a lost connection it
 // says nothing about the files: an earlier check's list may stay on the screen.
 export class NotRecorded extends VaultRefused {}
 // SeenRefused is the account's record refusing this device (seen_refused): a restore or a reset
@@ -950,16 +951,17 @@ export class VaultSession {
 
   // unmoved asks each witness once more, all at once, after the device's run: for the members, for
   // every feed log the device compared (the epoch after the newest included) and for the seen-heads
-  // record. A witness's log only grows, so a head that is still the one the device was given was
-  // the head all the time between. If all are, then the members, the feed, the record and the
-  // witnesses all stood as the device compared them at one moment: the one this began. That is the
-  // moment a check vouches for, whatever the order of the answers before it. What moves later is
-  // the next check's to find, and the server refuses a write on an older head.
+  // record. A witness's log only grows, so if each still names the head the device was given, the
+  // members, the feed, the record and the witnesses all stood as the device compared them, as far
+  // as the witnesses' signed answers tell. If not, the check runs again.
+  // That is what signed checkpoints less than five minutes old can prove, no more. The server
+  // relays them, and nothing ties one to the question: it may give a genuine one again while the
+  // witness is further. So a change it holds back shows five minutes later at the latest, and a
+  // check never proves that nothing moved at this very moment.
   // A witness restored meanwhile (restored_ms) counts as moved: the device judges that stamp.
   // The WebAssembly verifies the members' and the feed's last checkpoints like the first ones. It
-  // has no call for the seen-heads witness's alone, and a 404 is never signed: there a server that
-  // answers falsely gains nothing over giving the device the same answer during the run, a genuine
-  // checkpoint less than five minutes old or that 404.
+  // has no call for the seen-heads witness's alone, and a 404 is never signed: those two are only
+  // compared with what the device was given.
   private async unmoved(vault: string, seen: SeenRecord, shown: Head): Promise<boolean> {
     const given = [...this.checkpoints], before = this.need(vault).checkpoint;
     // Members that moved are found again, and opened, by the next run.
@@ -1054,9 +1056,10 @@ export class VaultSession {
       }
       await settled();
       // Another device's write between two of the early answers can look like a rollback. Only
-      // answers asked for in order are believed when they refuse, also the last that is behind. An
-      // unrecorded vault is one whose record had no answer, whatever the order.
-      const refused = r.code === 'behind' ? attempt > 0 : r.code !== 'ack_required' && r.code !== 'unrecorded' && !(SHOWN.has(r.code) && r.shown);
+      // answers asked for in order are believed when they refuse or ask to acknowledge a restart,
+      // also the last that is behind. An unrecorded vault is one whose record had no answer,
+      // whatever the order.
+      const refused = r.code === 'behind' ? attempt > 0 : r.code !== 'unrecorded' && !(SHOWN.has(r.code) && r.shown);
       if (refused && early.length) { ordered = true; attempt--; continue; }
       if (r.code === 'behind' && attempt < 2) continue;
       if (SHOWN.has(r.code) && r.shown) {
@@ -1102,7 +1105,7 @@ export class VaultSession {
     if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
     void vault;
     if (r.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
-    throw new (r.code === 'unrecorded' || r.code === 'seen_behind' ? NotRecorded : VaultRefused)(REFUSALS[r.code] ?? REFUSED);
+    throw new (r.code === 'unrecorded' ? NotRecorded : VaultRefused)(REFUSALS[r.code] ?? REFUSED);
   }
 
   // markReduced keeps reduced assurance until the user opens: a shown head the device called
@@ -1166,7 +1169,8 @@ export class VaultSession {
   // that first reconcile: nothing could change this vault's intents or floors in between, so it
   // is not run twice.
   // members gives the members' checkpoint to sign and send with: that check's own if it asked for it
-  // in the last 30 seconds, else a new one.
+  // in the last 30 seconds, else a new one. The server could give an older one again anyway
+  // (unmoved), so this proves no less.
   private async write<T>(vault: string, entry: (members: () => Promise<Checkpoint>) => Promise<Record<string, unknown>>, send: (header: string, members: () => Promise<Checkpoint>) => Promise<T>): Promise<T> {
     return this.saved(() => this.locked(vault, async () => {
       if (this.verified !== vault) await this.check();
@@ -1349,6 +1353,8 @@ export class VaultSession {
 
   private async seal(target: string, file: File, progress: (fraction: number) => void, replace?: Item): Promise<Sending> {
     this.need(target);
+    // Nothing is signed after a check that did not pass, such as the one that closed the file before.
+    if (this.checked !== target) await this.sync();
     const id = replace?.id ?? crypto.randomUUID();
     await this.fresh(); // the manifest names the head of the newest verified checkpoint
     const handle = this.b.call<number>('sealBegin', { File: id, Number: replace ? replace.latest + 1 : 1 });

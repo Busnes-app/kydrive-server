@@ -1513,6 +1513,14 @@ describe('EncryptedDrive', () => {
     expect(screen.getByText('a.txt')).toBeTruthy();
   });
 
+  it('a refresh that meets a record older than its witness signed takes the files off the screen', async () => {
+    const { refresh } = await opened();
+    fake.outcomes.push({ code: 'seen_behind' }, { code: 'seen_behind' });
+    refresh();
+    expect(await screen.findByText(/older than its witness says/)).toBeTruthy();
+    nothingShown();
+  });
+
   it('a refusal in a batch of uploads stops it and takes the files off the screen', async () => {
     const { vault, after } = await opened();
     after(() => unsigned(vault));
