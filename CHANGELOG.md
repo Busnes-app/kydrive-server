@@ -7,7 +7,8 @@ Interface and behaviour changes, newest first.
 - **Retry no longer saves a file twice in an encrypted workspace.** When the connection was lost
   just as a file was saved, the upload showed an error, and Retry saved the file a second time.
   The page now says that the file may already be saved and checks that by itself. If it can't,
-  Retry looks for the file first and only does what is missing.
+  Retry looks for the file first and only does what is missing. This also holds when a proxy
+  answers with an error in place of the server.
 - **Saving to an encrypted workspace takes about half as long.** The page asked for the same
   things several times in each check, one after another. It now asks once and asks for things
   that don't depend on each other together. A small file needs 28 rounds of requests instead of

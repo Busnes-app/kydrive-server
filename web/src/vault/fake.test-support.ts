@@ -477,6 +477,7 @@ export class FakeVault {
       const u = this.uploads.get(m[1])!;
       if (!u || u.done) return json({ error: 'not found' }, 404);
       if (method === 'GET') return json({ received: u.parts.reduce((n, p) => n + p.length, 0) });
+      if (method === 'DELETE') { u.done = true; return json(null, 204); }
       if (m[2]) { u.done = true; this.commit(u.vault, { intent: header('KyDrive-Vault-Intent').id }); const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
       u.parts.push(body);
       return json(null, 204, { 'Upload-Offset': String(u.parts.reduce((n, p) => n + p.length, 0)) });
