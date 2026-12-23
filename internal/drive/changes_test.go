@@ -144,7 +144,7 @@ var mutators = []mutatorCase{
 			t.Fatal(err)
 		}
 		return func() ([]string, error) {
-			_, f, err := e.d.TicketUpload(drive.WithPeer(e.ctx, livePeer), objects.DirTree(staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc"))
+			_, f, _, err := e.d.TicketUpload(drive.WithPeer(e.ctx, livePeer), objects.DirTree(staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc"))
 			if err != nil {
 				return nil, err
 			}

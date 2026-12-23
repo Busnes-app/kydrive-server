@@ -309,13 +309,16 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 
 // completedUpload is the file user's session id saved, as its completion answered: for uploadTTL
 // after it was saved, a completion whose answer was lost can be sent again and never saves twice.
+// The file may have moved since: user needs edit access where it is now, and a peer finds it only
+// while it is live in the peer folder.
 func (s *Store) completedUpload(ctx context.Context, user, id string) (File, error) {
 	var f File
-	var stored string
-	err := s.db.QueryRowContext(ctx, `SELECT r.file,r.workspace,r.parent,r.name,r.revision,v.size,v.digest,v.blob,v.sealed,v.created,COALESCE(NULLIF(v.mtime,''),v.created)
-FROM drive_upload_receipts r JOIN drive_versions v ON v.file_id=r.file AND v.revision=r.revision
+	var stored, workspace, parent string // the last two: where it is now
+	var trashed bool
+	err := s.db.QueryRowContext(ctx, `SELECT r.file,r.workspace,r.parent,r.name,r.revision,v.size,v.digest,v.blob,v.sealed,v.created,COALESCE(NULLIF(v.mtime,''),v.created),f.workspace,f.parent,f.trashed
+FROM drive_upload_receipts r JOIN drive_versions v ON v.file_id=r.file AND v.revision=r.revision JOIN drive_files f ON f.id=r.file
 WHERE r.session=? AND r.owner=? AND r.saved>?`, id, user, time.Now().Add(-uploadTTL).Unix()).
-		Scan(&f.ID, &f.Workspace, &f.Parent, &stored, &f.Revision, &f.Size, &f.Digest, &f.Blob, &f.Sealed, &f.Modified, &f.Mtime)
+		Scan(&f.ID, &f.Workspace, &f.Parent, &stored, &f.Revision, &f.Size, &f.Digest, &f.Blob, &f.Sealed, &f.Modified, &f.Mtime, &workspace, &parent, &trashed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return File{}, ErrDenied
 	}
@@ -326,10 +329,13 @@ WHERE r.session=? AND r.owner=? AND r.saved>?`, id, user, time.Now().Add(-upload
 		return File{}, err
 	}
 	file := f.ID
-	if f.Revision == 1 { // a new file, so the same access as in Upload
+	if isPeer(ctx) { // it adds files, so it is asked as if to add this one here
+		if trashed {
+			return File{}, ErrDenied
+		}
 		ctx, file = peerOp(ctx, peerAdd), ""
 	}
-	if err := authorizeItem(ctx, s.db, user, f.Workspace, f.Parent, file, 2); err != nil {
+	if err := authorizeItem(ctx, s.db, user, workspace, parent, file, 2); err != nil {
 		return File{}, err
 	}
 	return f, nil

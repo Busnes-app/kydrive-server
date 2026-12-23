@@ -17,7 +17,9 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
+	"github.com/Busnes-app/kydrive-server/internal/testdb/migrated"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -315,7 +317,7 @@ func TestTicketSentAgain(t *testing.T) {
 		t.Fatalf("%+v", tk)
 	}
 	body := strings.NewReader("abc")
-	if n, again, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, body); err != nil || n != 3 || again == nil || *again != *first || body.Len() != 0 {
+	if n, again, _, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, body); err != nil || n != 3 || again == nil || *again != *first || body.Len() != 0 {
 		t.Fatalf("%d %+v %v, %d bytes unread, want %+v", n, again, err, body.Len(), first)
 	}
 	if saved() != before || events() != told || e.count(t, `SELECT COUNT(*) FROM drive_upload_sessions`) != 0 {
@@ -324,11 +326,11 @@ func TestTicketSentAgain(t *testing.T) {
 	// A request that read the ticket before the first one spent it.
 	early := tk
 	early.Spent = false
-	if _, again, err := e.put(early, 0, "abc"); err != nil || again == nil || again.ID != first.ID || events() != told {
-		t.Errorf("at the same time: %+v %v, %d events, want %d", again, err, events(), told)
+	if _, again, saves, err := e.d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), early, 0, 3, strings.NewReader("abc")); err != nil || again == nil || again.ID != first.ID || saves || events() != told {
+		t.Errorf("at the same time: %+v, the first %v, %v, %d events, want %d", again, saves, err, events(), told)
 	}
 	rotated := drive.WithPeer(e.ctx, drive.Peer{SwitchDefault: true, Live: func() bool { return true }, Pairing: "pairing-2"})
-	if _, f, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
+	if _, f, _, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Errorf("another pairing: %+v %v", f, err)
 	}
 	// A spent ticket takes no live one's place.
@@ -342,6 +344,130 @@ func TestTicketSentAgain(t *testing.T) {
 	noErr(t, "purge", drive.ExecSQL(e.ctx, e.d, `DELETE FROM drive_versions WHERE file_id=?`, first.ID))
 	if _, f, err := e.put(tk, 0, "abc"); !errors.Is(err, drive.ErrDenied) || f != nil || saved() != before-1 {
 		t.Errorf("its file is gone: %+v %v", f, err)
+	}
+}
+
+// A repeated request answers only for a file the caller may still add or change where it is now.
+// A refusal saves nothing.
+func TestCompletionSentAgainAfterTheFileLeft(t *testing.T) {
+	t.Parallel()
+	e := newPeerEnv(t)
+	ctx := e.ctx
+	var tk drive.Ticket
+	move := func(f drive.File, to drive.Location) drive.File {
+		t.Helper()
+		f, err := e.d.MoveFile(ctx, "worker", f.ID, f.Revision, to)
+		noErr(t, "move", err)
+		return f
+	}
+	for _, spent := range []bool{true, false} {
+		read := e.ticket(t, "worker", "sent.txt", 3)
+		tk = read()
+		_, f, err := e.put(tk, 0, "abc")
+		noErr(t, "put", err)
+		tk = read()
+		tk.Spent = spent
+		before := e.count(t, `SELECT COUNT(*) FROM drive_versions`)
+		again := func(what string, answered bool) {
+			t.Helper()
+			_, got, err := e.put(tk, 0, "abc")
+			if answered && (err != nil || got == nil || *got != *f) || !answered && (!errors.Is(err, drive.ErrDenied) || got != nil) {
+				t.Errorf("%s, spent %v: %+v %v, want answered %v", what, spent, got, err, answered)
+			}
+			if n := e.count(t, `SELECT COUNT(*) FROM drive_versions`); n != before {
+				t.Errorf("%s: %d versions, want %d", what, n, before)
+			}
+		}
+		at := move(*f, drive.Location{Workspace: e.home, Parent: e.attachments, Name: fmt.Sprint("renamed ", spent)})
+		again("renamed in the folder", true)
+		at = move(at, drive.Location{Workspace: e.home, Name: at.Name})
+		again("moved out of the folder", false)
+		at = move(at, drive.Location{Workspace: e.home, Parent: e.attachments, Name: at.Name})
+		again("moved back", true)
+		noErr(t, "trash", drive.ExecSQL(ctx, e.d, `UPDATE drive_files SET trashed=true WHERE id=?`, at.ID))
+		again("trashed", false)
+	}
+
+	// A person who may not change it where it is now.
+	staging := objects.DirTree(e.staging)
+	u, err := e.d.StartUpload(ctx, "worker", drive.UploadSession{Workspace: e.shared, Name: "team.bin", Size: 0}, 10)
+	noErr(t, "start", err)
+	complete := func() (drive.File, error) {
+		return e.d.CompleteUpload(ctx, staging, objects.Dir(e.blobs), "worker", u.ID)
+	}
+	f, err := complete()
+	noErr(t, "complete", err)
+	other, err := e.d.CreateWorkspace(ctx, "admin", "Other", 100)
+	noErr(t, "workspace", err)
+	noErr(t, "elsewhere", drive.ExecSQL(ctx, e.d, `UPDATE drive_files SET workspace=? WHERE id=?`, other.ID, f.ID))
+	if got, err := complete(); !errors.Is(err, drive.ErrDenied) || got.ID != "" {
+		t.Errorf("in a workspace of others: %+v %v", got, err)
+	}
+	noErr(t, "back", drive.ExecSQL(ctx, e.d, `UPDATE drive_files SET workspace=?,trashed=true WHERE id=?`, e.shared, f.ID))
+	if got, err := complete(); err != nil || got != f {
+		t.Errorf("in the trash of a workspace the person edits: %+v %v", got, err)
+	}
+}
+
+// A client that goes away while its file is saved leaves a spent ticket, not a live one.
+func TestTicketSpentWithoutItsClient(t *testing.T) {
+	t.Parallel()
+	e := newPeerEnv(t)
+	read := e.ticket(t, "worker", "gone.txt", 3)
+	ctx, leave := context.WithCancel(e.peer)
+	defer leave()
+	now := make(chan struct{})
+	close(now)
+	_, f, first, err := e.d.TicketUpload(ctx, objects.DirTree(e.staging), completionStartStore{objects.Dir(e.blobs), leave, now}, read(), 0, 3, strings.NewReader("abc"))
+	if err != nil || f == nil || !first || ctx.Err() == nil {
+		t.Fatalf("%+v, the first %v, %v", f, first, err)
+	}
+	if !read().Spent {
+		t.Error("the ticket is still live")
+	}
+	if n := e.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='kypost.file_saved' AND resource LIKE ?`, f.ID+"%"); n != 1 {
+		t.Errorf("%d events", n)
+	}
+}
+
+// The answer to the commit that spends a ticket is lost. Spent or not, the client has its file,
+// and the same request again gets it too and saves nothing.
+func TestTicketWhoseSpendingAnswerIsLost(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("SQLite commits in this process")
+	}
+	t.Parallel()
+	for name, cut := range map[string]testdb.Cut{"spent": {}, "not spent": {Unsent: true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := migrated.Single(t)
+			st, err := store.Open(t.Context(), cfg, testdb.Key)
+			noErr(t, "open", err)
+			t.Cleanup(func() { _ = st.Close() })
+			noErr(t, "user", st.Users().CreateUser(t.Context(), &store.User{ID: "worker", Username: "worker", Email: "worker@local.test", Role: "user", Status: "active", SSOProvider: "scim"}))
+			e := &peerEnv{d: st.Drive(), staging: t.TempDir(), blobs: t.TempDir(), ctx: t.Context(), peer: drive.WithPeer(t.Context(), livePeer)}
+			read := e.ticket(t, "worker", "lost.txt", 3)
+			link, dsn := testdb.Through(t, cfg.DSN)
+			cfg.DSN = dsn
+			d, err := drive.Open(e.ctx, testdb.Open(t, cfg), testdb.Key, drive.Tenancy{Mode: drive.TenancySingle})
+			noErr(t, "open", err)
+			cut.After = "DELETE FROM drive_peer_tickets"
+			link.Cut.Store(&cut)
+			_, f, first, err := d.TicketUpload(e.peer, objects.DirTree(e.staging), objects.Dir(e.blobs), read(), 0, 3, strings.NewReader("abc"))
+			if err != nil || f == nil || !first || link.Cut.Load() != nil {
+				t.Fatalf("%+v, the first %v, %v", f, first, err)
+			}
+			if tk := read(); tk.Spent == cut.Unsent {
+				t.Fatalf("%+v", tk)
+			}
+			_, again, err := e.put(read(), 0, "abc")
+			if err != nil || again == nil || *again != *f || !read().Spent {
+				t.Errorf("sent again: %+v %v, want %+v", again, err, f)
+			}
+			if n := e.count(t, `SELECT COUNT(*) FROM drive_versions`); n != 1 {
+				t.Errorf("%d versions", n)
+			}
+		})
 	}
 }
 

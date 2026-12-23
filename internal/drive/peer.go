@@ -158,10 +158,11 @@ func (s *Store) Ticket(ctx context.Context, token string) (Ticket, error) {
 // session path, as t's owner in a peer context. The first bytes open the session in the
 // owner's peer folder (made or remade here), under the first free numbered name; the session
 // expires with the ticket. The last bytes publish the file and spend the ticket. f is nil
-// until then.
-func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, t Ticket, start, length int64, r io.Reader) (received int64, f *File, err error) {
+// until then. first is false if another request had already spent the ticket, so that a save is
+// recorded once.
+func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, t Ticket, start, length int64, r io.Reader) (received int64, f *File, first bool, err error) {
 	if !isPeer(ctx) {
-		return 0, nil, ErrDenied
+		return 0, nil, false, ErrDenied
 	}
 	defer func() {
 		if errors.Is(err, ErrPeerOff) || errors.Is(err, ErrPeerGone) {
@@ -171,11 +172,11 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 	// A ticket works only under the pairing that issued it: a rotated or re-paired KyPost
 	// cannot use one the old pairing held.
 	if p, _ := ctx.Value(peerKey{}).(Peer); p.Pairing == "" || p.Pairing != t.Pairing {
-		return 0, nil, ErrPeerGone
+		return 0, nil, false, ErrPeerGone
 	}
 	if t.Session == "" {
 		if start != 0 {
-			return 0, nil, ErrConflict
+			return 0, nil, false, ErrConflict
 		}
 		err = RetryPool(ctx, func() error {
 			var startErr error
@@ -183,21 +184,23 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 			return startErr
 		})
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
 		}
 	}
 	// The last bytes sent again after a lost answer. They are read, or the client, still sending,
 	// could miss this one too.
-	if file, err := s.completedUpload(ctx, t.Owner, t.Session); err == nil {
+	file, err := s.completedUpload(ctx, t.Owner, t.Session)
+	if err == nil {
 		if _, err := io.Copy(io.Discard, r); err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
 		}
 		if t.Spent {
-			return t.Size, &file, nil
+			return t.Size, &file, false, nil
 		}
 		return s.ticketSaved(ctx, t, file)
-	} else if t.Spent {
-		return 0, nil, err
+	}
+	if t.Spent || !errors.Is(err, ErrDenied) {
+		return 0, nil, false, err
 	}
 	var u UploadSession
 	if length > 0 {
@@ -206,9 +209,9 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 		u, err = s.Upload(ctx, t.Owner, t.Session)
 	}
 	if err != nil || u.Received < u.Size {
-		return u.Received, nil, err
+		return u.Received, nil, false, err
 	}
-	file, err := s.CompleteUpload(ctx, staging, blobs, t.Owner, t.Session)
+	file, err = s.CompleteUpload(ctx, staging, blobs, t.Owner, t.Session)
 	for n := 2; errors.Is(err, errNameTaken) && n <= 100; n++ {
 		// Taken since the session opened: number it again.
 		if err = s.renameUpload(ctx, t.Session, numbered(t.Name, n)); err == nil {
@@ -216,19 +219,24 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 		}
 	}
 	if err != nil {
-		return u.Received, nil, err
+		return u.Received, nil, false, err
 	}
 	return s.ticketSaved(ctx, t, file)
 }
 
 // ticketSaved spends t, whose file is saved. Its token goes to the upload's receipt, so the last
-// bytes sent again get the same answer (Ticket).
-func (s *Store) ticketSaved(ctx context.Context, t Ticket, file File) (received int64, f *File, err error) {
-	err = s.transaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+// bytes sent again get the same answer (Ticket). The client may be gone by now.
+func (s *Store) ticketSaved(ctx context.Context, t Ticket, file File) (received int64, f *File, first bool, err error) {
+	ctx, cancel := completionCleanup(ctx)
+	defer cancel()
+	first = true
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		first = true
 		var hash string
 		err := tx.QueryRowContext(ctx, `DELETE FROM drive_peer_tickets WHERE id=? RETURNING token_hash`, t.ID).Scan(&hash)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil // spent by another request
+			first = false // spent by another request
+			return nil
 		}
 		if err != nil {
 			return err
@@ -239,10 +247,11 @@ func (s *Store) ticketSaved(ctx context.Context, t Ticket, file File) (received 
 		return event(ctx, tx, t.Owner, "kypost.file_saved", file.ID+" peer=kypost ticket="+t.ID)
 	})
 	if err != nil {
-		// Published: the ticket expires on its own, and until then answers with the same file.
-		log.Printf("kypost ticket %s: published, not spent: %s", t.ID, qmark.LogText(err))
+		// The file is saved, and either way the ticket answers with it from now on: spent, by its
+		// receipt, or live until it expires. first stays true: twice in the log beats never.
+		log.Printf("kypost ticket %s: published, may not be spent: %s", t.ID, qmark.LogText(err))
 	}
-	return t.Size, &file, nil
+	return t.Size, &file, first, nil
 }
 
 // dropTicket discards a refused ticket's staged bytes, if any, and the ticket: switched off

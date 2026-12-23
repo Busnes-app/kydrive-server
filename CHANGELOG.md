@@ -10,7 +10,8 @@ Interface and behaviour changes, newest first.
   can't tell within 30 seconds, it keeps the content and answers 503 "The server can't tell yet
   whether this was saved. Check before you try again". This covers uploads by people, apps and
   guests, new documents, vaults and public links. An app that sends the last step of an upload
-  again gets the file that was saved, for 24 hours after the save; KyPost gets it for 15 minutes.
+  again gets the file that was saved, for 24 hours after the save; KyPost gets it for 15 minutes,
+  while the file is still in the person's KyPost folder.
   Content that nothing refers to is now cleaned up after 2 hours and 35 minutes instead of one hour.
   Drive schema 58 adds a table for these answers. During a rolling update, servers of the release
   before keep running and don't see it, but on PostgreSQL that release does not start again on the

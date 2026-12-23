@@ -128,10 +128,10 @@ partial bytes.
 
 | Status | Code / body | When |
 |---|---|---|
-| 201 | `{"file_id":"…","name":"report (2).pdf","size":7340032}` | The last bytes: the file is published and the ticket spent. If this answer is lost, send the same last request again: for 15 minutes after the save it gets the same answer, and nothing is saved twice. |
+| 201 | `{"file_id":"…","name":"report (2).pdf","size":7340032}` | The last bytes: the file is published and the ticket spent. If this answer is lost, send the same last request again: for 15 minutes after the save it gets the same answer while the file is still in the person's KyPost folder, and nothing is saved twice. |
 | 204 | `Upload-Offset: <received>` | A chunk stored; send the next. |
 | 403 | `bad_origin` | An `Origin` other than the paired KyPost's. |
-| 404 | `kypost_off` / `not_found` | Not paired / ticket unknown, expired, or spent more than 15 minutes ago. |
+| 404 | `kypost_off` / `not_found` | Not paired / ticket unknown, expired, or spent more than 15 minutes ago, or its file is saved and was since moved out of the folder or deleted. After a last request whose answer was lost, this can mean the file is saved: do not start again without asking the person. |
 | 409 | `sharing_off` | The person's switch is off. |
 | 409 | `conflict` | A chunk not at the received offset (`Upload-Offset` says where to resume). |
 | 400 | `bad_range` / `size_mismatch` | A malformed range or one whose total is not `size` / a body that is not exactly its declared length. |

@@ -2,8 +2,11 @@ package drive_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -93,5 +96,68 @@ func TestFindMissing(t *testing.T) {
 	}
 	if _, _, failed, err := find(func(drive.Stored) (bool, error) { return false, errors.New("no answer") }); err == nil || failed != 20 {
 		t.Fatalf("%d %v", failed, err)
+	}
+}
+
+// flakyRows is a database whose drive_versions query fails once, with a conflict, after the first
+// of its three rows.
+type flakyRows struct{ failed bool }
+
+func (d *flakyRows) Connect(context.Context) (driver.Conn, error) { return d, nil }
+func (d *flakyRows) Driver() driver.Driver                        { return nil }
+func (d *flakyRows) Prepare(string) (driver.Stmt, error)          { return nil, driver.ErrSkip }
+func (d *flakyRows) Close() error                                 { return nil }
+func (d *flakyRows) Commit() error                                { return nil }
+func (d *flakyRows) Rollback() error                              { return nil }
+func (d *flakyRows) Begin() (driver.Tx, error)                    { return d, nil }
+func (d *flakyRows) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return d, nil
+}
+func (d *flakyRows) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	r := &versionRows{db: d}
+	if strings.Contains(q, "FROM drive_versions v") {
+		for _, id := range []string{"a", "b", "c"} {
+			if id > args[0].Value.(string) {
+				r.ids = append(r.ids, id)
+			}
+		}
+	}
+	return r, nil
+}
+
+type versionRows struct {
+	db   *flakyRows
+	ids  []string
+	read int
+}
+
+func (r *versionRows) Columns() []string { return make([]string, 9) }
+func (r *versionRows) Close() error      { return nil }
+func (r *versionRows) Next(to []driver.Value) error {
+	if r.read == 1 && !r.db.failed {
+		r.db.failed = true
+		return errors.New("conflict with recovery (SQLSTATE 40001)")
+	}
+	if r.read == len(r.ids) {
+		return io.EOF
+	}
+	id := r.ids[r.read]
+	r.read++
+	copy(to, []driver.Value{id, int64(1), "", "", id, int64(1), true, id, ""})
+	return nil
+}
+
+// A page that is read again after a conflict is the same page.
+func TestFindMissingReadsAPageAgain(t *testing.T) {
+	t.Parallel()
+	source := &flakyRows{}
+	db := sql.OpenDB(source)
+	defer db.Close()
+	var asked []string
+	checked, err := drive.FindMissing(t.Context(), db, false, 0,
+		func(_ context.Context, s drive.Stored) (bool, error) { asked = append(asked, s.ID); return true, nil },
+		func(drive.Stored) {}, func(drive.Stored, error) {})
+	if err != nil || !source.failed || checked != 3 || !slices.Equal(asked, []string{"a", "b", "c"}) {
+		t.Fatalf("%d, asked for %q, %v", checked, asked, err)
 	}
 }

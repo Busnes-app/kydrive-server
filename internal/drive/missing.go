@@ -77,8 +77,10 @@ func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, h
 		key, revision := "", int64(0)
 		for {
 			var page []Stored
+			var lastKey string // the page's; key and revision stay until read has it
+			var last int64
 			err := read(func(tx *sql.Tx) error {
-				page = nil
+				page, lastKey, last = nil, "", 0
 				rows, err := tx.QueryContext(ctx, k.query, key, revision)
 				if err != nil {
 					return err
@@ -86,7 +88,7 @@ func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, h
 				defer rows.Close()
 				for rows.Next() {
 					s := Stored{Kind: k.kind}
-					if err := rows.Scan(&key, &revision, &s.Org, &s.Home, &s.ID, &s.Revision, &s.Current, &s.Blob, &s.Saved); err != nil {
+					if err := rows.Scan(&lastKey, &last, &s.Org, &s.Home, &s.ID, &s.Revision, &s.Current, &s.Blob, &s.Saved); err != nil {
 						return err
 					}
 					page = append(page, s)
@@ -99,6 +101,7 @@ func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, h
 			if len(page) == 0 {
 				break
 			}
+			key, revision = lastKey, last
 			for _, s := range page {
 				select {
 				case <-ctx.Done():

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -259,6 +260,73 @@ func TestKyPostTicketRefusals(t *testing.T) {
 		t.Error("no Retry-After")
 	}
 	code(t, w.signed("/api/suite/kypost/status", "kypost.drive.status", fmt.Sprintf("limit-%d", 120), map[string]any{"sub": "sub-alice", "issuer": kypostIssuer}, kypostSecret), 429, "rate_limited")
+}
+
+// hookedStore runs a function when a request asks for one of its parts.
+type hookedStore struct {
+	store.Store
+	drive, audit func()
+}
+
+func (s hookedStore) Drive() *drive.Store {
+	s.drive()
+	return s.Store.Drive()
+}
+
+func (s hookedStore) Audit() store.AuditStore {
+	s.audit()
+	return s.Store.Audit()
+}
+
+// A saved file is in the audit log once: also when its client has gone, and when two requests with
+// the last bytes both read the ticket before either spent it.
+func TestKyPostSaveIsAuditedOnce(t *testing.T) {
+	w := newKyPostWorld(t, "kyidentity")
+	t.Cleanup(func() { api.SetStoreForTest(w.srv, w.st) })
+	nothing := func() {}
+	saves := func() (n int) {
+		t.Helper()
+		recs, _, err := w.st.Audit().ListAuditRecords(context.Background(), 0, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range recs {
+			if r.Action == "kypost.file_saved" {
+				n++
+			}
+		}
+		return n
+	}
+
+	path := w.uploadURL("sub-alice", "gone.txt", 1)
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	api.SetStoreForTest(w.srv, hookedStore{w.st, nothing, leave})
+	w.srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, path, strings.NewReader("x")).WithContext(ctx))
+	if n := saves(); ctx.Err() == nil || n != 1 {
+		t.Errorf("client gone: %d records", n)
+	}
+
+	path = w.uploadURL("sub-alice", "twice.txt", 2)
+	if rec := w.put(path, "", "bytes 0-0/2", "a"); rec.Code != 204 {
+		t.Fatalf("first chunk: %d %s", rec.Code, rec.Body.String())
+	}
+	var other *httptest.ResponseRecorder
+	api.SetStoreForTest(w.srv, hookedStore{w.st, func() {
+		// The switch is read after the ticket, which is still live then.
+		pc, _, _, _ := runtime.Caller(2)
+		if other == nil && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".kypostEnabled") {
+			other = httptest.NewRecorder()
+			other = w.put(path, "", "bytes 1-1/2", "b")
+		}
+	}, nothing})
+	rec := w.put(path, "", "bytes 1-1/2", "b")
+	if other == nil || other.Code != 201 || rec.Code != 201 || rec.Body.String() != other.Body.String() {
+		t.Fatalf("%d %s, the other %+v", rec.Code, rec.Body.String(), other)
+	}
+	if n := saves(); n != 2 {
+		t.Errorf("two at once: %d records, want 2", n)
+	}
 }
 
 func TestKyPostTicketUpload(t *testing.T) {
