@@ -57,6 +57,15 @@ describe('ServiceTokens', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/drive/tokens/t-expired/renew', expect.objectContaining({ method: 'POST' }));
   });
 
+  it('says what ends a token', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse([]));
+    render(<ServiceTokens workspace={ws} />);
+    await screen.findByText('No service tokens yet.');
+    for (const reason of [/expires after 90 days/, /manager revokes it/, /signs out everywhere/, /changes or resets their password/, /lacks access to this workspace/, /ordinary sign-out does not end it/]) {
+      expect(screen.getByText(reason)).toBeTruthy();
+    }
+  });
+
   it('creates a new token and shows its one-time secret', async () => {
     const now = Math.floor(Date.now() / 1000);
     const createdExp = now + 90 * 86400;
