@@ -256,6 +256,34 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.updated", true, 3, "")
 		c.work("app on")
 	})
+	t.Run("the return fails, then comes again", func(t *testing.T) {
+		m, c, send := setup(t)
+		status := func() string {
+			var status string
+			var rev int
+			if err := m.db.QueryRow(`SELECT status, directory_rev FROM users WHERE id='a1'`).Scan(&status, &rev); err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Sprintf("%s at %d", status, rev)
+		}
+		send("user.updated", false, 2, `"org_not_active"`)
+		// The write fails: another account has the name for now.
+		m.exec(t, `UPDATE users SET username='sub-a1' WHERE id='a2'`)
+		if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 3, "org-a")); w.Code != http.StatusInternalServerError || status() != "paused at 2" {
+			t.Fatalf("a return that cannot be written: %d, %s", w.Code, status())
+		}
+		m.exec(t, `UPDATE users SET username='a2' WHERE id='a2'`)
+		send("user.updated", true, 3, "")
+		c.work("the same return, sent again")
+		send("user.updated", false, 4, `"org_not_active"`)
+		send("user.updated", true, 3, "") // repeated: it is no news about the newer pause
+		c.paused("a newer pause, the old return repeated")
+		if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 5, "org-b")); w.Code != http.StatusBadRequest || status() != "paused at 4" {
+			t.Fatalf("a return that names another org: %d, %s", w.Code, status())
+		}
+		send("user.updated", true, 5, "")
+		c.work("its own org's return")
+	})
 	for name, reason := range map[string]string{"access ended": `"access_ended"`, "no reason": "", "unknown reason": `"new_reason"`, "wrong type": `7`, "null": `null`, "sign in again": `"sign_in_again"`} {
 		t.Run(name, func(t *testing.T) {
 			_, c, send := setup(t)
