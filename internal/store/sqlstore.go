@@ -700,18 +700,18 @@ func (s *SQLStore) noted(ctx context.Context, q interface {
 	return found, err
 }
 
-func (s *sessionStore) NoteLogout(ctx context.Context, subject, sid string, until time.Time) error {
+func (s *sessionStore) NoteLogout(ctx context.Context, subject, notice string, until time.Time) error {
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
-		return s.store.note(ctx, tx, LogoutToken{JTI: stopNote(subject, sid), Expires: until})
+		return s.store.note(ctx, tx, LogoutToken{JTI: stopNote(subject, notice), Expires: until})
 	})
 }
 
-func (s *sessionStore) LogoutNoted(ctx context.Context, subject, sid string) (bool, error) {
-	return s.store.noted(ctx, s.store.db, stopNote(subject, sid))
+func (s *sessionStore) LogoutNoted(ctx context.Context, subject, notice string) (bool, error) {
+	return s.store.noted(ctx, s.store.db, stopNote(subject, notice))
 }
 
 // stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
-func stopNote(subject, sid string) string { return "stop:" + subject + ":" + sid }
+func stopNote(subject, notice string) string { return "stop:" + subject + ":" + notice }
 
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
 	return qmark.Retry(ctx, func() error {
