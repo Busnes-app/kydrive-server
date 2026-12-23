@@ -396,9 +396,12 @@ func TestStorageReportsPassARefusedBatch(t *testing.T) { // not parallel: newFak
 	}{{org: 0}, {org: 600}, {org: 1099}, {org: 0, unrecorded: true}} {
 		t.Run(fmt.Sprintf("%d unrecorded=%v", tc.org, tc.unrecorded), func(t *testing.T) {
 			m, f := multiSSO(t)
-			id := fmt.Sprintf("00000000-0000-4000-8000-%012d", tc.org)
+			id, sent := fmt.Sprintf("00000000-0000-4000-8000-%012d", tc.org), 0
 			f.storage = func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), id) {
+					sent++
+				}
 				if !tc.unrecorded && strings.Contains(string(body), id) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -420,12 +423,16 @@ func TestStorageReportsPassARefusedBatch(t *testing.T) { // not parallel: newFak
 			}
 			manyOrgs(t, m, 0, 100) // granted and not due: only the check of every org renews them
 			for round := range 3 {
+				before := sent
 				for i := range 6 {
 					_ = api.ReportStorageTickForTest(m.srv, context.Background(), 6*round+i)
 				}
 				// Every org outside the refused batch of 500 has a new grant.
 				if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND grant_expires<unixepoch()+800`); n > 500 {
 					t.Fatalf("round %d: %d orgs were not renewed, want at most the refused batch", round, n)
+				}
+				if sent < before+2 {
+					t.Fatalf("round %d: the refused batch was sent %d times, want it tried again", round, sent-before)
 				}
 				if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+100 WHERE id LIKE '00000000-0000-4000-8000-%'`); err != nil {
 					t.Fatal(err)
