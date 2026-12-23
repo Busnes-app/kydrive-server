@@ -213,15 +213,21 @@ func TestDisabledAccountWipesForAYear(t *testing.T) {
 	}
 }
 
-// A member's own deletion of their account, and that of a whole org, unlink the devices and leave
-// their files (erasureWipes). Whoever was to wipe before that still is.
+// device links a device of user as platform and returns its token.
+func (o *orgs) device(t *testing.T, user, name, platform string, revoked, wipe int64) string {
+	t.Helper()
+	token := "kyd_" + user + name
+	o.exec(t, `INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used,revoked_at,wipe) SELECT ?,id,org_id,?,?,?,?,?,?,? FROM users WHERE id=?`,
+		"dev-"+user+name, name, platform, drive.TokenHash(token), time.Now().UTC().Format(time.RFC3339Nano), time.Now().Unix(), revoked, wipe, user)
+	return token
+}
+
+// A member's own deletion of their account, and that of a whole org, unlink the computers and
+// leave their files (erasureWipes; an org's phones: TestDeletedOrgErasesPhones). Whoever was to wipe before that still is.
 func TestErasedAccountKeepsFiles(t *testing.T) {
 	t.Parallel()
 	device := func(o *orgs, user, name string, revoked, wipe int64) string {
-		token := "kyd_" + user + name
-		o.exec(t, `INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used,revoked_at,wipe) SELECT ?,id,org_id,?,'linux',?,?,?,?,? FROM users WHERE id=?`,
-			"dev-"+user+name, name, drive.TokenHash(token), time.Now().UTC().Format(time.RFC3339Nano), time.Now().Unix(), revoked, wipe, user)
-		return token
+		return o.device(t, user, name, "linux", revoked, wipe)
 	}
 	check := func(o *orgs, when, token string, wipe bool) {
 		t.Helper()
@@ -261,4 +267,96 @@ func TestErasedAccountKeepsFiles(t *testing.T) {
 			t.Fatalf("another org's device: %v", err)
 		}
 	})
+}
+
+// Every phone of a deleted org is told to erase its files, whatever was said about it before and
+// whatever the wipe policy, for a year from the purge.
+func TestDeletedOrgErasesPhones(t *testing.T) {
+	t.Parallel()
+	o, start := poolOrgs(t), time.Now()
+	for k, v := range map[string]string{drive.DeviceWipeDefaultSetting: "false", drive.DeviceWipeLockedSetting: "true"} {
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, k, v)
+	}
+	long := start.AddDate(0, 0, -29).Unix()
+	phones := map[string]string{
+		"in use":              o.device(t, "b1", "live", "android", 0, 0),
+		"unlinked long ago":   o.device(t, "b1", "kept", "ios", long, 0),
+		"wipe not confirmed":  o.device(t, "b1", "queued", "android", long, 2),
+		"of a disabled one":   o.device(t, "b2", "disabled", "ios", long, 3),
+		"of an erased member": o.device(t, "b2", "erased", "android", long, 4),
+	}
+	computer, other := o.device(t, "b1", "computer", "darwin", 0, 0), o.device(t, "a1", "other", "android", 0, 0)
+	check := func(when string) {
+		t.Helper()
+		e := &ended{t: t, d: o.d}
+		for what, token := range phones {
+			e.told(when+", "+what, token, true)
+		}
+		e.told(when+", a computer", computer, false)
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	for what, token := range phones {
+		(&ended{t: t, d: o.d}).told("before the purge, "+what, token, true)
+	}
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_devices WHERE org_id='org-b'`) + o.count(t, `SELECT COUNT(*) FROM users WHERE org_id='org-b'`); n != 0 {
+		t.Fatalf("%d devices and people left", n)
+	}
+	check("purged")
+	if _, err := o.d.DeviceUser(o.ctx, other, anyKey); err != nil {
+		t.Fatalf("another org's phone: %v", err)
+	}
+	o.d.SetClock(func() time.Time { return start.AddDate(0, 0, 364) })
+	if err := o.d.PruneDevices(o.ctx, start.AddDate(0, 0, 364)); err != nil {
+		t.Fatal(err)
+	}
+	for what, token := range phones {
+		(&ended{t: t, d: o.d}).told("364 days later, "+what, token, true)
+	}
+}
+
+// While the records can't be written, nothing of the org is deleted, and its phones are told to
+// erase their files all the same.
+func TestNoPurgeWithoutTheDeviceRecords(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	phone := o.device(t, "b1", "live", "android", 0, 0)
+	rows := func() (n int) {
+		for _, table := range []string{"drive_workspaces", "drive_devices", "users", "drive_org_keys"} {
+			n += o.count(t, `SELECT COUNT(*) FROM `+table+` WHERE org_id='org-b'`)
+		}
+		return n + o.count(t, `SELECT COUNT(*) FROM drive_files`)
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	before := rows()
+	o.exec(t, `ALTER TABLE drive_ended_devices RENAME TO unwritable`)
+	if blobs, err := o.d.PurgeOrgs(o.ctx); err == nil || len(blobs) != 0 {
+		t.Fatalf("purged without the records: %d blobs, %v", len(blobs), err)
+	}
+	if n := rows(); n != before {
+		t.Fatalf("%d rows, %d before", n, before)
+	}
+	(&ended{t: t, d: o.d}).told("not purged", phone, true)
+	o.exec(t, `ALTER TABLE unwritable RENAME TO drive_ended_devices`)
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal(err)
+	}
+	(&ended{t: t, d: o.d}).told("purged", phone, true)
+}
+
+// A phone being linked while its org is deleted gets no link, so it holds nothing.
+func TestNoPhoneIsLinkedToADeletedOrg(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	b1 := signIn(t, o.d, "b1", "sid-b1")
+	code := approveFor(t, o.d, b1, "phone")
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	if token, _, err := spend(o.d, "phone", code); !errors.Is(err, drive.ErrDenied) || token != "" {
+		t.Fatalf("linked: %q, %v", token, err)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_devices WHERE org_id='org-b'`); n != 0 {
+		t.Fatalf("%d devices", n)
+	}
 }

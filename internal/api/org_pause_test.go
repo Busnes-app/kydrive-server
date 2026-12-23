@@ -308,9 +308,12 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.deleted", false, 3, `"org_not_active"`) // never has one; it would change nothing
 		revoked(t, "deleted", c, true)
 	})
-	t.Run("erased", func(t *testing.T) { // the member's own doing, or the whole org's (erasureWipes)
-		_, c, send := setup(t)
+	t.Run("erased", func(t *testing.T) { // the member's own doing; an org's is TestPhonesOfADeletedOrganization
+		m, c, send := setup(t)
 		send("user.erased", false, 2, "")
+		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		revoked(t, "erased", c, false)
 	})
 	t.Run("whether the access is back cannot be read", func(t *testing.T) {

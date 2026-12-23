@@ -99,7 +99,9 @@ func TestErasedPersonLosesAccessAtOnce(t *testing.T) { // not parallel: newFakeK
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 		for what, got := range c.answers() {
-			if got.Code != http.StatusUnauthorized && !strings.Contains(got.Body.String(), `"authenticated":false`) {
+			if strings.HasPrefix(what, "device") {
+				unavailable(t, what, got) // a phone hears why only once the org list was read (wipeErased)
+			} else if got.Code != http.StatusUnauthorized && !strings.Contains(got.Body.String(), `"authenticated":false`) {
 				t.Fatalf("%s: %d %s, want ended", what, got.Code, got.Body)
 			}
 		}

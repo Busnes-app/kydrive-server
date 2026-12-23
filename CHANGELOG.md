@@ -4,6 +4,17 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Phones of a deleted organization erase their KyDrive files.** Once KyIdentity lists an
+  organization as deleted, which nothing can undo, every phone linked in it is told to erase its
+  files when it next asks, for 365 days from the purge, whatever the removal policy says. The
+  purge records this first and deletes nothing if that fails. While a deletion is only scheduled,
+  or the organization is suspended, unpaid, missing from the list or can't be read, no phone is
+  told that. When KyIdentity reports a deleted member, a phone is asked to try again (`503`) until
+  the organization list has been read once more, at most a minute later, because the report doesn't
+  say whether the organization is gone too. Computers are only unlinked and keep their files.
+- **`/readyz` says when KyDrive has stopped hearing from KyIdentity.** On a hosted server the
+  answer stays `200` and gets `"tenancy_sync":"failing"` once no replica has read KyIdentity's
+  organizations for five minutes. After a day without a reading KyDrive refuses everybody.
 - **Computers and phones of a disabled or deleted account remove their synced files.** They used
   to be unlinked and keep them. The answer is decided when the device asks: if the account is
   active again by then, the files stay and the device is linked anew. A device that was offline
@@ -11,7 +22,7 @@ Interface and behaviour changes, newest first.
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
   person. This also holds for a removal the person asked for. No files are removed for a suspended
   organization, a sign-out everywhere, a password change or a KyIdentity or KyDrive restored from a
-  backup, nor when a member deletes their own account or an organization is deleted; an
+  backup, nor when a member deletes their own account; an
   administrator's locked "keep files" policy applies too. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **Encrypted workspaces with many files stay fast.** Every check downloaded and verified the
