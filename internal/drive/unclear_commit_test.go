@@ -321,6 +321,12 @@ func TestTicketSentAgain(t *testing.T) {
 	if saved() != before || events() != told || e.count(t, `SELECT COUNT(*) FROM drive_upload_sessions`) != 0 {
 		t.Fatalf("%d versions, want %d; %d events, want %d", saved(), before, events(), told)
 	}
+	// A request that read the ticket before the first one spent it.
+	early := tk
+	early.Spent = false
+	if _, again, err := e.put(early, 0, "abc"); err != nil || again == nil || again.ID != first.ID || events() != told {
+		t.Errorf("at the same time: %+v %v, %d events, want %d", again, err, events(), told)
+	}
 	rotated := drive.WithPeer(e.ctx, drive.Peer{SwitchDefault: true, Live: func() bool { return true }, Pairing: "pairing-2"})
 	if _, f, err := e.d.TicketUpload(rotated, objects.DirTree(e.staging), objects.Dir(e.blobs), tk, 0, 3, strings.NewReader("abc")); !errors.Is(err, drive.ErrPeerGone) || f != nil {
 		t.Errorf("another pairing: %+v %v", f, err)
@@ -329,13 +335,13 @@ func TestTicketSentAgain(t *testing.T) {
 	for range 8 {
 		e.ticket(t, "worker", "next.txt", 1)
 	}
-	noErr(t, "purge", drive.ExecSQL(e.ctx, e.d, `DELETE FROM drive_versions WHERE file_id=?`, first.ID))
-	if _, f, err := e.put(tk, 0, "abc"); !errors.Is(err, drive.ErrDenied) || f != nil || saved() != before-1 {
-		t.Errorf("its file is gone: %+v %v", f, err)
-	}
 	noErr(t, "later", drive.ExecSQL(e.ctx, e.d, `UPDATE drive_upload_receipts SET saved=saved-?`, int64(drive.TicketLife/time.Second)))
 	if _, err := e.d.Ticket(e.ctx, token); !errors.Is(err, drive.ErrNotFound) {
 		t.Errorf("after its life: %v", err)
+	}
+	noErr(t, "purge", drive.ExecSQL(e.ctx, e.d, `DELETE FROM drive_versions WHERE file_id=?`, first.ID))
+	if _, f, err := e.put(tk, 0, "abc"); !errors.Is(err, drive.ErrDenied) || f != nil || saved() != before-1 {
+		t.Errorf("its file is gone: %+v %v", f, err)
 	}
 }
 
