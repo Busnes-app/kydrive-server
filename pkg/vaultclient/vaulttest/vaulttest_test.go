@@ -100,6 +100,90 @@ func TestKeptFeedConformance(t *testing.T) {
 	}
 }
 
+// inParts gives a whole feed an entry at a time, and fails at part fail (from 1) when it is set.
+type inParts struct {
+	*ServedTransport
+	rest       []vault.FeedEntry
+	part, fail int
+}
+
+var errPart = errors.New("lost")
+
+func (p *inParts) Feed() ([]vault.FeedEntry, error) {
+	p.rest, _ = p.ServedTransport.Feed()
+	p.part = 0
+	return p.MoreFeed()
+}
+
+func (p *inParts) MoreFeed() ([]vault.FeedEntry, error) {
+	if p.part++; p.part == p.fail {
+		return nil, errPart
+	}
+	n := min(1, len(p.rest))
+	out := p.rest[:n]
+	p.rest = p.rest[n:]
+	return out, nil
+}
+
+type partsDevice struct{ *Reference }
+
+func (d partsDevice) Open(t Transport, ack bool) (Result, error) {
+	return d.Reference.Open(&inParts{ServedTransport: t.(*ServedTransport)}, ack)
+}
+
+// Reading the feed in parts changes no outcome.
+func TestFeedInPartsConformance(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("the WebAssembly device reads its feed in parts in cmd/vault-browser's TestWebConformance")
+	}
+	for _, name := range failures(exported(t), func(cfg Config) Device { return partsDevice{NewReference(cfg, NewMemoryStorage())} }) {
+		t.Error(name)
+	}
+}
+
+// A part that is lost or does not verify takes the parts before it along: nothing is shown and
+// nothing kept, so the next open reads everything again.
+func TestFeedPartFailureKeepsNothing(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: uuid.NewString(), Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.push(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	served := func() *ServedTransport {
+		s := w.honest(w.entries)
+		s.Seen = w.noRecord()
+		tr, err := NewServedTransport(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+	r := NewReference(w.config(editorUser), NewMemoryStorage())
+	if _, err := r.Open(&inParts{ServedTransport: served(), fail: 3}, false); !errors.Is(err, errPart) || r.Kept != nil {
+		t.Fatalf("a lost third part: %v, kept %v", err, r.Kept != nil)
+	}
+	changed := served()
+	changed.Served.Feed = slices.Clone(changed.Served.Feed)
+	op := *changed.Served.Feed[2].Op
+	op.Signature = slices.Clone(op.Signature)
+	op.Signature[40] ^= 1
+	changed.Served.Feed[2].Op = &op
+	if res, err := r.Open(&inParts{ServedTransport: changed}, false); err != nil || res.Shown != nil || r.Kept != nil {
+		t.Fatalf("a changed third part: %+v, %v, kept %v", res, err, r.Kept != nil)
+	}
+	if res, err := r.Open(&inParts{ServedTransport: served()}, false); err != nil || res.Code != OK || r.Kept == nil || r.Kept.Cursor() != int64(len(w.entries)) {
+		t.Fatalf("all parts: %+v, %v", res, err)
+	}
+}
+
 // swapped is KyDrive with the witness of its step, answering a continuation with after's return.
 type swapped struct {
 	*ServedTransport

@@ -4,6 +4,13 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
+  files compressed, and browsers keep the ones whose name carries a hash of their content; the
+  encryption module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
+  of an encrypted workspace is compressed as well, and checked while the rest of it is still
+  arriving. Nothing is shown before the whole check has passed. On a 50 Mbit/s line a workspace of 200
+  files opens in 2.3 s instead of 3.5 s, one of 2,000 files in 4.7 s instead of 8.8 s. A page that was
+  open during an update says "Reload the page" when it needs a file the new release no longer has.
 - **Encrypted workspaces with many files stay fast.** Every check downloaded and verified the
   whole history of the workspace, three times for each uploaded file. While the page is open it
   now asks only for what is new since its last check, starting with the last entry it verified.

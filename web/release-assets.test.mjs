@@ -4,6 +4,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const tool = fileURLToPath(new URL('./release-assets.mjs', import.meta.url));
@@ -22,6 +23,11 @@ test('a single changed served byte fails the release comparison', t => {
   const bytes = readFileSync(asset);
   bytes[0] ^= 1;
   writeFileSync(asset, bytes);
+  // The copies must not depend on the machine that packed them (byte 9 is its system).
+  assert.deepEqual([...readFileSync(join(cwd, 'dist/_gz', css)).subarray(4, 10)], [0, 0, 0, 0, 2, 3]);
+  // The copy browsers get has to be the same file.
+  assert.match(spawnSync(process.execPath, args, { cwd, encoding: 'utf8' }).stderr, /the packed copy differs/);
+  writeFileSync(join(cwd, 'dist/_gz', css), gzipSync(bytes));
   const a = join(cwd, 'a.json');
   const b = join(cwd, 'b.json');
   writeFileSync(a, expected);

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { JSDOM } from 'jsdom';
+import { gzip } from 'pako';
 
 const [command, version, channel, sequenceArg, floorArg, commit, created] = process.argv.slice(2);
 const dist = 'dist';
@@ -10,8 +12,14 @@ const policyFile = join(dist, '.kyverify-csp');
 const sri = (bytes) => `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
 const isScript = (path) => /\.m?js$/i.test(path);
 
+// The packed copies embed.go sends to browsers that take gzip. They are the server's, not part of
+// the page: never served under a name of their own, and not in the release manifest. pako, not
+// node:zlib, whose bytes depend on the machine: a rebuilt server must equal the released one.
+const packed = join(dist, '_gz');
+if (command === 'prepare') rmSync(packed, { recursive: true, force: true });
+
 const paths = readdirSync(dist, { recursive: true, withFileTypes: true }).flatMap((entry) => {
-  if (entry.isDirectory() || ['.gitkeep', '.kyverify-csp'].includes(entry.name)) return [];
+  if (entry.isDirectory() || entry.parentPath === packed || entry.parentPath.startsWith(packed + '/') || ['.gitkeep', '.kyverify-csp'].includes(entry.name)) return [];
   assert(entry.isFile(), `Unexpected asset: ${entry.name}`);
   const path = '/' + join(entry.parentPath, entry.name).slice(dist.length + 1);
   assert(/^\/(?:[\w.-]+\/)*[\w.-]+$/.test(path), `Non-canonical asset path: ${path}`);
@@ -70,11 +78,18 @@ const csp = [
   "form-action 'self'",
   "manifest-src 'self'",
 ].join('; ');
+const packable = paths.filter((path) => /\.(css|js|json|svg|ttf|txt|wasm)$/i.test(path) && read(path).length > 1024);
 if (command === 'prepare') {
   writeFileSync(policyFile, csp);
+  for (const path of packable) {
+    const file = join(packed, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, gzip(read(path), { level: 9 }));
+  }
 } else {
   assert.equal(command, 'manifest', 'Expected prepare or manifest');
   assert.equal(readFileSync(policyFile, 'utf8'), csp, 'Served CSP does not match the built scripts');
+  for (const path of packable) assert(gunzipSync(readFileSync(join(packed, path))).equals(read(path)), `${path}: the packed copy differs`);
   assert(/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version), 'Expected version X.Y.Z[.N]');
   assert(channel === 'stable' || channel === 'beta', 'Expected stable or beta channel');
   assert(/^\d+$/.test(sequenceArg) && /^\d+$/.test(floorArg), 'Expected explicit sequence and min_sequence');

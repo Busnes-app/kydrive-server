@@ -92,6 +92,7 @@ func (d *webDevice) Recheck() error {
 func served(t vaulttest.Transport) (js.Value, func()) {
 	obj := js.Global().Get("Object").New()
 	var funcs []js.Func
+	var rest []vault.FeedEntry // what moreFeed gives, an entry at a time
 	method := func(name string, f func(arg json.RawMessage) (any, error)) {
 		fn := js.FuncOf(func(_ js.Value, args []js.Value) any {
 			out, err := f(json.RawMessage(args[0].String()))
@@ -119,7 +120,14 @@ func served(t vaulttest.Transport) (js.Value, func()) {
 			return map[string]any{"entries": entries, "whole": whole}, err
 		}
 		entries, err := t.Feed()
-		return map[string]any{"entries": entries}, err
+		first := min(1, len(entries))
+		rest = entries[first:]
+		return map[string]any{"entries": entries[:first]}, err
+	})
+	method("moreFeed", func(json.RawMessage) (any, error) {
+		next := min(1, len(rest))
+		defer func() { rest = rest[next:] }()
+		return map[string]any{"entries": rest[:next]}, nil
 	})
 	method("checkpoint", func(arg json.RawMessage) (any, error) {
 		var log string
