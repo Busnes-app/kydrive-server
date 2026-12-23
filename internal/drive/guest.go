@@ -317,6 +317,7 @@ func (s *Store) GuestUpload(ctx context.Context, token, secret, name string, v V
 		}
 		return event(WithOrg(ctx, g.org), tx, "guest-link:"+g.link, "guest_link.uploaded", f.ID)
 	})
+	err = s.settle(ctx, err, s.versionSaved(f.Workspace, v, ""))
 	f.Revision, f.Size, f.Digest, f.Blob, f.Sealed, f.Modified, f.Mtime = 1, v.Size, v.Digest, v.Blob, v.Sealed, v.Created, v.Created
 	return f, err
 }

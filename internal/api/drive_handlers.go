@@ -141,6 +141,8 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
 		status, message = 503, storageGrantPending(w)
+	case errors.Is(err, drive.ErrUnclear):
+		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
 	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept
 		s.writeUnavailable(w, err)
 		return
@@ -179,7 +181,7 @@ func completionsBusy(w http.ResponseWriter) string {
 // completionErr maps a completion deadline expiry to drive.ErrBusy only when no recognized
 // domain refusal is present, so joined cleanup deadlines never hide a real refusal behind 503.
 func completionErr(err error) error {
-	if err == nil || drive.HasDomainRefusal(err) || errors.Is(err, errChunkLimit) || errors.As(err, new(*http.MaxBytesError)) {
+	if err == nil || errors.Is(err, drive.ErrUnclear) || drive.HasDomainRefusal(err) || errors.Is(err, errChunkLimit) || errors.As(err, new(*http.MaxBytesError)) {
 		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -412,29 +414,6 @@ func (s *Server) viewRoot() objects.Store {
 	return objects.Dir(filepath.Join(s.config.Database.DataDir, "view"))
 }
 
-func (s *Server) discardBlob(ctx context.Context, st objects.Store, id string, publishErr error) {
-	if s.bucket == nil {
-		if err := drive.RemoveBlobs(st, []string{id}); err != nil {
-			log.Printf("discard blob %s: %s", id, qmark.LogText(err))
-		}
-		return
-	}
-	// A transport error at COMMIT can mean it succeeded. Only remove blobs after known rollbacks.
-	switch {
-	case errors.Is(publishErr, drive.ErrConflict), errors.Is(publishErr, drive.ErrQuota),
-		errors.Is(publishErr, drive.ErrDenied), errors.Is(publishErr, drive.ErrNotFound),
-		errors.Is(publishErr, drive.ErrInvalid), errors.Is(publishErr, drive.ErrPassword),
-		errors.Is(publishErr, drive.ErrPoolRefreshing):
-	default:
-		return // the orphan sweep checks committed references before deleting
-	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := st.Remove(cleanup, id); err != nil {
-		log.Print("discard upload blob: removal deferred to orphan sweep")
-	}
-}
-
 func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	s.answerAfterBody(w)
 	started := time.Now()
@@ -498,7 +477,7 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	})
 	publish = time.Since(started) - preflight - blob
 	if err != nil {
-		s.discardBlob(r.Context(), st, v.Blob, err)
+		drive.DiscardUnsaved(r.Context(), st, v.Blob, err)
 		cleanup = time.Since(started) - preflight - blob - publish
 		s.driveError(w, err)
 		return

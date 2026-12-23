@@ -105,7 +105,7 @@ func (s *Store) DeleteWorkspace(ctx context.Context, user, workspace, confirm st
 		}
 		now := time.Now()
 		var files, folders, uploads, suite, vaults int
-		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_files WHERE workspace=?),(SELECT COUNT(*) FROM drive_folders WHERE workspace=?),(SELECT COUNT(*) FROM drive_upload_sessions WHERE workspace=? AND (expires>? OR completing>?)),(SELECT COUNT(*) FROM drive_suite_groups WHERE workspace=?),(SELECT COUNT(*) FROM drive_workspace_vaults WHERE workspace=?)`,
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_files WHERE workspace=?),(SELECT COUNT(*) FROM drive_folders WHERE workspace=?),(SELECT COUNT(*) FROM drive_upload_sessions WHERE workspace=? AND received>=0 AND (expires>? OR completing>?)),(SELECT COUNT(*) FROM drive_suite_groups WHERE workspace=?),(SELECT COUNT(*) FROM drive_workspace_vaults WHERE workspace=?)`,
 			workspace, workspace, workspace, now.Unix(), now.Unix()-int64(completionClaim/time.Second), workspace, workspace).Scan(&files, &folders, &uploads, &suite, &vaults); err != nil {
 			return err
 		}

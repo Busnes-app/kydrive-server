@@ -112,7 +112,7 @@ func (s *Store) startUpload(ctx context.Context, user string, u UploadSession, m
 			return err
 		}
 		var open int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_upload_sessions WHERE owner=? AND expires>?`, user, time.Now().Unix()).Scan(&open); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_upload_sessions WHERE owner=? AND expires>? AND received>=0`, user, time.Now().Unix()).Scan(&open); err != nil {
 			return err
 		}
 		if open >= uploadsPerUser {
@@ -147,7 +147,7 @@ func (s *Store) Upload(ctx context.Context, user, id string) (UploadSession, err
 	var stored string
 	err := s.db.QueryRowContext(ctx, `SELECT workspace,parent,name,file,expected,size,received,expires,mtime FROM drive_upload_sessions WHERE id=? AND owner=? AND expires>?`, id, user, time.Now().Unix()).
 		Scan(&u.Workspace, &u.Parent, &stored, &u.File, &u.Expected, &u.Size, &u.Received, &u.Expires, &u.Mtime)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && u.Received < 0 {
 		return u, ErrDenied
 	}
 	if err != nil {
@@ -203,9 +203,7 @@ func (s *Store) appendSegment(ctx context.Context, t uploadTables, staging objec
 		_, err = tx.ExecContext(ctx, `INSERT INTO `+t.segments+`(session,start,path,size) VALUES(?,?,?,?)`, id, start, name, length)
 		return err
 	})
-	if err != nil {
-		segments.Remove(context.WithoutCancel(ctx), name)
-	}
+	DiscardUnsaved(ctx, segments, name, err)
 	return err
 }
 
@@ -241,6 +239,11 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	lookup, stopLookup := s.admissionLookup(ctx)
 	defer stopLookup()
 	u, err := s.Upload(lookup, user, id)
+	if errors.Is(err, ErrDenied) {
+		if f, ferr := s.completedUpload(lookup, user, id); !errors.Is(ferr, ErrDenied) {
+			return f, admissionLookupErr(lookup, ferr)
+		}
+	}
 	if err != nil {
 		return File{}, admissionLookupErr(lookup, err)
 	}
@@ -264,28 +267,21 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	v, err := writeBlob(ctx, blobs, key, pr, max(u.Size, 1))
 	pr.Close()
 	if err == nil && v.Size != u.Size {
-		removeUnpublishedBlob(ctx, blobs, key, v.Blob)
 		err = fmt.Errorf("%w: staged %d bytes, expected %d", ErrInvalid, v.Size, u.Size)
+		DiscardUnsaved(ctx, objects.Scope(blobs, key.org), v.Blob, err)
 	}
 	if err != nil {
 		return File{}, err
 	}
 	v.Mtime = u.Mtime
-	var session string
-	if s.Multi() {
-		session = id
-	}
 	var f File
 	err = RetryPool(ctx, func() error {
 		var publishErr error
-		f, publishErr = s.publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected, session)
+		f, publishErr = s.publish(ctx, user, File{ID: u.File, Workspace: u.Workspace, Parent: u.Parent, Name: u.Name}, v, u.Expected, id)
 		return publishErr
 	})
 	if err != nil {
-		// A timed-out commit may have published the blob. Let orphan GC check it.
-		if ctx.Err() == nil {
-			removeUnpublishedBlob(ctx, blobs, key, v.Blob)
-		}
+		DiscardUnsaved(ctx, objects.Scope(blobs, key.org), v.Blob, err)
 		return f, err
 	}
 	published = true
@@ -293,13 +289,39 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	// retry publishes again. ExpireUploads removes what is left.
 	cleanup, cancel := completionCleanup(ctx)
 	defer cancel()
-	if session != "" {
-		err = objects.ScopeTree(staging, key.org).RemoveAll(cleanup, id)
-	} else {
-		err = s.dropUpload(cleanup, staging, id, nil)
-	}
+	err = objects.ScopeTree(staging, key.org).RemoveAll(cleanup, id)
 	if err != nil {
 		log.Printf("upload %s: published, cleanup failed: %s", id, qmark.LogText(err))
+	}
+	return f, nil
+}
+
+// completedUpload is the file user's session id saved, as its completion answered. publish keeps
+// the session's row, with received=-1, until the session would have expired, so a completion
+// whose answer was lost can be sent again and never saves twice.
+func (s *Store) completedUpload(ctx context.Context, user, id string) (File, error) {
+	var f File
+	var stored string
+	var expected int64
+	err := s.db.QueryRowContext(ctx, `SELECT u.file,u.workspace,u.parent,u.name,u.expected,v.revision,v.size,v.digest,v.blob,v.sealed,v.created,COALESCE(NULLIF(v.mtime,''),v.created)
+FROM drive_upload_sessions u JOIN drive_versions v ON v.file_id=u.file AND v.revision=u.expected+1
+WHERE u.id=? AND u.owner=? AND u.expires>? AND u.received<0`, id, user, time.Now().Unix()).
+		Scan(&f.ID, &f.Workspace, &f.Parent, &stored, &expected, &f.Revision, &f.Size, &f.Digest, &f.Blob, &f.Sealed, &f.Modified, &f.Mtime)
+	if errors.Is(err, sql.ErrNoRows) {
+		return File{}, ErrDenied
+	}
+	if err != nil {
+		return File{}, err
+	}
+	if f.Name, err = s.wsNames(ctx, s.db).open("drive_upload_sessions", id, f.Workspace, stored); err != nil {
+		return File{}, err
+	}
+	file := f.ID
+	if expected == 0 { // a new file, so the same access as in Upload
+		ctx, file = peerOp(ctx, peerAdd), ""
+	}
+	if err := authorizeItem(ctx, s.db, user, f.Workspace, f.Parent, file, 2); err != nil {
+		return File{}, err
 	}
 	return f, nil
 }

@@ -781,7 +781,7 @@ func TestHostedResumableUploadReservesQuota(t *testing.T) {
 	if out := complete(u); out.Code != 201 {
 		t.Fatalf("complete with exactly the reserved space during a freeze: %d %s", out.Code, out.Body)
 	}
-	if n := m.count(t, `SELECT count(*) FROM drive_upload_sessions WHERE id=?`, u.ID); n != 0 {
+	if n := m.count(t, `SELECT count(*) FROM drive_upload_sessions WHERE id=? AND (received>=0 OR reserved)`, u.ID); n != 0 {
 		t.Fatal("completed session still charges a reservation")
 	}
 	reason(start("no-double-spend.bin", 1), "storage_grant_exhausted")

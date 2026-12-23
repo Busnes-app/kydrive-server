@@ -177,6 +177,9 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 			return 0, nil, err
 		}
 	}
+	if file, err := s.completedUpload(ctx, t.Owner, t.Session); err == nil {
+		return s.ticketSaved(ctx, t, file) // the last bytes sent again after a lost answer
+	}
 	var u UploadSession
 	if length > 0 {
 		u, err = s.AppendUpload(ctx, staging, t.Owner, t.Session, start, length, r)
@@ -196,6 +199,11 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 	if err != nil {
 		return u.Received, nil, err
 	}
+	return s.ticketSaved(ctx, t, file)
+}
+
+// ticketSaved spends t, whose file is saved.
+func (s *Store) ticketSaved(ctx context.Context, t Ticket, file File) (received int64, f *File, err error) {
 	err = s.transaction(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_peer_tickets WHERE id=?`, t.ID); err != nil {
 			return err
@@ -203,10 +211,10 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 		return event(ctx, tx, t.Owner, "kypost.file_saved", file.ID+" peer=kypost ticket="+t.ID)
 	})
 	if err != nil {
-		// Published: the ticket expires on its own and its session is gone.
+		// Published: the ticket expires on its own, and until then answers with the same file.
 		log.Printf("kypost ticket %s: published, not spent: %s", t.ID, qmark.LogText(err))
 	}
-	return u.Received, &file, nil
+	return t.Size, &file, nil
 }
 
 // dropTicket discards a refused ticket's staged bytes, if any, and the ticket: switched off

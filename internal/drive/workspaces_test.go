@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 )
 
 func events(t *testing.T, d *drive.Store, action string) []string {
@@ -132,7 +133,14 @@ func TestDeleteWorkspace(t *testing.T) {
 		t.Fatal("purging the folder left its file")
 	}
 
-	// An upload in progress blocks the delete; an expired one does not.
+	// An upload in progress blocks the delete; an expired or a completed one does not.
+	done, err := d.StartUpload(ctx, "worker", drive.UploadSession{Workspace: w.ID, Name: "done.txt"}, 100)
+	must(err)
+	saved, err := d.CompleteUpload(ctx, objects.DirTree(t.TempDir()), objects.Dir(blobs), "worker", done.ID)
+	must(err)
+	must(d.SetTrash(ctx, "worker", saved.ID, 1, true))
+	_, err = d.PurgeFile(ctx, "worker", saved.ID)
+	must(err)
 	u, err := d.StartUpload(ctx, "worker", drive.UploadSession{Workspace: w.ID, Name: "late.txt", Size: 4}, 100)
 	must(err)
 	refuse(drive.ErrConflict, "upload in progress")

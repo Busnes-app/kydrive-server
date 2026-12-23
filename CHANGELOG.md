@@ -4,6 +4,17 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An upload that is saved while the database connection drops keeps its content.** On
+  PostgreSQL the connection can end just as an upload is saved, as in a restart or a switch to
+  another server. KyDrive now asks the database what became of it and answers with that. If it
+  can't tell within 30 seconds, it keeps the content and answers 503 "The server can't tell yet
+  whether this was saved. Check before you try again". This covers uploads by people, apps and
+  guests, new documents, vaults and public links. An app that sends the last step of an upload
+  again gets the file that was saved, for as long as the upload would have been open. Content that
+  nothing refers to is now cleaned up after 2 hours and 35 minutes instead of one hour. No schema
+  or configuration change.
+- **`kydrive-server missing-files` finds files whose content is not in storage.** It only reads
+  and can run beside the server. [Restore KyDrive](docs/RESTORE.md) says how to bring one back.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
   The browser works the size out from the signed version records it has already verified; the
   server sends nothing new.

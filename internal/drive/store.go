@@ -51,6 +51,8 @@ type Store struct {
 	// one read of Standing and OrgStanding ("standing", "org-standing"), where a split read
 	// would put its second half. For tests.
 	pause atomic.Pointer[func(at string)]
+	// settleFor replaces the constant. For tests.
+	settleFor time.Duration
 }
 
 func (s *Store) pauseAt(at string) {
@@ -367,7 +369,7 @@ func (s *Store) beginTxOnce(ctx context.Context, opts *sql.TxOptions, f func(*sq
 	if err = f(tx); err != nil {
 		return asDenied(err)
 	}
-	return tx.Commit()
+	return s.commitErr(tx.Commit())
 }
 
 // readCommittedTransaction runs f in a READ COMMITTED transaction on PostgreSQL (retried on
@@ -814,17 +816,18 @@ func (s *Store) publish(ctx context.Context, user string, f File, v Version, exp
 			}
 			// Replace the reservation with retained bytes atomically. The normal authorization
 			// and grant checks still run; any refusal rolls the session and its segments back.
+			// The row stays as the answer to a repeated completion (completedUpload).
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session=?`, session); err != nil {
 				return err
 			}
-			n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM drive_upload_sessions WHERE id=? AND owner=? AND workspace=? AND received=size AND size=? AND completing>=?`, session, user, f.Workspace, v.Size, time.Now().Add(-completionClaim).Unix()))
+			n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_upload_sessions SET received=-1,completing=0,reserved=false,file=? WHERE id=? AND owner=? AND workspace=? AND received=size AND size=? AND completing>=?`, f.ID, session, user, f.Workspace, v.Size, time.Now().Add(-completionClaim).Unix()))
 			if err != nil || n != 1 {
 				return cmp.Or(err, ErrConflict)
 			}
 		}
 		return s.publishTX(ctx, tx, user, f, v, expected)
 	})
-	if err != nil {
+	if err = s.settle(ctx, err, s.versionSaved(f.Workspace, v, session)); err != nil {
 		return f, err
 	}
 	f.Revision = v.Revision
