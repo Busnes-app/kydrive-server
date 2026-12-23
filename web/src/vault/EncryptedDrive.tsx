@@ -22,14 +22,14 @@ import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, start
 import { secureFetch } from '../api';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { PublicLinkDialog } from './PublicLinkDialog';
-import type { Entitled, Item, VaultConfig, VaultSession } from './client';
+import type { Entitled, Item, Kept, VaultConfig, VaultSession } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
 // The "Code not verified" notice shows boxed under the app frame's legal footer (useCodeNotice).
 export { NOTICE } from '../components/LegalFooter';
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
-type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; paused?: boolean; run: () => Promise<void> };
+type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<void> };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Tree = { dirs: string[][]; files: Entry[] };
 
@@ -410,16 +410,16 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
         const replace = existing && choice === 'replace' ? existing : undefined;
         const name = existing && !replace ? freeName(e.file.name, new Set(s.list(under).map(i => i.name))) : e.file.name;
-        const key = Math.random();
+        const key = Math.random(), kept: Kept = {}; // what Retry goes on with
         const work = async () => {
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
           try {
             if (left()) throw new VaultChanged();
-            await s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, paused => {
+            await s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, (paused, why = PAUSED) => {
               // Paused, it holds nothing up: the page's other actions are free.
               if (paused) setBusy(false);
-              setUploads(us => us.map(u => u.key === key ? { ...u, paused } : u));
-            }, work => serial(async () => { await work(); list(); }));
+              setUploads(us => us.map(u => u.key === key ? { ...u, waiting: paused ? why : '' } : u));
+            }, work => serial(async () => { await work(); list(); }), kept);
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
           } catch (err) {
             // A wipe or a refusal stops the whole batch: fail takes the vault off the screen.
@@ -563,7 +563,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <span title={u.name}>{u.name}</span>
         <progress max={1} value={u.fraction} aria-label={`Upload progress for ${u.name}`} />
         <span>{u.done ? 'Done' : u.error ? '' : u.fraction >= 1 ? 'Saving…' : `${Math.round(u.fraction * 100)}%`}</span>
-        {u.paused && <span role="status">{PAUSED}</span>}
+        {u.waiting && <span role="status">{u.waiting}</span>}
         {u.error && <div className="drive-upload-problem"><span role="alert">{u.error}</span><button className="btn-secondary btn-sm" onClick={() => void u.run().then(() => { if (session) show(session); }).catch(fail)}>Retry</button></div>}
       </li>)}</ul></section>}
     {items.length > 0 ? <div className="drive-table"><table>
