@@ -11,11 +11,15 @@ Interface and behaviour changes, newest first.
   are kept and work again when the organization does; the web page says so and offers Try again
   and Sign out. An upload under way in the browser waits, without holding up anything
   else on the page, and goes on from where it was; an unfinished one still expires 24 hours after its start. KyDrive reads KyIdentity's `ky_reason`
-  for this, on logout notices and on account updates: `org_not_active` ends nothing, and a
-  logout for it is answered `503` until the organization's status can be read. If such a logout
-  comes before the account's own update, or while KyIdentity's list of organizations can't be
-  read, the sign-in it names ends as expired at once. It is then answered `503` while the list
-  can't be read, or while the account still has a linked device or a service token. The reason
+  for this, on logout notices and on account updates: `org_not_active` ends nothing. If
+  KyIdentity's list of organizations can't be read when such a logout arrives, KyDrive stops
+  trusting what it knew about that organization: every request of its people is answered `503`,
+  on every replica and also from linked devices and service tokens, until the list is read again.
+  If the list says that the organization is active, KyDrive asks KyIdentity whether the person may
+  open it. If so, the notice is out of date and nothing changes; if not, the account is paused at
+  once, without waiting for its own update. Where KyIdentity gives no answer, or never sends
+  updates for the account, the sign-in, the linked devices and the service tokens end as expired;
+  nothing is erased. The reason
   counts only when the notice names the account's own organization. `access_ended`, no reason
   or an unknown one signs the person out of everything as before, also during a pause.
   `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as

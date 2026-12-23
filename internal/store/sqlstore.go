@@ -636,6 +636,16 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 	return u.GetUserByID(ctx, applied.ID)
 }
 
+func (u *userStore) DirectoryRevision(ctx context.Context, id string) (revision int64, err error) {
+	err = u.store.db.QueryRowContext(ctx, u.store.rebind(`SELECT directory_rev FROM users WHERE id = ?`), id).Scan(&revision)
+	return revision, err
+}
+
+func (u *userStore) PauseDirectoryUser(ctx context.Context, id string, revision int64) error {
+	_, err := u.store.db.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND status = 'active' AND directory_rev = ?`), drive.UserPaused, time.Now().UTC(), id, revision)
+	return err
+}
+
 func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)

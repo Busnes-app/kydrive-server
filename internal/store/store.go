@@ -80,6 +80,12 @@ type UserStore interface {
 	UpdateUser(ctx context.Context, u *User) error
 	// ApplyDirectoryUser is the one directory (SCIM, KySignOn) write path; see DirectoryUser.
 	ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (*User, error)
+	// DirectoryRevision is the revision of the last KyIdentity update applied to account id, 0 if
+	// there was none.
+	DirectoryRevision(ctx context.Context, id string) (int64, error)
+	// PauseDirectoryUser pauses account id ahead of KyIdentity's own update (drive.UserPaused),
+	// unless it is not active or an update came after revision. The next update lifts the pause.
+	PauseDirectoryUser(ctx context.Context, id string, revision int64) error
 	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
 	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),

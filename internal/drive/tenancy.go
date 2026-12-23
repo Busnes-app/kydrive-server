@@ -251,6 +251,15 @@ func orgsRead(within time.Duration) string {
 		int64((OrgsMaxAge-within)/time.Second)+1, int64((OrgsMaxAge+clockSlack)/time.Second))
 }
 
+// orgUnread is the prefix of the server_settings key that holds one org (HoldOrg); its value names
+// the hold.
+const orgUnread = "org_unread:"
+
+// orgHeld is true while org row $O is held until KyIdentity's list is read again (HoldOrg).
+func orgHeld(o string) string {
+	return `EXISTS(SELECT 1 FROM server_settings WHERE key='` + orgUnread + `'||` + o + `.id)`
+}
+
 // ownOrg is true for the orgs KyIdentity's list does not decide: org row $O is the seeded staff
 // org or the single-tenant default org.
 func ownOrg(o string) string { return `(` + o + `.seeded=1 OR ` + o + `.id='` + DefaultOrg + `')` }
@@ -267,14 +276,14 @@ func orgAvailable(o, status string) string {
 
 // cellHolds is true while this cell serves org row $O nothing for a reason of the cell's own,
 // not the org's: the org mirror is stale (orgsRead: past OrgsMaxAge, or dated by a clock that
-// was set back since) or a restore's replay is not done,
-// for every org but the seeded staff org and the single-tenant default org; or the restore
+// was set back since) or this org's own reading is out of date (HoldOrg), or a restore's replay is
+// not done, for every org but the seeded staff org and the single-tenant default org; or the restore
 // fence does not let the cell serve (superseded, or malformed: one that says so may look like
 // that), for every org. What the mirror says about the org cannot be trusted while it holds, so
 // a hold is never an answer about a person: whoever it refuses is told to try again (ErrHeld),
 // and keeps their session, device and tokens.
 func cellHolds(o string) string {
-	return `(NOT ` + ownOrg(o) + ` AND (NOT ` + orgsRead(OrgsMaxAge) +
+	return `(NOT ` + ownOrg(o) + ` AND (NOT ` + orgsRead(OrgsMaxAge) + ` OR ` + orgHeld(o) +
 		// A restored cell serves no customer org until its replay of KyIdentity's feeds is done.
 		` OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `'))` +
 		// A database a bulk restore superseded serves no org at all (restorefence.go).
@@ -602,6 +611,30 @@ func (s *Store) OrgsSince(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 	return since, err
+}
+
+// HoldOrg stops trusting what the mirror says about org, on every replica: KyIdentity said that it
+// is stopped, and its list could not be read. The org is held (cellHolds) until a reading that began
+// later succeeds (OrgHolds, ReleaseOrgs).
+func (s *Store) HoldOrg(ctx context.Context, org string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, orgUnread+org, uuid.NewString(), time.Now().UTC())
+	return err
+}
+
+// OrgHolds names the holds there are (HoldOrg). A poll reads them before it asks KyIdentity: an
+// answer from before a hold says nothing about it.
+func (s *Store) OrgHolds(ctx context.Context) ([]string, error) {
+	return column(ctx, s.db, `SELECT value FROM server_settings WHERE key LIKE '`+orgUnread+`%'`)
+}
+
+// ReleaseOrgs ends the holds a successful poll began with. One made again meanwhile stays.
+func (s *Store) ReleaseOrgs(ctx context.Context, holds []string) error {
+	for _, hold := range holds {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM server_settings WHERE key LIKE '`+orgUnread+`%' AND value=?`, hold); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ApplyOrgs mirrors a page of /api/suite/orgs into the registry and records next, in one

@@ -1520,7 +1520,8 @@ this server plan creates no duplicate mobile owner or implementation.
   default (root `AGENTS.md`).
 - **Stale status.** If `/api/suite/orgs` cannot be read, KyDrive keeps the last status it
   saw, and alerts the operator after 10 minutes. A suspension is then late until the next
-  successful poll, by at most 24 hours (question 4). Its content is safe meanwhile: purges and
+  successful poll, by at most 24 hours (question 4). A signed logout that names the suspension
+  ends that at once: its org is held (503) until the list is read again. Its content is safe meanwhile: purges and
   retention stop after an hour without a poll.
 - **Shared pair secret.** A stolen KyPost pair secret reaches every org's users whose
   subjects it can name, though only the three peer actions.

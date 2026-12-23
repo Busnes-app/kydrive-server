@@ -148,13 +148,6 @@ var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tok
 
 const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND expires>? AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 
-// KeepsAccess reports whether user has a linked computer or phone, or a service token, that works
-// without a browser sign-in.
-func (s *Store) KeepsAccess(ctx context.Context, user string) (keeps bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_devices WHERE user_id=? AND platform<>? AND revoked_at=0) OR EXISTS(SELECT 1 FROM drive_service_tokens WHERE user_id=? AND revoked=false AND expires>?)`, user, VaultBrowserPlatform, user, s.nowTime().Unix()).Scan(&keeps)
-	return keeps, err
-}
-
 func codeLifeSQL(life time.Duration) string { return strconv.FormatInt(int64(life/time.Second), 10) }
 
 // RevokeSessionGrants ends what one browser session approved, inside the caller's sign-out

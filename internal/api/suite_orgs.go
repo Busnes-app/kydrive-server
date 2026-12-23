@@ -122,6 +122,10 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	s.orgsMu.Lock()
 	defer s.orgsMu.Unlock()
 	d := s.store.Drive()
+	holds, err := d.OrgHolds(ctx) // before anything is asked
+	if err != nil {
+		return err
+	}
 	started, replaying, err := d.RestoreReplay(ctx)
 	if err != nil {
 		return err
@@ -157,6 +161,9 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		if replaying {
 			replayProgress(started, "orgs", next)
 		}
+	}
+	if err := d.ReleaseOrgs(ctx, holds); err != nil {
+		return err
 	}
 	s.orgsOK = time.Now()
 	if replaying {
