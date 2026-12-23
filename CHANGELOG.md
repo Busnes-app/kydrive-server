@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
+  The browser works the size out from the signed version records it has already verified; the
+  server sends nothing new.
 - **The log and the audit table name a PostgreSQL error by its code alone, everywhere.** It
   reads `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
   left out. This also holds for the errors on the Backup page. Other errors read as before. A

@@ -69,6 +69,7 @@ type treeEntry struct {
 	Parent    string `json:"parent"`
 	State     string `json:"state"`
 	Latest    int64  `json:"latest"`
+	Size      *int64 `json:"size,omitempty"` // plaintext bytes of the latest version, when there is one
 	Name      string `json:"name"`
 	NameError bool   `json:"name_error,omitempty"`
 }
@@ -418,7 +419,11 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 		items := []treeEntry{}
 		for _, it := range b.tree.Children(in.Parent) {
 			name, err := b.vault.OpenName(it)
-			items = append(items, treeEntry{it.ID, it.Kind, it.Parent, it.State, it.Latest, name, err != nil})
+			e := treeEntry{it.ID, it.Kind, it.Parent, it.State, it.Latest, nil, name, err != nil}
+			if v, ok := b.tree.Version(it.ID, it.Latest); ok {
+				e.Size = new(vaultclient.PlainSize(v.Size))
+			}
+			items = append(items, e)
 		}
 		slices.SortFunc(items, func(a, b treeEntry) int { return strings.Compare(a.Name+"\x00"+a.ID, b.Name+"\x00"+b.ID) })
 		return items, nil

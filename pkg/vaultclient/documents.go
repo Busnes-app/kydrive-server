@@ -14,6 +14,21 @@ import (
 // recipient header, authentication data, and payload nonce.
 const RevisionPlaintextLimit = vault.MaxDocumentBytes - (16 << 10)
 
+// ageHeader is the length of the header age writes for a revision's one recipient, and
+// ageChunk of the plaintext each 16-byte tag covers.
+const (
+	ageHeader = 1627
+	ageChunk  = 64 << 10
+)
+
+// PlainSize is the number of plaintext bytes in a revision of sealed bytes (its manifest's Size),
+// as this package seals one. It only informs: a member with another client can pad the header.
+func PlainSize(sealed int64) int64 {
+	body := sealed - ageHeader - 16 // the payload nonce
+	chunks := (body + ageChunk + 15) / (ageChunk + 16)
+	return max(0, body-16*chunks)
+}
+
 type RevisionInput struct {
 	File    string
 	Number  int64
