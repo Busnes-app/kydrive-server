@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // BulkPolicy is the admin's opt-in bulk snapshot retention. All zero is off, the default.
@@ -91,7 +92,7 @@ func PruneBulkIfDue(ctx context.Context, cfg *config.Config, s recoveryclient.Se
 	}
 	res := BulkPrune{At: now.UTC(), Forgotten: n}
 	if err != nil {
-		res.Error = recoveryclient.AuditSafe(err.Error())
+		res.Error = recoveryclient.AuditSafe(qmark.LogText(err)) // shown and logged
 	}
 	raw, merr := json.Marshal(res)
 	if merr == nil {
@@ -145,7 +146,7 @@ func CheckBulkIfDue(ctx context.Context, cfg *config.Config, s recoveryclient.Se
 	}
 	res := BulkCheck{At: now.UTC()}
 	if err != nil {
-		res.Error = recoveryclient.AuditSafe(err.Error())
+		res.Error = recoveryclient.AuditSafe(qmark.LogText(err)) // shown and logged
 	}
 	raw, merr := json.Marshal(res)
 	if merr == nil {

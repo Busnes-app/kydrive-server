@@ -23,6 +23,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"golang.org/x/sys/unix"
 )
 
@@ -118,7 +119,7 @@ func openRepository(ctx context.Context, repo Repository, key []byte) ([]byte, e
 	}
 	// A raw key left behind is the pre-upgrade state, not a backup failure; the next run retries.
 	if _, err = restic(ctx, repo, derived, "", "key", "remove", legacy); err != nil {
-		log.Printf("bulk: raw-key password still opens %s: %v", repo, err)
+		log.Printf("bulk: raw-key password still opens %s: %s", repo, qmark.LogText(err))
 	}
 	return derived, nil
 }
@@ -357,7 +358,7 @@ func verifyBulkFiles(ctx context.Context, dataDir, root string, files []BulkFile
 		err = json.Unmarshal(raw, &old)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("bulk: re-verifying every blob, cache unreadable: %v", err)
+		log.Printf("bulk: re-verifying every blob, cache unreadable: %s", qmark.LogText(err))
 	}
 	if err != nil || now.Sub(old.Full) > fullVerifyEvery {
 		old = verifiedCache{Full: now}
@@ -385,7 +386,7 @@ func verifyBulkFiles(ctx context.Context, dataDir, root string, files []BulkFile
 		err = writeFileAtomic(filepath.Join(dataDir, verifiedPath), raw)
 	}
 	if err != nil {
-		log.Printf("bulk: verification cache not saved: %v", err)
+		log.Printf("bulk: verification cache not saved: %s", qmark.LogText(err))
 	}
 	return nil
 }

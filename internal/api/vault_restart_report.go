@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // Restart reports (rollback protection spec §5.2): each accepted feed restart waits in KyDrive's
@@ -49,7 +50,7 @@ func (s *Server) RunVaultRestartReports(ctx context.Context) {
 	defer tick.Stop()
 	for {
 		if err := s.restartReportPass(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("[VAULT] restart report not delivered: %v", err)
+			log.Printf("[VAULT] restart report not delivered: %s", qmark.LogText(err))
 		}
 		select {
 		case <-ctx.Done():

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -192,7 +193,7 @@ func (w *s3Draft) Publish(name string) (err error) {
 			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", size > partSize, elapsed, err == nil)
 		}
 		if err != nil && journal != nil {
-			log.Printf("S3 publish of %s failed; it stays journalled for reconciliation: %v", rel, err)
+			log.Printf("S3 publish of %s failed; it stays journalled for reconciliation: %s", rel, qmark.LogText(err))
 		}
 	}()
 	if size > partSize {

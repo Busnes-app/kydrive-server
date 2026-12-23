@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/google/uuid"
 )
 
@@ -203,7 +204,7 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 	})
 	if err != nil {
 		// Published: the ticket expires on its own and its session is gone.
-		log.Printf("kypost ticket %s: published, not spent: %v", t.ID, err)
+		log.Printf("kypost ticket %s: published, not spent: %s", t.ID, qmark.LogText(err))
 	}
 	return u.Received, &file, nil
 }
@@ -213,11 +214,11 @@ func (s *Store) TicketUpload(ctx context.Context, staging objects.Tree, blobs ob
 func (s *Store) dropTicket(ctx context.Context, staging objects.Tree, t Ticket) {
 	if err := s.db.QueryRowContext(ctx, `SELECT session FROM drive_peer_tickets WHERE id=?`, t.ID).Scan(&t.Session); err == nil && t.Session != "" {
 		if err := s.dropUpload(ctx, staging, t.Session, nil); err != nil {
-			log.Printf("kypost ticket %s: staged bytes not removed: %v", t.ID, err)
+			log.Printf("kypost ticket %s: staged bytes not removed: %s", t.ID, qmark.LogText(err))
 		}
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_peer_tickets WHERE id=?`, t.ID); err != nil {
-		log.Printf("kypost ticket %s: not removed: %v", t.ID, err)
+		log.Printf("kypost ticket %s: not removed: %s", t.ID, qmark.LogText(err))
 	}
 }
 
@@ -243,7 +244,7 @@ func (s *Store) ticketSession(ctx context.Context, staging objects.Tree, t Ticke
 	n, err := rowsAffected(s.db.ExecContext(ctx, `UPDATE drive_peer_tickets SET session=? WHERE id=? AND session=''`, opened.ID, t.ID))
 	if err != nil || n != 1 {
 		if derr := s.dropUpload(context.WithoutCancel(ctx), staging, opened.ID, nil); derr != nil {
-			log.Printf("kypost ticket %s: losing session not removed: %v", t.ID, derr)
+			log.Printf("kypost ticket %s: losing session not removed: %s", t.ID, qmark.LogText(derr))
 		}
 		if err == nil {
 			err = fmt.Errorf("%w: upload already started", ErrConflict)

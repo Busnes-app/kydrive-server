@@ -16,6 +16,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -80,7 +81,7 @@ func writeAuthError(w http.ResponseWriter, status int, detail string) {
 	w.Header().Set("Content-Type", "application/scim+json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(protocolErrors.ScimError{Status: status, Detail: detail}); err != nil {
-		log.Printf("scim: response not written: %v", err)
+		log.Printf("scim: response not written: %s", qmark.LogText(err))
 	}
 }
 
@@ -93,7 +94,7 @@ func (h *userResourceHandler) Create(r *http.Request, attrs protocol.ResourceAtt
 		return protocol.Resource{}, scimStoreError(err, "")
 	}
 	if err := h.store.Audit().LogAudit(r.Context(), &store.AuditRecord{UserID: user.ID, Action: "scim.user.create", Resource: user.ID}); err != nil {
-		log.Printf("audit scim.user.create not recorded: %v", err)
+		log.Printf("audit scim.user.create not recorded: %s", qmark.LogText(err))
 	}
 	return userResource(user), nil
 }

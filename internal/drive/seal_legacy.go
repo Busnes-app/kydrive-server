@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // SealLegacyBlobs replaces every plaintext blob with a sealed copy under a new ID. Each swap
@@ -45,7 +46,7 @@ func (s *Store) SealLegacyBlobs(ctx context.Context, root string, key []byte) (i
 			}
 			if err != nil {
 				failed++
-				log.Printf("blob sealing: %s: %v", id, err)
+				log.Printf("blob sealing: %s: %s", id, qmark.LogText(err))
 				continue
 			}
 			sealed++

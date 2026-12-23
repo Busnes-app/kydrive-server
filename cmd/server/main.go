@@ -24,6 +24,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/backup"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -302,7 +303,7 @@ func runServer() {
 	defer shutdownCancel()
 
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		log.Printf("Shutdown error: %v", err)
+		log.Printf("Shutdown error: %s", qmark.LogText(err))
 		httpServer.Close()
 	}
 	cancel()
@@ -390,7 +391,7 @@ func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
 	}
 	if !created && initialFile != "" {
 		if rerr := os.Remove(initialFile); rerr != nil {
-			log.Printf("[SECURITY] remove %s by hand: %v", initialFile, rerr)
+			log.Printf("[SECURITY] remove %s by hand: %s", initialFile, qmark.LogText(rerr))
 		}
 	}
 	if err != nil {
@@ -424,14 +425,14 @@ func cleanExpiredLoop(ctx context.Context, st store.Store) {
 	defer tick.Stop()
 	for {
 		if err := st.Sessions().CleanExpiredSessions(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("expired sessions cleanup: %v", err)
+			log.Printf("expired sessions cleanup: %s", qmark.LogText(err))
 		}
 		if err := st.Sessions().CleanExpiredMFAChallenges(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("expired MFA challenges cleanup: %v", err)
+			log.Printf("expired MFA challenges cleanup: %s", qmark.LogText(err))
 		}
 		if sh := st.Shared(); sh != nil {
 			if err := sh.Sweep(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("expired shared state cleanup: %v", err)
+				log.Printf("expired shared state cleanup: %s", qmark.LogText(err))
 			}
 		}
 		select {
@@ -505,7 +506,7 @@ func backupLoop(ctx context.Context, cfg *config.Config, st store.Store) {
 	// would log and audit a failure every tick forever.
 	rc, err := backup.RunConfig(cfg, appversion.String())
 	if err != nil {
-		log.Printf("[BACKUP] scheduler disabled: %v", err)
+		log.Printf("[BACKUP] scheduler disabled: %s", qmark.LogText(err))
 		return
 	}
 	client := recoveryclient.NewClient(recoveryclient.Options{AllowPrivate: cfg.Backup.AllowPrivateRecovery})
@@ -519,7 +520,7 @@ func backupLoop(ctx context.Context, cfg *config.Config, st store.Store) {
 		}
 		next, on, err := recoveryclient.NextRun(cfg.Backup.DepositInterval, backup.Settings(ctx, st.Settings()))
 		if err != nil {
-			log.Printf("[BACKUP] schedule unreadable: %s", recoveryclient.AuditSafe(err.Error()))
+			log.Printf("[BACKUP] schedule unreadable: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 			continue
 		}
 		if !on || time.Now().Before(next) {
@@ -543,7 +544,7 @@ func backupLoop(ctx context.Context, cfg *config.Config, st store.Store) {
 			return nil
 		})
 		if err != nil && ctx.Err() == nil {
-			log.Printf("[BACKUP] scheduled run skipped: %s", recoveryclient.AuditSafe(err.Error()))
+			log.Printf("[BACKUP] scheduled run skipped: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 		}
 	}
 }
@@ -553,7 +554,7 @@ func checkBulk(ctx, runCtx context.Context, cfg *config.Config, st store.Store) 
 	res, ran, err := backup.CheckBulkIfDue(ctx, cfg, backup.Settings(runCtx, st.Settings()), time.Now())
 	if !ran {
 		if err != nil {
-			log.Printf("[BACKUP] bulk check skipped: %s", recoveryclient.AuditSafe(err.Error()))
+			log.Printf("[BACKUP] bulk check skipped: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 		}
 		return
 	}
@@ -563,7 +564,7 @@ func checkBulk(ctx, runCtx context.Context, cfg *config.Config, st store.Store) 
 		log.Printf("[BACKUP] bulk check: %s", res.Error)
 	}
 	if err := st.Audit().LogAudit(runCtx, &store.AuditRecord{UserID: "system", Action: "backup.bulk_check", Details: api.AuditDetails(details)}); err != nil {
-		log.Printf("[BACKUP] audit backup.bulk_check not recorded: %v", err)
+		log.Printf("[BACKUP] audit backup.bulk_check not recorded: %s", qmark.LogText(err))
 	}
 }
 
@@ -572,17 +573,17 @@ func pruneBulk(ctx, runCtx context.Context, cfg *config.Config, st store.Store) 
 	res, ran, err := backup.PruneBulkIfDue(ctx, cfg, backup.Settings(runCtx, st.Settings()), time.Now())
 	if !ran {
 		if err != nil {
-			log.Printf("[BACKUP] bulk prune skipped: %s", recoveryclient.AuditSafe(err.Error()))
+			log.Printf("[BACKUP] bulk prune skipped: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 		}
 		return
 	}
 	details := map[string]any{"outcome": "success", "forgotten": res.Forgotten}
 	if err != nil {
-		details["outcome"], details["error"] = "failure", err.Error()
-		log.Printf("[BACKUP] bulk prune: %s", recoveryclient.AuditSafe(err.Error()))
+		details["outcome"], details["error"] = "failure", qmark.LogText(err)
+		log.Printf("[BACKUP] bulk prune: %s", recoveryclient.AuditSafe(qmark.LogText(err)))
 	}
 	if err := st.Audit().LogAudit(runCtx, &store.AuditRecord{UserID: "system", Action: "backup.bulk_prune", Details: api.AuditDetails(details)}); err != nil {
-		log.Printf("[BACKUP] audit backup.bulk_prune not recorded: %v", err)
+		log.Printf("[BACKUP] audit backup.bulk_prune not recorded: %s", qmark.LogText(err))
 	}
 }
 
@@ -592,10 +593,10 @@ func recordRun(ctx context.Context, st store.Store, actor string, res recoverycl
 	details["outcome"] = outcome
 	if aerr := st.Audit().LogAudit(ctx, &store.AuditRecord{UserID: actor, Action: action,
 		Resource: res.Manifest.CapsuleID, Details: api.AuditDetails(details)}); aerr != nil {
-		log.Printf("[BACKUP] audit %s not recorded: %v", action, aerr)
+		log.Printf("[BACKUP] audit %s not recorded: %s", action, qmark.LogText(aerr))
 	}
 	if err != nil {
-		log.Printf("[BACKUP] %s: %s", actor, recoveryclient.AuditSafe(err.Error()))
+		log.Printf("[BACKUP] %s: %s", actor, recoveryclient.AuditSafe(qmark.LogText(err)))
 		return
 	}
 	log.Printf("[BACKUP] %s: capsule %s (%d bytes) local=%q deposited=%t", actor, res.Manifest.CapsuleID, res.SizeBytes, res.LocalPath, res.Receipt != nil)

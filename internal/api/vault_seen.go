@@ -19,6 +19,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/sync/singleflight"
@@ -94,7 +95,7 @@ func (s *Server) keepSeenTokens(ctx context.Context, session string, t sso.Token
 		return
 	}
 	if err := s.storeSeenTokens(ctx, session, t); err != nil {
-		log.Printf("seen-heads tokens not kept: %v", err)
+		log.Printf("seen-heads tokens not kept: %s", qmark.LogText(err))
 	}
 }
 
@@ -324,7 +325,7 @@ func (s *Server) refreshSeenTokens(ctx context.Context, session string) (sso.Tok
 		next, err := s.sealSeenTokens(session, t)
 		if err != nil {
 			// The refresh token in the row is spent now: mark the sign-in rather than keep it.
-			log.Printf("seen-heads tokens not sealed: %v", err)
+			log.Printf("seen-heads tokens not sealed: %s", qmark.LogText(err))
 			ended = true
 			return drive.LoginTokensReauth, nil
 		}

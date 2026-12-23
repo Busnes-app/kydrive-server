@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/password"
 	"github.com/Busnes-app/kydrive-server/internal/auth"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -87,7 +88,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	// presented one and clears the cookies. If the fence cannot be written the cookies stay,
 	// but they name a deleted session, so they authenticate nothing.
 	if err := s.sessions.RevokeSession(r.Context(), w, r); err != nil {
-		log.Printf("password change: %v", err)
+		log.Printf("password change: %s", qmark.LogText(err))
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"password_changed": true, "login_required": true})
 }

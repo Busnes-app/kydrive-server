@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 const suiteGroupsPoll = 60 * time.Second
@@ -40,7 +41,7 @@ func (s *Server) syncSuiteGroups(ctx context.Context) {
 		return
 	}
 	if err := s.syncMultiSuiteGroups(ctx, &client); err != nil && ctx.Err() == nil {
-		log.Printf("suite groups: %v", err)
+		log.Printf("suite groups: %s", qmark.LogText(err))
 	}
 }
 
@@ -85,13 +86,13 @@ func (s *Server) syncOrgGroups(ctx context.Context, org string, list func() ([]s
 	if err != nil {
 		// suitedir errors carry neither the secret nor any member subject.
 		if ctx.Err() == nil {
-			log.Printf("suite groups: org %s: %v", org, err)
+			log.Printf("suite groups: org %s: %s", org, qmark.LogText(err))
 		}
 		return
 	}
 	r, err := s.store.Drive().ReconcileSuiteGroups(ctx, org, groups)
 	if err != nil && ctx.Err() == nil {
-		log.Printf("suite groups: org %s: %v", org, err) // group and resource IDs only
+		log.Printf("suite groups: org %s: %s", org, qmark.LogText(err)) // group and resource IDs only
 	}
 	if r != (drive.SuiteReport{}) {
 		log.Printf("suite groups: org %s: created=%d renamed=%d restored=%d archived=%d members_changed=%d", org, r.Created, r.Renamed, r.Restored, r.Archived, r.MembersChanged)

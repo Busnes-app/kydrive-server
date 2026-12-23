@@ -251,11 +251,12 @@ func TestUpgradeBlobsKeepsUnreadableBlobQueued(t *testing.T) {
 
 // The rate caps throughput: at 1 byte per second the run stops in its first pause when cancelled.
 // It is cancelled once the first rewrite left the queue, so a slow (race) build cannot cancel it
-// earlier.
+// earlier. A cancel that comes before that commit is answered leaves the rewrite uncounted (the
+// count is only logged) but done, and the next run does the rest.
 func TestUpgradeBlobsThrottles(t *testing.T) {
 	t.Parallel()
 	d, w, root := managerFixture(t)
-	_, blobs := kyb1Files(t, d, w, root)
+	files, blobs := kyb1Files(t, d, w, root)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancelled := make(chan time.Time, 1)
@@ -278,6 +279,15 @@ func TestUpgradeBlobsThrottles(t *testing.T) {
 	if left := count(t, d, `SELECT COUNT(*) FROM drive_blob_kyb1`); left != len(blobs)-1 {
 		t.Fatalf("%d queued after one blob", left)
 	}
+	if n, err = d.UpgradeBlobs(context.Background(), root, testKey, 0); err != nil || n != len(blobs)-1 {
+		t.Fatalf("the next run upgraded %d: %v", n, err)
+	}
+	for _, b := range blobs {
+		if magic(t, root, b) != "KYB2" {
+			t.Fatalf("%s is still KYB1", b)
+		}
+	}
+	readable(t, d, root, files...)
 }
 
 // The check before a rewrite replaces its blob decrypts the staged file under the blob's

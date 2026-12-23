@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
 // reportableOrg is the org ID form POST /api/suite/storage accepts. KyIdentity's org IDs
@@ -40,7 +41,7 @@ func (s *Server) RunStoragePool(ctx context.Context) {
 	defer tick.Stop()
 	for i := 0; ; i++ {
 		if err := s.reportStorage(ctx, i%storageFullEvery == 0); err != nil && ctx.Err() == nil {
-			log.Printf("storage pool: %v", err) // suitedir errors carry no secret
+			log.Printf("storage pool: %s", qmark.LogText(err)) // suitedir errors carry no secret
 		}
 		select {
 		case <-ctx.Done():

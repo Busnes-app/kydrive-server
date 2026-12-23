@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -56,7 +57,7 @@ func (s *Server) suiteAppsFor(r *http.Request, userID, sub string) []suitedir.Ap
 	if err != nil {
 		// suitedir errors carry neither the secret nor the query holding sub. Failures are
 		// not cached, so the rail returns on the next page load.
-		log.Printf("suite apps: %v", err)
+		log.Printf("suite apps: %s", qmark.LogText(err))
 		return []suitedir.App{}
 	}
 	c.mu.Lock()

@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The log and the audit table name a PostgreSQL error by its code alone, everywhere.** It
+  reads `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
+  left out. This also holds for the errors on the Backup page. Other errors read as before. A
+  command or a start that fails still prints the whole error.
 - **Signing out everywhere ends service tokens.** When an account signs out its other sessions
   in KyIdentity, changes or resets its password there, or an administrator revokes its
   sessions, KyDrive now also revokes the service tokens the account made or renewed up to that
