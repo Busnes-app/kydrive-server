@@ -7,6 +7,13 @@ Interface and behaviour changes, newest first.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
   The browser works the size out from the signed version records it has already verified; the
   server sends nothing new.
+- **Signing out everywhere ends service tokens.** When an account signs out its other sessions
+  in KyIdentity, changes or resets its password there, or an administrator revokes its
+  sessions, KyDrive now also revokes the service tokens the account made or renewed up to that
+  second. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
+  people's tokens are not affected. A service token or link approval that is under way at that
+  moment is covered too: it is refused or ended. Workspace settings and the docs now list what
+  ends a token. No schema or configuration change.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the

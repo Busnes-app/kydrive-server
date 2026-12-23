@@ -122,6 +122,7 @@ export function ServiceTokens({ workspace }: { workspace: Workspace }) {
   return <section className="panel" aria-labelledby="service-tokens-heading">
     <h2 id="service-tokens-heading">Service tokens</h2>
     <p>Workspace-scoped bearer tokens for automation. Every token expires after 90 days; renew before or after expiry to rotate it.</p>
+    <p>A token also ends when a manager revokes it, or when the person who made or last renewed it signs out everywhere or changes or resets their password; then create a new one. It does not work while that person lacks access to this workspace. An ordinary sign-out does not end it.</p>
     {error && <Alert>{error}</Alert>}
     {minted && <div className="panel-section" role="status">
       <Alert tone="info">Copy <strong>{minted.name}</strong> now — this token is shown only once and expires <When value={minted.expires} dateOnly />.</Alert>
