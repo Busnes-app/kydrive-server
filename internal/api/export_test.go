@@ -136,6 +136,11 @@ func SyncSuiteGroupsForTest(s *Server, ctx context.Context) { s.syncSuiteGroups(
 // ReportStorageForTest runs one full storage report pass.
 func ReportStorageForTest(s *Server, ctx context.Context) error { return s.reportStorage(ctx, true) }
 
+// ReportStorageTickForTest runs the storage report pass RunStoragePool makes on its tick i.
+func ReportStorageTickForTest(s *Server, ctx context.Context, i int) error {
+	return s.reportStorage(ctx, i%storageFullEvery == 0)
+}
+
 // PollOrgsForTest runs one /api/suite/orgs poll.
 func PollOrgsForTest(s *Server, ctx context.Context) error { return s.pollOrgs(ctx) }
 

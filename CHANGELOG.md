@@ -10,7 +10,9 @@ Interface and behaviour changes, newest first.
   signed out and no linked computer removes files. Uploads go on too, up to the last storage
   ceiling KyIdentity gave, for 24 hours after it last answered a storage report; they stopped
   within about a minute. A lower or withdrawn ceiling already received holds, and after the 24
-  hours an upload gets 503, no longer 413, and keeps what it sent. A shared pool can be
+  hours an upload gets 503, no longer 413, and keeps what it sent. An organization at its
+  ceiling gets 413, after at most a short 503 around a new report. A storage report batch that
+  fails no longer holds up the organizations after it. A shared pool can be
   exceeded a little meanwhile, and a suspension made during the outage can be up to 24 hours
   late. A disabled account or suspended organization KyDrive has
   already read is refused at once. Deleting for good does not get the 24 hours: trash, version

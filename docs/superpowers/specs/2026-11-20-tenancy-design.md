@@ -739,8 +739,12 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     another app when it answers the report; it is never past the last ceiling, and the next
     report counts it. The file API waits up to 11 s, which covers it; it retries
     the quota check, not the object write. Without any answer yet, or 24 h after the last one,
-    growth returns 503 with `Retry-After: 10`; a write above the last ceiling returns 413
-    throughout, as does `unknown_org`. When KyIdentity is back it first answers the report from
+    growth returns 503 with `Retry-After: 10`. A write above the last ceiling returns 413,
+    after at most about 20 seconds of 503 around a new report (until it is frozen, on the next
+    pass, and for its 10 s; about 30 when KyIdentity does not answer at all, and 10 more for
+    each further 500 orgs with a report to send). `unknown_org` returns 413 throughout. A failed
+    batch ends its pass and the next pass begins after it, so an outage or a batch KyIdentity
+    refuses never keeps the orgs past it from being reported. When KyIdentity is back it first answers the report from
     before the outage, with a ceiling that counts from what was stored then. A write that does
     not fit it gets the same 503, not 413, until the next report, due at once, is answered.
     Reads, moves, deletes and handovers are unaffected. A

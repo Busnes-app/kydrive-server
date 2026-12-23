@@ -246,7 +246,8 @@ type execQueryer interface {
 // none (unknown_org) included. ErrPoolRefreshing means KyIdentity has not answered, or not for
 // too long, or only a report from before an outage that just ended, or with an expiry that only
 // a clock set back explains; an answer that leaves no room is ErrQuota, and so is a stale org's
-// expired grant, because KyIdentity did answer.
+// expired grant, because KyIdentity did answer. In an outage a full ceiling is ErrQuota too,
+// after a short ErrPoolRefreshing around each new report: until it is frozen and for answerWait.
 //
 // When commit is true on PostgreSQL, poolFits acquires the org's transaction-scoped quota
 // advisory lock before reading drive_orgs (FOR SHARE) and orgBytes. In READ COMMITTED, the
@@ -308,6 +309,7 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, r
 		}
 		// Past its expiry with a new report due or just sent, the ceiling answers a report from
 		// before an outage and does not speak for what was stored since: wait for the next answer.
+		// While the outage lasts that wait ends answerWait after the report is frozen.
 		if expires <= now && (waiting || due && !inflight) {
 			return ErrPoolRefreshing
 		}

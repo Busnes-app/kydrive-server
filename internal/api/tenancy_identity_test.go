@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 const webhookSecret = "hook-secret-16-bytes"
@@ -336,6 +338,130 @@ func TestStorageReportsResumeAfterThePageCap(t *testing.T) { // not parallel: ne
 	_ = api.ReportStorageForTest(m.srv, context.Background())
 	if f.stored != 100 || m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id>='00000000-0000-4000-8000-000000000500' AND id LIKE '00000000-%' AND grant_ceiling IS NOT NULL AND report_inflight=0`) != 100 {
 		t.Fatalf("second pass sent %d reports, want the 100 orgs past the cap", f.stored)
+	}
+}
+
+// manyOrgs adds 1,100 orgs, three batches of reports, whose grants have the given time left.
+func manyOrgs(t *testing.T, m *multiAPI, due, left int) {
+	t.Helper()
+	var values []string
+	for i := range 1100 {
+		values = append(values, fmt.Sprintf("('00000000-0000-4000-8000-%012d','active',0,%d,0,10,10)", i, due))
+	}
+	if _, err := m.db.Exec(`INSERT INTO drive_orgs(id,status,report_inflight,report_due,grant_ceiling,grant_expires,report_want) VALUES ` + strings.Join(values, ",")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+? WHERE id LIKE '00000000-0000-4000-8000-%'`, left); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While KyIdentity cannot be reached every due report is frozen within three passes, also with
+// more orgs than one call carries: a full org whose report stayed due would answer 503, not
+// 413, for the whole outage. When it is back every org has a new grant within two passes.
+func TestStorageReportsAllFreezeInAnOutage(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0`); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	f.storage = func(w http.ResponseWriter, _ *http.Request) { calls++; w.WriteHeader(http.StatusServiceUnavailable) }
+	manyOrgs(t, m, 1, -3600)
+	for i := range 3 {
+		if err := api.ReportStorageTickForTest(m.srv, context.Background(), i); err == nil {
+			t.Fatal("a pass in the outage reports no error")
+		}
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND report_inflight=0`); n != 0 || calls != 3 {
+		t.Fatalf("%d orgs have no report frozen after %d calls, want 0 after 3", n, calls)
+	}
+	for i := range 4 { // the passes begin again from the first org
+		_ = api.ReportStorageTickForTest(m.srv, context.Background(), 3+i)
+	}
+	f.storage = nil
+	for i := range 2 {
+		_ = api.ReportStorageTickForTest(m.srv, context.Background(), 7+i) // names org-a and org-b, no UUIDs
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND (report_inflight=1 OR grant_expires<unixepoch()+800)`); n != 0 {
+		t.Fatalf("%d orgs have no new grant after the outage", n)
+	}
+}
+
+// A batch KyIdentity refuses each time, without an outage, keeps no org outside it from its
+// renewals: the check of every org goes on past the refused batch.
+func TestStorageReportsPassARefusedBatch(t *testing.T) { // not parallel: newFakeKySignOn
+	for _, tc := range []struct {
+		org        int // in the first, a middle and the last batch
+		unrecorded bool
+	}{{org: 0}, {org: 600}, {org: 1099}, {org: 0, unrecorded: true}} {
+		t.Run(fmt.Sprintf("%d unrecorded=%v", tc.org, tc.unrecorded), func(t *testing.T) {
+			m, f := multiSSO(t)
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012d", tc.org)
+			f.storage = func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if !tc.unrecorded && strings.Contains(string(body), id) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				f.answerStorage(w, r)
+			}
+			if tc.unrecorded { // the database refuses the org's answer, and with it its batch's
+				refuse := []string{`CREATE TRIGGER refuse_grant BEFORE UPDATE OF grant_ceiling ON drive_orgs WHEN NEW.id='` + id + `' BEGIN SELECT RAISE(ABORT,'refused'); END`}
+				if testdb.Postgres() {
+					refuse = []string{`CREATE FUNCTION refuse_grant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`,
+						`CREATE TRIGGER refuse_grant BEFORE UPDATE OF grant_ceiling ON drive_orgs FOR EACH ROW WHEN (NEW.id='` + id + `') EXECUTE FUNCTION refuse_grant()`}
+				}
+				for _, q := range refuse {
+					if _, err := m.db.Exec(q); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			manyOrgs(t, m, 0, 100) // granted and not due: only the check of every org renews them
+			for round := range 3 {
+				for i := range 6 {
+					_ = api.ReportStorageTickForTest(m.srv, context.Background(), 6*round+i)
+				}
+				// Every org outside the refused batch of 500 has a new grant.
+				if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND grant_expires<unixepoch()+800`); n > 500 {
+					t.Fatalf("round %d: %d orgs were not renewed, want at most the refused batch", round, n)
+				}
+				if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+100 WHERE id LIKE '00000000-0000-4000-8000-%'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// A check of every org begins at the first org, also when the pass before it stopped halfway,
+// and ends at the last: the passes until the next one send only due reports.
+func TestStorageReportsFullCheckCoversEveryOrgOnce(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0`); err != nil {
+		t.Fatal(err)
+	}
+	const first, all = "00000000-0000-4000-8000-000000000000", `'00000000-0000-4000-8000-%'`
+	manyOrgs(t, m, 1, 100)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0 WHERE id=?`, first); err != nil {
+		t.Fatal(err)
+	}
+	f.storage = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
+	if err := api.ReportStorageTickForTest(m.srv, context.Background(), 5); err == nil { // stops after 500 due orgs
+		t.Fatal("a failed pass reports no error")
+	}
+	f.storage = nil
+	_ = api.ReportStorageTickForTest(m.srv, context.Background(), 6)
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE `+all+` AND grant_expires<unixepoch()+800`); n != 0 || f.stored != 1100 {
+		t.Fatalf("%d orgs not renewed by %d reports, want 0 by 1100", n, f.stored)
+	}
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+100 WHERE id LIKE ` + all); err != nil {
+		t.Fatal(err)
+	}
+	_ = api.ReportStorageTickForTest(m.srv, context.Background(), 7)
+	if f.stored != 1100 {
+		t.Fatalf("a pass for due reports sent %d that were not due", f.stored-1100)
 	}
 }
 

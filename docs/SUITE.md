@@ -49,7 +49,9 @@ works again by itself.
 
 - **Uploads go on up to the last storage ceiling KyIdentity gave the org**, for 24 hours after
   it last answered a storage report. The first uploads may wait about 10 seconds. An org that
-  reaches that ceiling gets 413 until KyIdentity is back, even if its pool has room. A lower
+  reaches that ceiling gets 413 until KyIdentity is back, even if its pool has room; around a
+  new storage report it can get 503 first, for about 20 seconds (longer with over 500
+  organizations). A lower
   or withdrawn ceiling KyDrive has already received holds. After the 24 hours anything that
   adds bytes answers 503 with `Retry-After`; an upload under way keeps what it sent and can
   complete once KyIdentity answers, within its 24-hour session.
