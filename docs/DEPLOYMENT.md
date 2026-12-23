@@ -233,8 +233,9 @@ window, plus five minutes, and finds no current object. The erasure's
 recorded blobs, and the member's upload staging (their unfinished file, vault and public-link
 uploads, removed at erasure), are confirmed hidden only after that window, plus five minutes,
 has passed.
-The date then waits for the first successful orphan sweep (hourly, with a one-hour grace) that
-covers the window, so it appears about four hours after the erasure.
+The date then waits for the first successful orphan sweep that covers the window. The sweep
+runs hourly and leaves everything younger than the window alone, so the date appears about six
+hours after the erasure.
 
 A storage failure does not hold back the purge. The org's rows and key go, and the org is
 marked purged without a storage estimate. Later passes hide the objects again. Platform staff read

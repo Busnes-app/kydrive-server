@@ -628,6 +628,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 		// Their sessions in shared workspaces (My files' go with it in purgeWorkspace).
 		{"", `DELETE FROM drive_upload_segments WHERE session IN (SELECT id FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2))`},
 		{"", `DELETE FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
+		{"", `DELETE FROM drive_upload_receipts WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_vault_user_keys WHERE user_id=?1 AND org_id=?2`}, // their recovery rows cascade
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},

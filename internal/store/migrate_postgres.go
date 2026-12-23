@@ -35,7 +35,7 @@ var migrationTables = []string{
 	"drive_folders", "drive_files", "drive_versions", "drive_changes", "drive_change_floor",
 	"drive_events", "drive_shares", "drive_links", "drive_link_users", "drive_service_tokens",
 	"drive_editor_sessions", "drive_editor_documents", "drive_editor_saves",
-	"drive_upload_sessions", "drive_upload_segments", "drive_blob_kyb1", "drive_blob_retire",
+	"drive_upload_sessions", "drive_upload_segments", "drive_upload_receipts", "drive_blob_kyb1", "drive_blob_retire",
 	"drive_app_passwords", "drive_devices", "drive_device_codes", "drive_view_copies",
 	"drive_peer_settings", "drive_peer_folders", "drive_peer_tickets", "drive_peer_picks",
 	"drive_peer_guest", "drive_erasures", "drive_erasure_blobs", "drive_erasure_staging", "drive_unresolved_writes", "drive_cells", "drive_search_index", "drive_search_queue",

@@ -263,22 +263,14 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 	}
 	if blob.Digest != r.Digest || blob.Size != r.Size {
 		// No commit was attempted, so nothing can name this blob.
-		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
+		DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, vault.ErrInvalid)
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
-	// refused means the last attempt returned before COMMIT, so the rollback is certain and no
-	// row names the blob. A failed COMMIT is ambiguous: keep the bytes for the orphan sweep.
-	var refused bool
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		refused = false
-		err := s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
-		refused = err != nil
-		return err
+		return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
 	})
-	if err != nil && refused {
-		removeUnpublishedBlob(ctx, st, keys, blob.Blob)
-	}
+	DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, err)
 	return err
 }
 
