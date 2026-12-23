@@ -589,6 +589,46 @@ func TestLogoutBeforeTheAccountUpdate(t *testing.T) { // not parallel: newFakeKy
 			}
 		})
 	}
+	// Only a notice of the same kind is a repeat: one about the linked devices, the whole account and
+	// one sign-in are three.
+	for _, tc := range []struct {
+		name, first, second string
+		access              http.HandlerFunc // for the first
+	}{
+		{"devices ended, then the account", "devices", "", badGateway},
+		{"devices kept, then the account", "devices", "", mayOpen(t, "sub-a1", true)},
+		{"devices, then a sign-in", "devices", "sid-1", badGateway},
+		{"the account, then a sign-in", "", "sid-1", mayOpen(t, "sub-a1", true)},
+		{"a sign-in, then the account", "sid-1", "", mayOpen(t, "sub-a1", true)},
+		{"the account, then devices", "", "devices", mayOpen(t, "sub-a1", true)},
+		{"devices twice", "devices", "devices", mayOpen(t, "sub-a1", true)},
+	} {
+		t.Run("two kinds during an outage: "+tc.name, func(t *testing.T) {
+			m, f, c := setup(t)
+			f.access = tc.access
+			for i, sid := range []string{tc.first, tc.second} {
+				if sid == "devices" {
+					sid = fmt.Sprintf("devices.%d.%d", time.Now().Unix(), i)
+				}
+				if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, "j"+strconv.Itoa(i), "org_not_active")); w.Code != http.StatusOK {
+					t.Fatalf("notice %d: %d %s", i, w.Code, w.Body)
+				}
+				f.access = badGateway
+			}
+			switch {
+			case tc.name == "devices twice":
+				c.work("a repeat")
+			case tc.second == "devices":
+				for what, got := range c.answers() {
+					if session := strings.HasPrefix(what, "session"); (got.Code == http.StatusOK) != session {
+						t.Fatalf("%s: %d %s", what, got.Code, got.Body)
+					}
+				}
+			default:
+				ended(t, tc.name, c)
+			}
+		})
+	}
 	// Many notices at once: few questions run together, and none holds its notice up for long.
 	t.Run("many at once", func(t *testing.T) {
 		m, f, c := setup(t)
