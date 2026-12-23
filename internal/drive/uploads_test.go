@@ -517,9 +517,14 @@ func TestCompletionClaimHoldsAgainstExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, _ := drive.QueryInt(ctx, d, `SELECT completing FROM drive_upload_sessions WHERE id=?`, u.ID)
-	time.Sleep(1100 * time.Millisecond) // claims are Unix seconds
-	if held, _ := drive.QueryInt(ctx, d, `SELECT completing FROM drive_upload_sessions WHERE id=?`, u.ID); held <= first {
-		t.Fatalf("claim not renewed: %d, then %d", first, held)
+	// Claims are Unix seconds, so a renewal shows once the next second has begun and its write is in.
+	for held, end := first, time.Now().Add(30*time.Second); held <= first; time.Sleep(20 * time.Millisecond) {
+		if held, err = drive.QueryInt(ctx, d, `SELECT completing FROM drive_upload_sessions WHERE id=?`, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		if held <= first && time.Now().After(end) {
+			t.Fatalf("claim not renewed: %d, then %d", first, held)
+		}
 	}
 	if _, err := drive.ClaimCompletion(ctx, d, "worker", u.ID, time.Hour); !errors.Is(err, drive.ErrConflict) {
 		t.Fatalf("second claim while held: %v", err)

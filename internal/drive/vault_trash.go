@@ -68,7 +68,7 @@ type VaultVersionDeletion struct {
 
 func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDeletions, error) {
 	out := VaultDeletions{Files: []VaultFileDeletion{}, Versions: []VaultVersionDeletion{}}
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out.Files, out.Versions = out.Files[:0], out.Versions[:0]
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {

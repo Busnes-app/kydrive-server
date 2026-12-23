@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const CopyAttempts = copyAttempts
+const (
+	CopyAttempts = copyAttempts
+	StartLock    = startLock
+)
 
 // SameRows reports whether table holds the same rows in lite and in PostgreSQL.
 func SameRows(ctx context.Context, lite, pg querier, table string) (bool, error) {

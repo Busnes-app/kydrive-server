@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { Settings as SettingsIcon } from 'lucide-react';
 import { initMenuButton } from '../ky-ui/menu.js';
 import { SETTINGS_SECTIONS } from '../pages/PersonalSettings';
@@ -11,7 +11,8 @@ import { SETTINGS_SECTIONS } from '../pages/PersonalSettings';
 export function SettingsMenu({ id, section }: { id: string; section?: string }) {
   const gear = useRef<HTMLButtonElement>(null);
   // ky-ui's script owns aria-expanded, hidden and the keys; it reads the items live, so React may re-render them.
-  useEffect(() => initMenuButton(gear.current!), []);
+  // Before the gear is painted: an effect runs after, and a click in between would do nothing.
+  useLayoutEffect(() => initMenuButton(gear.current!), []);
   return <div className="ky-menu">
     <button ref={gear} type="button" className="ky-icon-button" aria-label="Settings" title="Settings"
       aria-haspopup="menu" aria-expanded="false" aria-controls={id} aria-current={section ? 'page' : undefined}>

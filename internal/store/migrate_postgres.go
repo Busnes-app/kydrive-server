@@ -156,7 +156,7 @@ func MigrateToPostgres(ctx context.Context, source, dsn string, key []byte, chec
 	}
 	defer conn.Close()
 	// A server starting on the target finishes first; checkTarget then finds what it wrote.
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, startLock); err != nil {
+	if err := lockStart(ctx, conn); err != nil {
 		return report, err
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
@@ -167,8 +167,7 @@ func MigrateToPostgres(ctx context.Context, source, dsn string, key []byte, chec
 	if _, err := newSQLStore(ctx, db, "postgres", key, tenancy); err != nil {
 		return report, fmt.Errorf("create the PostgreSQL schema: %w", err)
 	}
-	// Other work on the PostgreSQL server, even in another database, can end a serializable
-	// transaction. The rollback undoes the whole copy but the sequences' next values, which
+	// A deadlock with other work on the PostgreSQL server can end the copy. The rollback undoes the whole copy but the sequences' next values, which
 	// each run sets again.
 	run := 0
 	err = qmark.RetryN(ctx, copyAttempts, func() error {
@@ -298,7 +297,10 @@ func copyAll(ctx context.Context, src, db *sql.DB, tenancy drive.Tenancy, report
 			return fmt.Errorf("tables %v are missing", missing)
 		}
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	// READ COMMITTED: from here every table is locked against all others, so a serializable
+	// transaction would add nothing, but would hold up PostgreSQL's cleanup of other writers'
+	// predicate locks for as long as the copy runs, and could be ended by them.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
