@@ -72,6 +72,22 @@ func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Sto
 // startLock is the PostgreSQL advisory lock a starting process holds while it opens the schema.
 const startLock = 0x6b7964737472
 
+// lockStart waits for startLock and takes it for conn's session. The wait runs READ COMMITTED:
+// even a single waiting statement is otherwise a serializable transaction (qmark's default), and
+// PostgreSQL keeps the predicate locks of all that finish meanwhile until it ends. With that
+// table full, other writers fail on each attempt. A session lock outlives the commit.
+func lockStart(ctx context.Context, conn *sql.Conn) error {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, startLock); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Store, error) {
 	maxOpen, maxIdle, maxLifetime := cfg.MaxOpenConns, cfg.MaxIdleConns, cfg.ConnMaxLifetime
 	db, err := qmark.Open(cfg.DSN)
@@ -114,7 +130,7 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte) (S
 		return nil, errors.Join(err, db.Close())
 	}
 	defer conn.Close()
-	if _, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, startLock); err != nil {
+	if err = lockStart(ctx, conn); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
