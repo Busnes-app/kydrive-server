@@ -279,11 +279,11 @@ func CollectBulk(ctx context.Context, dataDir string, dbBytes, key []byte, purpo
 	if err != nil {
 		return nil, err
 	}
-	lock, err := lockFile(dataDir, bulkLock, true)
+	unlock, err := lockFile(dataDir, bulkLock, true)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Close()
+	defer unlock()
 	stage, err := os.MkdirTemp(dataDir, "bulk-stage-*")
 	if err != nil {
 		return nil, err
@@ -564,14 +564,14 @@ func PruneBulk(ctx context.Context, dataDir string, key []byte, policy BulkPolic
 	if err := policy.validate(); err != nil || keepLast < 1 {
 		return 0, ErrBadBulkPolicy
 	}
-	lock, err := lockFile(dataDir, bulkLock, false)
+	unlock, err := lockFile(dataDir, bulkLock, false)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return 0, ErrBulkBusy
 	}
 	if err != nil {
 		return 0, err
 	}
-	defer lock.Close()
+	defer unlock()
 	repo, err := bulkRepository(dataDir)
 	if err != nil {
 		return 0, err
@@ -618,14 +618,14 @@ func PruneBulk(ctx context.Context, dataDir string, key []byte, policy BulkPolic
 // destination that silently loses or corrupts packs shows within a few weekly runs. Another
 // bulk operation holding the lock returns ErrBulkBusy.
 func CheckBulk(ctx context.Context, dataDir string, key []byte) error {
-	lock, err := lockFile(dataDir, bulkLock, false)
+	unlock, err := lockFile(dataDir, bulkLock, false)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		return ErrBulkBusy
 	}
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer unlock()
 	repo, err := bulkRepository(dataDir)
 	if err != nil {
 		return err

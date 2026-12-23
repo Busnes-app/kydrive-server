@@ -8,6 +8,11 @@ Interface and behaviour changes, newest first.
   `PostgreSQL error (SQLSTATE 23505)`; the error's own text, which can quote a stored value, is
   left out. This also holds for the bulk check and prune results on the Backup page. Other errors
   read as before. A command or a start that fails still prints the whole error.
+- **The Settings menu opens on the first click.** The gear was visible for a moment before it
+  worked, so a click right after a slow page load could do nothing.
+- **A finished backup or restore drill always frees its lock at once.** A program the server
+  started in the same moment could hold the lock a little longer, and a prune or repository
+  check due then was skipped until after the next backup.
 - **A KyIdentity outage is bridged for 24 hours, was one.** On a multi-tenant install,
   signed-in people, linked devices and service tokens keep working for 24 hours after
   KyIdentity's organizations were last read, then get 503 until a read succeeds; nobody is
