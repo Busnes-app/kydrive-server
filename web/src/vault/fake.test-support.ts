@@ -75,6 +75,8 @@ export class FakeVault {
   replays: unknown[] = [];
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
   feedFenced = new Set<string>();
+  // hosted: a restored vault is closed for reading too (the feed says closed).
+  hosted = false;
   confirms: unknown[] = [];
   refuseReplay = false;
   // replayStaged answers a replay as staged (restored: true), as for records the server still lacks.
@@ -501,7 +503,7 @@ export class FakeVault {
         this.feedFenced.delete(vault);
         return json(null, 204);
       }
-      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault) }); }
+      if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault), closed: this.hosted && (this.feedFenced.has(vault) || this.restored.has(vault)) }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }
       if ((m = rest.match(/^intents\/([^/]+)\/cancel$/))) { this.cancels.push(m[1]); return this.cancelAnswer === null ? json({ error: 'Try again' }, 503) : json({ state: this.cancelAnswer }); }

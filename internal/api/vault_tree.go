@@ -60,7 +60,7 @@ func (s *Server) vaultFeed(w http.ResponseWriter, r *http.Request, user string) 
 	if len(entries) > 0 {
 		next = entries[len(entries)-1].Seq
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership})
+	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership, "closed": state.Closed})
 }
 
 // vaultFeedReceipts signs receipts for one epoch's feed log after a sequence, at most

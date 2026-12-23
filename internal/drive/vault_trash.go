@@ -70,7 +70,7 @@ func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDelet
 	out := VaultDeletions{Files: []VaultFileDeletion{}, Versions: []VaultVersionDeletion{}}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out.Files, out.Versions = out.Files[:0], out.Versions[:0]
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}

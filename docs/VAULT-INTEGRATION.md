@@ -239,6 +239,12 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
 `"restored": true`, so that a manager's page replays first and only then brings the members up to
 date with the workspace.
 
+On a multi-tenant server a restored vault is closed for reading too, until both its members and its
+files are confirmed (`restored` and `feed_restored` are clear): content, the tree, deletions, access
+checks and editor bindings answer 409. The routes a device needs to repair it stay open to those
+with access to the workspace: records, replay, feed, feed
+receipts, restore notices, restart and confirm. `GET .../feed` says `"closed": true` meanwhile.
+
 - `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
   the server's head (at most 256 per call, with a 1 MiB signed JSON limit), the signing
   keys their pins name, and a witness checkpoint. `Session.Replay(serverHead)` in `pkg/vaultclient` builds the batches from the

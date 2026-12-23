@@ -152,6 +152,8 @@ const KEY_LOST = 'The server does not have the encryption key of someone in this
 const NOT_LISTED = 'This workspace does not open for you yet. A manager of the workspace must open it once. Then its files open here.';
 const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
+// RESTORE_CLOSED: a hosted server gives out nothing of a restored vault before that (feed closed).
+export const RESTORE_CLOSED = 'This workspace was restored from a backup. It stays closed until a manager of the workspace opens it. Then it opens here too.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
 // TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
@@ -286,7 +288,7 @@ export class VaultSession {
   private active?: { vault: string; checkpoint: Checkpoint; state: State; records: VaultRecord[]; keys: Record<string, Key>; recovery: Record<string, unknown[]>; owner: Pin };
   // restore: what the server still holds back after a restore from a backup (GET .../feed): the
   // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
-  private pending = { feed: false, membership: false };
+  private pending = { feed: false, membership: false, closed: false };
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
@@ -1088,7 +1090,7 @@ export class VaultSession {
     for (let after = from?.after ?? 0; ;) {
       const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop);
       if (!record(page) || !Array.isArray(page.entries)) throw invalid();
-      this.pending = { feed: page.restored === true, membership: page.membership_restored === true };
+      this.pending = { feed: page.restored === true, membership: page.membership_restored === true, closed: page.closed === true };
       if (from && (this.pending.feed || this.pending.membership)) return this.feed(vault, null, stop);
       entries.push(...page.entries);
       const next = Number(page.next);
@@ -1325,15 +1327,16 @@ export class VaultSession {
   // finishRestore lifts what a restore that lost nothing the witness saw still holds back, once
   // this browser's check passed: the membership mark by an empty replay at the witness's head
   // (refused if members changed since the backup), then the feed fence with the checkpoint that
-  // check used. Only a manager may; anyone else sees that the workspace is read-only until one does.
+  // check used. Only a manager may; anyone else sees that the workspace is read-only until one does,
+  // or closed on a hosted server.
   private async finishRestore(feedCheckpoint: Checkpoint) {
     this.notice = '';
     if (!this.pending.feed && !this.pending.membership) return;
-    if (this.role() !== 'manager') { this.notice = RESTORE_PENDING; return; }
+    if (this.role() !== 'manager') { if (this.pending.closed) throw new VaultRefused(RESTORE_CLOSED); this.notice = RESTORE_PENDING; return; }
     const { vault } = this.need();
     if (this.pending.membership) await this.replayUnchanged(await this.fresh());
     if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
-    this.pending = { feed: false, membership: false };
+    this.pending = { feed: false, membership: false, closed: false };
   }
 
   // replayUnchanged clears a restored vault's membership mark with an empty replay at the witness's

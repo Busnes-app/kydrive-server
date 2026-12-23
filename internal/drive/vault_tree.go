@@ -286,10 +286,11 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 }
 
 // VaultRestore is a vault's state after a restore reset: Feed while its feed is fenced,
-// Membership until its membership replay.
+// Membership until its membership replay. While it is Closed, nobody reads its files (vaultReadable).
 type VaultRestore struct {
 	Feed       bool `json:"feed"`
 	Membership bool `json:"membership"`
+	Closed     bool `json:"closed"`
 }
 
 // VaultFeed returns up to limit feed entries after the cursor, the tree head, whether more
@@ -309,7 +310,7 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &restored); err != nil {
 			return err
 		}
-		state = VaultRestore{Feed: fenced != 0, Membership: restored != 0}
+		state = VaultRestore{Feed: fenced != 0, Membership: restored != 0, Closed: s.Multi() && (fenced != 0 || restored != 0)}
 		if head, _, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
 			return err
 		}
@@ -348,7 +349,7 @@ func (s *Store) VaultTree(ctx context.Context, user, id, afterID string, limit i
 	}
 	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		items, head, feed, nextID = []vault.TreeItem{}, vault.TreeHead{}, 0, ""
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}

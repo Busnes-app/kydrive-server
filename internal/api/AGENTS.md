@@ -223,7 +223,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   an epoch past the feed's) and `POST .../feed/restart` (`{restart, checkpoint,
   feed_checkpoint}`, 204) takes a manager's restart; `POST .../feed/confirm` (`{checkpoint}`, 204)
   lifts the restore fence (manager only; `ErrFeedRestored` answers 409), and `GET .../feed`
-  adds `restored` and `membership_restored` (rollback spec, "the feed log";
+  adds `restored`, `membership_restored` and, while a multi-tenant server gives out no content,
+  `closed` (`TestRestoredFolderIsClosedOnAHostedServer`) (rollback spec, "the feed log";
   `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust
   (`VaultConfig.NoticeTrust`); `GET /api/vaults/{id}/notices` serves a vault's operator restore
   notices to members (`{notices}`; `TestVaultRestartNotice`).

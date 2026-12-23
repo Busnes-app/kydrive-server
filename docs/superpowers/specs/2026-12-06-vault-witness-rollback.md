@@ -436,7 +436,9 @@ Two things clear it:
 check passes, a manager's web vault finishes a lossless restore by itself: an empty membership
 replay at the witness's head (refused when members changed after the backup, or answered as only
 staged), then the confirm. A non-manager's web vault changes nothing and shows that the workspace
-is read-only until a manager opens it.
+is read-only until a manager opens it, or, on a multi-tenant server (`closed`), that it stays
+closed until then: there KyDrive gives out no content of a restored vault, since its list of
+members may be older than a removal (`vaultReadable`).
 
 ### Coordinated restore and residuals
 
