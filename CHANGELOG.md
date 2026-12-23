@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Computers and phones of a disabled or deleted account remove their synced files.** They used
+  to be unlinked and keep them. The answer is decided when the device asks: if the account is
+  active again by then, the files stay and the device is linked anew. A device that was offline
+  is told for 365 days (it was 30), also when the account's data is gone by then; for that KyDrive
+  keeps the hash of the device's token, a date and whether to remove, and nothing about the
+  person. This also holds for a removal the person asked for. No files are removed for a suspended
+  organization, a sign-out everywhere, a password change or a KyIdentity or KyDrive restored from a
+  backup, nor when a member deletes their own account or an organization is deleted; an
+  administrator's locked "keep files" policy applies too. Drive schema 58 adds
+  `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **A suspended organization pauses its people instead of signing them out.** While an
   organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
   request of its people is refused with `403` and the code `org_not_active` (it was `401`, and

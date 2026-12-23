@@ -42,6 +42,8 @@ type DirectoryUser struct {
 	// end. The account is refused (drive.ErrOrgNotActive) and nothing it holds is revoked. One
 	// whose access already ended stays ended.
 	Paused bool
+	// KeepFiles, with Active false: linked devices are unlinked but not told to wipe.
+	KeepFiles bool
 	// KeepStatus: this update of an account says nothing about its access (Active and Paused are
 	// not read). Its status stays as the row has it, so an edit of a name never ends or lifts a
 	// pause, nor lifts a disablement, one that came in meanwhile included.

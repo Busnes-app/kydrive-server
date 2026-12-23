@@ -437,6 +437,10 @@ WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL UNION ALL
 SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`, org); err != nil {
 			return err
 		}
+		// Before the devices and users go: what each device is told from now on.
+		if err := s.recordEndedDevices(ctx, tx, `d.org_id=?`, org); err != nil {
+			return err
+		}
 		counts := ""
 		for _, st := range orgRows {
 			c, err := run(ctx, tx, org, []step{st})
@@ -617,6 +621,9 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 		if blobs, purged, err = purgeWorkspace(ctx, tx, mine); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.recordEndedDevices(ctx, tx, `d.user_id=? AND d.org_id=?`, user, org); err != nil {
+		return nil, err
 	}
 	counts := ""
 	for _, st := range []step{

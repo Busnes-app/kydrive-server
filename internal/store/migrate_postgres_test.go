@@ -175,6 +175,7 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_workspace_vaults(workspace,org_id,vault_id) VALUES('` + w.ID + `','` + drive.DefaultOrg + `','vault-fixture')`,
 		`INSERT INTO drive_vault_rates(org_id,vault_id,kind,since,n) VALUES('` + drive.DefaultOrg + `','vault-fixture','transition',1,2)`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('erased','org',1)`,
+		`INSERT INTO drive_ended_devices(hash,ended,wipe) VALUES('ended-device',1,1)`,
 		`INSERT INTO drive_erasure_blobs(subject,blob) VALUES('erased','blob-1')`,
 		`INSERT INTO drive_erasure_staging(subject,session) VALUES('erased','session-1')`,
 		`INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES('cells/e2e-1/orgs/org/blobs/x','org',1,0)`,

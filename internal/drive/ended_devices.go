@@ -1,0 +1,107 @@
+package drive
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// endedDevicesSchema is drive schema 58: what a device of a deleted account or organization is
+// told when it asks. Its own row names a person and goes with them; this one holds the hash of
+// its token, when its link ended (Unix seconds) and whether it wipes, and leaves after
+// deviceEndedKeep.
+const endedDevicesSchema = `
+CREATE TABLE drive_ended_devices(hash TEXT PRIMARY KEY,ended BIGINT NOT NULL,wipe BIGINT NOT NULL);
+CREATE INDEX drive_ended_devices_ended ON drive_ended_devices(ended);
+`
+
+// erasureWipes decides whether a member who deletes their own account, or an organization that
+// is deleted, takes the synced copies off its computers and phones. While false they are only
+// unlinked and keep their files. KyIdentity sends user.erased for both.
+const erasureWipes = false
+
+// DeviceWipeDefaultSetting and DeviceWipeLockedSetting are the administrator's wipe policy
+// (unset: true, false). Locked to no wipe, nobody's end of access wipes either.
+const (
+	DeviceWipeDefaultSetting = "drive_device_wipe_default"
+	DeviceWipeLockedSetting  = "drive_device_wipe_locked"
+)
+
+const wipeForbidden = `EXISTS(SELECT 1 FROM server_settings WHERE key='` + DeviceWipeLockedSetting + `' AND value='true') AND EXISTS(SELECT 1 FROM server_settings WHERE key='` + DeviceWipeDefaultSetting + `' AND value='false')`
+
+// accessEnded is true when the person user names has no access of their own any more: disabled,
+// or their account is gone. A pause is not that.
+func accessEnded(user string) string {
+	return `NOT EXISTS(SELECT 1 FROM users eu WHERE eu.id=` + user + ` AND eu.status<>'inactive')`
+}
+
+// EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
+// phones wipe when they next ask, unless the access is back by then. Links that ended in the last
+// 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
+func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND platform<>? AND revoked_at>? AND wipe<>? AND NOT (`+wipeForbidden+`)`,
+		wipeEnded, user, VaultBrowserPlatform, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
+	return err
+}
+
+// EraseUserAccess is EndUserAccess for an account its owner deleted, or whose organization was.
+func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
+	if erasureWipes {
+		return s.EndUserAccess(ctx, tx, user)
+	}
+	return s.RevokeUserCredentials(ctx, tx, user)
+}
+
+// EndDeletedUser ends the access of a user whose account an administrator deleted, after its row
+// is gone, and replaces their devices by what those are told.
+func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.EndUserAccess(ctx, tx, user); err != nil {
+		return err
+	}
+	if err := s.recordEndedDevices(ctx, tx, `d.user_id=?`, user); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE user_id=?`, user)
+	return err
+}
+
+// recordEndedDevices records, before their rows are deleted, what the devices d matching where are
+// told from now on. A browser follows its own sign-in and is told nothing.
+func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	live := 0
+	if erasureWipes {
+		live = 1
+	}
+	now := s.nowTime().Unix()
+	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
+SELECT d.hash,CASE WHEN d.revoked_at>0 THEN d.revoked_at ELSE CAST(? AS BIGINT) END,
+CASE WHEN d.wipe=? OR (d.wipe=? AND `+accessEnded("d.user_id")+`) THEN 1 WHEN d.revoked_at=0 THEN CAST(? AS BIGINT) ELSE 0 END
+FROM drive_devices d WHERE d.platform<>? AND `+where+` ON CONFLICT(hash) DO NOTHING`,
+		append([]any{now, wipeNow, wipeEnded, live, VaultBrowserPlatform}, args...)...)
+	return err
+}
+
+// endedDevice answers a token that has no device row: ErrDeviceRevoked for one of a deleted
+// account or organization, else ErrDenied. Its key is gone, so its signature is not checked;
+// whoever holds the token learns only that the link ended.
+func (s *Store) endedDevice(ctx context.Context, hash string, now time.Time) error {
+	var wipe bool
+	err := s.db.QueryRowContext(ctx, `SELECT wipe=1 FROM drive_ended_devices WHERE hash=? AND ended>?`, hash, now.Add(-deviceEndedKeep).Unix()).Scan(&wipe)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && vaultBrowserDevice(ctx) {
+		return ErrDenied
+	}
+	if err != nil {
+		return err
+	}
+	return ErrDeviceRevoked{Wipe: wipe}
+}
