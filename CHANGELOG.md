@@ -39,7 +39,8 @@ Interface and behaviour changes, newest first.
   deleted vault items no longer keep those records. A drive or upload request that PostgreSQL
   still interrupts on every try is now answered 503 with `Retry-After` instead of 500, and can
   be sent again; the browser then offers Retry with the uploaded bytes kept. The log says
-  `category=transaction_retries_exhausted`, for an alert.
+  `category=transaction_retries_exhausted`, for an alert. A PostgreSQL error behind a 503, an
+  audit record that could not be written or an export cut off is logged by its code alone.
 - **`migrate-postgres` runs an interrupted copy again.** When PostgreSQL ends the copy with a
   serialization failure or deadlock, which other work on the same server can cause, the whole
   copy is run again, up to 10 runs. A database error is no longer reported as rows that did not

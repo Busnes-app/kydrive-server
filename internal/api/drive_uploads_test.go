@@ -9,12 +9,15 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
@@ -354,10 +357,42 @@ func TestSaveInterruptedOnEveryAttemptIsRetryable(t *testing.T) {
 	}
 }
 
+// faultLogStore fails each audit write, and each session check after the first, with err.
+type faultLogStore struct {
+	store.Store
+	store.AuditStore
+	store.SessionStore
+	err    error
+	checks int
+}
+
+func (s *faultLogStore) Audit() store.AuditStore      { return s }
+func (s *faultLogStore) Sessions() store.SessionStore { return s }
+
+func (s *faultLogStore) LogAudit(context.Context, *store.AuditRecord) error { return s.err }
+
+func (s *faultLogStore) Authenticate(ctx context.Context, tokenHash string) (store.Authenticated, error) {
+	if s.checks++; s.checks > 1 {
+		return store.Authenticated{}, s.err
+	}
+	return s.SessionStore.Authenticate(ctx, tokenHash)
+}
+
 // The log names a PostgreSQL error by its code alone. Not parallel: it reads the log.
-func TestUnavailableLogsNoDatabaseDetail(t *testing.T) {
-	srv, _, _ := setupTestServer(t)
+func TestLogNamesNoDatabaseDetail(t *testing.T) {
+	srv, st, cfg := setupTestServer(t)
 	conflict := &pgconn.PgError{Severity: "ERROR", Code: "40001", Message: "Payroll.pdf"}
+	logged := func(code string, f func()) {
+		t.Helper()
+		var out bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&out)
+		defer log.SetOutput(old)
+		f()
+		if !strings.Contains(out.String(), "PostgreSQL error (SQLSTATE "+code+")") || strings.Contains(out.String(), "Payroll") {
+			t.Errorf("%s: logged %q", code, out.String())
+		}
+	}
 	for _, c := range []struct {
 		code string
 		err  error
@@ -366,19 +401,57 @@ func TestUnavailableLogsNoDatabaseDetail(t *testing.T) {
 		{"40001", errors.New("publish " + conflict.Error())}, // the code only in the text
 		{"22P02", fmt.Errorf("%w: %w", drive.ErrHeld, &pgconn.PgError{Severity: "ERROR", Code: "22P02", Message: "Payroll.pdf"})},
 	} {
-		var out bytes.Buffer
-		old := log.Writer()
-		log.SetOutput(&out)
-		w := httptest.NewRecorder()
-		api.DriveCompletionErrorForTest(srv, w, c.err)
-		log.SetOutput(old)
-		if w.Code != 503 || w.Header().Get("Retry-After") != "5" || strings.Contains(w.Body.String(), "Payroll") {
-			t.Errorf("%s: %d Retry-After=%q %s", c.code, w.Code, w.Header().Get("Retry-After"), w.Body)
-		}
-		if !strings.Contains(out.String(), "PostgreSQL error (SQLSTATE "+c.code+")") || strings.Contains(out.String(), "Payroll") {
-			t.Errorf("%s: logged %q", c.code, out.String())
-		}
+		logged(c.code, func() {
+			w := httptest.NewRecorder()
+			api.DriveCompletionErrorForTest(srv, w, c.err)
+			if w.Code != 503 || w.Header().Get("Retry-After") != "5" || strings.Contains(w.Body.String(), "Payroll") {
+				t.Errorf("%s: %d Retry-After=%q %s", c.code, w.Code, w.Header().Get("Retry-After"), w.Body)
+			}
+		})
 	}
+
+	m := setupMultiServer(t)
+	ws, err := m.st.Drive().EnsurePersonalWorkspace(t.Context(), "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := m.st.Drive().KeysFor(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := drive.WriteBlob(objects.Dir(filepath.Join(m.cfg.Database.DataDir, "blobs")), keys, strings.NewReader("own"), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.st.Drive().Publish(t.Context(), "a1", drive.File{Workspace: ws, Name: "own.txt"}, version, 0); err != nil {
+		t.Fatal(err)
+	}
+	faulty := func(cfg *config.Config, st store.Store) *api.Server {
+		s := api.NewServer(cfg, &faultLogStore{Store: st, AuditStore: st.Audit(), SessionStore: st.Sessions(), err: conflict})
+		t.Cleanup(s.Close)
+		return s
+	}
+	// An action that succeeded stays a success when its audit record could not be written.
+	loginAs(t, srv, st, "alice", "user")
+	signIn := faulty(cfg, st)
+	logged("40001", func() {
+		req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"alice","password":"SuperSecretPass123!"}`))
+		req.Header.Set("Content-Type", "application/json")
+		if w := serve(signIn, req); w.Code != 200 {
+			t.Errorf("sign-in: %d %s", w.Code, w.Body)
+		}
+	})
+	// An export whose session check fails part way is cut off.
+	export := faulty(m.cfg, m.st)
+	logged("40001", func() {
+		defer func() {
+			if err, _ := recover().(error); !errors.Is(err, http.ErrAbortHandler) {
+				t.Errorf("export did not abort: %v", err)
+			}
+		}()
+		w := do(t, export, "GET", "/api/export", m.session["a1"])
+		t.Errorf("export finished: %d %s", w.Code, w.Body)
+	})
 }
 
 // Joined completion errors that carry both a recognized domain refusal and context.DeadlineExceeded

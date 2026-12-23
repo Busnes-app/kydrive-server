@@ -3,6 +3,7 @@
 package qmark
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -134,6 +135,15 @@ func Interrupted(err error) string {
 		}
 	}
 	return ""
+}
+
+// LogText is err for a log line. PostgreSQL's text can quote a value, so its errors are named
+// by their code alone, whatever wraps them.
+func LogText(err error) string {
+	if code := cmp.Or(Interrupted(err), SQLState(err)); code != "" {
+		return "PostgreSQL error (SQLSTATE " + code + ")"
+	}
+	return fmt.Sprint(err)
 }
 
 // Is reports whether db was opened by Open.
