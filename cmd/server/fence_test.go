@@ -236,6 +236,15 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") || r.count(`SELECT COUNT(*) FROM sessions`) != 1 {
 		t.Fatalf("again: %v\n%s", err, out)
 	}
+	// Also when two run at the same moment, where only the transaction can tell.
+	st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := st.FenceRestored(t.Context(), drive.RestoredFence{Restore: "20261223-010203F"}, "", "")
+	if st.Close(); err != nil && !errors.Is(err, store.ErrFenceSessions) || done {
+		t.Fatalf("at the same moment: %v %v", done, err)
+	}
 	if out, err = r.run(confirmed("20261224-010203F")); err != nil || !strings.Contains(out, "\nDone.") || r.count(`SELECT COUNT(*) FROM sessions`) != 0 {
 		t.Fatalf("another restore: %v\n%s", err, out)
 	}
