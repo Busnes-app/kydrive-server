@@ -60,6 +60,36 @@ func (s *Store) liveLogin(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+// everywhereFence outlives what a sign-out everywhere can still race: a transaction that is open,
+// and this server's clock running behind KyIdentity's.
+const everywhereFence = 10 * time.Minute
+
+// everywhereProvider is the sso_subject_logouts provider of a sign-out everywhere in org ("" for
+// all). No account has such a provider, so the row fences no session or vault browser; the prune
+// deletes it with the other expired fences.
+func everywhereProvider(provider, org string) string { return "everywhere/" + provider + "/" + org }
+
+// signedOutEverywhere refuses, inside tx, a service token or link code that user issues at a time
+// a sign-out everywhere already covers. RevokeLinkedDevices ends only the rows it sees; reading
+// its fence here makes a serializable database put one of the two transactions first. The
+// credential belongs to workspace's org, or to user's own when workspace is "".
+func signedOutEverywhere(ctx context.Context, tx *sql.Tx, user, workspace string, at time.Time) error {
+	var provider, subject, org string
+	if err := tx.QueryRowContext(ctx, `SELECT CASE sso_provider WHEN 'scim' THEN 'kysignon' ELSE sso_provider END,sso_subject,COALESCE(CASE WHEN ?='' THEN org_id ELSE (SELECT org_id FROM drive_workspaces WHERE id=?) END,'') FROM users WHERE id=?`, workspace, workspace, user).Scan(&provider, &subject, &org); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil || subject == "" {
+		return err
+	}
+	var covered int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sso_subject_logouts WHERE provider IN (?,?) AND subject=? AND cutoff>?`, everywhereProvider(provider, ""), everywhereProvider(provider, org), subject, at.UTC()).Scan(&covered); err != nil {
+		return err
+	}
+	if covered > 0 {
+		return ErrDenied
+	}
+	return nil
+}
+
 // The statements a logout and the prune run, each reaching its rows by index
 // (TestLogoutStatementsUseIndexes).
 const (
@@ -84,6 +114,14 @@ const (
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved before a time in
 // whole seconds. A code's approval is its expiry less its life; only a phone's code has no platform.
 var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-(CASE WHEN platform='' THEN ` + codeLifeSQL(phoneCodeLife) + ` ELSE ` + codeLifeSQL(deviceCodeLife) + ` END)<?`
+
+// serviceTokensOfSubjectSQL finds the service tokens made or renewed before a time in whole
+// seconds, expired ones too, so none is left to renew. A token's creation is its expiry less
+// ServiceTokenMaxTTL. It scans the table, which holds a few rows per workspace and has no index
+// by user.
+var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?`
+
+const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 
 func codeLifeSQL(life time.Duration) string { return strconv.FormatInt(int64(life/time.Second), 10) }
 
@@ -131,18 +169,29 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 // RevokeLinkedDevices ends, in the caller's transaction, the computers and phones whose link
 // provider's subject approved before cutoff, without a wipe, and its codes approved before then
 // and still waiting: the account signed out everywhere. Vault browsers follow their own sign-in
-// instead. A non-empty org limits it to that org, and other counts the live devices it left
-// because they belong elsewhere.
+// instead. The service tokens the account made or renewed before cutoff are revoked too. A
+// non-empty org limits it to that org, and other counts the live devices and service tokens it
+// left because they belong elsewhere. Its fence refuses what is issued from here on for a time
+// before cutoff (signedOutEverywhere).
 func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time) (other int, err error) {
 	if s == nil || subject == "" {
 		return 0, nil
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO sso_subject_logouts(provider,subject,cutoff,expires_at) VALUES(?,?,?,?)
+ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=excluded.expires_at WHERE sso_subject_logouts.cutoff<excluded.cutoff`, everywhereProvider(provider, org), subject, cutoff.UTC(), s.nowTime().UTC().Add(everywhereFence)); err != nil {
+		return 0, err
 	}
 	if org != "" {
 		if err = tx.QueryRowContext(ctx, otherOrgDevicesSQL, VaultBrowserPlatform, subject, provider, provider, org).Scan(&other); err != nil {
 			return 0, err
 		}
+		var tokens int
+		if err = tx.QueryRowContext(ctx, otherOrgServiceTokensSQL, subject, provider, provider, org).Scan(&tokens); err != nil {
+			return 0, err
+		}
+		other += tokens
 	}
-	// Codes keep whole seconds, so one approved in the cutoff's own second goes too.
+	// Codes and service tokens keep whole seconds, so one from the cutoff's own second goes too.
 	limit := cutoff.Unix()
 	if cutoff.Nanosecond() > 0 {
 		limit++
@@ -150,20 +199,8 @@ func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, s
 	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
 		return 0, err
 	}
-	rows, err := tx.QueryContext(ctx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano))
+	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, cutoff.UTC().Format(time.RFC3339Nano))
 	if err != nil {
-		return 0, err
-	}
-	type linked struct{ id, user, org string }
-	var devices []linked
-	for rows.Next() {
-		var d linked
-		if err = rows.Scan(&d.id, &d.user, &d.org); err != nil {
-			break
-		}
-		devices = append(devices, d)
-	}
-	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return 0, err
 	}
 	for _, d := range devices {
@@ -174,7 +211,37 @@ func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, s
 			return 0, err
 		}
 	}
+	tokens, err := issuedRows(ctx, tx, serviceTokensOfSubjectSQL, subject, provider, provider, org, org, limit)
+	if err != nil {
+		return 0, err
+	}
+	for _, t := range tokens {
+		if _, err = tx.ExecContext(ctx, `UPDATE drive_service_tokens SET revoked=true WHERE id=? AND org_id=? AND revoked=false`, t.id, t.org); err != nil {
+			return 0, err
+		}
+		if err = event(ctx, tx, t.user, "service.token_revoked", t.id); err != nil {
+			return 0, err
+		}
+	}
 	return other, nil
+}
+
+// issued is a device or service token with the user who issued it and its org.
+type issued struct{ id, user, org string }
+
+func issuedRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (out []issued, err error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var i issued
+		if err = rows.Scan(&i.id, &i.user, &i.org); err != nil {
+			break
+		}
+		out = append(out, i)
+	}
+	return out, errors.Join(err, rows.Err(), rows.Close())
 }
 
 // fenceBatch bounds the fences of each kind one prune transaction reconciles.
