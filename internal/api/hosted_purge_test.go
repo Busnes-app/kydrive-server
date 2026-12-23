@@ -82,7 +82,7 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
-		`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=99999999999 WHERE id='` + org + `'`,
+		`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=unixepoch()+900 WHERE id='` + org + `'`,
 		`INSERT INTO users(id,username,email,display_name,password_hash,role,status,sso_provider,recovery_codes_hash,created_at,updated_at,org_id) VALUES('member','member','member@test.local','','','user','active','local','[]',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'` + org + `')`,
 		`INSERT INTO users(id,username,email,display_name,password_hash,role,status,sso_provider,recovery_codes_hash,created_at,updated_at,org_id) VALUES('staff','staff','staff@test.local','','','admin','active','local','[]',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'` + testStaffOrg + `')`,
 	} {

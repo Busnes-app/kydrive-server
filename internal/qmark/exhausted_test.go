@@ -20,7 +20,7 @@ func TestExhaustedRetriesAreLogged(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	conflict := &pgconn.PgError{Code: "40P01", Message: "Payroll.pdf", Detail: "Payroll.pdf"}
 	n := 0
-	if err := qmark.RetryN(ctx, 3, func() error { n++; return conflict }); !errors.Is(err, conflict) || !qmark.Retryable(err) || n != 3 {
+	if err := qmark.RetryN(ctx, 3, func() error { n++; return conflict }); !errors.Is(err, conflict) || qmark.Interrupted(err) != "40P01" || n != 3 {
 		t.Errorf("%v after %d runs", err, n)
 	}
 	if got := out.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "[DATABASE] category=transaction_retries_exhausted sqlstate=40P01 attempts=3\n") {
@@ -35,8 +35,8 @@ func TestExhaustedRetriesAreLogged(t *testing.T) {
 		}
 		return nil
 	})
-	if err := qmark.RetryN(ctx, 1, func() error { return errors.New("disk full") }); qmark.Retryable(err) {
-		t.Error("disk full is retryable")
+	if err := qmark.RetryN(ctx, 1, func() error { return errors.New("disk full") }); qmark.Interrupted(err) != "" {
+		t.Error("disk full counts as interrupted")
 	}
 	cancel()
 	_ = qmark.RetryN(ctx, 1, func() error { return conflict })

@@ -68,7 +68,7 @@ func multiTenant(t *testing.T) *orgs {
 	}
 	grant(t, db, "org-a", 1<<40)
 	grant(t, db, "org-b", 1<<40)
-	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until','99999999999',CURRENT_TIMESTAMP)`) // as a successful poll leaves it
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP)`) // as a successful poll leaves it
 	for _, u := range [][4]string{
 		{"staff", "admin", "active", drive.TestStaffOrg},
 		{"a1", "user", "active", "org-a"}, {"a2", "user", "active", "org-a"}, {"a-gone", "user", "inactive", "org-a"},

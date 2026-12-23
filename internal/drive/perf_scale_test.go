@@ -635,7 +635,7 @@ func setupMultiOrgForVaults(t testing.TB, ctx context.Context, d *drive.Store, d
 	if _, err := d.ApplyOrgs(ctx, []suitedir.Org{{ID: orgID, Status: suitedir.OrgActive, Revision: rev, Enabled: true}}, rev); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=?,grant_expires=unixepoch()+3600,report_inflight=0,report_due=0 WHERE id=?`, ceiling, orgID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=?,grant_expires=unixepoch()+900,report_inflight=0,report_due=0 WHERE id=?`, ceiling, orgID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO users(id,username,role,status,sso_provider,sso_subject,org_id,created_at,updated_at) VALUES(?,?,'user','active','kysignon',?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,

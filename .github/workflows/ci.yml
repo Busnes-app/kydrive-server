@@ -86,16 +86,24 @@ jobs:
           for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && exit 0; sleep 1; done
           docker logs s3; exit 1
       # Every test drops its own schema, about 2,000 locks each; the default table holds 6,400 for
-      # all of them together. A service container cannot take a setting, so it restarts here.
-      - name: enlarge PostgreSQL's lock table
+      # all of them together. Predicate locks have a table of their own, 6,400 too: those of a
+      # finished serializable transaction stay while one that overlapped it is open, and with the
+      # packages side by side one mostly is. The limit per relation stays what it is by default,
+      # so tests see the same conflicts. A service container cannot take a setting, so it restarts
+      # here.
+      - name: enlarge PostgreSQL's lock tables
         env:
           PG: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
-          docker exec "$PG" psql -U postgres -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          set_pg() { docker exec "$PG" psql -U postgres -c "ALTER SYSTEM SET $1 = $2"; }
+          set_pg max_locks_per_transaction 1024
+          set_pg max_pred_locks_per_transaction 1024
+          set_pg max_pred_locks_per_relation 32
           docker restart "$PG"
           for _ in $(seq 60); do docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
           test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
+          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_pred_locks_per_transaction')" = 1024
       - name: test PostgreSQL and S3 packages
         env:
           KY_TEST_POSTGRES_DSN: postgres://postgres:ci@127.0.0.1:5432/postgres?sslmode=disable

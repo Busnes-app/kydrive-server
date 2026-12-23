@@ -282,7 +282,7 @@ func TestHostedSmallUploadLatency(t *testing.T) {
 	if _, err := d.ApplyOrgs(t.Context(), []suitedir.Org{org}, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_ceiling=1073741824,grant_expires=99999999999 WHERE id=?`, org.ID); err != nil {
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_ceiling=1073741824,grant_expires=unixepoch()+900 WHERE id=?`, org.ID); err != nil {
 		t.Fatal(err)
 	}
 	sm := auth.NewSessionManager(m.st, m.cfg.Security)

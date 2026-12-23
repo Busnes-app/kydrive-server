@@ -87,15 +87,12 @@ func Retry(ctx context.Context, f func() error) error { return RetryN(ctx, MaxAt
 func RetryN(ctx context.Context, attempts int, f func() error) error {
 	for attempt := 1; ; attempt++ {
 		err := f()
-		if !Retryable(err) || ctx.Err() != nil {
+		code := Interrupted(err)
+		if code == "" || ctx.Err() != nil {
 			return err
 		}
 		if attempt >= attempts {
 			// Fixed text for an alert to match: nothing from the error, which can name data.
-			code := "40001"
-			if strings.Contains(err.Error(), "(SQLSTATE 40P01)") {
-				code = "40P01"
-			}
 			log.Printf("[DATABASE] category=transaction_retries_exhausted sqlstate=%s attempts=%d", code, attempts)
 			return err
 		}
@@ -126,12 +123,17 @@ func SQLState(err error) string {
 	return ""
 }
 
-// Retryable reports whether err is a serialization failure or deadlock: PostgreSQL kept nothing
-// of the transaction, and the same one can succeed later. Retry returns such an error once its
-// attempts are used up.
-func Retryable(err error) bool {
+// Interrupted is the SQLSTATE of a serialization failure or deadlock in err, or "": PostgreSQL
+// kept nothing of the transaction, and the same one can succeed later. Retry returns such an
+// error once its attempts are used up.
+func Interrupted(err error) string {
 	msg := fmt.Sprint(err)
-	return strings.Contains(msg, "(SQLSTATE 40001)") || strings.Contains(msg, "(SQLSTATE 40P01)")
+	for _, code := range []string{"40001", "40P01"} {
+		if strings.Contains(msg, "(SQLSTATE "+code+")") {
+			return code
+		}
+	}
+	return ""
 }
 
 // Is reports whether db was opened by Open.

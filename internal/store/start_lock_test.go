@@ -78,7 +78,8 @@ func TestWaitingForTheStartLockKeepsNoTransactionOpen(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			// Another package's short transaction can hold them for a moment too.
+			// The package tests share the server, and any of their transactions still open keeps
+			// them too, so this waits long enough for those to end. The start waits all along.
 			until(t, "the finished transaction's predicate locks are kept", func() (ok bool, err error) {
 				return ok, db.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM pg_locks WHERE mode='SIReadLock' AND relation='probe'::regclass)`).Scan(&ok)
 			})
@@ -86,10 +87,10 @@ func TestWaitingForTheStartLockKeepsNoTransactionOpen(t *testing.T) {
 	}
 }
 
-// until waits up to ten seconds for ok, and fails t with what when it never holds.
+// until waits up to two minutes for ok, and fails t with what when it never holds.
 func until(t *testing.T, what string, ok func() (bool, error)) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for end := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
 		switch done, err := ok(); {
 		case err != nil:
 			t.Fatal(err)

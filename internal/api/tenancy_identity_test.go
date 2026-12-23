@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 const webhookSecret = "hook-secret-16-bytes"
@@ -339,6 +341,137 @@ func TestStorageReportsResumeAfterThePageCap(t *testing.T) { // not parallel: ne
 	}
 }
 
+// manyOrgs adds 1,100 orgs, three batches of reports, whose grants have the given time left.
+func manyOrgs(t *testing.T, m *multiAPI, due, left int) {
+	t.Helper()
+	var values []string
+	for i := range 1100 {
+		values = append(values, fmt.Sprintf("('00000000-0000-4000-8000-%012d','active',0,%d,0,10,10)", i, due))
+	}
+	if _, err := m.db.Exec(`INSERT INTO drive_orgs(id,status,report_inflight,report_due,grant_ceiling,grant_expires,report_want) VALUES ` + strings.Join(values, ",")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+? WHERE id LIKE '00000000-0000-4000-8000-%'`, left); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While KyIdentity cannot be reached every due report is frozen within three passes, also with
+// more orgs than one call carries: a full org whose report stayed due would answer 503, not
+// 413, for the whole outage. When it is back every org has a new grant within two passes.
+func TestStorageReportsAllFreezeInAnOutage(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0`); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	f.storage = func(w http.ResponseWriter, _ *http.Request) { calls++; w.WriteHeader(http.StatusServiceUnavailable) }
+	manyOrgs(t, m, 1, -3600)
+	for i := range 3 {
+		if err := api.ReportStorageTickForTest(m.srv, context.Background(), i); err == nil {
+			t.Fatal("a pass in the outage reports no error")
+		}
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND report_inflight=0`); n != 0 || calls != 3 {
+		t.Fatalf("%d orgs have no report frozen after %d calls, want 0 after 3", n, calls)
+	}
+	for i := range 4 { // the passes begin again from the first org
+		_ = api.ReportStorageTickForTest(m.srv, context.Background(), 3+i)
+	}
+	f.storage = nil
+	for i := range 2 {
+		_ = api.ReportStorageTickForTest(m.srv, context.Background(), 7+i) // names org-a and org-b, no UUIDs
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND (report_inflight=1 OR grant_expires<unixepoch()+800)`); n != 0 {
+		t.Fatalf("%d orgs have no new grant after the outage", n)
+	}
+}
+
+// A batch KyIdentity refuses each time, without an outage, keeps no org outside it from its
+// renewals: the check of every org goes on past the refused batch.
+func TestStorageReportsPassARefusedBatch(t *testing.T) { // not parallel: newFakeKySignOn
+	for _, tc := range []struct {
+		org        int // in the first, a middle and the last batch
+		unrecorded bool
+	}{{org: 0}, {org: 600}, {org: 1099}, {org: 0, unrecorded: true}} {
+		t.Run(fmt.Sprintf("%d unrecorded=%v", tc.org, tc.unrecorded), func(t *testing.T) {
+			m, f := multiSSO(t)
+			id, sent := fmt.Sprintf("00000000-0000-4000-8000-%012d", tc.org), 0
+			f.storage = func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), id) {
+					sent++
+				}
+				if !tc.unrecorded && strings.Contains(string(body), id) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				f.answerStorage(w, r)
+			}
+			if tc.unrecorded { // the database refuses the org's answer, and with it its batch's
+				refuse := []string{`CREATE TRIGGER refuse_grant BEFORE UPDATE OF grant_ceiling ON drive_orgs WHEN NEW.id='` + id + `' BEGIN SELECT RAISE(ABORT,'refused'); END`}
+				if testdb.Postgres() {
+					refuse = []string{`CREATE FUNCTION refuse_grant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`,
+						`CREATE TRIGGER refuse_grant BEFORE UPDATE OF grant_ceiling ON drive_orgs FOR EACH ROW WHEN (NEW.id='` + id + `') EXECUTE FUNCTION refuse_grant()`}
+				}
+				for _, q := range refuse {
+					if _, err := m.db.Exec(q); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			manyOrgs(t, m, 0, 100) // granted and not due: only the check of every org renews them
+			for round := range 3 {
+				before := sent
+				for i := range 6 {
+					_ = api.ReportStorageTickForTest(m.srv, context.Background(), 6*round+i)
+				}
+				// Every org outside the refused batch of 500 has a new grant.
+				if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE '00000000-0000-4000-8000-%' AND grant_expires<unixepoch()+800`); n > 500 {
+					t.Fatalf("round %d: %d orgs were not renewed, want at most the refused batch", round, n)
+				}
+				if sent < before+2 {
+					t.Fatalf("round %d: the refused batch was sent %d times, want it tried again", round, sent-before)
+				}
+				if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+100 WHERE id LIKE '00000000-0000-4000-8000-%'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// A check of every org begins at the first org, also when the pass before it stopped halfway,
+// and ends at the last: the passes until the next one send only due reports.
+func TestStorageReportsFullCheckCoversEveryOrgOnce(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0`); err != nil {
+		t.Fatal(err)
+	}
+	const first, all = "00000000-0000-4000-8000-000000000000", `'00000000-0000-4000-8000-%'`
+	manyOrgs(t, m, 1, 100)
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET report_due=0 WHERE id=?`, first); err != nil {
+		t.Fatal(err)
+	}
+	f.storage = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
+	if err := api.ReportStorageTickForTest(m.srv, context.Background(), 5); err == nil { // stops after 500 due orgs
+		t.Fatal("a failed pass reports no error")
+	}
+	f.storage = nil
+	_ = api.ReportStorageTickForTest(m.srv, context.Background(), 6)
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE `+all+` AND grant_expires<unixepoch()+800`); n != 0 || f.stored != 1100 {
+		t.Fatalf("%d orgs not renewed by %d reports, want 0 by 1100", n, f.stored)
+	}
+	if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_expires=unixepoch()+100 WHERE id LIKE ` + all); err != nil {
+		t.Fatal(err)
+	}
+	_ = api.ReportStorageTickForTest(m.srv, context.Background(), 7)
+	if f.stored != 1100 {
+		t.Fatalf("a pass for due reports sent %d that were not due", f.stored-1100)
+	}
+}
+
 // A concurrent HTTP upload arriving while a storage-pool report is in flight waits for
 // ApplyReports to clear report_inflight and succeeds with 201 instead of returning a spurious
 // 413. A genuinely full org still fails immediately with 413 without waiting.
@@ -509,12 +642,35 @@ func TestUploadDuringSlowStorageGrant(t *testing.T) {
 				return m.callBody("member", "", http.MethodPost, "/api/drive/workspaces/"+ws+"/uploads?revision=0&name="+filename, payload)
 			}
 			if stalled {
-				rec := upload("stalled.txt")
-				if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
-					t.Errorf("unanswered report: want retryable 503, got %d %s", rec.Code, rec.Body)
+				// The last ceiling counts again once the request must have failed, within one
+				// upload's wait, and not a byte past it.
+				set := func(room int) {
+					t.Helper()
+					if _, err := m.db.Exec(`UPDATE drive_orgs SET grant_ceiling=report_used+? WHERE id=?`, room, f.org); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if n := used(); n != 0 {
-					t.Errorf("published %d bytes without the new grant", n)
+				set(len(payload))
+				start := time.Now()
+				if rec := upload("stalled.txt"); rec.Code != http.StatusCreated {
+					t.Errorf("unanswered report: want 201 within the last ceiling, got %d %s", rec.Code, rec.Body)
+				}
+				if waited := time.Since(start); waited < 5*time.Second {
+					t.Errorf("waited %v for the answer", waited)
+				}
+				start = time.Now()
+				if rec := upload("past.txt"); rec.Code != http.StatusRequestEntityTooLarge {
+					t.Errorf("past the last ceiling: want 413, got %d %s", rec.Code, rec.Body)
+				}
+				set(2 * len(payload))
+				if rec := upload("second.txt"); rec.Code != http.StatusCreated {
+					t.Errorf("later in the outage: want 201, got %d %s", rec.Code, rec.Body)
+				}
+				if waited := time.Since(start); waited > 8*time.Second {
+					t.Errorf("waited %v again for the same report", waited)
+				}
+				if n := used(); n != 2*len(payload) {
+					t.Errorf("published %d bytes", n)
 				}
 				return
 			}
@@ -613,14 +769,15 @@ func TestHostedResumableUploadReservesQuota(t *testing.T) {
 	if err != nil || len(reports) == 0 || reports[0].OrgID != "org-a" || reports[0].UsedBytes != int64(2*len("secret plan of org-a")+len(payload)) {
 		t.Fatalf("frozen report must include staged bytes: %+v %v", reports, err)
 	}
-	for _, tc := range []struct{ ceiling, expires, want string }{
-		{"NULL", "0", "storage_grant_missing"},
-		{"report_used", "unixepoch()-1", "storage_grant_expired"},
+	for _, tc := range []struct{ stale, ceiling, expires, want string }{
+		{"0", "NULL", "0", "storage_grant_missing"},
+		{"0", "0", "0", "storage_grant_missing"}, // answered unknown_org
+		{"9", "report_used", "unixepoch()-1", "storage_grant_expired"},
 	} {
-		set(`UPDATE drive_orgs SET report_inflight=0,grant_ceiling=` + tc.ceiling + `,grant_expires=` + tc.expires + ` WHERE id='org-a'`)
+		set(`UPDATE drive_orgs SET report_inflight=0,report_stale=` + tc.stale + `,grant_ceiling=` + tc.ceiling + `,grant_expires=` + tc.expires + ` WHERE id='org-a'`)
 		reason(complete(u), tc.want)
 	}
-	set(`UPDATE drive_orgs SET report_inflight=1,grant_ceiling=report_used,grant_expires=unixepoch()+900 WHERE id='org-a'`)
+	set(`UPDATE drive_orgs SET report_stale=0,report_inflight=1,report_sent=unixepoch(),grant_ceiling=report_used,grant_expires=unixepoch()+900 WHERE id='org-a'`)
 	if out := complete(u); out.Code != 201 {
 		t.Fatalf("complete with exactly the reserved space during a freeze: %d %s", out.Code, out.Body)
 	}

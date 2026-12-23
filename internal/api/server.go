@@ -24,6 +24,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/scim"
 	"github.com/Busnes-app/kydrive-server/internal/sso"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -96,8 +97,10 @@ type Server struct {
 	// ipHasher produces ephemeral 24-hour rotating keyed IP hashes for failure/denial audit rows.
 	ipHasher *iphash.Hasher
 	// reportFrom is the org the next storage report pass begins after (reportStorage): where
-	// the last pass stopped when a call hit its page cap, "" (or nil) from the first org.
+	// the last pass stopped at a failed request or a call's page cap, "" (or nil) from the first
+	// org. reportFull is a check of every org that has not reached the last one yet.
 	reportFrom atomic.Pointer[string]
+	reportFull atomic.Bool
 
 	// installerLogged is when each unreadable installer record's key was last logged
 	// (reportInstallerRecord), under installerLogMu.
@@ -1098,7 +1101,12 @@ func (s *Server) writeAuthFailure(w http.ResponseWriter, err error) {
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
 // cause is logged, never sent.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	log.Printf("[API] store unavailable: %v", err)
+	if code := qmark.Interrupted(err); code != "" {
+		// PostgreSQL's text for these can quote a row, and says no more than the code.
+		log.Printf("[API] store unavailable: transaction interrupted (SQLSTATE %s)", code)
+	} else {
+		log.Printf("[API] store unavailable: %v", err)
+	}
 	w.Header().Set("Retry-After", "5")
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "KyDrive is temporarily unavailable; try again", "code": "unavailable"})
 }

@@ -100,7 +100,7 @@ func TestCellHoldEndsNothing(t *testing.T) {
 		on, off   func()
 		staffHeld bool
 	}{
-		{"stale directory reading", func() { set(drive.OrgsFreshUntil, "1") }, func() { set(drive.OrgsFreshUntil, "99999999999") }, false},
+		{"stale directory reading", func() { set(drive.OrgsFreshUntil, "1") }, func() { set(drive.OrgsFreshUntil, polledNow()) }, false},
 		{"restore replay", func() { set(drive.RestoreReplaySetting, "1") }, func() { unset(drive.RestoreReplaySetting) }, false},
 		{"malformed restore fence", func() { set(drive.RestoreFenceSetting, "restore-1 123 HELD") }, func() { unset(drive.RestoreFenceSetting) }, true},
 		{"superseded database", func() { set(drive.RestoreFenceSetting, "restore-1 123 imported") }, func() { unset(drive.RestoreFenceSetting) }, true},
@@ -128,7 +128,7 @@ func TestCellHoldEndsNothing(t *testing.T) {
 	}
 	delete(requests, "public link")
 	held("suspended during a stale reading")
-	set(drive.OrgsFreshUntil, "99999999999")
+	set(drive.OrgsFreshUntil, polledNow())
 	if got := send(t, m.srv, "GET", files, "", user, ""); got.Code != http.StatusUnauthorized {
 		t.Fatalf("suspended, fresh: %d %s, want 401", got.Code, got.Body.String())
 	}
@@ -145,6 +145,10 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 	ctx := context.Background()
 	d := m.st.Drive()
 	ids := m.ids["org-a"]
+	upload, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: "mine.txt", Size: 4}, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := m.db.Exec(`UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
@@ -156,13 +160,33 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 		"my files":       func() error { _, err := d.EnsurePersonalWorkspace(ctx, "a1"); return err },
 		"share":          func() error { _, err := d.Share(ctx, "a2", "file", ids["file"], "user", "a1", "reader"); return err },
 		"export":         func() error { _, err := d.PersonalExport(ctx, "a1", 1<<20); return err },
+		// What a linked desktop asks: a refusal here would have it remove its copies.
+		"changes":  func() error { _, _, _, err := d.Changes(ctx, "a1", ids["workspace"], 0, 10); return err },
+		"snapshot": func() error { _, _, _, _, err := d.Snapshot(ctx, "a1", ids["workspace"], "", 10); return err },
+		"file":     func() error { _, err := d.File(ctx, "a1", ids["file"], 1); return err },
+		"new folder": func() error {
+			_, err := d.AddFolder(ctx, "a1", ids["workspace"], "", "New")
+			return err
+		},
+		"upload": func() error {
+			_, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: "new.txt", Size: 4}, 1<<20)
+			return err
+		},
+		"upload status": func() error { _, err := d.Upload(ctx, "a1", upload.ID); return err },
+		"move file": func() error {
+			_, err := d.MoveFile(ctx, "a1", ids["file"], 1, drive.Location{Workspace: ids["workspace"], Name: "moved.txt"})
+			return err
+		},
+		"move folder":  func() error { _, err := d.MoveFolder(ctx, "a1", ids["folder"], "", "Renamed"); return err },
+		"trash file":   func() error { return d.SetTrash(ctx, "a1", ids["file"], 1, true) },
+		"trash folder": func() error { return d.SetFolderTrash(ctx, "a1", ids["folder"], true) },
 	} {
 		if err := call(); !errors.Is(err, drive.ErrHeld) {
 			t.Errorf("%s while held: %v, want ErrHeld", what, err)
 		}
 	}
 	// Someone else's workspace is still refused as such once the reading is fresh.
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Authorize(ctx, "b1", ids["workspace"], 1); !errors.Is(err, drive.ErrDenied) {
@@ -205,7 +229,7 @@ func TestCellHoldKeepsWhatIsInUse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
 	if got := linked(); got.Code != http.StatusOK {
@@ -224,7 +248,7 @@ func TestSignInDuringACellHold(t *testing.T) { // not parallel: newFakeKySignOn
 	if got := ssoLogin(t, m.srv, f, "held-sub", "sid-held-1"); got.Code != http.StatusServiceUnavailable || sessionCookie(got) != nil {
 		t.Fatalf("sign-in while held: %d %s", got.Code, got.Body.String())
 	}
-	if _, err := m.db.Exec(`UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil); err != nil {
+	if _, err := m.db.Exec(`UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key=?`, drive.OrgsFreshUntil); err != nil {
 		t.Fatal(err)
 	}
 	if got := ssoLogin(t, m.srv, f, "held-sub", "sid-held-2"); sessionCookie(got) == nil {
@@ -283,7 +307,7 @@ func TestKyPostDuringACellHold(t *testing.T) {
 	fresh("1")
 	code(t, status(), http.StatusServiceUnavailable, "unavailable")
 	// The hold ends right after the account's standing is read: still the hold, never no_user.
-	pauseOnce(t, m.st.Drive(), "standing", func() { fresh("99999999999") })
+	pauseOnce(t, m.st.Drive(), "standing", func() { fresh(polledNow()) })
 	code(t, status(), http.StatusServiceUnavailable, "unavailable")
 	if rec := status(); rec.Code != http.StatusOK {
 		t.Fatalf("once fresh: %d %s", rec.Code, rec.Body)
@@ -446,7 +470,7 @@ func TestSignInWhenAHoldEnds(t *testing.T) { // not parallel: newFakeKySignOn
 	d := m.st.Drive()
 	// Held at the org's read, served right after it.
 	fresh("1")
-	pauseOnce(t, d, "org-standing", func() { fresh("99999999999") })
+	pauseOnce(t, d, "org-standing", func() { fresh(polledNow()) })
 	unavailable(t, "the org's hold ended after its read", ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-1"))
 	// Served at the org's read, held at the account's, served right after that.
 	var once sync.Once
@@ -455,7 +479,7 @@ func TestSignInWhenAHoldEnds(t *testing.T) { // not parallel: newFakeKySignOn
 		case "org-standing":
 			once.Do(func() { fresh("1") })
 		case "standing":
-			fresh("99999999999")
+			fresh(polledNow())
 		}
 	})
 	unavailable(t, "the account's hold ended after its read", ssoLogin(t, m.srv, f, "ends-sub", "sid-ends-2"))

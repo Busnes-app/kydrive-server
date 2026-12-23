@@ -90,8 +90,8 @@ func newPinnedFixture(t *testing.T) *pinnedFixture {
 	}
 	db := testdb.Open(t, f.cfg.Database)
 	for _, q := range []string{
-		`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=extract(epoch from now())::bigint+3600,report_inflight=0`,
-		`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until','99999999999',CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=extract(epoch from now())::bigint+900,report_inflight=0`,
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
 		`INSERT INTO users(id,username,email,display_name,role,status,sso_provider,created_at,updated_at,org_id) VALUES('u1','u1','u1@local.test','U','user','active','scim',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'` + f.org + `')`,
 	} {
 		if _, err := db.ExecContext(ctx, q); err != nil {

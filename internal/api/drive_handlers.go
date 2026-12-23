@@ -141,7 +141,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
 		status, message = 503, storageGrantPending(w)
-	case qmark.Retryable(err): // every attempt was interrupted and nothing was kept
+	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept
 		s.writeUnavailable(w, err)
 		return
 	}

@@ -645,8 +645,8 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     - the storage provider's backup copy.
 - **The check.** In `fits`, inside the write transaction, for a write whose net change to the
   org is n bytes:
-  - n > 0 passes only if `drive_bytes + n <= ceiling_bytes` and the grant has not expired,
-    read from the org's `drive_orgs` row in the same transaction;
+  - n > 0 passes only if `drive_bytes + n <= ceiling_bytes` and KyIdentity answered a report
+    within the last 24 h (Failing closed), read from the org's `drive_orgs` row in the same transaction;
   - n <= 0 (a move or handover inside the org, or anything that frees bytes) always passes,
     even for an org already over its pool (Downgrade).
   - **Concurrency.** On PostgreSQL every transaction is serializable (R1a as built, `qmark`),
@@ -700,13 +700,18 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
   with the `seq` it has stored. KyDrive then sets its sequence above that and reports again
   at once. A restore therefore costs one extra round trip per org, never a lost report.
 - **Failing closed.**
-  - An org with no grant, an expired grant or `unknown_org` refuses writes that add bytes
+  - An org whose last answer leaves no room, or is `unknown_org`, refuses writes that add bytes
     with `ErrQuota`. Reads, moves, deletes and exports keep working.
-  - When KyIdentity cannot be reached, the last grant holds until it expires (900 s), then
-    writes that add bytes are refused until a report succeeds. KyCalendar, KyPost and
-    KyNotes follow the same contract, so a KyIdentity outage stops new storage in every app
-    at about the same time.
-- **No cross-app overshoot.** A grant reserves its bytes in KyIdentity until the app's next
+  - Amended 2026-12-22 by the owner, for every app: when KyIdentity cannot be reached, the last
+    ceiling it gave counts for 24 h after the last report it answered, by the database clock;
+    it was the grant's 900 s. Uploads are accepted up to that ceiling, not beyond it. A lower
+    or withdrawn ceiling that arrived applies at once and no older answer replaces it (answers
+    are matched by `seq`), and a suspended or deleted org is refused as always. After the 24 h,
+    writes that add bytes answer 503 until a report is answered. `ttl_seconds` still decides
+    when KyDrive renews. The 24 h assume KyIdentity's 900 s grant; a shorter one ends them up to
+    15 minutes sooner. An org's stored bytes can therefore pass its pool by at most the
+    headroom KyIdentity hands to another app meanwhile, which the owner accepts.
+- **No cross-app overshoot, outages aside.** A grant reserves its bytes in KyIdentity until the app's next
   report replaces it. Two apps writing at once each fill only their own grant, so together
   they cannot pass the pool. The cost is that room another app holds is unavailable to
   KyDrive until that app reports.
@@ -723,19 +728,39 @@ The contract is KyIdentity's `POST /api/suite/storage` (T #290, `docs/SUITE-DIRE
     answer. It keeps the grant it holds until expiry and stops reporting that org; the
     operator runs `storage-seq -org <id> -past <seq>` (`docs/RESTORE.md`). The restore reset
     drops every grant.
-  - **Unanswered report.** While a report is unanswered, growth stops at its frozen snapshot,
-    so the grant its answer replaces is never spent twice. During a KyIdentity outage, growth
-    therefore stops at the next report (within about 60 s while the org is writing, and once the
-    grant is half expired otherwise) instead of at the grant's expiry. Reads, moves, deletes and
-    handovers are unaffected. The file API waits up to 11 s if only the freeze blocks the
-    write or the report is renewing a missing or expired grant. It retries the quota check,
-    not the object write. A still-pending report returns 503 with `Retry-After: 10`; a write
-    above a live ceiling still returns 413.
+  - **Unanswered report** (amended 2026-12-22). For 10 s after a report is frozen, the time its
+    request can take, growth stops at the frozen snapshot, so the grant its answer replaces is
+    not spent twice. A report unanswered for longer is an outage: the last ceiling counts again,
+    for 24 h after the last answered report. The unanswered report is sent again unchanged, so
+    an outage has that pause once. The 10 s count from the freeze, not from each time the report
+    is sent: in an outage it is sent every 10 s, and waiting each time would stop uploads for
+    the whole outage, against the owner's decision. The cost is a small, bounded overshoot. What
+    was stored after those 10 s used the old ceiling, and KyIdentity can have given that room to
+    another app when it answers the report; it is never past the last ceiling, and the next
+    report counts it. The file API waits up to 11 s, which covers it; it retries
+    the quota check, not the object write. Without any answer yet, or 24 h after the last one,
+    growth returns 503 with `Retry-After: 10`. A write above the last ceiling returns 413,
+    after at most about 20 seconds of 503 around a new report (until it is frozen, on the next
+    pass, and for its 10 s; about 30 when KyIdentity does not answer at all, and 10 more for
+    each further 500 orgs with a report to send). `unknown_org` returns 413 throughout. A failed
+    batch ends its pass and the next pass begins after it, so an outage or a batch KyIdentity
+    refuses never keeps the orgs past it from being reported. When KyIdentity is back it first answers the report from
+    before the outage, with a ceiling that counts from what was stored then. A write that does
+    not fit it gets the same 503, not 413, until the next report, due at once, is answered.
+    Reads, moves, deletes and handovers are unaffected. A
+    resumable upload that ends after the 24 h keeps its staged bytes and reservation and can
+    complete once a report is answered, within its session's life. A `stale` answer is an
+    answer: that org's grant ends at its own expiry.
+  - **A database clock set back** (2026-12-22). A stored time further ahead than KyDrive ever
+    writes, by more than 5 minutes, cannot tell how old it is: `orgs_fresh_until` over 24 h
+    5 min ahead, or `grant_expires` over 20 min ahead. It counts as stale, so requests, or
+    writes that add bytes, answer 503, never a refusal, until the next poll or report answer
+    writes it again. A smaller step back lengthens the limits by its own size. This is accepted.
   - **Idle reconciliation.** The 10 s fast pass still handles due and unanswered reports. The
     60 s pass finds changed usage and half-expired or missing grants in one candidate query,
     then rechecks each candidate in the original serializable freeze transaction. An unreadable
-    batch falls back to per-org reads so one org cannot block renewals for others. The cadence,
-    grant window and frozen snapshot are unchanged.
+    batch falls back to per-org reads so one org cannot block renewals for others. The cadence
+    is unchanged.
   - **Hosted file API 413s** retain the human-readable `error` and include a stable `reason`:
     `storage_grant_exhausted` (existing retained and reserved bytes plus the write exceed the
     current grant), `storage_grant_missing`, `storage_grant_expired`, `upload_session_limit`
@@ -966,6 +991,11 @@ deleted. Nothing any other member owns is deleted.
 
 - **As built (step 5, `internal/drive/orgpurge.go`).** Both purges run after every org poll
   on the elected worker, not only hourly, so Delete everything happens within about a minute.
+  - Amended 2026-12-22: nothing is deleted for good on an old reading. Org purge, member
+    erasure, trash, version and vault retention and the purge of deleted workspaces need a
+    successful org poll within the last hour (`drive.OrgsPurgeAge`). The 24 h of question 4
+    are for serving only. A longer outage pauses them, and the first poll after it, which
+    brings any suspension made meanwhile, starts them again.
   - The org purge follows steps 0 to 3 and 6. Step 0 also revokes the org's viewing copies, and the last step waits until every opened copy's Euro-Office drop is acknowledged, so no viewer keeps a copy a purge dropped silently. Delete everything waits the same way for the member's copies. Step 4 (the search index by org ID) and step 5
     (destroying the org key) wait for R2's per-org index and step K. Until then, the org's
     words stay in the shared vocabulary until a rebuild.
@@ -1490,7 +1520,8 @@ this server plan creates no duplicate mobile owner or implementation.
   default (root `AGENTS.md`).
 - **Stale status.** If `/api/suite/orgs` cannot be read, KyDrive keeps the last status it
   saw, and alerts the operator after 10 minutes. A suspension is then late until the next
-  successful poll (question 4).
+  successful poll, by at most 24 hours (question 4). Its content is safe meanwhile: purges and
+  retention stop after an hour without a poll.
 - **Shared pair secret.** A stolen KyPost pair secret reaches every org's users whose
   subjects it can name, though only the three peer actions.
 - **Staff see directories and workspace names**, never file names or content.
@@ -1512,9 +1543,15 @@ this server plan creates no duplicate mobile owner or implementation.
 4. **`/api/suite/orgs` unreachable.** Keep the last status, and alert the operator after 10
    minutes. Refusing credentials in every org would turn a KyIdentity outage into a KyDrive
    outage for every customer. Amended 2026-11-23: the last status is kept for at most
-   `drive.OrgsMaxAge` (1 hour) after the last successful poll (`server_settings.orgs_fresh_until`).
+   `drive.OrgsMaxAge` after the last successful poll (`server_settings.orgs_fresh_until`).
    Past it, every org except the staff org is served nothing until a poll succeeds, so a long
-   outage cannot keep a suspended or deleted org working. A restore starts stale, which also
+   outage cannot keep a suspended or deleted org working. Amended 2026-12-22 by the owner: the
+   limit is 24 hours, was 1 hour, and past it requests answer 503 and keep the session, device
+   and tokens. A suspension KyIdentity makes during an outage can therefore be up to 24 hours
+   late; a refusal KyDrive has already read counts at once. Deleting for good stops after an
+   hour (Lifecycle, "As built"). The limits hold once every replica runs this version. Uploads
+   go on as long, up to the last storage ceiling (Quotas, "Failing closed"); nobody can sign in
+   anew. A restore starts stale, which also
    serves the restore rule (Lifecycle, `deleted`). A `deleted` org stays deleted: the mirror's
    upsert never changes a deleted row.
 5. **Deleted orgs in backups.** Accepted. The hosted install must run bulk retention so

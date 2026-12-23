@@ -1,10 +1,12 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func putChunk(t *testing.T, srv *api.Server, cookie *http.Cookie, id, contentRange, body string) *httptest.ResponseRecorder {
@@ -339,14 +342,33 @@ func TestSaveInterruptedOnEveryAttemptIsRetryable(t *testing.T) {
 		t.Errorf("interrupted: %d Retry-After=%q %s, want 503 unavailable", got.Code, got.Header().Get("Retry-After"), got.Body.String())
 	}
 	var calls int
-	if err := db.QueryRow(`SELECT last_value FROM calls`).Scan(&calls); err != nil || calls != qmark.MaxAttempts {
-		t.Errorf("%d attempts (%v), want %d", calls, err, qmark.MaxAttempts)
+	// An attempt can also be interrupted before it reaches the trigger, so fewer than all are counted.
+	if err := db.QueryRow(`SELECT last_value FROM calls`).Scan(&calls); err != nil || calls < 2 || calls > qmark.MaxAttempts {
+		t.Errorf("%d attempts reached the file (%v), want 2 to %d", calls, err, qmark.MaxAttempts)
 	}
 	if _, err := db.Exec(`DROP TRIGGER interrupt ON drive_files`); err != nil {
 		t.Fatal(err)
 	}
 	if got := complete(); got.Code != 201 {
 		t.Errorf("the same upload afterwards: %d %s", got.Code, got.Body.String())
+	}
+}
+
+// The log names an interrupted transaction by its code alone. Not parallel: it reads the log.
+func TestInterruptedRequestLogsNoDetail(t *testing.T) {
+	srv, _, _ := setupTestServer(t)
+	failed := fmt.Errorf("publish Payroll.pdf: %w", &pgconn.PgError{Severity: "ERROR", Code: "40001", Message: "Payroll.pdf"})
+	var out bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&out)
+	w := httptest.NewRecorder()
+	api.DriveCompletionErrorForTest(srv, w, failed)
+	log.SetOutput(old)
+	if w.Code != 503 || w.Header().Get("Retry-After") != "5" || strings.Contains(w.Body.String(), "Payroll") {
+		t.Errorf("%d Retry-After=%q %s", w.Code, w.Header().Get("Retry-After"), w.Body)
+	}
+	if !strings.Contains(out.String(), "transaction interrupted (SQLSTATE 40001)") || strings.Contains(out.String(), "Payroll") {
+		t.Errorf("logged %q", out.String())
 	}
 }
 

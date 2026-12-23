@@ -270,7 +270,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	}{
 		{`INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, []any{otherOrg}},
 		{`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`,
-			[]any{drive.OrgsFreshUntil, "9999999999"}},
+			[]any{drive.OrgsFreshUntil, polledNow()}},
 		{`INSERT INTO users(id,username,status,created_at,updated_at,org_id)
 			VALUES('usr_other','other','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, []any{otherOrg}},
 	} {
