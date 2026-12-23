@@ -15,9 +15,10 @@ Interface and behaviour changes, newest first.
   person out of everything as before, also during a pause. `sign_in_again` (KyIdentity was
   restored from a backup) ends sessions and linked devices as expired, so no phone erases its
   copy. A signed KyPost request for a paused person gets `403 org_not_active`, not
-  `404 no_user`. Accounts have a new status, `paused`; no schema change. **Update every KyDrive
-  replica before a KyIdentity release that sends the reasons, and don't go back to an older
-  KyDrive while anyone is paused.** See `docs/PERMISSIONS.md`.
+  `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
+  access; a `PUT` without it used to enable the account. Accounts have a new status, `paused`;
+  no schema change. **Update every KyDrive replica first and KyIdentity last. Before going back
+  to an older KyDrive nobody may be paused** (`docs/PERMISSIONS.md`).
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the

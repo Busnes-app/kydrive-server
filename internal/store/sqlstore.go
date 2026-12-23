@@ -523,11 +523,13 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 		var e error
 		applied, e = func() (*User, error) {
 			// Disabling an existing account changes only its status, so it works whatever its username.
-			if (d.ID == "" || d.Active) && !directoryUsername.MatchString(d.Username) {
+			if (d.ID == "" || d.Active || d.KeepStatus) && !directoryUsername.MatchString(d.Username) {
 				return nil, ErrInvalidUsername
 			}
 			status := "inactive"
 			switch {
+			case d.KeepStatus && d.ID != "":
+				status = ""
 			case d.Active:
 				status = "active"
 			case d.Paused:
@@ -565,16 +567,18 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
 			} else {
 				set, args := "username = ?, email = ?, display_name = ?, status = ?", []any{d.Username, d.Email, d.DisplayName, status}
-				if d.Active {
+				switch status {
+				case "active", "":
 					if err = caseVariantTaken(ctx, tx, u.store.rebind, d.Username, id); err != nil {
 						return nil, err
 					}
-				}
-				if !d.Active {
+					if status == "" {
+						set, args = "username = ?, email = ?, display_name = ?", args[:3]
+					}
+				case drive.UserPaused:
+					set, args = "status = CASE WHEN status = 'inactive' THEN status ELSE ? END", []any{status}
+				default:
 					set, args = "status = ?", []any{status}
-				}
-				if status == drive.UserPaused {
-					set = "status = CASE WHEN status = 'inactive' THEN status ELSE ? END"
 				}
 				set, args = set+", updated_at = ?", append(args, now)
 				if d.Revision != 0 {
