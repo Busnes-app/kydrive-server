@@ -57,7 +57,7 @@ export class FakeVault {
   private foreign = new Map<string, string>();
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
-  histories: { action: string; recovery: unknown; pin?: unknown }[] = [];
+  histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
   // conflicts answers that many tree changes and upload starts 409, as a server whose head moved.
   conflicts = 0;
   closed: number[] = [];
@@ -116,7 +116,7 @@ export class FakeVault {
   // an explicit first open.
   private pinned(action: string, input: Record<string, unknown>): Rec[] {
     const recs = input.Records as Rec[], pin = input.Pin as { sequence: number } | null;
-    this.histories.push({ action, recovery: input.Recovery, pin });
+    this.histories.push({ action, recovery: input.Recovery, keys: input.Keys, pin });
     if (!pin && input.FirstOpen !== true) throw new Error('Pass the vault head this device saw last, or FirstOpen if it never opened the vault');
     if (pin && pin.sequence > recs.length) throw new Error('The vault log is older than one this device has seen: it was rolled back or forked');
     return recs;

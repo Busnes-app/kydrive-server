@@ -26,6 +26,14 @@ Interface and behaviour changes, newest first.
   finds that a workspace has to stay closed, the page now takes its files off the screen and says
   why, as when it is opened. If the check only got no answer, the list from the last complete
   check stays with a message, and folders open again after a refresh that works.
+- **After a restore, a shared folder takes back its membership changes from its members' devices.**
+  The web app now keeps the list of members it last saw for each workspace. When the server is
+  restored from an older backup, the first browser that saw the latest changes gives them back as
+  it opens the workspace; then it opens for everyone, and a manager can finish the restore. A
+  self-hosted account links its browser again with its passphrase and keeps its encryption key,
+  also when the server lost it; the person then saves a new recovery key. Before, both stopped at
+  "tell your administrator". Only changes seen by a browser with this version can be given back
+  (`docs/RESTORE.md`).
 - **A suspended organization pauses its people instead of signing them out.** While an
   organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
   request of its people is refused with `403` and the code `org_not_active` (it was `401`, and

@@ -829,6 +829,7 @@ describe('vault client', () => {
     await s.open(vault);
     expect(fake.replays).toEqual([expect.objectContaining({ records: [added] })]);
     expect(fake.records.get(vault)!.at(-1)).toEqual(added);
+    expect(fake.histories.at(-1)!.keys).toHaveProperty('u9'); // the key this browser kept: the server lost it
     expect(fake.restored.has(vault)).toBe(false);
     await s.loadTree();
     expect(s.members().map(m => m.user)).toContain('u9');
@@ -874,6 +875,13 @@ describe('vault client', () => {
     expect(() => s.members()).toThrow(); // nothing stays open
   });
 
+  it('does not open while the restored server still waits for more of the history', async () => {
+    const { s, vault } = await changedAfterBackup();
+    fake.replayStaged = true;
+    await expect(s.open(vault)).rejects.toThrow('older than this browser has seen');
+    expect(() => s.members()).toThrow();
+  });
+
   it('refuses a server log this browser\'s history does not extend, and sends it nothing', async () => {
     const { s, vault } = await changedAfterBackup();
     const server = fake.fetch;
@@ -899,6 +907,12 @@ describe('vault client', () => {
     vi.stubGlobal('fetch', async () => Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }));
     await expect(s.open(vault)).rejects.toThrow('removed from your account');
     expect([...kept.keys()]).toEqual(['u2:' + vault]);
+  });
+
+  it('tells someone the list of members does not hold yet that a manager must open the workspace', async () => {
+    const { s, vault } = await readyVault();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/records') ? Response.json({ error: 'Not found' }, { status: 404 }) : fake.fetch(input, init));
+    await expect(s.open(vault)).rejects.toThrow('does not open for you yet. A manager of the workspace must open it once.');
   });
 
   it('opens a workspace when the browser cannot save its history', async () => {

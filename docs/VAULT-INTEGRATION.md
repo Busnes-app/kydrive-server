@@ -215,8 +215,8 @@ witness account.
    until then). A vault with no file changes after the backup opens with no restart. A backup
    older than an earlier restore works the same way: the restart skips the epochs the witness
    already holds (up to 64). If the vault's members did not change after the backup, the web
-   app replays them itself first; if they did, a device that saw the changes must replay them
-   before the restored copy can be accepted.
+   app replays them itself first; if they did, a browser that saw the changes gives them back when
+   it opens the vault, which must happen before the restored copy can be accepted.
 
 Never copy an older database over a running witness, delete or edit the marker to make it
 start, run `-initialize` to replace a database (it refuses while the marker exists), or back
@@ -243,6 +243,11 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
   vault the device has open; send them in order. Forward the records to the witness first, so
   the checkpoint names the device's head. The answer is the head plus `restored`: true while
   the vault still waits for the next batch.
+- The web app keeps the newest history it verified for each vault, with its members' public keys
+  and recovery chains, in IndexedDB (`kydrive-vault-history`). When that is longer than the
+  server's, it verifies and opens its own at the witness's checkpoint and sends the rest. It
+  never sends `confirm_head`: a restore that took the witness back too needs a manager's native
+  device.
 - The server accepts a replay only for a restored vault. Each record must extend the log in
   order, signed by a manager as the log stood before it under the key that state pins
   (`vault.VerifyRecord`). A replayed `rekey` must match the target's stored recovery chain
