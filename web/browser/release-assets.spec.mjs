@@ -14,15 +14,22 @@ test('the embedded server serves every manifest byte and enforces SRI on the ent
     'release-assets.mjs', 'manifest', '0.0.0', 'stable', '2', '1', 'a'.repeat(40), '2026-12-02T12:00:00Z',
   ], { encoding: 'utf8' }));
   expect(manifest.type).toBe('kyverify-release/1');
-  const expectedPaths = readdirSync('dist', { recursive: true, withFileTypes: true })
+  const built = readdirSync('dist', { recursive: true, withFileTypes: true });
+  // The gzip copies (dist/_gz) are no paths of their own: each is sent for its file, below.
+  const expectedPaths = built.filter(e => !/^dist\/_gz(\/|$)/.test(e.parentPath))
     .filter(e => e.isFile() && !/^(\.gitkeep|\.kyverify-csp)$|\.(html|png|ico)$/i.test(e.name))
     .map(e => `${e.parentPath.slice('dist'.length)}/${e.name}`).sort();
   expect(Object.keys(manifest.files).sort()).toEqual(expectedPaths);
+  const packed = new Set(built.filter(e => e.isFile() && e.parentPath.startsWith('dist/_gz')).map(e => `${e.parentPath.slice('dist/_gz'.length)}/${e.name}`));
+  expect([...packed].some(p => p.endsWith('.wasm'))).toBe(true);
   for (const [path, hash] of Object.entries({ ...manifest.files, ...manifest.documents })) {
-    const response = await request.get(path === '/index.html' ? '/' : path);
-    expect(response.ok(), path).toBe(true);
-    expect(sri(await response.body()), path).toBe(hash);
-    await response.dispose();
+    for (const coding of ['gzip', 'identity']) {
+      const response = await request.get(path === '/index.html' ? '/' : path, { headers: { 'accept-encoding': coding } });
+      expect(response.ok(), path).toBe(true);
+      expect(response.headers()['content-encoding'], path).toBe(coding === 'gzip' && packed.has(path) ? 'gzip' : undefined);
+      expect(sri(await response.body()), path).toBe(hash);
+      await response.dispose();
+    }
   }
   for (const path of ['/.kyverify-csp', '/sw.js', '/excalidraw/fonts/Xiaolai/', '/excalidraw/fonts/Xiaolai/missing.woff2']) {
     expect((await request.get(path)).status(), path).toBe(404);
