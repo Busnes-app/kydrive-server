@@ -39,10 +39,10 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 // elapse lets time pass on faked timers until work is over; between two steps real work (hashing) goes on.
-async function elapse(work: Promise<unknown>) {
+async function elapse(work: Promise<unknown>, step = 1_000) {
   let over = false;
   void work.then(() => { over = true; }, () => { over = true; });
-  for (let i = 0; i < 1_000 && !over; i++) { await vi.advanceTimersByTimeAsync(1_000); await new Promise(r => setImmediate(r)); }
+  for (let i = 0; i < 1_000 && !over; i++) { await vi.advanceTimersByTimeAsync(step); await new Promise(r => setImmediate(r)); }
 }
 
 async function readyVault(c: typeof config = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
@@ -205,7 +205,7 @@ describe('vault client', () => {
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     try {
       const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, paused => heard.push(paused));
-      await elapse(done);
+      await elapse(done, 30_000); // one step for each pause
       await done;
     } finally { vi.useRealTimers(); }
     for (const step of ['POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id', 'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id']) expect(stoppedAt).toContain(step);

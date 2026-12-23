@@ -53,6 +53,9 @@ type browser struct {
 	// or tree is closed or replaced, so an async open that finishes after it installs nothing.
 	busy       bool
 	generation int
+	// kept is the verified feed the last check left, for the next one to continue (treeKept,
+	// rollbackOpen): of this account and one vault, in this page only.
+	kept *vaultclient.Tree
 }
 
 // stream is a revision or public link sealer or opener behind a small-integer handle.
@@ -77,7 +80,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
-		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -223,7 +226,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			b.vault.Close()
 		}
 		b.closeStreams()
-		b.tree, b.treeVault = nil, ""
+		b.tree, b.treeVault, b.kept = nil, "", nil
 		b.generation++
 		return nil, nil
 	case "lock":
@@ -257,6 +260,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		b.tree, b.treeVault = vaultclient.NewTree(in.Vault), in.Vault
 		b.generation++
 		return nil, nil
+	case "treeKept":
+		// Where the next check's feed read starts, so the page can ask early: null for the start.
+		if !b.vault.Continues(b.kept) {
+			return nil, nil
+		}
+		return feedFrom{b.kept.Resume(), b.kept.Lengths()}, nil
 	case "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
@@ -651,7 +660,7 @@ func (b *browser) seal(identity *vaultclient.Identity, passphrase string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	b.identity, b.vault = identity, session
+	b.identity, b.vault, b.kept = identity, session, nil
 	b.generation++
 	return sealed, nil
 }

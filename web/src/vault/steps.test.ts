@@ -331,6 +331,70 @@ it.each(['256', '1e9', '1e999', '1.5', '-1', '"1"'])('refuses a feed that names 
   expect(count(/vault-witness\/feed/)).toBe(0);
 });
 
+const feedReads = () => asked.filter(a => /\/feed\?/.test(a)).map(a => a.split('after=')[1]);
+
+it('asks only for what is new in the feed, from the last entry it verified', async () => {
+  const { s, vault, add } = await ready();
+  await add('second'); // two checks: one before the write, one after it
+  await add('third');
+  expect(feedReads()).toEqual(['0', '0', '1', '1']);
+  other(vault, 'theirs');
+  other(vault, 'theirs too');
+  asked = [];
+  await s.loadTree();
+  await s.loadTree();
+  expect(feedReads()).toEqual(['2', '4']);
+  expect(s.list('').map(i => i.name)).toEqual(['first', 'second', 'third', 'theirs', 'theirs too']);
+});
+
+it('continues over what another device wrote while a file was uploaded', async () => {
+  const { s, vault } = await ready();
+  const real = fake.fetch;
+  let theirs = 0;
+  fake.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'PUT' && String(input).includes('/vault-uploads/')) for (let i = 0; i < 2; i++) other(vault, `theirs ${++theirs}`);
+    return real(input, init);
+  }) as typeof fake.fetch;
+  await s.upload(vault, '', new File([new Uint8Array(64 << 10)], 'small.bin'), 'small.bin', () => {});
+  fake.fetch = real;
+  expect(feedReads()).toEqual(['0', '0', '2', '3']); // the second check meets their two entries, the third its own
+  expect(s.list('').map(i => i.name).sort()).toEqual(['first', 'small.bin', 'theirs 1', 'theirs 2']);
+});
+
+it('gives the witness the receipts it lacks, also of entries it verified before', async () => {
+  const { s, vault, add } = await ready();
+  await add('second');
+  await add('third');
+  const log = `feed-${vault}`;
+  ahead(log, 2);
+  asked = [];
+  await s.loadTree();
+  expect([feedReads(), asked.filter(a => receipts.test(a))]).toEqual([['2'], [expect.stringMatching(/receipts\?epoch=0&after=2$/)]]);
+  expect(fake.checkpoints.get(log)!.head.sequence).toBe(4);
+});
+
+it.each([
+  ['the server says it was restored', (vault: string) => { fake.feedFenced.add(vault); }, ['2', '0'], null],
+  ['its members were restored', (vault: string) => { fake.restored.add(vault); }, ['2', '0'], null],
+  ['the server no longer has its last entry', (vault: string) => { fake.feed.get(vault)!.pop(); }, ['2', '0', '1', '0', '0'], 'older than this device or the witness has seen'],
+  ['the server has another last entry', (vault: string) => { const feed = fake.feed.get(vault)!; feed.push({ ...feed.pop()!, intent: 'x' }); }, ['2', '0'], null],
+  ['a check was refused', () => { fake.outcomes.push({ code: 'rolled_back' }); }, ['2', '0'], null],
+  ['the workspace was closed', () => 'reopen', ['0'], null],
+] as const)('reads the whole feed again when %s', async (_, what, reads, refusal) => {
+  const { s, vault, add } = await ready();
+  await add('second');
+  await add('third');
+  const reopen = what(vault) === 'reopen';
+  if (reopen) { s.close(); await s.open(vault); }
+  asked = [];
+  if (refusal) await expect(s.loadTree()).rejects.toThrow(refusal); else await s.loadTree();
+  expect(feedReads()).toEqual(reads);
+  if (refusal) return;
+  asked = [];
+  await s.loadTree();
+  expect([feedReads(), s.list('').map(i => i.name)]).toEqual([['2'], ['first', 'second', 'third']]);
+});
+
 // Last: a wiped account stays wiped for as long as the page is open.
 it('obeys a wipe that only a request the device did not use was answered with', async () => {
   const { s } = await ready();
