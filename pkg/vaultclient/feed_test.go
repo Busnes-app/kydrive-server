@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -495,5 +496,50 @@ func TestCheckFeedStopsAtTheRecordsHold(t *testing.T) {
 	slot.Held = false
 	if _, err := check(v.entries, slot); err != nil {
 		t.Fatalf("control, the same slot without the hold: %v", err)
+	}
+}
+
+// A checkpoint of the right head counts only with the pinned witness's own signature over all of it
+// and at a current age, for the members (RefreshCheckpoint) as for the feed (CheckFeed).
+func TestCheckpointsNeedTheWitnessSignature(t *testing.T) {
+	t.Parallel()
+	v := newTreeVault(t)
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "Reports"})
+	key, stranger := must(hybridsig.Generate()), must(hybridsig.Generate())
+	v.ed.active.witness = key.Public()
+	members, _ := v.ed.Head()
+	tree := must(v.verify(v.entries))
+	feed := must(v.ed.FeedHead(tree))
+	for name, tc := range map[string]struct {
+		key    *hybridsig.PrivateKey
+		age    time.Duration
+		change func(*vault.Checkpoint)
+		ok     bool
+	}{
+		"signed":                {key: key, ok: true},
+		"altered signature":     {key: key, change: func(c *vault.Checkpoint) { c.Signature[len(c.Signature)/2] ^= 1 }},
+		"no signature":          {key: key, change: func(c *vault.Checkpoint) { c.Signature = nil }},
+		"another witness":       {key: stranger},
+		"stamped after signing": {key: key, change: func(c *vault.Checkpoint) { c.RestoredMS = c.IssuedMS }},
+		"made newer":            {key: key, age: vault.MaxCheckpointAge, change: func(c *vault.Checkpoint) { c.IssuedMS = time.Now().UnixMilli() }},
+		"too old":               {key: key, age: vault.MaxCheckpointAge},
+		"signed for another log": {key: key, change: func(c *vault.Checkpoint) {
+			c.Signature = must(vault.SignCheckpoint(key, vault.FeedGenesis(members.Hash, 7), time.UnixMilli(c.IssuedMS), 0)).Signature
+		}},
+	} {
+		sign := func(head vault.Head) vault.Checkpoint {
+			c := must(vault.SignCheckpoint(tc.key, head, time.Now().Add(-tc.age), 0))
+			if tc.change != nil {
+				tc.change(&c)
+			}
+			return c
+		}
+		if err := v.ed.RefreshCheckpoint(sign(members)); (err == nil) != tc.ok {
+			t.Errorf("%s: members: %v", name, err)
+		}
+		tree := must(v.verify(v.entries))
+		if _, err := v.ed.CheckFeed(tree, FeedCheck{FirstOpen: true, Checkpoints: []vault.Checkpoint{sign(feed)}, NextUnknown: true}); (err == nil) != tc.ok || tree.Confirmed() != tc.ok {
+			t.Errorf("%s: feed: %v, confirmed %v", name, err, tree.Confirmed())
+		}
 	}
 }

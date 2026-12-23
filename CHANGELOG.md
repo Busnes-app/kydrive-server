@@ -4,6 +4,15 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Saving to an encrypted workspace takes about half as long.** The page asked for the same
+  things several times in each check, one after another. It now asks once and asks for things
+  that don't depend on each other together. A small file needs 28 rounds of requests instead of
+  56. Every check stays, and each now ends by asking once more whether anything moved meanwhile.
+  In a batch, each file is listed as soon as it is saved.
+- **An encrypted workspace that is refused leaves the screen at once.** When a refresh or a save
+  finds that a workspace has to stay closed, the page now takes its files off the screen and says
+  why, as when it is opened. If the check only got no answer, the list from the last complete
+  check stays with a message, and folders open again after a refresh that works.
 - **A suspended organization pauses its people instead of signing them out.** While an
   organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
   request of its people is refused with `403` and the code `org_not_active` (it was `401`, and
