@@ -76,6 +76,19 @@ Interface and behaviour changes, newest first.
   instead of `500` when an update can't be applied now, and within four seconds, so that KyIdentity
   sends it again by itself. On a multi-tenant server that includes a new account whose organization
   KyDrive doesn't know yet: it reads the organizations at once, and usually needs no second update.
+- **An update that arrives after a newer one creates no account.** When KyIdentity says that
+  somebody's access ended and KyDrive has no account for them, or deletes it, it now remembers that
+  for 90 days: a hash of the ID, the revision and the dates (drive schema 61). An older update, or a
+  sign-in from before, then has no effect. A newer one works as before. The server logs an update that
+  it ignores because its revision is lower (`docs/PERMISSIONS.md`).
+- **A deleted person's username can be used again on a multi-tenant server.** Somebody who is deleted in
+  KyIdentity and invited again comes back with a new ID and usually the same username. KyDrive refused
+  that account while it kept the old one. The old account now gives up the name when it is deleted, and
+  is still shown by it. The new account starts empty. A disabled person keeps the name.
+- **After "Delete everything" on a multi-tenant server, the person's name and address go at once,** not
+  with the rest of their data. Files they shared are handed on in a folder that is now called "Handover
+  from a removed account" and no longer says whose files they were. Any number of people can be removed
+  on one day, and when two of the shared items have the same name, the second one gets a number.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history

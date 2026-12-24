@@ -150,6 +150,16 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		}
 	}
 	existing, err := store.DirectorySubject(ctx, k.store.Users(), user.ID)
+	ends := event.Type == "user.deleted" || (event.Type == "user.created" || event.Type == "user.updated") && !user.Active
+	if errors.Is(err, store.ErrNotFound) && ends {
+		// Nobody to disable yet. What was sent before this can still come, and must create nobody.
+		if err = k.store.Users().RemoveBeforeCreate(ctx, user.ID, revision, event.At); !errors.Is(err, store.ErrAlreadyExists) {
+			return ignoreStale(err, user.ID, revision)
+		}
+		if existing, err = store.DirectorySubject(ctx, k.store.Users(), user.ID); err != nil {
+			return err
+		}
+	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -166,9 +176,6 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	}
 	switch event.Type {
 	case "user.created", "user.updated":
-		if existing == nil && !user.Active {
-			return nil // nothing local to disable
-		}
 		if multi && existing == nil {
 			switch known, err := d.OrgStanding(ctx, org); {
 			case known && errors.Is(err, drive.ErrDenied):
@@ -186,16 +193,13 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		}
 		_, err = k.store.Users().ApplyDirectoryUser(ctx, du)
 	case "user.deleted":
-		if existing == nil {
-			return nil
-		}
 		if multi {
-			// A multi-tenant KyIdentity means "disable": its files stay, and only an erasure
-			// (user.erased) removes the person.
-			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Revision: revision, OrgID: org})
+			// The account is disabled: its files stay, and only an erasure (user.erased) removes
+			// the person. The username is free, as in KyIdentity.
+			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Deleted: true, Revision: revision, OrgID: org})
 			break
 		}
-		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision)
+		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision, event.At)
 	case "user.erased":
 		// Delete everything, multi-tenant only. The record outlives the account, so the person
 		// can never sign in or be provisioned again.
@@ -216,11 +220,24 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	default:
 		return nil // acknowledge events this version does not consume
 	}
-	if errors.Is(err, store.ErrStale) || errors.Is(err, store.ErrErased) {
+	err = ignoreStale(err, user.ID, revision)
+	if errors.Is(err, store.ErrErased) {
 		return nil
 	}
 	if errors.Is(err, store.ErrInvalidUsername) {
 		return fmt.Errorf("%w: %v", ErrWebhookMalformed, err)
+	}
+	return err
+}
+
+// ignoreStale drops a store.ErrStale: the event is acknowledged without effect. A lower revision than
+// the applied one is logged: with KyIdentity's clock set back every event has one.
+func ignoreStale(err error, subject string, revision int64) error {
+	if errors.Is(err, store.ErrOlder) {
+		log.Printf("sso: directory webhook: ignored revision %d of %q, a higher one is applied", revision, subject)
+	}
+	if errors.Is(err, store.ErrStale) {
+		return nil
 	}
 	return err
 }

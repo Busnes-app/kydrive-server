@@ -969,8 +969,9 @@ deleted. Nothing any other member owns is deleted.
   the account ID as a tiebreak), so the choice is deterministic and needs nothing from
   KyIdentity; the account holder rule and its new ask of T are withdrawn. An item that no
   other active member can reach is treated as unshared.
-- **How it moves.** Each successor gets one "Handover from <owner> <date>" folder in their My
-  files, holding the items chosen for them, each with its whole subtree.
+- **How it moves.** Each successor gets one "Handover from a removed account <date>" folder in
+  their My files (until 2026-12-24 with the member's name, which an erasure must not keep), holding the items chosen for them, each with its whole subtree.
+  A folder or an item whose name is taken there gets a number, so a name never stops an erasure.
   - This is a new store path, not today's `Handover`, which ends the leaver's shares and
     revokes their links (`handover.go:147-154`) and would remove the very access this keeps.
   - The new path moves person and group shares and organisation links with the items and

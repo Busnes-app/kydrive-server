@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestRebind(t *testing.T) {
@@ -63,5 +64,30 @@ func TestRetryCancellationStopsContention(t *testing.T) {
 	})
 	if err == nil || runs != 3 {
 		t.Fatalf("cancelled contention kept retrying: runs=%d err=%v", runs, err)
+	}
+}
+
+// Work that waits outlasts a refusal of any number of runs, with few of them, until its time is up.
+func TestRetryUntilOutlastsALongRefusal(t *testing.T) {
+	t.Parallel()
+	refused := errors.New("(SQLSTATE 40001)")
+	runs, start := 0, time.Now()
+	if err := RetryUntil(t.Context(), start.Add(time.Minute), func() error {
+		if runs++; time.Since(start) < 3*time.Second {
+			return refused
+		}
+		return nil
+	}); err != nil || runs <= minAttempts || runs > 80 {
+		t.Errorf("a refusal of three seconds: %v after %d runs", err, runs)
+	}
+	// Its time is up: still a few runs, for the next of a list to get through.
+	runs = 0
+	if err := RetryUntil(t.Context(), time.Now(), func() error { runs++; return refused }); err != refused || runs != minAttempts {
+		t.Errorf("after its time: %v after %d runs", err, runs)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	runs = 0
+	if err := RetryUntil(ctx, time.Now().Add(time.Minute), func() error { runs++; cancel(); return refused }); err != refused || runs != 1 {
+		t.Errorf("cancelled: %v after %d runs", err, runs)
 	}
 }

@@ -251,7 +251,7 @@ func TestDisabledAccountWipePolicy(t *testing.T) {
 		laptop, gone := e.link("desktop"), e.link("desktop")
 		e.directory(false)
 		e.told("disabled", laptop, c.wipe)
-		if err := e.st.Users().DeleteDirectoryUser(context.Background(), "ann", 0); err != nil {
+		if err := e.st.Users().DeleteDirectoryUser(context.Background(), "ann", 0, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 		e.told("deleted", gone, c.wipe)
@@ -280,7 +280,7 @@ func TestDeletedAccountWipes(t *testing.T) {
 	if err := e.d.RevokeDevice(ctx, "ann", id, true, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0); err != nil {
+	if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	e.told("deleted", laptop, true)
@@ -839,7 +839,7 @@ func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 			}
 			e.directory(false)
 			if deleted {
-				if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0); err != nil {
+				if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0, time.Time{}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -868,7 +868,7 @@ func TestAnOldWipeFollowsTheNextEndOfAccess(t *testing.T) {
 	ctx := context.Background()
 	remove := func(e *ended) {
 		e.t.Helper()
-		if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0); err != nil {
+		if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0, time.Time{}); err != nil {
 			e.t.Fatal(err)
 		}
 	}

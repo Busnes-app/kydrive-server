@@ -124,7 +124,7 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 	keepFiles, pause := directory(store.DirectoryUser{KeepFiles: true}), directory(store.DirectoryUser{Paused: true})
 	noWipes, wipes := func(e *ended) { e.setWipePolicy(false, true) }, func(e *ended) { e.setWipePolicy(true, false) }
 	remove := func(e *ended) {
-		if err := e.st.Users().DeleteDirectoryUser(context.Background(), e.user, 0); err != nil {
+		if err := e.st.Users().DeleteDirectoryUser(context.Background(), e.user, 0, time.Time{}); err != nil {
 			e.t.Fatal(err)
 		}
 	}

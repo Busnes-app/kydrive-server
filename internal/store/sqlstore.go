@@ -385,6 +385,15 @@ func caseVariantTaken(ctx context.Context, q interface {
 	return nil
 }
 
+// freeUsername is the SET clause that takes the username off a row whose person KyIdentity deleted:
+// it can be given to somebody new, or to the same person with a new ID. No directory can give the name
+// that replaces it (directoryUsername), so nobody can hold it. The old one becomes the display name if
+// there was none.
+const freeUsername = `username = 'removed:' || id, display_name = CASE WHEN display_name = '' THEN username ELSE display_name END`
+
+// forgetPerson is freeUsername for somebody who was erased: nothing on the row names them any more.
+const forgetPerson = `username = 'removed:' || id, display_name = 'a removed account', email = ''`
+
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 	return u.insertUser(ctx, u.store.db, user)
 }
@@ -598,9 +607,7 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
-	var committing bool
 	err = qmark.Retry(ctx, func() error {
-		committing = false
 		var e error
 		applied, e = func() (*User, error) {
 			// Disabling an existing account changes only its status, so it works whatever its username;
@@ -624,6 +631,21 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				return nil, err
 			}
 			defer tx.Rollback()
+			revision := d.Revision
+			if d.ID == "" && d.Provider == "kysignon" {
+				switch told, ended, err := u.store.drive.Removal(ctx, tx, d.Subject); {
+				case err != nil:
+					return nil, err
+				case told == 0:
+				case told > d.Revision && d.Revision != 0:
+					return nil, ErrOlder
+				case told == d.Revision, d.Revision == 0 && d.SignedIn.Unix() <= ended.Unix(): // a sign-in's time has whole seconds
+					return nil, ErrStale
+				case d.Revision == 0:
+					// Access is back since: neither that end sent again nor an older one is for this account.
+					revision = told + 1
+				}
+			}
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
 				if erased, err := u.erased(ctx, tx, d.Subject); err != nil {
 					return nil, err
@@ -641,11 +663,14 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err = caseVariantTaken(ctx, tx, u.store.rebind, d.Username, id); err != nil {
 					return nil, err
 				}
-				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, d.Revision, now, now}
+				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, revision, now, now}
 				if d.OrgID != "" {
 					cols, vals, args = ", org_id", ", ?", append(args, d.OrgID)
 				}
 				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
+				if err == nil && d.Subject != "" {
+					err = u.store.drive.ForgetRemoval(ctx, tx, d.Subject)
+				}
 			} else {
 				set, args := "username = ?, email = ?, display_name = ?, status = ?", []any{d.Username, d.Email, d.DisplayName, status}
 				switch status {
@@ -669,6 +694,9 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					set, args = "status = CASE WHEN status = 'inactive' THEN status ELSE ? END", []any{status}
 				default:
 					set, args = "status = ?", []any{status}
+					if d.Deleted {
+						set += ", " + freeUsername
+					}
 				}
 				set, args = set+", updated_at = ?", append(args, now)
 				if d.Revision != 0 {
@@ -725,7 +753,6 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					return nil, err
 				}
 			}
-			committing = true
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -733,10 +760,6 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 		}()
 		return e
 	})
-	if err != nil && committing && d.ID == "" {
-		// No revision orders a lost create that lands after the account's removal.
-		err = drive.CommitOutcome(u.store.driver == "postgres", err)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -812,13 +835,18 @@ func (s *sessionStore) LogoutNoted(ctx context.Context, subject, notice string) 
 // stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
 func stopNote(subject, notice string) string { return "stop:" + subject + ":" + notice }
 
-func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
+func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64, signed time.Time) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
+		// Its row is gone afterwards, and with it the revision that a late update is compared with.
+		var subject string
+		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COALESCE(sso_subject, '') FROM users WHERE id = ?`), id).Scan(&subject); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ForbiddenWipes); err != nil {
 			return err
 		}
@@ -835,6 +863,34 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 		}
 		if err := u.store.drive.EndDeletedUser(ctx, tx, id); err != nil {
 			return err
+		}
+		if subject != "" && revision != 0 {
+			if _, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision, signed); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+}
+
+func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revision int64, signed time.Time) error {
+	return qmark.Retry(ctx, func() error {
+		tx, err := u.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var exists bool
+		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE sso_subject = ? AND sso_provider IN ('scim', 'kysignon'))`), subject).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrAlreadyExists
+		}
+		if kept, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision, signed); err != nil {
+			return err
+		} else if !kept {
+			return ErrOlder
 		}
 		return tx.Commit()
 	})
@@ -876,7 +932,10 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+forgetPerson+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_personal_workspaces SET owner_name = '' WHERE owner = ?`), id); err != nil {
 				return err
 			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
@@ -967,14 +1026,17 @@ func (u *userStore) directoryRowMissing(ctx context.Context, tx *sql.Tx, res sql
 	if err != nil || n == 1 {
 		return err
 	}
-	var exists int
-	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(1) FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`), id).Scan(&exists); err != nil {
+	var applied int64
+	err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT directory_rev FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`), id).Scan(&applied)
+	switch {
+	case errors.Is(err, sql.ErrNoRows), err == nil && revision == 0:
+		return ErrNotFound
+	case err != nil:
 		return err
+	case applied > revision:
+		return ErrOlder
 	}
-	if exists == 1 && revision != 0 {
-		return ErrStale
-	}
-	return ErrNotFound
+	return ErrStale
 }
 
 func (u *userStore) OpenInNewTab(ctx context.Context, userID string) (bool, error) {
