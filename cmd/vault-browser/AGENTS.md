@@ -41,8 +41,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - `kyDriveVaultFeed(vault, device, bytes or null)` (`stored_js.go`): null seals the feed the last
   check left (`browser.kept`) for the page to store, bytes open one an earlier page stored as
   `browser.kept`, unconfirmed, for the next `rollbackOpen` to continue (`vaultclient.SealFeed`,
-  `OpenFeed`). Refused while a check runs or without an open vault. The page decides when, and
-  where it is stored. `TestWebConformance` reloads the page between all steps this way.
+  `OpenFeed`). Refused while a check runs, without an open vault and for another vault; empty
+  bytes when the feed is too large to store. The page decides when, and where it is stored.
+  `treeReset` with `Whole` drops `browser.kept` too, so the next check reads the whole feed. `TestWebConformance` reloads the page between all steps this way.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
   json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every

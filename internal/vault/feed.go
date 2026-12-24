@@ -96,12 +96,12 @@ func (r FeedRestart) Sign(key *hybridsig.PrivateKey) (FeedRestart, error) {
 // and the epoch is a later one. Whether something was lost depends on From's epoch (Restarts).
 func (r FeedRestart) Valid() bool {
 	return r.Document.valid() && r.File == r.Vault && validLoss(r.From, r.Lost, r.Epoch) &&
-		(r.Notice == "" || validDigest(r.Notice))
+		(r.Notice == "" || ValidDigest(r.Notice))
 }
 
 // validLoss: Lost is From or past it in one log, and the epoch is a later one than epoch 0.
 func validLoss(from, lost Head, epoch int64) bool {
-	return validDigest(from.Log) && from.Log == lost.Log && validDigest(from.Hash) && validDigest(lost.Hash) &&
+	return ValidDigest(from.Log) && from.Log == lost.Log && ValidDigest(from.Hash) && ValidDigest(lost.Hash) &&
 		from.Sequence >= 1 && lost.Sequence >= from.Sequence && (lost.Sequence > from.Sequence || lost.Hash == from.Hash) && epoch >= 1
 }
 

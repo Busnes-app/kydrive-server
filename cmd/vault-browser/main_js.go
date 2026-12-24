@@ -268,9 +268,16 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		return b.restore(in.Recovery, in.Upload, in.Passphrase)
 	case "treeReset":
-		var in struct{ Vault string }
+		// Whole drops the feed the last check left too, after a refusal: the next one reads all of it.
+		var in struct {
+			Vault string
+			Whole bool
+		}
 		if err := json.Unmarshal(input, &in); err != nil || !vaultclient.ValidID(in.Vault) {
 			return nil, errors.New("Choose a vault")
+		}
+		if in.Whole {
+			b.kept = nil
 		}
 		b.tree, b.treeVault = vaultclient.NewTree(in.Vault), in.Vault
 		b.generation++

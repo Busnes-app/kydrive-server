@@ -98,7 +98,7 @@ func (k keeper) Open(t Transport, ack bool) (Result, error) {
 	}
 	r, err := k.Reference.Open(t, ack)
 	if k.stored != nil && r.Shown != nil {
-		if *k.stored, err = r.Session.SealFeed(k.Kept, k.cfg.Device); err != nil {
+		if *k.stored, err = r.Session.SealFeed(k.cfg.Invite.Vault, k.cfg.Device, k.Kept); err != nil {
 			return r, err
 		}
 	}
@@ -125,7 +125,7 @@ func TestKeptFeedConformance(t *testing.T) {
 			for _, name := range freshFailures(t, func(cfg Config) Device {
 				k := keeper{Reference: NewReference(cfg, NewMemoryStorage()), continued: &continued, read: c.read}
 				if c.name == "stored" {
-					k.stored = new([]byte)
+					k.stored, k.Store = new([]byte), true
 				}
 				return k
 			}) {

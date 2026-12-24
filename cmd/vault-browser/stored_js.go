@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"syscall/js"
 
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
@@ -9,6 +10,7 @@ import (
 // storedFeed is the verified feed for this browser to store (vaultclient.SealFeed). With sealed
 // nil it seals the feed the last check left; else it opens one an earlier page sealed, for the
 // next check to continue. The vault must be open. device is this browser's ID, as in the checks.
+// It is empty when the feed is too large to store, as it then stays.
 func (b *browser) storedFeed(vaultID, device string, sealed []byte) ([]byte, error) {
 	if b.busy || b.vault == nil {
 		return nil, vaultclient.ErrStoredFeed
@@ -17,7 +19,11 @@ func (b *browser) storedFeed(vaultID, device string, sealed []byte) ([]byte, err
 		if b.kept == nil {
 			return nil, vaultclient.ErrStoredFeed
 		}
-		return b.vault.SealFeed(b.kept, device)
+		out, err := b.vault.SealFeed(vaultID, device, b.kept)
+		if errors.Is(err, vaultclient.ErrStoredFeedSize) {
+			return nil, nil
+		}
+		return out, err
 	}
 	kept, err := b.vault.OpenFeed(vaultID, device, sealed)
 	if err != nil {
@@ -28,7 +34,7 @@ func (b *browser) storedFeed(vaultID, device string, sealed []byte) ([]byte, err
 }
 
 // registerStored installs kyDriveVaultFeed(vault, device, Uint8Array or null), which returns
-// {bytes} or {error}: null for the sealed feed, or a sealed feed to open.
+// {bytes} or {error}: null for the sealed feed (empty when it is too large), or a sealed feed to open.
 func registerStored(b *browser) {
 	uint8Array := js.Global().Get("Uint8Array")
 	js.Global().Set("kyDriveVaultFeed", js.FuncOf(func(_ js.Value, args []js.Value) (answer any) {

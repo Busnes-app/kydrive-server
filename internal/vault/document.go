@@ -32,7 +32,7 @@ type Document struct {
 
 func (d Document) valid() bool {
 	return ID(d.Org) && ID(d.Vault) && ID(d.File) && d.Generation > 0 &&
-		validDigest(d.Head.Log) && validDigest(d.Head.Hash) && d.Head.Sequence > 0 &&
+		ValidDigest(d.Head.Log) && ValidDigest(d.Head.Hash) && d.Head.Sequence > 0 &&
 		ValidUserID(d.Signer)
 }
 
@@ -59,8 +59,8 @@ func (r Revision) Unsigned() []byte {
 }
 
 func (r Revision) Verify(key *hybridsig.PublicKey) error {
-	if !r.Document.valid() || r.Number < 1 || !validDigest(r.Digest) || r.Size < 1 ||
-		r.Size > MaxRevisionBytes || (r.Binding != "" && !validDigest(r.Binding)) || r.TimeMS < 0 || r.Auto && r.TimeMS == 0 ||
+	if !r.Document.valid() || r.Number < 1 || !ValidDigest(r.Digest) || r.Size < 1 ||
+		r.Size > MaxRevisionBytes || (r.Binding != "" && !ValidDigest(r.Binding)) || r.TimeMS < 0 || r.Auto && r.TimeMS == 0 ||
 		key == nil || key.Verify(revisionDomain, r.Unsigned(), r.Signature) != nil {
 		return ErrInvalid
 	}
@@ -206,7 +206,7 @@ func (d Deletion) Sign(key *hybridsig.PrivateKey) (Deletion, error) {
 }
 
 func (d Deletion) Verify(key *hybridsig.PublicKey) error {
-	if !d.Document.valid() || !validDigest(d.Nonce) || d.Revision < 0 || !d.validTree() ||
+	if !d.Document.valid() || !ValidDigest(d.Nonce) || d.Revision < 0 || !d.validTree() ||
 		(d.Revision != 0 && (d.Action != Purge || d.Kind == FolderItem)) ||
 		key == nil || key.Verify(deletionDomain, d.unsigned(), d.Signature) != nil {
 		return ErrInvalid
@@ -221,12 +221,12 @@ func (d Deletion) validTree() bool {
 		return deletes && d.Parent == "" && d.Name == nil && d.Tag == "" && d.Sequence == 0 && d.Previous == ""
 	}
 	if (d.Kind != FileItem && d.Kind != FolderItem) || d.Sequence < 1 || (d.Sequence == 1) != (d.Previous == "") ||
-		(d.Previous != "" && !validDigest(d.Previous)) {
+		(d.Previous != "" && !ValidDigest(d.Previous)) {
 		return false
 	}
 	switch {
 	case places:
-		return (d.Parent == "" || ID(d.Parent)) && d.Parent != d.File && len(d.Name) > 0 && len(d.Name) <= MaxNameBytes && validDigest(d.Tag)
+		return (d.Parent == "" || ID(d.Parent)) && d.Parent != d.File && len(d.Name) > 0 && len(d.Name) <= MaxNameBytes && ValidDigest(d.Tag)
 	case deletes:
 		return d.Parent == "" && d.Name == nil && d.Tag == ""
 	}

@@ -54,7 +54,8 @@ type Tree struct {
 	confirmed   bool                       // CheckFeed accepted the feed as it stands
 	last        string                     // the record digest of the entry at cursor
 	members     vault.Head                 // the membership head the first entry was verified at
-	log         []storedEntry              // every verified entry, for SealFeed
+	keep        bool                       // Storable: log holds every verified entry, for SealFeed
+	log         []storedEntry
 }
 
 type feedPos struct {
@@ -65,6 +66,13 @@ type feedPos struct {
 func NewTree(vaultID string) *Tree {
 	return &Tree{vault: vaultID, items: map[string]*vault.TreeItem{}, latest: map[string]int64{}, versions: map[string][]vault.Revision{}, purged: map[string]map[int64]bool{},
 		kids: map[string]map[string]bool{}, folders: map[string]map[string]bool{}, names: map[[2]string]string{}, links: map[feedPos]string{}, closed: map[string][2]vault.Head{}, skipped: map[string]bool{}, restarts: map[string]int64{}, records: map[string]bool{}}
+}
+
+// Storable makes t, before it has an entry, keep what SealFeed stores. That takes memory for every
+// entry, so only a device that stores its feed asks for it.
+func (t *Tree) Storable() *Tree {
+	t.keep = t.cursor == 0
+	return t
 }
 
 // place adds or removes an item in the indexes: its parent's children, and its live name.
@@ -317,8 +325,12 @@ func (b *Session) addFeed(t *Tree, entries []storedEntry, stored bool) error {
 		}
 		if !stored {
 			e.Record = e.FeedEntry.Record()
+		} else if !e.recorded() {
+			return errors.New("A stored entry's record is not its own")
 		}
-		t.log = append(t.log, e.unsigned())
+		if t.keep {
+			t.log = append(t.log, e.unsigned())
+		}
 		link, epoch := vault.FeedLinkOf(membership, t.epoch, t.feed, e.FeedEntry, e.Record)
 		if epoch != t.epoch {
 			t.closed[t.feed.Log] = [2]vault.Head{e.Restart.From, e.Restart.Lost}

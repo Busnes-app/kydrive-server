@@ -10,7 +10,10 @@ Interface and behaviour changes, newest first.
   signed answer of that moment, and a workspace that is refused is read again from the start. On a
   50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
   opening in a browser, the first one after the members change, and the first one after some updates
-  read everything. The histories of all workspaces take 64 MB at most. Signing out deletes them.
+  read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
+  and a changed password delete them, and so does a browser that was removed or signed out from
+  elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
+  off is finished when KyDrive is next opened.
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their

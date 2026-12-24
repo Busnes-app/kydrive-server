@@ -4,13 +4,18 @@ import { FeedRolledBack, VaultRefused, VaultSession, fingerprint, lockVaultSessi
 import type { Wrap } from './keyring';
 
 // The history a browser stores of a workspace (stored.ts, which browser/vault-stored.spec.mjs
-// tests in a real one) and what the page makes of it. Here a map stands in for the storage.
-const { kept, on } = vi.hoisted(() => ({ kept: new Map<string, Uint8Array>(), on: { storing: () => {} } }));
-vi.mock('./stored', () => ({
-  stored: async (u: string, v: string) => kept.get(`${u}:${v}`) ?? null,
-  store: async (u: string, v: string, bytes: Uint8Array, still: () => boolean) => { await null; on.storing(); if (still()) kept.set(`${u}:${v}`, bytes); },
+// tests in a real one) and what the page makes of it. Here a map stands in for the storage, which
+// like the real one deletes only after a while: what forgetAll made unusable at once is usable()'s.
+const { kept, on, usable } = vi.hoisted(() => {
+  const kept = new Map<string, { bytes: Uint8Array; mark: string }>();
+  return { kept, on: { storing: () => {} }, usable: (k: string) => { const r = kept.get(k); return r && r.mark === localStorage.getItem('kydrive-vault-keeping') ? r.bytes : undefined; } };
+});
+vi.mock('./stored', async original => ({
+  mark: (await original<typeof import('./stored')>()).mark,
+  stored: async (u: string, v: string, mark: string) => { const r = usable(`${u}:${v}`); return r && kept.get(`${u}:${v}`)!.mark === mark ? r : null; },
+  store: async (u: string, v: string, bytes: Uint8Array, mark: string) => { await null; on.storing(); if (mark && localStorage.getItem('kydrive-vault-keeping') === mark) kept.set(`${u}:${v}`, { bytes, mark }); },
   forget: async (u: string, v: string) => { kept.delete(`${u}:${v}`); },
-  forgetAll: async () => { kept.clear(); },
+  forgetAll: async () => { localStorage.removeItem('kydrive-vault-keeping'); await new Promise(r => setTimeout(r, 100)); kept.clear(); },
 }));
 
 const PASSPHRASE = 'correct horse battery staple';
@@ -95,10 +100,10 @@ it('lists nothing from the stored history before the check has passed', async ()
 });
 
 it('never shows an older list when the history and this browser\'s own marks are put back together', async () => {
-  const { vault, add, key } = await ready(['a']);
+  const { vault, add, key } = await ready(['a', 'b']);
   const before = { history: kept.get(key)!, marks: { ...localStorage } as Record<string, string>, feed: [...fake.feed.get(vault)!] };
-  await add('b');
   await add('c');
+  await add('d');
   const putBack = async () => {
     localStorage.clear();
     for (const [k, v] of Object.entries(before.marks)) localStorage.setItem(k, v);
@@ -108,7 +113,7 @@ it('never shows an older list when the history and this browser\'s own marks are
   // An honest server: it reads more.
   const s = await putBack();
   await s.loadTree();
-  expect([reads(), names(s)]).toEqual([['0'], ['a', 'b', 'c']]);
+  expect([reads(), names(s)]).toEqual([['1'], ['a', 'b', 'c', 'd']]);
   // One that serves the old feed too: the witness knows better, also when all of it is read.
   const all = fake.feed.get(vault)!;
   fake.feed.set(vault, before.feed);
@@ -118,7 +123,7 @@ it('never shows an older list when the history and this browser\'s own marks are
   expect(kept.has(key)).toBe(false);
   fake.feed.set(vault, all);
   await t.loadTree();
-  expect(names(t)).toEqual(['a', 'b', 'c']);
+  expect(names(t)).toEqual(['a', 'b', 'c', 'd']);
 });
 
 it('reads everything once the feed no longer continues the stored history', async () => {
@@ -138,7 +143,7 @@ it.each([
   ['another browser\'s', (b: Uint8Array) => { localStorage.setItem('kydrive-vault-device:u1', crypto.randomUUID()); return b; }],
 ])('drops a stored history that is %s and reads everything', async (_, change) => {
   const { vault, key } = await ready();
-  kept.set(key, change(kept.get(key)!));
+  kept.set(key, { ...kept.get(key)!, bytes: change(kept.get(key)!.bytes) });
   const s = await reloaded(vault);
   await s.loadTree();
   expect(reads()).toEqual(['0']);
@@ -154,6 +159,100 @@ it('drops the stored history after a refusal', async () => {
   fake.outcomes.push({ code: 'forked' }, { code: 'forked' });
   await expect(s.loadTree()).rejects.toBeInstanceOf(VaultRefused);
   expect(kept.has(key)).toBe(false);
+});
+
+// The device showed the feed, and the look at the witnesses after it refused: the feed the device
+// verified is as little believed as any other refused one.
+it('neither stores nor continues what the last look at the witness refused', async () => {
+  const { s, vault, key } = await ready();
+  for (let i = 0; i < 64; i++) theirs(vault, `t${i}`);
+  await s.loadTree(); // stores again in a moment
+  const real = fake.fetch, runs = fake.runs.length;
+  fake.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const r = await real(input, init);
+    if (fake.runs.length === runs || !String(input).endsWith(`/api/vault-witness/log-${vault}`)) return r;
+    const cp = await r.json() as object;
+    return Response.json({ ...cp, signature: looked++ ? 'bm90' : (cp as { signature: string }).signature });
+  }) as typeof fake.fetch;
+  let looked = 0;
+  await expect(s.loadTree()).rejects.toBeInstanceOf(VaultRefused);
+  expect(looked).toBe(2);
+  fake.fetch = real;
+  await settle();
+  expect(kept.has(key)).toBe(false);
+  asked = [];
+  await s.loadTree();
+  expect(reads()).toEqual(['0']);
+  await settle();
+  expect(kept.has(key)).toBe(true);
+});
+
+it('waits with storing until a check has passed to its end', async () => {
+  const { s, vault, key } = await ready();
+  const first = kept.get(key);
+  for (let i = 0; i < 64; i++) theirs(vault, `t${i}`);
+  await s.loadTree(); // stores again in a moment
+  const real = fake.fetch, runs = fake.runs.length;
+  let looked = 0;
+  fake.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (fake.runs.length > runs && String(input).endsWith(`/api/vault-witness/log-${vault}`) && looked++) throw new TypeError('network');
+    return real(input, init);
+  }) as typeof fake.fetch;
+  await expect(s.loadTree()).rejects.toThrow('network');
+  fake.fetch = real;
+  await settle();
+  expect(kept.get(key)).toBe(first);
+  await s.loadTree();
+  await settle();
+  expect(kept.get(key)).not.toBe(first);
+});
+
+it('stores a workspace again whose history made room for others', async () => {
+  const { s, vault, key } = await ready();
+  kept.clear();
+  await s.open(vault);
+  await s.loadTree();
+  await settle();
+  expect(kept.has(key)).toBe(true);
+});
+
+it('stores the workspace that is open when another was left just before', async () => {
+  const { s, vault } = await ready();
+  const other = await s.createWorkspaceVault('w2');
+  kept.clear();
+  await s.open(vault);
+  await s.loadTree();
+  await s.open(other);
+  await s.loadTree();
+  await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'x' }, other);
+  await settle();
+  expect([...kept.keys()]).toEqual([`u1:${other}`]);
+  // The first was read whole before it was left: that says nothing of what is stored of the second.
+  const before = fake.sealing;
+  await s.loadTree();
+  await settle();
+  expect(fake.sealing).toBe(before);
+});
+
+it('asks once only for a history that is too large to store', async () => {
+  const { s, vault } = await ready();
+  kept.clear();
+  resetVaultSession();
+  fake.tooLarge = true;
+  const before = fake.sealing, t = await reloaded(vault);
+  expect(t).not.toBe(s);
+  for (let i = 0; i < 3; i++) { await t.loadTree(); await settle(); }
+  expect([fake.sealing - before, kept.size]).toEqual([1, 0]);
+});
+
+it('stores nothing of a restored workspace that waits for a manager', async () => {
+  const { vault, key } = await ready();
+  kept.clear();
+  const t = await reloaded(vault), before = fake.sealing;
+  t.role = () => 'editor';
+  fake.feedFenced.add(vault);
+  for (let i = 0; i < 2; i++) { await t.loadTree(); await settle(); }
+  expect([fake.sealing - before, kept.has(key)]).toEqual([0, false]);
 });
 
 it('stores again only once it lacks 64 entries', async () => {
@@ -172,40 +271,66 @@ it('stores again only once it lacks 64 entries', async () => {
   expect(reads()).toEqual(['66']);
 });
 
-it('leaves nothing stored after signing out or a wipe, not even what was being stored', async () => {
-  const { s, vault } = await ready();
+// gone: nothing of it can be used from now on, and a moment later nothing is there.
+async function gone(key: string) {
+  expect(usable(key)).toBeUndefined();
+  await settle();
+  expect(kept.size).toBe(0);
+}
+
+it('leaves nothing stored after signing out, not even what was being stored', async () => {
+  const { s, vault, key } = await ready();
   for (let i = 0; i < 64; i++) theirs(vault, `t${i}`);
   await s.loadTree(); // stores again in a moment
-  expect(kept.size).toBe(1);
-  await lockVaultSession();
-  expect(kept.size).toBe(0);
-  await settle();
-  expect(kept.size).toBe(0);
+  expect(usable(key)).toBeDefined();
+  void lockVaultSession();
+  await vi.advanceTimersByTimeAsync(0);
+  await gone(key);
+});
 
-  const t = await reloaded(vault);
-  await t.loadTree();
-  await settle();
-  expect(kept.size).toBe(1);
-  t.useKeyring({} as Wrap); // only a hosted browser is wiped
-  const real = fake.fetch;
-  fake.fetch = (async () => Response.json({ error: 'device_revoked', wipe: true }, { status: 401 })) as unknown as typeof fake.fetch;
-  await expect(t.loadTree()).rejects.toThrow('removed from your account');
-  fake.fetch = real;
-  expect(kept.size).toBe(0);
+it('stores nothing of a session that was signed out in another tab', async () => {
+  const { s, vault, key } = await ready();
+  for (let i = 0; i < 64; i++) theirs(vault, `t${i}`);
+  await s.loadTree(); // stores again in a moment
+  const { forgetAll } = await import('./stored');
+  void forgetAll(); // the other tab
+  await gone(key);
+  // Nor once somebody signed in again there: this session is still the one from before.
+  localStorage.setItem('kydrive-vault-keeping', 'the next session\'s');
+  for (let i = 0; i < 64; i++) theirs(vault, `u${i}`);
+  await s.loadTree();
   await settle();
   expect(kept.size).toBe(0);
 });
 
-it('stores nothing of a session that was locked while it was storing', async () => {
-  const { s, vault, key } = await ready();
+it.each([
+  ['a removed or signed-out browser', { error: 'device_revoked', wipe: false }, true],
+  ['a wipe', { error: 'device_revoked', wipe: true }, true],
+  ['a wipe that waits', { error: 'device_wipe_pending' }, true],
+  ['a sign-in that only ran out', { error: 'Invalid device credential' }, false],
+])('%s: drops what is stored or keeps it', async (_, answer, drops) => {
+  for (const hosted of [false, true]) {
+    const { vault, key } = await ready();
+    const s = await reloaded(vault), real = fake.fetch;
+    if (hosted) s.useKeyring({} as Wrap);
+    fake.fetch = (async () => Response.json(answer, { status: 401 })) as unknown as typeof fake.fetch;
+    await expect(s.loadTree()).rejects.toThrow();
+    fake.fetch = real;
+    if (drops) await gone(key);
+    else { await settle(); expect(usable(key)).toBeDefined(); }
+    resetVaultSession(); localStorage.clear(); kept.clear();
+    fake = Object.assign(new FakeVault(), { keyFP: fake.keyFP });
+  }
+});
+
+it('stores nothing of a session that was signed out while it was storing', async () => {
+  const { vault, key } = await ready();
   kept.clear();
-  theirs(vault, 'd');
   const t = await reloaded(vault);
-  expect(t).not.toBe(s);
   await t.loadTree();
-  const storing = on.storing = vi.fn(() => t.lock());
+  const storing = on.storing = vi.fn(() => { void lockVaultSession(); });
   await settle();
   on.storing = () => {};
   expect(storing).toHaveBeenCalledTimes(1);
-  expect(kept.has(key)).toBe(false);
+  await gone(key);
 });

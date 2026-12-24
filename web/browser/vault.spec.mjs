@@ -121,11 +121,16 @@ test('set up a key, see the recovery key once, create My files vault, upload and
     Object.defineProperty(globalThis, 'kyDriveVaultFeed', { configurable: true, set: f => { real = f; },
       get: () => real && ((vault, device, sealed) => { const r = real(vault, device, sealed); if (sealed) globalThis.historyOpened = r.error ?? true; return r; }) });
   });
+  const starts = [], reading = request => { const from = /\/feed\?after=(\d+)/.exec(request.url()); if (from) starts.push(Number(from[1])); };
+  page.on('request', reading);
   await page.reload();
   await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
   await page.getByRole('button', { name: 'Unlock' }).click();
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
   expect(await page.evaluate(() => globalThis.historyOpened)).toBe(true);
+  expect(starts.length).toBeGreaterThan(0);
+  expect(Math.min(...starts)).toBeGreaterThan(0); // only what came after it was read
+  page.off('request', reading);
 
   // The shipped vault WebAssembly gives ky-primitives' frozen kydrive safety numbers, either order.
   const vectors = JSON.parse(await readFile(new URL('../../cmd/vault-browser/testdata/safety-number.json', import.meta.url), 'utf8'));

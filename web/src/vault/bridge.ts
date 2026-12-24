@@ -8,7 +8,7 @@ export type Bridge = {
   // wait runs an action that makes requests through transport (cmd/vault-browser rollback_js.go):
   // each method takes a JSON string and resolves to one.
   wait<T = unknown>(action: string, input: unknown, transport: Transport): Promise<T>;
-  // history seals the feed the last check verified, for this browser to store, or with sealed
+  // history seals the feed the last check verified, for this browser to store (empty: it is too large), or with sealed
   // opens one for the next check to continue (cmd/vault-browser stored_js.go).
   history(vault: string, device: string, sealed: Uint8Array | null): Uint8Array;
 };

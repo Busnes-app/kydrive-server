@@ -40,11 +40,15 @@ and the WebAssembly adapter.
   Sealed with a key from the account's own identity, bound to the account, device, vault and
   `StoredRules`. It holds the members' head, the last entry's position and link, and every entry
   without its signature but with its `Record`, which covers the signature; restarts keep theirs.
+  Only a tree made `Storable` (`Reference.Store`, before its first entry) keeps what this takes, so
+  clients that store nothing pay nothing. `ErrStoredFeedSize`: over `MaxStoredFeed`, don't try again.
   `OpenFeed` applies every rule of `VerifyFeed` but the signatures (`addFeed`) and gives an
   unconfirmed tree: only `ContinueFeed` and `CheckFeed`, with the witness's current checkpoint,
   make it one to show, so an older stored feed only means more to read (`TestStoredFeedPutBack`).
   Raise `StoredRules` with every change to those rules or to how a signature is checked, a fixed
-  mistake above all; `TestStoredRulesVersion` fails when their sources change and it does not.
+  mistake above all. `TestStoredRulesVersion` fails when their sources change and it does not: those of
+  this package it names, `internal/vault` without the witness's, and what checking a signature and a
+  digest takes from modules and Go, as built for the browser. So it fails after such an update too.
 - `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
   `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
   `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the

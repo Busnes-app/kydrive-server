@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { change } from './drive/client';
 import { Alert } from '../components/Alert';
 import { names } from '../brand';
+import { lockVaultSession } from '../vault/client';
 
 // OwnPassword lets a local account change its password after proving the current one. The
 // server then ends every session and credential, so the page reloads to the sign-in screen.
@@ -17,7 +18,7 @@ export function OwnPassword({ local }: { local: boolean }) {
     if (next !== confirmation) { setError('The new passwords do not match.'); return; }
     if (current === next) { setError('Choose a different password.'); return; }
     setBusy(true);
-    try { await change('/api/auth/change-password', 'POST', { current_password: current, new_password: next }); location.reload(); } catch (e) { setError(e instanceof Error ? e.message : 'Password change failed. Please try again.'); setBusy(false); }
+    try { await change('/api/auth/change-password', 'POST', { current_password: current, new_password: next }); await lockVaultSession(); location.reload(); } catch (e) { setError(e instanceof Error ? e.message : 'Password change failed. Please try again.'); setBusy(false); }
   }
   return <section className="panel" aria-labelledby="own-password-heading">
     <h2 id="own-password-heading">Password</h2>
