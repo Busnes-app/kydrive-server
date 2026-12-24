@@ -235,8 +235,14 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 // vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	stored, verified, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
-		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
+	var stored bool
+	var verified verifiedVaultRevision
+	asked := time.Now()
+	err := RetryPool(ctx, func() (err error) {
+		stored, verified, err = s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
+			return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
+		})
+		return err
 	})
 	if err != nil {
 		return err
@@ -244,43 +250,58 @@ func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user st
 	if stored {
 		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in, clock())
 	}
-	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, &verified, body, clock, nil)
+	wait := poolRetryCap - time.Since(asked) // for a storage report, before the body and after it together
+	blob, st, err := s.sealVaultVersion(ctx, st, user, r, body)
+	if err != nil {
+		return err
+	}
+	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, &verified, blob, wait, clock, nil)
 }
 
-// publishVaultVersion streams age ciphertext into the normal sealed blob store and commits it
-// only when its streamed SHA-256 and size match the signed revision and the signed state still
-// holds. consume runs first in the commit, so an upload session's own reservation leaves the
-// quota sum it is checked against, and a session commits at most once.
-func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
+// sealVaultVersion streams age ciphertext into the normal sealed blob store. It keeps it only when its
+// streamed SHA-256 and size match the signed revision, and returns the organization's store it is in.
+func (s *Store) sealVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, body io.Reader) (Version, objects.Store, error) {
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err
+			return Version{}, nil, err
 		}
-		return vault.ErrInvalid
+		return Version{}, nil, vault.ErrInvalid
 	}
 	keys, err := s.UserKeys(ctx, user)
 	if err != nil {
-		return err
+		return Version{}, nil, err
 	}
 	blob, err := writeBlob(ctx, st, keys, buffer, r.Size)
 	if errors.Is(err, ErrTooLarge) {
-		return vault.ErrInvalid
+		return Version{}, nil, vault.ErrInvalid
 	}
 	if err != nil {
-		return err
+		return Version{}, nil, err
 	}
+	st = objects.Scope(st, keys.org)
 	if blob.Digest != r.Digest || blob.Size != r.Size {
 		// No commit was attempted, so nothing can name this blob.
-		DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, vault.ErrInvalid)
-		return vault.ErrInvalid
+		DiscardUnsaved(ctx, st, blob.Blob, vault.ErrInvalid)
+		return Version{}, nil, vault.ErrInvalid
 	}
+	return blob, st, nil
+}
+
+// publishVaultVersion commits a version sealed into st if the signed state still holds, and waits for a storage
+// report at most wait. consume runs first in the commit, so an upload session's own reservation leaves
+// the quota sum it is checked against, and a session commits at most once.
+func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, blob Version, wait time.Duration, clock func() time.Time, consume func(*sql.Tx) error) error {
 	manifest, _ := json.Marshal(r)
-	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+	// A refused attempt leaves nothing behind, and each one checks everything again: the version, the
+	// intent and its place in the feed, and the checkpoint's age.
+	err := retryPool(ctx, wait, func() error {
+		return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+			return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+		})
 	})
-	DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, err)
+	DiscardUnsaved(ctx, st, blob.Blob, err)
 	return err
 }
 

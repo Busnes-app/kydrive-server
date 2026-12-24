@@ -42,6 +42,15 @@ Interface and behaviour changes, newest first.
   expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
   before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
   serve nothing until it is active again. Disabling or deleting an account still ends all of them.
+- **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
+  the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
+  account or organization leaves. The number of questions to the database no longer grows with the files.
+- **Saving an encrypted file no longer fails for a moment while the organization's storage is being counted.**
+  The server waits for the answer, up to 11 seconds, as it already did for other files.
+- **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
+  owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
+  a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
+  the first items meanwhile, the next ones go into a new folder that only they see.
 - **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
   server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
   the same one again. The workspace then stayed closed with "A change this device cancelled was saved
