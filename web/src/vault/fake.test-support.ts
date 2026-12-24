@@ -13,6 +13,9 @@ export const seal = (name: string) => toBase64(xor(enc.encode(name)).reverse());
 const open = (sealed: string) => dec.decode(xor(fromBase64(sealed).reverse()));
 // sealedFor is the fake's sealed key under a passphrase: unlock opens only the matching pair.
 export const sealedFor = (passphrase: string) => toBase64(enc.encode('sealed-under:' + passphrase));
+// keptFor is the same key sealed again for a new link (keepKey).
+export const keptFor = (passphrase: string) => toBase64(enc.encode('kept-under:' + passphrase));
+const opens = (sealed: unknown, passphrase: unknown) => sealed === sealedFor(String(passphrase)) || sealed === keptFor(String(passphrase));
 // LIMITS are pkg/vaultclient Limits at the owner's option C caps.
 export const LIMITS = { max_vaults: 256, max_vault_evidence: 4096, max_evidence: 5632, max_cancelled: 4096, slot_buckets: [16, 64, 256], evidence_buckets: [64, 256, 1024, 4096, 5632] };
 const json = (v: unknown, status = 200, headers: Record<string, string> = {}) => new Response(v === null ? null : JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json', ...headers } });
@@ -54,7 +57,7 @@ export class FakeVault {
   private foreign = new Map<string, string>();
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
-  histories: { action: string; recovery: unknown; pin?: unknown }[] = [];
+  histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
   // conflicts answers that many tree changes and upload starts 409, as a server whose head moved.
   conflicts = 0;
   closed: number[] = [];
@@ -87,6 +90,7 @@ export class FakeVault {
   stepUp = false;
   links = new Map<string, { link: Record<string, unknown>; parts: Uint8Array[] }>();
   private nextHandle = 1;
+  private opened: Rec[] = [];
   private active?: { vault: string; members: Member[]; sequence: number };
 
   bridge: Bridge = {
@@ -113,7 +117,7 @@ export class FakeVault {
   // an explicit first open.
   private pinned(action: string, input: Record<string, unknown>): Rec[] {
     const recs = input.Records as Rec[], pin = input.Pin as { sequence: number } | null;
-    this.histories.push({ action, recovery: input.Recovery, pin });
+    this.histories.push({ action, recovery: input.Recovery, keys: input.Keys, pin });
     if (!pin && input.FirstOpen !== true) throw new Error('Pass the vault head this device saw last, or FirstOpen if it never opened the vault');
     if (pin && pin.sequence > recs.length) throw new Error('The vault log is older than one this device has seen: it was rolled back or forked');
     return recs;
@@ -267,7 +271,15 @@ export class FakeVault {
       case 'link': this.locked = false; return (input as { user_id: string }).user_id;
       case 'createKey': return sealedFor(input as unknown as string);
       // As the adapter: a sealed key opens only under the passphrase it was sealed with.
-      case 'unlock': if (input.Sealed !== sealedFor(String(input.Passphrase))) throw new Error('Could not unlock the browser vault key'); this.locked = false; return this.foreign.get(String(input.Sealed)) ?? this.user;
+      case 'unlock': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.locked = false; return this.foreign.get(String(input.Sealed)) ?? this.user;
+      // As the adapter: only between a new link and its key.
+      case 'keepKey': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); return keptFor(String(input.Passphrase));
+      // As the adapter: the open history's records past the server's head, which it must extend.
+      case 'replay': {
+        const head = input as unknown as { log: string; sequence: number; hash: string };
+        if (head.hash !== 'h' + head.sequence) throw new Error('The server\'s vault head is not in the verified history');
+        return [{ records: this.opened.slice(head.sequence), keys: [], checkpoint: {} }];
+      }
       case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
       case 'identity': return { user: this.user, fingerprint: this.keyFP };
       // The real number is ky-primitives' (cmd/vault-browser tests run its vectors); here, both inputs in order.
@@ -288,7 +300,7 @@ export class FakeVault {
       case 'seenLimits': return LIMITS;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
-      case 'openVault': { const recs = this.pinned(action, input); this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
+      case 'openVault': { const recs = this.pinned(action, input); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
       // As the adapter: only a checkpoint of the head that was verified and opened.
       case 'refreshCheckpoint': if ((input as unknown as { signature: string }).signature !== 'c2ln' || Date.now() - (input as unknown as { issued_ms: number }).issued_ms >= 300_000) throw new Error('The vault witness checkpoint did not verify'); if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
       case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
@@ -450,8 +462,9 @@ export class FakeVault {
     if ((m = path.match(/^\/api\/vaults\/([^/]+)\/(.+)$/))) {
       const [, vault, rest] = m;
       const recs = this.records.get(vault) ?? [];
+      if (rest === 'records' && method === 'POST' && this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
       if (rest === 'records' && method === 'POST') { const r = text() as Rec; this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
-      if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length } });
+      if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length }, restored: this.restored.has(vault) });
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
       if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
       if (rest === 'feed/receipts') {
@@ -481,8 +494,12 @@ export class FakeVault {
         this.replays.push(text());
         if (this.refuseReplay) return json({ error: 'Vault state changed' }, 409);
         if (this.replayStaged) return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: true });
+        const given = (text() as { records: Rec[] }).records;
+        if (!this.restored.has(vault) || given.length && given[0].sequence !== recs.length + 1) return json({ error: 'Vault state changed' }, 409);
+        const all = [...recs, ...given];
+        this.records.set(vault, all);
         this.restored.delete(vault);
-        return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: false });
+        return json({ log: 'log-' + vault, sequence: all.length, hash: 'h' + all.length, restored: false });
       }
       if (rest === 'feed/confirm') {
         const cp = (text() as { checkpoint: { head: { log: string; sequence: number } } }).checkpoint;

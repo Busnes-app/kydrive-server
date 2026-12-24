@@ -96,8 +96,9 @@ func vaultUserKey(ctx context.Context, q queryer, org, user string) (VaultKey, e
 }
 
 type VaultHistory struct {
-	Head    vault.Head     `json:"head"`
-	Records []vault.Record `json:"records"`
+	Head     vault.Head     `json:"head"`
+	Records  []vault.Record `json:"records"`
+	Restored bool           `json:"restored,omitempty"` // no member changes before a replay (ReplayVault)
 }
 
 func vaultHead(ctx context.Context, q queryer, org, id string) (vault.Head, vault.Record, error) {
@@ -253,6 +254,11 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		}
 		if _, ok := current.State.Member(user); !ok {
 			return vault.ErrMissing
+		}
+		if _, err := vaultRestored(ctx, tx, org, id); errors.Is(err, vault.ErrRestored) {
+			history.Restored = true
+		} else if err != nil {
+			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?`, org, id, since, head.Sequence, vault.MaxReceipts)
 		if err != nil {

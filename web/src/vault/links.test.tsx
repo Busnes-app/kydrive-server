@@ -105,7 +105,7 @@ describe('public links from the encrypted drive', () => {
   async function openDrive(content: string) {
     const s = new VaultSession('u1', config, fake.bridge);
     await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
-    await s.createKey(PASSPHRASE);
+    await s.createKey(PASSPHRASE); s.recoverySaved();
     const vault = await s.createWorkspaceVault('w1');
     await s.open(vault);
     await s.loadTree();
