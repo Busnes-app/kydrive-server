@@ -395,7 +395,7 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_workspaces WHERE id=? AND org_id=?`, ws.String, org).Scan(&n); err != nil || n == 1 {
 			return ws.String, err
 		}
-		return rehomeVault(ctx, tx, org, id, "") // F9: its My files went with its owner
+		return rehomeVault(ctx, tx, org, id, "", activePrincipal("u.id")) // F9: its My files went with its owner
 	}
 	var data []byte
 	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
@@ -408,9 +408,9 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A paused founder keeps the charge: a move is for good, a pause is not.
-		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, "u.status IN ('active','"+UserPaused+"')")
+		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, keepsFiles)
 		if errors.Is(err, ErrDenied) {
-			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
+			return rehomeVault(ctx, tx, org, id, "", activePrincipal("u.id")) // the founder has no account to charge
 		}
 	}
 	if err != nil {

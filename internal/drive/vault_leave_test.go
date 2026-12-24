@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -47,6 +48,13 @@ func plantVault(t *testing.T, db *sql.DB, org, workspace string, members ...[2]s
 // vaults only they were in.
 func TestEraseKeepsFoundedVaults(t *testing.T) {
 	t.Parallel()
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped %v", stopped), func(t *testing.T) { eraseKeepsFoundedVaults(t, stopped) })
+	}
+}
+
+func eraseKeepsFoundedVaults(t *testing.T, stopped bool) {
+	t.Parallel()
 	o, _, _, _, _ := eraseFixture(t)
 	mine := o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a1'`)
 	shared := plantVault(t, o.db, "org-a", mine, [2]string{"a1", vault.Manager}, [2]string{"a2", vault.Editor})
@@ -57,6 +65,10 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 	o.exec(t, `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body) VALUES('org-a','a1',1,'r1')`)
 	o.exec(t, `INSERT INTO drive_vault_uploads(id,org_id,vault_id,file_id,revision,owner,device,manifest,size,expires) VALUES(?,'org-a',?,?,1,'a1','dev','{}',4,4102444800)`, uuid.NewString(), shared, uuid.NewString())
 
+	if stopped {
+		o.exec(t, `UPDATE drive_orgs SET status='suspended',enabled=0 WHERE id='org-a'`)
+		o.exec(t, `UPDATE users SET status='paused' WHERE id='a2'`)
+	}
 	blobs, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
 	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
@@ -66,6 +78,8 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 	if got := o.str(t, `SELECT workspace FROM drive_vaults WHERE id=?`, shared); got != heir {
 		t.Fatalf("shared vault charged to %q, want a2's My files %q", got, heir)
 	}
+	o.exec(t, `UPDATE drive_orgs SET status='active',enabled=1 WHERE id='org-a'`)
+	o.exec(t, `UPDATE users SET status='active' WHERE id='a2'`)
 	noErr(t, "a remaining member's upload fits", drive.VaultFits(o.ctx, o.d, "org-a", shared, 1))
 	if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, solo) != 0 {
 		t.Fatal("a vault only the erased member was in survived")

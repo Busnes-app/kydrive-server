@@ -517,8 +517,15 @@ e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&l
 	return erasureStatus(left == 0, due), err
 }
 
+// erasable is true while org row $O can carry out an erasure: it is active or suspended, with KyDrive on
+// or off, as nobody would be left to ask for it again, and its status was read lately and is not held. One
+// due for deletion waits: it goes as a whole, or comes back.
+func erasable(o string) string {
+	return o + `.status IN ('active','suspended') AND NOT ` + orgHeld(o) + ` AND ` + orgsRead(OrgsPurgeAge)
+}
+
 // EraseMembers carries out every recorded Delete everything (drive_erasures) whose account is
-// still here and whose org is active and enabled (D11), one member per transaction. Each
+// still here and whose org can take it (erasable), one member per transaction. Each
 // topmost shared item of the member's My files moves, with its subtree and its person and group
 // shares, into a "Handover from" folder in the My files of its
 // successor: the other active member its share records name with the strongest role, then
@@ -533,7 +540,7 @@ func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 		return nil, err // a bulk restore holds the fence: erase after it (restorefence.go)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
-JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+` AND NOT `+waitsForHeir("u")+` ORDER BY e.revision`, s.heirsUnreadSince())
+JOIN drive_orgs o ON o.id=e.org_id WHERE `+erasable("o")+` AND NOT `+waitsForHeir("u")+` ORDER BY e.revision`, s.heirsUnreadSince())
 	if err != nil {
 		return nil, err
 	}
@@ -577,9 +584,9 @@ func (s *Store) erase(ctx context.Context, tx *sql.Tx, subject, user string) (bl
 	var org string
 	err = tx.QueryRowContext(ctx, `SELECT u.org_id FROM users u
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
-AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`) AND NOT `+waitsForHeir("u"), user, subject, s.heirsUnreadSince()).Scan(&org)
+AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND `+erasable("o")+`) AND NOT `+waitsForHeir("u"), user, subject, s.heirsUnreadSince()).Scan(&org)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil // erased, the org stopped or the database was restored meanwhile
+		return nil, nil // erased, the org due for deletion or the database restored meanwhile
 	}
 	if err != nil {
 		return nil, err
@@ -700,6 +707,10 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", fmt.Sprintf("%s handed_on=%d%s%s", user, moved, purged, counts))
 }
 
+// keepsFiles is the principal test of who can take over what an erased member shared: user u has an
+// account that is not disabled. Whether their org is served now doesn't matter (erasable).
+const keepsFiles = `u.status IN ('active','` + UserPaused + `')`
+
 // handOn moves each topmost shared item of workspace (user's My files) to its successor and
 // returns how many moved.
 func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org string) (int, error) {
@@ -730,7 +741,7 @@ func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org str
 	rows, err := tx.QueryContext(ctx, `SELECT x.resource_id,u.id FROM (
 SELECT s.resource_id,s.principal_id AS uid,s.role FROM drive_shares s WHERE s.workspace=?1 AND s.principal_kind='user'
 UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN group_members m ON m.group_id=s.principal_id WHERE s.workspace=?1 AND s.principal_kind='group') x
-JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND u.status IN ('active','`+UserPaused+`') AND NOT `+unread("u.id")+`
+JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND `+keepsFiles+` AND NOT `+unread("u.id")+`
 ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END DESC,u.created_at,u.id`, workspace, user, org)
 	if err != nil {
 		return 0, err
@@ -773,7 +784,7 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 	slices.Sort(heirs)
 	moved := 0
 	for _, heir := range heirs {
-		target, err := ensurePersonalIf(ctx, tx, heir, presentPrincipal("u.id"))
+		target, err := ensurePersonalIf(ctx, tx, heir, keepsFiles)
 		if err != nil {
 			return 0, err
 		}

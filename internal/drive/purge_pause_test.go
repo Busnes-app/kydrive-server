@@ -85,7 +85,7 @@ const everything = "file folder version workspace vault file org member"
 
 // Serving outlasts a KyIdentity outage of a day; deleting for good does not. Past an hour
 // without a poll nothing is purged or erased, while reads and uploads go on. The next poll
-// starts it again, except in an org that poll reports suspended.
+// starts it again; in an org that poll reports suspended or off, erasures alone.
 func TestNothingIsPurgedInAnOutage(t *testing.T) {
 	t.Parallel()
 	active := suitedir.Org{ID: "org-a", Status: suitedir.OrgActive, Enabled: true, Revision: 2}
@@ -99,8 +99,8 @@ func TestNothingIsPurgedInAnOutage(t *testing.T) {
 		left string
 	}{
 		{"active", active, ""},
-		{"suspended", suspended, "file folder version workspace vault file member"},
-		{"disabled", disabled, "file folder version workspace vault file member"},
+		{"suspended", suspended, "file folder version workspace vault file"},
+		{"disabled", disabled, "file folder version workspace vault file"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
