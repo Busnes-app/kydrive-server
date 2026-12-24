@@ -240,7 +240,6 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		return func(o *orgs, e *ended) {
 			at := start.AddDate(0, 0, days)
 			o.d.SetClock(func() time.Time { return at })
-			o.exec(o.t, `UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil)
 			e.prune(at)
 		}
 	}
@@ -255,6 +254,23 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		inactive(o, e)
 	}
 	purgeMember := do(func(o *orgs) error { _, err := o.d.EraseMembers(o.ctx); return err })
+	endedOnly := func(o *orgs, e *ended) { // an end of access that erases nothing, such as the policy's
+		do(func(o *orgs) error {
+			tx, err := o.db.BeginTx(o.ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := o.d.DropOldWipes(o.ctx, tx, "a1", drive.AllWipes); err != nil {
+				return err
+			}
+			if err := o.d.RevokeUserCredentials(o.ctx, tx, "a1"); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})(o, e)
+		inactive(o, e)
+	}
 	noWipes := exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.DeviceWipeDefaultSetting + `','false',CURRENT_TIMESTAMP),('` + drive.DeviceWipeLockedSetting + `','true',CURRENT_TIMESTAMP)`)
 	stopped := exec(`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
 	gone := exec(`UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
@@ -296,11 +312,15 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, 40 days later", []step{erase, purgeMember, after(40)}, all, [4]string{keep, keep, wipe, keep}},
 		{"no wipes, deleted by its owner", []step{noWipes, erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
 		{"disabled, then deleted", []step{disable, erase, purgeMember}, all, all},
+		{"ended without wipes, back after 40 days, deleted by its owner", []step{endedOnly, after(40), enable, erase}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, confirm}},
+		{"the same, purged", []step{endedOnly, after(40), enable, erase, purgeMember}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, keep}},
+		{"disabled, back after 40 days, deleted by its owner", []step{disable, after(40), enable, erase, purgeMember}, all, all},
 
 		{"organization deleted", []step{gone}, [4]string{wipe, wipe, wipe, wipe + " " + unlogged}, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
 		{"the same, 40 days later, not purged", []step{gone, after(40)}, all, [4]string{keep, keep, wipe, keep}},
 		{"the same, purged", []step{gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
 		{"no wipes, organization deleted", []step{noWipes, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
+		{"ended without wipes, back after 40 days, organization deleted", []step{endedOnly, after(40), enable, gone, purgeOrg}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, keep}},
 		{"disabled, organization deleted", []step{disable, gone, purgeOrg}, all, all},
 		{"disabled, back, organization deleted", []step{disable, enable, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
 
