@@ -43,11 +43,10 @@ func accessEnded(user string) string {
 }
 
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
-// phones wipe when they next ask, unless the access is back by then. Every device that is still told
-// something counts, a link that ended in the last 30 days too: a disabled account's logout can
-// arrive before the news that it is disabled. They are dated anew, so that they are told to wipe for
-// all of deviceEndedKeep. A wipe the person had asked for stays asked for, should the access come
-// back, and a confirmed one stays confirmed.
+// phones wipe when they next ask, unless the access is back by then. Links that ended in the last
+// 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
+// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. A wipe the person had
+// asked for stays asked for, should the access come back.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
@@ -56,9 +55,9 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 		return err
 	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=1 THEN 1 WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND `+stillTold+` AND NOT (`+wipeForbidden+`)`,
-		s.nowTime().Unix(), user, VaultBrowserPlatform, month, year)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
+WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`,
+		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
 	return err
 }
 

@@ -132,6 +132,9 @@ func ExecSQL(ctx context.Context, s *Store, q string, args ...any) error {
 // EndAccess disables user as ApplyDirectoryUser does.
 func EndAccess(ctx context.Context, s *Store, user string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.DropOldWipes(ctx, tx, user, ForbiddenWipes); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
 			return err
 		}
@@ -142,6 +145,9 @@ func EndAccess(ctx context.Context, s *Store, user string) error {
 // EraseAccess ends user's access as store.EraseDirectoryUser does, when it reads the erasure first or again.
 func EraseAccess(ctx context.Context, s *Store, user string, first bool) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.DropOldWipes(ctx, tx, user, ComputerWipes); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
 			return err
 		}
