@@ -3,6 +3,7 @@ package drive_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -465,6 +466,101 @@ func TestDeletedOrgErasesPhones(t *testing.T) {
 	for what, token := range phones {
 		(&ended{t: t, d: o.d}).told("364 days later, "+what, token, true)
 	}
+}
+
+// While the purge of a deleted org waits, its phones' rows can go in other ways. Whatever takes
+// them, the phone is still told to erase its files, for a year. The same ends in an org that goes on
+// tell no phone that.
+func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	ago := func(days int) time.Time { return start.AddDate(0, 0, -days) }
+	prune := func(o *orgs) error { return o.d.PruneDevices(o.ctx, start) }
+	signInAgain := func(o *orgs) error {
+		tx, err := o.db.BeginTx(o.ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := o.d.RevokeLinkedDevices(o.ctx, tx, "kysignon", "sub-b1", "org-b", start.Add(time.Second), true); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	for name, c := range map[string]struct {
+		set  string
+		arg  any
+		goes func(*orgs) error
+		stay bool // in a deleted org the whole step is refused, as it can't log it, and the row stays
+	}{
+		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false},
+		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false},
+		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false},
+		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, false},
+		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, false},
+		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, true},
+		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, true},
+	} {
+		for _, gone := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, org gone %v", name, gone), func(t *testing.T) {
+				o := poolOrgs(t)
+				o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-b1' WHERE id='b1'`)
+				phone, computer := o.device(t, "b1", "phone", "android", 0, 0), o.device(t, "b1", "computer", "linux", 0, 0)
+				o.exec(t, `UPDATE drive_devices SET `+c.set, c.arg)
+				e := &ended{t: t, d: o.d}
+				if gone {
+					o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+					o.polled(t, 2*time.Hour)
+					e.told("deleted", phone, true) // also past its limit
+				}
+				if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+					t.Fatal(err)
+				}
+				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); n != 2 {
+					t.Fatalf("the purge did not wait: %d devices", n)
+				}
+				stays := gone && c.stay
+				if err := c.goes(o); (err != nil) != stays {
+					t.Fatal(err)
+				}
+				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); (n != 0) != stays {
+					t.Fatalf("%d devices left", n)
+				}
+				if !gone {
+					e.unknown("the org goes on", phone)
+					e.unknown("the org goes on", computer)
+					if n := o.count(t, `SELECT COUNT(*) FROM drive_ended_devices`); n != 0 {
+						t.Fatalf("%d records", n)
+					}
+					return
+				}
+				e.told("afterwards", phone, true)
+				if stays {
+					return
+				}
+				o.d.SetClock(func() time.Time { return start.AddDate(0, 0, 364) })
+				if err := o.d.PruneDevices(o.ctx, start.AddDate(0, 0, 364)); err != nil {
+					t.Fatal(err)
+				}
+				e.told("364 days later", phone, true)
+				var told drive.ErrDeviceRevoked
+				if _, err := o.d.DeviceUser(o.ctx, computer, anyKey); errors.As(err, &told) && told.Wipe {
+					t.Fatal("a computer is told to wipe")
+				}
+			})
+		}
+	}
+	t.Run("nothing goes without the record", func(t *testing.T) {
+		o := poolOrgs(t)
+		phone := o.device(t, "b1", "phone", "android", 0, 0)
+		o.exec(t, `UPDATE drive_devices SET last_used=?`, ago(15).Unix())
+		o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+		o.exec(t, `ALTER TABLE drive_ended_devices RENAME TO unwritable`)
+		if err := prune(o); err == nil {
+			t.Fatal("pruned without the record")
+		}
+		(&ended{t: t, d: o.d}).told("not pruned", phone, true)
+	})
 }
 
 // While the records can't be written, nothing of the org is deleted, and its phones are told to

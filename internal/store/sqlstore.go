@@ -125,7 +125,7 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 			return err
 		}
 		defer tx.Rollback()
-		if err := s.resetRestored(ctx, tx, false); err != nil {
+		if err := s.resetRestored(ctx, tx); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -168,7 +168,7 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 		if last != nil && last.Restore == f.Restore {
 			return drive.FenceStands(ctx, tx, *last)
 		}
-		if err := s.resetRestored(ctx, tx, true); err != nil {
+		if err := s.resetRestored(ctx, tx); err != nil {
 			return err
 		}
 		orgs, err := s.drive.AdvanceRestoredReports(ctx, tx)
@@ -184,24 +184,30 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 	return done && err == nil, err
 }
 
-// resetRestored is what every restore resets, whichever way it came. With fence, devices that were
-// to erase their files are not forgotten (drive.FenceDevices).
-func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx, fence bool) error {
-	devices := []string{"drive_devices", "drive_ended_devices"}
-	if fence {
-		devices = nil
+// resetRestored is what every restore resets, whichever way it came. What a device must still hear
+// is not forgotten: a multi-tenant server reads later who was deleted since the backup, so it keeps
+// more (drive.FenceDevices).
+func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
+	if s.drive.Multi() {
 		if err := drive.FenceDevices(ctx, tx, time.Now()); err != nil {
 			return err
 		}
+	} else {
+		if err := s.drive.KeepFinalWipes(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices`); err != nil {
+			return err
+		}
 	}
-	for _, table := range append(devices,
+	for _, table := range []string{
 		"sessions", "mfa_challenges", "drive_app_passwords", "drive_device_codes",
 		"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
 		"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
 		"drive_vault_upload_segments", "drive_vault_uploads",
 		// Public links are bearer grants too; their blobs become orphans the sweep removes.
 		"drive_public_link_segments", "drive_public_links",
-	) {
+	} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
 			return err
 		}
