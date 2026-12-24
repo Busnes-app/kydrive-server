@@ -149,6 +149,9 @@ func (s *Store) RestoreWorkspace(ctx context.Context, user, workspace string) er
 		} else if err != nil {
 			return err
 		}
+		if err := s.confirmed(ctx); err != nil {
+			return err
+		}
 		if s.Multi() {
 			org, err := adminOrg(ctx, tx, user)
 			if err != nil {
