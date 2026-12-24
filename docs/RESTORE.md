@@ -292,9 +292,9 @@ it.
 **A "sign out and delete" that was asked for after the backup is lost.** The backup has that device as
 linked, or not at all, so it is only signed out and keeps its files, and nobody can ask for it again, as
 it is not linked any more. Whoever removed a lost or stolen device since that time must treat its copies
-as still being there. There is one way left for a phone that was linked at the time of the backup: revoking the
-person's access in KyIdentity, if its release sends that reason (`access_revoked`), still erases it, for a
-year after the restore, together with all their other phones.
+as still being there. There is one way left for one that was linked at the time of the backup: revoking the person's
+access in KyIdentity, if its release sends that reason (`access_revoked`), still removes its files, for a
+year after the restore, together with those on all their other computers and phones.
 
 **Access that is as old as the backup.** KyIdentity doesn't hold what is decided in KyDrive itself, so
 step 6 corrects none of this, and from step 5 on it applies:

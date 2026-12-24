@@ -1166,7 +1166,7 @@ func TestSingleTenantLogoutOfATurnedOffApp(t *testing.T) { // not parallel: newF
 
 // What a linked device hears after a sign-out everywhere goes by the notice's reason. Told to sign in
 // again, as after a password change, it is refused as any expired token, never as revoked. Access that
-// somebody revoked on purpose erases a phone, whether or not its link had expired. Any other notice
+// somebody revoked on purpose erases its files, whether or not the link had expired. Any other notice
 // only unlinks it. A pause leaves it linked.
 func TestLinkedDevicesByLogoutReason(t *testing.T) { // not parallel: newFakeKySignOn
 	const (
@@ -1188,40 +1188,43 @@ func TestLinkedDevicesByLogoutReason(t *testing.T) { // not parallel: newFakeKyS
 		"no reason, then a password change": {[]any{nil, "sign_in_again"}, unlinked},
 		"no reason, then access revoked":    {[]any{nil, "access_revoked"}, erased},
 	} {
-		t.Run(name, func(t *testing.T) {
-			m, f := multiSSO(t)
-			f.org = "org-a"
-			m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
-			m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-b'`)
-			jti := 0
-			notice := func(reason any) {
-				t.Helper()
-				jti++
-				// The token's own time: the next notice covers every link before it.
-				sid := fmt.Sprintf("devices.%d.%d", time.Now().Unix(), jti)
-				if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, fmt.Sprintf("j%d", jti), reason)); w.Code != http.StatusOK {
-					t.Fatalf("reason %v: %d %s", reason, w.Code, w.Body)
+		for _, platform := range []string{"android", "windows"} {
+			t.Run(name+", "+platform, func(t *testing.T) {
+				m, f := multiSSO(t)
+				f.org = "org-a"
+				m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+				m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-b'`)
+				jti := 0
+				notice := func(reason any) {
+					t.Helper()
+					jti++
+					// The token's own time: the next notice covers every link before it.
+					sid := fmt.Sprintf("devices.%d.%d", time.Now().Unix(), jti)
+					if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, fmt.Sprintf("j%d", jti), reason)); w.Code != http.StatusOK {
+						t.Fatalf("reason %v: %d %s", reason, w.Code, w.Body)
+					}
 				}
-			}
-			stepUpSession(t, m.st, m.session["a1"], "")
-			device := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
-			ask := func() *httptest.ResponseRecorder {
-				return serve(m.srv, device.request(http.MethodGet, "/api/drive/device", nil))
-			}
-			m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
-			notice("org_not_active")
-			m.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
-			if got := ask(); got.Code != http.StatusOK {
-				t.Fatalf("after a stopped org's notice: %d", got.Code)
-			}
-			for _, reason := range c.reasons {
-				notice(reason)
-			}
-			got := ask()
-			revoked := strings.Contains(got.Body.String(), "device_revoked")
-			if got.Code != http.StatusUnauthorized || revoked != (c.want != plain) || revoked && !strings.Contains(got.Body.String(), c.want) {
-				t.Errorf("%d %s, want %s", got.Code, got.Body, c.want)
-			}
-		})
+				stepUpSession(t, m.st, m.session["a1"], "")
+				device := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
+				m.exec(t, `UPDATE drive_devices SET platform='`+platform+`'`)
+				ask := func() *httptest.ResponseRecorder {
+					return serve(m.srv, device.request(http.MethodGet, "/api/drive/device", nil))
+				}
+				m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
+				notice("org_not_active")
+				m.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
+				if got := ask(); got.Code != http.StatusOK {
+					t.Fatalf("after a stopped org's notice: %d", got.Code)
+				}
+				for _, reason := range c.reasons {
+					notice(reason)
+				}
+				got := ask()
+				revoked := strings.Contains(got.Body.String(), "device_revoked")
+				if got.Code != http.StatusUnauthorized || revoked != (c.want != plain) || revoked && !strings.Contains(got.Body.String(), c.want) {
+					t.Errorf("%d %s, want %s", got.Code, got.Body, c.want)
+				}
+			})
+		}
 	}
 }

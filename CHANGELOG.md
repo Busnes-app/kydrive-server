@@ -19,9 +19,9 @@ Interface and behaviour changes, newest first.
   everywhere, disabled or deleted, the device hears the same as one that was still linked. **On a hosted
   installation, stop every older KyDrive server before the first one of this release starts;** what going back
   costs is in `docs/PERMISSIONS.md`.
-- **Phones erase KyDrive's files when somebody revokes the account's access on purpose** and KyIdentity
-  says so (`ky_reason: "access_revoked"` on the notice about linked devices). Computers are unlinked and
-  keep theirs. A password change erases nothing, nor does a notice without a reason. A policy
+- **Computers and phones erase KyDrive's files when somebody revokes the account's access on purpose** and
+  KyIdentity says so (`ky_reason: "access_revoked"` on the notice about linked devices). Edits that were never
+  uploaded stay on the computer, in `Unsynced`. A password change erases nothing, nor does a notice without a reason. A policy
   that keeps files on devices is respected.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore

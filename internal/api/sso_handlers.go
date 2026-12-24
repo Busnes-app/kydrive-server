@@ -577,8 +577,8 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		rec.Resource = "device"
 		// A KyIdentity restored from a backup asks for a new sign-in (sso.ReasonSignInAgain): the
 		// devices end as expired and keep their files. So they do for a stopped org. Somebody who
-		// revoked their access themselves, or an administrator, may have lost a phone: phones erase
-		// their files (sso.ReasonAccessRevoked). Without a reason it can be either, so they are
+		// revoked their access themselves, or an administrator, may have lost a device: computers and
+		// phones erase their files (sso.ReasonAccessRevoked). Without a reason it can be either, so they are
 		// unlinked and keep them. Sessions and vault browsers end alike for every reason:
 		// neither is ever wiped.
 		end := drive.LinksRevoked
