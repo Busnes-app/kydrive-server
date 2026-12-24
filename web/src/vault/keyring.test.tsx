@@ -797,6 +797,32 @@ describe('hosted EncryptedDrive', () => {
     expectWiped();
   });
 
+  it('lists a file\'s versions, saves an older one and deletes it for good', async () => {
+    const asked: string[] = [];
+    const vault = await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], url => {
+      if (!/\/versions\/1$/.test(url)) return null;
+      asked.push(url);
+      return new Response(new Uint8Array([1]), { headers: { 'KyDrive-Vault-Revision': btoa(JSON.stringify({ file: 'f1', number: 1 })) } });
+    });
+    fake.feed.set(vault, [...fake.feed.get(vault)!, { seq: 2, version: { file: 'f1', number: 2 } }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    await screen.findByText('report.pdf');
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Version history' });
+    await waitFor(() => expect(within(dialog).getAllByRole('row').slice(1).map(r => r.querySelector('td')!.textContent)).toEqual(['Version 2 Current', 'Version 1']));
+    // The version everybody opens goes only with the file.
+    expect(within(dialog).queryByRole('button', { name: 'Delete version 2' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Download version 1' }));
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await waitFor(() => expect((within(dialog).getByRole('button', { name: 'Delete version 1' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete version' }));
+    await waitFor(() => expect(within(dialog).queryByText('Version 1')).toBeNull());
+    expect(fake.feed.get(vault)!.at(-1)!.op).toMatchObject({ action: 'purge', file: 'f1', revision: 1 });
+    expect(screen.getAllByText('report.pdf').length).toBeGreaterThan(0);
+  });
+
   // Without an answer the trash lists too much, never too little.
   it.each([['leaves out', 200, ['new.txt']], ['still lists, without an answer,', 503, ['old.txt', 'new.txt']]] as const)('%s what the server deleted at the trash age', async (_what, status, left) => {
     const file = (file: string, name: string) => ['create', 'trash'].map(action => ({ file, kind: 'file', parent: '', name, action }));

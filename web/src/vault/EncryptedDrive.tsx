@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, Link2, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, Download, FolderInput, FolderOpen, FolderPlus, FolderUp, History, Link2, Lock, PenLine, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { Tabs } from '@base-ui/react/tabs';
 import { HttpError, PAUSED, bytes, change } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
@@ -24,7 +24,8 @@ import { OtherVault } from './OtherVault';
 import { DownloadAll } from './DownloadAll';
 import { signInAfresh } from './signin';
 import { PublicLinkDialog } from './PublicLinkDialog';
-import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from './client';
+import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession, Version } from './client';
+import { VersionList } from './VersionList';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
 // The "Code not verified" notice shows boxed under the app frame's legal footer (useCodeNotice).
@@ -131,6 +132,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const [dragging, setDragging] = useState(false);
   const [everything, setEverything] = useState(false);
   const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
+  const [history, setHistory] = useState<{ item: Item; versions: Version[] } | null>(null);
   const [linksAllowed, setLinksAllowed] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
   const [confirm, confirmNode] = useConfirm();
@@ -176,7 +178,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (closes(e) && !(e instanceof DeviceWiped)) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setUploads([]);
-      setNewFolder(null); setEdit(null); setSharing(null);
+      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null);
       setClash(c => { c?.answer('cancel'); return null; });
       setPhase('opening');
       if (e instanceof PinChanged) setPin(e);
@@ -193,7 +195,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (e instanceof DeviceWiped) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
-      setNewFolder(null); setEdit(null); setSharing(null); setPin(null);
+      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null); setPin(null);
       setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
@@ -202,7 +204,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     // Self-hosted: the user links the browser again with the passphrase (hosted accounts: relink).
     if (staleDevice(e) && !keyringScope()) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
-      setNewFolder(null); setEdit(null); setSharing(null);
+      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null);
       setPhase('relink');
     }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
@@ -483,8 +485,14 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     return false;
   };
 
+  const showVersions = (item: Item) => { try { if (session) setHistory({ item, versions: session.versions(item.id) }); } catch (e) { fail(e); } };
+  const deleteVersion = async ({ item }: { item: Item }, v: Version) => {
+    if (!await confirm({ title: `Delete version ${v.number} permanently?`, body: `${label(item)} keeps its other versions. Only a backup can bring this one back.`, confirm: 'Delete version', danger: true })) return;
+    void act(async s => { await s.change({ Action: 'purge', Kind: 'file', Item: item.id, Revision: v.number }); setHistory(h => h && { ...h, versions: s.versions(item.id) }); });
+  };
   const actions = (item: Item): MenuEntry[] => [
-    ...(item.kind === 'folder' ? [{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => go(item.id, item.name) }] : [{ label: 'Download', icon: <Download size={16} />, onSelect: () => void saveFile(item) }]),
+    ...(item.kind === 'folder' ? [{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => go(item.id, item.name) }] : [{ label: 'Download', icon: <Download size={16} />, onSelect: () => void saveFile(item) },
+      { label: 'Version history', icon: <History size={16} />, onSelect: () => showVersions(item) }]),
     ...(canEdit ? ['separator' as const,
       { label: 'Rename', icon: <PenLine size={16} />, onSelect: () => setEdit({ mode: 'rename', item, name: item.name, parent: item.parent }) },
       { label: 'Move', icon: <FolderInput size={16} />, onSelect: () => setEdit({ mode: 'move', item, name: item.name, parent: item.parent }) },
@@ -744,6 +752,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
+    {history && <VersionList item={history.item} versions={history.versions} busy={busy} canDelete={canPurge} onClose={() => setHistory(null)}
+      onDownload={v => void saveFile({ ...history.item, latest: v.number })} onDelete={v => void deleteVersion(history, v)} />}
     {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={fail}
       seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
     {discard && <Dialog title="Discard newer changes?" onClose={() => setDiscard(null)}
