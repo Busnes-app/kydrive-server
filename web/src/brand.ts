@@ -13,7 +13,7 @@ export const names = {
 };
 
 /** Whom a person asks for help, as part of a sentence: a Krotri build is only ever run by its operator. */
-export const askForHelp = profile === 'krotri' ? `contact ${brand.suite} support` : 'tell your administrator';
+export const askForHelp = brand.suite === 'Ky' ? 'tell your administrator' : `contact ${brand.suite} support`;
 
 /** The sign-in and About line. The Krotri build is only ever run by busnes.app LLC, so it always
  * shows the operator line; a Ky build shows it when the install says so (its line is the same). */
