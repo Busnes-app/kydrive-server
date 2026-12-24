@@ -860,7 +860,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					return nil, err
 				}
 				if d.KeepFiles {
-					err = u.store.drive.RevokeUserCredentials(ctx, tx, id)
+					err = u.store.drive.RequireSignInAgain(ctx, tx, id)
 				} else {
 					err = u.store.drive.EndUserAccess(ctx, tx, id, ending)
 				}
@@ -1121,10 +1121,10 @@ func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, id string) e
 		if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 			return err
 		}
-		if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+		if err := u.store.drive.RequireSignInAgain(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions and credentials revoked", "", time.Now().UTC()); err != nil {
+		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions, device links and service tokens ended", "", time.Now().UTC()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -1509,13 +1509,13 @@ func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, ex
 func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash, newHash, ip string) error {
 	return u.store.withPassword(ctx, userID, oldHash, func(tx *sql.Tx) error {
 		now := time.Now().UTC()
-		details := "changed by its owner; sessions and credentials revoked"
+		details := "changed by its owner; sessions, device links and service tokens ended"
 		var forced bool
 		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT must_change_password FROM users WHERE id = ?`), userID).Scan(&forced); err != nil {
 			return err
 		}
 		if forced {
-			details = "forced replacement; sessions and credentials revoked"
+			details = "forced replacement; sessions, device links and service tokens ended"
 		}
 		result, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ? AND sso_provider = 'local'`), newHash, false, now, userID)
 		if err != nil {
@@ -1555,7 +1555,7 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 		if n != 1 {
 			return ErrNotFound
 		}
-		if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions and credentials revoked", now); err != nil {
+		if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions, device links and service tokens ended", now); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -1566,7 +1566,7 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 	if err := u.store.revokeGrants(ctx, tx, userID); err != nil {
 		return err
 	}
-	if err := u.store.drive.RevokeUserCredentials(ctx, tx, userID); err != nil {
+	if err := u.store.drive.RequireSignInAgain(ctx, tx, userID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.auditSQL(), userID, "auth.password_changed", "user", details, "", now)

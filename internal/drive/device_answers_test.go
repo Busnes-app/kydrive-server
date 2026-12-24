@@ -139,6 +139,11 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 			e.t.Fatal(err)
 		}
 	}
+	reset := func(e *ended) {
+		if err := e.st.Users().RevokeDirectoryCredentials(context.Background(), e.user); err != nil {
+			e.t.Fatal(err)
+		}
+	}
 	strikes := func(e *ended) {
 		for range 3 {
 			if _, err := e.d.RecordStrike(context.Background(), "admin", e.user, "", "N1"); err != nil {
@@ -203,10 +208,14 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"the same, back", []step{noWipes, disable, enable, wipes, disable, enable}, [5]string{keep, keep, wipe, confirm, keep}},
 		{"the same, 40 days between", []step{noWipes, disable, enable, after(40), wipes, disable}, [5]string{unknown, unknown, wipe, wipe, unknown}},
 
-		{"KyIdentity was restored", []step{keepFiles}, [5]string{keep, keep, wipe, confirm, unknown}},
+		{"KyIdentity was restored", []step{keepFiles}, [5]string{unknown, keep, wipe, confirm, unknown}},
 		{"KyIdentity was restored, disabled after 20 days, 370 days", []step{keepFiles, after(20), disable, after(370)}, [5]string{wipe, wipe, unknown, wipe, wipe}},
 		{"KyIdentity was restored, back after 40 days", []step{keepFiles, after(40), enable}, [5]string{unknown, unknown, wipe, confirm, unknown}},
 		{"disabled, back, KyIdentity was restored", []step{disable, enable, keepFiles}, [5]string{keep, keep, wipe, confirm, keep}},
+		{"two-step reset", []step{reset}, [5]string{unknown, keep, wipe, confirm, unknown}},
+		{"two-step reset, disabled after 300 days, 400 days", []step{reset, after(300), disable, after(400)}, [5]string{wipe, unknown, wipe, unknown, wipe}},
+		{"two-step reset, deleted after 300 days", []step{reset, after(300), remove}, [5]string{wipe, unknown, wipe, unknown, wipe}},
+		{"disabled, back, two-step reset", []step{disable, enable, reset}, [5]string{keep, keep, wipe, confirm, keep}},
 		{"closed by strikes", []step{strikes}, [5]string{keep, keep, wipe, confirm, unknown}},
 		{"disabled, back, closed by strikes", []step{disable, enable, strikes}, [5]string{keep, keep, wipe, confirm, keep}},
 

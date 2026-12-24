@@ -36,6 +36,12 @@ Interface and behaviour changes, newest first.
   copying or moving a readable file. A manager can go on with another or a new one after typing the
   workspace's name, for example when a restore lost the folder; not when the workspace is shown as not
   encrypted.
+- **A two-step reset in KyIdentity, or a changed or reset local KyDrive password, only asks the person to sign in
+  again.** Their guest and public links and
+  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
+  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
+  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
+  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
 - **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
   server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
   the same one again. The workspace then stayed closed with "A change this device cancelled was saved
@@ -44,7 +50,7 @@ Interface and behaviour changes, newest first.
   storage any more.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
-  database ended; a changed local password ends a link as before. It gets
+  database ended, or a changed or reset local password. It gets
   the same plain refusal as before, is not listed and takes no place. If the account is then signed out
   everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
   KyDrive server before the first one of this release starts, and don't go back to an older one:** it

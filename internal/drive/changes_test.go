@@ -356,6 +356,7 @@ var noChange = map[string]string{
 	"RevokeLink":                 "links never change items (Decision 4)",
 	"RevokeServiceToken":         "credential",
 	"RevokeUserCredentials":      "credential",
+	"RequireSignInAgain":         "credential",
 	"EndUserAccess":              "credential",
 	"AccessRead":                 "credential",
 	"AccessConfirmed":            "credential",

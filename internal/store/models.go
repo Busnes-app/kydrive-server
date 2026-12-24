@@ -43,7 +43,7 @@ type DirectoryUser struct {
 	// end. The account is refused (drive.ErrOrgNotActive) and nothing it holds is revoked. One
 	// whose access already ended stays ended.
 	Paused bool
-	// KeepFiles, with Active false: linked devices are unlinked but not told to wipe.
+	// KeepFiles, with Active false: the person only has to sign in again (drive.RequireSignInAgain).
 	KeepFiles bool
 	// Deleted, with Active false: the person is gone for good, so the row gives up its username
 	// (freeUsername).
