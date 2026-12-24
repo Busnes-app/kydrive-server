@@ -316,6 +316,27 @@ func admin(ctx context.Context, q queryer, user string) error {
 	return nil
 }
 
+type confirmedKey struct{}
+
+// WithConfirmation marks a request whose session was confirmed in the last five minutes (the API's
+// step-up).
+func WithConfirmation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, confirmedKey{}, true)
+}
+
+// ErrUnconfirmed refuses an administrator's change without WithConfirmation.
+var ErrUnconfirmed = errors.New("drive: an administrator's change needs a confirmation")
+
+// confirmed follows admin or adminIn before anything changes. On a multi-tenant drive the stored role
+// is only as fresh as the last sign-in or confirmation, so it is enough for reading alone
+// (TestAdministratorChangesAskForConfirmation).
+func (s *Store) confirmed(ctx context.Context) error {
+	if s.Multi() && ctx.Value(confirmedKey{}) == nil {
+		return ErrUnconfirmed
+	}
+	return nil
+}
+
 // event records an action in the actor's org, or in the org staff act in (WithOrg).
 func event(ctx context.Context, tx *sql.Tx, user, action, resource string) error {
 	org, _ := ctx.Value(orgKey{}).(string)
@@ -588,10 +609,16 @@ func (s *Store) Grant(ctx context.Context, user, workspace, group, role string) 
 		if err := sharedWorkspace(ctx, tx, workspace); err != nil {
 			return err
 		}
-		if err := adminIn(ctx, tx, user, workspace); err != nil {
-			if err = authorize(ctx, tx, user, workspace, 3); err != nil {
+		// A manager has the right of their own and is asked for no confirmation.
+		if err := authorize(ctx, tx, user, workspace, 3); errors.Is(err, ErrDenied) {
+			if err := adminIn(ctx, tx, user, workspace); err != nil {
 				return err
 			}
+			if err := s.confirmed(ctx); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
 		}
 		if s.Multi() && role != "editor" {
 			var managed bool

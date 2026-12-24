@@ -295,7 +295,17 @@ func (s *Server) driveGrant(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, drive.ErrInvalid)
 		return
 	}
-	err := s.store.Drive().Grant(r.Context(), s.driveUser(r).ID, r.PathValue("id"), r.PathValue("group"), in.Role)
+	// The workspace's managers need no confirmation, an administrator who isn't one does. Only the
+	// store can tell which right it is.
+	ctx := r.Context()
+	if s.takeStepUp(r, "") {
+		ctx = drive.WithConfirmation(ctx)
+	}
+	err := s.store.Drive().Grant(ctx, s.driveUser(r).ID, r.PathValue("id"), r.PathValue("group"), in.Role)
+	if errors.Is(err, drive.ErrUnconfirmed) {
+		s.askStepUp(w, r, "")
+		return
+	}
 	if err != nil {
 		s.driveError(w, err)
 		return

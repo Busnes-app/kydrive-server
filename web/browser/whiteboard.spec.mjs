@@ -1,4 +1,22 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
+
+// Shares file-management's saved session to stay under the server's 20 sign-ins a minute.
+const sessionFile = 'test-results/file-management-session.json';
+
+async function signIn(page) {
+  await page.goto('/');
+  const saved = await readFile(sessionFile, 'utf8').then(JSON.parse, () => null);
+  if (saved) {
+    await page.context().addCookies(saved);
+    if ((await page.request.get('/api/auth/me')).ok()) return { 'X-CSRF-Token': saved.find(c => c.name === 'ky_csrf').value };
+  }
+  expect((await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
+  const cookies = await page.context().cookies();
+  await mkdir('test-results', { recursive: true });
+  await writeFile(sessionFile, JSON.stringify(cookies));
+  return { 'X-CSRF-Token': cookies.find(c => c.name === 'ky_csrf').value };
+}
 
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
 const base = { angle: 0, strokeColor: '#1e1e1e', backgroundColor: 'transparent', fillStyle: 'solid', strokeWidth: 2, strokeStyle: 'solid', roughness: 1, opacity: 100, groupIds: [], frameId: null, roundness: null, boundElements: null, updated: 1, link: null, locked: false, version: 1, versionNonce: 1 };
@@ -40,10 +58,7 @@ test('whiteboard opens, edits and saves Excalidraw scenes without loss', async (
   });
   page.on('request', r => { if (!r.url().startsWith('http://127.0.0.1:5391/') && !/^(data|blob):/.test(r.url())) external.push(r.url()); });
 
-  await page.goto('/');
-  expect((await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
-  const csrf = (await page.context().cookies()).find(c => c.name === 'ky_csrf').value;
-  const headers = { 'X-CSRF-Token': csrf };
+  const headers = await signIn(page);
   const ws = await (await page.request.post('/api/drive/personal-workspace', { headers })).json();
   const upload = (rev, id, body) => page.request.post(`/api/drive/workspaces/${ws.id}/uploads?${new URLSearchParams({ name: `scene-${testInfo.project.name}-${testInfo.repeatEachIndex}-${testInfo.retry}.excalidraw`, parent: '', revision: String(rev), ...(id && { file: id }) })}`, { headers: { ...headers, 'Content-Type': 'application/octet-stream' }, data: body });
   const created = await upload(0, '', JSON.stringify(fixture));

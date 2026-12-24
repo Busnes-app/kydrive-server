@@ -671,6 +671,9 @@ func (s *Store) TakeDown(ctx context.Context, staff, account, link, notice strin
 		if err != nil {
 			return err
 		}
+		if err := s.confirmed(ctx); err != nil {
+			return err
+		}
 		// A link a strike already revoked takes the takedown too, so a counter-notice for that
 		// strike (RestoreStrike matches strike) cannot bring it back.
 		target, arg := "owner=?", account
@@ -712,6 +715,9 @@ func (s *Store) RecordStrike(ctx context.Context, staff, account, link, notice s
 		k.Account = account
 		account, org, err := staffTarget(ctx, tx, staff, account, link)
 		if err != nil {
+			return err
+		}
+		if err := s.confirmed(ctx); err != nil {
 			return err
 		}
 		k.Account = account
@@ -776,6 +782,9 @@ func (s *Store) RestoreStrike(ctx context.Context, staff, id, notice string) (in
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		restored = 0
 		if err := admin(ctx, tx, staff); err != nil {
+			return err
+		}
+		if err := s.confirmed(ctx); err != nil {
 			return err
 		}
 		org, err := adminOrg(ctx, tx, staff)
