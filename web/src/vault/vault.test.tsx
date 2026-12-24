@@ -780,7 +780,21 @@ describe('vault client', () => {
     };
     await expect(unlock(503)).rejects.toThrow('refused');
     expect(await unlock(0)).toBe(RECOVERY);
-    expect(await unlock(429)).toBe(RECOVERY);
+    const refusedPost = (status: number) => {
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/vault-recovery' && init?.method === 'POST' ? Response.json({ error: 'refused' }, { status }) : fake.fetch(input, init));
+      return new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE);
+    };
+    // Too many reloads: the key is shown only if the server still has this very copy. A restored one
+    // may not, and then there is nothing to confirm yet, and the next opening registers it.
+    expect(await refusedPost(429)).toBe(RECOVERY);
+    const copy = fake.recoveryBody;
+    for (const held of [null, { ...copy, copy: 'YW5vdGhlcg==' }, { ...copy, record: { user: 'u1', sequence: 9 } }]) {
+      fake.recoveryBody = held as typeof copy;
+      expect(await refusedPost(429)).toBeNull();
+    }
+    expect(await unlock(429)).toBeNull(); // nor can it be asked
+    expect(await unlock(0)).toBe(RECOVERY);
+    expect(fake.recoveryBody).toEqual(copy);
     expect(await unlock(409)).toBeNull();
     expect(await unlock(0)).toBeNull();
   });
