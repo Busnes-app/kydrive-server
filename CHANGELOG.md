@@ -84,7 +84,8 @@ Interface and behaviour changes, newest first.
   is still shown by it. The new account starts empty. A disabled person keeps the name.
 - **After "Delete everything" on a multi-tenant server, the person's name and address go at once,** not
   with the rest of their data. Files they shared are handed on in a folder that is now called "Handover
-  from a removed account".
+  from a removed account" and no longer says whose files they were. Any number of people can be removed
+  on one day, and when two of the shared items have the same name, the second one gets a number.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
