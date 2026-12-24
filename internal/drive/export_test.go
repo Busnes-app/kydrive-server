@@ -445,7 +445,7 @@ var LogoutStatements = map[string]string{
 	"browsers of sid":        browsersOfSIDSQL,
 	"browsers of subject":    browsersOfSubjectSQL,
 	"link codes of subject":  linkCodesOfSubjectSQL,
-	"devices of subject":     linkedDevicesOfSubjectSQL,
+	"devices of subject":     endLinkedDevicesSQL,
 	"devices elsewhere":      otherOrgDevicesSQL,
 	"expired session fences": expiredSessionFencesSQL,
 	"expired sid fences":     expiredSIDFencesSQL,

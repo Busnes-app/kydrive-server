@@ -5,11 +5,17 @@ Interface and behaviour changes, newest first.
 ## Unreleased
 
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
-  a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore ended. It gets
+  a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
+  database ended; a changed local password ends a link as before. It gets
   the same plain refusal as before, is not listed and takes no place. If the account is then signed out
-  everywhere, disabled or deleted, the device hears the same as one that was still linked. **On a hosted
-  installation, stop every older KyDrive server before the first one of this release starts;** what going back
-  costs is in `docs/PERMISSIONS.md`.
+  everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
+  KyDrive server before the first one of this release starts, and don't go back to an older one:** it
+  unlinks such computers and phones for good or forgets them, on self-hosted servers too, and takes a revocation on purpose for an ordinary sign-out.
+  `docs/PERMISSIONS.md` has the whole list.
+- **An account can approve at most 60 computers and phones in 24 hours.** After that the server answers `429`
+  and says so. The browsers it opens encrypted workspaces in don't count.
+- **An erasure in KyIdentity also removes the names of the person's computers and phones at once,** even if
+  the removal of the account itself has to wait.
 - **Computers and phones erase KyDrive's files when somebody revokes the account's access on purpose** and
   KyIdentity says so (`ky_reason: "access_revoked"` on the notice about linked devices). Edits that were never
   uploaded stay on the computer, in `Unsynced`. A password change erases nothing, nor does a notice without a reason. A policy

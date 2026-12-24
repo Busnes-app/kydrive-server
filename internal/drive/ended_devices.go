@@ -109,13 +109,15 @@ func (s *Store) revokeExpired(ctx context.Context, tx *sql.Tx, where string, arg
 // FenceDevices ends the links of a restored multi-tenant database and keeps what was said about ended
 // ones. What depends on the account waits until KyIdentity has sent it (FenceAccounts): guessing it erases
 // files wrongly or loses the wipe. One that somebody confirmed holds whatever the account is now, as that
-// link never comes back. A link that an earlier restore ended is dated anew: it is unknown again what
-// became of its account.
+// link never comes back. A link that an earlier restore ended becomes linkExpired and keeps its date, so
+// that no row outlives its year however often the database is restored; until its account is read it still
+// answers "try again".
 func FenceDevices(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE platform=?`, VaultBrowserPlatform); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=6 WHERE revoked_at=0 OR wipe=6`, now.Unix())
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=CASE WHEN revoked_at=0 THEN CAST(? AS BIGINT) ELSE revoked_at END,
+wipe=CASE WHEN revoked_at=0 THEN 6 ELSE 7 END WHERE revoked_at=0 OR wipe=6`, now.Unix())
 	return err
 }
 
