@@ -228,6 +228,11 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	unsigned := remove
 	unsigned.Signature = sign(remove, memberSigning).Signature
 	replay(manager, []vault.Record{unsigned}, latest, 400)
+	people, err := vault.People.Sign(remove, mgrSigning) // for a folder of the other kind
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay(manager, []vault.Record{people}, latest, 400)
 	replay(manager, []vault.Record{rotate2}, latest, 409)     // a gap
 	replay(manager, []vault.Record{add, remove}, latest, 409) // rewrites the snapshot's own record
 	// Dropping the lost records does not reach the witness's head.

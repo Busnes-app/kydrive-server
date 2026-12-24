@@ -65,6 +65,15 @@ func TestHistoryIsOfOneKind(t *testing.T) {
 		if err := open(must(other.Sign(add, v.mgr.signing))); err == nil {
 			t.Errorf("a %s history took a record signed for a %s one", kind, other)
 		}
+		// A person under the key of another member, whose own key was looked up a record earlier.
+		if err := open(must(kind.Sign(withKey(add, "usr_new", v.keys["usr_ed"].Fingerprint()), v.mgr.signing))); err == nil {
+			t.Errorf("a %s history took a person under another member's key", kind)
+		}
+		// A replacement key is signed in for the same kind.
+		rekey := must(v.mgr.Rekey(MemberPin{User: "usr_ed", Fingerprint: id.PublicKey().Fingerprint()}, id.PublicKey(), nil))
+		if !kind.Signed(rekey, v.mgr.signing.Public()) {
+			t.Errorf("a new key in a %s vault was signed for another kind", kind)
+		}
 		if _, err := vault.Kind("group").Sign(add, v.mgr.signing); err == nil {
 			t.Error("signed for a kind nobody knows")
 		}
@@ -72,4 +81,15 @@ func TestHistoryIsOfOneKind(t *testing.T) {
 	if _, err := newTreeVault(t).mgr.CreateVault(""); err == nil {
 		t.Error("made a vault of no kind")
 	}
+}
+
+// withKey is r with the fingerprint of user's key replaced.
+func withKey(r vault.Record, user, fingerprint string) vault.Record {
+	r.State.Members = slices.Clone(r.State.Members)
+	for i := range r.State.Members {
+		if r.State.Members[i].User == user {
+			r.State.Members[i].Fingerprint = fingerprint
+		}
+	}
+	return r
 }
