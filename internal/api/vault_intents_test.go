@@ -163,6 +163,12 @@ func TestVaultWriteIntentDelayedCommit(t *testing.T) {
 		v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
 		v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 409,
 			"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(intent))
+		// Its session went with it, before its room is needed again.
+		if n := v.count(`SELECT COUNT(*) FROM drive_vault_uploads`); n != 0 {
+			t.Fatalf("%d upload sessions left", n)
+		}
+		u = v.open(v.mgrA, r, 201)
+		v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
 		// The same write under a new intent on B commits.
 		fresh := newIntent(t, base)
 		v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 204,
@@ -338,7 +344,7 @@ func TestVaultWriteIntentSurvivesPrune(t *testing.T) {
 			v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
 			v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 409,
 				"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(late))
-			v.call(v.mgrA, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204)
+			v.call(v.mgrA, "DELETE", "/api/vault-uploads/"+u.ID, nil, 404) // the refusal ended it
 		}
 	}
 	// Its cancel is still answered truthfully: younger than the retention, it never committed.

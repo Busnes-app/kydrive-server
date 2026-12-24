@@ -130,7 +130,7 @@ func (s *Store) AppendVaultUpload(ctx context.Context, staging objects.Tree, use
 // CompleteVaultUpload streams the staged ciphertext through publishVaultVersion, which commits
 // it only if its SHA-256 and size match the signed revision and the caller, their edit role and
 // the head named by a fresh checkpoint cp all still hold. The session is consumed in that
-// commit. Bytes that cannot match, a quota refusal and an intent cancelled during the commit
+// commit. Bytes that cannot match, a quota refusal and a cancelled intent
 // drop the session and its reservation; any other refusal keeps it for a retry with a fresh
 // checkpoint. With a write intent the version commits only on the intent's base feed head
 // (vault_intents.go). Like CompleteUpload it waits for a completion lease, then ignores
@@ -179,6 +179,9 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 		// A file trashed since the upload started would refuse the commit after a full blob write.
 		return vaultRevisionReady(ctx, tx, r)
 	}); err != nil {
+		if errors.Is(err, ErrIntentCancelled) {
+			return errors.Join(err, drop())
+		}
 		return err
 	}
 	if stored {
