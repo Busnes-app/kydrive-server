@@ -48,8 +48,8 @@ func TestWriteUnavailableUsesFlavourBrand(t *testing.T) {
 
 			rr = httptest.NewRecorder()
 			s.writeUnavailable(rr, errors.New("db down"))
-			if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), tc.want+" is temporarily unavailable; try again") {
-				t.Fatalf("unavailable = %d %s, want %q", rr.Code, rr.Body.String(), tc.want)
+			if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "KyDrive is temporarily unavailable; try again") {
+				t.Fatalf("unavailable = %d %s, want exact client-matched unavailable text", rr.Code, rr.Body.String())
 			}
 		})
 	}
