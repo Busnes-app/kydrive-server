@@ -3,6 +3,7 @@ import { Tabs } from '@base-ui/react/tabs';
 import { Database, Trash2 } from 'lucide-react';
 import { Alert } from '../components/Alert';
 import { useStepUp } from '../components/StepUp';
+import { hasDraft, useDraft } from '../components/draft';
 import { change, record, response } from './drive/client';
 import { GuestLinkSettings } from './GuestLinkSettings';
 import { DevicePolicySettings } from './Devices';
@@ -16,11 +17,13 @@ function trashDays(v: unknown): number {
   if (!record(v) || typeof v.trash_days !== 'number') throw new Error('Invalid server response');
   return v.trash_days;
 }
+const isNumber = (v: unknown): v is number => typeof v === 'number';
 
 // TrashRetention is the drive-wide trash purge age; a workspace's own trash setting overrides it.
 export const TrashRetention: React.FC = () => {
   const [days, setDays] = useState<number | null>(null);
   const [stepUp, stepUpNode] = useStepUp();
+  const draft = useDraft('trash', isNumber);
   const [saved, setSaved] = useState<number | null>(null);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
@@ -31,7 +34,7 @@ export const TrashRetention: React.FC = () => {
     void (async () => {
       try {
         const d = trashDays(await response(await fetch(trashURL)));
-        if (live) { setDays(d); setSaved(d); }
+        if (live) { setDays(draft.take() ?? d); setSaved(d); }
       } catch (e) {
         if (live) setLoadError(e instanceof Error ? e.message : 'Could not load the trash setting');
       }
@@ -44,9 +47,10 @@ export const TrashRetention: React.FC = () => {
     setBusy(true);
     setError('');
     try {
-      const d = trashDays(await stepUp(() => change(trashURL, 'PUT', { trash_days: days })));
+      const d = trashDays(await stepUp(() => change(trashURL, 'PUT', { trash_days: days }), () => { if (days !== null) draft.keep(days); }));
       setDays(d);
       setSaved(d);
+      draft.done();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save the trash setting');
     } finally {
@@ -74,6 +78,7 @@ export const TrashRetention: React.FC = () => {
           {saved === 0 ? 'Trash is kept until someone empties it.' : `Trashed items are permanently deleted after ${saved} days.`}
         </p>
       )}
+      {draft.note}
       {error && <div style={{ marginTop: '.75rem' }}><Alert>{error}</Alert></div>}
       {stepUpNode}
     </section>
@@ -90,7 +95,8 @@ type Section = typeof sections[number][0];
 
 export const Settings: React.FC<SettingsProps> = ({ settings, onOpenAppearance }) => {
   const driver = typeof settings?.db_driver === 'string' ? settings.db_driver : 'sqlite';
-  const [tab, setTab] = useState<Section>('trash');
+  // Someone back from a confirmation finds the section they left; its form is named like it (useDraft).
+  const [tab, setTab] = useState<Section>(() => sections.find(([id]) => hasDraft(id))?.[0] ?? 'trash');
   // Hosted refuses guest links (they serve plaintext), so their policy is not offered there.
   const hosted = settings?.e2e_only === true;
   const shown = hosted ? sections.filter(([id]) => id !== 'guest') : sections;

@@ -577,7 +577,7 @@ const (
 )
 
 // allowGuess reserves one password guess against username in the client's account window, which a
-// guess from elsewhere never touches. A multi-tenant server has no password routes (passwords).
+// guess from elsewhere never touches. A multi-tenant server has no password routes (passwordRoute).
 func (s *Server) allowGuess(r *http.Request, username string) bool {
 	return s.allowAttempt(s.accountKey("login-user", username, r), clientGuessLimit, guessWindow)
 }
@@ -598,11 +598,11 @@ func (s *Server) routes() {
 		s.publicLinkRoutes()
 	}
 	// Auth
-	s.mux.HandleFunc("/api/auth/pow-challenge", s.passwords(s.handlePoWChallenge))
-	s.mux.HandleFunc("/api/auth/login", s.passwords(s.handleLogin))
+	s.mux.Handle("/api/auth/pow-challenge", passwordRoute(s.handlePoWChallenge))
+	s.mux.Handle("/api/auth/login", passwordRoute(s.handleLogin))
 	s.mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("/api/auth/me", s.handleMe)
-	s.mux.HandleFunc("/api/auth/change-password", s.passwords(s.handleChangePassword))
+	s.mux.Handle("/api/auth/change-password", passwordRoute(s.handleChangePassword))
 	s.mux.HandleFunc("PUT /api/auth/preferences", s.requireAuthenticated(s.handleSetPreferences))
 	s.mux.HandleFunc("GET /api/suite/apps", s.requireAuthenticated(s.handleSuiteApps))
 	// KyPost's signed routes (kypost.go); the ticket upload is ServeHTTP's. Tickets store
@@ -610,7 +610,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/suite/kypost/upload-tickets", s.plaintext(s.kypostSigned(kypostEventTicket, 60, s.kypostTicket)))
 	s.mux.HandleFunc("POST /api/suite/kypost/status", s.kypostSigned(kypostEventStatus, 120, s.kypostStatusRoute))
 	s.mux.HandleFunc("GET /api/settings/kypost", s.platformAdmin(s.handleKyPostStatus))
-	s.mux.HandleFunc("POST /api/auth/step-up", s.passwords(s.requireAuthenticated(s.handleStepUp)))
+	s.mux.Handle("/api/auth/step-up", passwordRoute(s.requireAuthenticated(s.handleStepUp)))
 
 	// SSO
 	s.mux.HandleFunc("POST /api/sso/route", s.handleSignInRoute)
@@ -853,6 +853,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", csp)
 	if s.config.Security.CookieSecure {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+
+	// Ahead of everything that can answer a route: preflight, the same-site and type checks, the body.
+	if s.multi() {
+		if h, _ := s.mux.Handler(r); isPasswordRoute(h) {
+			s.writeError(w, http.StatusNotFound, "Not found")
+			return
+		}
 	}
 
 	// A ticket upload is the one route another origin may call: the paired KyPost's origin,

@@ -4,6 +4,7 @@ import { Network } from 'lucide-react';
 import { change, record, response } from './drive/client';
 import { Alert } from '../components/Alert';
 import { useStepUp } from '../components/StepUp';
+import { useDraft } from '../components/draft';
 
 const networksURL = '/api/settings/rate-limit-networks';
 
@@ -11,6 +12,7 @@ export type ExemptStatus = { networks: string; environment: string; exempted: nu
 function exemptStatus(v: unknown): v is ExemptStatus {
   return record(v) && typeof v.networks === 'string' && typeof v.environment === 'string' && typeof v.exempted === 'number';
 }
+const isText = (v: unknown): v is string => typeof v === 'string';
 const lines = (list: string) => list.split(',').filter(Boolean).join('\n');
 
 // OfficeNetworks lists the networks whose sign-ins skip the per-address rate limit. One per line.
@@ -19,6 +21,7 @@ export function OfficeNetworks() {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
+  const draft = useDraft('networks', isText);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
@@ -30,7 +33,7 @@ export function OfficeNetworks() {
       try {
         const v = await response(await fetch(networksURL));
         if (!exemptStatus(v)) throw new Error('Unexpected server response');
-        if (live) show(v);
+        if (live) { show(v); const kept = draft.take(); if (kept !== null) setText(kept); }
       } catch (e) { if (live) setError(e instanceof Error ? e.message : 'Could not load the networks'); }
     })();
     return () => { live = false; };
@@ -40,9 +43,10 @@ export function OfficeNetworks() {
     e.preventDefault();
     setBusy(true); setMessage(''); setError('');
     try {
-      const v = await stepUp(() => change(networksURL, 'PUT', { networks: text.split(/[\s,]+/).filter(Boolean).join(',') }));
+      const v = await stepUp(() => change(networksURL, 'PUT', { networks: text.split(/[\s,]+/).filter(Boolean).join(',') }), () => draft.keep(text));
       if (!exemptStatus(v)) throw new Error('Unexpected server response');
       show(v);
+      draft.done();
       setMessage(v.networks ? 'Saved. These networks now skip the per-address limit.' : 'Saved. No network skips the limit.');
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the networks'); } finally { setBusy(false); }
   };
@@ -63,6 +67,7 @@ export function OfficeNetworks() {
         your reverse proxy. The widest range accepted is /16 (IPv4) or /48 (IPv6).
       </p>
       <div><button className="btn-secondary" disabled={busy}>Save networks</button></div>
+      {draft.note}
       {message && <Alert tone="success">{message}</Alert>}
       {error && <Alert>{error}</Alert>}
     </form>}

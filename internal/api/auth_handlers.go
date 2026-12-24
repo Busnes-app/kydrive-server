@@ -22,16 +22,15 @@ type LoginRequest struct {
 	CaptchaToken string `json:"captcha_token,omitempty"`
 }
 
-// passwords answers a password route as if it did not exist on a multi-tenant server, which signs
-// people in through KyIdentity only: 404 before the body is read.
-func (s *Server) passwords(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.multi() {
-			s.writeError(w, http.StatusNotFound, "Not found")
-			return
-		}
-		next(w, r)
-	}
+// passwordRoute is a route that takes a password. A multi-tenant server signs people in through
+// KyIdentity only, so ServeHTTP answers each as if it did not exist, whatever the request.
+type passwordRoute http.HandlerFunc
+
+func (h passwordRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) { h(w, r) }
+
+func isPasswordRoute(h http.Handler) bool {
+	_, ok := h.(passwordRoute)
+	return ok
 }
 
 // dummyHash is verified for unknown accounts so their timing matches a real one.

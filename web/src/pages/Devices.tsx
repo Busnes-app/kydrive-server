@@ -7,6 +7,7 @@ import { Alert } from '../components/Alert';
 import { Dialog } from '../components/Dialog';
 import { When } from '../components/When';
 import { useStepUp } from '../components/StepUp';
+import { useDraft } from '../components/draft';
 import { names } from '../brand';
 
 type Device = { id: string; name: string; platform: string; created: string; last_used: number };
@@ -152,16 +153,18 @@ export function DevicePolicySettings() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
-  useEffect(() => { void loadPolicy().then(setRules, (e: unknown) => setError(e instanceof Error ? e.message : 'Could not load the computer settings')); }, []);
+  const draft = useDraft('computers', policy);
+  useEffect(() => { void loadPolicy().then(v => setRules(draft.take() ?? v), (e: unknown) => setError(e instanceof Error ? e.message : 'Could not load the computer settings')); }, []);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (!rules) return;
     setBusy(true); setError('');
     try {
-      const v = await stepUp(() => change(policyURL, 'PUT', rules));
+      const v = await stepUp(() => change(policyURL, 'PUT', rules), () => draft.keep(rules));
       if (!policy(v)) throw new Error('Unexpected server response');
       setRules(v);
+      draft.done();
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the computer settings'); } finally { setBusy(false); }
   };
 
@@ -172,6 +175,7 @@ export function DevicePolicySettings() {
       <label className="check"><input type="checkbox" checked={rules.wipe_default} onChange={e => setRules({ ...rules, wipe_default: e.target.checked })} /> Remove files when a computer is revoked (default)</label>
       <label className="check"><input type="checkbox" checked={rules.wipe_locked} onChange={e => setRules({ ...rules, wipe_locked: e.target.checked })} /> Users cannot change this</label>
       <div><button className="btn-secondary" disabled={busy}>Save computers</button></div>
+      {draft.note}
       {error && <Alert>{error}</Alert>}
     </form>}
     {stepUpNode}

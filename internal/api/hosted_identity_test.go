@@ -61,8 +61,51 @@ func TestHostedHasNoPasswords(t *testing.T) {
 			}
 		}
 	}
+	// Nor does what is refused before a route on other paths tell that these exist.
+	for name, change := range map[string]func(*http.Request){
+		"text":          func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+		"cross-site":    func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") },
+		"other origin":  func(r *http.Request) { r.Header.Set("Origin", "https://other.example") },
+		"no CSRF token": func(r *http.Request) { r.AddCookie(m.session["staff"]) },
+		"oversized":     func(r *http.Request) { r.ContentLength = 1 << 40 },
+	} {
+		for _, c := range passwordRoutes {
+			for _, method := range []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE"} {
+				r := httptest.NewRequest(method, c[1], unreadBody{t})
+				change(r)
+				w := httptest.NewRecorder()
+				if m.srv.ServeHTTP(w, r); w.Code != http.StatusNotFound {
+					t.Errorf("%s, %s %s: %d %s, want 404", name, method, c[1], w.Code, w.Body)
+				}
+			}
+		}
+	}
 	if n := m.count(t, `SELECT COUNT(*) FROM sessions`); n != before {
 		t.Errorf("%d sessions, want %d", n, before)
+	}
+}
+
+// A single-tenant server keeps its password routes, and what guards them.
+func TestSelfHostedKeepsItsPasswordRoutes(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := setupTestServer(t)
+	for _, c := range []struct {
+		method, path, kind string
+		want               int
+	}{
+		{"GET", "/api/auth/pow-challenge", "", http.StatusOK},
+		{"OPTIONS", "/api/auth/login", "", http.StatusOK},
+		{"POST", "/api/auth/login", "text/plain", http.StatusUnsupportedMediaType},
+		{"POST", "/api/auth/login", "application/json", http.StatusBadRequest},
+		{"POST", "/api/auth/change-password", "application/json", http.StatusUnauthorized},
+		{"POST", "/api/auth/step-up", "application/json", http.StatusUnauthorized},
+	} {
+		r := httptest.NewRequest(c.method, c.path, strings.NewReader("{"))
+		r.Header.Set("Content-Type", c.kind)
+		w := httptest.NewRecorder()
+		if srv.ServeHTTP(w, r); w.Code != c.want {
+			t.Errorf("%s %s (%s): %d %s, want %d", c.method, c.path, c.kind, w.Code, w.Body, c.want)
+		}
 	}
 }
 

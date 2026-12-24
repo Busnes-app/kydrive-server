@@ -4,6 +4,7 @@ import { Link2 } from 'lucide-react';
 import { change, record, response } from './drive/client';
 import { Alert } from '../components/Alert';
 import { useStepUp } from '../components/StepUp';
+import { useDraft } from '../components/draft';
 
 const policyURL = '/api/drive/guest-links-policy';
 
@@ -17,13 +18,14 @@ export function GuestLinkSettings() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
+  const draft = useDraft('guest', guestPolicy);
 
   useEffect(() => {
     void (async () => {
       try {
         const v = await response(await fetch(policyURL));
         if (!guestPolicy(v)) throw new Error('Unexpected server response');
-        setPolicy(v);
+        setPolicy(draft.take() ?? v);
       } catch (e) { setError(e instanceof Error ? e.message : 'Could not load the guest link setting'); }
     })();
   }, []);
@@ -33,9 +35,10 @@ export function GuestLinkSettings() {
     if (!policy) return;
     setBusy(true); setError('');
     try {
-      const v = await stepUp(() => change(policyURL, 'PUT', policy));
+      const v = await stepUp(() => change(policyURL, 'PUT', policy), () => draft.keep(policy));
       if (!guestPolicy(v)) throw new Error('Unexpected server response');
       setPolicy(v);
+      draft.done();
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the guest link setting'); } finally { setBusy(false); }
   };
 
@@ -48,6 +51,7 @@ export function GuestLinkSettings() {
       <label className="check"><input type="checkbox" checked={policy.enabled} onChange={e => setPolicy({ ...policy, enabled: e.target.checked })} /> Allow guest links</label>
       <label className="field" style={{ maxWidth: '18rem' }}>Longest a guest link may last (days)<input type="number" min={1} max={365} required value={policy.max_days} onChange={e => setPolicy({ ...policy, max_days: e.target.valueAsNumber })} /></label>
       <div><button className="btn-secondary" disabled={busy}>Save guest links</button></div>
+      {draft.note}
       {error && <Alert>{error}</Alert>}
     </form>}
     {stepUpNode}

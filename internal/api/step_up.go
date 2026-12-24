@@ -114,6 +114,10 @@ func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request, action string)
 
 // handleStepUp re-proves a local account by its password, under the login limits.
 func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
 	user := s.driveUser(r)
 	sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
 	if sess == nil {
