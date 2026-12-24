@@ -33,6 +33,7 @@ async function drive() {
   const s = await vaultSession('u1', config);
   await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
   await s.createKey('correct horse battery staple');
+  s.recoverySaved();
   const vaults: string[] = [];
   for (const [w, names] of [['w1', ['a.txt', 'b.txt']], ['w2', ['c.txt']]] as const) {
     const vault = await s.createWorkspaceVault(w);

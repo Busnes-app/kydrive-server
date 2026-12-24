@@ -3,10 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
 import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Kept } from './client';
-import { toBase64, wrap } from './bridge';
+import { ClockWrong, toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
-import { PAUSED } from '../pages/drive/client';
+import { HttpError, PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -1048,6 +1048,21 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // The server answers the replay itself: this browser's clock is off, or it can't take it now.
+  it.each([['device_clock', 401, ClockWrong], ['unavailable', 503, HttpError]])('leaves no workspace open when the server answers the replay %s, and gives the changes back later', async (error, status, kind) => {
+    const { s, vault, added } = await changedAfterBackup(), server = fake.fetch;
+    let asked = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/replay') ? (asked++, Response.json({ error }, { status })) : server(input, init));
+    await expect(s.open(vault)).rejects.toBeInstanceOf(kind);
+    expect(asked).toBe(1);
+    expect(s.role()).toBe('');
+    await expect(s.loadTree()).rejects.toThrow('Open the encrypted workspace first.');
+    expect(fake.replays).toHaveLength(0);
+    vi.stubGlobal('fetch', server);
+    await s.open(vault);
+    expect(fake.records.get(vault)!.at(-1)).toEqual(added);
   });
 
   // tookBack: u2 (Editor) and u3 (Manager) are in the backup. Then u2 was removed and u3 made Reader,
