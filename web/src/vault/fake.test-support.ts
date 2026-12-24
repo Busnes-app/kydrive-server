@@ -74,6 +74,8 @@ export class FakeVault {
   // restored: vaults the restore reset marked; a restart is refused until a replay clears it.
   restored = new Set<string>();
   replays: unknown[] = [];
+  // given: the sequences of the records a replay gave back, by vault.
+  given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
   feedFenced = new Set<string>();
   confirms: unknown[] = [];
@@ -466,7 +468,7 @@ export class FakeVault {
       if (rest === 'records' && method === 'POST') { const r = text() as Rec; this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
       if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length }, restored: this.restored.has(vault) });
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
-      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
+      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members, replayed: this.given.get(vault) ?? [] });
       if (rest === 'feed/receipts') {
         // Each epoch's links: its anchor, then its entries (a restart is the next epoch's link 2).
         const epoch = Number(new URL(url, 'http://x').searchParams.get('epoch') ?? 0), log = feedLog(vault, epoch);
@@ -498,6 +500,7 @@ export class FakeVault {
         if (!this.restored.has(vault) || given.length && given[0].sequence !== recs.length + 1) return json({ error: 'Vault state changed' }, 409);
         const all = [...recs, ...given];
         this.records.set(vault, all);
+        this.given.set(vault, [...this.given.get(vault) ?? [], ...given.map(r => r.sequence)]);
         this.restored.delete(vault);
         return json({ log: 'log-' + vault, sequence: all.length, hash: 'h' + all.length, restored: false });
       }

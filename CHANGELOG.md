@@ -58,7 +58,7 @@ Interface and behaviour changes, newest first.
 - **Computers and phones of a disabled or deleted account remove their synced files.** They used
   to be unlinked and keep them. The answer is decided when the device asks: if the account is
   active again by then, the files stay and the device is linked anew. A device that was offline
-  is told for 365 days from then (it was 30), also when the account's data is gone by then; for that KyDrive
+  is told for 365 days from then (it was 30), and anew when the access ends again, also when the account's data is gone by then; for that KyDrive
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
   person. This also holds for a removal the person asked for, from the day they confirmed it; on
   a phone, from the day they delete their account or their organization is deleted, if that is within
@@ -106,6 +106,9 @@ Interface and behaviour changes, newest first.
   its browser again with its passphrase and keeps its encryption key, also when the server lost
   it; the person then saves a new recovery key. Before, both stopped at "tell your administrator".
   Only changes seen by a browser with this version can be given back (`docs/RESTORE.md`).
+  Whoever was removed or got a lower role after the backup keeps it that way, although the restored
+  groups say otherwise: the page names them to a manager, who corrects the group or lets them in
+  again. Drive schema 60 marks the changes that were given back.
 - **The page shows a new recovery key again until you confirm that you saved it.** A reload or a
   closed tab before "I saved my recovery key" no longer loses it: the next unlock shows the same
   key. Until then this browser keeps it, sealed to your encryption key.
