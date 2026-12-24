@@ -32,6 +32,17 @@ func (s *Store) endGoneOrg(ctx context.Context, tx *sql.Tx, org string) error {
 	return err
 }
 
+// endOlderGoneOrgs is endGoneOrg for orgs that a release before schema 59 read as deleted, before the
+// update or beside this release during it, before their devices are recorded. A phone that is told to
+// wipe already keeps its date, so a purge that has to be repeated starts no new year.
+func (s *Store) endOlderGoneOrgs(ctx context.Context, tx *sql.Tx) error {
+	now := s.nowTime().UTC()
+	over, args := s.linkOver(now)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE wipe<>? AND org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0) AND `+phoneOf("drive_devices")+` AND NOT (`+over+`)`,
+		append([]any{wipeNow, now.Unix(), wipeNow}, args...)...)
+	return err
+}
+
 // DeviceWipeDefaultSetting and DeviceWipeLockedSetting are the administrator's wipe policy
 // (unset: true, false). Locked to no wipe, nobody's end of access wipes either.
 const (
@@ -158,6 +169,9 @@ func (s *Store) recordGoneDevices(ctx context.Context, tx *sql.Tx, where string,
 // can have lifted: a confirmed one, that of an account deleted for good, and that of a deleted
 // org's phones. A disabled account's is not among them, as it may be active again.
 func (s *Store) KeepFinalWipes(ctx context.Context, tx *sql.Tx) error {
+	if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
+		return err
+	}
 	return s.recordEndedDevices(ctx, tx, `d.wipe=?`, wipeNow)
 }
 
