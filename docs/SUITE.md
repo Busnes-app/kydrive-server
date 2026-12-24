@@ -15,6 +15,12 @@ decrypts first. `drive_peer_picks` stays unused until a later schema version dro
 
 ## Suite groups
 
+**Self-hosted only.** A hosted (multi-tenant) KyDrive makes no folders for groups: it doesn't read
+the list, and it leaves out of everybody's list a group folder that already exists, without changing
+or deleting it. It stores only encrypted files, a group folder has only editors, and only a manager
+can encrypt a folder, so such a folder would never open. The multi-tenant polling below is built
+and tested but not started (`suiteGroupsJob` in `cmd/server`).
+
 KyDrive follows KyIdentity's suite group contract (KyIdentity `docs/SUITE-DIRECTORY.md`,
 `GET /api/suite/groups`). Every 60 seconds, when KySignOn is configured, it reads the list with
 its own client credentials and reconciles each group, keyed on its ID only, never its name or

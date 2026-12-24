@@ -665,6 +665,15 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
+				if status == "inactive" || d.KeepFiles {
+					old := drive.ForbiddenWipes
+					if d.KeepFiles {
+						old = drive.AllWipes
+					}
+					if err = u.store.drive.DropOldWipes(ctx, tx, id, old); err != nil {
+						return nil, err
+					}
+				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
 					err = u.directoryRowMissing(ctx, tx, res, id, d.Revision)
@@ -683,7 +692,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
-				if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+				end := u.store.drive.EndUserAccess
+				if d.KeepFiles {
+					end = u.store.drive.RevokeUserCredentials
+				}
+				if err := end(ctx, tx, id); err != nil {
 					return nil, err
 				}
 			}
@@ -776,6 +789,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		defer tx.Rollback()
+		if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ForbiddenWipes); err != nil {
+			return err
+		}
 		q, args := `DELETE FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`, []any{id}
 		if revision != 0 {
 			q, args = q+" AND directory_rev "+newerThan(false)+" ?", append(args, revision)
@@ -785,6 +801,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		if err := u.directoryRowMissing(ctx, tx, res, id, revision); err != nil {
+			return err
+		}
+		if err := u.store.drive.EndDeletedUser(ctx, tx, id); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -817,13 +836,16 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 		case have != org:
 			return ErrOtherOrg
 		default:
+			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
 				return err
 			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 				return err
 			}
-			if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+			if err := u.store.drive.EraseUserAccess(ctx, tx, id); err != nil {
 				return err
 			}
 		}

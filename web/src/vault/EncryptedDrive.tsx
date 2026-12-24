@@ -551,12 +551,12 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       {passphraseFields(false)}
       <div className="button-row"><button disabled={busy || !passphrase}>Link this browser again</button></div></form>)
     : phase === 'recovery' ? keyPanel('Save your recovery key', <>
-      <p>This is the only time your recovery key is shown. Store it somewhere safe, away from this device: on paper or in a password manager.</p>
+      <p>Store your recovery key somewhere safe, away from this device: on paper or in a password manager. Once you confirm below, it is not shown again.</p>
       <p className="alert alert-warn">If you lose every device with your encryption key and this recovery key, nobody can open your personal files again, not even your administrator.</p>
       <pre className="font-mono" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }} aria-label="Recovery key">{recovery}</pre>
       <div className="button-row">
         <button className="btn-secondary" onClick={() => void navigator.clipboard.writeText(recovery).then(() => setCopied(true), () => setMessage('Copy failed; select the key and copy it.'))}><Copy size={16} aria-hidden="true" />{copied ? 'Copied' : 'Copy'}</button>
-        <button onClick={() => { setRecovery(''); setCopied(false); if (session) void run(() => open(session)); }}>I saved my recovery key</button>
+        <button onClick={() => { session?.recoverySaved(); setRecovery(''); setCopied(false); if (session) void run(() => open(session)); }}>I saved my recovery key</button>
       </div></>)
     : null;
 

@@ -60,7 +60,8 @@ async function elapse(work: Promise<unknown>, step = 1_000, limit = 4_000) {
 async function readyVault(c: typeof config = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
   const s = new VaultSession('u1', c, fake.bridge);
   expect(await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()))).toBe('new');
-  const recovery = await s.createKey(PASSPHRASE);
+  const recovery = (await s.createKey(PASSPHRASE))!;
+  s.recoverySaved();
   const vault = await s.createWorkspaceVault('w1');
   await s.open(vault);
   await s.loadTree();
@@ -349,10 +350,60 @@ describe('vault client', () => {
       expect(kept.sending).toBeUndefined();
     });
 
+  // What each change leaves of a file that was a.txt at the top.
+  const CHANGES = {
+    move: [{ Name: 'b.txt' }, ['b.txt', 'live']],
+    trash: [{}, ['a.txt', 'trashed']],
+    restore: [{}, ['a.txt', 'live']],
+    purge: [{ Revision: 0 }, undefined],
+  } as const;
+  const changing = async (action: keyof typeof CHANGES) => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const [{ id }] = s.list('');
+    if (action === 'restore' || action === 'purge') await s.change({ Action: 'trash', Kind: 'file', Item: id });
+    const at = () => { const i = s.list('').find(i => i.id === id); return i && [i.name, i.state]; };
+    return { s, vault, at, before: at(), send: () => s.change({ Action: action, Kind: 'file', Item: id, ...action === 'move' && { Parent: '' }, ...CHANGES[action][0] }) };
+  };
+  const answers = (answer: (sent: () => Promise<Response>) => Promise<Response>) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === 'POST' && String(input).includes('/items/') ? answer(() => fake.fetch(input, init)) : fake.fetch(input, init));
+
+  it.each(Object.keys(CHANGES) as (keyof typeof CHANGES)[])('does not believe an answer that says a %s was saved, and does it on the next try', async action => {
+    const { s, at, before, send } = await changing(action);
+    answers(async () => new Response(null, { status: 204 }));
+    await expect(send()).rejects.toThrow('the workspace does not have it');
+    expect(at()).toEqual(before);
+    expect(s.assurance().held).toBe(false);
+    vi.stubGlobal('fetch', fake.fetch);
+    await send();
+    expect(at()).toEqual(CHANGES[action][1]);
+  });
+
+  it.each((Object.keys(CHANGES) as (keyof typeof CHANGES)[]).flatMap(action => ['lost', 'a proxy\'s'].map(answer => [action, answer] as const)))('knows a %s that landed although its answer was %s', async (action, answer) => {
+    const { vault, at, send } = await changing(action);
+    const before = fake.feed.get(vault)!.length;
+    answers(async sent => { await sent(); if (answer === 'lost') throw new TypeError('network'); return new Response('<html>', { status: 502 }); });
+    await send();
+    expect(at()).toEqual(CHANGES[action][1]);
+    expect(fake.feed.get(vault)).toHaveLength(before + 1); // once
+  });
+
+  it('does not take somebody else\'s same change for its own', async () => {
+    const { vault, at, send } = await changing('move');
+    // The same new name, from another device, while this one's request gets a refusal.
+    answers(async () => {
+      const list = fake.feed.get(vault)!, op = fake.bridge.call<typeof list[0]['op']>('treeChange', { Action: 'move', Kind: 'file', Item: list.find(e => e.op)!.op!.file, Parent: '', Name: 'b.txt' });
+      fake.feed.set(vault, [...list, { seq: list.length + 1, op }]);
+      return Response.json({ error: 'Not allowed' }, { status: 403 });
+    });
+    await expect(send()).rejects.toThrow('Not allowed');
+    expect(at()).toEqual(['b.txt', 'live']);
+  });
+
   it('says so when a new folder that was answered with a success is not there', async () => {
     const { s } = await readyVault(), folder = { Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Folder' } as const;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).includes('/items/') ? new Response(null, { status: 204 }) : fake.fetch(input, init));
-    await expect(s.change(folder)).rejects.toThrow('it is not in the workspace');
+    await expect(s.change(folder)).rejects.toThrow('the workspace does not have it');
     vi.stubGlobal('fetch', fake.fetch);
     await s.change(folder);
     expect(s.list('').map(i => i.name)).toEqual(['Folder']);
@@ -704,7 +755,34 @@ describe('vault client', () => {
     const reloaded = new VaultSession('u1', config, fake.bridge);
     expect(await reloaded.unlock(PASSPHRASE)).toBe(RECOVERY);
     expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
-    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('shows a recovery key again after a reload, until the person says it is saved', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    expect(await s.createKey(PASSPHRASE)).toBe(RECOVERY);
+    for (let i = 0; i < 2; i++) expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBe(RECOVERY);
+    expect(new Set(fake.recoveryPosts).size).toBe(1); // the same registration each time
+    expect(JSON.stringify(localStorage)).not.toContain(RECOVERY);
+    const last = new VaultSession('u1', config, fake.bridge);
+    await last.unlock(PASSPHRASE);
+    last.recoverySaved();
+    expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBeNull();
+  });
+
+  it('forgets an unconfirmed recovery key only when the server holds a newer one', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    await s.createKey(PASSPHRASE);
+    const unlock = (status: number) => {
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/vault-recovery' && status ? Response.json({ error: 'refused' }, { status }) : fake.fetch(input, init));
+      return new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE);
+    };
+    await expect(unlock(503)).rejects.toThrow('refused');
+    expect(await unlock(0)).toBe(RECOVERY);
+    expect(await unlock(429)).toBe(RECOVERY);
+    expect(await unlock(409)).toBeNull();
+    expect(await unlock(0)).toBeNull();
   });
 
   it('resumes the same recovery registration after its reply was lost', async () => {
@@ -720,7 +798,6 @@ describe('vault client', () => {
     expect(await reloaded.unlock(PASSPHRASE)).toBe(RECOVERY);
     expect(fake.recoveryPosts).toHaveLength(2);
     expect(fake.recoveryPosts[1]).toBe(fake.recoveryPosts[0]);
-    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
   });
 
   it('verifies history with the recovery chain of a member whose key was replaced', async () => {
@@ -792,11 +869,12 @@ describe('vault client', () => {
 
   // memory is a browser's saved histories (IndexedDB, which jsdom lacks).
   const memory = () => {
-    const kept = new Map<string, unknown>();
+    const kept = new Map<string, unknown>(), wiped = new Set<string>();
     const store: Histories = {
       get: async (u, v) => structuredClone(kept.get(`${u}:${v}`)),
-      put: async (u, v, h) => { kept.set(`${u}:${v}`, structuredClone(h)); },
-      forget: async u => { for (const k of kept.keys()) if (k.startsWith(u + ':')) kept.delete(k); },
+      put: async (u, v, h) => { if (!wiped.has(u)) kept.set(`${u}:${v}`, structuredClone(h)); },
+      allow: async u => { wiped.delete(u); },
+      forget: async u => { wiped.add(u); for (const k of kept.keys()) if (k.startsWith(u + ':')) kept.delete(k); },
     };
     return { kept, store };
   };
@@ -831,6 +909,9 @@ describe('vault client', () => {
     expect(fake.records.get(vault)!.at(-1)).toEqual(added);
     expect(fake.histories.at(-1)!.keys).toHaveProperty('u9'); // the key this browser kept: the server lost it
     expect(fake.restored.has(vault)).toBe(false);
+    fake.members = [...fake.members, { user_id: 'u9', name: 'Nine', role: 'reader' }];
+    await s.reconcile(); // a manager's opening does this next: the server refuses a second replay
+    expect(fake.replays).toHaveLength(1);
     await s.loadTree();
     expect(s.members().map(m => m.user)).toContain('u9');
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {}); // writable again
@@ -897,7 +978,7 @@ describe('vault client', () => {
   });
 
   it('keeps the history it saw while the server is briefly unavailable, and forgets it on a wipe', async () => {
-    const { s, vault, kept } = await changedAfterBackup();
+    const { s, vault, kept, store } = await changedAfterBackup();
     const server = fake.fetch;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/replay') ? Response.json({ error: 'Try again' }, { status: 503 }) : server(input, init));
     await expect(s.open(vault)).rejects.toThrow('Try again');
@@ -907,17 +988,25 @@ describe('vault client', () => {
     vi.stubGlobal('fetch', async () => Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }));
     await expect(s.open(vault)).rejects.toThrow('removed from your account');
     expect([...kept.keys()]).toEqual(['u2:' + vault]);
+    // Another tab, whose save starts later, saves nothing. The account's next link allows it again.
+    await store.put('u1', vault, { records: [], keys: {}, recovery: {} });
+    expect(kept.has('u1:' + vault)).toBe(false);
+    vi.stubGlobal('fetch', fake.fetch);
+    resetVaultSession(); // a reload
+    await new VaultSession('u1', config, fake.bridge, location.origin, store).link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    await store.put('u1', vault, { records: [], keys: {}, recovery: {} });
+    expect(kept.has('u1:' + vault)).toBe(true);
   });
 
   it('tells someone the list of members does not hold yet that a manager must open the workspace', async () => {
     const { s, vault } = await readyVault();
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/records') ? Response.json({ error: 'Not found' }, { status: 404 }) : fake.fetch(input, init));
-    await expect(s.open(vault)).rejects.toThrow('does not open for you yet. A manager of the workspace must open it once.');
+    await expect(s.open(vault)).rejects.toThrow('does not open for you. If you should have access, ask a manager of the workspace to open it once.');
   });
 
   it('opens a workspace when the browser cannot save its history', async () => {
     const { vault } = await readyVault();
-    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); } };
+    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); }, allow: async () => { throw new Error('blocked'); } };
     await new VaultSession('u1', config, fake.bridge, location.origin, broken).open(vault);
   });
 
@@ -1017,10 +1106,10 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name)).toEqual(['one']);
   });
 
-  it('crash after the server committed, before the reply: the next check finds it and publishes it', async () => {
+  it('a reply lost after the server committed: the next check finds it and publishes it', async () => {
     const { s, vault } = await readyVault();
     fake.loseReply = true;
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
     expect(fake.cancels).toEqual([]);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toEqual([]);
     expect(s.list('').map(i => i.name)).toEqual(['one']);
@@ -1044,7 +1133,7 @@ describe('vault client', () => {
       if (/\/items\//.test(String(input))) throw new TypeError('network');
       return fake.fetch(input, init);
     });
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('not yet recorded');
     vi.stubGlobal('fetch', fake.fetch);
     expect(s.assurance().held).toBe(true);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toHaveLength(1);
@@ -1800,8 +1889,10 @@ describe('vault client', () => {
     fake.keys.set('u1', { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
     const s = new VaultSession('u1', config, fake.bridge);
     expect(await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()))).toBe('existing');
+    localStorage.setItem('kydrive-vault-recovery-pending:u1', '1'); // left by an attempt the server never heard of
     await s.restore(RECOVERY, PASSPHRASE);
     expect(s.isUnlocked() && s.hasKey()).toBe(true);
+    expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBeNull();
     const other = new VaultSession('u1', config, fake.bridge);
     localStorage.clear();
     fake.keys.set('u1', { recipient: 'age1pqsomeoneelse', signing: 'c2lnbmluZw==' });
@@ -1886,8 +1977,45 @@ describe('EncryptedDrive', () => {
     await enter('Link this browser again', PASSPHRASE);
     expect((await screen.findByLabelText('Recovery key')).textContent).toBe(RECOVERY + '-2');
     expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+    // A reload before they saved it shows it again.
+    cleanup(); resetVaultSession(); fake.locked = true;
+    render(<EncryptedDrive workspace={ws({ vault: [...fake.records.keys()][0] })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    await enter('Unlock', PASSPHRASE);
+    expect((await screen.findByLabelText('Recovery key')).textContent).toBe(RECOVERY + '-2');
     fireEvent.click(screen.getByRole('button', { name: 'I saved my recovery key' }));
     expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('makes no first key without the mark that it needs a recovery key, when storage is full', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    const set = Storage.prototype.setItem;
+    const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k.startsWith('kydrive-vault-recovery-pending:')) throw new DOMException('full', 'QuotaExceededError');
+      set.call(this, k, v);
+    });
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow('full');
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBeNull();
+    full.mockRestore();
+    expect(await s.createKey(PASSPHRASE)).toBe(RECOVERY);
+  });
+
+  it('saves no key without the mark that it must reach the server, when storage is full', async () => {
+    const { enter, before } = await relinking(true);
+    const set = Storage.prototype.setItem;
+    const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k.startsWith('kydrive-vault-recovery-pending:')) throw new DOMException('full', 'QuotaExceededError');
+      set.call(this, k, v);
+    });
+    await enter('Link this browser again', PASSPHRASE);
+    await waitFor(() => expect(full).toHaveBeenCalledWith('kydrive-vault-recovery-pending:u1', '1'));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Link this browser again' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before);
+    full.mockRestore();
+    await enter('Link this browser again', PASSPHRASE);
+    expect((await screen.findByLabelText('Recovery key')).textContent).toBe(RECOVERY + '-2');
+    expect(fake.keys.has('u1')).toBe(true);
   });
 
   it('asks for no approval and changes nothing while the passphrase is wrong', async () => {
@@ -1919,6 +2047,7 @@ describe('EncryptedDrive', () => {
     const s = new VaultSession('u1', config, fake.bridge);
     await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
     await s.createKey(PASSPHRASE);
+    s.recoverySaved();
     fake.bindStatus = 409;
     const plaintext = vi.fn();
     render(<EncryptedDrive workspace={ws({ id: 'w2' })} user="u1" config={config} onBound={() => {}} onPlaintext={plaintext} />);

@@ -19,7 +19,12 @@ type readiness struct {
 	mu       sync.Mutex
 	at       time.Time
 	ok       bool
+	unsynced bool // the orgs were not read from KyIdentity within syncFailing
 }
+
+// syncFailing is how long no replica may have read KyIdentity's orgs before /readyz says so. A day
+// without a reading (drive.OrgsMaxAge) refuses everybody, so an operator hears of it long before.
+const syncFailing = 5 * time.Minute
 
 // handleLivez answers whether the process is alive, without touching the database: for
 // restarts only.
@@ -29,27 +34,36 @@ func (s *Server) handleLivez(w http.ResponseWriter, _ *http.Request) {
 }
 
 // handleReadyz answers whether this replica should receive traffic: not draining, and the
-// database answered a ping within one second.
+// database answered a ping within one second. On a multi-tenant server it adds
+// "tenancy_sync":"failing" past syncFailing, and stays 200: no other replica would do better.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.ready.draining.Load() && s.databaseReady(r.Context()) {
-		s.writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	if ok, unsynced := s.databaseReady(r.Context()); ok && !s.ready.draining.Load() {
+		answer := map[string]string{"status": "ready"}
+		if unsynced {
+			answer["tenancy_sync"] = "failing"
+		}
+		s.writeJSON(w, http.StatusOK, answer)
 		return
 	}
 	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unready"})
 }
 
-func (s *Server) databaseReady(ctx context.Context) bool {
+func (s *Server) databaseReady(ctx context.Context) (ok, unsynced bool) {
 	rd := &s.ready
 	rd.mu.Lock()
 	defer rd.mu.Unlock()
 	if now := s.now(); now.Sub(rd.at) >= time.Second || now.Before(rd.at) {
 		ping, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		rd.ok = s.store.Ping(ping) == nil
+		rd.ok, rd.unsynced = s.store.Ping(ping) == nil, false
+		if rd.ok && s.multi() {
+			synced, err := s.store.Drive().OrgsRead(ping, syncFailing)
+			rd.unsynced = err != nil || !synced
+		}
 		cancel()
 		rd.at = s.now()
 	}
-	return rd.ok
+	return rd.ok, rd.unsynced
 }
 
 // Drain turns /readyz to 503 for good: the server is stopping. Every other route keeps

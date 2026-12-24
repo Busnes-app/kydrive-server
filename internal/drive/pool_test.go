@@ -93,7 +93,24 @@ func TestPoolGrantAdmitsGrowth(t *testing.T) {
 	if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0 WHERE seeded=0`); err != nil {
 		t.Fatal(err)
 	}
-	wantQuota(t, "no grant", o.put("a1", o.teamA.ID, 10))
+	noGrant := func(what string, want error) {
+		t.Helper()
+		if err := o.put("a1", o.teamA.ID, 10); !errors.Is(err, want) || errors.Is(err, drive.ErrQuota) == errors.Is(err, drive.ErrPoolRefreshing) {
+			t.Fatalf("%s: %v, want %v", what, err, want)
+		}
+	}
+	// Not answered yet is a wait. An answer without a grant is a refusal, and so is a stale one, after
+	// which nothing is reported.
+	noGrant("not answered yet", drive.ErrPoolPending)
+	for what, set := range map[string]string{"unknown_org": "grant_ceiling=0", "stale": "report_stale=9"} {
+		if _, err := o.db.Exec(`UPDATE drive_orgs SET ` + set + ` WHERE id='org-a'`); err != nil {
+			t.Fatal(err)
+		}
+		noGrant(what, drive.ErrGrantMissing)
+		if _, err := o.db.Exec(`UPDATE drive_orgs SET grant_ceiling=NULL,report_stale=0 WHERE id='org-a'`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r, ok := o.freeze(t, true, "org-a")
 	if !ok || r.UsedBytes != 9 || r.Seq != 1 || r.WantBytes != 1<<30 {
 		t.Fatalf("report %+v %v", r, ok)
@@ -327,7 +344,7 @@ func TestPoolStaleAndUnknownAnswers(t *testing.T) {
 		t.Fatalf("advanced below KyIdentity's sequence: %v", err)
 	}
 	noErr(t, "advance", o.d.AdvanceReportSeq(o.ctx, "org-a", a.Seq+5))
-	wantQuota(t, "an advanced org asks again", o.put("a1", o.teamA.ID, 1))
+	wantWaiting(t, "an advanced org asks again", o.put("a1", o.teamA.ID, 1))
 	if r, ok := o.freeze(t, false, "org-a"); !ok || r.Seq != a.Seq+6 {
 		t.Fatalf("org-a after advance %+v %v", r, ok)
 	}
@@ -537,7 +554,7 @@ func TestPoolDowngradeThroughAnAnswer(t *testing.T) {
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-a' AND grant_ceiling IS NULL AND report_inflight=0 AND report_due=1`); n != 1 {
 		t.Fatal("an answer below usage left the report unanswered or kept a grant")
 	}
-	wantQuota(t, "after a bad answer", o.put("a1", o.teamA.ID, 1))
+	wantWaiting(t, "after a bad answer, due again", o.put("a1", o.teamA.ID, 1))
 }
 
 func (o *orgs) count(t *testing.T, q string, args ...any) int {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -191,13 +192,39 @@ func TestCrossOrgGroupMembership(t *testing.T) {
 			})
 		})
 	}
-	ws := m.call("a1", "", "GET", "/api/drive/workspaces")
-	requireStatus(t, ws, 200)
-	if !strings.Contains(ws.Body.String(), m.ids["org-a"]["workspace"]) || strings.Contains(ws.Body.String(), m.ids["org-b"]["workspace"]) {
+	ws, err := m.st.Drive().Workspaces(t.Context(), "a1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(id string) bool {
+		return slices.ContainsFunc(ws, func(w drive.Workspace) bool { return w.ID == id })
+	}
+	if !has(m.ids["org-a"]["workspace"]) || has(m.ids["org-b"]["workspace"]) {
 		t.Fatal("group grants returned the wrong workspaces")
 	}
 	if m.orgBState(t) != before {
 		t.Fatal("group membership changed")
+	}
+}
+
+// A hosted drive lists no group folder, one that already exists included, and changes nothing
+// about it.
+func TestHostedListsNoGroupFolders(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	group := m.ids["org-a"]["workspace"]
+	mine, err := m.st.Drive().EnsurePersonalWorkspace(t.Context(), "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := m.call("a1", "", "GET", "/api/drive/workspaces")
+	requireStatus(t, w, 200)
+	var list []drive.Workspace
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || len(list) != 1 || list[0].ID != mine {
+		t.Fatalf("a member's list: %s, %v, want only %s", w.Body, err, mine)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_workspaces w JOIN drive_grants g ON g.workspace=w.id WHERE w.id=? AND w.deleted_at=''`, group); n == 0 {
+		t.Fatal("the group folder or its members' access is gone")
 	}
 }
 
