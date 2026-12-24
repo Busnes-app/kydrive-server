@@ -78,8 +78,8 @@ const closes = (e: unknown) => [DeviceWiped, FeedRolledBack, SignInAgain, AckReq
 
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
 // are sealed and opened in this browser, and the tree is the verified feed's.
-export function EncryptedDrive({ workspace, user, config, settings, onBound, onPlaintext }: {
-  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; onBound: () => void; onPlaintext: () => void;
+export function EncryptedDrive({ workspace, user, config, settings, openSettings = false, onBound, onPlaintext }: {
+  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; onBound: () => void; onPlaintext: () => void;
 }) {
   useCodeNotice();
   const [session, setSession] = useState<VaultSession | null>(null);
@@ -244,7 +244,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {

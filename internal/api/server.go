@@ -721,8 +721,11 @@ func (s *Server) capsuleAdmin(h http.HandlerFunc) http.HandlerFunc {
 // changes nothing more, although the open session can still read.
 func (s *Server) confirmChange(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.multi() && r.Method != http.MethodGet && r.Method != http.MethodHead && !s.stepUpOK(w, r, "") {
-			return
+		if s.multi() && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if !s.stepUpOK(w, r, "") {
+				return
+			}
+			r = r.WithContext(drive.WithConfirmation(r.Context()))
 		}
 		h(w, r)
 	}
