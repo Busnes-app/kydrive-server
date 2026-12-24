@@ -151,6 +151,15 @@ describe('vault client', () => {
     expect(fake.runs.length - runs).toBe(7);
   });
 
+  it('counts the answers of a server with too much to do, for the download that waits for it', async () => {
+    const { s } = await readyVault(), before = s.busy;
+    for (const status of [200, 429, 404, 503, 500]) {
+      vi.stubGlobal('fetch', async () => Response.json({ error: 'x' }, { status }));
+      await s.request('GET', '/api/vault-keys/u1').catch(() => {});
+    }
+    expect(s.busy - before).toBe(2);
+  });
+
   it('sends the record pin without holding up the write, its counter saved under the record lock first', async () => {
     const { s, vault } = await readyVault();
     localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
