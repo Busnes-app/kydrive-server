@@ -268,7 +268,9 @@ repeat.
 **What offline devices are told.** A device that was linked at the time of the backup gets "try again"
 and keeps its files until step 6 has shown what its account is now, and is then only signed out if the
 account is active. While KyDrive is turned off for the person or the organization is stopped, it goes on
-getting "try again". 30 days after the restore it is signed out in any case. One that was linked after
+getting "try again". 30 days after the restore it is signed out in any case. A device whose link an earlier
+restore had ended gets "try again" only until step 6, and the year in which it is still told of a later
+end of access goes on counting from that restore. One that was linked after
 the backup is not known any more: it is signed out and keeps its files.
 
 What else a device is told depends on what it was at the time of the backup:

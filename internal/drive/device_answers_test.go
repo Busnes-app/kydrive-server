@@ -348,8 +348,8 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		// eraseFixture lists the erasure, which the erasure step does here.
 		exec(`DELETE FROM drive_erasures`)(o, e)
 		inTx(func(o *orgs, tx *sql.Tx) error {
-			_, err := drive.FenceAccounts(o.ctx, tx, start)
-			return errors.Join(drive.FenceDevices(o.ctx, tx, start), err)
+			_, err := drive.FenceAccounts(o.ctx, tx, drive.Now(o.d))
+			return errors.Join(drive.FenceDevices(o.ctx, tx, drive.Now(o.d)), err)
 		})(o, e)
 	}
 	signOut := func(end drive.LinksEnd) step { // everywhere, in KyIdentity
@@ -478,6 +478,12 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, never sent, revoked after 31 days", []step{disable, restore, after(31), revoke}, [5]string{wipe, wipe, wipe, wipe, wipe}, [5]string{wipe, wipe, wipe, wipe, wipe}},
 		{"the same, sent after 20 days", []step{disable, restore, after(20), sent}, all, all},
 		{"the same, restored twice", []step{disable, restore, restore, sent}, all, all},
+		// A second restore finds the links the first one ended, and doesn't start their year anew.
+		{"restored again after 200 days", []step{restore, sent, after(200), restore}, [5]string{later, unknown, wipe, unknown, later}, [5]string{later, unknown, wipe, unknown, later}},
+		{"the same, account sent", []step{restore, sent, after(200), restore, sent}, gonePart, gonePart},
+		{"the same, revoked after 364 days", []step{restore, sent, after(200), restore, sent, after(364), revoke}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{wipe, unknown, wipe, unknown, wipe}},
+		{"the same, revoked after 366 days", []step{restore, sent, after(200), restore, sent, after(366), revoke}, none, none},
+		{"the same, not cleaned up", []step{restore, sent, after(200), restore, sent, noCleanUp(366), revoke}, none, none},
 		{"the same, active again", []step{disable, restore, enable, sent}, back, back},
 		{"the same, still disabled, then active", []step{disable, restore, disable, enable}, back, back},
 		{"the same, deleted since", []step{disable, restore, erase, purgeMember}, all, [5]string{keep, keep, wipe, keep, keep}},
