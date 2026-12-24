@@ -403,7 +403,8 @@ func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error
 
 // Admit is the completion admission CompleteUpload and CompleteVaultUpload wait in.
 func Admit(ctx context.Context, s *Store, org, session string, size int64) (context.Context, func(), error) {
-	return s.admit(ctx, org, session, size)
+	ctx, done, _, err := s.admit(ctx, org, session, size)
+	return ctx, done, err
 }
 
 // AdmissionLookupErr exposes admissionLookupErr for unit testing. Test-only.
@@ -583,3 +584,9 @@ func ExpireLink(ctx context.Context, s *Store, id string) error {
 
 // Now is the store's time.
 func Now(s *Store) time.Time { return s.nowTime() }
+
+// The editor's waits for a storage report.
+const (
+	CheckpointPoolWait = checkpointPoolWait
+	HistoryPoolWait    = historyPoolWait
+)

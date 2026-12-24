@@ -162,17 +162,17 @@ func (s *Store) PurgeFolder(ctx context.Context, user, id string) ([]string, err
 		}
 		tree := treeFolders(`d.trashed=true`)
 		var live int
-		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_files WHERE trashed=false AND parent IN (`+tree+`))+(SELECT COUNT(*) FROM drive_folders WHERE trashed=false AND parent IN (`+tree+`))`, id).Scan(&live); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM drive_files WHERE workspace=?2 AND trashed=false AND parent IN (`+tree+`))+(SELECT COUNT(*) FROM drive_folders WHERE workspace=?2 AND trashed=false AND parent IN (`+tree+`))`, id, workspace).Scan(&live); err != nil {
 			return err
 		}
 		if live > 0 {
 			return fmt.Errorf("%w: folder has live items", ErrConflict)
 		}
 		var err error
-		if blobs, _, _, err = purgeSet(ctx, tx, `SELECT f.id FROM drive_files f WHERE f.parent IN (`+tree+`)`, id); err != nil {
+		if blobs, _, _, err = purgeSet(ctx, tx, `SELECT f.id FROM drive_files f WHERE f.workspace=?2 AND f.parent IN (`+tree+`)`, id, workspace); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM drive_folders WHERE id IN (`+tree+`)`, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM drive_folders WHERE workspace=?2 AND id IN (`+tree+`)`, id, workspace); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "folder.purged", id)

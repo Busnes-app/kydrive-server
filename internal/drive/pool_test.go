@@ -951,13 +951,30 @@ func TestEditorWritesWaitForTheStorageReport(t *testing.T) {
 	if n := o.count(t, `SELECT history_pending FROM drive_vault_rooms WHERE room=?`, room); n != 4 {
 		t.Fatalf("%d bytes of history reserved, want 4", n)
 	}
-	// Without an answer the refusal comes while the gateway still listens.
+	// Without an answer the refusal comes while the gateway still listens (scripts/vault-relay-authorize.mjs):
+	// it gives a relay check 1.5 s and a checkpoint 15 s in all.
+	if drive.HistoryPoolWait > time.Second || drive.CheckpointPoolWait > 5*time.Second {
+		t.Fatalf("history waits %v and a checkpoint %v", drive.HistoryPoolWait, drive.CheckpointPoolWait)
+	}
 	if _, ok := o.freeze(t, true, g.Org); !ok {
 		t.Fatal("no report")
 	}
-	start := time.Now()
-	wantWaiting(t, "history without an answer", o.d.ReserveVaultHistory(o.ctx, g, room, 4))
-	if d := time.Since(start); d > 4*time.Second {
-		t.Fatalf("refused after %v", d)
+	other := strings.Repeat("a2", 24)
+	o.exec(t, `INSERT INTO drive_vault_editor_blobs(blob,binding_id) VALUES(?,?)`, other, g.Binding)
+	for _, c := range []struct {
+		what  string
+		limit time.Duration
+		write func() error
+	}{
+		{"history", drive.HistoryPoolWait, func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4) }},
+		{"a checkpoint", drive.CheckpointPoolWait, func() error {
+			return o.d.WriteVaultCheckpoint(o.ctx, root, g, other, 4, strings.NewReader("blob"), time.Now)
+		}},
+	} {
+		start := time.Now()
+		wantWaiting(t, c.what+" without an answer", c.write())
+		if d := time.Since(start); d < c.limit || d > c.limit+3*time.Second {
+			t.Errorf("%s refused after %v, want %v", c.what, d, c.limit)
+		}
 	}
 }

@@ -307,6 +307,70 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 				t.Error("the rest went into the trash too")
 			}
 		}},
+		{"the heir shares the folder", func(e env) {
+			_, err := e.o.d.Share(e.o.ctx, "a2", "folder", handover(e, e.first.ID), "user", "a0", "reader")
+			noErr(t, "share", err)
+		}, func(e env) {
+			if handover(e, e.first.ID) == handover(e, e.second.ID) || owner(e, "drive_files", e.second.ID) != "a2" {
+				t.Error("the next item went where others can see it")
+			}
+			if n := e.o.count(t, `SELECT (SELECT COUNT(*) FROM drive_shares WHERE resource_id=?1)+(SELECT COUNT(*) FROM drive_folders WHERE id=?1 AND parent<>'')`, handover(e, e.second.ID)); n != 0 {
+				t.Error("its own folder is not the heir's alone")
+			}
+		}},
+		{"the heir makes a link to the folder", func(e env) {
+			_, _, err := e.o.d.CreateGuestLink(e.o.ctx, "a2", "folder", handover(e, e.first.ID), time.Now().Add(time.Hour).Unix(), "", false, 24*time.Hour)
+			noErr(t, "link", err)
+		}, func(e env) {
+			if handover(e, e.first.ID) == handover(e, e.second.ID) || owner(e, "drive_files", e.second.ID) != "a2" {
+				t.Error("the next item went where others can see it")
+			}
+			if n := e.o.count(t, `SELECT (SELECT COUNT(*) FROM drive_shares WHERE resource_id=?1)+(SELECT COUNT(*) FROM drive_folders WHERE id=?1 AND parent<>'')`, handover(e, e.second.ID)); n != 0 {
+				t.Error("its own folder is not the heir's alone")
+			}
+		}},
+		{"the heir moves the folder into a shared one", func(e env) {
+			ws := e.o.str(t, `SELECT workspace FROM drive_personal_workspaces WHERE owner='a2'`)
+			open, err := e.o.d.AddFolder(e.o.ctx, "a2", ws, "", "For everybody")
+			noErr(t, "folder", err)
+			_, err = e.o.d.Share(e.o.ctx, "a2", "folder", open.ID, "user", "a0", "reader")
+			noErr(t, "share", err)
+			_, err = e.o.d.MoveFolder(e.o.ctx, "a2", handover(e, e.first.ID), open.ID, "Handover")
+			noErr(t, "move", err)
+		}, func(e env) {
+			if handover(e, e.first.ID) == handover(e, e.second.ID) || owner(e, "drive_files", e.second.ID) != "a2" {
+				t.Error("the next item went where others can see it")
+			}
+			if n := e.o.count(t, `SELECT (SELECT COUNT(*) FROM drive_shares WHERE resource_id=?1)+(SELECT COUNT(*) FROM drive_folders WHERE id=?1 AND parent<>'')`, handover(e, e.second.ID)); n != 0 {
+				t.Error("its own folder is not the heir's alone")
+			}
+		}},
+		{"the heir's connected app is given the folder", func(e env) {
+			e.o.exec(t, `INSERT INTO drive_peer_folders(owner,folder,org_id) VALUES('a2',?,'org-a')`, handover(e, e.first.ID))
+		}, func(e env) {
+			if handover(e, e.first.ID) == handover(e, e.second.ID) || owner(e, "drive_files", e.second.ID) != "a2" {
+				t.Error("the next item went where others can see it")
+			}
+			if n := e.o.count(t, `SELECT (SELECT COUNT(*) FROM drive_shares WHERE resource_id=?1)+(SELECT COUNT(*) FROM drive_folders WHERE id=?1 AND parent<>'')`, handover(e, e.second.ID)); n != 0 {
+				t.Error("its own folder is not the heir's alone")
+			}
+		}},
+		{"an item goes and its share stays", func(e env) {
+			e.o.exec(t, `DELETE FROM drive_versions WHERE file_id=?`, e.second.ID)
+			e.o.exec(t, `DELETE FROM drive_files WHERE id=?`, e.second.ID)
+		}, func(e env) {
+			if owner(e, "drive_folders", e.shared.ID) != "a2" {
+				t.Error("the rest was not handed on")
+			}
+		}},
+		{"the folder around an item goes and its share stays", func(e env) {
+			e.o.exec(t, `UPDATE drive_files SET parent='gone' WHERE id=?`, e.second.ID)
+			e.o.exec(t, `INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created) VALUES('stays',?,'folder','gone','user','a2','editor','a1','now')`, e.shared.Workspace)
+		}, func(e env) {
+			if owner(e, "drive_files", e.second.ID) != "a2" {
+				t.Error("the item was not handed on")
+			}
+		}},
 		{"the organization is suspended", func(e env) { e.o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`) }, func(e env) {
 			if owner(e, "drive_files", e.second.ID) != "a1" || owner(e, "drive_files", e.unshared.ID) != "a1" || e.o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
 				t.Error("it went on")
@@ -347,12 +411,181 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 			_, err := o.d.EraseMembers(o.ctx)
 			noErr(t, "erase", err)
 			o.d.SetPauseHook(nil)
+			if c.name == "the organization is suspended" && n != 1 {
+				t.Errorf("%d steps, it tried the others too", n)
+			}
 			if c.name != "the organization is suspended" && o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
 				t.Fatal("not erased")
 			}
 			c.check(e)
 			o.charged(t, c.name)
 		})
+	}
+}
+
+// Two servers that erase the same person at the same time do it once, into one folder.
+func TestTwoServersEraseTheSamePerson(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only: with SQLite there is one server")
+	}
+	o, shared, _, _, _ := eraseFixture(t)
+	for i := range 6 {
+		f, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: shared.Workspace, Name: fmt.Sprintf("%d.txt", i)}, blob(t, o.root, "x"), 0)
+		noErr(t, "publish", err)
+		_, err = o.d.Share(o.ctx, "a1", "file", f.ID, "user", "a2", "editor")
+		noErr(t, "share", err)
+	}
+	o.fill(t, shared.Workspace, "", "p-", eraseBatchFiles, false)
+	other, err := drive.OpenMulti(o.ctx, testdb.Open(t, o.cfg), testdb.Key)
+	noErr(t, "second server", err)
+	done := make(chan error, 2)
+	for _, d := range []*drive.Store{o.d, other} {
+		go func() { _, err := d.EraseMembers(o.ctx); done <- err }()
+	}
+	noErr(t, "one server", <-done)
+	noErr(t, "the other", <-done)
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_folders f JOIN drive_personal_workspaces p ON p.workspace=f.workspace WHERE p.owner='a2' AND f.parent=''`); n != 1 {
+		t.Errorf("%d folders for the heir", n)
+	}
+	for q, want := range map[string]int{
+		`SELECT COUNT(*) FROM users WHERE id='a1'`:                                         0,
+		`SELECT COUNT(*) FROM drive_events WHERE action='member.item_handed_on'`:           7,
+		`SELECT COUNT(*) FROM drive_events WHERE action='member.erased'`:                   1,
+		`SELECT COUNT(*) FROM drive_erasure_blobs`:                                         2*eraseBatchFiles + 2,
+		`SELECT COUNT(*) FROM drive_events WHERE resource LIKE '%handed\_on=%' ESCAPE '\'`: 0,
+	} {
+		if n := o.count(t, q); n != want {
+			t.Errorf("%s: %d, want %d", q, n, want)
+		}
+	}
+	o.charged(t, "erased")
+}
+
+// A step that deletes files waits for the organization's quota lock before it changes anything a save
+// may wait for. In another order the two could wait for each other.
+func TestErasureLocksAsASaveDoes(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only")
+	}
+	o, _, _, _, _ := eraseFixture(t)
+	save, err := o.db.BeginTx(o.ctx, nil)
+	noErr(t, "begin", err)
+	defer save.Rollback()
+	_, err = save.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('kydrive quota org '||'org-a',0))`)
+	noErr(t, "lock", err)
+	done := make(chan error, 1)
+	go func() { _, err := o.d.EraseMembers(o.ctx); done <- err }()
+	for until := time.Now().Add(20 * time.Second); o.count(t, `SELECT COUNT(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=(hashtextextended('kydrive quota org '||'org-a',0)>>32 & 4294967295)::oid`) == 0; time.Sleep(20 * time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("it did not wait: %v", err)
+		default:
+		}
+		if time.Now().After(until) {
+			t.Fatal("it does not come to the lock")
+		}
+	}
+	for _, table := range []string{"drive_orgs", "drive_org_usage_buckets"} {
+		_, err := save.Exec(`SELECT 1 FROM ` + table + ` FOR UPDATE NOWAIT`)
+		noErr(t, table+" while it waits", err)
+	}
+	save.Rollback()
+	noErr(t, "erase", <-done)
+}
+
+// A purge of an organization deletes at most eraseBatch files at a time, and goes on where it stopped.
+func TestOrgPurgeGoesOnAfterAnyStep(t *testing.T) {
+	t.Parallel()
+	const files = 2*drive.EraseBatch + 100
+	o := poolOrgs(t)
+	o.fill(t, o.teamA.ID, "", "x-", files, false)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+	gone := map[string]bool{}
+	left := o.count(t, `SELECT COUNT(*) FROM drive_files WHERE workspace=?`, o.teamA.ID)
+	for run := 1; ; run++ {
+		ctx, cancel := context.WithCancel(o.ctx)
+		steps := 0
+		o.d.SetPauseHook(func(string) {
+			steps++
+			now := o.count(t, `SELECT COUNT(*) FROM drive_files WHERE workspace=?`, o.teamA.ID)
+			if left-now > drive.EraseBatch {
+				t.Errorf("one step deleted %d files", left-now)
+			}
+			if left != now {
+				left = now
+				cancel()
+			}
+		})
+		blobs, err := o.d.PurgeOrgs(ctx)
+		cancel()
+		o.d.SetPauseHook(nil)
+		for _, b := range blobs {
+			if gone[b.ID] {
+				t.Fatalf("%s given up twice", b.ID)
+			}
+			gone[b.ID] = true
+		}
+		if o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-a' AND purged=1`) == 1 {
+			noErr(t, "purge", err)
+			if run < 4 {
+				t.Errorf("purged in %d runs", run)
+			}
+			break
+		}
+		if err == nil || run == 10 {
+			t.Fatalf("run %d of %d steps: %v", run, steps, err)
+		}
+	}
+	if len(gone) < 2*files || left != 0 {
+		t.Fatalf("%d blobs given up, %d files left", len(gone), left)
+	}
+}
+
+// While one organization trashes, restores, deletes and hands on, it reads no other organization's
+// folders and files: under SERIALIZABLE whatever is read there could end one of its saves.
+func TestPurgesReadOneWorkspace(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only")
+	}
+	o, shared, _, _, _ := eraseFixture(t)
+	o.fill(t, o.teamB.ID, "", "other-", 3000, false)
+	o.fill(t, o.teamB.ID, "", "gone-", 3000, true)
+	cfg := o.cfg
+	cfg.DSN += "&enable_seqscan=off" // tables this small are read whole otherwise
+	d, err := drive.OpenMulti(o.ctx, testdb.Open(t, cfg), testdb.Key)
+	noErr(t, "open", err)
+	var head int64
+	for _, c := range []struct {
+		name string
+		run  func() error
+	}{
+		{"trash", func() error { return d.SetFolderTrash(o.ctx, "a1", shared.ID, true) }},
+		{"restore", func() error { return d.SetFolderTrash(o.ctx, "a1", shared.ID, false) }},
+		{"trash since", func() error { return d.SetFolderTrashSince(o.ctx, "a1", shared.ID, true, head) }},
+		{"purge", func() error { _, err := d.PurgeFolder(o.ctx, "a1", shared.ID); return err }},
+		{"erasure", func() error { _, err := d.EraseMembers(o.ctx); return err }},
+	} {
+		if c.name == "trash since" { // a change since then, elsewhere in the workspace
+			head = o.num(t, `SELECT MAX(seq) FROM drive_changes WHERE workspace=?`, shared.Workspace)
+			_, err := o.d.AddFolder(o.ctx, "a1", shared.Workspace, "", "Elsewhere")
+			noErr(t, "folder", err)
+		}
+		// What it read stays on record while this transaction, which began before it, goes on.
+		tx, err := o.db.BeginTx(o.ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+		noErr(t, "begin", err)
+		var n int
+		noErr(t, "snapshot", tx.QueryRow(`SELECT COUNT(*) FROM drive_blob_retire`).Scan(&n))
+		noErr(t, c.name, c.run())
+		much := strs(t, o.db, `SELECT c.relname||' '||l.locktype||' '||COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
+LEFT JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_class o ON o.oid=COALESCE(i.indrelid,c.oid)
+WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files') GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(*)>12 ORDER BY 1`)
+		tx.Rollback()
+		if len(much) > 0 {
+			t.Errorf("%s reads others' too: %v", c.name, much)
+		}
 	}
 }
 

@@ -30,10 +30,10 @@ func column(ctx context.Context, q RowsQueryer, query string, args ...any) ([]st
 	return out, rows.Err()
 }
 
-// treeFolders is a query for the folder ?1 and every descendant folder matching cond, a constant
+// treeFolders is a query for the folder ?1 of workspace ?2 and every descendant folder matching cond, a constant
 // SQL condition over alias d. UNION stops on a cycle left by older data.
 func treeFolders(cond string) string {
-	return `WITH RECURSIVE tree(id) AS (SELECT CAST(?1 AS TEXT) UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE ` + cond + `) SELECT id FROM tree`
+	return `WITH RECURSIVE tree(id) AS (SELECT CAST(?1 AS TEXT) UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE d.workspace=?2 AND ` + cond + `) SELECT id FROM tree`
 }
 
 // SetFolderTrash trashes a folder and everything live beneath it as one batch, or restores
@@ -74,9 +74,9 @@ func (s *Store) setFolderTrash(ctx context.Context, user, id string, trash bool,
 		}
 		if head != nil {
 			var changed bool
-			if err := tx.QueryRowContext(ctx, `WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE d.trashed=false)
-SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=?) OR EXISTS(SELECT 1 FROM drive_changes c WHERE c.workspace=? AND c.seq>? AND (c.item IN (SELECT id FROM tree) OR c.item IN (SELECT f.id FROM drive_files f JOIN tree t ON f.parent=t.id WHERE f.trashed=false)))`,
-				id, *head, workspace, workspace, *head).Scan(&changed); err != nil {
+			if err := tx.QueryRowContext(ctx, `WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE d.workspace=? AND d.trashed=false)
+SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=?) OR EXISTS(SELECT 1 FROM drive_changes c WHERE c.workspace=? AND c.seq>? AND (c.item IN (SELECT id FROM tree) OR c.item IN (SELECT f.id FROM drive_files f JOIN tree t ON f.parent=t.id WHERE f.workspace=? AND f.trashed=false)))`,
+				id, workspace, *head, workspace, workspace, *head, workspace).Scan(&changed); err != nil {
 				return err
 			}
 			if changed {
@@ -89,10 +89,10 @@ SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=
 		if trash {
 			batch, stamp, tree := uuid.NewString(), now(), treeFolders(`d.trashed=false`)
 			for _, q := range []string{ // the folders last: the files are found through them
-				`UPDATE drive_files SET trashed=true,trashed_at=?2,trash_batch=?3 WHERE trashed=false AND parent IN (` + tree + `)`,
-				`UPDATE drive_folders SET trashed=true,trashed_at=?2,trash_batch=?3 WHERE id IN (` + tree + `)`,
+				`UPDATE drive_files SET trashed=true,trashed_at=?3,trash_batch=?4 WHERE workspace=?2 AND trashed=false AND parent IN (` + tree + `)`,
+				`UPDATE drive_folders SET trashed=true,trashed_at=?3,trash_batch=?4 WHERE workspace=?2 AND id IN (` + tree + `)`,
 			} {
-				if _, err := tx.ExecContext(ctx, q, id, stamp, batch); err != nil {
+				if _, err := tx.ExecContext(ctx, q, id, workspace, stamp, batch); err != nil {
 					return err
 				}
 			}
@@ -113,12 +113,12 @@ SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=
 				}
 			}
 		}
-		tree := treeFolders(`d.trash_batch=?2`)
+		tree := treeFolders(`d.trash_batch=?3`)
 		for _, q := range []string{
-			`UPDATE drive_files SET trashed=false,trashed_at='',trash_batch='' WHERE trash_batch=?2 AND parent IN (` + tree + `)`,
-			`UPDATE drive_folders SET trashed=false,trashed_at='',trash_batch='' WHERE id IN (` + tree + `)`,
+			`UPDATE drive_files SET trashed=false,trashed_at='',trash_batch='' WHERE workspace=?2 AND trash_batch=?3 AND parent IN (` + tree + `)`,
+			`UPDATE drive_folders SET trashed=false,trashed_at='',trash_batch='' WHERE workspace=?2 AND id IN (` + tree + `)`,
 		} {
-			if _, err := tx.ExecContext(ctx, q, id, batch); err != nil {
+			if _, err := tx.ExecContext(ctx, q, id, workspace, batch); err != nil {
 				return restoreErr(err)
 			}
 		}
