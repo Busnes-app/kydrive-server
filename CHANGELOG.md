@@ -78,6 +78,10 @@ Interface and behaviour changes, newest first.
   for 90 days: a hash of the ID, the revision and the date (drive schema 61). An older update, or a
   sign-in from before, then has no effect. A newer one works as before. The server logs an update that
   it ignores because its revision is lower (`docs/PERMISSIONS.md`).
+- **A deleted person's username can be used again on a multi-tenant server.** Somebody who is deleted in
+  KyIdentity and invited again comes back with a new ID and usually the same username. KyDrive refused
+  that account while it kept the old one. The old account now gives up the name when it is deleted, and
+  is still shown by it. The new account starts empty. A disabled person keeps the name.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
