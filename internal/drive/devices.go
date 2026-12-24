@@ -37,6 +37,7 @@ const (
 	phoneCodeLife          = 120 * time.Second
 	deviceIdle             = 90 * 24 * time.Hour
 	deviceRevokedKeep      = 30 * 24 * time.Hour
+	deviceEndedKeep        = 365 * 24 * time.Hour // a device that is to wipe is told for this long
 	deviceTouch            = 5 * time.Minute
 	HostedVaultBrowserIdle = 8 * time.Hour
 	HostedVaultBrowserHard = 24 * time.Hour
@@ -52,7 +53,8 @@ type Device struct {
 	LastUsed int64  `json:"last_used"`
 }
 
-// ErrDeviceRevoked answers a revoked token for 30 days, telling the device whether to wipe.
+// ErrDeviceRevoked answers a revoked token for 30 days (365 if the device is to wipe), telling
+// the device whether to wipe.
 // WipePending is true while a queued wipe still awaits step-up confirmation: access is
 // denied immediately, and the API holds off sending final device_revoked with wipe=false so
 // the client retains its credential and retries until the wipe is confirmed.
@@ -511,8 +513,8 @@ func (s *Store) cachedDeviceKey(id, pubkey string) (*DeviceKey, error) {
 // DeviceUser returns the active principal a live device token belongs to. verify gets the device's
 // ID and enrolled key (nil for an unsigned device) and runs before anything else is revealed or
 // written, so a token without its key learns nothing and keeps nothing alive; its error is
-// returned as is. A token revoked in the last 30 days is ErrDeviceRevoked; anything else
-// unusable is ErrDenied.
+// returned as is. A token revoked in the last 30 days, or in the last 365 if the device is to
+// wipe, is ErrDeviceRevoked; anything else unusable is ErrDenied.
 func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id string, key *DeviceKey) error) (string, error) {
 	p, err := s.DeviceAuth(ctx, token, verify)
 	return p.UserID, err
@@ -528,13 +530,13 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced bool
+	var active, fenced, ended, gone bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+phoneOf("d")+` AND `+orgGone("d")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &gone)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DevicePrincipal{}, ErrDenied
+		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
 	if err != nil {
 		return DevicePrincipal{}, err
@@ -555,9 +557,15 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 			return DevicePrincipal{}, err
 		}
 	}
+	if gone {
+		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: true}
+	}
 	if revokedAt != 0 {
-		if t.Sub(time.Unix(revokedAt, 0)) < deviceRevokedKeep {
-			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow, WipePending: wipe == wipeQueued}
+		if wipe == wipeEnded && bar == HeldByCell {
+			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
+		}
+		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
+			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || wipe == wipeEnded && ended, WipePending: wipe == wipeQueued}
 		}
 		return DevicePrincipal{}, ErrDenied
 	}
@@ -626,12 +634,26 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 }
 
 // The drive_devices.wipe states: a revoked device is told to wipe only in wipeNow. wipeQueued is
-// a wipe the user asked for and has not yet confirmed with a step-up.
+// a wipe the user asked for and has not yet confirmed with a step-up. wipeEnded is a wipe while
+// the owner's own access is ended (EndUserAccess), decided each time the device asks.
+// Whatever the state, a phone wipes once its org is gone (orgGone).
 const (
 	wipeNone   = 0
 	wipeNow    = 1
 	wipeQueued = 2
+	wipeEnded  = 3
 )
+
+// revokedKeep is how long a revoked device is told so.
+func revokedKeep(wipe int64) time.Duration {
+	if wipe == wipeNow || wipe == wipeEnded {
+		return deviceEndedKeep
+	}
+	return deviceRevokedKeep
+}
+
+// revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
+const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (1,3) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
@@ -736,7 +758,7 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		if !s.Multi() {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE (revoked_at>0 AND revoked_at<?) OR (revoked_at=0 AND last_used<?)`, at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE `+revokedOut+` OR (revoked_at=0 AND last_used<?)`, at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()); err != nil {
 				return err
 			}
 		} else {
@@ -746,15 +768,18 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 			natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
 			natCreated := at.Add(-HostedNativeDeviceHard).Format(time.RFC3339Nano)
 			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE
-				(revoked_at>0 AND revoked_at<?)
+				`+revokedOut+`
 				OR (revoked_at=0 AND platform=? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))
 				OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
-				at.Add(-deviceRevokedKeep).Unix(),
+				at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceRevokedKeep).Unix(),
 				VaultBrowserPlatform, vbIdle, nowUnix, vbCreated,
 				VaultBrowserPlatform, natIdle, nowUnix, natCreated,
 			); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
+			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE expires<?`, at.Unix())
 		return err

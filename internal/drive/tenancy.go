@@ -251,6 +251,12 @@ func orgsRead(within time.Duration) string {
 		int64((OrgsMaxAge-within)/time.Second)+1, int64((OrgsMaxAge+clockSlack)/time.Second))
 }
 
+// OrgsRead reports whether any replica's org poll succeeded within the last within.
+func (s *Store) OrgsRead(ctx context.Context, within time.Duration) (ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT `+orgsRead(within)).Scan(&ok)
+	return ok, err
+}
+
 // orgUnread is the prefix of the server_settings key that holds one org (HoldOrg); its value names
 // the hold.
 const orgUnread = "org_unread:"

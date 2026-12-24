@@ -463,6 +463,34 @@ func (v *uploadVault) put(d *signer, user string, key *hybridsig.PrivateKey, fil
 	v.complete(d, u.ID, 204)
 }
 
+// A person disabled and enabled again is back in their encrypted workspaces: they link a device anew,
+// their account key is the one the members know, and they read what they saved before and write. (A
+// manager's browser that opened the workspace meanwhile took them out: TestWorkspaceMembersKeepsThePaused.)
+func TestEditorIsBackAfterBeingDisabled(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	file, before := uuid.NewString(), v.seal([]byte("before"))
+	v.put(v.ed, "usr_upzed", v.edKey, file, 1, before)
+	if _, err := testdb.Open(t, v.cfg.Database).ExecContext(t.Context(), `UPDATE users SET sso_provider='kysignon',sso_subject='sub-zed' WHERE id='usr_upzed'`); err != nil {
+		t.Fatal(err)
+	}
+	for i, active := range []bool{false, true} {
+		if _, err := v.st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{ID: "usr_upzed", Provider: "kysignon", Subject: "sub-zed", Username: "upzed", Active: active, Revision: int64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+		v.call(v.ed, "GET", "/api/vaults/"+v.head.Vault+"/records", nil, 401)
+	}
+	back := linkSigned(t, v.srv, loginAsExisting(t, v.srv, v.st, "upzed"), v.ed.origin)
+	v.call(back, "GET", "/api/vaults/"+v.head.Vault+"/records", nil, 200)
+	if got := v.call(back, "GET", "/api/vault-keys/usr_upzed", nil, 200); !strings.Contains(got.Body.String(), v.edAge.Recipient().String()) {
+		t.Fatalf("another account key: %s", got.Body)
+	}
+	if got := v.call(back, "GET", "/api/vaults/"+v.head.Vault+"/files/"+file+"/versions/1", nil, 200); !bytes.Equal(got.Body.Bytes(), before) {
+		t.Fatalf("read %d other bytes", got.Body.Len())
+	}
+	v.put(back, "usr_upzed", v.edKey, file, 2, v.seal([]byte("after")))
+}
+
 func (v *uploadVault) deletion(user string, key *hybridsig.PrivateKey, file, action string, revision int64) vault.Deletion {
 	v.t.Helper()
 	return v.op(user, key, vault.Deletion{Action: action, Kind: vault.FileItem, Revision: revision}, file)

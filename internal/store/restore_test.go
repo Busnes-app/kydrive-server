@@ -90,7 +90,7 @@ func TestResetAfterRestore(t *testing.T) {
 		if err := s.ResetAfterRestore(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for _, table := range []string{"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes", "drive_service_tokens", "drive_links", "drive_link_users", "drive_editor_sessions", "drive_editor_documents", "drive_editor_saves", "drive_upload_sessions", "drive_upload_segments", "drive_upload_receipts"} {
+		for _, table := range []string{"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_ended_devices", "drive_device_codes", "drive_service_tokens", "drive_links", "drive_link_users", "drive_editor_sessions", "drive_editor_documents", "drive_editor_saves", "drive_upload_sessions", "drive_upload_segments", "drive_upload_receipts"} {
 			var n int
 			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != 0 {
 				t.Errorf("%s contains restored grants: %d, %v", table, n, err)

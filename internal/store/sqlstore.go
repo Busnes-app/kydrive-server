@@ -126,7 +126,7 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 		}
 		defer tx.Rollback()
 		for _, table := range []string{
-			"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes",
+			"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_ended_devices", "drive_device_codes",
 			"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
 			"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
 			"drive_vault_upload_segments", "drive_vault_uploads",
@@ -605,6 +605,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
+				if d.KeepFiles {
+					if err = u.store.drive.DropOldWipes(ctx, tx, id); err != nil {
+						return nil, err
+					}
+				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
 					err = u.directoryRowMissing(ctx, tx, res, id, d.Revision)
@@ -623,7 +628,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
-				if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+				end := u.store.drive.EndUserAccess
+				if d.KeepFiles {
+					end = u.store.drive.RevokeUserCredentials
+				}
+				if err := end(ctx, tx, id); err != nil {
 					return nil, err
 				}
 			}
@@ -727,6 +736,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 		if err := u.directoryRowMissing(ctx, tx, res, id, revision); err != nil {
 			return err
 		}
+		if err := u.store.drive.EndDeletedUser(ctx, tx, id); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 }
@@ -763,7 +775,7 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 				return err
 			}
-			if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+			if err := u.store.drive.EraseUserAccess(ctx, tx, id); err != nil {
 				return err
 			}
 		}

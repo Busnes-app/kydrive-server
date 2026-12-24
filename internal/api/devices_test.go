@@ -247,12 +247,16 @@ func TestDeviceToken(t *testing.T) {
 		t.Fatalf("unlocked revoke: %s", got.Body.String())
 	}
 
-	// After 30 days a revoked token is a plain 401; so is one idle for 90 days.
-	rawDB(t, cfg, `UPDATE drive_devices SET revoked_at=? WHERE revoked_at>0`, time.Now().Add(-31*24*time.Hour).Unix())
-	got = send(t, srv, "GET", "/api/drive/workspaces", "", nil, token)
-	expect(got, 401, "old revocation")
-	if strings.Contains(got.Body.String(), "wipe") {
-		t.Fatalf("old revocation still wipes: %s", got.Body.String())
+	// After 30 days a revoked token is a plain 401, after 365 one that is to wipe; so is one idle for 90 days.
+	for days, want := range map[int]map[string]bool{31: {token: true, second: false}, 366: {token: false, second: false}} {
+		rawDB(t, cfg, `UPDATE drive_devices SET revoked_at=? WHERE revoked_at>0`, time.Now().AddDate(0, 0, -days).Unix())
+		for device, told := range want {
+			got = send(t, srv, "GET", "/api/drive/workspaces", "", nil, device)
+			expect(got, 401, "old revocation")
+			if strings.Contains(got.Body.String(), "device_revoked") != told {
+				t.Fatalf("%d days after the revocation, told %v: %s", days, told, got.Body.String())
+			}
+		}
 	}
 	idle := linkDevice(t, srv, user)
 	rawDB(t, cfg, `UPDATE drive_devices SET last_used=? WHERE revoked_at=0`, time.Now().Add(-91*24*time.Hour).Unix())

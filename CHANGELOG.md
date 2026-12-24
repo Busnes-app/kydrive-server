@@ -17,6 +17,25 @@ Interface and behaviour changes, newest first.
   was lost, the page could show an error although the change was saved, and a proxy that answered in
   place of the server could make a change look saved that was not. The page now looks in the checked
   history for exactly the change it signed, and only that decides.
+- **Phones of a deleted organization, or of a member who deleted their account, erase their KyDrive
+  files.** Once KyIdentity lists an organization as deleted, which nothing can undo, every phone
+  linked in it is told to erase its files when it next asks, for 365 days from the purge, whatever
+  the removal policy says. The purge records this first and deletes nothing if that fails. While a
+  deletion is only scheduled, or the organization is suspended, unpaid, missing from the list or
+  can't be read, no phone is told that. The phones of a member who deletes only their own account are
+  told the same, at once. Computers are only unlinked and keep their files. Hosted servers only.
+- **`/readyz` says when KyDrive has stopped hearing from KyIdentity.** On a hosted server the
+  answer stays `200` and gets `"tenancy_sync":"failing"` once no replica has read KyIdentity's
+  organizations for five minutes. After a day without a reading KyDrive refuses everybody.
+- **Computers and phones of a disabled or deleted account remove their synced files.** They used
+  to be unlinked and keep them. The answer is decided when the device asks: if the account is
+  active again by then, the files stay and the device is linked anew. A device that was offline
+  is told for 365 days (it was 30), also when the account's data is gone by then; for that KyDrive
+  keeps the hash of the device's token, a date and whether to remove, and nothing about the
+  person. This also holds for a removal the person asked for. No files are removed for a suspended
+  organization, a sign-out everywhere, a password change or a KyIdentity or KyDrive restored from a
+  backup. An administrator's locked "keep files" policy goes on counting here. Drive schema 59 adds
+  `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
