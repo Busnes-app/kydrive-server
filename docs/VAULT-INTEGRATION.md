@@ -419,6 +419,7 @@ it, all encrypted before anything leaves the browser.
   missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
   backup may be in it again, and the server can't know. The confirmation names the list by the hash of
   its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
+  A manager's page shows the list, with **Remove** beside each person, and **These people are right**.
   Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can
   save in it.
 

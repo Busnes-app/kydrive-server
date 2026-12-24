@@ -22,7 +22,7 @@ import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, start
 import { secureFetch } from '../api';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { PublicLinkDialog } from './PublicLinkDialog';
-import { Notices, People, isLastManager } from './people';
+import { Notices, People, Restored, isLastManager } from './people';
 import { serial } from './serial';
 import { isGone } from './client';
 import type { Entitled, FolderMember, Invite, Item, Kept, PeopleFolder, Unplaced, VaultConfig, VaultSession } from './client';
@@ -154,10 +154,14 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
   const [renaming, setRenaming] = useState<string | null>(null);
   const [tidying, setTidying] = useState(false);
   const gone = who.some(isGone);
+  // The list of people a manager has to look through first, after a restore (VaultSession.unconfirmed).
+  // It stays on the screen while a change closes the folder for a moment and opens it again.
+  const [unconfirmed, setUnconfirmed] = useState<{ list: string; mine: boolean } | null>(null);
+  const managed = !who.length || who.some(m => m.role === 'manager' && !isGone(m));
   const role = session && phase === 'ready' ? session.role() : '';
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
-  const canEdit = (role === 'editor' || role === 'manager') && !assurance.held && !gone;
-  const canPurge = role === 'manager' && !gone;
+  const canEdit = (role === 'editor' || role === 'manager') && !assurance.held && !gone && !unconfirmed;
+  const canPurge = role === 'manager' && !gone && !unconfirmed;
 
   // While a write or an upload is under way, leaving or reloading the page asks first: an upload
   // whose version is saved but whose file is not yet placed in its folder would be lost.
@@ -235,6 +239,8 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
     setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
     setItems(inTrash ? all.filter(i => i.state === 'trashed') : s.list(place).filter(i => i.state === 'live'));
     setPeople(s.members());
+    setUnconfirmed(s.unconfirmed() ? { list: s.unconfirmed(), mine: s.role() === 'manager' } : null);
+    setNotice(s.restoreNotice());
     const a = s.assurance();
     setAssurance(a);
     // Reduced assurance is asked before use on every path: a refresh or a write whose check
@@ -267,7 +273,6 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
     if (shown.current.vault !== vault) return;
     setWaiting(left.waiting); setUnplaced(left.unplaced); setParent(''); setPath([]); setTrash(false);
     show(s, '', false);
-    setNotice(s.restoreNotice());
     // Reduced assurance (§4.5): nothing earlier to compare with, so the user chooses.
     setPhase(s.assurance().reduced ? 'reduced' : 'ready');
   }, [workspace.kind, !shared, onBound, onPlaintext, show]);
@@ -380,7 +385,7 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
   const openRestored = (shown: AckRequired) => session && run(async () => {
     setAck(null); setPhase('opening');
     await serial(() => session.acknowledge(shown.ack));
-    show(session, '', false); setNotice(session.restoreNotice()); setPhase(session.assurance().reduced ? 'reduced' : 'ready');
+    show(session, '', false); setPhase(session.assurance().reduced ? 'reduced' : 'ready');
   });
   // act runs a tree change and shows the verified result.
   const act = (action: (s: VaultSession) => Promise<unknown>) => {
@@ -607,7 +612,7 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
     </section>
     : rolled ? <section className="panel" role="alert" aria-labelledby="vault-rolled-heading">
       <h2 id="vault-rolled-heading">These files are older than before</h2>
-      <p className="alert alert-error">{shared && who.length && !who.some(m => m.role === 'manager' && !isGone(m)) ? LOST : say(rolled.message)}</p>
+      <p className="alert alert-error">{shared && !managed ? LOST : say(rolled.message)}</p>
       {rolled.canAccept && offer === 'none' && <p>No restore was announced for this drive. Contact your administrator.</p>}
       {rolled.canAccept && offer && offer !== 'none' && <>
         <p>Your administrator announced a restore from a backup. If you accept the restored copy, {range(offer)} are lost for everyone.</p>
@@ -708,6 +713,7 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
 
   const filesView = ready ? <>
     {shared && <Notices members={who} user={user} manager={role === 'manager'} tidying={tidying} invited={invited} onPeople={() => setPeopleOpen(true)} onForgetInvited={() => { session?.invite([]); setInvited([]); }} onNewFolder={shared.onNewFolder} />}
+    {shared && session && unconfirmed?.mine && <Restored session={session} list={unconfirmed.list} members={who} checked={people} user={user} act={changePeople} />}
     {!shared && people.length > 0 && <details className="panel" style={{ marginBottom: '1rem' }}>
       <summary>People in this workspace ({people.filter(p => p.verified).length} of {people.length} verified)</summary>
       <p>Compare a person's safety number with them in person or on a call you trust; they see the same number for you. It changes if either key changes.</p>
@@ -778,7 +784,7 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
     </header>
     {message && <div style={{ marginBottom: '1rem' }}><Alert>{say(message)}</Alert></div>}
     {news && <div style={{ marginBottom: '1rem' }}><Alert tone="info">{news}{news.includes('joined') && <> <button className="btn-link" onClick={() => setPeopleOpen(true)}>Show safety numbers</button></>}</Alert></div>}
-    {notice && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{say(notice)}</p>}
+    {notice && managed && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{say(notice)}</p>}
     {settings ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>
       <Tabs.List className="tabs" aria-label="Workspace views">
         <Tabs.Tab value="files" className="tab">Files</Tabs.Tab>

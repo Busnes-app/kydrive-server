@@ -200,7 +200,8 @@ const NOT_MANAGER = 'You can no longer manage this folder.';
 export const otherKey = (name: string) => `This browser has seen another key for ${name}. Someone may be trying to read these files, so ${name} can't be added. Ask them before you go on.`;
 const CHANGING = 'Other people are changing this folder right now. Try again in a moment.';
 export const FOLDER_LIMIT = (max: number) => `You can be in at most ${max} encrypted folders.`;
-const RESTORE_READING = 'This folder was restored from a backup. You can read it; changes wait until somebody who manages it opens it.';
+const RESTORE_READING = 'This folder was restored from a backup. You can read it; changes wait until somebody who manages it has checked who is in it.';
+const LIST_CHANGED = 'The people in this folder have changed. Check the list again.';
 
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
@@ -357,6 +358,8 @@ export class VaultSession {
   // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
   private pending: Pending = { feed: false, membership: false };
   private notice = '';
+  // fed is the witness checkpoint of the feed that the last passed check used.
+  private fed?: Checkpoint;
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
   private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
@@ -1678,6 +1681,7 @@ export class VaultSession {
     return this.saved(() => this.locked(vault, async () => {
       if (this.verified !== vault) await this.check();
       this.verified = '';
+      if (this.unconfirmed()) throw new Error(RESTORE_READING); // without an intent that would stay cancelled
       const members = async () => Date.now() - this.membersAt < 30_000 ? this.need(vault).checkpoint : this.fresh();
       this.settled();
       const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry(members) });
@@ -1721,21 +1725,38 @@ export class VaultSession {
   // this browser's check passed: the membership mark by an empty replay at the witness's head
   // (refused if members changed since the backup), then the feed fence with the checkpoint that
   // check used. Only a manager may; anyone else sees that the workspace is read-only until one does.
-  // (A hosted server does not even give them the feed: feedPage.)
+  // (A hosted server does not even give them the feed: feedPage.) A folder that people share is
+  // opened for reading by whoever comes first, and for writing by confirmPeople alone.
   private async finishRestore(feedCheckpoint: Checkpoint) {
     this.notice = '';
+    this.fed = feedCheckpoint;
     if (!this.pending.feed && !this.pending.membership) return;
-    const { vault } = this.need();
-    if (this.role() !== 'manager') {
-      if (!this.people()) { this.notice = RESTORE_PENDING; return; }
-      // For reading: writing needs a manager.
-      if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
-      this.notice = RESTORE_READING;
-      return;
-    }
+    const { vault } = this.need(), people = this.people(), manager = this.role() === 'manager';
+    if (!manager && !people) { this.notice = RESTORE_PENDING; return; }
     if (this.pending.membership) await this.replayUnchanged(await this.fresh());
     if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
-    this.pending = { feed: false, membership: false };
+    if (!people) this.pending.feed = false;
+    else if (this.pending.feed && !manager) this.notice = RESTORE_READING;
+  }
+
+  // unconfirmed is the hash of the open folder's signed list of people while the folder is read-only
+  // after a restore, '' otherwise. Whoever left after the backup may be in that list again.
+  unconfirmed(): string { return this.pending.feed && this.people() ? this.need().checkpoint.head.hash : ''; }
+
+  // confirmPeople opens the folder for writing again, once a manager who saw the list with this hash
+  // says that it is right. The server refuses a list that has changed since.
+  async confirmPeople(list: string): Promise<void> {
+    const { vault } = this.need();
+    return this.saved(() => this.locked(vault, async () => {
+      await this.check();
+      if (!this.unconfirmed()) return; // another page did
+      try { await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: this.fed, members: list }); } catch (e) {
+        if (!(e instanceof HttpError && e.status === 409)) throw e;
+        await this.reopen(vault);
+        throw new Error(LIST_CHANGED);
+      }
+      this.pending.feed = false;
+    }));
   }
 
   // replayUnchanged clears a restored vault's membership mark with an empty replay at the witness's
@@ -1866,7 +1887,7 @@ export class VaultSession {
         const stops = this.stops;
         try {
           return await turn(async () => {
-            if (this.active) this.need(target);
+            if (this.active) { this.need(target); if (this.unconfirmed()) throw new Error(RESTORE_READING); }
             // An open the stop cut short, here or by the user, leaves no vault open.
             if (reopen || waited && !this.active) { await this.reopen(target); reopen = false; }
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);

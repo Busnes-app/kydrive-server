@@ -304,6 +304,52 @@ describe('people folders: the client', () => {
     expect(s.restoreNotice()).toContain('You can read it');
   });
 
+  it('writes nothing after a restore before a manager confirmed exactly the list of people they saw', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben'), member('cleo')]);
+    fake.feedFenced.add(T); fake.restored.add(T);
+    const s = await opened(await ready()), seen = s.unconfirmed();
+    const file = (name: string) => s.upload(T, '', new File([name], name), name, () => {});
+    expect([seen, s.restoreNotice(), fake.confirms.length]).toEqual(['h1', '', 1]);
+    await expect(file('a.txt')).rejects.toThrow('This folder was restored from a backup');
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'New' })).rejects.toThrow('This folder was restored from a backup');
+    expect([posts('/uploads').length, posts('/items/').length, fake.cancels.length]).toEqual([0, 0, 0]);
+    // Taking somebody out makes another list, which has to be looked at in turn.
+    await s.removePerson('ben');
+    await expect(s.confirmPeople(seen)).rejects.toThrow('The people in this folder have changed. Check the list again.');
+    // So does a change by somebody else, which only the server knows of yet.
+    const next = s.unconfirmed();
+    expect(next).toBe('h2');
+    const inner = fake.fetch;
+    let moved = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!moved && String(input).endsWith('/feed/confirm') && (await new Response(init?.body).text()).includes('members')) { moved = true; fake.sign(T, 'u1', [member('u1', 'manager')]); }
+      return inner(input, init);
+    });
+    await expect(s.confirmPeople(next)).rejects.toThrow('The people in this folder have changed. Check the list again.');
+    expect([s.unconfirmed(), s.members()]).toEqual(['h3', []]);
+    expect(fake.feedFenced.has(T)).toBe(true);
+    await s.confirmPeople('h3');
+    expect([s.unconfirmed(), fake.feedFenced.has(T)]).toEqual(['', false]);
+    await file('a.txt');
+    expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
+    const before = fake.confirms.length;
+    await s.confirmPeople('h3'); // another page was first
+    expect(fake.confirms.length).toBe(before);
+  });
+
+  it('waits for the list also after a manager accepted that files are lost', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben')]);
+    const s = await opened(await ready());
+    fake.feedFenced.add(T);
+    fake.outcomes = [{ code: 'rolled_back' }];
+    await expect(s.loadTree()).rejects.toThrow('older than');
+    const offer = await s.discardOffer();
+    await s.acceptRestart(offer!);
+    expect([fake.restarts.length, s.unconfirmed()]).toEqual([1, 'h1']);
+    await s.confirmPeople('h1');
+    expect(s.unconfirmed()).toBe('');
+  });
+
   it('forgets who was chosen when the user signs out, and never stores a name in the clear', async () => {
     fake.addFolder(T, 'Budget', [member('u1', 'manager')]);
     const s = await opened(await ready());
@@ -595,6 +641,89 @@ describe('people folders: the pages', () => {
     } finally { vi.restoreAllMocks(); }
   });
 
+  it('asks a manager after a restore who is in the folder, and opens it for changes only then', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo')]);
+    fake.feedFenced.add(T);
+    const s = await page('Budget');
+    const box = within(await screen.findByRole('region', { name: 'This folder was restored from a backup' }));
+    expect(box.getByText('People who left or were removed since then may be in it again. Check who is in it. Until then nobody can add or change files.')).toBeTruthy();
+    expect(box.getAllByRole('listitem').map(li => li.querySelector('.item-title')!.textContent)).toEqual(['Ann (you)', 'Ben', 'Cleo']);
+    expect(box.getByText(`cleo@acme.example · key ${fp.cleo.toUpperCase().slice(0, 4)} ${fp.cleo.toUpperCase().slice(4, 8)}`)).toBeTruthy();
+    const change = () => [screen.queryAllByRole('button', { name: 'Upload files' }), screen.queryAllByRole('button', { name: 'New' })].map(b => b.length > 0);
+    expect(change()).toEqual([false, false]);
+    fireEvent.click(box.getByRole('button', { name: 'Remove Cleo from folder' }));
+    await click('Remove');
+    await waitFor(() => expect(box.queryByText('Cleo')).toBeNull());
+    expect([who(), fake.feedFenced.has(T)]).toEqual([['ben:manager', 'u1:manager'], true]);
+    // Somebody else changed the people meanwhile: the list on the screen is not theirs any more.
+    fake.sign(T, 'ben', [member('ben', 'manager'), member('u1', 'manager'), member('cleo')]);
+    fireEvent.click(await box.findByRole('button', { name: 'These people are right' }));
+    expect(await box.findByText('The people in this folder have changed. Check the list again.')).toBeTruthy();
+    expect(await box.findByText('Cleo')).toBeTruthy();
+    expect(fake.feedFenced.has(T)).toBe(true);
+    fireEvent.click(box.getByRole('button', { name: 'These people are right' }));
+    expect(await screen.findByText('Files can be added and changed again.')).toBeTruthy();
+    expect([screen.queryByRole('button', { name: 'These people are right' }), s.unconfirmed(), fake.feedFenced.has(T)]).toEqual([null, '', false]);
+    expect(change()).toEqual([true, true]);
+  });
+
+  it('takes who left out by itself after a restore, and lets nobody call a list right that still has them', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo')]);
+    fake.feedFenced.add(T); fake.folders.get(T)!.left.push('cleo');
+    let go = () => {};
+    const held = new Promise<void>(r => { go = r; }), inner = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith(`/${T}/records`)) await held;
+      return inner(input, init);
+    });
+    await page('Budget');
+    const right = () => screen.getByRole('button', { name: 'These people are right' }) as HTMLButtonElement;
+    await waitFor(() => expect(right().disabled).toBe(true));
+    expect([screen.queryByRole('button', { name: 'Remove Cleo from folder' }), !!screen.queryByRole('button', { name: 'Remove Ben from folder' })]).toEqual([null, true]);
+    go();
+    await waitFor(() => expect(right().disabled).toBe(false));
+    expect(who()).toEqual(['ben:manager', 'u1:manager']);
+    expect(fake.feedFenced.has(T)).toBe(true); // still the manager's word
+  });
+
+  it('offers nothing in the trash after a restore, until the people are confirmed', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager')]);
+    const s = await opened(await ready()), item = crypto.randomUUID();
+    await s.change({ Action: 'create', Kind: 'folder', Item: item, Parent: '', Name: 'Old' });
+    await s.change({ Action: 'trash', Kind: 'folder', Item: item });
+    await pageWith(s, () => { fake.feedFenced.add(T); });
+    await screen.findByRole('button', { name: 'These people are right' });
+    await click('Trash');
+    await screen.findByText('Old');
+    const offered = () => ['Restore', 'Delete permanently'].map(name => screen.queryAllByRole('button', { name }).length);
+    expect(offered()).toEqual([0, 0]);
+    await click('These people are right');
+    await screen.findByText('Files can be added and changed again.');
+    if (!screen.queryByText('Old')) await click('Trash');
+    await waitFor(() => expect(offered()).toEqual([1, 1]));
+  });
+
+  it('shows the others after a restore what changes wait for, until a manager has checked', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    fake.feedFenced.add(T);
+    await page('Budget');
+    const waits = 'This folder was restored from a backup. You can read it; changes wait until somebody who manages it has checked who is in it.';
+    expect(screen.getByText(waits)).toBeTruthy();
+    expect([screen.queryByRole('button', { name: 'Upload files' }), screen.queryByRole('button', { name: 'These people are right' })]).toEqual([null, null]);
+    fake.feedFenced.delete(T); // Ben did
+    await click('Refresh');
+    await waitFor(() => expect(screen.queryByText(waits)).toBeNull());
+    expect(screen.getAllByRole('button', { name: 'Upload files' }).length).toBeGreaterThan(0);
+  });
+
+  it('promises nothing after a restore where nobody can manage the folder any more', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    fake.gone = ['ben']; fake.feedFenced.add(T);
+    await page('Budget');
+    expect(await screen.findByText('No one can manage this folder any more.')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('changes wait until');
+  });
+
   it('says why a restored folder stays closed when nobody can confirm it', async () => {
     fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
     fake.gone = ['ben'];
@@ -602,6 +731,15 @@ describe('people folders: the pages', () => {
     s.close();
     await pageWith(s, () => { fake.outcomes = [{ code: 'rolled_back' }]; });
     expect(await screen.findByText(/^This folder was restored from a backup that is missing its newest changes\./)).toBeTruthy();
+  });
+
+  it('does not say that nobody can confirm it while somebody can', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    const s = await opened(await ready());
+    s.close();
+    await pageWith(s, () => { fake.outcomes = [{ code: 'rolled_back' }]; });
+    expect(await screen.findByRole('heading', { name: 'These files are older than before' })).toBeTruthy();
+    expect(screen.queryByText(/nobody can any more/)).toBeNull();
   });
 
   it('calls a folder a folder when it can\'t be checked', async () => {

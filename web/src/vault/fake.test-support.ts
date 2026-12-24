@@ -550,7 +550,7 @@ export class FakeVault {
       const log = decodeURIComponent(m[1]);
       if (method === 'GET') return this.checkpoints.has(log) ? json(this.checkpoints.get(log)) : json({ error: 'Not found' }, 404);
       const receipts = text() as { link: { sequence: number } }[];
-      this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+      this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' + receipts[receipts.length - 1].link.sequence }, issued_ms: Date.now(), signature: 'c2ln' });
       return json(this.checkpoints.get(log));
     }
     if ((m = path.match(/^\/api\/vaults\/([^/]+)\/(.+)$/))) {
@@ -597,7 +597,7 @@ export class FakeVault {
         const body = text() as { restart: { epoch: number } }, list = this.feed.get(vault) ?? [];
         this.restarts.push(body);
         this.feed.set(vault, [...list, { seq: list.length + 1, restart: this.swapRestart(body.restart) }]);
-        this.feedFenced.delete(vault);
+        if (!this.folders.has(vault)) this.feedFenced.delete(vault);
         return json(null, 204);
       }
       if (rest === 'replay') {
@@ -612,11 +612,14 @@ export class FakeVault {
         return json({ log: 'log-' + vault, sequence: all.length, hash: 'h' + all.length, restored: false });
       }
       if (rest === 'feed/confirm') {
-        const cp = (text() as { checkpoint: { head: { log: string; sequence: number } } }).checkpoint;
+        const { checkpoint: cp, members } = text() as { checkpoint: { head: { log: string; sequence: number } }; members?: string };
         this.confirms.push(cp);
         if (this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
-        if (cp.head.log !== 'feed-' + vault || cp.head.sequence !== (this.feed.get(vault) ?? []).length + 1) return json({ error: 'Vault state changed' }, 409);
-        this.feedFenced.delete(vault);
+        const entries = this.feed.get(vault) ?? [], last = entries.map(e => !!e.restart).lastIndexOf(true);
+        if (cp.head.log !== feedLog(vault, entries[last]?.restart?.epoch ?? 0) || cp.head.sequence !== entries.length - Math.max(last, 0) + 1) return json({ error: 'Vault state changed' }, 409);
+        // A folder that people share opens for writing only for a manager who names its list.
+        if (members !== undefined && members !== 'h' + recs.length) return json({ error: 'Vault state changed' }, 409);
+        if (!this.folders.has(vault) || members) this.feedFenced.delete(vault);
         return json(null, 204);
       }
       if (rest === 'feed' && this.hosted && (this.feedFenced.has(vault) || this.restored.has(vault)) && recs[recs.length - 1].state.members.find(x => x.user === this.user)?.role !== 'manager')
