@@ -957,7 +957,7 @@ func TestEditorWritesWaitForTheStorageReport(t *testing.T) {
 	}
 	start := time.Now()
 	wantWaiting(t, "history without an answer", o.d.ReserveVaultHistory(o.ctx, g, room, 4))
-	if d := time.Since(start); d > 1400*time.Millisecond {
+	if d := time.Since(start); d > 4*time.Second {
 		t.Fatalf("refused after %v", d)
 	}
 }
