@@ -189,8 +189,21 @@ configuration fingerprint; credential rotation does not change the destination i
 Every object is under `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` (owner, 2026-11-28: one bucket per cell can serve every suite app; a KyDrive purge, list or GC never addresses keys outside the prefix, `TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`; no live hosted install existed, so no object moved): `blobs/`, `staging/` or `view/`. The home is fixed after KyIdentity assigns it. The replica configuration check must approve the cell list before activation; a refused
 startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost
-peer resolves only through that org's `home_region`. Configure a bucket lifecycle rule to
-abort incomplete multipart uploads left by a killed process.
+peer resolves only through that org's `home_region`.
+
+Configure this lifecycle rule on the bucket. It aborts the multipart uploads that a killed process
+left, which cost storage and appear in no list of objects. No write of KyDrive lasts longer than three
+hours, so never set less than one day. Setting a lifecycle configuration replaces the whole one: add
+the rule to those the bucket has. A rule with the same part for the whole bucket is enough.
+
+```xml
+<Rule>
+  <ID>abort-incomplete-uploads</ID>
+  <Filter><Prefix></Prefix></Filter>
+  <Status>Enabled</Status>
+  <AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+</Rule>
+```
 
 A file larger than 64 MiB goes to the bucket in parts while it arrives, so an upload takes at most
 64 MiB in `<KY_DATA_DIR>/object-spool`. Drafts a killed process left there are removed hourly, once

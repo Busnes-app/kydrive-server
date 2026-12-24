@@ -18,6 +18,9 @@ Interface and behaviour changes, newest first.
   waited until KyDrive was on again. It still waits while the organization's deletion is scheduled.
 - **The witness routes ask which encrypted workspace a log belongs to** and pass on only its own logs. A page
   that was open during the update asks to be reloaded.
+- **On PostgreSQL a request ends a database statement that takes longer than one minute** and answers `503`, so
+  a stuck one gives its connection back. Personal exports, backups, background jobs, erasures, migrations and
+  commands have no such limit.
 - **A server that is shutting down waits for a public link's upload to be saved,** as for other uploads.
 - **Download all my files.** The files view has a button that saves the newest version of every
   file, with its real name and folders, from every encrypted workspace that is ticked. Chrome and
