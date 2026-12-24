@@ -744,7 +744,7 @@ const maxFenceBatches = 20
 // PruneDevices deletes devices past revocation retention or idle/hard lifetime limits and
 // expired device codes. Before it removes an expired logout fence it ends what the fence still
 // covers, in bounded batches (ReconcileLogoutFences), so an interrupted logout never revives
-// a stranded device or code.
+// a stranded device or code. What a device of a deleted org is told stays (recordGoneDevices).
 func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	at = at.UTC()
 	for more, i := true, 0; more && i < maxFenceBatches; i++ {
@@ -757,26 +757,26 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		}
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if !s.Multi() {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE `+revokedOut+` OR (revoked_at=0 AND last_used<?)`, at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()); err != nil {
-				return err
-			}
-		} else {
+		out, args := revokedOut+` OR (revoked_at=0 AND last_used<?)`, []any{at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()}
+		if s.Multi() {
 			nowUnix := at.Unix()
 			vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()
 			vbCreated := at.Add(-HostedVaultBrowserHard).Format(time.RFC3339Nano)
 			natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
 			natCreated := at.Add(-HostedNativeDeviceHard).Format(time.RFC3339Nano)
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE
-				`+revokedOut+`
+			out = revokedOut + `
 				OR (revoked_at=0 AND platform=? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))
-				OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
-				at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceRevokedKeep).Unix(),
+				OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`
+			args = append(args[:2],
 				VaultBrowserPlatform, vbIdle, nowUnix, vbCreated,
-				VaultBrowserPlatform, natIdle, nowUnix, natCreated,
-			); err != nil {
-				return err
-			}
+				VaultBrowserPlatform, natIdle, nowUnix, natCreated)
+		}
+		// The purge that records what a deleted org's devices are told may still be waiting.
+		if err := s.recordGoneDevices(ctx, tx, out, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE `+out, args...); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
 			return err
