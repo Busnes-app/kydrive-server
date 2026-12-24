@@ -101,6 +101,7 @@ func (c *closedVault) want(when string, d *signer, want map[string]int) {
 }
 
 var (
+	files200 = map[string]int{"version": 200, "latest": 200, "tree": 200} // after a key change, when an open editor starts anew
 	readable = map[string]int{"version": 200, "latest": 200, "tree": 200, "deletions": 200, "editor": 200, "check": 204, "session": 200}
 	hidden   = map[string]int{"version": 404, "latest": 404, "tree": 404, "deletions": 404, "editor": 404, "check": 404, "session": 404, "relay read": 403, "relay write": 403, "checkpoint read": 403}
 )
@@ -392,6 +393,10 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	confirm(signCheckpoint(t, c.uploadVault, other, 0), 409)                           // the witness saw more
 	confirm(signCheckpoint(t, c.uploadVault, files.Head, time.Now().UnixMilli()), 409) // a witness that lost something
 	confirm(files, 204)
+	confirm(files, 204) // each member's page confirms at each opening, and it is one event
+	if n := c.count(`SELECT COUNT(*) FROM drive_events WHERE action='vault.feed_confirmed_reading'`); n != 1 {
+		t.Errorf("%d events for one confirmation", n)
+	}
 	open := maps.Clone(readable)
 	open["relay read"], open["relay write"], open["checkpoint read"] = 204, 409, 404
 	c.want("opened for reading", c.ed, open)
@@ -402,9 +407,9 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	c.expect("restored again", c.ed, true)
 }
 
-// One member who is no manager opens it for everybody, but only for reading, and only until the next
-// restore. With a manager it is open again.
-func TestReadingOnlyUntilAManagerOpensThePeopleFolder(t *testing.T) {
+// Any member opens it for everybody, but only for reading, and only until the next restore. It is open
+// for writing again once a manager has said that the list of people is right, for exactly that list.
+func TestReadingOnlyUntilAManagerConfirmsThePeople(t *testing.T) {
 	t.Parallel()
 	c := newPeopleVault(t)
 	at := "/api/vaults/" + c.head.Vault
@@ -414,37 +419,121 @@ func TestReadingOnlyUntilAManagerOpensThePeopleFolder(t *testing.T) {
 		c.expect("restored", c.ed, true)
 		c.expect("restored", c.mgrA, true)
 	}
-	confirm := func(d *signer) {
-		c.call(d, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": c.forwardFeed(d, 0)}), 204)
+	confirm := func(d *signer, members string, want int) {
+		t.Helper()
+		in := map[string]any{"checkpoint": c.forwardFeed(d, 0)}
+		if members != "" {
+			in["members"] = members
+		}
+		c.call(d, "POST", at+"/feed/confirm", vaultJSON(in), want)
 	}
+	list := func() string { l := c.head.Link(); return l.Hash() }
 	reading := maps.Clone(readable)
 	reading["relay read"], reading["relay write"], reading["checkpoint read"] = 204, 403, 404
-	restore()
-	confirm(c.ed)
-	for _, d := range []*signer{c.ed, c.mgrA} {
-		c.want("opened by an editor", d, reading)
+	for _, by := range []*signer{c.ed, c.mgrA} {
+		restore()
+		confirm(by, "", 204)
+		c.want("for an editor", c.ed, reading)
+		c.want("for a manager", c.mgrA, reading)
 	}
 	other, body := uuid.NewString(), c.seal([]byte("two"))
-	c.open(c.mgrA, c.revision("usr_upmgr", c.mgrKey, other, 1, vault.Digest(body), int64(len(body))), 409)
-	restore()
-	confirm(c.mgrA)
-	c.expect("opened by the manager", c.ed, false)
-	c.put(c.ed, "usr_upzed", c.edKey, other, 1, body)
+	write := func(want int) {
+		t.Helper()
+		c.open(c.mgrA, c.revision("usr_upmgr", c.mgrKey, other, 1, vault.Digest(body), int64(len(body))), want)
+	}
+	write(409)
+	confirm(c.ed, list(), 403)
+	confirm(c.mgrA, vault.Digest([]byte("another list")), 409)
+	seen := list()
+	c.remove() // somebody else looks at the list and takes a person out
+	confirm(c.mgrA, seen, 409)
+	c.want("still", c.mgrA, files200)
+	write(409)
+	confirm(c.mgrA, list(), 204)
+	c.want("confirmed", c.mgrA, files200)
+	c.put(c.mgrA, "usr_upmgr", c.mgrKey, other, 1, body)
+	c.want("who was taken out", c.ed, hidden)
 }
 
-// A manager opens the folder again also while somebody's key is to be changed out of it.
-func TestRestoredPeopleFolderWithAKeyChangeDue(t *testing.T) {
+// Accepting that files were lost says nothing about the people: writing still waits for the list.
+func TestRestartedPeopleFolderWaitsForTheList(t *testing.T) {
 	t.Parallel()
 	c := newPeopleVault(t)
 	at := "/api/vaults/" + c.head.Vault
-	c.call(c.ed, "POST", peopleFolders+"/"+c.head.Vault+"/leave", nil, 200)
+	restart := func() {
+		t.Helper()
+		from, epoch := c.feedHead(c.mgrA)
+		lost := from
+		lost.Sequence++
+		lost.Hash = vault.Digest([]byte("lost"))
+		r, err := vault.FeedRestart{Document: vault.Document{Org: c.head.Org, Vault: c.head.Vault, File: c.head.Vault,
+			Generation: c.head.State.Generation, Head: c.cp.Head, Signer: "usr_upmgr"}, From: from, Lost: lost, Epoch: epoch + 1, Notice: vault.NoNotice}.Sign(c.mgrKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.call(c.mgrA, "POST", at+"/feed/restart", vaultJSON(map[string]any{"restart": r, "checkpoint": c.cp, "feed_checkpoint": signCheckpoint(t, c.uploadVault, lost, 0)}), 204)
+	}
+	write := func(want int) {
+		t.Helper()
+		body := c.seal([]byte("two"))
+		c.open(c.mgrA, c.revision("usr_upmgr", c.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), want)
+	}
 	execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=`+strconv.FormatInt(time.Now().UnixMilli()-1, 10))
 	time.Sleep(2 * time.Millisecond)
-	c.expect("restored", c.mgrA, true)
-	c.call(c.mgrA, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": c.forwardFeed(c.mgrA, 0)}), 204)
-	c.want("opened", c.mgrA, readable)
-	c.remove()
-	c.put(c.mgrA, "usr_upmgr", c.mgrKey, c.doc.doc.File, 2, c.seal([]byte("two")))
+	restart()
+	c.want("the loss accepted", c.ed, readable)
+	write(409)
+	list := c.head.Link()
+	c.call(c.mgrA, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"members": list.Hash(), "checkpoint": c.forwardFeed(c.mgrA, 1)}), 204)
+	write(201)
+	restart() // newer changes discarded, with no restore: there is nothing to look through
+	write(201)
+}
+
+// Without a manager it stays readable after a restore, and nobody opens it for writing.
+func TestRestoredPeopleFolderWithoutAManager(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	at := "/api/vaults/" + c.head.Vault
+	c.erased("usr_upmgr")
+	execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=`+strconv.FormatInt(time.Now().UnixMilli()-1, 10))
+	time.Sleep(2 * time.Millisecond)
+	list, files := c.head.Link(), c.forwardFeed(c.ed, 0)
+	c.call(c.ed, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": files, "members": list.Hash()}), 403)
+	c.expect("restored", c.ed, true)
+	c.call(c.ed, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": files}), 204)
+	c.want("for reading", c.ed, readable)
+	if n := c.count(`SELECT COUNT(*) FROM drive_vaults WHERE feed_restored<>0 AND feed_read=feed_restored`); n != 1 {
+		t.Fatal("open for writing")
+	}
+}
+
+// Somebody who left before the restore still comes out with a new key, before or after the list is confirmed.
+func TestRestoredPeopleFolderWithAKeyChangeDue(t *testing.T) {
+	for _, first := range []string{"confirmed", "taken out"} {
+		t.Run(first+" first", func(t *testing.T) {
+			t.Parallel()
+			c := newPeopleVault(t)
+			c.call(c.ed, "POST", peopleFolders+"/"+c.head.Vault+"/leave", nil, 200)
+			execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=`+strconv.FormatInt(time.Now().UnixMilli()-1, 10))
+			time.Sleep(2 * time.Millisecond)
+			c.expect("restored", c.mgrA, true)
+			confirm := func(members string) {
+				c.call(c.mgrA, "POST", "/api/vaults/"+c.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"members": members, "checkpoint": c.forwardFeed(c.mgrA, 0)}), 204)
+				c.want("opened", c.mgrA, files200)
+			}
+			if first == "taken out" {
+				c.remove()
+			}
+			confirm("")
+			list := c.head.Link()
+			confirm(list.Hash())
+			if first == "confirmed" {
+				c.remove()
+			}
+			c.put(c.mgrA, "usr_upmgr", c.mgrKey, c.doc.doc.File, 2, c.seal([]byte("two")))
+		})
+	}
 }
 
 // A member gives back member changes that the restore lost, also those of a people folder, and the

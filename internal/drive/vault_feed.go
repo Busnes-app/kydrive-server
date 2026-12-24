@@ -376,7 +376,8 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 		if err := s.appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "restart", string(body), &vault.FeedEntry{Restart: &r}, VaultIntent{}, clock()); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=?`, r.Org, r.Vault); err != nil {
+		// What the files lost is settled. Who is in a people folder is not (ConfirmVaultFeed).
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=CASE kind WHEN 'people' THEN feed_restored ELSE 0 END,feed_read=feed_restored WHERE org_id=? AND id=?`, r.Org, r.Vault); err != nil {
 			return err
 		}
 		link, _, _, err := vaultFeedHead(ctx, tx, r.Org, r.Vault)
@@ -396,14 +397,16 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 // exactly the feed's head, from a witness not restored with loss since the vault's state
 // (Checkpoint.RestoredMS no newer than witness_restored, as ReplayVault requires). Nothing was
 // lost, so no restart is needed. The checkpoint is checked whether or not the fence holds.
-// In a people folder any other member confirms it for reading only, once the list of members is
-// back: feed_read then names this fence, everybody reads, and nobody writes before a manager has
-// confirmed. A folder whose managers are all gone opens again no other way.
-// Otherwise a manager is required: the server cannot see whether the witness knows a later epoch, which
+// In a people folder it is confirmed for reading only, by any member, once the list of members is
+// back: feed_read then names this fence, everybody reads and nobody writes. Who left after the backup
+// may be in that list again, and only a person can tell: writing waits until a manager has said that
+// it is right, with members the hash of the signed head they looked at. A list changed since is
+// ErrConflict. A folder whose managers are all gone stays readable, for good.
+// In a workspace's vault a manager is required: the server cannot see whether the witness knows a later epoch, which
 // the manager's device checks (vaultclient FeedCheck.NextUnknown) before confirming.
-func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id, members string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+		record, list, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		if err != nil {
 			return err
 		}
@@ -411,19 +414,21 @@ func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.
 		if err != nil {
 			return err
 		}
-		lift, action := `feed_restored=0`, "vault.feed_confirmed"
-		_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
-		if errors.Is(err, vault.ErrDenied) && kind == vault.People {
+		lift, action, reading := `feed_restored=0`, "vault.feed_confirmed", kind == vault.People && members == ""
+		if reading {
 			lift, action = `feed_read=feed_restored`, "vault.feed_confirmed_reading"
 			err = vaultWritable(ctx, tx, record.Org, id)
-		} else if errors.Is(err, vault.ErrKeyChange) {
-			err = nil // the manager opens the folder first, and then changes the key
+		} else if _, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Manager]); errors.Is(err, vault.ErrKeyChange) {
+			err = nil // whoever is gone still has to come out, which nobody writes before
+		}
+		if err == nil && members != "" && members != list.Hash {
+			err = vault.ErrConflict
 		}
 		if err != nil {
 			return err
 		}
-		var fenced, witnessRestored int64
-		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,witness_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &witnessRestored); err != nil {
+		var fenced, read, witnessRestored int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,feed_read,witness_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &read, &witnessRestored); err != nil {
 			return err
 		}
 		head, _, _, err := vaultFeedHead(ctx, tx, record.Org, id)
@@ -433,8 +438,8 @@ func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.
 		if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil || cp.RestoredMS > witnessRestored {
 			return vault.ErrConflict
 		}
-		if fenced == 0 {
-			return nil
+		if fenced == 0 || reading && read == fenced {
+			return nil // already: a page confirms at each opening
 		}
 		if cp.IssuedMS <= fenced {
 			return vault.ErrConflict

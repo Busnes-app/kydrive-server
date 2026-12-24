@@ -402,7 +402,11 @@ folders that exist go on.
   the files into a new folder. Name a second manager in time.
 - **Deleting:** a manager deletes a folder and can take it back until the server's trash age is over.
 - **After a restore:** any member can open it again for reading, if nothing that a member signed is
-  missing. Saving waits until a manager has opened it.
+  missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
+  backup may be in it again, and the server can't know. The confirmation names the list by the hash of
+  its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
+  Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can
+  save in it.
 
 ### Record caps
 

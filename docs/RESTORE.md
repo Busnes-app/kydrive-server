@@ -244,8 +244,10 @@ opens it in the same browser as before ("Vaults and documents after a restore" a
 self-hosted server restored folders can be read meanwhile.
 
 A folder that people share with each other ("People folders" in `docs/VAULT-INTEGRATION.md`) can also be
-opened by a member who is no manager, but then only for reading. The database can't know who left
-such a folder after the backup: they are in it again until they leave once more or a manager removes them.
+opened by a member who is no manager. It is open for reading then, also when a manager opens it. The
+database can't know who left such a folder after the backup: they are in it again until they leave once
+more or a manager removes them. So nobody can save in it before a manager has looked through the list of
+people and confirmed it.
 
 Meanwhile the server gives out only what a device needs to open the folder again, and only to people
 whose account and access to the workspace are live now:
