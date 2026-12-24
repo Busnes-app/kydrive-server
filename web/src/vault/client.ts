@@ -178,6 +178,8 @@ const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup this
 const KEY_LOST = 'The server does not have the encryption key of someone in this workspace. After a restore from a backup, that person must open Drive once. Then this workspace opens here too.';
 // NOT_LISTED: the vault's list of members does not hold this account: not yet, or not any more.
 const NOT_LISTED = 'This workspace does not open for you. If you should have access, ask a manager of the workspace to open it once.';
+// NOT_MADE: the server names another vault for a workspace than the one this page created for it.
+const NOT_MADE = 'The server shows another encrypted workspace than the one this browser has just created here. Do not add files; tell your administrator.';
 const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
@@ -321,9 +323,11 @@ export class VaultSession {
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
-  // made holds the vaults this page created and has not shown yet: nothing is older than they are, so
-  // their first check leaves no question (markReduced).
-  private made = new Set<string>();
+  // made holds the vault this page created for a workspace, unshown those not checked yet: nothing is
+  // older than they are, so their first check leaves no question (markReduced). Both live in the page
+  // only and take nothing from the server.
+  private made = new Map<string, string>();
+  private unshown = new Set<string>();
   private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
   private checkpoints = new Map<string, Checkpoint | null>();
   // newest is each feed log's witness checkpoint, asked for after this check read the feed (null: the
@@ -380,6 +384,8 @@ export class VaultSession {
     localStorage.removeItem(reducedName(this.user, this.active.vault));
     this.assured = { ...this.assured, reduced: false };
   }
+  // alone reports whether the open vault's verified members are this account only.
+  private alone(): boolean { const m = this.active?.state.members; return m?.length === 1 && m[0].user === this.user; }
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
@@ -783,8 +789,15 @@ export class VaultSession {
     p.vaults[rec.vault] = owner;
     this.savePins(p);
     await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
-    this.made.add(rec.vault);
+    this.made.set(workspace, rec.vault);
+    this.unshown.add(rec.vault);
     return rec.vault;
+  }
+
+  // expectMade refuses another vault than the one this page created for the workspace.
+  expectMade(workspace: string, vault: string) {
+    const made = this.made.get(workspace);
+    if (made && made !== vault) throw new VaultRefused(NOT_MADE);
   }
 
   // limits are the record's caps and buckets (pkg/vaultclient Limits) from the WebAssembly.
@@ -1394,11 +1407,12 @@ export class VaultSession {
   // markReduced keeps reduced assurance until the user opens: a shown head the device called
   // reduced is marked; a first open's own mark goes only when that open shows a head without it
   // (§7.6 case 4); any other mark, from an unanswered prompt or a check that stopped, still asks.
-  // A vault made on this page is the exception: the device that made it knows there is nothing earlier.
+  // A vault made on this page is the exception, while nobody else is in it: the device that made it
+  // knows there is nothing earlier.
   private markReduced(vault: string, r: Outcome, first: boolean) {
     const mark = reducedName(this.user, vault);
     if (!(SHOWN.has(r.code) && r.shown)) return;
-    if (this.made.delete(vault)) { localStorage.removeItem(mark); this.assured = { ...this.assured, reduced: false }; return; }
+    if (this.unshown.delete(vault) && this.alone()) { localStorage.removeItem(mark); this.assured = { ...this.assured, reduced: false }; return; }
     if (r.reduced === true) localStorage.setItem(mark, 'reduced');
     else if (first && localStorage.getItem(mark) === 'first') localStorage.removeItem(mark);
     if (localStorage.getItem(mark) !== null) this.assured = { ...this.assured, reduced: true };

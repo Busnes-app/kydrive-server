@@ -621,16 +621,17 @@ witness restore stamp, so only the first two conditions apply. A device with no 
 a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
 serves; that is the launch residual (§1).
 
-In reduced assurance the device shows: "This is normal the first time you open a workspace in this
-browser. Its files match what the independent witness holds now, but this browser can't tell yet
-whether they are the newest. Once you open it here, the browser notices if older files are shown."
-The choices are **Open** and **Cancel**, per vault and per device. The same rule
-replaces a first open with no record.
+In reduced assurance the device shows: "This is the first time you open this workspace in this
+browser. We can't check yet whether these are the newest files. From now on this browser will notice
+if older ones are shown. You see this again after your device record was reset." The choices are
+**Open** and **Cancel**, per vault and per device. The same rule replaces a first open with no record.
 
-The one exception is a vault the same page has just created: its ID was made there and only this
-account could write to it until then, so nothing earlier can be kept back. Its first check asks nothing. If the page goes
-away before that check, the next open asks. An empty workspace is no reason not to ask: that it is
-empty is the server's word.
+The one exception is a vault the same page has just created, while its verified members are this
+account alone. Its ID was made there and only this account could write to it, so nothing earlier can be
+kept back. Its first check asks nothing and saves the same floors as any other. The page keeps this in
+memory only: if it goes away before that check, the next open asks. A server that then names another
+vault for that workspace is refused. An empty workspace is no reason not to ask: that it is empty is the
+server's word.
 
 A device that has a local floor uses it in every case. If the record (or, after row 5, its
 witness) is unavailable, the vault stays closed (§4.4).

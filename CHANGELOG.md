@@ -5,8 +5,9 @@ Interface and behaviour changes, newest first.
 ## Unreleased
 
 - **A new encrypted workspace opens without a question.** The browser that has just created one no longer
-  asks "Nothing earlier to compare with": nothing can be older. Everywhere else the question stays, and
-  now says that it is normal the first time a workspace is opened in a browser.
+  asks "Nothing earlier to compare with", as long as nobody else is in it: nothing can be older. If the
+  server then names another workspace in its place, the page refuses it. Everywhere else the question
+  stays, in plainer words.
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
   Nothing is shown from it alone: every opening still compares the whole of it with the witness's

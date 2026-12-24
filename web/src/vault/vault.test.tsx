@@ -2442,28 +2442,66 @@ describe('EncryptedDrive', () => {
   });
 
   // Its ID was made here, so nothing earlier can be kept back.
-  it('asks nothing about a workspace this page created, and asks if the page went away before showing it', async () => {
+  it('asks nothing about a workspace this page created, once, and saves its floor like a click', async () => {
     const { s, vault } = await readyVault();
     fake.reduceUnfloored = true;
     const made = await s.createWorkspaceVault('w2');
     await s.open(made); await s.loadTree();
     expect(s.assurance().reduced).toBe(false);
     expect(localStorage.getItem(`kydrive-vault-reduced:u1:${made}`)).toBeNull();
+    expect(localStorage.getItem(`kydrive-vault-feed:u1:${made}`)).not.toBeNull();
     // Only that first check: a later one that reports it asks.
     fake.outcomes.push({ code: 'ok', shown: { log: `feed-${made}`, sequence: 1, hash: 'f1' }, reduced: true });
     await s.loadTree();
     expect(s.assurance().reduced).toBe(true);
-    s.confirmReduced();
-    // One it did not create asks as before, and so does one whose page went away first.
+    // One it did not create asks, also when the server has it empty.
     localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
     await s.open(vault); await s.loadTree();
+    expect(s.list('')).toEqual([]);
     expect(s.assurance().reduced).toBe(true);
-    const late = await s.createWorkspaceVault('w3');
+  });
+  it('asks about a workspace it created if the page went away before showing it', async () => {
+    const { s } = await readyVault();
+    fake.reduceUnfloored = true;
+    const made = await s.createWorkspaceVault('w2');
     resetVaultSession();
     const next = await vaultSession('u1', config);
     await next.unlock(PASSPHRASE);
-    await next.open(late); await next.loadTree();
+    await next.open(made); await next.loadTree();
     expect(next.assurance().reduced).toBe(true);
+  });
+  it('asks about a workspace it created once somebody else is in it', async () => {
+    const { s } = await readyVault();
+    fake.reduceUnfloored = true;
+    const made = await s.createWorkspaceVault('w2');
+    await s.open(made);
+    const active = (s as unknown as { active: { state: { members: unknown[] } } }).active;
+    active.state.members.push({ user: 'u2', fingerprint: 'fp-u2', role: 'editor' });
+    await s.loadTree();
+    expect(s.assurance().reduced).toBe(true);
+  });
+  // On the page: created without a question, and the server's next list names another vault for it.
+  it('shows a workspace it created without a question, and refuses another in its place', async () => {
+    const { s, vault } = await readyVault();
+    fake.reduceUnfloored = true;
+    resetVaultSession();
+    const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
+    const page = (v?: string) => <EncryptedDrive workspace={ws({ id: 'w2', kind: 'shared', name: 'Team', vault: v })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(onBound).toHaveBeenCalled());
+    const made = await create.mock.results[0].value as string;
+    rerender(page(made));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Nothing earlier to compare with' })).toBeNull();
+    rerender(page(vault));
+    expect(await screen.findByText(/shows another encrypted workspace than the one this browser has just created/)).toBeTruthy();
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'New' })).toBeNull();
+    expect(() => s.expectMade('w9', vault)).not.toThrow();
+    create.mockRestore();
   });
 
   it('offers the owner the record reset at the account cap, explains the cost first, and hands KyIdentity the signed reset by link', async () => {

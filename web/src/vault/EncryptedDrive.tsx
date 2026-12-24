@@ -229,6 +229,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     }
     setPhase('opening');
     const left = await serial(async () => {
+      s.expectMade(id, vault);
       await s.open(vault);
       const w = workspace.kind === 'shared' ? await s.reconcile(again) : { waiting: [], undecided: [] };
       await s.loadTree();
@@ -528,7 +529,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     </section>
     : phase === 'reduced' ? <section className="panel" role="alert" aria-labelledby="vault-reduced-heading">
       <h2 id="vault-reduced-heading">Nothing earlier to compare with</h2>
-      <p>This is normal the first time you open a workspace in this browser. Its files match what the independent witness holds now, but this browser can't tell yet whether they are the newest. Once you open it here, the browser notices if older files are shown.</p>
+      <p>This is the first time you open this workspace in this browser. We can't check yet whether these are the newest files. From now on this browser will notice if older ones are shown.</p>
+      <p>You see this again after your device record was reset.</p>
       <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); }}>Open</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>This workspace was not opened on this device. Open it again from the workspace list when you are ready.</p></div>
