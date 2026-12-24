@@ -8,6 +8,8 @@ Interface and behaviour changes, newest first.
   server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
   the same one again. The workspace then stayed closed with "A change this device cancelled was saved
   anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
+  It says that the file may already be saved only while that isn't known, and an upload that was given up takes no
+  storage any more.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
   database ended; a changed local password ends a link as before. It gets
