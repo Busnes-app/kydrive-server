@@ -59,12 +59,12 @@ func TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket(t *testing.T) {
 		_, _ = drive.c.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(cfg.Bucket)})
 	})
 	for _, b := range []*Bucket{drive, notes} {
-		w, err := b.Store(org + "blobs/").Create(ctx)
+		w, err := b.Store(org+"blobs/").Create(ctx, "object")
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.Write([]byte("body"))
-		if err := w.Publish("object"); err != nil {
+		if err := w.Publish(); err != nil {
 			t.Fatal(err)
 		}
 	}

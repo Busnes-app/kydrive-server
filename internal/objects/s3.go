@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -121,6 +122,31 @@ func NewBucket(cfg S3Config, spool string) (*Bucket, error) {
 	return &Bucket{c: c, bucket: cfg.Bucket, app: cfg.Prefix + "/", spool: spool}, nil
 }
 
+// SweepSpool removes the drafts a crash left in the spool: those last written before cutoff.
+func (b *Bucket) SweepSpool(cutoff time.Time) (int, error) {
+	files, err := filepath.Glob(filepath.Join(b.spool, ".upload-*"))
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var errs []error
+	for _, f := range files {
+		info, err := os.Lstat(f)
+		if err == nil && !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if err == nil {
+			err = os.Remove(f)
+		}
+		if err == nil {
+			removed++
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return removed, errors.Join(errs...)
+}
+
 func loopback(host string) bool {
 	addr, err := netip.ParseAddr(host)
 	return host == "localhost" || err == nil && addr.IsLoopback()
@@ -151,112 +177,203 @@ func (st s3Store) key(name string) (string, error) {
 	return st.prefix + name, nil
 }
 
-func (st s3Store) Create(ctx context.Context) (Draft, error) {
+func (st s3Store) Create(ctx context.Context, name string) (Draft, error) {
+	key, err := st.key(name)
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.CreateTemp(st.b.spool, ".upload-*")
 	if err != nil {
 		return nil, err
 	}
-	return &s3Draft{File: f, st: st, ctx: ctx}, nil
+	return &s3Draft{f: f, st: st, key: key, ctx: ctx}, nil
 }
 
-// s3Draft keeps Create's context, so cancelling it stops the PUT in Publish.
+// s3Draft spools at most one part: what no longer fits is sent as a multipart upload while the
+// draft is still being written. It keeps Create's context, so cancelling it stops the upload.
 type s3Draft struct {
-	*os.File
-	st   s3Store
-	ctx  context.Context
-	done bool
+	f   *os.File
+	n   int64 // bytes in f
+	st  s3Store
+	key string
+	ctx context.Context
+	err error // the first failed Write
+
+	cancel context.CancelFunc
+
+	upload *string // the multipart upload, once one part was not enough
+	parts  []types.CompletedPart
+
+	journalled bool // the journal holds key
+	asked      bool // a request that can make the object appear was sent
+	done       bool
 }
 
-func (w *s3Draft) Publish(name string) (err error) {
-	defer w.Discard()
-	key, err := w.st.key(name)
-	if err != nil {
-		return err
+// room is how large the next part may get. S3 allows 10,000 parts, so past 62 GiB they grow.
+func (w *s3Draft) room() int64 { return partSize * int64(1+len(w.parts)/1000) }
+
+func (w *s3Draft) Write(p []byte) (wrote int, err error) {
+	defer func() { w.err = err }() // bytes are missing from here on
+	if w.err != nil {
+		return 0, w.err
 	}
-	size, err := w.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(w.ctx, PublishTimeout(size))
-	defer cancel()
-	w.ctx = ctx
-	journal, rel := w.st.b.journal, strings.TrimPrefix(key, w.st.b.app)
-	if journal != nil {
-		deadline, _ := ctx.Deadline()
-		if err := journal.Begin(ctx, rel, deadline); err != nil {
-			return fmt.Errorf("s3 put %s: not sent, the write could not be journalled: %w", key, err)
+	for len(p) > 0 {
+		if w.n >= w.room() {
+			if err := w.sendPart(); err != nil {
+				return wrote, wrap("put", w.key, err)
+			}
+		}
+		n, err := w.f.Write(p[:min(int64(len(p)), w.room()-w.n)])
+		wrote, w.n, p = wrote+n, w.n+int64(n), p[n:]
+		if err != nil {
+			return wrote, err
 		}
 	}
-	started := time.Now()
+	return wrote, nil
+}
+
+// begin journals key until ctx ends, before the first request of it.
+func (w *s3Draft) begin(ctx context.Context) error {
+	if w.st.b.journal == nil {
+		return nil
+	}
+	deadline, _ := ctx.Deadline()
+	if err := w.st.b.journal.Begin(ctx, w.rel(), deadline); err != nil {
+		return fmt.Errorf("not sent, the write could not be journalled: %w", err)
+	}
+	w.journalled = true
+	return nil
+}
+
+// end clears key from the journal, even after cancellation.
+func (w *s3Draft) end() error {
+	if !w.journalled {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), 30*time.Second)
+	defer cancel()
+	err := w.st.b.journal.End(ctx, w.rel())
+	w.journalled = err != nil
+	return err
+}
+
+func (w *s3Draft) rel() string { return strings.TrimPrefix(w.key, w.st.b.app) }
+
+// sendPart uploads the spooled bytes as the next part and empties the spool file.
+func (w *s3Draft) sendPart() error {
+	b := w.st.b
+	if w.upload == nil {
+		if _, ok := w.ctx.Deadline(); !ok { // every request sets one (drive.FenceWrites)
+			w.ctx, w.cancel = context.WithTimeout(w.ctx, 24*time.Hour)
+		}
+		if err := w.begin(w.ctx); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, PublishTimeout(w.n))
+	defer cancel()
+	if w.upload == nil {
+		up, err := b.c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(b.bucket), Key: aws.String(w.key)})
+		if err != nil {
+			return err
+		}
+		w.upload = up.UploadId
+	}
+	n := int32(len(w.parts) + 1)
+	p, err := b.c.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket: aws.String(b.bucket), Key: aws.String(w.key), UploadId: w.upload, PartNumber: aws.Int32(n),
+		Body: io.NewSectionReader(w.f, 0, w.n), ContentLength: aws.Int64(w.n),
+	})
+	if err != nil {
+		return err
+	}
+	w.parts = append(w.parts, types.CompletedPart{ETag: p.ETag, PartNumber: aws.Int32(n)})
+	if err := w.f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := w.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	w.n = 0
+	partDone(n)
+	return nil
+}
+
+// complete sends the last part and joins them all into the object.
+func (w *s3Draft) complete() error {
+	if err := w.sendPart(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, PublishLimit)
+	defer cancel()
+	w.asked = true
+	_, err := w.st.b.c.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket: aws.String(w.st.b.bucket), Key: aws.String(w.key), UploadId: w.upload,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: w.parts},
+	})
+	if err == nil {
+		w.upload = nil
+	}
+	return err
+}
+
+func (w *s3Draft) Publish() (err error) {
+	defer w.Discard()
+	if w.err != nil {
+		return w.err
+	}
+	started, multipart := time.Now(), w.upload != nil
 	defer func() {
 		if elapsed := time.Since(started); elapsed >= time.Second {
-			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", size > partSize, elapsed, err == nil)
+			log.Printf("S3 publish: multipart=%t elapsed=%s ok=%t", multipart, elapsed, err == nil)
 		}
-		if err != nil && journal != nil {
-			log.Printf("S3 publish of %s failed; it stays journalled for reconciliation: %s", rel, qmark.LogText(err))
+		if err != nil && w.journalled && w.asked {
+			log.Printf("S3 publish of %s failed; it stays journalled for reconciliation: %s", w.rel(), qmark.LogText(err))
 		}
 	}()
-	if size > partSize {
-		err = w.putParts(key, size)
+	if multipart {
+		err = w.complete()
 	} else {
-		err = w.putSingle(key, size)
+		ctx, cancel := context.WithTimeout(w.ctx, PublishTimeout(w.n))
+		defer cancel()
+		w.ctx = ctx
+		if err = w.begin(ctx); err == nil {
+			w.asked = true
+			err = w.putSingle()
+		}
 	}
 	if err != nil {
-		return wrap("put", key, err)
+		return wrap("put", w.key, err)
 	}
-	if journal != nil {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		if err := journal.End(ctx, rel); err != nil {
-			return fmt.Errorf("s3 put %s: stored, but its journal entry could not be cleared, so it counts as failed: %w", key, err)
-		}
+	if err := w.end(); err != nil {
+		return fmt.Errorf("s3 put %s: stored, but its journal entry could not be cleared, so it counts as failed: %w", w.key, err)
 	}
 	return nil
 }
 
-// putParts uploads the draft as a multipart upload, and aborts it on any failure so no parts
-// are left stored.
-func (w *s3Draft) putParts(key string, size int64) (err error) {
-	b := w.st.b
-	part := max(partSize, (size+9999)/10000)
-	up, err := b.c.CreateMultipartUpload(w.ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil { // even after cancellation
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), 30*time.Second)
-			defer cancel()
-			_, _ = b.c.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(b.bucket), Key: aws.String(key), UploadId: up.UploadId})
-		}
-	}()
-	var parts []types.CompletedPart
-	for n, off := int32(1), int64(0); off < size; n, off = n+1, off+part {
-		l := min(part, size-off)
-		p, err := b.c.UploadPart(w.ctx, &s3.UploadPartInput{
-			Bucket: aws.String(b.bucket), Key: aws.String(key), UploadId: up.UploadId, PartNumber: aws.Int32(n),
-			Body: io.NewSectionReader(w.File, off, l), ContentLength: aws.Int64(l),
-		})
-		if err != nil {
-			return err
-		}
-		parts = append(parts, types.CompletedPart{ETag: p.ETag, PartNumber: aws.Int32(n)})
-		partDone(n)
-	}
-	_, err = b.c.CompleteMultipartUpload(w.ctx, &s3.CompleteMultipartUploadInput{
-		Bucket: aws.String(b.bucket), Key: aws.String(key), UploadId: up.UploadId,
-		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
-	})
-	return err
-}
-
+// Discard drops the spool file and aborts an upload that was not completed, even after
+// cancellation, so no parts are left stored. Parts alone never become an object, so without a
+// request to join them the journal has nothing to reconcile.
 func (w *s3Draft) Discard() error {
 	if w.done {
 		return nil
 	}
 	w.done = true
-	w.Close()
-	if err := os.Remove(w.Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if w.cancel != nil {
+		defer w.cancel()
+	}
+	if w.upload != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), 30*time.Second)
+		defer cancel()
+		_, _ = w.st.b.c.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(w.st.b.bucket), Key: aws.String(w.key), UploadId: w.upload})
+	}
+	if !w.asked {
+		if err := w.end(); err != nil {
+			log.Printf("S3 upload of %s was dropped; it stays journalled for reconciliation: %s", w.rel(), qmark.LogText(err))
+		}
+	}
+	w.f.Close()
+	if err := os.Remove(w.f.Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil

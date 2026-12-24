@@ -926,9 +926,9 @@ type deadlineStore struct {
 	has      bool
 }
 
-func (s *deadlineStore) Create(ctx context.Context) (objects.Draft, error) {
+func (s *deadlineStore) Create(ctx context.Context, name string) (objects.Draft, error) {
 	s.deadline, s.has = ctx.Deadline()
-	return s.Store.Create(ctx)
+	return s.Store.Create(ctx, name)
 }
 
 // fakeStorage is drive.ObjectStorage over functions; a nil one reports an empty prefix and a

@@ -113,6 +113,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 				log.Printf("orphan sweep record: %s", qmark.LogText(err))
 			}
 		}
+		if s.bucket != nil {
+			if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
+				log.Printf("upload spool sweep: %s", qmark.LogText(err))
+			} else if n > 0 {
+				log.Printf("upload spool sweep: removed %d files", n)
+			}
+		}
 		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.
 		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); err != nil && ctx.Err() == nil {
 			log.Printf("viewing copy sweep: %s", qmark.LogText(err))

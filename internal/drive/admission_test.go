@@ -380,11 +380,11 @@ type completionStartStore struct {
 	release <-chan struct{}
 }
 
-func (s completionStartStore) Create(ctx context.Context) (objects.Draft, error) {
+func (s completionStartStore) Create(ctx context.Context, name string) (objects.Draft, error) {
 	s.started()
 	select {
 	case <-s.release:
-		return s.Store.Create(ctx)
+		return s.Store.Create(ctx, name)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -398,15 +398,15 @@ type slowCompletionDraft struct {
 	ctx context.Context
 }
 
-func (s slowCompletionStore) Create(ctx context.Context) (objects.Draft, error) {
-	d, err := s.Store.Create(ctx)
+func (s slowCompletionStore) Create(ctx context.Context, name string) (objects.Draft, error) {
+	d, err := s.Store.Create(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	return slowCompletionDraft{d, ctx}, nil
 }
 
-func (d slowCompletionDraft) Publish(string) error {
+func (d slowCompletionDraft) Publish() error {
 	if _, ok := d.ctx.Deadline(); !ok {
 		return errors.New("blob publication has no deadline")
 	}

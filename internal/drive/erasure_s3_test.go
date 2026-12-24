@@ -56,12 +56,12 @@ func s3ErasureBackend(t *testing.T, o *orgs) erasureBackend {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := st.Create(ctx)
+		w, err := st.Create(ctx, name)
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.Write(body)
-		if err := w.Publish(name); err != nil {
+		if err := w.Publish(); err != nil {
 			t.Fatal(err)
 		}
 	}

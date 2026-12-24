@@ -64,9 +64,9 @@ func (t dirTree) RemoveAll(_ context.Context, name string) error {
 // badName is the Store of a name no Tree accepts: every call fails.
 type badName struct{}
 
-func (badName) Create(context.Context) (Draft, error)        { return nil, fs.ErrInvalid }
-func (badName) Open(context.Context, string) (Object, error) { return nil, fs.ErrInvalid }
-func (badName) Remove(context.Context, ...string) error      { return fs.ErrInvalid }
+func (badName) Create(context.Context, string) (Draft, error) { return nil, fs.ErrInvalid }
+func (badName) Open(context.Context, string) (Object, error)  { return nil, fs.ErrInvalid }
+func (badName) Remove(context.Context, ...string) error       { return fs.ErrInvalid }
 func (badName) List(context.Context, func(string, time.Time) error) error {
 	return fs.ErrInvalid
 }

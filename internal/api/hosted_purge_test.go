@@ -114,12 +114,12 @@ func TestHostedOrgPurgeUnderHostedBucketPolicy(t *testing.T) {
 	if _, err := d.Publish(ctx, "member", drive.File{Workspace: ws, Name: "plan.txt"}, v, 0); err != nil {
 		t.Fatal(err)
 	}
-	w, err := hosted.Tree(prefix + "staging/").Sub("session").Create(ctx)
+	w, err := hosted.Tree(prefix+"staging/").Sub("session").Create(ctx, "0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Write([]byte("segment"))
-	if err := w.Publish("0"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 

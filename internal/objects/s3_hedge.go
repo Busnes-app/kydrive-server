@@ -20,11 +20,12 @@ func logPutHedge(event string, counter *atomic.Uint64, size int64) {
 	log.Printf("S3 PUT hedge: event=%s total=%d sealed_bytes=%d", event, counter.Add(1), size)
 }
 
-func (w *s3Draft) putSingle(key string, size int64) error {
+func (w *s3Draft) putSingle() error {
+	size := w.n
 	put := func(ctx context.Context) error {
 		_, err := w.st.b.c.PutObject(ctx, &s3.PutObjectInput{
-			Bucket: aws.String(w.st.b.bucket), Key: aws.String(key),
-			Body: io.NewSectionReader(w.File, 0, size), ContentLength: aws.Int64(size),
+			Bucket: aws.String(w.st.b.bucket), Key: aws.String(w.key),
+			Body: io.NewSectionReader(w.f, 0, size), ContentLength: aws.Int64(size),
 		})
 		return err
 	}

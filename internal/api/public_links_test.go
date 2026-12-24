@@ -26,6 +26,16 @@ func anonymous(srv *api.Server, method, path string) *httptest.ResponseRecorder 
 // publicUpload creates a link of body through the owner routes and returns its ID.
 func publicUpload(t *testing.T, srv *api.Server, owner *http.Cookie, body, extra string) string {
 	t.Helper()
+	id := stagePublic(t, srv, owner, body, extra)
+	if done := send(t, srv, "POST", "/api/public-links/"+id+"/complete", "", owner, ""); done.Code != 201 {
+		t.Fatalf("complete %d %s", done.Code, done.Body.String())
+	}
+	return id
+}
+
+// stagePublic is publicUpload without the completion.
+func stagePublic(t *testing.T, srv *api.Server, owner *http.Cookie, body, extra string) string {
+	t.Helper()
 	created := send(t, srv, "POST", "/api/public-links", `{"size":`+strconv.Itoa(len(body))+extra+`}`, owner, "")
 	var out struct {
 		Link   drive.PublicLink
@@ -44,10 +54,26 @@ func publicUpload(t *testing.T, srv *api.Server, owner *http.Cookie, body, extra
 	if w.Code != 204 || w.Header().Get("Upload-Offset") != strconv.Itoa(len(body)) {
 		t.Fatalf("chunk %d %s", w.Code, w.Body.String())
 	}
-	if done := send(t, srv, "POST", "/api/public-links/"+out.Link.ID+"/complete", "", owner, ""); done.Code != 201 {
-		t.Fatalf("complete %d %s", done.Code, done.Body.String())
-	}
 	return out.Link.ID
+}
+
+// A public link's completion runs on after its connection drops, as a file's does: shutdown waits
+// for it (WaitDetached).
+func TestPublicLinkCompletionIsTracked(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	owner := loginAs(t, srv, st, "sharer", "user")
+	id := stagePublic(t, srv, owner, strings.Repeat("x", 48<<20), "")
+	complete := func() int { return send(t, srv, "POST", "/api/public-links/"+id+"/complete", "", owner, "").Code }
+	go complete()
+	time.Sleep(20 * time.Millisecond) // let it take the claim
+	if got := complete(); got != http.StatusConflict {
+		t.Skipf("the completion was not observed in flight: %d", got)
+	}
+	srv.WaitDetached()
+	if _, err := st.Drive().PublicLinkUpload(context.Background(), "usr_sharer", id); err == nil {
+		t.Fatal("WaitDetached returned with a completion still running")
+	}
 }
 
 // Owner limits over HTTP, the anonymous routes' headers, and one 404 for an unknown,
