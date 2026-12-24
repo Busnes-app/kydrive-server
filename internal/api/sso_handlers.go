@@ -189,7 +189,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	refused := func(err error) {
 		switch {
 		case errors.Is(err, store.ErrHeld):
-			fail(http.StatusServiceUnavailable, "KyDrive is temporarily unavailable; try again")
+			fail(http.StatusServiceUnavailable, s.productName()+" is temporarily unavailable; try again")
 		case errors.Is(err, store.ErrOrgNotActive) && !browser:
 			s.writeUnavailable(w, err) // 403 with its code
 		case errors.Is(err, store.ErrOrgNotActive), errors.Is(err, drive.ErrDenied):

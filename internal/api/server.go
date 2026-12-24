@@ -1065,12 +1065,19 @@ const orgNotActive = "org_not_active"
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
 // cause is logged, never sent. ErrOrgNotActive, the refusal that ends nothing either, is a 403
 // with its own code.
+func (s *Server) productName() string {
+	if s.multi() {
+		return "Krotri Drive"
+	}
+	return "KyDrive"
+}
+
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
 	if errors.Is(err, drive.ErrOrgNotActive) {
-		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "KyDrive is not active for your organization", "code": orgNotActive})
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": s.productName() + " is not active for your organization", "code": orgNotActive})
 		return
 	}
 	log.Printf("[API] store unavailable: %s", qmark.LogText(err))
 	w.Header().Set("Retry-After", "5")
-	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "KyDrive is temporarily unavailable; try again", "code": "unavailable"})
+	s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": s.productName() + " is temporarily unavailable; try again", "code": "unavailable"})
 }
