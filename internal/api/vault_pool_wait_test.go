@@ -1,12 +1,16 @@
 package api_test
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
@@ -24,6 +28,11 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 			v.answer(1 << 20)
 			v.post(v.mgrA, v.op("usr_ann", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()), 204)
 			dir := v.cfg.Database.DataDir
+			// Its limits are for a request without a body: a save that waited still sends its answer.
+			ts := httptest.NewUnstartedServer(v.srv)
+			ts.Config.WriteTimeout = 200 * time.Millisecond
+			ts.Start()
+			t.Cleanup(ts.Close)
 
 			// held saves a version during a report and calls meanwhile once it is waiting. It returns the
 			// answer to the save and what the save stored.
@@ -46,22 +55,37 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 				}
 				blobs := blobFiles(t, dir)
 				v.freeze(size)
-				done := make(chan *httptest.ResponseRecorder, 1)
-				go func() { done <- serve(v.srv, req) }()
+				req.RequestURI, req.URL.Scheme, req.URL.Host = "", "http", ts.Listener.Addr().String()
+				done := make(chan int, 1)
+				go func() {
+					w, err := ts.Client().Do(req)
+					if err != nil {
+						t.Errorf("%s: %v", what, err)
+						done <- 0
+						return
+					}
+					w.Body.Close()
+					done <- w.StatusCode
+				}()
 				select {
-				case w := <-done:
-					t.Fatalf("%s did not wait: %d %s", what, w.Code, w.Body)
+				case code := <-done:
+					t.Fatalf("%s did not wait: %d", what, code)
 				case <-time.After(500 * time.Millisecond):
 				}
+				for until := time.Now().Add(3 * time.Second); v.count(`SELECT COUNT(*) FROM drive_completions WHERE lease>0`) != 0; time.Sleep(20 * time.Millisecond) {
+					if time.Now().After(until) {
+						t.Errorf("%s holds its completion slot while it waits", what)
+						break
+					}
+				}
 				meanwhile(in)
-				var w *httptest.ResponseRecorder
 				select {
-				case w = <-done:
+				case code = <-done:
 				case <-time.After(20 * time.Second):
 					t.Fatalf("%s still waits", what)
 				}
 				now, _ := v.feedHead(v.mgrA)
-				return w.Code, v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, rev.File),
+				return code, v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, rev.File),
 					int(now.Sequence - base.Sequence), blobFiles(t, dir) - blobs, in
 			}
 
@@ -94,5 +118,44 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 				t.Fatalf("no room: %d, %d versions, %d feed entries, %d objects", code, versions, entries, objects)
 			}
 		})
+	}
+}
+
+// report calls before when the first byte is read.
+type report struct {
+	io.Reader
+	before func()
+}
+
+func (r *report) Read(p []byte) (int, error) {
+	if r.before != nil {
+		r.before()
+		r.before = nil
+	}
+	return r.Reader.Read(p)
+}
+
+// A save that waited before its body waits only for the rest of its time after it.
+func TestEncryptedSaveWaitsOnceForStorageReports(t *testing.T) {
+	t.Parallel()
+	v := newPoolVault(t)
+	v.freeze(0)
+	v.answer(1 << 20)
+	v.post(v.mgrA, v.op("usr_ann", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()), 204)
+	body := v.seal([]byte("two reports"))
+	size := int64(len(body))
+	rev := v.revision("usr_ann", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), size)
+	base, _ := v.feedHead(v.mgrA)
+	held := func() { // a report that stays unanswered for longer than anything waits
+		v.freeze(size)
+		v.set("report_sent=unixepoch()+60")
+	}
+	held()
+	const first = 5 * time.Second
+	time.AfterFunc(first, func() { v.answer(1 << 20) })
+	start := time.Now()
+	err := v.st.Drive().WriteVaultVersion(t.Context(), objects.Dir(t.TempDir()), "usr_ann", rev, newIntent(t, base), v.cp, v.cfg.Vault.Witness, &report{bytes.NewReader(body), held}, time.Now)
+	if d := time.Since(start); !errors.Is(err, drive.ErrPoolRefreshing) || d < 10*time.Second || d > 10*time.Second+first {
+		t.Fatalf("%v after %v", err, d)
 	}
 }

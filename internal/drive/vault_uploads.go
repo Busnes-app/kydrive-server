@@ -127,7 +127,7 @@ func (s *Store) AppendVaultUpload(ctx context.Context, staging objects.Tree, use
 	return u, nil
 }
 
-// CompleteVaultUpload streams the staged ciphertext through publishVaultVersion, which commits
+// CompleteVaultUpload streams the staged ciphertext through sealVaultVersion and publishVaultVersion, which commits
 // it only if its SHA-256 and size match the signed revision and the caller, their edit role and
 // the head named by a fresh checkpoint cp all still hold. The session is consumed in that
 // commit. Bytes that cannot match, a quota refusal and an intent cancelled during the commit
@@ -145,7 +145,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	if u.Received != u.Size {
 		return fmt.Errorf("%w: upload incomplete", vault.ErrConflict)
 	}
-	ctx, admitted, err := s.admit(ctx, r.Org, id, u.Size)
+	ctx, admitted, free, err := s.admit(ctx, r.Org, id, u.Size)
 	if err != nil {
 		return err
 	}
@@ -190,17 +190,21 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	}
 	pr, pw := io.Pipe()
 	go func() { pw.CloseWithError(s.readSegments(ctx, vaultUploads, pw, staging, keys, id)) }()
-	err = s.publishVaultVersion(ctx, blobs, user, r, in, cp, witness, &verified, pr, clock, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_upload_segments WHERE session=?`, id); err != nil {
-			return err
-		}
-		n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM drive_vault_uploads WHERE id=? AND owner=? AND device=?`, id, user, device))
-		if err == nil && n != 1 {
-			err = vault.ErrConflict
-		}
-		return err
-	})
+	blob, sealed, err := s.sealVaultVersion(ctx, blobs, user, r, pr)
 	pr.Close()
+	if err == nil {
+		free() // what follows can wait for a storage report, and needs no slot
+		err = s.publishVaultVersion(ctx, sealed, user, r, in, cp, witness, &verified, blob, poolRetryCap, clock, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_upload_segments WHERE session=?`, id); err != nil {
+				return err
+			}
+			n, err := rowsAffected(tx.ExecContext(ctx, `DELETE FROM drive_vault_uploads WHERE id=? AND owner=? AND device=?`, id, user, device))
+			if err == nil && n != 1 {
+				err = vault.ErrConflict
+			}
+			return err
+		})
+	}
 	switch {
 	case err == nil:
 		done = true

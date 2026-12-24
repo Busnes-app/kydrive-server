@@ -16,7 +16,12 @@ Interface and behaviour changes, newest first.
   The server waits for the answer, up to 11 seconds, as it already did for other files.
 - **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
   owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
-  a line for each item and for each 1,000 deleted files.
+  a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
+  the first items meanwhile, the next ones go into a new folder that only they see.
+- **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
+  server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
+  the same one again. The workspace then stayed closed with "A change this device cancelled was saved
+  anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
   database ended; a changed local password ends a link as before. It gets

@@ -592,8 +592,7 @@ JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND N
 	return blobs, errors.Join(errs...)
 }
 
-// erasure is a member's, as each of its transactions finds it. org is "" when there is nothing (more)
-// to do, mine is their My files, if any.
+// erasure is a member's, as each of its transactions finds it. mine is their My files, if any.
 type erasure struct{ subject, user, org, mine string }
 
 // eraseBatch is how many files one transaction of an erasure or an org purge deletes at most. While
@@ -604,34 +603,35 @@ const eraseBatch = 1000
 // errMoreShared stops a step that deletes: something of the member's can be handed on (again).
 var errMoreShared = errors.New("drive: an item is left to hand on")
 
+// errErasureOver ends a run: the member is erased, or their erasure waits.
+var errErasureOver = errors.New("drive: nothing more to erase for now")
+
 // eraseMember erases one member in transactions that each leave a state the next run goes on from:
 // every shared item is handed on, whole, in one of its own; then what is left in their My files goes,
 // eraseBatch files at a time; the last one deletes the rest with the account. Nobody can see what is
 // still there: the account was closed when the erasure was recorded. Each transaction looks again at who
 // shares what with whom. The blobs are those of the transactions that committed.
 func (s *Store) eraseMember(ctx context.Context, until time.Time, e erasure) (blobs []string, err error) {
-	moved, files := 0, int64(0)
+	defer func() {
+		if errors.Is(err, errErasureOver) {
+			err = nil
+		}
+	}()
 	for round := 1; ; round++ {
 		shared, err := s.toHandOn(ctx, s.db, e.user)
 		if err != nil {
 			return blobs, err
 		}
 		for _, item := range shared {
-			on := false
 			err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
-				on = false
 				now, err := s.erasing(ctx, tx, e)
 				if err != nil || now.mine == "" {
 					return err
 				}
-				on, err = s.handOn(ctx, tx, now, item)
-				return err
+				return s.handOn(ctx, tx, now, item)
 			})
 			if err != nil {
 				return blobs, err
-			}
-			if on {
-				moved++
 			}
 			s.pauseAt("erase")
 		}
@@ -642,6 +642,9 @@ func (s *Store) eraseMember(ctx context.Context, until time.Time, e erasure) (bl
 				b, n = nil, 0
 				now, err := s.erasing(ctx, tx, e)
 				if err != nil || now.mine == "" {
+					return err
+				}
+				if err := s.chargeAnew(ctx, tx, now.org); err != nil {
 					return err
 				}
 				if left, err := s.toHandOn(ctx, tx, now.user); err != nil || len(left) > 0 {
@@ -658,14 +661,14 @@ func (s *Store) eraseMember(ctx context.Context, until time.Time, e erasure) (bl
 			if err != nil {
 				break
 			}
-			blobs, files, more = append(blobs, b...), files+n, n == eraseBatch
+			blobs, more = append(blobs, b...), n == eraseBatch
 			s.pauseAt("erase")
 		}
 		var b []string
 		if err == nil {
 			err = s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 				var err error
-				b, err = s.erase(ctx, tx, e, moved, files)
+				b, err = s.erase(ctx, tx, e)
 				return err
 			})
 		}
@@ -681,19 +684,19 @@ func (s *Store) eraseMember(ctx context.Context, until time.Time, e erasure) (bl
 	}
 }
 
-// erasing reads e as it is now, in the transaction that goes on with it: org is "" when the member is
-// erased, their org stopped or the database was restored meanwhile. A session claimed for completion
+// erasing reads e as it is now, in the transaction that goes on with it. It is errErasureOver when the
+// member is erased, their org stopped or the database was restored meanwhile. A session claimed for completion
 // holds the erasure back until its claim ends: the completion owns those bytes.
 func (s *Store) erasing(ctx context.Context, tx *sql.Tx, e erasure) (erasure, error) {
 	e.org, e.mine = "", ""
 	if fenced, err := s.restoreFenced(ctx, tx); err != nil || fenced {
-		return e, err // a bulk restore began since the run did
+		return e, cmp.Or(err, errErasureOver) // a bulk restore began since the run did
 	}
 	err := tx.QueryRowContext(ctx, `SELECT u.org_id FROM users u
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
 AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`) AND NOT `+waitsForHeir("u"), e.user, e.subject, s.heirsUnreadSince()).Scan(&e.org)
 	if errors.Is(err, sql.ErrNoRows) {
-		return erasure{subject: e.subject, user: e.user}, nil
+		return e, errErasureOver
 	}
 	if err != nil {
 		return e, err
@@ -702,7 +705,7 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 		return e, err
 	}
 	if waits, err := s.waitsForFolder(ctx, tx, e.org, e.user, e.mine); err != nil || waits {
-		return erasure{subject: e.subject, user: e.user}, err
+		return e, cmp.Or(err, errErasureOver)
 	}
 	claimedSince := time.Now().Unix() - int64(completionClaim/time.Second)
 	var claimed int
@@ -717,8 +720,20 @@ AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2))+(SELECT COUN
 	return e, nil
 }
 
+// chargeAnew has org's storage reported. A transaction that deletes files calls it first: it takes the
+// locks a save takes, in a save's order, so neither they nor two servers deadlock.
+func (s *Store) chargeAnew(ctx context.Context, tx *sql.Tx, org string) error {
+	if s.pg {
+		if err := lockOrgQuota(ctx, tx, org); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org)
+	return err
+}
+
 // erasedBlobs records what HideErasureBlobs removes and confirms, so that the erasure is dated only
-// once each is gone, and has the org's storage reported.
+// once each is gone.
 func (s *Store) erasedBlobs(ctx context.Context, tx *sql.Tx, e erasure, blobs []string) error {
 	for b := range slices.Chunk(blobs, 500) {
 		args := make([]any, 0, 2*len(b))
@@ -729,13 +744,15 @@ func (s *Store) erasedBlobs(ctx context.Context, tx *sql.Tx, e erasure, blobs []
 			return err
 		}
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, e.org)
-	return err
+	return nil
 }
 
-// erase is an erasure's last transaction. moved and files are what this run did before it.
-func (s *Store) erase(ctx context.Context, tx *sql.Tx, e erasure, moved int, files int64) (blobs []string, err error) {
-	if e, err = s.erasing(ctx, tx, e); err != nil || e.org == "" {
+// erase is an erasure's last transaction.
+func (s *Store) erase(ctx context.Context, tx *sql.Tx, e erasure) (blobs []string, err error) {
+	if e, err = s.erasing(ctx, tx, e); err != nil {
+		return nil, err
+	}
+	if err := s.chargeAnew(ctx, tx, e.org); err != nil {
 		return nil, err
 	}
 	subject, user, org, mine := e.subject, e.user, e.org, e.mine
@@ -823,19 +840,18 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 	if err := s.erasedBlobs(ctx, tx, e, blobs); err != nil {
 		return nil, err
 	}
-	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", fmt.Sprintf("%s handed_on=%d files_before=%d%s%s", user, moved, files, purged, counts))
+	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", user+purged+counts)
 }
 
-// heirShares are the share records of ?1's My files in ?2 that name somebody who can keep the item,
+// heirShares are the share records of ?1's My files that name somebody who can keep the item,
 // with their rank. Records are read whether or not they work now: a deactivated owner's shares still
 // count, and an heir the app is turned off for is still an heir; links do not (organisation links are
 // removed, guest links name nobody). Of somebody still unread nobody knows whether they are (heirWait
 // is over).
 var heirShares = `(SELECT x.resource_id,u.id AS heir,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END AS strength,u.created_at AS since FROM (
-SELECT s.resource_id,s.principal_id AS uid,s.role,s.workspace FROM drive_shares s WHERE s.principal_kind='user'
-UNION ALL SELECT s.resource_id,m.user_id,s.role,s.workspace FROM drive_shares s JOIN ` + groupMembers + ` m ON m.group_id=s.principal_id WHERE s.principal_kind='group') x
-JOIN drive_personal_workspaces p ON p.workspace=x.workspace AND p.owner=?1
-JOIN users o ON o.id=p.owner JOIN users u ON u.id=x.uid AND u.org_id=o.org_id
+SELECT s.resource_id,s.principal_id AS uid,s.role FROM drive_shares s WHERE s.principal_kind='user' AND s.workspace=(SELECT workspace FROM drive_personal_workspaces WHERE owner=?1)
+UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN ` + groupMembers + ` m ON m.group_id=s.principal_id WHERE s.principal_kind='group' AND s.workspace=(SELECT workspace FROM drive_personal_workspaces WHERE owner=?1)) x
+JOIN users o ON o.id=?1 JOIN users u ON u.id=x.uid AND u.org_id=o.org_id
 WHERE u.id<>?1 AND u.status IN ('active','` + UserPaused + `') AND NOT ` + unread("u.id") + `)`
 
 // toHandOn are the items in user's My files that somebody can keep.
@@ -845,58 +861,60 @@ AND (p.workspace=(SELECT workspace FROM drive_folders WHERE id=h.resource_id) OR
 }
 
 // handOn moves item, or the topmost folder around it that somebody can keep, whole, to the active member
-// its share records name with the strongest role, then the earliest account. It is false when item is
-// gone from the member's My files, or nobody can keep it any more.
-func (s *Store) handOn(ctx context.Context, tx *sql.Tx, e erasure, item string) (bool, error) {
+// its share records name with the strongest role, then the earliest account. It does nothing when item is
+// gone from the member's My files, or nobody can keep it any more. A share record can outlive its item.
+func (s *Store) handOn(ctx context.Context, tx *sql.Tx, e erasure, item string) error {
 	// Only an item that is handed on takes what is in it along. One shared with nobody who could keep
 	// it goes, but not with what is shared inside it.
 	var root, heir string
 	err := tx.QueryRowContext(ctx, `WITH RECURSIVE up(id,n) AS (
 SELECT CAST(?2 AS TEXT),0
 UNION ALL SELECT COALESCE((SELECT parent FROM drive_folders WHERE id=up.id),(SELECT parent FROM drive_files WHERE id=up.id)),n+1 FROM up WHERE up.id<>'' AND n<10000)
-SELECT up.id,h.heir FROM up JOIN `+heirShares+` h ON h.resource_id=up.id ORDER BY up.n DESC,h.strength DESC,h.since,h.heir LIMIT 1`, e.user, item).Scan(&root, &heir)
+SELECT up.id,h.heir FROM up JOIN `+heirShares+` h ON h.resource_id=up.id
+WHERE EXISTS(SELECT 1 FROM drive_folders WHERE id=up.id AND workspace=?3) OR EXISTS(SELECT 1 FROM drive_files WHERE id=up.id AND workspace=?3)
+ORDER BY up.n DESC,h.strength DESC,h.since,h.heir LIMIT 1`, e.user, item, e.mine).Scan(&root, &heir)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return nil
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	kind := "file"
 	var folders int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_folders WHERE id=?`, root).Scan(&folders); err != nil {
-		return false, err
+		return err
 	}
 	if folders > 0 {
 		kind = "folder"
 	}
 	target, err := ensurePersonalIf(ctx, tx, heir, presentPrincipal("u.id"))
 	if err != nil {
-		return false, err
+		return err
 	}
 	keys, err := s.namesOf(ctx, tx, workspaceOrg("?"), target)
 	if err != nil {
-		return false, err
+		return err
 	}
 	folder, err := s.handoverFolder(ctx, tx, keys, e.subject, target)
 	if err != nil {
-		return false, err
+		return err
 	}
 	taken, err := column(ctx, tx, `SELECT name_hmac FROM drive_files WHERE workspace=?1 AND parent=?2 AND trashed=false
 UNION SELECT name_hmac FROM drive_folders WHERE workspace=?1 AND parent=?2 AND trashed=false`, target, folder)
 	if err != nil {
-		return false, err
+		return err
 	}
 	name, mac, err := freeName(ctx, tx, keys, taken, kind, root)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := s.moveSubtree(ctx, tx, e.mine, target, folder, root, kind, heir, name, mac); err != nil {
-		return false, err
+		return err
 	}
 	if err := change(ctx, tx, target, "folder", folder); err != nil {
-		return false, err
+		return err
 	}
-	return true, event(WithOrg(ctx, e.org), tx, "system", "member.item_handed_on", e.user+" "+kind+":"+root)
+	return event(WithOrg(ctx, e.org), tx, "system", "member.item_handed_on", e.user+" "+kind+":"+root)
 }
 
 // subtreeFolders, with {root} and {ws}, selects the folder {root} (if it is one) in {ws} and
