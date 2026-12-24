@@ -185,7 +185,7 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 	id := f.bound(t, f.ws, [2]string{"wed", vault.Reader}, [2]string{"wmgr", vault.Manager}, [2]string{"wout", vault.Editor})
 	list := func() string {
 		t.Helper()
-		_, members, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
+		_, members, _, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
 		noErr(t, "members", err)
 		out := ""
 		for _, m := range members {
@@ -220,7 +220,7 @@ func TestWorkspaceMembersNamesTheErased(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, gone, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id); err != nil || !slices.Equal(gone, []string{"wout"}) {
+	if _, _, gone, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id); err != nil || !slices.Equal(gone, []string{"wout"}) {
 		t.Fatalf("gone: %v %v", gone, err)
 	}
 }

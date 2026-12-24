@@ -756,29 +756,19 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	shared := map[string]bool{}
-	// Any share record marks its item shared, even one naming nobody who could keep it.
-	marked, err := column(ctx, tx, `SELECT resource_id FROM drive_shares WHERE workspace=?1 AND principal_kind IN ('user','group')`, workspace)
-	if err != nil {
-		return 0, err
-	}
-	for _, id := range marked {
-		shared[id] = true
-	}
+	// Only an item that is handed on takes what is in it along. One shared with nobody who could keep
+	// it goes, but not with what is shared inside it.
 	topmost := func(id string) bool {
 		for p := parents[id]; p != ""; p = parents[p] {
-			if shared[p] {
+			if _, ok := best[p]; ok {
 				return false
 			}
 		}
 		return true
 	}
 	byHeir := map[string][]string{}
-	for id := range shared {
-		if _, here := parents[id]; !here || !topmost(id) {
-			continue
-		}
-		if heir, ok := best[id]; ok {
+	for id, heir := range best {
+		if _, here := parents[id]; here && topmost(id) {
 			byHeir[heir] = append(byHeir[heir], id)
 		}
 	}
