@@ -217,8 +217,84 @@ type userStore struct {
 	store *SQLStore
 }
 
+// ErrIdentityRoles: on a multi-tenant server KyIdentity alone makes administrators.
+var ErrIdentityRoles = errors.New("on a multi-tenant server KyIdentity decides who is an administrator: assign the role kydrive.admin there")
+
+func (u *userStore) multi() bool { return u.store.drive != nil && u.store.drive.Multi() }
+
+// SetTokenRole writes only a change. Its one UPDATE takes the row disabling and erasing take, and
+// finds none once either has happened. The database refuses role admin outside the staff org.
+func (u *userStore) SetTokenRole(ctx context.Context, id, subject, role string) error {
+	return qmark.Retry(ctx, func() error {
+		tx, err := u.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		now := time.Now().UTC()
+		res, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET role=?,updated_at=? WHERE id=? AND sso_subject=? AND sso_provider IN ('scim','kysignon') AND status='active' AND role<>?`), role, now, id, subject, role)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, u.store.auditSQL(), id, "auth.role_from_identity", id, "now "+role, "", now); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// EndLocalAccounts runs at every start: a multi-tenant server signs people in through KyIdentity
+// only, and an older release or a restored database may have left accounts with a password.
+func (u *userStore) EndLocalAccounts(ctx context.Context) error {
+	if !u.multi() {
+		return nil
+	}
+	return qmark.Retry(ctx, func() error {
+		tx, err := u.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		now := time.Now().UTC()
+		rows, err := tx.QueryContext(ctx, u.store.rebind(`UPDATE users SET status='inactive',updated_at=? WHERE sso_provider='local' AND status<>'inactive' RETURNING id`), now)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
+				return err
+			}
+			if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "auth.local_account_ended", id, "a multi-tenant server has no local accounts", "", now); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+}
+
 // SetDirectoryRole is an explicit operator grant, never inferred from a directory role.
 func (u *userStore) SetDirectoryRole(ctx context.Context, subject, role string) error {
+	if u.multi() {
+		return ErrIdentityRoles
+	}
 	return qmark.Retry(ctx, func() error {
 		if subject == "" || len(subject) > 512 || strings.TrimSpace(subject) != subject || (role != "admin" && role != "user") {
 			return fmt.Errorf("exact directory subject and role admin or user required")
@@ -554,6 +630,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				}
 			}
 			id := d.ID
+			ending := false // d ends an access there was
 			if id == "" {
 				if d.Provider != "scim" && d.Provider != "kysignon" {
 					return nil, fmt.Errorf("unknown directory provider %q", d.Provider)
@@ -614,6 +691,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
+				if status == "inactive" {
+					if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending); err != nil {
+						return nil, err
+					}
+				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
 					err = u.directoryRowMissing(ctx, tx, res, id, d.Revision)
@@ -632,11 +714,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
-				end := u.store.drive.EndUserAccess
 				if d.KeepFiles {
-					end = u.store.drive.RevokeUserCredentials
+					err = u.store.drive.RevokeUserCredentials(ctx, tx, id)
+				} else {
+					err = u.store.drive.EndUserAccess(ctx, tx, id, ending)
 				}
-				if err := end(ctx, tx, id); err != nil {
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -1260,6 +1343,9 @@ func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash,
 
 // ResetAdminPassword is the operator recovery path, including disabled local accounts.
 func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash string) error {
+	if u.multi() {
+		return ErrIdentityRoles
+	}
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {

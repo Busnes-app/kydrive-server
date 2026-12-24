@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Alert } from '../../components/Alert';
 import { useConfirm } from '../../components/Dialog';
+import { useStepUp } from '../../components/StepUp';
 import { When } from '../../components/When';
 import { bytes, change, record, response } from './client';
 
@@ -24,6 +25,7 @@ export function DeletedWorkspaces({ onRestored }: { onRestored: () => void }) {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirm, confirmNode] = useConfirm();
+  const [stepUp, stepUpNode] = useStepUp();
   const load = useCallback(async () => {
     const v = await response(await fetch('/api/drive/deleted-workspaces'));
     if (!record(v) || typeof v.purge_days !== 'number' || !Array.isArray(v.workspaces) || !v.workspaces.every(deleted)) throw new Error('Invalid server response');
@@ -34,7 +36,7 @@ export function DeletedWorkspaces({ onRestored }: { onRestored: () => void }) {
     if (!await confirm({ title: `Restore ${d.name}?`, body: `${d.name} returns with its files, folders, versions and trash. Its group permissions and shares apply again; links and service tokens revoked by the delete stay revoked.`, confirm: 'Restore workspace' })) return;
     setBusy(true); setMessage('');
     try {
-      await change(`/api/drive/workspaces/${encodeURIComponent(d.id)}/restore`, 'POST', {});
+      await stepUp(() => change(`/api/drive/workspaces/${encodeURIComponent(d.id)}/restore`, 'POST', {}));
       await load();
       onRestored();
     } catch (e) { setMessage(e instanceof Error ? e.message : 'Restore failed'); } finally { setBusy(false); }
@@ -55,5 +57,6 @@ export function DeletedWorkspaces({ onRestored }: { onRestored: () => void }) {
       </li>;
     })}</ul>}
     {confirmNode}
+    {stepUpNode}
   </section>;
 }

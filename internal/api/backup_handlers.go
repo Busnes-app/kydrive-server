@@ -22,6 +22,21 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
+// capsulesOff tells staff why a multi-tenant server makes no capsules.
+const capsulesOff = "Sealed backups are off on a multi-tenant server. The hosting operator backs up its database and object storage instead."
+
+// capsules refuses the capsule routes on a multi-tenant server, before any body, step-up,
+// pairing or key: a capsule would hold every organization's data. As in KyPost.
+func (s *Server) capsules(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.multi() {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"code": "capsules_off", "error": capsulesOff})
+			return
+		}
+		next(w, r)
+	}
+}
+
 // errRecoveryKeyMismatch answers a swapped recovery.pub: the pin in the database and the key
 // on disk disagree, so refuse rather than seal a capsule nobody's custodians can open.
 const errRecoveryKeyMismatch = "Recovery key file does not match the pinned key ID; refusing to seal"
@@ -535,6 +550,10 @@ func (s *Server) handleSetBulkRetention(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleBackupStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	if s.multi() {
+		s.writeJSON(w, http.StatusOK, map[string]string{"off": capsulesOff})
 		return
 	}
 	ctx := r.Context()

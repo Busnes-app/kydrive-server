@@ -108,30 +108,18 @@ func verifyPoW(solutionBase64, signingSecret string) (*PoWSolution, bool) {
 }
 
 // PoWSpent remembers verified salts until their challenge expires, so each solution buys one
-// attempt. In memory, like the login limiter, unless Spend is set.
+// attempt. In memory: only a server without replicas has a password sign-in.
 type PoWSpent struct {
 	mu    sync.Mutex
 	spent map[string]int64 // salt -> challenge expiry
 	prune int64
-	// Spend, when set, records a verified salt in place of the map and reports whether it was
-	// unspent. Replicas share it.
-	Spend func(salt string, expires int64) bool
 }
 
 // Verify accepts a valid solution once.
 func (p *PoWSpent) Verify(solutionBase64, signingSecret string) bool {
-	return p.VerifyAtLeast(solutionBase64, signingSecret, 0)
-}
-
-// VerifyAtLeast is Verify for a solution to a challenge of at least difficulty. The difficulty
-// is in the signed payload, so a client cannot answer an easier one.
-func (p *PoWSpent) VerifyAtLeast(solutionBase64, signingSecret string, difficulty int) bool {
 	sol, ok := verifyPoW(solutionBase64, signingSecret)
-	if !ok || sol.MaxNumber < difficulty {
+	if !ok {
 		return false
-	}
-	if p.Spend != nil {
-		return p.Spend(sol.Salt, sol.ExpiresAt)
 	}
 	now := time.Now().Unix()
 	p.mu.Lock()

@@ -430,6 +430,11 @@ func TestKeepKey(t *testing.T) {
 		t.Fatalf("a wrong passphrase: %q", e)
 	}
 	must(t, "keepKey", keep, &kept)
+	// The kept key is open at once, not only after the next unlock.
+	must(t, "publicKey", nil, &after)
+	if !reflect.DeepEqual(after, before) {
+		t.Fatal("another key is open after keepKey")
+	}
 	device := b.device
 	must(t, "lock", nil, nil)
 	must(t, "unlock", map[string]any{"Passphrase": pass, "Sealed": kept}, nil)

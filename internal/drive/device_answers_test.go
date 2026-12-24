@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -163,6 +164,9 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"disabled twice", []step{disable, enable, disable}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled twice at once, back", []step{disable, disable, enable}, [4]string{keep, keep, wipe, confirm}},
 		{"disabled, back, disabled, back", []step{disable, enable, disable, enable}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, said again after 20 days, 364 days", []step{disable, after(20), disable, after(364)}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled, said again after 20 days, 366 days", []step{disable, after(20), disable, after(366)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled, back, disabled after 20 days, 370 days", []step{disable, enable, after(20), disable, after(370)}, [4]string{wipe, wipe, unknown, wipe}},
 		{"disabled twice, 40 days between", []step{disable, enable, after(40), disable}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled twice, back", []step{disable, enable, after(40), disable, after(80), enable}, [4]string{keep, keep, wipe, confirm}},
 
@@ -178,6 +182,7 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"the same, 40 days between", []step{noWipes, disable, enable, after(40), wipes, disable}, [4]string{unknown, unknown, wipe, wipe}},
 
 		{"KyIdentity was restored", []step{keepFiles}, [4]string{keep, keep, wipe, confirm}},
+		{"KyIdentity was restored, disabled after 20 days, 370 days", []step{keepFiles, after(20), disable, after(370)}, [4]string{wipe, wipe, unknown, wipe}},
 		{"KyIdentity was restored, back after 40 days", []step{keepFiles, after(40), enable}, [4]string{unknown, unknown, wipe, confirm}},
 		{"disabled, back, KyIdentity was restored", []step{disable, enable, keepFiles}, [4]string{keep, keep, wipe, confirm}},
 		{"closed by strikes", []step{strikes}, [4]string{keep, keep, wipe, confirm}},
@@ -218,6 +223,27 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The policy is read as devicePolicy (internal/api) reads it, whatever way it is spelled.
+func TestWipePolicySpellings(t *testing.T) {
+	t.Parallel()
+	for no, yes := range map[string]string{"0": "1", "f": "t", "F": "T", "false": "true", "FALSE": "TRUE", "False": "True"} {
+		for _, c := range []struct{ wipes, locked, want string }{{no, yes, keep}, {yes, yes, wipe}, {no, no, wipe}} {
+			e := endedAccount(t)
+			token := e.link("desktop")
+			for k, v := range map[string]string{drive.DeviceWipeDefaultSetting: c.wipes, drive.DeviceWipeLockedSetting: c.locked} {
+				if err := e.st.Settings().SetSetting(context.Background(), k, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := mustDevices(t, e.d, "ann")[0].ID
+			e.directory(false)
+			if got := e.hears(token, id); got != c.want {
+				t.Errorf("default %q, locked %q: %s, want %s", c.wipes, c.locked, got, c.want)
+			}
+		}
 	}
 }
 
@@ -277,7 +303,9 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 	}
 	noWipes := exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.DeviceWipeDefaultSetting + `','false',CURRENT_TIMESTAMP),('` + drive.DeviceWipeLockedSetting + `','true',CURRENT_TIMESTAMP)`)
 	stopped := exec(`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
-	gone := exec(`UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+	gone := func(o *orgs, _ *ended) { o.deleted(o.t, "org-a") }
+	goneAgain := func(o *orgs, _ *ended) { o.says(o.t, "org-a", suitedir.OrgDeleted, 1<<41) }
+	soon := func(o *orgs, _ *ended) { o.says(o.t, "org-a", suitedir.OrgDeletionScheduled, 1<<39) }
 	purgeOrg := do(func(o *orgs) error { _, err := o.d.PurgeOrgs(o.ctx); return err })
 	held := exec(`UPDATE server_settings SET value='0' WHERE key='` + drive.OrgsFreshUntil + `'`)
 	all := [4]string{wipe, wipe, wipe, wipe}
@@ -303,16 +331,26 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, purged", []step{endedOnly, after(40), enable, erase, purgeMember}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, keep}},
 		{"disabled, back after 40 days, deleted by its owner", []step{disable, after(40), enable, erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
 
-		{"deleted by its owner after 300 days, purged 100 days later", []step{after(300), erase, after(400), purgeMember, after(700)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
+		{"deleted by its owner after 300 days, purged 100 days later", []step{after(300), erase, after(400), purgeMember, after(664)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
+		{"the same, a year after the deletion", []step{after(300), erase, after(400), purgeMember, after(666)}, [4]string{unknown, unknown, unknown, unknown}, [4]string{unknown, unknown, unknown, unknown}},
 		{"deleted by its owner after 300 days, organization stopped, 100 days", []step{after(300), erase, stopped, after(400)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
 		{"the same, read again, 364 days", []step{after(300), erase, stopped, after(400), eraseAgain, after(664)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
 		{"the same, read again, 366 days", []step{after(300), erase, stopped, after(400), eraseAgain, after(666)}, [4]string{unknown, unknown, unknown, unknown}, [4]string{unknown, unknown, unknown, unknown}},
 		{"40 days, not cleaned up, deleted by its owner", []step{noCleanUp(40), erase}, [4]string{wipe, unknown, wipe, unknown}, [4]string{keep, unknown, wipe, unknown}},
 		{"disabled, back, deleted by its owner after 300 days, 100 days", []step{disable, enable, after(300), erase, after(400)}, all, [4]string{unknown, unknown, unknown, unknown}},
 
-		{"organization deleted", []step{gone}, [4]string{wipe, wipe, wipe, wipe + " " + unlogged}, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
+		{"organization to be deleted", []step{soon}, [4]string{paused, keep, wipe, confirm}, [4]string{paused, keep, wipe, confirm}},
+		{"organization deleted", []step{gone}, all, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
 		{"the same, 40 days later, not purged", []step{gone, after(40)}, all, [4]string{keep, keep, wipe, keep}},
 		{"the same, purged", []step{gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
+		{"the same, purged after 300 days, 364 days", []step{gone, after(300), purgeOrg, after(364)}, all, [4]string{keep, keep, wipe, keep}},
+		{"the same, 366 days", []step{gone, after(300), purgeOrg, after(366)}, [4]string{unknown, unknown, unknown, unknown}, [4]string{keep, unknown, unknown, unknown}},
+		{"the same, said again after 20 days, 366 days", []step{gone, after(20), goneAgain, after(366)}, [4]string{unknown, unknown, unknown, unknown}, [4]string{keep, unknown, unknown, unknown}},
+		{"disabled, organization deleted, purged after 300 days, 364 days", []step{disable, gone, after(300), purgeOrg, after(364)}, all, all},
+		{"the same, 366 days", []step{disable, gone, after(300), purgeOrg, after(366)}, [4]string{unknown, unknown, unknown, unknown}, [4]string{unknown, unknown, unknown, unknown}},
+		{"40 days, not cleaned up, organization deleted", []step{noCleanUp(40), gone}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, wipe, unknown}},
+		{"the same, purged", []step{noCleanUp(40), gone, purgeOrg}, [4]string{keep, keep, wipe, keep}, [4]string{keep, keep, wipe, keep}},
+		{"the same, not in use for 15 days", []step{noCleanUp(15), gone}, [4]string{unknown, wipe, wipe, wipe}, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
 		{"no wipes, organization deleted", []step{noWipes, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
 		{"ended without wipes, back after 40 days, organization deleted", []step{endedOnly, after(40), enable, gone, purgeOrg}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, keep}},
 		{"disabled, organization deleted", []step{disable, gone, purgeOrg}, all, all},

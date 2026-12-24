@@ -394,9 +394,9 @@ var adminClass = map[string]string{
 	"GET /api/settings/rate-limit-networks": "platformAdmin", "PUT /api/settings/rate-limit-networks": "platformAdmin",
 	"GET /api/drive/trash-retention": "platformAdmin", "PUT /api/drive/trash-retention": "platformAdmin",
 	"PUT /api/drive/guest-links-policy": "platformAdmin", "PUT /api/drive/device-policy": "platformAdmin",
-	"POST /api/backup/drill": "platformAdmin", "POST /api/backup/export-capsule": "platformAdmin", "POST /api/backup/pair-remote": "platformAdmin",
-	"POST /api/backup/deposit": "platformAdmin", "DELETE /api/backup/pairing": "platformAdmin", "POST /api/backup/pin-key": "platformAdmin",
-	"PUT /api/backup/schedule": "platformAdmin", "PUT /api/backup/bulk-retention": "platformAdmin", "GET /api/backup/status": "platformAdmin",
+	"POST /api/backup/drill": "capsuleAdmin", "POST /api/backup/export-capsule": "capsuleAdmin", "POST /api/backup/pair-remote": "capsuleAdmin",
+	"POST /api/backup/deposit": "capsuleAdmin", "DELETE /api/backup/pairing": "capsuleAdmin", "POST /api/backup/pin-key": "capsuleAdmin",
+	"PUT /api/backup/schedule": "capsuleAdmin", "PUT /api/backup/bulk-retention": "capsuleAdmin", "GET /api/backup/status": "platformAdmin",
 	"GET /api/drive/directory": "orgAdmin", "GET /api/drive/audit": "orgAdmin", "GET /api/drive/deleted-workspaces": "orgAdmin",
 	"POST /api/drive/workspaces/{id}/restore": "orgAdmin",
 	"POST /api/drive/workspaces":              "singleTenantAdmin", "PUT /api/drive/workspaces/{id}/quota": "singleTenantAdmin",
@@ -407,7 +407,7 @@ var adminClass = map[string]string{
 	"POST /api/staff/public-strikes/{id}/restore": "orgAdmin",
 }
 
-var adminRoute = regexp.MustCompile(`HandleFunc\("([^"]+)",[^\n]*?s\.(platformAdmin|orgAdmin|singleTenantAdmin|requireAdmin)\(`)
+var adminRoute = regexp.MustCompile(`HandleFunc\("([^"]+)",[^\n]*?s\.(platformAdmin|capsuleAdmin|orgAdmin|singleTenantAdmin|requireAdmin)\(`)
 
 func TestAdminRoutesHaveTheirClass(t *testing.T) {
 	t.Parallel()

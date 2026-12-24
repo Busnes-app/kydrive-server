@@ -26,7 +26,8 @@ type User struct {
 }
 
 // DirectoryUser is what a directory may assert about an account. It has no role: new accounts
-// are "user" and application administration is an operator grant (SetDirectoryRole).
+// are "user" and application administration is an operator grant (SetDirectoryRole), or on a multi-tenant
+// server what the sign-in says (SetTokenRole).
 // ID empty creates a Provider ("scim" or "kysignon") account; otherwise it updates that
 // directory account. A nonzero Revision (the directory's per-account version) applies only when
 // newer than the account's last applied one, else ErrStale.
