@@ -186,6 +186,9 @@ func TestTheDayForAnHeirStartsWhenTheyCanBeSent(t *testing.T) {
 		}
 		noErr(t, "prune", o.d.PruneDevices(o.ctx, pass(0)))
 		left("after a month", 0)
+		if n, _, err := o.d.UnreadAccounts(o.ctx); err != nil || n != 0 {
+			t.Fatalf("after a month %d accounts still wait: %v", n, err)
+		}
 		o.says(t, "org-a", suitedir.OrgSuspended, 1<<41)
 		o.says(t, "org-a", suitedir.OrgActive, 1<<41+1)
 		if n := o.num(t, `SELECT MAX(resync_since) FROM drive_orgs`); n != 0 {
