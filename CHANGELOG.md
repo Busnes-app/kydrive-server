@@ -4,9 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **Somebody new to KyDrive starts without a question.** The first encrypted workspace of a new account,
-  whose key this browser has just made, no longer asks "Nothing earlier to compare with". Every other
-  first opening still asks, in plainer words.
+- **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
+  that it is empty and what to do if you expected files, and opens with **Start**. Every other first
+  opening still asks, in plainer words.
 - **A page refuses another encrypted workspace** in place of the one it has just created.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore

@@ -9,7 +9,7 @@ import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/uplo
 import type { Entry } from '../pages/drive/upload';
 import { Alert } from '../components/Alert';
 import { useCodeNotice } from '../components/LegalFooter';
-import { names } from '../brand';
+import { askForHelp, names } from '../brand';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
@@ -528,10 +528,15 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       <div className="button-row"><button disabled={busy} onClick={() => void recheck()}>Re-check this device</button></div>
     </section>
     : phase === 'reduced' ? <section className="panel" role="alert" aria-labelledby="vault-reduced-heading">
-      <h2 id="vault-reduced-heading">Nothing earlier to compare with</h2>
-      <p>This browser has no earlier record of this workspace yet, so we can't check whether these are the newest files. From now on it will notice if older ones are shown.</p>
-      <p>This is normal the first time you open a workspace in this browser, or after its data was cleared.</p>
-      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); }}>Open</button></div>
+      {assurance.fresh ? <>
+        <h2 id="vault-reduced-heading">Your new encrypted workspace is ready</h2>
+        <p>It is empty. If you expected files here, don't continue and {askForHelp}.</p>
+      </> : <>
+        <h2 id="vault-reduced-heading">Nothing earlier to compare with</h2>
+        <p>There is no earlier record of this workspace to compare with yet, so we can't check whether these are the newest files. From now on this browser will notice if older ones are shown.</p>
+        <p>This is normal the first time you open a workspace in this browser, or after its data was cleared.</p>
+      </>}
+      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); }}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>This workspace was not opened on this device. Open it again from the workspace list when you are ready.</p></div>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)

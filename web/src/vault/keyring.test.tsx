@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeVault, RECOVERY, installLocks, seal, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
+import { askForHelp } from '../brand';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
 import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
 import type { Workspace } from '../pages/drive/client';
@@ -589,6 +590,23 @@ describe('hosted EncryptedDrive', () => {
     // The WebAssembly forgot the account and its device key: nothing signs any more.
     expect(() => fake.bridge.call('sign', {})).toThrow('Link this browser first');
     expect(bound).not.toHaveBeenCalled();
+  });
+
+  // Nothing is typed here, so the question is the first thing a new customer sees of encryption.
+  it('tells a new hosted account that its first workspace is ready, and opens it with Start only', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    fake.reduceUnfloored = true;
+    const bound = vi.fn(), w = fresh();
+    const page = (vault?: string) => <EncryptedDrive workspace={{ ...w, vault }} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    rerender(page([...fake.records.keys()][0]));
+    expect(await screen.findByRole('heading', { name: 'Your new encrypted workspace is ready' })).toBeTruthy();
+    expect(screen.getByText(`It is empty. If you expected files here, don't continue and ${askForHelp}.`)).toBeTruthy();
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
   });
 
   it('wipes a hosted browser revoked with wipe:true while its files are open, and shows none of them', async () => {

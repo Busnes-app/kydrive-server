@@ -111,6 +111,7 @@ test('vault upload timeline', async ({ page }, info) => {
   await page.getByRole('button', { name: 'Create encryption key' }).click();
   await expect(page.getByLabel('Recovery key', { exact: true })).toBeVisible({ timeout: 60000 });
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
+  await page.getByRole('button', { name: 'Start' }).click({ timeout: 60000 });
   await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 60000 });
 
   const runs = [];

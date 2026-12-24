@@ -621,24 +621,22 @@ witness restore stamp, so only the first two conditions apply. A device with no 
 a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
 serves; that is the launch residual (§1).
 
-In reduced assurance the device shows: "This browser has no earlier record of this workspace yet, so
-we can't check whether these are the newest files. From now on it will notice if older ones are shown.
-This is normal the first time you open a workspace in this browser, or after its data was cleared." The
-choices are **Open** and **Cancel**, per vault and per device. The same rule replaces a first open with
-no record.
+In reduced assurance the device shows: "There is no earlier record of this workspace to compare with yet,
+so we can't check whether these are the newest files. From now on this browser will notice if older ones
+are shown. This is normal the first time you open a workspace in this browser, or after its data was
+cleared." The choices are **Open** and **Cancel**, per vault and per device. The same rule replaces a
+first open with no record.
 
-One vault is spared the question: **the first of a new account.** The page made the account's key itself
-(not one kept, restored or put in place of another), and the seen-heads record, read before it created
-the vault, held none. Its first check must also find the vault as it was made: one membership record,
-this account's, an empty feed, nothing held or unrecorded, and no question another tab left open. The
-first head the device answers with uses this up, also in a run that is refused or doesn't count. The
-page keeps it in memory only, until it is locked; if the page goes away first, the next open asks. The
-floors are saved as in any other check.
+**No vault is spared the question,** a new account's first one neither. That an account has no key, that
+its record is empty (KyDrive relays it, and an empty answer carries no signature) and that a workspace has
+no vault or files are all only the server's word, and a page makes a new vault whenever it hears so.
 
-**A vault the page made is no reason by itself.** The page makes one whenever the server lists a
-workspace without a vault and without files, and both are only the server's word: a dishonest server, or
-one restored to before the vault, says so of a workspace that has files. So a vault made for an account
-that is not new asks.
+A vault that this page made during this visit is asked about in other words, as long as it is as it was
+made: one membership record, this account's, an empty feed, nothing held or unrecorded. The page says "Your
+new encrypted workspace is ready. It is empty. If you expected files here, don't continue and tell your
+administrator" (Krotri support in a Krotri build), with **Start** and **Cancel**, which do what Open and
+Cancel do. That choice is the page's own and only picks the words; after a reload the ordinary ones stand
+there.
 
 Until the first check of a vault it created has passed, the page refuses another vault for that
 workspace, and that vault for another workspace.
