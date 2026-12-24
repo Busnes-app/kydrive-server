@@ -26,7 +26,7 @@ beforeEach(async () => {
   const locks = new FakeLocks();
   Object.defineProperty(navigator, 'locks', { configurable: true, get: () => locks });
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 async function ready() {
   const s = new VaultSession('u1', config, fake.bridge);
@@ -170,9 +170,9 @@ it('says what the clock shows, keeps the link and the keys, and opens with Try a
   const keys = { ...localStorage }, linked = approvals();
   fake.clock = 6 * MIN;
   await shown(vault);
-  const [, time, more] = (await alert()).textContent!.match(/Your computer's clock is wrong\. It shows (.+)\. Set it to automatic and try again\. (If .+\.)Try again$/)!;
+  const [, time, more] = (await alert()).textContent!.match(/Your computer's clock is wrong\. It shows (.+)\. Set the time and the time zone to automatic and try again\. (If .+\.)Try again$/)!;
   expect(Math.abs(Date.parse(time.replace(' at ', ' ')) - Date.now())).toBeLessThan(2 * MIN);
-  expect(more).toBe(profile === 'krotri' ? 'If the time shown is right, please contact Krotri support.' : 'If the time shown is right, tell your administrator.');
+  expect(more).toBe(profile === 'krotri' ? 'If the time and the time zone shown are right, please contact Krotri support.' : 'If the time and the time zone shown are right, tell your administrator.');
   expect(document.body.textContent).not.toMatch(/did not verify|could not be checked|no longer recognises|changed/);
   // It asks again only when told to, and once each time.
   const before = fake.requests.length;
@@ -188,6 +188,21 @@ it('says what the clock shows, keeps the link and the keys, and opens with Try a
   expect(await screen.findByText('first')).toBeTruthy();
   expect(screen.queryByText(/clock/)).toBeNull();
   expect(approvals()).toBe(linked);
+});
+
+// Somebody five hours behind GMT set the time by hand while the computer's zone is Tokyo's: the time shown looks
+// right, and only the zone tells what is wrong.
+it('names the time zone, for a time set by hand in the wrong one', async () => {
+  const { vault } = await ready(), H = 60 * MIN;
+  vi.stubEnv('TZ', 'Asia/Tokyo');
+  expect(new Date().getTimezoneOffset()).toBe(-540);
+  fake.clock = 14 * H; // the real time is 14 hours later
+  await shown(vault);
+  const text = (await alert()).textContent!, time = text.match(/It shows (.+)\. Set the time and the time zone/)![1];
+  expect(time).toMatch(/ GMT\+9$/);
+  const read = Date.parse(time.replace(/ GMT\+9$/, ' GMT-5')); // as somebody five hours behind GMT reads it
+  expect(Math.abs(read - Date.now() - fake.clock)).toBeLessThan(2 * MIN);
+  expect(text).toContain('If the time and the time zone shown are right');
 });
 
 // A clock that goes wrong says nothing about the files, and what somebody was saving stays.

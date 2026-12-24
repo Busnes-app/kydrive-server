@@ -24,11 +24,13 @@ type Exports = {
 };
 
 // ClockWrong: this device's clock is the only reason that something was refused. It names the time the
-// clock shows, so the user can compare it. The server says it itself (device_clock); the
+// clock shows and its zone, so the user can compare both: with the zone wrong and the time set by hand
+// the time alone looks right. The server says it itself (device_clock); the
 // WebAssembly's word for it (pkg/vaultclient ErrClock) counts only with clockError.
 export class ClockWrong extends Error {
   constructor() {
-    super(`Your computer's clock is wrong. It shows ${new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}. Set it to automatic and try again. If the time shown is right, ${profile === 'krotri' ? 'please contact Krotri support' : 'tell your administrator'}.`);
+    const shows = new Date().toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+    super(`Your computer's clock is wrong. It shows ${shows}. Set the time and the time zone to automatic and try again. If the time and the time zone shown are right, ${profile === 'krotri' ? 'please contact Krotri support' : 'tell your administrator'}.`);
   }
 }
 

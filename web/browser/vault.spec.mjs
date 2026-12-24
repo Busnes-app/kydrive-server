@@ -397,7 +397,7 @@ test('a clock that is off: a little opens and saves, more says so, and nothing i
   test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
   test.setTimeout(240000);
   expect(keyed, 'the vault test above ran').toBeTruthy();
-  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394', timezoneId: 'Asia/Tokyo' }); // the text names the zone
   await withRecord(context);
   await context.addInitScript(() => {
     const Real = Date, off = () => Number(localStorage.getItem('test-clock') ?? 0);
@@ -431,7 +431,7 @@ test('a clock that is off: a little opens and saves, more says so, and nothing i
     // Wrong before the workspace opens.
     await clock(ms);
     await unlock();
-    await expect(wrong).toContainText(/Your computer's clock is wrong\. It shows .+\. Set it to automatic and try again\./, { timeout: 30000 });
+    await expect(wrong).toContainText(/Your computer's clock is wrong\. It shows .+ GMT\+9\. Set the time and the time zone to automatic and try again\. If the time and the time zone shown are right, tell your administrator\./, { timeout: 30000 });
     await again.click();
     await expect(wrong).toBeVisible({ timeout: 30000 });
     expect(await tab.locator('body').innerText()).not.toMatch(strict);
