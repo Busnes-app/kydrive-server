@@ -122,9 +122,22 @@ func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string
 	wipes := `((` + phoneOf("d") + ` AND ` + orgGone("d") + `) OR d.wipe=? OR (d.wipe=? AND ` + accessEnded("d.user_id") + `))`
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
 SELECT d.hash,CASE WHEN d.revoked_at>0 AND NOT `+wipes+` THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN `+wipes+` THEN 1 ELSE 0 END
-FROM drive_devices d WHERE d.platform<>? AND `+where+` ON CONFLICT(hash) DO NOTHING`,
+FROM drive_devices d WHERE d.platform<>? AND (`+where+`) ON CONFLICT(hash) DO NOTHING`,
 		append([]any{wipeNow, wipeEnded, s.nowTime().Unix(), wipeNow, wipeEnded, VaultBrowserPlatform}, args...)...)
 	return err
+}
+
+// recordGoneDevices is recordEndedDevices for those of the devices matching where whose org is deleted
+// for good, wherever their rows go before the purge. That can wait for days (orgsRead).
+func (s *Store) recordGoneDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	return s.recordEndedDevices(ctx, tx, orgGone("d")+` AND (`+where+`)`, args...)
+}
+
+// KeepFinalWipes records, before a restore ends every link, the wipes that nothing since the backup
+// can have lifted: a confirmed one, that of an account deleted for good, and those of a deleted
+// org's phones. A disabled account's is not among them, as it may be active again.
+func (s *Store) KeepFinalWipes(ctx context.Context, tx *sql.Tx) error {
+	return s.recordEndedDevices(ctx, tx, `d.wipe=? OR (`+phoneOf("d")+` AND `+orgGone("d")+`)`, wipeNow)
 }
 
 // endedDevice answers a token that has no device row: ErrDeviceRevoked for one of a deleted

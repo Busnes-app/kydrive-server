@@ -25,7 +25,8 @@ Interface and behaviour changes, newest first.
 - **Phones of a deleted organization, or of a member who deleted their account, erase their KyDrive
   files.** Once KyIdentity lists an organization as deleted, which nothing can undo, every phone
   linked in it is told to erase its files when it next asks, for 365 days from the purge, whatever
-  the removal policy says. The purge records this first and deletes nothing if that fails. While a
+  the removal policy says. The purge records this first and deletes nothing if that fails; if it has
+  to wait, a phone whose link runs out meanwhile is told the same. While a
   deletion is only scheduled, or the organization is suspended, unpaid, missing from the list or
   can't be read, no phone is told that. The phones of a member who deletes only their own account are
   told the same, at once. Computers are only unlinked and keep their files. Hosted servers only.
@@ -39,7 +40,8 @@ Interface and behaviour changes, newest first.
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
   person. This also holds for a removal the person asked for, from the day they confirmed it. No
   files are removed for a suspended organization, a sign-out everywhere, a password change or a
-  KyIdentity or KyDrive restored from a backup. An administrator's locked "keep files" policy goes on counting here, also for a device
+  KyIdentity restored from a backup. A KyDrive restored from a backup still tells what was final
+  then: a confirmed removal, and an account or organization deleted for good. An administrator's locked "keep files" policy goes on counting here, also for a device
   that an earlier disabling, lifted since, had told to remove its files. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
