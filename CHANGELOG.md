@@ -50,7 +50,8 @@ Interface and behaviour changes, newest first.
   active again by then, the files stay and the device is linked anew. A device that was offline
   is told for 365 days (it was 30), also when the account's data is gone by then; for that KyDrive
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
-  person. This also holds for a removal the person asked for, from the day they confirmed it. One
+  person. This also holds for a removal the person asked for, from the day they confirmed it; on
+  a phone, from the day they delete their account, if that is within the year. One
   they had not confirmed yet when the account was disabled can still be confirmed once the account is
   back, for 365 days. No files are removed for a suspended organization, a sign-out everywhere, a password change or a
   KyIdentity restored from a backup. A KyDrive restored from a backup still tells what was final
