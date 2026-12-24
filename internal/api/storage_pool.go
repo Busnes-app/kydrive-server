@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 )
 
@@ -25,8 +26,13 @@ const (
 	storageFullEvery = 6
 )
 
-func storageGrantPending(w http.ResponseWriter) string {
+// storageGrantPending is the text for err, an ErrPoolRefreshing. Desktop and Android know the second
+// one word for word: after it they only send the completion again.
+func storageGrantPending(w http.ResponseWriter, err error) string {
 	w.Header().Set("Retry-After", strconv.Itoa(int(storagePoolTick/time.Second)))
+	if errors.Is(err, drive.ErrPoolPending) {
+		return "Storage for your organization is being set up; try again in a few seconds"
+	}
 	return "Storage grant is being refreshed; try again shortly"
 }
 

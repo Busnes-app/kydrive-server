@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -184,5 +185,41 @@ func TestRestoreClearsStagedSuiteFeedAndCursor(t *testing.T) {
 	var n int
 	if err := st.(*SQLStore).db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_suite_groups`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("old staged group survived restore: %d, %v", n, err)
+	}
+}
+
+// A restore ends every link, but not what was final when the backup was made: such a device still
+// hears that it is to erase its files. A disabled account may be active again, so its devices don't.
+func TestRestoreKeepsFinalWipes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _ := restoreStore(t)
+	now := time.Now().Unix()
+	for _, q := range []string{
+		`INSERT INTO drive_orgs(id,status) VALUES('gone','active')`,
+		`INSERT INTO drive_ended_devices(hash,ended,wipe) VALUES('deleted-before',` + strconv.FormatInt(now, 10) + `,1)`,
+		`UPDATE users SET status='inactive' WHERE id='owner'`,
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	for hash, d := range map[string][4]any{ // org, revoked, wipe, platform
+		"confirmed": {drive.DefaultOrg, now, 1, "linux"}, "disabled": {drive.DefaultOrg, now, 3, "ios"}, "queued": {drive.DefaultOrg, now, 2, "ios"}, "unlinked": {drive.DefaultOrg, now, 0, "ios"},
+		"org-gone": {"gone", 0, 0, "android"}, "org-gone-computer": {"gone", 0, 0, "macos"}, "browser": {drive.DefaultOrg, now, 1, drive.VaultBrowserPlatform},
+	} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used,revoked_at,wipe) VALUES(?,'owner',?,'Phone',?,?,'now',1,?,?)`, hash, d[0], d[3], hash, d[1], d[2]); err != nil {
+			t.Fatal(hash, err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET status='deleted' WHERE id='gone'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResetAfterRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var kept string
+	if err := s.db.QueryRowContext(ctx, `SELECT group_concat(hash||' '||wipe,', ') FROM (SELECT hash,wipe FROM drive_ended_devices ORDER BY hash)`).Scan(&kept); err != nil || kept != "confirmed 1, deleted-before 1, org-gone 1" {
+		t.Fatalf("kept %q, %v", kept, err)
 	}
 }

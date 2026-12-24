@@ -108,7 +108,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   // After a reload the key unlocks with the passphrase and the verified listing shows the name,
   // continuing the history this browser stored, which has no name in the clear.
   const stored = () => page.evaluate(() => new Promise(resolve => {
-    const open = indexedDB.open('kydrive-vault-history');
+    const open = indexedDB.open('kydrive-vault-sealed');
     open.onsuccess = () => {
       const all = open.result.transaction('sealed').objectStore('sealed').getAll();
       all.onsuccess = () => { open.result.close(); resolve(all.result.map(b => new TextDecoder('latin1').decode(b))); };

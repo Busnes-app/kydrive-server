@@ -3,7 +3,7 @@ import { FakeLocks, FakeVault, seal } from './fake.test-support';
 import { FeedRolledBack, VaultRefused, VaultSession, fingerprint, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Wrap } from './keyring';
 
-// The history a browser stores of a workspace (stored.ts, which browser/vault-history.spec.mjs
+// The history a browser stores of a workspace (stored.ts, which browser/vault-stored.spec.mjs
 // tests in a real one) and what the page makes of it. Here a map stands in for the storage.
 const { kept, on } = vi.hoisted(() => ({ kept: new Map<string, Uint8Array>(), on: { storing: () => {} } }));
 vi.mock('./stored', () => ({

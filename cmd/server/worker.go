@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -16,6 +17,16 @@ var electRetry = 10 * time.Second
 // electGrace is how long a new worker waits before starting jobs: longer than a lost
 // worker's session probe (one second, plus its one-second timeout) takes to cancel its own.
 const electGrace = 3 * time.Second
+
+// suiteGroupsJob gives each KyIdentity group its folder, except on a hosted drive: nobody can be
+// a group folder's manager, so nobody could make it encrypted and it would never open there
+// (docs/SUITE.md). RunSuiteGroups still knows how, for when that changes.
+func suiteGroupsJob(st store.Store, srv *api.Server) func(context.Context) {
+	if st.Drive().Multi() {
+		return func(context.Context) {}
+	}
+	return srv.RunSuiteGroups
+}
 
 // startJobs runs every job until ctx ends and returns one channel per job, closed once that
 // job has stopped for good. In multi-tenant PostgreSQL only the replica holding the

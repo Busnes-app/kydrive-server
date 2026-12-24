@@ -101,7 +101,9 @@ and the WebAssembly adapter.
   unconfirmed: store the list, delete the intent, show nothing. `DecodeIntent` reads an intent
   stored under its own key (at most `MaxIntentBytes`, checked before parsing); anything else is
   `ErrIntentDamaged`, which closes the vault. `Tree.Holds` tells a head the feed holds from one
-  a restart only covers (the acknowledgement check, §5.2).
+  a restart only covers (the acknowledgement check, §5.2). `Tree.HoldsOp` tells whether the
+  feed holds exactly one signed statement: a client reports a tree change as saved by that, never by
+  the server's answer.
 - A write KyDrive refused before commit (a 409) is settled like any other intent: cancelled,
   listed and published as evidence. Neither the refusal nor a feed position another entry took
   proves it can never land, because a covering restart can free that position for a fresh

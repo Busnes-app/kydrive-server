@@ -12,6 +12,8 @@ A complete restore requires a sealed KyDrive `.kycap`, its independent Restic re
 
    Restore automatically invalidates every restored browser session and MFA challenge, DAV and AI-agent password, desktop device/link code, service credential, organisation/guest link and leftover editor row, and discards unfinished uploads. User accounts, file ownership, group membership, direct shares and file versions remain. Users sign in and recreate the access credentials and links they need. Scheduled KyRecovery deposits are turned off, so a copy started to check a backup never deposits over the history of the server still in service; once this server is the one in service, turn them back on in Backup & recovery.
 
+   Every link is gone. A device that asks gets the ordinary "sign in again" and keeps its files, with one exception: what was final when the backup was made is still told, so a device still erases its files if its removal with erasing was confirmed before the backup, or if its account or organization was deleted for good before it. Devices removed since the backup, and those of accounts that were only disabled, have to be linked and removed again.
+
    If extraction succeeds but the access reset fails, the command exits with an error: keep the server stopped and repair the reported cause, then run `kydrive-server restore-reset -to /private/opened`. This command can be repeated and never generates a replacement deployment key or a missing database. Restore targets containing `?` or `#` are refused because SQLite interprets them as URI delimiters.
 
    The library checks the service name before combining shares and verifies capsule integrity/key binding before extracting. `opened/data/ky_server.db` is the consistent database; a database over 64 MiB is sealed as ordered parts (`ky_server.db.000-of-NNN`, ...) that restore reassembles into it and removes, refusing a capsule with a part missing; a large bulk manifest (`drive-bulk.json.000-of-NNN`) is reassembled the same way, by restore and by `bulk-restore`. `restore-reset` does the same if it finds parts. `encryption.key` restores the deployment encryption key, `identity.key` (capsules from this release on) the TLS pin identity key linked apps verify, and `recovery.pub` restores the public key pin when present. Protect the opened directory: it also contains `config/integrations.json` with OIDC, SCIM, session and editor secrets.
@@ -45,10 +47,26 @@ row. A future multi-mode startup records its effective configuration afresh.
 The restore reset also marks every vault restored. Members can still read a restored vault,
 but it takes no new version, upload, deletion, membership change or editing session until a
 member's device replays the vault records written after the snapshot
-(`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). Devices that hold those records do
-this when they next open the vault. A removal made after the snapshot is restored this way,
-so a removed member stays removed. If no device holds the later records, the vault stays
-read-only and its members are told which head is missing.
+(`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A removal made after the snapshot is
+restored this way, so a removed member stays removed.
+
+Tell the people who use the drive:
+
+- Every browser must be linked to its account again. The web app asks for the browser's
+  encryption passphrase and does it (KyIdentity accounts with a keyring: by itself). The browser
+  keeps its key. If the key was made after the snapshot, the server gets the same one back, and
+  the person saves a new recovery key.
+- If a workspace's members changed after the snapshot, someone who opened the workspace after the
+  last of those changes must open it once more, in the same browser. The web app keeps the list of
+  members it saw (since the release that added this) and gives it back. Until then the workspace
+  does not open in browsers that hold less.
+- Then a manager must open the workspace once, so that files can be saved again.
+
+If no device holds the later records, a workspace whose members changed stays closed in the web
+app. If files changed after the snapshot, a manager accepts the restored copy
+(`docs/VAULT-INTEGRATION.md`). A workspace with no manager left can still be read
+after a restore, but nothing can be saved in it: there is no way yet to finish the restore without
+a manager. Copy its files to another workspace.
 
 Only exported revisions are backed up (decision 7B). A restore returns each document to its
 last export. **Edits made after a document's last export are lost**, and so are files

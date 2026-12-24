@@ -140,7 +140,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrBusy):
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
-		status, message = 503, storageGrantPending(w)
+		status, message = 503, storageGrantPending(w, err)
 	case errors.Is(err, drive.ErrUnclear):
 		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
 	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept
@@ -223,6 +223,11 @@ func (s *Server) driveWorkspaces(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.driveError(w, err)
 		return
+	}
+	if s.multi() {
+		// The only shared workspaces of a hosted drive are group folders. Nobody can be their
+		// manager, so nobody could make them encrypted and they would never open (docs/SUITE.md).
+		out = slices.DeleteFunc(out, func(w drive.Workspace) bool { return w.Kind == "shared" })
 	}
 	s.writeJSON(w, 200, out)
 }

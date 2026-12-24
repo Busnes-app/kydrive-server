@@ -3,7 +3,7 @@
 // stored_js.go) and never shown by itself: the check that uses it asks the witness as always.
 // Nothing depends on it. Storage that is missing, full, slow or damaged only means that the whole
 // history is read, so nothing here throws or keeps anybody waiting for long.
-const DB = 'kydrive-vault-history', SEALED = 'sealed', USE = 'use';
+const DB = 'kydrive-vault-sealed', SEALED = 'sealed', USE = 'use';
 // MAX_STORED bounds all of them together; the ones used longest ago go first.
 export const MAX_STORED = 64 << 20;
 const PATIENCE_MS = 2000;

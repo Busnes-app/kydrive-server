@@ -2,6 +2,8 @@ import { HttpError, ORG_PAUSE, orgStopped, record, response } from '../pages/dri
 import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
+import { histories } from './history';
+import type { Histories, History } from './history';
 import { SeenRecord } from './seen';
 import { forget, forgetAll, store, stored } from './stored';
 import type { SeenPin, SeenToken } from './seen';
@@ -85,6 +87,8 @@ const reducedName = (user: string, vault: string) => `kydrive-vault-reduced:${us
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
+// SENT marks a pending recovery key that the server has, and the person has not confirmed yet.
+const SENT = 'sent:';
 const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 // Rollback protection state (spec §4.4, §5.2), written by the WebAssembly's device over this
 // storage: intents, the cancelled list and its count, acknowledgements and the record pin.
@@ -156,7 +160,7 @@ export const FILE_CHANGED = 'The file on this computer was changed, moved or del
 export const CHECKING = 'This file may already be saved. Checking again…';
 export const MAYBE_SAVED = 'This file may already be saved, but the connection was lost before that could be checked. Retry checks first and never saves it twice.';
 // NOT_THERE: the answer said saved, and the checked history does not have it, as when a proxy answers by itself.
-const NOT_THERE = 'The server said this was saved, but it is not in the workspace. Try again.';
+const NOT_THERE = 'The server said this was saved, but the workspace does not have it. Try again.';
 const CHECK_AGAIN = [2_000, 5_000, 15_000];
 // unanswered tells a request or check that got no answer from one that was refused.
 const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRecorded || e instanceof Held || e instanceof HttpError && e.status >= 500;
@@ -164,7 +168,13 @@ const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRec
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
 
-const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup. A device that saw those changes must replay them before the restore can be finished. Tell your administrator.';
+// MEMBERS_CHANGED: the witness knows membership changes the restored server and this browser don't.
+const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup this server was restored from, and this browser has not seen all of those changes. Someone who opened the workspace after the last change must open it once more, in the same browser. Then it opens here too.';
+// KEY_LOST: a member's key was made after the backup, so the restored server does not hold it.
+const KEY_LOST = 'The server does not have the encryption key of someone in this workspace. After a restore from a backup, that person must open Drive once. Then this workspace opens here too.';
+// NOT_LISTED: the vault's list of members does not hold this account: not yet, or not any more.
+const NOT_LISTED = 'This workspace does not open for you. If you should have access, ask a manager of the workspace to open it once.';
+const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
@@ -345,7 +355,7 @@ export class VaultSession {
   // saving: writes and uploads under way; onSaving's listeners hear when it starts and stops.
   private saving = 0;
   private readonly savingListeners = new Set<(saving: boolean) => void>();
-  constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin) {}
+  constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin, private readonly held: Histories = histories) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
   // this browser's key are wrapped under it, so no passphrase or recovery key is typed.
@@ -405,6 +415,7 @@ export class VaultSession {
     wipedAccounts.add(this.user);
     this.lock();
     void forgetAll();
+    void this.held.forget(this.user).catch(() => {});
     const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName, generationName].map(name => name(this.user));
     const prefixes = [headName(this.user, ''), feedName(this.user, ''), reducedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
     for (let i = localStorage.length - 1; i >= 0; i--) {
@@ -429,6 +440,7 @@ export class VaultSession {
     const publicKey = this.b.call<string>('device');
     const account = await response(await fetch('/api/vault-browser/token', { method: 'POST', body: new URLSearchParams({ code, verifier, publicKey }), credentials: 'omit', redirect: 'error' }));
     if (this.b.call<string>('link', account) !== this.user) throw new Error('This browser was linked to another account.');
+    await this.held.allow(this.user).catch(() => {});
     const existing = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
     if (existing.status === 404) return 'new';
     await response(existing);
@@ -437,11 +449,11 @@ export class VaultSession {
 
   // createKey makes the account's key, keeps it sealed under the passphrase in this browser,
   // enrolls its public half and registers a recovery key, which it returns to show once.
-  async createKey(passphrase: string): Promise<string> {
+  async createKey(passphrase: string): Promise<string | null> {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
     const sealed = this.b.call<string>('createKey', passphrase);
+    localStorage.setItem(pendingName(this.user), '1'); // first: a key without it would never get a recovery key
     localStorage.setItem(keyName(this.user), sealed);
-    localStorage.setItem(pendingName(this.user), '1');
     this.unlocked = true;
     await this.enroll();
     return this.registerRecovery();
@@ -459,34 +471,47 @@ export class VaultSession {
 
   // registerRecovery keeps the new recovery key and its exact registration, sealed to the
   // account's key, until the server acknowledges it: a reply lost after the commit resumes with
-  // the same key on the next unlock (the server takes the same registration again).
-  private async registerRecovery(): Promise<string> {
-    const pending = localStorage.getItem(pendingName(this.user));
-    const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: pending && pending !== '1' ? pending : null });
+  // the same key on the next unlock (the server takes the same registration again). Without a keyring,
+  // which holds it, it stays here until the person confirms that they saved it (recoverySaved), so a
+  // reload before that shows it again. null: another device has registered a newer one since.
+  private async registerRecovery(): Promise<string | null> {
+    const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
+    const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
+    const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: sealed });
     if (typeof made.sealed !== 'string' || !made.sealed) throw invalid();
-    localStorage.setItem(pendingName(this.user), made.sealed);
+    if (!sent) localStorage.setItem(pendingName(this.user), made.sealed);
     const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
-    await this.api('POST', '/api/vault-recovery', upload);
-    localStorage.removeItem(pendingName(this.user));
+    try { await this.api('POST', '/api/vault-recovery', upload); } catch (e) {
+      if (!sent || !(e instanceof HttpError)) throw e;
+      if (e.status === 429) return made.recovery; // too many reloads: the server has it already
+      if (e.status !== 409) throw e;
+      this.recoverySaved();
+      return null;
+    }
+    if (this.keys) this.recoverySaved();
+    else try { localStorage.setItem(pendingName(this.user), SENT + made.sealed); } catch { /* storage full: it stays as not sent */ }
     return made.recovery;
   }
+  // recoverySaved forgets the recovery key here once the person has it.
+  recoverySaved() { localStorage.removeItem(pendingName(this.user)); }
 
   private async checkEnrolled(key: Key) {
     const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
     if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new Error('The enrolled encryption key does not match this browser.');
   }
 
-  // unlock opens the sealed key for this page; it returns a recovery key when registering one
-  // failed earlier, to show once.
+  // unlock opens the sealed key for this page; it returns a recovery key to show when registering one
+  // failed earlier or the person has not confirmed it.
   async unlock(passphrase: string): Promise<string | null> {
     const sealed = localStorage.getItem(keyName(this.user));
     if (!sealed) throw new Error('This browser has no encryption key.');
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser key belongs to another account.');
     this.unlocked = true;
     if (!localStorage.getItem(pendingName(this.user))) return null;
-    await this.enroll();
-    return this.registerRecovery();
+    return this.register();
   }
+  // register enrols this browser's key, unless the server has it, and its recovery key.
+  private async register(): Promise<string | null> { await this.enroll(); return this.registerRecovery(); }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
   async restore(recovery: string, passphrase: string): Promise<void> {
@@ -495,6 +520,7 @@ export class VaultSession {
 
   private async restoreFrom(copy: unknown, recovery: string, passphrase: string): Promise<void> {
     localStorage.setItem(keyName(this.user), await this.restoreSealed(copy, recovery, passphrase));
+    this.recoverySaved(); // they just used it
     this.unlocked = true;
   }
   // restoreSealed opens the recovery copy, checks the account and the enrolled key, and returns the
@@ -572,21 +598,44 @@ export class VaultSession {
     return new TextDecoder().decode(await this.wrap().open('recovery', env));
   }
 
+  // relinkKept links this browser again after the server forgot it (a restore), and keeps the
+  // account's key saved here. A server that lost the key too gets the same one, with a new recovery
+  // key, which it returns to show once. Nothing saved here changes before the key opened and is
+  // the one the server holds, if it holds one.
+  async relinkKept(approve: (request: Record<string, string>) => Promise<unknown>, passphrase: string): Promise<string | null> {
+    const sealed = localStorage.getItem(keyName(this.user));
+    if (!sealed || this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser has no encryption key.');
+    this.lock();
+    const enrolled = await this.link(approve);
+    return this.keep(enrolled, this.b.call<string>('keepKey', { Passphrase: passphrase, Sealed: sealed }));
+  }
+  private async keep(enrolled: 'new' | 'existing', kept: string): Promise<string | null> {
+    if (enrolled === 'existing') await this.checkEnrolled(this.b.call<Key>('publicKey'));
+    // The mark first: with full storage, a key saved without it would never reach the server.
+    if (enrolled === 'new' && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
+    localStorage.setItem(keyName(this.user), kept);
+    this.unlocked = true;
+    return localStorage.getItem(pendingName(this.user)) ? this.register() : null;
+  }
+
   // relinkOnce allows one relinkHosted per page, so a server that keeps refusing shows its error.
   private relinked = false;
   relinkOnce(): boolean { if (this.relinked) return false; this.relinked = true; return true; }
 
   // relinkHosted replaces a linked device the server no longer knows (a rebuilt server, a removed
   // device): it links this browser again, then restores the account key from the keyring-held
-  // recovery copy, or makes a new key when the server holds none. Hosted only. The old local key
+  // recovery copy. When the server holds no key, it gets the one saved here (keptHosted), or a new
+  // one if that does not open. Hosted only. The old local key
   // is never deleted unless the server's copy has been restored: on restore it is replaced only
   // once the recovery copy opened, the account and the enrolled key matched and the new key is
-  // stored (restoreStaged); when the server holds no key it is archived (archiveDevice) first, so
+  // stored (restoreStaged); before a new key is made it is archived (archiveDevice), so
   // a key whose only copy is this browser is kept either way.
   async relinkHosted(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     this.wrap();
     this.lock();
     if (await this.link(approve) === 'new') {
+      const kept = await this.keptHosted();
+      if (kept) { await this.keep('new', kept); return; }
       this.archiveDevice();
       // The key this browser pinned for its own account is the one being replaced.
       const p = this.pins(); delete p.keys[this.user]; this.savePins(p);
@@ -595,6 +644,15 @@ export class VaultSession {
     }
     const copy = await this.api('GET', '/api/vault-recovery');
     await this.restoreStaged(copy, await this.keyringRecovery(copy));
+  }
+  // keptHosted is this browser's key sealed again for its new link, or null when it does not open.
+  private async keptHosted(): Promise<string | null> {
+    const sealed = localStorage.getItem(keyName(this.user)), env = localStorage.getItem(localName(this.user));
+    if (!sealed || !env) return null;
+    try {
+      const secret = new TextDecoder().decode(await this.wrap().open('local', fromBase64(env)));
+      return this.b.call<string>('keepKey', { Passphrase: secret, Sealed: sealed });
+    } catch { return null; }
   }
   private forgetDevice() { for (const name of [keyName, localName, pendingName]) localStorage.removeItem(name(this.user)); }
   // archiveDevice moves the sealed key, its envelope and any pending recovery to a timestamped
@@ -740,25 +798,36 @@ export class VaultSession {
   // membership floor the device's checks save too, so another tab never lowers it.
   async open(vault: string): Promise<State> { this.identityOrigin(); return this.locked(vault, () => this.openHistory(vault)); }
 
-  private async openHistory(vault: string): Promise<State> {
+  // Records only this browser still holds, because the server was restored from a backup, take the
+  // place of the server's shorter history, and the server gets them back (giveBack). retried: the
+  // history was read a second time, because another device may have changed it since the first.
+  private async openHistory(vault: string, retried = false): Promise<State> {
     this.close();
-    const records: VaultRecord[] = [], receipts: Receipt[] = [];
+    let records: VaultRecord[] = [];
+    const receipts: Receipt[] = [];
     let head: Head;
     do {
-      const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`);
+      const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`)
+        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : e; });
       if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
       records.push(...page.records as VaultRecord[]);
       receipts.push(...page.receipts as Receipt[]);
       head = page.head as Head;
+      this.pending.membership = page.restored === true;
     } while (records.length < head.sequence);
+    const held = await this.held.get(this.user, vault).catch(() => null) as History<VaultRecord, Key> | null | undefined;
+    const lost = held && held.records.length > records.length ? held : null;
+    if (lost) records = lost.records;
     const genesis = records[0], pins = this.pins();
     const founder = { user: genesis.signer, fingerprint: genesis.state.members.find(m => m.user === genesis.signer)?.fingerprint ?? '' };
     const owner = pins.vaults[vault] ?? founder;
     if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new PinChanged('This workspace\'s encrypted history no longer starts from the key this browser saw first. Someone may have replaced it. Do not add files here; tell your administrator.', 'vault', vault);
     const users = [...new Set(records.flatMap(r => r.state.members.map(m => m.user)))];
-    const keys: Record<string, Key> = {}, recovery: Record<string, unknown[]> = {};
-    for (const user of users) {
-      const k = await this.api('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
+    const keys: Record<string, Key> = { ...lost?.keys }, recovery: Record<string, unknown[]> = { ...lost?.recovery };
+    if (!lost) for (const user of users) {
+      const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
+      if (r.status === 404 && !held?.keys[user]) throw new VaultRefused(KEY_LOST);
+      const k = r.status === 404 ? held!.keys[user] : await response(r);
       if (!isKey(k)) throw invalid();
       keys[user] = k;
       // A member whose key was replaced is pinned in older records by an earlier key: their
@@ -772,9 +841,14 @@ export class VaultSession {
     const pinned = () => { const pin = this.headPin(vault); return { Pin: pin, FirstOpen: pin === null }; };
     const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
     const verified = this.b.call<Head>('verifyHistory', { ...input, ...pinned() });
-    if (verified.log !== head.log || verified.hash !== head.hash || verified.sequence !== head.sequence) throw new Error('The vault head does not match its verified history.');
+    if (verified.log !== head.log || !lost && (verified.hash !== head.hash || verified.sequence !== head.sequence)) throw new Error('The vault head does not match its verified history.');
     await this.forward(head.log, receipts);
     const checkpoint = await this.checkpoint(head.log);
+    // Members changed since the records were read, or in changes a restore lost: reading again tells.
+    if (checkpoint.head.sequence > verified.sequence) {
+      if (!retried) return this.openHistory(vault, true);
+      throw new VaultRefused(MEMBERS_CHANGED);
+    }
     // From here to the save nothing awaits: the pin is read again (another tab may have opened a
     // newer head meanwhile), the WebAssembly refuses a history without it, and the head saved
     // is never below the one stored.
@@ -786,7 +860,28 @@ export class VaultSession {
     this.savePins(saved);
     if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
     this.active = { vault, checkpoint, state, records, keys, recovery, owner };
+    if (lost) {
+      if (await this.giveBack(vault, head)) { this.pending.membership = false; return state; }
+      if (!retried) return this.openHistory(vault, true);
+      this.close();
+      throw new VaultRefused(MEMBERS_OLDER);
+    }
+    if (records.length > (held?.records.length ?? 0)) await this.held.put(this.user, vault, { records, keys, recovery }).catch(() => {});
     return state;
+  }
+
+  // giveBack sends a restored server the verified records past its head, in the batches the
+  // WebAssembly makes; false when they do not extend the server's log or it refuses them, as a
+  // server that was not restored does. The server takes them only up to the witness's head.
+  private async giveBack(vault: string, server: Head): Promise<boolean> {
+    let batches: unknown[], restored = true;
+    try { batches = this.b.call<unknown[]>('replay', server); } catch { return false; }
+    for (const batch of batches) {
+      const v = await this.api('POST', `/api/vaults/${vault}/replay`, batch).catch(e => { if (e instanceof HttpError && e.status < 500) return null; throw e; });
+      if (!record(v)) return false;
+      restored = v.restored !== false;
+    }
+    return !restored;
   }
 
   // need returns the open vault; given one, it refuses any other, so work begun for one
@@ -897,6 +992,8 @@ export class VaultSession {
     if (this.role() !== 'manager') return [];
     const v = await this.api('GET', `/api/vaults/${vault}/workspace-members`);
     if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && typeof m.user_id === 'string' && typeof m.role === 'string')) throw invalid();
+    // A restored server takes no change of the members before it knows that it has the newest list.
+    if (this.pending.membership) await this.replayUnchanged(await this.fresh());
     const entitled = v.members as Entitled[], waiting: Entitled[] = [];
     const change = async (input: Record<string, unknown>) => { await this.commit(vault, this.b.call('changeMembership', input)); await this.open(vault); };
     for (const m of entitled) {
@@ -1454,23 +1551,23 @@ export class VaultSession {
   }
 
   // change signs a tree statement on the verified head and posts it as a write with its intent
-  // (write); a stale head is re-read.
+  // (write); a stale head is re-read. No answer decides that it is saved, and a lost one not that it
+  // isn't: the check that ends the write does, by the very statement that was signed.
   async change(input: TreeChange, expect?: string): Promise<void> {
     const { vault } = this.need(expect);
     for (let attempt = 0; ; attempt++) {
-      let checkpoint: Checkpoint | undefined, op: unknown;
+      let checkpoint: Checkpoint | undefined, op: unknown, lost: unknown;
       // In one hold of the lock: another check must not run before this one's tree is asked.
       const r = await this.locked(vault, async () => {
-        const r = await this.write(vault, async members => {
+        const r = await this.write<Response | null>(vault, async members => {
           // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
           checkpoint = await members();
           op = this.b.call('treeChange', input);
           return { Op: op };
-        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
-        if (input.Action !== 'create') return r;
-        // The check that ends the write has passed: only what it found makes the answer a success or a refusal (landed).
-        if (this.all().some(i => i.id === input.Item)) return null;
+        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; }));
+        if (this.b.call<boolean>('treeHoldsOp', op)) return null;
         this.settled();
+        if (!r) throw lost;
         if (r.ok) throw new TypeError(NOT_THERE);
         return r;
       });

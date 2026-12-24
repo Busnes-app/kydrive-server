@@ -386,11 +386,17 @@ func hidden(ctx context.Context, st objects.Store, name string) error {
 }
 
 func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
+	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
+	// What each device is told from now on, before anything goes: if this fails, nothing does.
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		return s.recordEndedDevices(ctx, tx, `d.org_id=? AND EXISTS(`+deleted+`)`, org, org)
+	}); err != nil {
+		return nil, fmt.Errorf("record its devices: %w", err)
+	}
 	workspaces, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE org_id=? ORDER BY id`, org)
 	if err != nil {
 		return nil, err
 	}
-	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
 	for _, w := range workspaces {
 		var b []string
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -435,6 +441,10 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
 WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL UNION ALL
 SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`, org); err != nil {
+			return err
+		}
+		// Again before the devices and users go. No device can be linked meanwhile either.
+		if err := s.recordEndedDevices(ctx, tx, `d.org_id=?`, org); err != nil {
 			return err
 		}
 		counts := ""
@@ -617,6 +627,9 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 		if blobs, purged, err = purgeWorkspace(ctx, tx, mine); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.recordEndedDevices(ctx, tx, `d.user_id=? AND d.org_id=?`, user, org); err != nil {
+		return nil, err
 	}
 	counts := ""
 	for _, st := range []step{

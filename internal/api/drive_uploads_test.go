@@ -478,6 +478,7 @@ func TestCompletionErrPreservesDomainRefusals(t *testing.T) {
 		{"errChunkLimit", api.ErrChunkLimitForTest, http.StatusRequestEntityTooLarge, ""},
 		{"MaxBytesError", &http.MaxBytesError{Limit: 1}, http.StatusRequestEntityTooLarge, ""},
 		{"ErrPoolRefreshing", drive.ErrPoolRefreshing, http.StatusServiceUnavailable, "10"},
+		{"ErrPoolPending", drive.ErrPoolPending, http.StatusServiceUnavailable, "10"},
 		// Not "busy": that text and a Retry-After tell a client that nothing was saved.
 		{"ErrUnclear", drive.ErrUnclear, http.StatusServiceUnavailable, ""},
 	}
@@ -513,6 +514,7 @@ func TestCompletionErrPreservesDomainRefusals(t *testing.T) {
 		{"vault.ErrConflict", vault.ErrConflict, http.StatusConflict, ""},
 		{"drive.ErrConflict", drive.ErrConflict, http.StatusConflict, ""},
 		{"drive.ErrPoolRefreshing", drive.ErrPoolRefreshing, http.StatusServiceUnavailable, "10"},
+		{"drive.ErrPoolPending", drive.ErrPoolPending, http.StatusServiceUnavailable, "10"},
 	}
 	for _, tc := range vaultCases {
 		for _, joined := range []error{
