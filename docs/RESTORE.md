@@ -225,7 +225,8 @@ and member lists from the time of the backup.
    that this database was restored; add `-without-evidence` if you know that it was. The
    platform log keeps that.
 4. Run `missing-files` to the end (below) and bring back what the database names.
-5. Start KyDrive. **Do steps 3 to 6 in one go:** if more than a few hours have passed since step 3, first run it
+5. Send the people of the cell the message below ("What to tell the people"): some access is as old as the
+   backup again, and only they know what they had changed. Then start KyDrive. **Do steps 3 to 6 in one go:** if more than a few hours have passed since step 3, first run it
    again with a new label. It serves customers once it has read both lists to their end. It logs its progress,
    and alerts after 30 minutes.
 6. **Right after that**, have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under
@@ -274,9 +275,33 @@ signed out if the account is active; while KyDrive is turned off for the person 
 An account that was disabled or deleted after the backup is treated the same way once KyIdentity has
 sent it.
 
-Then tell the people of the cell: everyone signs in again and links their computers and
-phones again, and sharing links have to be made again. Files uploaded after the restored time are
-gone from the lists.
+**Access that is as old as the backup.** KyIdentity doesn't hold what is decided in KyDrive itself, so
+step 6 corrects none of this, and from step 5 on it applies:
+
+- **Files and folders shared with a person.** Somebody whose access was withdrawn after the backup has it
+  again as soon as they sign in, and somebody whose role was lowered has the higher one. A share made after
+  the backup is gone. A file that was moved or deleted after the backup is back in its old place, for
+  everybody that place is shared with.
+- **Members of an encrypted folder and their roles.** Nobody reads it before one of its managers has
+  opened it (below). A manager who does so checks the list of members and removes again whoever had been
+  removed.
+- **Settings:** those of the server (guest links, public links, removing files from devices), of
+  workspaces (trash, versions, space), and each person's own for receiving files from KyPost. An
+  administrator checks the server's right after step 5.
+- **Strikes against public links.** One that was given after the backup is missing, and so is what it
+  suspended. Record it again (`docs/PUBLIC-LINKS.md`, "Staff routes").
+
+Access through a group is not among them on a hosted server: step 3 empties the groups.
+
+**What to tell the people**, before step 5:
+
+- KyDrive went back to <time>. Everyone signs in again and links their computers and phones again, and
+  sharing links have to be made again. Files uploaded after that time are gone from the lists.
+- **Whoever shared files or folders checks first, right after signing in, with whom they are shared**, and
+  takes back again what they had withdrawn or lowered since that time. Until then those people
+  have the access they had then.
+- Files moved or deleted since that time are back in their old place. Look at those in shared folders first.
+- Managers of an encrypted folder open it, and check its members.
 
 **Encrypted folders on a hosted server stay closed after a restore**, also for reading, until a
 manager of the folder has opened it in the web app; until then the others see that a manager has to
