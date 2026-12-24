@@ -315,6 +315,76 @@ it('keeps uploads chosen while the clock is wrong, and does them once it is righ
   expect(screen.queryByText(WRONG)).toBeNull();
 });
 
+// Uploads the clock stopped belong to the workspace they were chosen for: after a switch nothing of
+// them reaches the other one.
+async function two() {
+  const { s, vault } = await ready(), team = await s.createWorkspaceVault('w2');
+  const page = (w: Workspace) => <EncryptedDrive workspace={w} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
+  fake.newPage(); resetVaultSession();
+  const { rerender } = render(page(ws(vault)));
+  fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: PASSPHRASE } });
+  fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+  expect(await screen.findByText('first')).toBeTruthy();
+  // hold keeps the first write to the first workspace waiting, and then answers it with this, if given.
+  const hold = (answer?: () => Response) => {
+    let release!: () => void, held = false;
+    const gate = new Promise<void>(r => { release = r; });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!held && init?.method === 'POST' && String(input).startsWith(`/api/vaults/${vault}/`)) { held = true; await gate; if (answer) return answer(); }
+      return fake.fetch(input, init);
+    });
+    return { release, held: () => waitFor(() => expect(held).toBe(true)) };
+  };
+  const leave = () => rerender(page({ ...ws(team), id: 'w2', name: 'Team' }));
+  // untouched waits until the second workspace is open and idle.
+  const untouched = async () => {
+    expect(await screen.findByRole('heading', { name: 'Team' })).toBeTruthy();
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+    await free();
+    await new Promise(r => setTimeout(r, 50));
+    await free();
+    expect(fake.requests.filter(r => new RegExp(`^/api/vaults/${team}/(files|items)`).test(r.url))).toEqual([]);
+    expect(fake.feed.get(team) ?? []).toEqual([]);
+    expect(screen.queryByText(/Trip|inside\.txt|late\.txt/)).toBeNull();
+  };
+  return { vault, hold, leave, untouched };
+}
+
+it('takes an upload that the clock stops after a switch into no other workspace', async () => {
+  const { hold, leave, untouched } = await two();
+  const first = hold(() => Response.json({ error: 'device_clock' }, { status: 401 }));
+  chooseFolder();
+  await first.held();
+  leave();
+  fake.clock = 3 * MIN;
+  first.release();
+  expect(await alert()).toBeTruthy();
+  right();
+  await again();
+  await untouched();
+});
+
+it('begins no other waiting upload in the workspace somebody switched to', async () => {
+  const { vault, hold, leave, untouched } = await two();
+  fake.clock = 3 * MIN;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(await alert()).toBeTruthy();
+  await free();
+  chooseFolder();
+  await free();
+  choose('late.txt');
+  await free();
+  right();
+  const first = hold();
+  await again();
+  await first.held();
+  leave();
+  first.release();
+  await untouched();
+  expect(fake.uploads.size).toBe(0);
+  expect(fake.feed.get(vault)!.length).toBe(2); // the folder that was under way
+});
+
 it('gives every file of a batch its turn when the first fails', async () => {
   await opened();
   // The check that begins the first file's upload gets no answer, so there is no list to ask.

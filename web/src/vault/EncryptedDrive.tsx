@@ -425,11 +425,10 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // Uploads run one file at a time, each sealed in this browser before any byte is sent. A
   // batch belongs to the vault shown when it started: every queued step and retry names that
   // vault, the session refuses it once another is open, and a batch stops when its workspace
-  // is left.
-  function upload(tree: Tree | Promise<Tree>): Promise<void> {
-    const s = session, dest = shown.current.vault;
-    if (!s || !dest) return Promise.resolve();
-    const left = () => shown.current.vault !== dest;
+  // is left. One the clock stopped waits with its vault, and begins again in no other.
+  function upload(tree: Tree | Promise<Tree>, dest = shown.current.vault): Promise<void> {
+    const s = session, left = () => shown.current.vault !== dest;
+    if (!s || !dest || left()) return Promise.resolve();
     // Listed in the session's turn: during another's check the tree is empty.
     const list = () => { if (!left()) showNow.current(s); };
     const target = parent;
@@ -453,7 +452,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
           names.set(under, new Set(there.map(i => i.name)));
           return { e, under, existing: there.find(i => i.state === 'live' && i.name === e.file.name) };
         });
-      }).catch(e => { if (e instanceof ClockWrong) stopped.current.push(() => upload(tree)); throw e; });
+      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, dest)); throw e; });
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
       // clocked: this device's clock stopped one file, so the rest wait for Retry with it.
