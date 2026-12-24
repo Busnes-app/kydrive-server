@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -191,21 +192,9 @@ func TestTheLastManagerStays(t *testing.T) {
 	t.Parallel()
 	v := newHostedVault(t, vault.People)
 	folder := peopleFolders + "/" + v.head.Vault
+	ids := map[string]*age.HybridIdentity{"usr_upmgr": v.mgrAge, "usr_upzed": v.edAge}
 	raise := func(user, role string) vault.Record {
-		next := mustAge(t)
-		r := v.head
-		r.Sequence, r.Previous, r.Change, r.Target, r.Signature = v.head.Sequence+1, v.head.Link().Hash(), "role", user, nil
-		r.State = vault.State{Generation: v.head.State.Generation + 1, Recipient: next.Recipient().String(), Previous: v.wrap(next, v.gen.String()), NameIndex: v.wrap(next, "i"+strconv.FormatInt(r.Sequence, 10)), Members: slices.Clone(v.head.State.Members)}
-		for i, m := range r.State.Members {
-			to := v.mgrAge
-			if m.User == "usr_upzed" {
-				to = v.edAge
-			}
-			r.State.Members[i].Wrap = v.wrap(to, next.String())
-			if m.User == user {
-				r.State.Members[i].Role = role
-			}
-		}
+		r, _ := v.reroling(user, role, ids)
 		return r
 	}
 	v.commit(raise("usr_upzed", vault.Manager))
@@ -365,7 +354,7 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	c.call(c.ed, "POST", at+"/replay", vaultJSON(vault.Replay{Checkpoint: fresh}), 200)
 	c.expect("the members confirmed", c.ed, true)
 	c.call(c.ed, "GET", at+"/feed", nil, 200) // what there is to confirm
-	confirm(before, 409) // from before the restore
+	confirm(before, 409)                      // from before the restore
 	other := files.Head
 	other.Sequence++
 	confirm(signCheckpoint(t, c.uploadVault, other, 0), 409)                           // the witness saw more
@@ -420,6 +409,31 @@ func TestLostPeopleRecordsComeBack(t *testing.T) {
 	send(wrong, 400)
 	send(v.head, 200)
 	if got := v.states(v.mgrA); got != "usr_upmgr=manager/active usr_upzed=editor/active" {
+		t.Fatal(got)
+	}
+}
+
+// Somebody left, was signed out and came back, all after the backup but the leaving. With the lost
+// records back they are in the folder again.
+func TestWhoCameBackStaysAfterAReplay(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	folder, second := peopleFolders+"/"+v.head.Vault, v.receipts[1].Link
+	v.call(v.ed, "POST", folder+"/leave", nil, 200)
+	v.remove()
+	removed := v.head
+	v.commit(v.adding("usr_upzed", v.edPrint, vault.Editor, v.edAge))
+	if got := v.states(v.ed); got != "usr_upmgr=manager/active usr_upzed=editor/active" {
+		t.Fatal(got)
+	}
+	execSQL(t, v, `DELETE FROM drive_vault_records WHERE sequence>2`, `UPDATE drive_people_members SET left_at=5 WHERE user_id='usr_upzed'`,
+		`UPDATE drive_vaults SET sequence=2,hash='`+second.Hash()+`',restored=1,feed_restored=1`)
+	at := "/api/vaults/" + v.head.Vault + "/replay"
+	v.call(v.ed, "POST", at, vaultJSON(vault.Replay{Checkpoint: v.cp, Records: []vault.Record{removed, v.head}, Keys: []vault.Key{}}), 404) // as far as this database knows
+	for _, r := range []vault.Record{removed, v.head} {                                                                                     // in two requests
+		v.call(v.mgrA, "POST", at, vaultJSON(vault.Replay{Checkpoint: v.cp, Records: []vault.Record{r}, Keys: []vault.Key{}}), 200)
+	}
+	if got := v.states(v.ed); got != "usr_upmgr=manager/active usr_upzed=editor/active" {
 		t.Fatal(got)
 	}
 }
@@ -527,11 +541,7 @@ func TestMakingAPeopleFolder(t *testing.T) {
 // mustAdd is a manager's record that adds an account nobody knows.
 func mustAdd(t *testing.T, v *uploadVault) vault.Record {
 	t.Helper()
-	r := v.head
-	r.Sequence, r.Previous, r.Change, r.Target, r.Signature = v.head.Sequence+1, v.head.Link().Hash(), "add", "usr_x", nil
-	r.State.Members = slices.SortedFunc(slices.Values(append(slices.Clone(r.State.Members), vault.Member{User: "usr_x", Fingerprint: v.edPrint, Role: vault.Reader, Wrap: []byte("w")})),
-		func(a, b vault.Member) int { return strings.Compare(a.User, b.User) })
-	r, err := vault.People.Sign(r, v.mgrKey)
+	r, err := vault.People.Sign(v.adding("usr_x", v.edPrint, vault.Reader, v.edAge), v.mgrKey)
 	if err != nil {
 		t.Fatal(err)
 	}

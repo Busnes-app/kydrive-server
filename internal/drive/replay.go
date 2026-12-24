@@ -282,6 +282,9 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			}
 			head = end
 			if kind == vault.People {
+				if err := forgetRemoved(ctx, tx, org, id, current.Sequence); err != nil {
+					return err
+				}
 				if err := followHead(ctx, tx, before, true); err != nil {
 					return err
 				}

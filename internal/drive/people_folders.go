@@ -105,6 +105,32 @@ func followHead(ctx context.Context, tx *sql.Tx, record vault.Record, newKey boo
 	return endVaultUploads(ctx, tx, record.Org, record.Vault)
 }
 
+// forgetRemoved drops the rows of those who had left and whom a replayed record after sequence took
+// out: if the new head names them, they were added again.
+func forgetRemoved(ctx context.Context, tx *sql.Tx, org, id string, sequence int64) error {
+	left, err := column(ctx, tx, `SELECT user_id FROM drive_people_members WHERE org_id=? AND vault_id=? AND left_at<>0`, org, id)
+	if err != nil || len(left) == 0 {
+		return err
+	}
+	records, err := column(ctx, tx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>?`, org, id, sequence)
+	if err != nil {
+		return err
+	}
+	for _, body := range records {
+		var record vault.Record
+		if err := json.Unmarshal([]byte(body), &record); err != nil {
+			return err
+		}
+		if record.Change != "remove" || !slices.Contains(left, record.Target) {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_people_members WHERE org_id=? AND vault_id=? AND user_id=?`, org, id, record.Target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // endVaultUploads ends every upload into people folder id: it was sealed for a key that is going.
 // The hourly job takes the pieces.
 func endVaultUploads(ctx context.Context, tx *sql.Tx, org, id string) error {
