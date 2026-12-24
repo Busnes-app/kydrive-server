@@ -79,7 +79,7 @@ type treeEntry struct {
 
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
-	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
+	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
 		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
@@ -129,6 +129,15 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return b.unlock(in.Passphrase, in.Sealed)
+	case "keepKey":
+		var in struct {
+			Passphrase string
+			Sealed     []byte
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.keepKey(in.Passphrase, in.Sealed)
 	case "xwingGenerate":
 		// The keyring handoff's ephemeral pair (ky-ui keyring XWingAdapter); the seed stays in the page for one sign-in.
 		key, err := xwing.Generate()
@@ -221,6 +230,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return nil, b.vault.RefreshCheckpoint(checkpoint)
+	case "replay":
+		var server vault.Head
+		if err := json.Unmarshal(input, &server); err != nil {
+			return nil, err
+		}
+		return b.vault.Replay(server)
 	case "closeVault":
 		if b.vault != nil {
 			b.vault.Close()
@@ -665,21 +680,43 @@ func (b *browser) seal(identity *vaultclient.Identity, passphrase string) ([]byt
 	return sealed, nil
 }
 
-func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
+// keepKey seals the identity of an earlier link's sealed key with the browser's new link: the
+// server no longer knows the old one (a restore), and the account's key stays the same.
+func (b *browser) keepKey(passphrase string, sealed []byte) ([]byte, error) {
+	if b.device == nil || !validAccount(b.account) || b.identity != nil {
+		return nil, errors.New("Link your browser first")
+	}
+	secret, key, err := openSealed(passphrase, sealed)
+	if err != nil {
+		return nil, err
+	}
+	if secret.Account.User != b.account.User || secret.Account.Org != b.account.Org {
+		return nil, errors.New("This browser key belongs to another account")
+	}
+	return b.seal(key, passphrase)
+}
+
+// openSealed opens what seal stored.
+func openSealed(passphrase string, sealed []byte) (browserIdentity, *vaultclient.Identity, error) {
+	var secret browserIdentity
 	identity, err := age.NewScryptIdentity(passphrase)
 	if err != nil {
-		return "", err
+		return secret, nil, err
 	}
 	identity.SetMaxWorkFactor(17)
 	opened, err := decrypt(sealed, identity, 16<<10)
 	if err != nil {
-		return "", errors.New("Could not unlock the browser vault key")
+		return secret, nil, errors.New("Could not unlock the browser vault key")
 	}
-	var secret browserIdentity
 	if err := json.Unmarshal(opened, &secret); err != nil || !validAccount(secret.Account) {
-		return "", errors.New("Invalid browser vault key")
+		return secret, nil, errors.New("Invalid browser vault key")
 	}
 	key, err := vaultclient.RestoreIdentity(secret.RecipientSecret, secret.MLDSASeed, secret.EdSeed)
+	return secret, key, err
+}
+
+func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
+	secret, key, err := openSealed(passphrase, sealed)
 	if err != nil {
 		return "", err
 	}
