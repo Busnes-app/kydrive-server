@@ -10,6 +10,7 @@ vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./br
 vi.mock('./export', { spy: true });
 const exporting = await import('./export');
 const { EncryptedDrive } = await import('./EncryptedDrive');
+const { DownloadAll } = await import('./DownloadAll');
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const ws = (over: Partial<Workspace>): Workspace => ({ id: 'w1', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 0, keep_versions: 0, editors_share: false, items: 0, ...over });
 
@@ -220,6 +221,14 @@ describe('Download all my files', () => {
     await click('Choose a folder and download');
     expect(await screen.findByText('2 of 2 files saved.')).toBeTruthy();
     expect(root.files()).toMatchObject(mine);
+  });
+
+  it('says which workspaces the server no longer shows as the encrypted ones this browser knows', async () => {
+    localStorage.setItem('kydrive-vault-workspace:u1:w8', 'known');
+    render(<DownloadAll session={{ kept: {} } as unknown as VaultSession} user="u1" busy={w => w()} saveAs={() => {}} onClose={() => {}}
+      workspaces={[ws({ id: 'w8', name: 'Lost', items: 1 }), ws({ id: 'w9', name: 'Readable', items: 1 })]} />);
+    expect(screen.getByText(/this browser knows there: Lost\./)).toBeTruthy();
+    expect(screen.getByText(/not end-to-end encrypted: Readable\./)).toBeTruthy();
   });
 
   it('says so when a workspace did not open', async () => {

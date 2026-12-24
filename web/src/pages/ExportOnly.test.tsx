@@ -169,6 +169,15 @@ describe('the page of an export-only sign-in', () => {
     expect(await download()).toEqual({ 'Team/a.txt': 'content of a.txt' });
   });
 
+  it('says that the server no longer shows the encrypted folder this browser knows, and offers no other files of it', async () => {
+    localStorage.setItem('kydrive-vault-workspace:u1:w1', 'known'); localStorage.setItem('kydrive-vault-workspace:u1:w3', 'known');
+    places = [place({ items: 2 }), place({ id: 'w3', name: 'Team', kind: 'shared', items: 1 })];
+    page();
+    expect(await screen.findByText(/no longer shows the encrypted folder this browser knows there: My files, Team\./)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Download My files as a zip' })).toBeNull();
+    expect(screen.queryByText(/not end-to-end encrypted|There are no files/)).toBeNull();
+  });
+
   it('says when there is nothing to download, and when the list could not be read', async () => {
     // Encrypted, but not for this person; a shared workspace that is empty.
     places = [place({ id: 'w2', name: 'Theirs', kind: 'shared', role: '', vault: crypto.randomUUID(), items: 2 }), place({ id: 'w3', name: 'Empty', kind: 'shared' })];

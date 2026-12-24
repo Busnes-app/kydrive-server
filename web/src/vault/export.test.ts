@@ -20,6 +20,9 @@ class Files {
   content = new Map<string, () => Promise<Uint8Array[]>>();
   up: () => void = () => {};
   constructor(readonly tree: Record<string, Item[]>) {}
+  expected: string[] = [];
+  refused: string[] = [];
+  expectVault(w: string, v: string) { this.expected.push(`${w} ${v}`); if (this.refused.includes(v)) throw new Error('not the one'); }
   async open(v: string) { this.opened.push(v); this.opens(); if (this.refuse[v]) throw new Error(this.refuse[v]); this.current = v; }
   async loadTree() {}
   assurance() { return { reduced: this.reduced }; }
@@ -37,7 +40,7 @@ class Files {
 }
 const file = (id: string, name: string, parent = '', over: Partial<Item> = {}): Item => ({ id, kind: 'file', parent, state: 'live', latest: 1, size: 11 + id.length, name, ...over });
 const folder = (id: string, name: string, parent = '', over: Partial<Item> = {}): Item => ({ id, kind: 'folder', parent, state: 'live', latest: 0, name, ...over });
-const MINE: Place[] = [{ vault: 'v1', name: 'My files' }];
+const MINE: Place[] = [{ workspace: 'w1', vault: 'v1', name: 'My files' }];
 const never = () => false;
 const planned = (f: Files, places = MINE, limit = Infinity) => plan(f.session, places, limit, { stopped: never, waiting: () => {}, wait: async () => {} });
 const options = (over: Partial<Options> = {}): Options => ({ done: {}, keep: async () => {}, stopped: never, on: () => {}, wait: async () => {}, ...over });
@@ -67,7 +70,7 @@ describe('plan', () => {
       v1: [folder('d1', 'Trip'), file('a', 'a.txt', 'd1'), file('b', 'b.txt'), file('t', 'gone.txt', '', { state: 'trashed' }), folder('d2', 'Old', '', { state: 'trashed' }), file('u', 'under.txt', 'd2')],
       v2: [folder('d3', 'Empty')],
     });
-    const p = await planned(f, [...MINE, { vault: 'v2', name: 'my files' }]);
+    const p = await planned(f, [...MINE, { workspace: 'w2', vault: 'v2', name: 'my files' }]);
     expect(p.files.map(x => x.path.join('/'))).toEqual(['My files/Trip/a.txt', 'My files/b.txt']);
     expect(p.folders.map(x => x.join('/'))).toEqual(['My files', 'My files/Trip', 'my files (2)', 'my files (2)/Empty']);
     expect(p.size).toBe(24);
@@ -77,7 +80,7 @@ describe('plan', () => {
   it('names what it leaves out: too large, no content, a workspace that does not open or was never compared', async () => {
     const f = new Files({ v1: [file('big', 'film.mov', '', { size: 5e9 }), file('n', 'never.txt', '', { latest: 0 }), file('x', 'not shown', '', { name_error: true })], v2: [] });
     f.refuse.v2 = 'closed today';
-    const p = await planned(f, [...MINE, { vault: 'v2', name: 'Team' }], 4e9);
+    const p = await planned(f, [...MINE, { workspace: 'w2', vault: 'v2', name: 'Team' }], 4e9);
     expect(p.problems.map(x => x.path)).toEqual(['My files/film.mov', 'My files/never.txt']);
     expect(p.problems[0].reason).toMatch(/^It is .* and this browser can save files up to /);
     expect(p.closed).toEqual([{ path: 'Team', reason: 'closed today' }]);
@@ -89,6 +92,20 @@ describe('plan', () => {
     expect((await planned(f, [{ ...MINE[0], accepted: ['another question'] }])).closed).toHaveLength(1);
     expect((await planned(f, [{ ...MINE[0], accepted: ['unknown'] }])).files).toHaveLength(2);
     expect(f.confirmed).toEqual(['v1']); // the files view need not ask again
+  });
+});
+
+describe('the encrypted folder this browser knows', () => {
+  it('is the only one that opens, each time a workspace is opened', async () => {
+    const f = new Files({ v1: [file('a', 'a.txt')], v2: [file('b', 'b.txt')] }), places = [...MINE, { workspace: 'w2', vault: 'v2', name: 'Team' }];
+    f.refused = ['v2'];
+    const first = await planned(f, places);
+    expect([first.closed, f.opened]).toEqual([[{ path: 'Team', reason: 'not the one' }], ['v1']]);
+    f.refused = [];
+    const p = await planned(f, places);
+    f.expected = []; f.opened = []; f.refused = ['v2'];
+    const r = await save(f.session, p, intoFolder(new FakeFolder().handle), options());
+    expect([f.expected, f.opened, r.saved, r.stopped]).toEqual([['w1 v1', 'w2 v2'], ['v1'], 1, 'not the one']);
   });
 });
 
@@ -193,7 +210,7 @@ describe('save into a folder', () => {
   it('lists the other workspaces when one never answers, and waits for it only once', async () => {
     const f = new Files({ v1: [], v2: [], v3: [file('a', 'a.txt')] }), waits: number[] = [];
     f.opens = () => { if (f.opened.at(-1) !== 'v3') throw new HttpError('Vault unavailable', 503); };
-    const p = await plan(f.session, ['v1', 'v2', 'v3'].map(v => ({ vault: v, name: v })), Infinity, { stopped: never, waiting: () => {}, wait: async s => { waits.push(s); } });
+    const p = await plan(f.session, ['v1', 'v2', 'v3'].map(v => ({ workspace: 'w-' + v, vault: v, name: v })), Infinity, { stopped: never, waiting: () => {}, wait: async s => { waits.push(s); } });
     expect(p.closed.map(x => x.path)).toEqual(['v1', 'v2']);
     expect(p.files).toHaveLength(1);
     expect(waits.reduce((a, b) => a + b, 0)).toBe(290);

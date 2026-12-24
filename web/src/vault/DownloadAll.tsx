@@ -3,7 +3,8 @@ import { Dialog } from '../components/Dialog';
 import { Alert } from '../components/Alert';
 import { bytes } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
-import { names } from '../brand';
+import { askForHelp, names } from '../brand';
+import { knownVault } from './client';
 import type { VaultSession } from './client';
 import { COMPUTER, PHONE, Stopped, doneStore, intoFolder, intoZips, listText, missing, plan, save, saved, stillThere } from './export';
 import type { Done, Plan, Problem, Progress, Report } from './export';
@@ -22,13 +23,18 @@ function List({ title, rows }: { title: string; rows: string[] }) {
 const WAITING = 'The server is busy or does not answer. Waiting to go on…', ENDING = 'Stopping…';
 const lines = (p: Problem[]) => p.map(x => `${x.path}: ${x.reason}`);
 
+// lostNote names workspaces whose encrypted folder the server no longer shows.
+export const lostNote = (lost: Workspace[]) => `Not included, because the server no longer shows the encrypted folder this browser knows there: ${lost.map(w => w.name).join(', ')}. ${askForHelp[0].toUpperCase()}${askForHelp.slice(1)}.`;
+
 // DownloadAll saves the newest version of every file in the ticked workspaces (export.ts). It is a
 // modal, since the page's one encryption session is busy with it. busy runs work after what the
 // page is doing; saveAs starts a browser download; onClose says whether the page must open its own workspace again.
 export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: closed }: {
   session: VaultSession; user: string; workspaces: Workspace[]; busy: <T>(work: () => Promise<T>) => Promise<T>; saveAs: (blob: Blob, name: string) => void; onClose: (moved: boolean) => void;
 }) {
-  const places = workspaces.filter(w => w.role && w.vault), plain = workspaces.filter(w => w.role && !w.vault && (w.items ?? 0) > 0);
+  const places = workspaces.filter(w => w.role && w.vault), others = workspaces.filter(w => w.role && !w.vault);
+  // lost: this browser knows an encrypted folder there that the server no longer shows.
+  const lost = others.filter(w => knownVault(user, w.id) !== null), plain = others.filter(w => !lost.includes(w) && (w.items ?? 0) > 0);
   const pick = picker(), limits = pick ? { file: Infinity, zip: 0 } : matchMedia('(hover: none)').matches ? PHONE : COMPUTER;
   const [ticked, setTicked] = useState(() => new Set(places.map(w => w.id)));
   const [found, setFound] = useState<Plan | null>(null);
@@ -60,7 +66,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage('');
     try {
-      const p = await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ vault: w.vault!, name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }));
+      const p = await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ workspace: w.id, vault: w.vault!, name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }));
       setDone(await store.get()); setResume(true); setFound(p); setStep('ready');
     } catch (e) { if (!(e instanceof Stopped)) setMessage(e instanceof Error ? e.message : 'The files could not be listed.'); setStep('choose'); }
   };
@@ -104,6 +110,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   if (step === 'choose') return <Dialog title={title} description="The newest version of every file, with its real name and folders. Files in the trash and older versions are not included." onClose={onClose}
     onSubmit={() => void look()} footer={<><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button><button disabled={!ticked.size}>Continue</button></>}>
     {places.map(w => <label key={w.id} className="check"><input type="checkbox" checked={ticked.has(w.id)} onChange={e => { const next = new Set(ticked); if (e.target.checked) next.add(w.id); else next.delete(w.id); setTicked(next); }} /><span>{w.name}</span></label>)}
+    {lost.length > 0 && <Alert>{lostNote(lost)}</Alert>}
     {plain.length > 0 && <p>Not included, because their files are not end-to-end encrypted: {plain.map(w => w.name).join(', ')}.</p>}
     <p className="alert alert-warn">The files are saved without encryption. Anyone who can use this computer or phone can read them.</p>
     {!pick && <p>This browser saves zip files of about {bytes(limits.zip)}, one after the other, and single files up to {bytes(limits.file)}. For a large drive, use Chrome or Edge on a computer: they save straight into a folder.</p>}
