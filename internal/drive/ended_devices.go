@@ -34,7 +34,7 @@ const (
 	DeviceWipeLockedSetting  = "drive_device_wipe_locked"
 )
 
-const wipeForbidden = `EXISTS(SELECT 1 FROM server_settings WHERE key='` + DeviceWipeLockedSetting + `' AND value='true') AND EXISTS(SELECT 1 FROM server_settings WHERE key='` + DeviceWipeDefaultSetting + `' AND value='false')`
+const wipeForbidden = `EXISTS(SELECT 1 FROM server_settings WHERE key='` + DeviceWipeLockedSetting + `' AND value IN ('1','t','T','true','TRUE','True')) AND EXISTS(SELECT 1 FROM server_settings WHERE key='` + DeviceWipeDefaultSetting + `' AND value IN ('0','f','F','false','FALSE','False'))`
 
 // accessEnded is true when the person user names has no access of their own any more: disabled,
 // or their account is gone. A pause is not that.
@@ -45,18 +45,23 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. A wipe the person had
+// They are dated anew, so that they are told to wipe for all of deviceEndedKeep, but not if this end
+// of access told them so already (first is false): KyIdentity repeats itself. A wipe the person had
 // asked for stays asked for, should the access come back.
-func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
+func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, first bool) error {
 	if s == nil {
 		return nil
 	}
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
+	said := ``
+	if !first {
+		said = ` AND wipe NOT IN (3,4)`
+	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`,
+WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
 		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
 	return err
 }
@@ -116,7 +121,7 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 	if s == nil {
 		return nil
 	}
-	if err := s.EndUserAccess(ctx, tx, user); err != nil {
+	if err := s.EndUserAccess(ctx, tx, user, true); err != nil {
 		return err
 	}
 	if err := s.recordEndedDevices(ctx, tx, `d.user_id=?`, user); err != nil {

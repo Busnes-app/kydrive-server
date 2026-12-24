@@ -554,6 +554,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				}
 			}
 			id := d.ID
+			ending := false // d ends an access there was
 			if id == "" {
 				if d.Provider != "scim" && d.Provider != "kysignon" {
 					return nil, fmt.Errorf("unknown directory provider %q", d.Provider)
@@ -614,6 +615,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
+				if status == "inactive" {
+					if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending); err != nil {
+						return nil, err
+					}
+				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
 					err = u.directoryRowMissing(ctx, tx, res, id, d.Revision)
@@ -632,11 +638,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
-				end := u.store.drive.EndUserAccess
 				if d.KeepFiles {
-					end = u.store.drive.RevokeUserCredentials
+					err = u.store.drive.RevokeUserCredentials(ctx, tx, id)
+				} else {
+					err = u.store.drive.EndUserAccess(ctx, tx, id, ending)
 				}
-				if err := end(ctx, tx, id); err != nil {
+				if err != nil {
 					return nil, err
 				}
 			}
