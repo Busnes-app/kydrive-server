@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HttpError } from '../pages/drive/client';
+import { ClockWrong } from './bridge';
 import type { Item, VaultSession } from './client';
 import { Stopped, Zip, crc32, doneStore, intoFolder, intoZips, listText, missing, plan, safeName, save, stillThere } from './export';
 import type { Done, Options, Place, Sink } from './export';
@@ -234,6 +235,15 @@ describe('save into a folder', () => {
     f.up = () => { throw error(); };
     const r = await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options());
     expect(r.stopped).toContain(want);
+    expect(missing(r)).toBe(2);
+  });
+
+  it('stops at the first file when the clock of this computer is wrong', async () => {
+    const f = two();
+    f.content.set('a', async () => { throw new ClockWrong(); });
+    const r = await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options());
+    expect(r.stopped).toContain("Your computer's clock is wrong");
+    expect(f.reads).toHaveLength(1); // the server answers, but no other file would open either
     expect(missing(r)).toBe(2);
   });
 

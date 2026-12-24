@@ -56,16 +56,27 @@ func TestWitnessMonotonicHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyCheckpoint(signing.Public(), genesis, genesis.Head, at.Add(MaxCheckpointAge-time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	for _, bad := range []time.Time{at.Add(-time.Millisecond), at.Add(MaxCheckpointAge)} {
-		if err := VerifyCheckpoint(signing.Public(), genesis, genesis.Head, bad); err == nil {
-			t.Fatalf("invalid checkpoint age %s passed", bad.Sub(at))
+	// off is the checking clock against the witness's: slow is negative.
+	for off, ok := range map[time.Duration]bool{
+		-2 * time.Second: true, -90 * time.Second: true, -2 * time.Minute: true, -2*time.Minute - time.Millisecond: false, -3 * time.Minute: false,
+		4 * time.Minute: true, 5*time.Minute - time.Millisecond: true, 5 * time.Minute: false, 6 * time.Minute: false,
+	} {
+		if err := VerifyCheckpoint(signing.Public(), genesis, genesis.Head, at.Add(off)); ok && err != nil || !ok && !errors.Is(err, ErrClock) {
+			t.Errorf("a clock %s off: %v", off, err)
 		}
-	}
-	if err := VerifyCheckpoint(stranger.Public(), genesis, genesis.Head, at); err == nil {
-		t.Fatal("stranger verified the checkpoint")
+		// ErrClock never stands for anything else that is wrong, whatever the date.
+		altered := genesis
+		altered.IssuedMS++
+		for what, err := range map[string]error{
+			"another witness": VerifyCheckpoint(stranger.Public(), genesis, genesis.Head, at.Add(off)),
+			"another head":    VerifyCheckpoint(signing.Public(), genesis, Head{Log: log, Sequence: 2, Hash: log}, at.Add(off)),
+			"another date":    VerifyCheckpoint(signing.Public(), altered, genesis.Head, at.Add(off)),
+			"no witness":      VerifyCheckpoint(nil, genesis, genesis.Head, at.Add(off)),
+		} {
+			if err == nil || errors.Is(err, ErrClock) {
+				t.Errorf("%s, a clock %s off: %v", what, off, err)
+			}
+		}
 	}
 	outcomes := make(chan error, 2)
 	var wg sync.WaitGroup

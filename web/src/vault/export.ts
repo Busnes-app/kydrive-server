@@ -1,5 +1,6 @@
 import { HttpError, bytes } from '../pages/drive/client';
 import { AckRequired } from './client';
+import { ClockWrong } from './bridge';
 import type { Item, VaultSession } from './client';
 import type { Histories } from './history';
 
@@ -163,7 +164,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
         await sink.file(f, write => s.read(f.vault, f.item, async piece => { check(); await write(piece); show({ bytes: progress.bytes + piece.length }); }), store);
         return '';
       } catch (e) {
-        if (e instanceof Stopped) throw e;
+        if (e instanceof Stopped || e instanceof ClockWrong) throw e;
         show({ bytes: from });
         // A server that still answers has a problem with this one file only.
         let busy = e instanceof HttpError && e.status === 429;

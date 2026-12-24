@@ -118,6 +118,10 @@ type Reference struct {
 	// Store: Kept can be sealed (vaultclient.Tree.Storable).
 	Store     bool
 	continued bool // the last open continued Kept
+	// Witnessed is the newest checkpoint date the caller accepted since it started
+	// (vaultclient.Session.Witnessed): an older one is refused as an old answer, not told as a
+	// wrong clock. An open or restore raises it, from every witness, also when it is refused.
+	Witnessed int64
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
@@ -272,6 +276,7 @@ var codes = []struct {
 	{vaultclient.ErrIntentDamaged, IntentDamaged},
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
+	{vaultclient.ErrClock, Clock},
 	{errRecordFull, RecordFull},
 	{errReserveMissing, ReserveMissing},
 	{errUnrecorded, Unrecorded},
@@ -367,6 +372,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 		return nil, nil, err
 	}
 	o := &opened{state: st, floorAtOpen: st.SeenGeneration}
+	defer r.keepDates(o)
 	var data []byte
 	if st.Cancelled != nil {
 		data = []byte(*st.Cancelled)
@@ -398,6 +404,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if o.session, err = vaultclient.NewSession(r.cfg.User, r.cfg.Org, o.identity); err != nil {
 		return nil, nil, err
 	}
+	o.session.RaiseWitnessed(r.Witnessed)
 	records, cp, err := t.Membership()
 	if err != nil {
 		return nil, nil, err
@@ -509,10 +516,32 @@ func (r *Reference) anchorWitness(t Transport, witness *hybridsig.PublicKey, log
 		return false, false, err
 	}
 	anchor := vault.Head{Log: log, Sequence: 1, Hash: log}
-	if known && !r.anyAnchor && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
-		return false, true, vaultclient.ErrSeenRefused
+	if known && !r.anyAnchor {
+		if err := r.seenDate(vault.VerifyCheckpoint(witness, cp, anchor, time.Now()), cp); err != nil {
+			return false, true, err
+		}
 	}
 	return known, true, nil
+}
+
+// keepDates raises Witnessed to what o's session accepted.
+func (r *Reference) keepDates(o *opened) {
+	if o.session != nil {
+		r.Witnessed = max(r.Witnessed, o.session.Witnessed())
+	}
+}
+
+// seenDate is VerifyCheckpoint's or VerifySeen's err about cp, from the seen-heads witness: nil
+// raises Witnessed, ErrClock stays only if the clock can be the reason, else it is the refusal.
+func (r *Reference) seenDate(err error, cp vault.Checkpoint) error {
+	if err == nil {
+		r.Witnessed = max(r.Witnessed, cp.IssuedMS)
+		return nil
+	}
+	if errors.Is(err, vaultclient.ErrClock) && !vaultclient.OldAnswer(cp, r.Witnessed) {
+		return vaultclient.ErrClock
+	}
+	return vaultclient.ErrSeenRefused
 }
 
 // readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
@@ -638,6 +667,9 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int6
 		if errors.Is(err, vaultclient.ErrSeenBehind) && attempt < 2 {
 			continue
 		}
+		if err == nil || errors.Is(err, vaultclient.ErrClock) {
+			err = r.seenDate(err, cp)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -757,6 +789,7 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	if refusal != nil {
 		return refused(refusal)
 	}
+	defer r.keepDates(o)
 	// §4.4 step 0: without a fresh read of the record the vault stays closed, even at a head
 	// this device recorded and showed before.
 	if !o.available && !r.openOnEqualPin {
@@ -1278,6 +1311,7 @@ func (r *Reference) Restore(t Transport) (Result, error) {
 	if refusal != nil {
 		return refused(refusal)
 	}
+	defer r.keepDates(o)
 	if !o.available {
 		return Result{Code: Unrecorded}, nil
 	}

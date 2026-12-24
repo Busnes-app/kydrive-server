@@ -822,7 +822,9 @@ func VerifySeen(in SeenRead, now time.Time) (SeenRecord, error) {
 	if cp.Head.Log == head.Log && cp.Head.Sequence > head.Sequence && vault.VerifyCheckpoint(in.Witness, cp, cp.Head, now) == nil {
 		return SeenRecord{}, ErrSeenBehind
 	}
-	if vault.VerifyCheckpoint(in.Witness, cp, head, now) != nil {
+	if err := vault.VerifyCheckpoint(in.Witness, cp, head, now); errors.Is(err, ErrClock) {
+		return SeenRecord{}, ErrClock
+	} else if err != nil {
 		return SeenRecord{}, ErrSeenRefused
 	}
 	rec.WitnessRestoredMS, rec.Witnessed = cp.RestoredMS, true
