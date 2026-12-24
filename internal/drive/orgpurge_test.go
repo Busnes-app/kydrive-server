@@ -308,6 +308,124 @@ func TestEraseHandsSharedItemsOn(t *testing.T) {
 	}
 }
 
+// handedOn are the names in user's My files, by path, that erasures handed to them.
+func (o *orgs) handedOn(t *testing.T, user string) (folders []string, items map[string][]string) {
+	t.Helper()
+	ws, err := o.d.EnsurePersonalWorkspace(o.ctx, user)
+	noErr(t, "My files", err)
+	all, err := o.d.Folders(o.ctx, user, ws, false)
+	noErr(t, "folders", err)
+	files, err := o.d.Files(o.ctx, user, ws, false)
+	noErr(t, "files", err)
+	items = map[string][]string{}
+	for _, f := range all {
+		if f.Parent == "" && strings.HasPrefix(f.Name, "Handover from a removed account ") {
+			folders = append(folders, f.Name)
+			for _, in := range all {
+				if in.Parent == f.ID {
+					items[f.Name] = append(items[f.Name], in.Name)
+				}
+			}
+			for _, in := range files {
+				if in.Parent == f.ID {
+					items[f.Name] = append(items[f.Name], in.Name)
+				}
+			}
+		}
+	}
+	return folders, items
+}
+
+// However many people one successor inherits from on one day, each gets a folder of their own, and
+// nobody's erasure waits for a free name.
+func TestEraseManyOnOneDay(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	const people = 101
+	for i := range people {
+		id := fmt.Sprintf("left-%03d", i)
+		o.exec(t, `INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES(?,?,?,?,'user','active','kysignon',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'org-a')`, id, id, id+"@local.test", "Person "+id, "sub-"+id)
+		mine, err := o.d.EnsurePersonalWorkspace(o.ctx, id)
+		noErr(t, "My files", err)
+		f, err := o.d.AddFolder(o.ctx, id, mine, "", fmt.Sprintf("Plans %03d", i))
+		noErr(t, "folder", err)
+		_, err = o.d.Share(o.ctx, id, "folder", f.ID, "user", "a2", "editor")
+		noErr(t, "share", err)
+		o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES(?,'org-a',?)`, "sub-"+id, i+1)
+	}
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if n := o.count(t, `SELECT COUNT(*) FROM users WHERE id LIKE 'left-%'`); n != 0 {
+		t.Fatalf("%d of %d accounts are still here", n, people)
+	}
+	folders, items := o.handedOn(t, "a2")
+	var plans []string
+	for _, in := range items {
+		plans = append(plans, in...)
+	}
+	slices.Sort(plans)
+	if len(folders) != people || len(items) != people || len(slices.Compact(plans)) != people {
+		t.Fatalf("%d folders, %d with items, %d items; want %d of each", len(folders), len(items), len(plans), people)
+	}
+	for _, name := range folders {
+		if strings.Contains(name, "left") || !drive.ValidName(name) {
+			t.Fatalf("a handover folder is called %q", name)
+		}
+	}
+}
+
+// Items of one name from different folders are handed on together, the later ones numbered.
+func TestEraseHandsOnItemsOfOneName(t *testing.T) {
+	t.Parallel()
+	o, _, _, _, _ := eraseFixture(t)
+	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "a1")
+	noErr(t, "My files", err)
+	long := strings.Repeat("ä", 125) + ".docx" // 255 bytes: a number has to fit as well
+	trashed := 0
+	for i := range 4 {
+		in, err := o.d.AddFolder(o.ctx, "a1", mine, "", fmt.Sprintf("Year %d", i))
+		noErr(t, "folder", err)
+		share := func(kind, id string) {
+			t.Helper()
+			_, err := o.d.Share(o.ctx, "a1", kind, id, "user", "a2", "editor")
+			noErr(t, "share", err)
+		}
+		if i < 2 {
+			f, err := o.d.AddFolder(o.ctx, "a1", mine, in.ID, "Reports")
+			noErr(t, "Reports", err)
+			share("folder", f.ID)
+		} else { // a file and a folder may not share a name either
+			f, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: mine, Parent: in.ID, Name: "Reports"}, blob(t, o.root, "r"), 0)
+			noErr(t, "Reports", err)
+			share("file", f.ID)
+		}
+		f, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: mine, Parent: in.ID, Name: long}, blob(t, o.root, "long"), 0)
+		noErr(t, "long name", err)
+		share("file", f.ID)
+		if i == 3 { // one in the trash takes no name
+			noErr(t, "trash", o.d.SetTrash(o.ctx, "a1", f.ID, 1, true))
+			trashed++
+		}
+	}
+	_, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("the account is still here")
+	}
+	folders, items := o.handedOn(t, "a2")
+	if len(folders) != 1 {
+		t.Fatalf("handover folders: %q", folders)
+	}
+	got := items[folders[0]]
+	slices.Sort(got)
+	cut := func(n int) string { return strings.Repeat("ä", 123) + fmt.Sprintf(" (%d).docx", n) }
+	want := []string{"Project", "Reports", "Reports (2)", "Reports (3)", "Reports (4)", long, cut(2), cut(3)}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("handed on %q\nwant %q", got, want)
+	}
+}
+
 // With no other active member to keep it, a shared item is deleted with the rest.
 func TestEraseWithNoSuccessorDeletesAll(t *testing.T) {
 	t.Parallel()

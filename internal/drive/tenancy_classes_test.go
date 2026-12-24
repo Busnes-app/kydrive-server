@@ -41,6 +41,7 @@ var (
 		"drive_schema", "drive_key", "drive_name_scrub", "drive_blob_retire", "drive_blob_kyb1",
 		"drive_orgs", "drive_erasures", "drive_erasure_blobs", "drive_erasure_staging", "drive_unresolved_writes", "drive_cells", "drive_vault_retired_rooms",
 		"drive_completions", "drive_suite_foreign_orgs", // admission and routing state: org IDs, no content
+		"drive_removals",        // an ended access without an account: a subject hash, a revision and a date
 		"drive_ended_devices",   // what a deleted account's devices are told: a token hash, a date and a flag
 		"drive_vault_selfcheck", // the divergence self-check's last sweep: cell-wide totals only
 	}

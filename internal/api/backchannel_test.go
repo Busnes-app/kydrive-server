@@ -29,6 +29,7 @@ type fakeKySignOn struct {
 	exportOnly bool             // export_only in the next ID token
 	roles      any              // roles in the next ID token, when set
 	org        string           // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
+	username   string           // preferred_username in the next ID token, else the subject
 	orgs       string           // the /api/suite/orgs answer
 	polls      int              // /api/suite/orgs calls
 	orgFeed    http.HandlerFunc // answers /api/suite/orgs instead of orgs, when set
@@ -198,6 +199,9 @@ func ssoLoginAt(t *testing.T, srv *api.Server, f *fakeKySignOn, sub, sid string,
 	}
 	q := loc.Query()
 	claims := map[string]any{"sub": sub, "sid": sid, "nonce": q.Get("nonce"), "preferred_username": sub, "iat": iat.Unix()}
+	if f.username != "" {
+		claims["preferred_username"] = f.username
+	}
 	if f.org != "" {
 		claims["org_id"] = f.org
 	}
