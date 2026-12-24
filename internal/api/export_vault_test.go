@@ -2,9 +2,13 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -298,5 +302,89 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	v.stop("active", false)
 	if w := do(t, v.srv, "GET", "/api/export/workspaces", v.session("upmgr")); w.Code != 403 {
 		t.Errorf("an ordinary session's export list: %d", w.Code)
+	}
+}
+
+var anyRoute = regexp.MustCompile(`(?:HandleFunc|Handle)\("([^"]+)"`)
+
+// TestExportOnlySignInReachesNothingElse asks for every registered route with an export-only
+// sign-in's cookie, and with the browser it linked. Each answer other than a refusal, and other
+// than what somebody not signed in gets, is listed here.
+func TestExportOnlySignInReachesNothingElse(t *testing.T) {
+	v := newExportVault(t)
+	v.stop("suspended", true)
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var routes []string
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range anyRoute.FindAllStringSubmatch(string(src), -1) {
+			if strings.Contains(m[1], " ") {
+				routes = append(routes, m[1])
+			} else {
+				routes = append(routes, "GET "+m[1], "POST "+m[1])
+			}
+		}
+	}
+	if len(routes) < 170 {
+		t.Fatalf("only %d routes found", len(routes))
+	}
+	fill := strings.NewReplacer("{id}", v.head.Vault, "{file}", v.file, "{item}", v.file, "{revision}", "1", "{user}", "usr_upmgr", "{log}", v.receipts[0].Log, "{$}", "")
+	param := regexp.MustCompile(`\{[^}]+\}`)
+	cookie := v.exporter("upmgr", 900)
+	b := v.browser(cookie)
+	var got []string
+	for _, route := range routes {
+		method, path, _ := strings.Cut(route, " ")
+		if path == "/api/auth/logout" { // it would end the sign-in
+			continue
+		}
+		path = param.ReplaceAllString(fill.Replace(path), "x")
+		var body string
+		if method != "GET" {
+			body = `{}`
+		}
+		nobody := send(t, v.srv, method, path, body, nil, "").Code
+		for who, code := range map[string]int{
+			"session": send(t, v.srv, method, path, body, cookie, "").Code,
+			"browser": serve(v.srv, b.request(method, path, []byte(body), "Origin", b.origin)).Code,
+		} {
+			if code != http.StatusUnauthorized && code != http.StatusForbidden && code != nobody {
+				got = append(got, fmt.Sprintf("%s: %s %d", who, route, code))
+			}
+		}
+	}
+	slices.Sort(got)
+	want := []string{ // 400 and 404 are answers to this test's empty requests
+		"browser: GET /api/vault-keys/{user} 200",
+		"browser: GET /api/vault-recovery 404",
+		"browser: GET /api/vault-recovery/{user}/records 404",
+		"browser: GET /api/vault-seen-heads 400",
+		"browser: GET /api/vault-seen-heads/token 200",
+		"browser: GET /api/vault-witness/{log} 200",
+		"browser: GET /api/vaults/{id}/feed 200",
+		"browser: GET /api/vaults/{id}/feed/receipts 200",
+		"browser: GET /api/vaults/{id}/files/{file}/versions/{revision} 200",
+		"browser: GET /api/vaults/{id}/notices 200",
+		"browser: GET /api/vaults/{id}/records 200",
+		"browser: POST /api/vault-browser/token 400", // trades the code of an approved link
+		"browser: POST /api/vault-witness/{log} 200",
+		"session: GET /api/export 200",
+		"session: GET /api/export/workspaces 200",
+		"session: GET /api/vault/config 200",
+		"session: POST /api/auth/me 503", // a refusal: it answers only GET
+		"session: POST /api/auth/sso/keyring-binding 404",
+		"session: POST /api/devices/approve 400", // only for the browser itself, see TestExportOnlyBrowserRoutes
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("an export-only sign-in reaches\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
