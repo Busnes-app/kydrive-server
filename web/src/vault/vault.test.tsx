@@ -2441,6 +2441,31 @@ describe('EncryptedDrive', () => {
     expect(screen.queryByText('a.txt')).toBeNull();
   });
 
+  // Its ID was made here, so nothing earlier can be kept back.
+  it('asks nothing about a workspace this page created, and asks if the page went away before showing it', async () => {
+    const { s, vault } = await readyVault();
+    fake.reduceUnfloored = true;
+    const made = await s.createWorkspaceVault('w2');
+    await s.open(made); await s.loadTree();
+    expect(s.assurance().reduced).toBe(false);
+    expect(localStorage.getItem(`kydrive-vault-reduced:u1:${made}`)).toBeNull();
+    // Only that first check: a later one that reports it asks.
+    fake.outcomes.push({ code: 'ok', shown: { log: `feed-${made}`, sequence: 1, hash: 'f1' }, reduced: true });
+    await s.loadTree();
+    expect(s.assurance().reduced).toBe(true);
+    s.confirmReduced();
+    // One it did not create asks as before, and so does one whose page went away first.
+    localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+    await s.open(vault); await s.loadTree();
+    expect(s.assurance().reduced).toBe(true);
+    const late = await s.createWorkspaceVault('w3');
+    resetVaultSession();
+    const next = await vaultSession('u1', config);
+    await next.unlock(PASSPHRASE);
+    await next.open(late); await next.loadTree();
+    expect(next.assurance().reduced).toBe(true);
+  });
+
   it('offers the owner the record reset at the account cap, explains the cost first, and hands KyIdentity the signed reset by link', async () => {
     const { vault } = await readyVault();
     fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });

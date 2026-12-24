@@ -79,7 +79,14 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(recovery.length).toBeGreaterThan(20);
   await expect(page.getByText(/nobody can open your personal files again/)).toBeVisible();
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
-  // The record holds nothing earlier for the new vault, so the first open asks first.
+  // This page made the vault, so nothing is earlier and it asks nothing.
+  await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
+  // A browser and a record that hold nothing of it ask first.
+  seen.length = 0;
+  await page.evaluate(() => { for (const k of Object.keys(localStorage)) if (/^kydrive-vault-(feed|seen|seen-counter|seen-generation):/.test(k)) localStorage.removeItem(k); });
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
   const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
   await expect(reduced).toBeVisible({ timeout: 20000 });
   // Cancel and a new page do not clear the question: the first open already saved a floor, but

@@ -321,6 +321,9 @@ export class VaultSession {
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
+  // made holds the vaults this page created and has not shown yet: nothing is older than they are, so
+  // their first check leaves no question (markReduced).
+  private made = new Set<string>();
   private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
   private checkpoints = new Map<string, Checkpoint | null>();
   // newest is each feed log's witness checkpoint, asked for after this check read the feed (null: the
@@ -780,6 +783,7 @@ export class VaultSession {
     p.vaults[rec.vault] = owner;
     this.savePins(p);
     await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
+    this.made.add(rec.vault);
     return rec.vault;
   }
 
@@ -1390,9 +1394,11 @@ export class VaultSession {
   // markReduced keeps reduced assurance until the user opens: a shown head the device called
   // reduced is marked; a first open's own mark goes only when that open shows a head without it
   // (§7.6 case 4); any other mark, from an unanswered prompt or a check that stopped, still asks.
+  // A vault made on this page is the exception: the device that made it knows there is nothing earlier.
   private markReduced(vault: string, r: Outcome, first: boolean) {
     const mark = reducedName(this.user, vault);
     if (!(SHOWN.has(r.code) && r.shown)) return;
+    if (this.made.delete(vault)) { localStorage.removeItem(mark); this.assured = { ...this.assured, reduced: false }; return; }
     if (r.reduced === true) localStorage.setItem(mark, 'reduced');
     else if (first && localStorage.getItem(mark) === 'first') localStorage.removeItem(mark);
     if (localStorage.getItem(mark) !== null) this.assured = { ...this.assured, reduced: true };
