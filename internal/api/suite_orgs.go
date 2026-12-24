@@ -1,11 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -125,6 +130,8 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	paid := paidOrgs{}
+	client.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: paid}
 	d := s.store.Drive()
 	holds, err := d.OrgHolds(ctx) // before anything is asked
 	if err != nil {
@@ -150,14 +157,14 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		if len(orgs) == 0 || next <= since || !replaying && next >= orgs[len(orgs)-1].Revision {
 			// The feed's head: the mirror is fresh. A read that stopped at the client's page cap
 			// returns one less than its last revision, so it is not taken for the head.
-			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since))
+			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since), drive.FirstPayments(paid))
 			if err != nil {
 				return err
 			}
 			staffNotActive = staffNotActive || notActive
 			break
 		}
-		notActive, err := d.ApplyOrgPage(ctx, orgs, next)
+		notActive, err := d.ApplyOrgPage(ctx, orgs, next, drive.FirstPayments(paid))
 		if err != nil {
 			return err
 		}
@@ -177,6 +184,45 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		log.Printf("ALERT suite orgs: KyIdentity lists the staff org as not active; KyDrive keeps it active")
 	}
 	return nil
+}
+
+// paidOrgs collects, from the org lists passing through it, the first payment of each paid org:
+// external_send and external_send_since beside the org's status, never its quotas, which org
+// administrators can edit. suitedir.Org drops both fields; once it has them, this goes.
+type paidOrgs drive.FirstPayments
+
+// maxOrgsBody is suitedir's bound for one page, which it checks on what this passes on.
+const maxOrgsBody = 4 << 20
+
+func (p paidOrgs) RoundTrip(r *http.Request) (*http.Response, error) {
+	w, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil || w.StatusCode != http.StatusOK || !strings.HasSuffix(r.URL.Path, "/api/suite/orgs") {
+		return w, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(w.Body, maxOrgsBody+1))
+	_ = w.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	w.Body = io.NopCloser(bytes.NewReader(raw))
+	var page struct {
+		Orgs []struct {
+			ID    string `json:"id"`
+			State string `json:"external_send"`
+			Since int64  `json:"external_send_since"`
+		} `json:"orgs"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		// suitedir refuses what isn't a list. A field of the wrong kind leaves its org unpaid and the
+		// others as they are.
+		log.Printf("ALERT suite orgs: a first payment in the list can't be read: %s", qmark.LogText(err))
+	}
+	for _, o := range page.Orgs {
+		if (o.State == "ramp" || o.State == "plan") && o.Since > 0 {
+			p[o.ID] = o.Since
+		}
+	}
+	return w, nil
 }
 
 // replayAlertAfter is how long a restore's replay may run before each batch raises an alert.

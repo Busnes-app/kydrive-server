@@ -646,18 +646,18 @@ func (s *Store) ReleaseOrgs(ctx context.Context, holds []string) error {
 // transaction. The cursor never moves backwards, including across replicas. An older revision
 // than the row's changes nothing. The seeded staff org is never
 // changed; staffNotActive reports that the directory listed it as anything but active.
-func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
-	return s.applyOrgs(ctx, orgs, next, true)
+func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, paid ...FirstPayments) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, true, paid)
 }
 
 // ApplyOrgPage is ApplyOrgs for a page a restore's replay has not yet caught up past: the
 // mirror is not made fresh, so no customer org is served on it until the replay reaches the
 // feed's head and calls ApplyOrgs, which also ends the replay (RestoreReplaySetting).
-func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
-	return s.applyOrgs(ctx, orgs, next, false)
+func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64, paid ...FirstPayments) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, false, paid)
 }
 
-func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool) (staffNotActive bool, err error) {
+func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool, paid []FirstPayments) (staffNotActive bool, err error) {
 	if !s.Multi() {
 		return false, ErrNotFound
 	}
@@ -703,6 +703,15 @@ WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revisi
 			}
 			if err := s.createOrgKey(ctx, tx, o.ID); err != nil {
 				return err
+			}
+			// In this transaction: once the cursor is past o, it may never be listed again.
+			for _, p := range paid {
+				if at := p[o.ID]; at > 0 {
+					// The payment has happened. A later second is only this server's slower clock.
+					if err := recordFirstPayment(ctx, tx, o.ID, min(at, time.Now().Unix())); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		now := time.Now().UTC()

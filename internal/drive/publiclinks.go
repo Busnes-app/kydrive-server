@@ -178,8 +178,12 @@ func (s *Store) sharingOff(ctx context.Context, q queryer, user, org string, now
 	return "", 0, nil
 }
 
+// FirstPayments is the Unix second of the first completed payment of each org that has one.
+type FirstPayments map[string]int64
+
 // RecordFirstPayment mirrors KyIdentity's first_payment_completed_at for org: write-once, a
-// positive Unix second no later than now. Multi-tenant only.
+// positive Unix second no later than now. Multi-tenant only. The org poll records what
+// KyIdentity lists with the org itself (applyOrgs).
 func (s *Store) RecordFirstPayment(ctx context.Context, org string, at int64) error {
 	if !s.Multi() {
 		return ErrNotFound
@@ -187,7 +191,11 @@ func (s *Store) RecordFirstPayment(ctx context.Context, org string, at int64) er
 	if at <= 0 || at > time.Now().Unix() {
 		return ErrInvalid
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET first_payment_completed_at=? WHERE id=? AND first_payment_completed_at IS NULL AND seeded=0`, at, org)
+	return s.transaction(ctx, func(tx *sql.Tx) error { return recordFirstPayment(ctx, tx, org, at) })
+}
+
+func recordFirstPayment(ctx context.Context, tx *sql.Tx, org string, at int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET first_payment_completed_at=? WHERE id=? AND first_payment_completed_at IS NULL AND seeded=0`, at, org)
 	return err
 }
 

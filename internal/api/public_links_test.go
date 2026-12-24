@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -226,4 +227,44 @@ func TestPublicLinkStaffRoutesAreOrgBound(t *testing.T) {
 	if got := m.callBody("a1", "", "POST", "/api/public-links", `{"size":5}`); got.Code != 201 {
 		t.Fatalf("after the warm-up: %d %s", got.Code, got.Body.String())
 	}
+}
+
+// What KyIdentity lists with an org decides who may make public links: the two fields beside its
+// status, never its quotas, which org administrators can edit.
+func TestFirstPaymentComesWithTheOrg(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	old := time.Now().Add(-8 * 24 * time.Hour).Unix()
+	rev := 100
+	poll := func(fields, quotas string) {
+		t.Helper()
+		rev++
+		f.orgs = fmt.Sprintf(`{"orgs":[{"id":"org-a","status":"active","revision":%d,"enabled":true%s,"quotas":%s}]}`, rev, fields, quotas)
+		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func(when string, code int, says string) {
+		t.Helper()
+		if w := m.callBody("a1", "", "POST", "/api/public-links", `{"size":5}`); w.Code != code || !strings.Contains(w.Body.String(), says) {
+			t.Fatalf("%s: %d %s, want %d %s", when, w.Code, w.Body, code, says)
+		}
+	}
+	const quotas = `{"storage_bytes":1000000}`
+	for when, c := range map[string][2]string{
+		"no fields":          {"", quotas},
+		"not paid":           {`,"external_send":"none"`, quotas},
+		"none with a time":   {fmt.Sprintf(`,"external_send":"none","external_send_since":%d`, old), quotas},
+		"paid without time":  {`,"external_send":"plan"`, quotas},
+		"unknown state":      {fmt.Sprintf(`,"external_send":"later","external_send_since":%d`, old), quotas},
+		"a time of text":     {fmt.Sprintf(`,"external_send":"plan","external_send_since":"%d"`, old), quotas},
+		"only in the quotas": {"", fmt.Sprintf(`{"storage_bytes":1000000,"external_send":"plan","external_send_since":%d}`, old)},
+	} {
+		poll(c[0], c[1])
+		create(when, 403, `"reason":"payment_required"`)
+	}
+	poll(fmt.Sprintf(`,"external_send":"ramp","external_send_since":%d`, time.Now().Add(-6*24*time.Hour).Unix()), quotas)
+	create("paid six days ago", 403, `"reason":"warm_up"`)
+	m.exec(t, `UPDATE drive_orgs SET first_payment_completed_at=NULL WHERE id='org-a'`)
+	poll(fmt.Sprintf(`,"external_send":"plan","external_send_since":%d`, old), quotas)
+	create("paid eight days ago", 201, "")
 }
