@@ -325,11 +325,14 @@ export class VaultSession {
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
-  // made holds the vault this page created for a workspace, unshown those not checked yet: nothing is
-  // older than they are, so their first check leaves no question (markReduced). Both live in the page
-  // only and take nothing from the server.
+  // newAccount: this page made the account's key, not one kept or restored. unasked is the vault it then
+  // created while the account's record held none: the only one whose first check may ask nothing
+  // (markReduced). That a workspace has no vault, or no files, is only the server's word, so a vault
+  // made for an older account asks. made is the vault created for each workspace until its first check
+  // passed (expectMade). All of it lives in the page only, and lock ends it.
+  private newAccount = false;
+  private unasked = '';
   private made = new Map<string, string>();
-  private unshown = new Set<string>();
   private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
   private checkpoints = new Map<string, Checkpoint | null>();
   // newest is each feed log's witness checkpoint, asked for after this check read the feed (null: the
@@ -386,8 +389,6 @@ export class VaultSession {
     localStorage.removeItem(reducedName(this.user, this.active.vault));
     this.assured = { ...this.assured, reduced: false };
   }
-  // alone reports whether the open vault's verified members are this account only.
-  private alone(): boolean { const m = this.active?.state.members; return m?.length === 1 && m[0].user === this.user; }
   isUnlocked(): boolean { return this.unlocked; }
   role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
@@ -477,6 +478,7 @@ export class VaultSession {
     localStorage.setItem(keyName(this.user), sealed);
     this.enter();
     await this.enroll();
+    this.newAccount = true;
     return this.registerRecovery();
   }
 
@@ -668,6 +670,7 @@ export class VaultSession {
       // The key this browser pinned for its own account is the one being replaced.
       const p = this.pins(); delete p.keys[this.user]; this.savePins(p);
       await this.createKeyHosted();
+      this.newAccount = false; // it had another key
       return;
     }
     const copy = await this.api('GET', '/api/vault-recovery');
@@ -785,21 +788,21 @@ export class VaultSession {
     this.close();
     const rec = this.b.call<VaultRecord>('createVault');
     const owner = this.b.call<Pin>('identity');
-    await this.roomForVault(rec.vault, owner);
+    const none = await this.roomForVault(rec.vault, owner) === 0;
     await this.commit(rec.vault, rec);
     const p = this.pins();
     p.vaults[rec.vault] = owner;
     this.savePins(p);
     await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
     this.made.set(workspace, rec.vault);
-    this.unshown.add(rec.vault);
+    if (this.newAccount && none) this.unasked = rec.vault;
     return rec.vault;
   }
 
-  // expectMade refuses another vault than the one this page created for the workspace.
+  // expectMade refuses another vault than the one this page has just created for the workspace, and
+  // that one in another workspace.
   expectMade(workspace: string, vault: string) {
-    const made = this.made.get(workspace);
-    if (made && made !== vault) throw new VaultRefused(NOT_MADE);
+    for (const [w, v] of this.made) if ((w === workspace) !== (v === vault)) throw new VaultRefused(NOT_MADE);
   }
 
   // limits are the record's caps and buckets (pkg/vaultclient Limits) from the WebAssembly.
@@ -807,8 +810,9 @@ export class VaultSession {
 
   // roomForVault refuses a new vault when the account's record cannot take another (rollback spec
   // §4.2, MaxSeenVaults) or cannot be read; it stores nothing. Two tabs creating at once can both
-  // pass, and the device then refuses to open the one past the limit (too_many_vaults).
-  private async roomForVault(vault: string, owner: Pin) {
+  // pass, and the device then refuses to open the one past the limit (too_many_vaults). It answers how
+  // many vaults the record holds.
+  private async roomForVault(vault: string, owner: Pin): Promise<number> {
     this.identityOrigin();
     const seen = this.seenRecord();
     const config = { device: this.deviceId(), invite: { vault, owner }, keys: {}, recovery: {}, witness_key: this.config.witness_key,
@@ -824,6 +828,7 @@ export class VaultSession {
     if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
     if (u.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
+    return u.vaults;
   }
 
   close() { this.b.call('closeVault'); this.active = undefined; this.verified = this.checked = ''; }
@@ -945,7 +950,7 @@ export class VaultSession {
   }
 
   // lock forgets the account, its keys and the open vault on this page (sign-out).
-  lock() { this.mark = ''; this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
+  lock() { this.newAccount = false; this.unasked = ''; this.made.clear(); this.mark = ''; this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
 
   private enter() { this.unlocked = true; this.mark = mark(); }
 
@@ -1354,6 +1359,9 @@ export class VaultSession {
         throw this.failure ?? e;
       }
       await settled();
+      // The first head it answers with uses up what a new vault is spared, whatever comes of it.
+      const unasked = !!r.shown && this.unasked === vault;
+      if (unasked) this.unasked = '';
       // Another device's write between two of the early answers can look like a rollback. Only
       // answers asked for in order, with the whole feed, are believed when they refuse or ask to
       // acknowledge a restart, also the last that is behind. An unrecorded vault is one whose record had no answer,
@@ -1364,7 +1372,7 @@ export class VaultSession {
       if (SHOWN.has(r.code) && r.shown) {
         if (!await this.unmoved(vault, seen, r.shown)) {
           // This run saved its floors, so the next one no longer sees that it opened with none.
-          if (r.reduced === true) this.markReduced(vault, r, false);
+          if (r.reduced === true) localStorage.setItem(mark, 'reduced');
           if (++moved > 4) throw new Error(BUSY);
           attempt--;
           continue;
@@ -1378,7 +1386,8 @@ export class VaultSession {
       }
       if (r.code !== 'ack_required') this.acked = null;
       await this.settle(vault, r, seen.full, seen.signInAgain);
-      this.markReduced(vault, r, first);
+      this.markReduced(vault, r, first, unasked);
+      for (const [w, v] of this.made) if (v === vault) this.made.delete(w);
       return;
     }
   }
@@ -1410,12 +1419,19 @@ export class VaultSession {
   // markReduced keeps reduced assurance until the user opens: a shown head the device called
   // reduced is marked; a first open's own mark goes only when that open shows a head without it
   // (§7.6 case 4); any other mark, from an unanswered prompt or a check that stopped, still asks.
-  // A vault made on this page is the exception, while nobody else is in it: the device that made it
-  // knows there is nothing earlier.
-  private markReduced(vault: string, r: Outcome, first: boolean) {
+  // unasked is the exception: a new account's first vault (createWorkspaceVault), if this is its first
+  // open, no other tab left the question unanswered, nothing is held (any warning holds) or unrecorded,
+  // and the vault is still as it was made: one membership record, this account's, and no entry in the
+  // feed (a restart is one, so the sequence is past 1 in every later epoch).
+  private markReduced(vault: string, r: Outcome, first: boolean, unasked: boolean) {
     const mark = reducedName(this.user, vault);
     if (!(SHOWN.has(r.code) && r.shown)) return;
-    if (this.unshown.delete(vault) && this.alone()) { localStorage.removeItem(mark); this.assured = { ...this.assured, reduced: false }; return; }
+    if (unasked && first && localStorage.getItem(mark) !== 'reduced' && r.shown.sequence === 1 &&
+      !this.assured.held && !this.assured.notRecorded && this.active?.vault === vault && this.active.records.length === 1) {
+      localStorage.removeItem(mark);
+      this.assured = { ...this.assured, reduced: false };
+      return;
+    }
     if (r.reduced === true) localStorage.setItem(mark, 'reduced');
     else if (first && localStorage.getItem(mark) === 'first') localStorage.removeItem(mark);
     if (localStorage.getItem(mark) !== null) this.assured = { ...this.assured, reduced: true };

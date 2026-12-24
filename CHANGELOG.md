@@ -4,10 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **A new encrypted workspace opens without a question.** The browser that has just created one no longer
-  asks "Nothing earlier to compare with", as long as nobody else is in it: nothing can be older. If the
-  server then names another workspace in its place, the page refuses it. Everywhere else the question
-  stays, in plainer words.
+- **Somebody new to KyDrive starts without a question.** The first encrypted workspace of a new account,
+  whose key this browser has just made, no longer asks "Nothing earlier to compare with". Every other
+  first opening still asks, in plainer words.
+- **A page refuses another encrypted workspace** in place of the one it has just created.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from

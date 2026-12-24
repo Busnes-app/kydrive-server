@@ -621,17 +621,27 @@ witness restore stamp, so only the first two conditions apply. A device with no 
 a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
 serves; that is the launch residual (§1).
 
-In reduced assurance the device shows: "This is the first time you open this workspace in this
-browser. We can't check yet whether these are the newest files. From now on this browser will notice
-if older ones are shown. You see this again after your device record was reset." The choices are
-**Open** and **Cancel**, per vault and per device. The same rule replaces a first open with no record.
+In reduced assurance the device shows: "This browser has no earlier record of this workspace yet, so
+we can't check whether these are the newest files. From now on it will notice if older ones are shown.
+This is normal the first time you open a workspace in this browser, or after its data was cleared." The
+choices are **Open** and **Cancel**, per vault and per device. The same rule replaces a first open with
+no record.
 
-The one exception is a vault the same page has just created, while its verified members are this
-account alone. Its ID was made there and only this account could write to it, so nothing earlier can be
-kept back. Its first check asks nothing and saves the same floors as any other. The page keeps this in
-memory only: if it goes away before that check, the next open asks. A server that then names another
-vault for that workspace is refused. An empty workspace is no reason not to ask: that it is empty is the
-server's word.
+One vault is spared the question: **the first of a new account.** The page made the account's key itself
+(not one kept, restored or put in place of another), and the seen-heads record, read before it created
+the vault, held none. Its first check must also find the vault as it was made: one membership record,
+this account's, an empty feed, nothing held or unrecorded, and no question another tab left open. The
+first head the device answers with uses this up, also in a run that is refused or doesn't count. The
+page keeps it in memory only, until it is locked; if the page goes away first, the next open asks. The
+floors are saved as in any other check.
+
+**A vault the page made is no reason by itself.** The page makes one whenever the server lists a
+workspace without a vault and without files, and both are only the server's word: a dishonest server, or
+one restored to before the vault, says so of a workspace that has files. So a vault made for an account
+that is not new asks.
+
+Until the first check of a vault it created has passed, the page refuses another vault for that
+workspace, and that vault for another workspace.
 
 A device that has a local floor uses it in every case. If the record (or, after row 5, its
 witness) is unavailable, the vault stays closed (§4.4).

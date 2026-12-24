@@ -79,8 +79,16 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(recovery.length).toBeGreaterThan(20);
   await expect(page.getByText(/nobody can open your personal files again/)).toBeVisible();
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
-  // This page made the vault, so nothing is earlier and it asks nothing.
+  // This page made the account's key and its first vault, so it asks nothing, and saves the floor that
+  // the next page compares with.
   await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
+  const saved = () => page.evaluate(() => Object.keys(localStorage).filter(k => /^kydrive-vault-(feed|reduced):/.test(k)).map(k => k.split(':')[0]));
+  expect(await saved()).toEqual(['kydrive-vault-feed']);
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(page.getByText('No files here yet')).toBeVisible({ timeout: 20000 });
+  expect(await saved()).toEqual(['kydrive-vault-feed']);
   // A browser and a record that hold nothing of it ask first.
   seen.length = 0;
   await page.evaluate(() => { for (const k of Object.keys(localStorage)) if (/^kydrive-vault-(feed|seen|seen-counter|seen-generation):/.test(k)) localStorage.removeItem(k); });
