@@ -39,9 +39,14 @@ func Open(dsn string) (*sql.DB, error) {
 	}
 	// Every transaction and statement is serializable, so concurrent writers keep the
 	// guarantee SQLite's one writer gives: a revocation and a grant cannot both act on what the
-	// other has not committed.
-	cfg.RuntimeParams["default_transaction_isolation"] = "serializable"
-	return sql.OpenDB(connector{stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, c *pgx.Conn) error {
+	// other has not committed. It is set on the session, as PgBouncer doesn't pass it on as a startup
+	// parameter.
+	return sql.OpenDB(connector{stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
+		ctx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+		defer cancel()
+		if _, err := c.PgConn().Exec(ctx, `SET default_transaction_isolation='serializable'`).ReadAll(); err != nil {
+			return err // pgx closes it
+		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int8", OID: pgtype.Int8OID, Codec: intCodec{pgtype.Int8Codec{}}})
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int4", OID: pgtype.Int4OID, Codec: intCodec{pgtype.Int4Codec{}}})
 		return nil
