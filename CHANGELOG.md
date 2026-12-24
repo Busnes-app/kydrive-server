@@ -4,6 +4,9 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **On a hosted (multi-tenant) KyDrive, being in a group gives no access.** Such a server doesn't follow
+  KyIdentity's groups, so it no longer counts memberships an older version left. Self-hosted servers don't
+  change.
 - **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
   the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
   account or organization leaves. The number of questions to the database no longer grows with the files.

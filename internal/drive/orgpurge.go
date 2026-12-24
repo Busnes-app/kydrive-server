@@ -833,7 +833,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 // is over).
 var heirShares = `(SELECT x.resource_id,u.id AS heir,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END AS strength,u.created_at AS since FROM (
 SELECT s.resource_id,s.principal_id AS uid,s.role,s.workspace FROM drive_shares s WHERE s.principal_kind='user'
-UNION ALL SELECT s.resource_id,m.user_id,s.role,s.workspace FROM drive_shares s JOIN group_members m ON m.group_id=s.principal_id WHERE s.principal_kind='group') x
+UNION ALL SELECT s.resource_id,m.user_id,s.role,s.workspace FROM drive_shares s JOIN ` + groupMembers + ` m ON m.group_id=s.principal_id WHERE s.principal_kind='group') x
 JOIN drive_personal_workspaces p ON p.workspace=x.workspace AND p.owner=?1
 JOIN users o ON o.id=p.owner JOIN users u ON u.id=x.uid AND u.org_id=o.org_id
 WHERE u.id<>?1 AND u.status IN ('active','` + UserPaused + `') AND NOT ` + unread("u.id") + `)`

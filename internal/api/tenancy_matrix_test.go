@@ -30,6 +30,10 @@ const testStaffOrg = "5ea1f000-0000-4000-8000-000000000001"
 
 var multiTestDB = migrated.New(drive.Tenancy{Mode: drive.TenancyMulti, StaffOrg: testStaffOrg})
 
+// testGroups lets a fixture's people reach shared workspaces through groups, which grant nothing on a
+// hosted server.
+const testGroups = `INSERT INTO server_settings(key,value,updated_at) VALUES('test_groups','on',CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING`
+
 // recordOrgs records active orgs as the poll does (with their data keys), granted as an
 // answered report leaves them.
 func recordOrgs(t *testing.T, d *drive.Store, db *sql.DB, ids ...string) {
@@ -45,6 +49,9 @@ func recordOrgs(t *testing.T, d *drive.Store, db *sql.DB, ids ...string) {
 		if _, err := db.Exec(`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=unixepoch()+900 WHERE id=?`, id); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec(testGroups); err != nil {
+		t.Fatal(err)
 	}
 }
 
