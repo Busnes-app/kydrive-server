@@ -131,15 +131,20 @@ func OldAnswer(cp vault.Checkpoint, newest int64) bool {
 	return cp.IssuedMS < newest-time.Minute.Milliseconds()
 }
 
-// Witnessed is the newest checkpoint date this Session accepted, 0 for none.
+// Witnessed is the newest checkpoint date this Session accepted or was told of, 0 for none.
 func (b *Session) Witnessed() int64 { return b.witnessed }
 
+// RaiseWitnessed tells the Session of a date the device accepted elsewhere since it started: in an
+// earlier Session, or from the seen-heads witness. Witnessed never goes down.
+func (b *Session) RaiseWitnessed(issuedMS int64) { b.witnessed = max(b.witnessed, issuedMS) }
+
 // verifyCheckpoint is vault.VerifyCheckpoint now, with ErrClock only where the clock can be the
-// reason (OldAnswer).
+// reason (OldAnswer). A caller with refusals of its own to make returns ErrClock after them, so
+// that it means that nothing but the date is wrong.
 func (b *Session) verifyCheckpoint(witness *hybridsig.PublicKey, cp vault.Checkpoint, want vault.Head) error {
 	err := vault.VerifyCheckpoint(witness, cp, want, time.Now())
 	if err == nil {
-		b.witnessed = max(b.witnessed, cp.IssuedMS)
+		b.RaiseWitnessed(cp.IssuedMS)
 		return nil
 	}
 	if errors.Is(err, ErrClock) && !OldAnswer(cp, b.witnessed) {

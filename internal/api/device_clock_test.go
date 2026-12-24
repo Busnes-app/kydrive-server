@@ -96,8 +96,11 @@ func TestDeviceClock(t *testing.T) {
 	expect("no key", r, 401, `{"error":"device_revoked","wipe":true}`)
 }
 
-// Every place the server checks a witness's date takes a server clock up to 2 minutes slow or just
-// under 5 fast, and refuses past that as before (spec 2026-12-11 §4.3).
+// With a server clock up to 2 minutes slow or just under 5 fast, the server takes a folder's
+// statement, the start of an upload and its completion, and past that it refuses the first two as
+// before (spec 2026-12-11 §4.3). Not covered here: a replay, a restart, its confirmation and notice, a
+// new vault's records, the self-check and the restore fence, which ask the same rule
+// (vault.Checkpoint.CheckAge).
 func TestServerClockAgainstTheWitness(t *testing.T) {
 	t.Parallel()
 	v := newUploadVault(t)

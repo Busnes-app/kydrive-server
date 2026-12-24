@@ -229,6 +229,13 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	if err != nil {
 		return nil, err
 	}
+	// Whatever the outcome, and also in the Session an open puts in b.vault, the newest date
+	// accepted never goes down.
+	defer func() {
+		if b.generation == generation && b.vault != nil {
+			b.vault.RaiseWitnessed(d.Witnessed)
+		}
+	}()
 	switch action {
 	case "rollbackOpen":
 		if d.Kept, b.kept = b.kept, nil; in.Whole {

@@ -308,6 +308,12 @@ export class DeviceWiped extends Error { constructor() { super('This browser was
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
 
+// refuses is an answer of the device that names something wrong other than this device's clock, and
+// refusal the same of an error that ended its run. ended: the record asked to sign in again.
+const refuses = (r: { code: string; shown?: Head }, ended = false) =>
+  !(SHOWN.has(r.code) && r.shown || ['ok', 'clock'].includes(r.code) || r.code === 'unrecorded' && !ended);
+const refusal = (e: unknown) => e instanceof PinChanged || e instanceof SignInAgain || e instanceof VaultRefused && !(e instanceof NotRecorded);
+
 // fingerprint is the server's and the vault log's: hex SHA-256 of the key's JSON.
 export async function fingerprint(k: Key): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({ recipient: k.recipient, signing: k.signing })));
@@ -475,8 +481,7 @@ export class VaultSession {
     localStorage.setItem(pendingName(this.user), '1'); // first: a key without it would never get a recovery key
     localStorage.setItem(keyName(this.user), sealed);
     this.enter();
-    await this.enroll();
-    return this.registerRecovery();
+    return this.finish();
   }
 
   // enroll publishes the key's public half unless the server already holds it, so an
@@ -530,15 +535,24 @@ export class VaultSession {
   // unlock opens the sealed key for this page; it returns a recovery key to show when registering one
   // failed earlier or the person has not confirmed it.
   async unlock(passphrase: string): Promise<string | null> {
+    this.openKey(passphrase);
+    return this.isUnfinished() ? this.finish() : null;
+  }
+  private openKey(passphrase: string) {
     const sealed = localStorage.getItem(keyName(this.user));
     if (!sealed) throw new Error('This browser has no encryption key.');
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser key belongs to another account.');
     this.enter();
-    if (!localStorage.getItem(pendingName(this.user))) return null;
-    return this.register();
   }
-  // register enrols this browser's key, unless the server has it, and its recovery key.
-  private async register(): Promise<string | null> { await this.enroll(); return this.registerRecovery(); }
+  // isUnfinished: the key is open here, but its setup was cut short, or the person has not confirmed
+  // the recovery key yet.
+  isUnfinished(): boolean { return this.unlocked && localStorage.getItem(pendingName(this.user)) !== null; }
+  // finish enrols this browser's key, unless the server has it, and its recovery key, which it returns
+  // to show without a keyring (registerRecovery). Asked twice at once, it runs once.
+  private finishing?: Promise<string | null>;
+  finish(): Promise<string | null> {
+    return this.finishing ??= this.enroll().then(() => this.registerRecovery()).finally(() => { this.finishing = undefined; });
+  }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
   async restore(recovery: string, passphrase: string): Promise<void> {
@@ -576,9 +590,9 @@ export class VaultSession {
   // with that passphrase, which the keyring then keeps (adoptPassphrase) so it is asked for no more.
   needsPassphrase(): boolean { return this.hasKey() && localStorage.getItem(localName(this.user)) === null; }
   async adoptPassphrase(passphrase: string): Promise<string | null> {
-    const recovery = await this.unlock(passphrase);
+    this.openKey(passphrase);
     localStorage.setItem(localName(this.user), toBase64(await this.wrap().seal('local', new TextEncoder().encode(passphrase))));
-    return recovery;
+    return this.isUnfinished() ? this.finish() : null;
   }
 
   // unlockHosted opens this browser's sealed key with the secret its keyring envelope holds.
@@ -642,7 +656,7 @@ export class VaultSession {
     if (enrolled === 'new' && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
     localStorage.setItem(keyName(this.user), kept);
     this.enter();
-    return localStorage.getItem(pendingName(this.user)) ? this.register() : null;
+    return this.isUnfinished() ? this.finish() : null;
   }
 
   // relinkOnce allows one relinkHosted per page, so a server that keeps refusing shows its error.
@@ -660,7 +674,9 @@ export class VaultSession {
   async relinkHosted(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     this.wrap();
     this.lock();
-    if (await this.link(approve) === 'new') {
+    // Refused for the clock it linked nothing, so it is allowed once more (relinkOnce).
+    const linked = await this.link(approve).catch(e => { if (e instanceof ClockWrong) this.relinked = false; throw e; });
+    if (linked === 'new') {
       const kept = await this.keptHosted();
       if (kept) { await this.keep('new', kept); return; }
       this.archiveDevice();
@@ -809,10 +825,10 @@ export class VaultSession {
     try {
       u = await this.recordLocked(() => this.b.wait('rollbackUsage', { Config: config, Acknowledge: [] }, this.transport(vault, seen)));
     } catch (e) {
-      this.stopped();
+      this.stopped(refusal(this.failure));
       throw this.failure ?? e;
     }
-    this.stopped();
+    this.stopped(refuses(u));
     if (u.code === 'clock') throw clockError(new VaultRefused(REFUSED));
     if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
     if (u.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
@@ -890,7 +906,8 @@ export class VaultSession {
     if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
     this.active = { vault, checkpoint, state, records, keys, recovery, owner };
     if (lost) {
-      if (await this.giveBack(vault, head)) { this.pending.membership = false; return state; }
+      // A vault whose replay failed is not left open.
+      if (await this.giveBack(vault, head).catch(e => { this.close(); throw e; })) { this.pending.membership = false; return state; }
       if (!retried) return this.openHistory(vault, true);
       this.close();
       throw new VaultRefused(MEMBERS_OLDER);
@@ -904,7 +921,7 @@ export class VaultSession {
   // server that was not restored does. The server takes them only up to the witness's head.
   private async giveBack(vault: string, server: Head): Promise<boolean> {
     let batches: unknown[], restored = true;
-    try { batches = this.b.call<unknown[]>('replay', server); } catch (e) { if (e instanceof ClockWrong) throw e; return false; }
+    try { batches = this.b.call<unknown[]>('replay', server); } catch { return false; }
     for (const batch of batches) {
       const v = await this.api('POST', `/api/vaults/${vault}/replay`, batch).catch(e => { if (e instanceof HttpError && e.status < 500) return null; throw e; });
       if (!record(v)) return false;
@@ -1017,6 +1034,9 @@ export class VaultSession {
 
   // refresh picks up membership and tree changes made elsewhere.
   async refresh() { await this.fresh(); await this.sync(); }
+
+  // renew does the same after a check that did not pass, also one that left no vault open.
+  async renew(vault: string) { if (!this.active) return this.reopen(vault); this.need(vault); return this.refresh(); }
 
   // reconcile, run by a manager, makes the vault's members match the workspace's: it adds
   // entitled people with enrolled keys, changes roles and removes (rotating the key) the rest.
@@ -1324,16 +1344,15 @@ export class VaultSession {
     const mark = reducedName(this.user, vault), first = localStorage.getItem(feedName(this.user, vault)) === null;
     if (first && localStorage.getItem(mark) === null) localStorage.setItem(mark, 'first');
     let ordered = false, moved = 0;
-    this.clock = null;
     if (this.b.call('treeKept') === null) await this.recall(vault);
     for (let attempt = 0; ; attempt++) {
       this.uncheck(vault);
       this.checkpoints.clear();
-      this.failure = null;
+      this.failure = this.clock = null;
       const seen = this.seenRecord(), asked: Promise<unknown>[] = [], unused = new AbortController();
       // The device has its answer: what it did not use is stopped, however long it would take. A
       // wipe one of those requests was answered with counts like any other.
-      const settled = async () => { unused.abort(); await Promise.allSettled(asked); this.stopped(); };
+      const settled = async () => { unused.abort(); await Promise.allSettled(asked); if (this.isWiped()) throw new DeviceWiped(); };
       let r: Outcome;
       try {
         r = await this.recordLocked(async () => {
@@ -1343,6 +1362,7 @@ export class VaultSession {
         });
       } catch (e) {
         await settled();
+        this.stopped(refusal(this.failure));
         if (this.failure instanceof Error && this.failure.message === MEMBERS_MOVED && attempt < 2) { await this.open(vault); continue; }
         if (this.failure instanceof Error && this.failure.message === RESTORE_MOVED && ++moved <= 4) { attempt--; continue; }
         throw this.failure ?? e;
@@ -1355,6 +1375,7 @@ export class VaultSession {
       const refused = r.code === 'behind' ? attempt > 0 : r.code !== 'unrecorded' && !(SHOWN.has(r.code) && r.shown);
       if (refused && !ordered && asked.length) { ordered = true; attempt--; continue; }
       if (r.code === 'behind' && attempt < 2) continue;
+      this.stopped(refuses(r, seen.signInAgain));
       if (SHOWN.has(r.code) && r.shown) {
         if (!await this.unmoved(vault, seen, r.shown)) {
           // This run saved its floors, so the next one no longer sees that it opened with none.
@@ -1378,10 +1399,11 @@ export class VaultSession {
     }
   }
 
-  // stopped ends a run of the device that a wipe or this device's clock cut short, whatever it answered.
-  private stopped() {
+  // stopped ends a run of the device that a wipe cut short, whatever it answered, or this device's
+  // clock, unless the run found something else wrong (refused): the clock never hides that.
+  private stopped(refused = false) {
     if (this.isWiped()) throw new DeviceWiped();
-    if (this.clock) throw this.clock;
+    if (this.clock && !refused) throw this.clock;
   }
 
   // settle shows what the device answered: files only when it showed a head. A held vault (a
@@ -1554,9 +1576,9 @@ export class VaultSession {
     this.offered = notice;
     let r: Outcome;
     try { r = await this.recordLocked(() => this.b.wait<Outcome>('rollbackRestore', { Config: this.deviceConfig(vault) }, this.transport(vault, this.seenRecord()))); }
-    catch (e) { this.stopped(); throw this.failure ?? e; }
+    catch (e) { this.stopped(refusal(this.failure)); throw this.failure ?? e; }
     finally { this.offered = null; }
-    this.stopped();
+    this.stopped(refuses(r));
     if (r.code === 'clock') throw clockError(new VaultRefused(REFUSED));
     const restart = r.restart as Restart | undefined;
     const checkpoint = restart && this.checkpoints.get(restart.from.log);
@@ -1599,6 +1621,8 @@ export class VaultSession {
     await this.sync();
   }
 
+  // isChecked: vault, or the open one, has a verified tree to list.
+  isChecked(vault: string | null | undefined = this.active?.vault): boolean { return this.checked !== '' && this.checked === vault && this.active?.vault === vault; }
   list(parent: string): Item[] {
     if (!this.checked) throw new Error(UNCHECKED);
     const items = this.b.call<unknown[]>('treeList', { Parent: parent });
@@ -1652,7 +1676,7 @@ export class VaultSession {
   // until a check tells: a few times by itself (paused hears why), then in the next call with the
   // same kept. A refusal before that point starts over.
   async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean, why?: string) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work(), kept: Kept = {}): Promise<void> {
-    let resealed = false, reopen = false, waited = false, waiting = false, checks = 0;
+    let resealed = false, reopen = false, waiting = false, checks = 0;
     const went = () => { if (waiting) { waiting = false; paused(false); } };
     return this.saved(async () => {
       for (;;) {
@@ -1660,8 +1684,8 @@ export class VaultSession {
         try {
           return await turn(async () => {
             if (this.active) this.need(target);
-            // An open the stop cut short, here or by the user, leaves no vault open.
-            if (reopen || waited && !this.active) { await this.reopen(target); reopen = false; }
+            // An open that was cut short, by a stop, the clock or a lost connection, leaves no vault open.
+            if (reopen || !this.active) { await this.reopen(target); reopen = false; }
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
             await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name });
             kept.sending = undefined;
@@ -1674,13 +1698,13 @@ export class VaultSession {
             if (!maybe) kept.sending = undefined;
             if (!maybe || !unanswered(e)) throw e;
             if (checks === CHECK_AGAIN.length) throw new Error(MAYBE_SAVED);
-            waited = waiting = true;
+            waiting = true;
             paused(true, CHECKING);
             await pause(CHECK_AGAIN[checks++]);
             continue;
           }
         }
-        waited = waiting = true;
+        waiting = true;
         paused(true);
         await pause(ORG_PAUSE);
       }

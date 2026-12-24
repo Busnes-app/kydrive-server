@@ -50,16 +50,36 @@ type SealedRevision struct {
 }
 
 func (b *Session) currentDocument(file string, edit bool) (vault.Document, error) {
+	doc, err := b.undatedDocument(file, edit)
+	if err == nil {
+		err = b.checkpointAge()
+	}
+	if err != nil {
+		return vault.Document{}, err
+	}
+	return doc, nil
+}
+
+// checkpointAge is ErrClock when the clock was set back since the open vault's checkpoint was
+// accepted, and asks for a newer one when it is too old.
+func (b *Session) checkpointAge() error {
+	now, cp := time.Now(), b.active.checkpoint
+	switch {
+	case cp.CheckAge(now) == nil:
+		return nil
+	case now.UnixMilli() < cp.IssuedMS:
+		return ErrClock
+	}
+	return errors.New("Refresh the vault checkpoint")
+}
+
+// undatedDocument is currentDocument for a caller that calls checkpointAge itself, after its own
+// refusals.
+func (b *Session) undatedDocument(file string, edit bool) (vault.Document, error) {
 	if b.active == nil || !vault.ID(file) {
 		return vault.Document{}, errors.New("Open a verified vault and choose a file")
 	}
 	active := b.active
-	if now := time.Now(); active.checkpoint.CheckAge(now) != nil {
-		if now.UnixMilli() < active.checkpoint.IssuedMS {
-			return vault.Document{}, ErrClock // the clock was set back since it was accepted
-		}
-		return vault.Document{}, errors.New("Refresh the vault checkpoint")
-	}
 	last := active.records[len(active.records)-1]
 	member, ok := last.State.Member(b.user)
 	if !ok || edit && member.Role == vault.Reader {

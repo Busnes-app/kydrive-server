@@ -1097,6 +1097,51 @@ func TestSeenWitnessDates(t *testing.T) {
 	}
 }
 
+// The newest date a device accepted counts from every witness, never goes down, is known to the
+// session of the next open, and is kept when the open is refused.
+func TestWitnessedAcrossOpens(t *testing.T) {
+	t.Parallel()
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	log0 := vaultclient.SeenLog(g.org, editorUser, g.edID.PublicKey().Fingerprint(), 0)
+	anchor := g.noRecord()
+	anchor.Witness = []vault.Head{{Log: log0, Sequence: 1, Hash: log0}}
+	tr, err := NewServedTransport(withSeen(g.honest(g.full), anchor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := NewReference(g.config(editorUser), NewMemoryStorage())
+	// The seen-heads witness is a minute and a half ahead of the vault's, first with the anchor
+	// alone, then with the record.
+	for _, step := range []string{"anchor", "record"} {
+		dev.Witnessed = 0
+		start := time.Now()
+		res, err := dev.Open(datedSeen{tr, g.seen, 90 * time.Second}, false)
+		if err != nil || res.Code != OK {
+			t.Fatalf("%s: %+v %v", step, res, err)
+		}
+		if dev.Witnessed < start.Add(90*time.Second).UnixMilli() {
+			t.Errorf("%s: the seen-heads witness's date is not counted: %d", step, dev.Witnessed)
+		}
+	}
+	newest := dev.Witnessed
+	res, err := dev.Open(tr, false)
+	if err != nil || res.Code != OK || dev.Witnessed < newest || res.Session.Witnessed() < newest {
+		t.Errorf("a later open: %+v, %v, %d, want at least %d", res, err, dev.Witnessed, newest)
+	}
+	// A refused open: the membership checkpoint was accepted, the feed is another device's future.
+	older, err := NewServedTransport(withSeen(g.served(g.short, g.witnessed(g.full, nil)), g.noRecord()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := NewReference(g.config(editorUser), NewMemoryStorage())
+	if res, err := fresh.Open(older, false); err != nil || res.Shown != nil || fresh.Witnessed == 0 {
+		t.Errorf("refused open: %+v, %v, %d", res, err, fresh.Witnessed)
+	}
+}
+
 // keptAt is a device that read entries whole and keeps them, and the transport it read them from.
 func keptAt(t *testing.T, w *world, entries []vault.FeedEntry) (*Reference, *ServedTransport) {
 	t.Helper()

@@ -293,15 +293,20 @@ type RestartInput struct {
 // Every floor must be covered: a floor of the current epoch past Lost, or of a closed epoch the
 // feed does not hold, is refused. With a notice, the restart is exactly the notice's (vault,
 // From, Lost, Epoch) and the notice must verify (vault.VerifyRestoreNotice); otherwise it is
-// refused. Post it with the membership checkpoint and this feed checkpoint.
+// refused. ErrClock is told only when nothing else is wrong. Post it with the membership checkpoint
+// and this feed checkpoint.
 func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, error) {
 	head, err := b.FeedHead(t)
 	if err != nil {
 		return vault.FeedRestart{}, err
 	}
-	doc, err := b.currentDocument(t.vault, true)
+	doc, err := b.undatedDocument(t.vault, true)
 	if err != nil {
 		return vault.FeedRestart{}, err
+	}
+	age := b.checkpointAge()
+	if age != nil && !errors.Is(age, ErrClock) {
+		return vault.FeedRestart{}, age
 	}
 	if member, _ := b.active.records[len(b.active.records)-1].State.Member(b.user); member.Role != vault.Manager {
 		return vault.FeedRestart{}, errors.New("Only a vault manager can accept a restored copy")
@@ -310,7 +315,11 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 	if checkpoint.Head.Log != head.Log {
 		return vault.FeedRestart{}, errCheckpoint
 	}
-	if err := b.verifyCheckpoint(b.active.witness, checkpoint, checkpoint.Head); err != nil {
+	now := time.Now()
+	if err := b.verifyCheckpoint(b.active.witness, checkpoint, checkpoint.Head); errors.Is(err, ErrClock) {
+		// Told last. Until then the notice is held against the witness's own date.
+		age, now = err, time.UnixMilli(checkpoint.IssuedMS)
+	} else if err != nil {
 		return vault.FeedRestart{}, err
 	}
 	if floorsDisagree(in.Floors) {
@@ -348,8 +357,11 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 	if !r.WithinCaps(t.epoch) {
 		return vault.FeedRestart{}, ErrRestoreEpochCap
 	}
-	if in.Notice != nil && vault.VerifyRestoreNotice(*in.Notice, r, in.Trust, b.active.witness, checkpoint, time.Now()) != nil {
+	if in.Notice != nil && vault.VerifyRestoreNotice(*in.Notice, r, in.Trust, b.active.witness, checkpoint, now) != nil {
 		return vault.FeedRestart{}, ErrRestoreNotice
+	}
+	if age != nil {
+		return vault.FeedRestart{}, age
 	}
 	return r.Sign(b.signing)
 }

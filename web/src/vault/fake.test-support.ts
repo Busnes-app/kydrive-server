@@ -217,7 +217,7 @@ export class FakeVault {
     // covers): only the record pin goes.
     if (action === 'rollbackRecheck') { localStorage.removeItem(`kydrive-vault-seen:${this.user}`); return {}; }
     if (action === 'rollbackUsage') {
-      void t;
+      if (this.record) await t.seenHeads('{"pin":null,"floor":0}');
       const code = this.usageCode ?? (this.recordedVaults >= LIMITS.max_vaults ? 'too_many_vaults' : 'ok');
       return { code, vaults: this.recordedVaults, evidence: 0, limits: LIMITS };
     }

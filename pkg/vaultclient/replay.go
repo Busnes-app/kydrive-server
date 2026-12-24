@@ -46,8 +46,9 @@ func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, e
 	if err != nil || cp.RestoredMS == 0 || !verified.holds(cp.Head) {
 		return nil, errCheckpoint
 	}
-	if err := b.verifyCheckpoint(witness, cp, cp.Head); err != nil {
-		return nil, err
+	dated := b.verifyCheckpoint(witness, cp, cp.Head)
+	if dated != nil && !errors.Is(dated, ErrClock) {
+		return nil, dated
 	}
 	if m, ok := verified.records[len(verified.records)-1].State.Member(b.user); !ok || m.Role != vault.Manager {
 		return nil, errors.New("Only a vault manager can confirm a restored head")
@@ -80,6 +81,9 @@ func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, e
 				}
 			}
 		}
+	}
+	if dated != nil {
+		return nil, dated
 	}
 	return out, nil
 }

@@ -41,8 +41,10 @@ export function heardDate(date: string | null) {
   off = Number.isNaN(at) ? 0 : Date.now() - at;
 }
 // clockError is what a checkpoint whose date alone does not fit this clock means: the clock is wrong
-// if the server's Date header is over a minute from it too, else it stays refused. The header chooses
-// the words and opens nothing.
+// if the server's Date header is over a minute from it too, else it stays refused. The header opens
+// nothing. It chooses the words and, as they do, whether an open workspace keeps the list its last
+// passed check verified on the screen: a refusal takes it off, a wrong clock leaves it, as an answer
+// that did not come (5xx) does (EncryptedDrive fail).
 export const clockError = (refused: Error): Error => Math.abs(off) > 60_000 ? new ClockWrong() : refused;
 
 const unwrap = (raw: string): unknown => {

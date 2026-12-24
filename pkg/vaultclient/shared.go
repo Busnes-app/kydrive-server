@@ -191,8 +191,9 @@ func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
 	if err != nil {
 		return vault.State{}, errCheckpoint
 	}
-	if err := b.verifyCheckpoint(witness, in.Checkpoint, verified.head); err != nil {
-		return vault.State{}, err
+	dated := b.verifyCheckpoint(witness, in.Checkpoint, verified.head)
+	if dated != nil && !errors.Is(dated, ErrClock) {
+		return vault.State{}, dated
 	}
 	state := verified.records[len(verified.records)-1].State
 	member, ok := state.Member(b.user)
@@ -209,6 +210,9 @@ func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
 	index, err := decrypt(state.NameIndex, key, 32)
 	if err != nil || len(index) != 32 {
 		return vault.State{}, errors.New("The vault name-index key did not verify")
+	}
+	if dated != nil {
+		return vault.State{}, dated
 	}
 	b.active = &openVault{verified, key, index, in.Checkpoint, witness}
 	if b.floor == nil {

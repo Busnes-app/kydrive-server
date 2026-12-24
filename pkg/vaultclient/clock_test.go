@@ -185,3 +185,170 @@ func TestAnOldAnswerIsNotTheClock(t *testing.T) {
 		t.Errorf("a clock a little further off: %v", err)
 	}
 }
+
+// clocks are dates that this clock cannot take, one on each side.
+var clocks = []time.Duration{3 * time.Minute, -6 * time.Minute}
+
+// A restart that would be refused with a right clock is refused the same way with a wrong one, and
+// says that it is the clock only when nothing else is wrong. Nothing is signed either way.
+func TestARestartNamesTheClockLast(t *testing.T) {
+	t.Parallel()
+	s := newRestoreScene(t)
+	key := must(hybridsig.Generate())
+	for _, b := range []*Session{s.v.mgr, s.v.ed} {
+		b.active.witness = key.Public()
+	}
+	lost, now := s.current(t).Head, time.Now()
+	notice := func(ahead time.Duration, change func(*vault.RestoreNotice)) *vault.RestoreNotice {
+		n := s.notice(t, func(n *vault.RestoreNotice) {
+			n.Checkpoint = must(vault.SignCheckpoint(key, lost, now.Add(ahead-time.Minute), 0))
+			n.ExpiresMS = n.Checkpoint.IssuedMS + time.Hour.Milliseconds()
+			if change != nil {
+				change(n)
+			}
+		})
+		return &n
+	}
+	before, forked, beyond := s.pin, s.pin, s.pin
+	before.Sequence--
+	forked.Sequence--
+	forked.Hash = vault.Digest([]byte("cross-device"))
+	beyond.Sequence++
+	for _, ahead := range append([]time.Duration{0}, clocks...) {
+		for name, c := range map[string]struct {
+			in     RestartInput
+			member bool
+			want   error // nil: some refusal that is not the clock
+		}{
+			"nothing else":        {in: RestartInput{FirstUnknown: 1}, want: ErrClock},
+			"a good notice":       {in: RestartInput{FirstUnknown: 1, Notice: notice(ahead, nil)}, want: ErrClock},
+			"a fork":              {in: RestartInput{FirstUnknown: 1, Floors: []vault.Head{before, forked}}, want: ErrFeedForked},
+			"an uncovered floor":  {in: RestartInput{FirstUnknown: 1, Floors: []vault.Head{beyond}}, want: ErrRestoreNotCovered},
+			"a floor of no epoch": {in: RestartInput{FirstUnknown: 1, Floors: []vault.Head{{Log: vault.Digest([]byte("x")), Sequence: 2, Hash: before.Hash}}}, want: ErrRestoreNotCovered},
+			"too many epochs":     {in: RestartInput{FirstUnknown: 65}, want: ErrRestoreEpochCap},
+			"another epoch":       {in: RestartInput{FirstUnknown: 2, Notice: notice(ahead, nil)}, want: ErrRestoreNotice},
+			"an ended notice": {in: RestartInput{FirstUnknown: 1, Notice: notice(ahead, func(n *vault.RestoreNotice) {
+				n.ExpiresMS = n.Checkpoint.IssuedMS + 1
+			})}, want: ErrRestoreNotice},
+			"not a manager": {in: RestartInput{FirstUnknown: 1}, member: true},
+		} {
+			by := s.v.mgr
+			if c.member {
+				by = s.v.ed
+			}
+			c.in.Checkpoint, c.in.Trust = must(vault.SignCheckpoint(key, lost, now.Add(ahead), 0)), s.trust
+			for _, setBack := range []bool{false, true} {
+				// setBack: the membership checkpoint is from before the clock was set back.
+				right := by.active.checkpoint
+				if setBack {
+					by.active.checkpoint.IssuedMS = time.Now().Add(3 * time.Minute).UnixMilli()
+				}
+				by.witnessed = 0
+				r, err := by.SignFeedRestart(s.mgrTree, c.in)
+				by.active.checkpoint = right
+				want := c.want
+				if want == ErrClock && ahead == 0 && !setBack {
+					if err != nil {
+						t.Errorf("control, %s: %v", name, err)
+					}
+					continue
+				}
+				if err == nil || len(r.Signature) != 0 || want != nil && !errors.Is(err, want) || want == nil && errors.Is(err, ErrClock) {
+					t.Errorf("%s, dated %s, set back %v: %v, want %v", name, ahead, setBack, err, want)
+				}
+			}
+		}
+	}
+}
+
+// The same for opening a workspace and for confirming one after a restore of the witness.
+func TestOpenAndReplayNameTheClockLast(t *testing.T) {
+	t.Parallel()
+	s := newClockScene(t)
+	s.restored = time.Now().UnixMilli()
+	genesis := s.records[0].Link().Hash()
+	server := vault.Head{Log: genesis, Sequence: 1, Hash: genesis}
+	other := server
+	other.Hash = vault.Digest([]byte("other"))
+	stranger := must(NewSession("usr_mgr", s.org, mustIdentity(t)))
+	outsider := must(NewSession("usr_other", s.org, mustIdentity(t)))
+	for _, ahead := range append([]time.Duration{0}, clocks...) {
+		in := s.in
+		in.Checkpoint = s.dated(s.members, ahead)
+		for name, c := range map[string]struct {
+			by     *Session
+			server vault.Head
+			ok     bool
+		}{"nothing else": {s.mgr, server, true}, "not a prefix": {s.mgr, other, false}, "not a manager": {s.ed, server, false}} {
+			c.by.witnessed = 0
+			out, err := c.by.ConfirmReplay(in, c.server)
+			switch {
+			case c.ok && ahead == 0:
+				if err != nil || len(out) == 0 {
+					t.Errorf("control: %v", err)
+				}
+			case err == nil || out != nil || errors.Is(err, ErrClock) != c.ok:
+				t.Errorf("replay, %s, dated %s: %v", name, ahead, err)
+			}
+		}
+		for name, b := range map[string]*Session{"another key": stranger, "no member": outsider} {
+			if _, err := b.OpenHistory(in); err == nil || errors.Is(err, ErrClock) || b.active != nil {
+				t.Errorf("open, %s, dated %s: %v", name, ahead, err)
+			}
+		}
+	}
+}
+
+// A feed with a restart has a checkpoint for each epoch. A date that does not fit on either is the
+// clock only when both heads are right.
+func TestTheClockOverTwoEpochs(t *testing.T) {
+	t.Parallel()
+	s := newRestoreScene(t)
+	restart := must(s.sign(t, nil, 1))
+	entries := withEntry(s.restored, vault.FeedEntry{Restart: &restart})
+	key := must(hybridsig.Generate())
+	s.v.mgr.active.witness = key.Public()
+	tree := NewTree(s.v.records[0].Vault)
+	if err := s.v.mgr.VerifyFeed(tree, entries); err != nil {
+		t.Fatal(err)
+	}
+	last := must(s.v.mgr.FeedHead(tree))
+	wrong := func(h vault.Head) vault.Head { h.Hash = vault.Digest([]byte("other")); return h }
+	check := func(first, second vault.Head, a, b time.Duration) error {
+		s.v.mgr.witnessed, tree.confirmed = 0, false
+		_, err := s.v.mgr.CheckFeed(tree, FeedCheck{FirstOpen: true, NextUnknown: true, Checkpoints: []vault.Checkpoint{
+			must(vault.SignCheckpoint(key, first, time.Now().Add(a), 0)), must(vault.SignCheckpoint(key, second, time.Now().Add(b), 0))}})
+		if tree.Confirmed() != (err == nil) {
+			t.Errorf("confirmed %v with %v", tree.Confirmed(), err)
+		}
+		return err
+	}
+	if err := check(restart.Lost, last, 0, 0); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	for _, off := range clocks {
+		for _, d := range [][2]time.Duration{{off, 0}, {0, off}, {off, off}} {
+			// Too old after one that was accepted is an old answer, not the clock.
+			old := d[0] == 0 && d[1] < 0
+			if err := check(restart.Lost, last, d[0], d[1]); err == nil || errors.Is(err, ErrClock) == old {
+				t.Errorf("%v: %v", d, err)
+			}
+			if err := check(restart.Lost, wrong(last), d[0], d[1]); err == nil || errors.Is(err, ErrClock) {
+				t.Errorf("another last head, %v: %v", d, err)
+			}
+		}
+	}
+}
+
+// Witnessed keeps the newest date, whoever tells it.
+func TestWitnessedNeverGoesDown(t *testing.T) {
+	t.Parallel()
+	s := newClockScene(t)
+	later := time.Now().Add(time.Minute).UnixMilli()
+	for _, ms := range []int64{later, later - 1, 0} {
+		s.mgr.RaiseWitnessed(ms)
+	}
+	if err := s.mgr.RefreshCheckpoint(s.dated(s.members, 0)); err != nil || s.mgr.Witnessed() != later {
+		t.Errorf("%v, %d, want %d", err, s.mgr.Witnessed(), later)
+	}
+}

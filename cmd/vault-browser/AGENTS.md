@@ -46,7 +46,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `treeReset` with `Whole` drops `browser.kept` too, so the next check reads the whole feed. `TestWebConformance` reloads the page between all steps this way.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
   json, transport)` returns a promise of the usual envelope (`clock` in any envelope: the error is
-  `vaultclient.ErrClock`, a clock and nothing else). `rollbackOpen` and `rollbackRestore`
+  `vaultclient.ErrClock`, a clock and nothing else). Every action raises `b.vault`'s `Witnessed` to
+  the device's, whatever it answered. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every
   `Update` all or nothing, rolled back on a JavaScript exception, and saving every value before
   removing any key, so a page that dies midway keeps an intent and its cancellation both) and `jsTransport` (the page's

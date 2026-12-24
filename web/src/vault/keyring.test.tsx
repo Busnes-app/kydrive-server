@@ -282,6 +282,54 @@ describe('hosted EncryptedDrive', () => {
     expect(JSON.stringify({ ...localStorage })).not.toContain('the old passphrase');
   });
 
+  // Each render gets its own workspace: a vault is created for a workspace at most once per page.
+  const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
+  // clockWrongAt answers the requests that match as the server does while this computer's clock is off.
+  const clockWrongAt = (at: (url: string, method: string) => boolean) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+    at(String(input), init?.method ?? 'GET') ? Response.json({ error: 'device_clock' }, { status: 401 }) : fake.fetch(input, init));
+  const tryAgain = async () => fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+
+  it.each([
+    ['enrolling the key', (url: string, method: string) => method === 'PUT' && url === '/api/vault-keys'],
+    ['registering the recovery key', (url: string, method: string) => method === 'POST' && url === '/api/vault-recovery'],
+  ])('finishes a setup that the clock stopped at %s, with the same key and no prompt', async (_, at) => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const made = vi.spyOn(fake.bridge, 'call'), bound = vi.fn();
+    clockWrongAt(at);
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await tryAgain();
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    expect(bound).not.toHaveBeenCalled();
+    vi.stubGlobal('fetch', fake.fetch);
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    noPassphrase();
+    expect(made.mock.calls.filter(([action]) => action === 'createKey')).toHaveLength(1);
+    expect(fake.requests.filter(r => r.url === '/api/devices/approve')).toHaveLength(1);
+    expect(fake.keys.has('u1')).toBe(true);
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('keeps an old passphrase under the keyring key although the clock stopped the rest of its setup', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('the old passphrase')); localStorage.setItem('kydrive-vault-recovery-pending:u1', '1'); fake.locked = true;
+    const bound = vi.fn();
+    clockWrongAt(url => url.startsWith('/api/vault-keys'));
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'the old passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBeTruthy();
+    vi.stubGlobal('fetch', fake.fetch);
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    noPassphrase();
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+  });
+
   it('stays locked, writing nothing, without a key (continue without encryption key, failed or expired handoffs)', async () => {
     for (const error of ['continued_without_key', 'binding_expired', 'seed_missing', 'decrypt_failed', 'downgrade_refused', 'storage_unavailable'] as const) {
       cleanup(); resetVaultSession(); fake.requests.length = 0; mem.kek = undefined;
@@ -362,8 +410,6 @@ describe('hosted EncryptedDrive', () => {
     expect(starts).not.toHaveBeenCalled();
   });
 
-  // Each render gets its own workspace: a vault is created for a workspace at most once per page.
-  const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
   // A browser set up on this server, then reloaded after the server stopped knowing its device:
   // refuse answers signed vault requests (not the approval or token routes) until it returns null.
   async function staleBrowser(refuse: (url: string, relinked: number) => Response | null, setup: () => unknown = () => {}) {
@@ -425,6 +471,18 @@ describe('hosted EncryptedDrive', () => {
     expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
     expect(unlocked.map(u => u.Sealed)).toEqual([key]);
     expect(calls.approve).toBe(1);
+  });
+
+  it('still links again after the clock stopped the first try', async () => {
+    const { calls, bound } = await staleBrowser(untilRelinked(invalid), () => {
+      const server = globalThis.fetch;
+      let wrong = true;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => wrong && String(input) === '/api/vault-browser/token' ? (wrong = false, Response.json({ error: 'device_clock' }, { status: 401 })) : server(input, init));
+    });
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 2, restore: 1, create: 0, signIn: 0 });
+    noPassphrase();
   });
 
   it.each([['at unlock', seedPending], ['on open', () => {}]])('neither links again nor drops a key for a wrong clock, however often it tries (%s)', async (_, setup) => {
