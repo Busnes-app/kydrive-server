@@ -80,7 +80,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
-		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -281,12 +281,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, nil
 		}
 		return feedFrom{b.kept.Resume(), b.kept.Lengths()}, nil
-	case "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
+	case "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
 		}
 		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
-		if (action == "treeList" || action == "treeHolds" || action == "treeChange") && !b.tree.Confirmed() {
+		if (action == "treeList" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeChange") && !b.tree.Confirmed() {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
@@ -442,6 +442,12 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 		}
 		held, ok := b.tree.Version(in.File, in.Number)
 		return ok && bytes.Equal(held.Unsigned(), in.Unsigned()), nil
+	case "treeHoldsOp":
+		var in vault.Deletion
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.tree.HoldsOp(in), nil
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {

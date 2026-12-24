@@ -251,6 +251,12 @@ func orgsRead(within time.Duration) string {
 		int64((OrgsMaxAge-within)/time.Second)+1, int64((OrgsMaxAge+clockSlack)/time.Second))
 }
 
+// OrgsRead reports whether any replica's org poll succeeded within the last within.
+func (s *Store) OrgsRead(ctx context.Context, within time.Duration) (ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT `+orgsRead(within)).Scan(&ok)
+	return ok, err
+}
+
 // orgUnread is the prefix of the server_settings key that holds one org (HoldOrg); its value names
 // the hold.
 const orgUnread = "org_unread:"
@@ -646,18 +652,18 @@ func (s *Store) ReleaseOrgs(ctx context.Context, holds []string) error {
 // transaction. The cursor never moves backwards, including across replicas. An older revision
 // than the row's changes nothing. The seeded staff org is never
 // changed; staffNotActive reports that the directory listed it as anything but active.
-func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
-	return s.applyOrgs(ctx, orgs, next, true)
+func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, paid ...FirstPayments) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, true, paid)
 }
 
 // ApplyOrgPage is ApplyOrgs for a page a restore's replay has not yet caught up past: the
 // mirror is not made fresh, so no customer org is served on it until the replay reaches the
 // feed's head and calls ApplyOrgs, which also ends the replay (RestoreReplaySetting).
-func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64) (staffNotActive bool, err error) {
-	return s.applyOrgs(ctx, orgs, next, false)
+func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64, paid ...FirstPayments) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, false, paid)
 }
 
-func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool) (staffNotActive bool, err error) {
+func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool, paid []FirstPayments) (staffNotActive bool, err error) {
 	if !s.Multi() {
 		return false, ErrNotFound
 	}
@@ -696,13 +702,32 @@ func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, 
 				continue
 			}
 			// A deleted org stays deleted: no later answer brings it back.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region) VALUES(?,?,?,?,?,?)
+			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region) VALUES(?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1
-WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion); err != nil {
+WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion)
+			if err != nil {
 				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 && o.Status == suitedir.OrgDeleted {
+				if err := s.endGoneOrg(ctx, tx, o.ID); err != nil {
+					return err
+				}
 			}
 			if err := s.createOrgKey(ctx, tx, o.ID); err != nil {
 				return err
+			}
+			// In this transaction: once the cursor is past o, it may never be listed again. An answer
+			// without o's state, from an older KyIdentity, may hide a payment: all are read again.
+			for _, p := range paid {
+				if known, err := p.record(ctx, tx, o.ID); err != nil {
+					return err
+				} else if !known {
+					if _, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, firstPaymentsRead); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		now := time.Now().UTC()

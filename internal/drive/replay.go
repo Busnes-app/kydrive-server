@@ -21,6 +21,11 @@ const vaultRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN restored BIGINT
 // the capsule's value, so a witness restored since then shows as newer.
 const vaultWitnessRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN witness_restored BIGINT NOT NULL DEFAULT 0;`
 
+// vaultReplayedSchema is drive schema 60: 1 for a record that a restore lost and a device gave
+// back. A manager's browser compares the members with the workspace's permissions, which are still
+// those of the backup: it must not undo such a change by itself (VaultWorkspaceMembers).
+const vaultReplayedSchema = `ALTER TABLE drive_vault_records ADD COLUMN replayed BIGINT NOT NULL DEFAULT 0;`
+
 // vaultWritable refuses a write to a restored vault.
 func vaultWritable(ctx context.Context, q queryer, org, id string) error {
 	_, err := vaultRestored(ctx, q, org, id)
@@ -230,7 +235,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			if prev.State.Generation != record.State.Generation {
 				recipient = &record.State.Recipient
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient) VALUES(?,?,?,?,?)`, org, id, record.Sequence, string(data), recipient); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient,replayed) VALUES(?,?,?,?,?,1)`, org, id, record.Sequence, string(data), recipient); err != nil {
 				if uniqueViolation(err) {
 					return vault.ErrConflict
 				}

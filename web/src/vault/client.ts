@@ -29,6 +29,10 @@ export function vaultConfigFrom(v: unknown): VaultConfig | null {
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
 export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; size?: number; name: string; name_error?: boolean };
 export type Entitled = { user_id: string; name: string; role: string };
+// Undecided is somebody whom a restored workspace lists with a role that a later change took away;
+// now is their role in the vault, '' if they are not in it.
+export type Undecided = Entitled & { now: string };
+const RANK = ['', 'reader', 'editor', 'manager'];
 export type TreeChange = { Action: 'create' | 'move' | 'trash' | 'restore' | 'purge'; Kind: 'file' | 'folder'; Item: string; Parent?: string; Name?: string; Revision?: number };
 type Key = { recipient: string; signing: string };
 type Pin = { user: string; fingerprint: string };
@@ -158,7 +162,7 @@ export const FILE_CHANGED = 'The file on this computer was changed, moved or del
 export const CHECKING = 'This file may already be saved. Checking again…';
 export const MAYBE_SAVED = 'This file may already be saved, but the connection was lost before that could be checked. Retry checks first and never saves it twice.';
 // NOT_THERE: the answer said saved, and the checked history does not have it, as when a proxy answers by itself.
-const NOT_THERE = 'The server said this was saved, but it is not in the workspace. Try again.';
+const NOT_THERE = 'The server said this was saved, but the workspace does not have it. Try again.';
 const CHECK_AGAIN = [2_000, 5_000, 15_000];
 // unanswered tells a request or check that got no answer from one that was refused.
 const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRecorded || e instanceof Held || e instanceof HttpError && e.status >= 500;
@@ -464,7 +468,8 @@ export class VaultSession {
   // account's key, until the server acknowledges it: a reply lost after the commit resumes with
   // the same key on the next unlock (the server takes the same registration again). Without a keyring,
   // which holds it, it stays here until the person confirms that they saved it (recoverySaved), so a
-  // reload before that shows it again. null: another device has registered a newer one since.
+  // reload before that shows it again. null: another device has registered a newer one since,
+  // or the server can't take it now and may not have it any more, so there is nothing to confirm yet.
   private async registerRecovery(): Promise<string | null> {
     const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
     const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
@@ -474,7 +479,7 @@ export class VaultSession {
     const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
     try { await this.api('POST', '/api/vault-recovery', upload); } catch (e) {
       if (!sent || !(e instanceof HttpError)) throw e;
-      if (e.status === 429) return made.recovery; // too many reloads: the server has it already
+      if (e.status === 429) return await this.serverHasRecovery(made.upload) ? made.recovery : null; // too many reloads
       if (e.status !== 409) throw e;
       this.recoverySaved();
       return null;
@@ -482,6 +487,12 @@ export class VaultSession {
     if (this.keys) this.recoverySaved();
     else try { localStorage.setItem(pendingName(this.user), SENT + made.sealed); } catch { /* storage full: it stays as not sent */ }
     return made.recovery;
+  }
+  // serverHasRecovery is true only if the server holds exactly this registration: one that was
+  // restored from a backup may have lost it.
+  private async serverHasRecovery(upload: unknown): Promise<boolean> {
+    const has = await this.api('GET', '/api/vault-recovery').catch(() => null);
+    return record(has) && record(upload) && JSON.stringify([has.record, has.copy]) === JSON.stringify([upload.record, upload.copy]);
   }
   // recoverySaved forgets the recovery key here once the person has it.
   recoverySaved() { localStorage.removeItem(pendingName(this.user)); }
@@ -945,15 +956,29 @@ export class VaultSession {
   // whoever is not entitled, changes roles (both rotate the key) and adds entitled people with
   // enrolled keys. Erased accounts come out first, one record each: until then the server takes no
   // other new key, since it would be wrapped for them too.
-  // It returns the people still waiting to set up encryption.
-  async reconcile(): Promise<Entitled[]> {
+  // It returns the people still waiting to set up encryption. After a restore the workspace's list is
+  // that of the backup: it gives nobody back what a record that the restore lost (replayed) took away.
+  // Those are undecided until a manager confirms one (again), or the workspace's list no longer says so.
+  async reconcile(again?: Entitled): Promise<{ waiting: Entitled[]; undecided: Undecided[] }> {
     const { vault } = this.need();
-    if (this.role() !== 'manager') return [];
+    if (this.role() !== 'manager') return { waiting: [], undecided: [] };
     const v = await this.api('GET', `/api/vaults/${vault}/workspace-members`);
     if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && typeof m.user_id === 'string' && typeof m.role === 'string')) throw invalid();
     // A restored server takes no change of the members before it knows that it has the newest list.
     if (this.pending.membership) await this.replayUnchanged(await this.fresh());
-    const entitled = v.members as Entitled[], waiting: Entitled[] = [];
+    const entitled = v.members as Entitled[], waiting: Entitled[] = [], undecided: Undecided[] = [];
+    const replayed = new Set(Array.isArray(v.replayed) ? v.replayed : []);
+    const older = (m: Entitled, role: string) => {
+      if (!replayed.size || RANK.indexOf(m.role) <= RANK.indexOf(role) || again?.user_id === m.user_id && again.role === m.role) return false;
+      let was = '', changed = 0; // the last record that changed their role
+      for (const r of this.need().records) {
+        const now = r.state.members.find(x => x.user === m.user_id)?.role ?? '';
+        if (now !== was) { was = now; changed = r.sequence; }
+      }
+      if (!replayed.has(changed)) return false;
+      undecided.push({ ...m, now: role });
+      return true;
+    };
     const change = async (input: Record<string, unknown>) => { await this.commit(vault, this.b.call('changeMembership', input)); await this.open(vault); };
     const keep = new Set(entitled.map(m => m.user_id)), gone = new Set(Array.isArray(v.gone) ? v.gone : []);
     const out = this.need().state.members.filter(m => m.user !== this.user && !keep.has(m.user));
@@ -962,9 +987,10 @@ export class VaultSession {
       if (m.user_id === this.user) continue;
       const current = this.need().state.members.find(x => x.user === m.user_id);
       if (current) {
-        if (current.role !== m.role) await change({ Action: 'role', Target: { user: current.user, fingerprint: current.fingerprint }, Role: m.role });
+        if (current.role !== m.role && !older(m, current.role)) await change({ Action: 'role', Target: { user: current.user, fingerprint: current.fingerprint }, Role: m.role });
         continue;
       }
+      if (older(m, '')) continue;
       const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(m.user_id)}`);
       if (r.status === 404) { waiting.push(m); continue; }
       const key = await response(r);
@@ -973,7 +999,7 @@ export class VaultSession {
       this.pinKey(m.user_id, fp);
       await change({ Action: 'add', Target: { user: m.user_id, fingerprint: fp }, Key: key, Role: m.role });
     }
-    return waiting;
+    return { waiting, undecided };
   }
 
   // reopen reads the vault and its tree again: after a 409 the server's head may be one the
@@ -1503,23 +1529,23 @@ export class VaultSession {
   }
 
   // change signs a tree statement on the verified head and posts it as a write with its intent
-  // (write); a stale head is re-read.
+  // (write); a stale head is re-read. No answer decides that it is saved, and a lost one not that it
+  // isn't: the check that ends the write does, by the very statement that was signed.
   async change(input: TreeChange, expect?: string): Promise<void> {
     const { vault } = this.need(expect);
     for (let attempt = 0; ; attempt++) {
-      let checkpoint: Checkpoint | undefined, op: unknown;
+      let checkpoint: Checkpoint | undefined, op: unknown, lost: unknown;
       // In one hold of the lock: another check must not run before this one's tree is asked.
       const r = await this.locked(vault, async () => {
-        const r = await this.write(vault, async members => {
+        const r = await this.write<Response | null>(vault, async members => {
           // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
           checkpoint = await members();
           op = this.b.call('treeChange', input);
           return { Op: op };
-        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
-        if (input.Action !== 'create') return r;
-        // The check that ends the write has passed: only what it found makes the answer a success or a refusal (landed).
-        if (this.all().some(i => i.id === input.Item)) return null;
+        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; }));
+        if (this.b.call<boolean>('treeHoldsOp', op)) return null;
         this.settled();
+        if (!r) throw lost;
         if (r.ok) throw new TypeError(NOT_THERE);
         return r;
       });

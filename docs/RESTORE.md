@@ -12,6 +12,8 @@ A complete restore requires a sealed KyDrive `.kycap`, its independent Restic re
 
    Restore automatically invalidates every restored browser session and MFA challenge, DAV and AI-agent password, desktop device/link code, service credential, organisation/guest link and leftover editor row, and discards unfinished uploads. User accounts, file ownership, group membership, direct shares and file versions remain. Users sign in and recreate the access credentials and links they need. Scheduled KyRecovery deposits are turned off, so a copy started to check a backup never deposits over the history of the server still in service; once this server is the one in service, turn them back on in Backup & recovery.
 
+   Every link is gone. A device that asks gets the ordinary "sign in again" and keeps its files, with one exception: what was final when the backup was made is still told, so a device still erases its files if its removal with erasing was confirmed before the backup, or if its account or organization was deleted for good before it. Devices removed since the backup, and those of accounts that were only disabled, have to be linked and removed again.
+
    If extraction succeeds but the access reset fails, the command exits with an error: keep the server stopped and repair the reported cause, then run `kydrive-server restore-reset -to /private/opened`. This command can be repeated and never generates a replacement deployment key or a missing database. Restore targets containing `?` or `#` are refused because SQLite interprets them as URI delimiters.
 
    The library checks the service name before combining shares and verifies capsule integrity/key binding before extracting. `opened/data/ky_server.db` is the consistent database; a database over 64 MiB is sealed as ordered parts (`ky_server.db.000-of-NNN`, ...) that restore reassembles into it and removes, refusing a capsule with a part missing; a large bulk manifest (`drive-bulk.json.000-of-NNN`) is reassembled the same way, by restore and by `bulk-restore`. `restore-reset` does the same if it finds parts. `encryption.key` restores the deployment encryption key, `identity.key` (capsules from this release on) the TLS pin identity key linked apps verify, and `recovery.pub` restores the public key pin when present. Protect the opened directory: it also contains `config/integrations.json` with OIDC, SCIM, session and editor secrets.
@@ -46,7 +48,9 @@ The restore reset also marks every vault restored. Members can still read a rest
 but it takes no new version, upload, deletion, membership change or editing session until a
 member's device replays the vault records written after the snapshot
 (`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A removal made after the snapshot is
-restored this way, so a removed member stays removed.
+restored this way, so a removed member stays removed. The restored groups may still list them, or
+with a higher role: the web app then gives nobody their access back by itself. It names them to a
+manager, who corrects the group or lets them in again.
 
 Tell the people who use the drive:
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
@@ -539,7 +540,8 @@ func TestPublicLinkStaffOnly(t *testing.T) {
 	noErr(t, "payment", o.d.RecordFirstPayment(o.ctx, "org-b", time.Now().Add(-8*24*time.Hour).Unix()))
 	lb, err := o.d.CreatePublicLink(o.ctx, "b1", 3, 7, 100, 1<<20)
 	noErr(t, "org-b link", err)
-	inA, inB := drive.WithOrg(o.ctx, "org-a"), drive.WithOrg(o.ctx, "org-b")
+	staff := drive.WithConfirmation(o.ctx)
+	inA, inB := drive.WithOrg(staff, "org-a"), drive.WithOrg(staff, "org-b")
 	if _, err := o.d.RecordStrike(inA, "staff", "b1", "", "N1"); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("staff in org A strikes an org B account: %v", err)
 	}
@@ -578,7 +580,7 @@ func TestPublicLinksLeaveWithTheirOrgAndMember(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := o.d.RecordStrike(drive.WithOrg(o.ctx, "org-a"), "staff", "a1", "", "N1"); err != nil {
+	if _, err := o.d.RecordStrike(drive.WithConfirmation(drive.WithOrg(o.ctx, "org-a")), "staff", "a1", "", "N1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := o.d.CreatePublicLink(o.ctx, "a1", 3, 7, 100, 1<<20); err != nil { // an upload in progress
@@ -606,5 +608,45 @@ func TestPublicLinksLeaveWithTheirOrgAndMember(t *testing.T) {
 	}
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_public_link_segments`); n != 0 {
 		t.Fatalf("%d segments left", n)
+	}
+}
+
+// The org poll records a first payment with the org that has it, in one transaction with the
+// cursor that passes it: once, for a new org too, and never for the staff org.
+func TestOrgPollRecordsTheFirstPayment(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	org := func(id string, rev int64) suitedir.Org {
+		return suitedir.Org{ID: id, Status: suitedir.OrgActive, Enabled: true, Revision: rev, Quotas: []byte(`{}`)}
+	}
+	paid := func(id string) int64 {
+		t.Helper()
+		return int64(o.count(t, `SELECT COALESCE((SELECT first_payment_completed_at FROM drive_orgs WHERE id='`+id+`'),0)`))
+	}
+	now := time.Now().Unix()
+	apply := func(p drive.FirstPayments, rev int64, orgs ...suitedir.Org) {
+		t.Helper()
+		if _, err := o.d.ApplyOrgs(o.ctx, orgs, rev, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(drive.FirstPayments{"org-new": now - 100, "org-unlisted": now - 100}, 1001, org("org-a", 1000), org("org-new", 1001))
+	if paid("org-a") != 0 || paid("org-new") != now-100 {
+		t.Fatalf("org-a %d, org-new %d", paid("org-a"), paid("org-new"))
+	}
+	apply(drive.FirstPayments{"org-new": now - 50, "org-a": now + 3600}, 1003, org("org-new", 1002), org("org-a", 1003))
+	if got := paid("org-new"); got != now-100 {
+		t.Fatalf("a later payment moved the first to %d", got)
+	}
+	// KyIdentity's clock is ahead of this one: the payment counts, from now.
+	if got := paid("org-a"); got < now || got > time.Now().Unix() {
+		t.Fatalf("a payment a clock ahead: %d, want about %d", got, now)
+	}
+	apply(nil, 1004, org("org-a", 1004))
+	if paid("org-a") == 0 {
+		t.Fatal("a list without the field took the payment back")
+	}
+	if _, err := o.d.ApplyOrgPage(o.ctx, []suitedir.Org{org("org-page", 1005)}, 1005, drive.FirstPayments{"org-page": now - 7}); err != nil || paid("org-page") != now-7 {
+		t.Fatalf("a page of a replay: %d %v", paid("org-page"), err)
 	}
 }

@@ -35,7 +35,7 @@ describe('Devices', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
     const wipe = await screen.findByLabelText(new RegExp(`^Also remove ${names.drive} files from this computer`)) as HTMLInputElement;
     expect(wipe.checked).toBe(true);
-    expect(screen.getByText(/offline for 30 days/)).toBeTruthy();
+    expect(screen.getByText(/offline for a year/)).toBeTruthy();
     fireEvent.click(wipe);
     expect(wipe.checked).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Revoke computer' }));

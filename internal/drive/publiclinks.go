@@ -178,8 +178,54 @@ func (s *Store) sharingOff(ctx context.Context, q queryer, user, org string, now
 	return "", 0, nil
 }
 
+// FirstPayments is the Unix second of each org's first completed payment, 0 for an org that has
+// none. An org KyIdentity told nothing about is missing.
+type FirstPayments map[string]int64
+
+// firstPaymentsRead is the server_settings key set once the payments of all orgs were read
+// (RecordFirstPayments). A poll that lists an org without its state clears it (applyOrgs).
+const firstPaymentsRead = "first_payments_read"
+
+// FirstPaymentsRead reports whether the payments of all orgs were read.
+func (s *Store) FirstPaymentsRead(ctx context.Context) (bool, error) {
+	var done bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM server_settings WHERE key=?)`, firstPaymentsRead).Scan(&done)
+	return done, err
+}
+
+// RecordFirstPayments records the payments of orgs, all that KyIdentity lists. Only an answer with
+// the state of each of them ends the reading; until then it is repeated.
+func (s *Store) RecordFirstPayments(ctx context.Context, orgs []string, paid FirstPayments) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		all := true
+		for _, org := range orgs {
+			known, err := paid.record(ctx, tx, org)
+			if err != nil {
+				return err
+			}
+			all = all && known
+		}
+		if !all || len(orgs) == 0 {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1',?) ON CONFLICT(key) DO NOTHING`, firstPaymentsRead, time.Now().UTC())
+		return err
+	})
+}
+
+// record stores org's payment, if it has one, and reports whether KyIdentity told its state. The
+// payment has happened: a second later than now is only this server's slower clock.
+func (p FirstPayments) record(ctx context.Context, tx *sql.Tx, org string) (known bool, err error) {
+	at, known := p[org]
+	if at > 0 {
+		err = recordFirstPayment(ctx, tx, org, min(at, time.Now().Unix()))
+	}
+	return known, err
+}
+
 // RecordFirstPayment mirrors KyIdentity's first_payment_completed_at for org: write-once, a
-// positive Unix second no later than now. Multi-tenant only.
+// positive Unix second no later than now. Multi-tenant only. The org poll records what
+// KyIdentity lists with the org itself (applyOrgs).
 func (s *Store) RecordFirstPayment(ctx context.Context, org string, at int64) error {
 	if !s.Multi() {
 		return ErrNotFound
@@ -187,7 +233,11 @@ func (s *Store) RecordFirstPayment(ctx context.Context, org string, at int64) er
 	if at <= 0 || at > time.Now().Unix() {
 		return ErrInvalid
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET first_payment_completed_at=? WHERE id=? AND first_payment_completed_at IS NULL AND seeded=0`, at, org)
+	return s.transaction(ctx, func(tx *sql.Tx) error { return recordFirstPayment(ctx, tx, org, at) })
+}
+
+func recordFirstPayment(ctx context.Context, tx *sql.Tx, org string, at int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET first_payment_completed_at=? WHERE id=? AND first_payment_completed_at IS NULL AND seeded=0`, at, org)
 	return err
 }
 
@@ -621,6 +671,9 @@ func (s *Store) TakeDown(ctx context.Context, staff, account, link, notice strin
 		if err != nil {
 			return err
 		}
+		if err := s.confirmed(ctx); err != nil {
+			return err
+		}
 		// A link a strike already revoked takes the takedown too, so a counter-notice for that
 		// strike (RestoreStrike matches strike) cannot bring it back.
 		target, arg := "owner=?", account
@@ -664,6 +717,9 @@ func (s *Store) RecordStrike(ctx context.Context, staff, account, link, notice s
 		if err != nil {
 			return err
 		}
+		if err := s.confirmed(ctx); err != nil {
+			return err
+		}
 		k.Account = account
 		ctx := WithOrg(ctx, org)
 		now := time.Now()
@@ -695,6 +751,9 @@ func (s *Store) RecordStrike(ctx context.Context, staff, account, link, notice s
 			// KyDrive cannot close a KyIdentity account: KyIdentity acts on this event.
 			return event(ctx, tx, staff, "account.close_required", fmt.Sprintf("account=%s strike=%s notice=%s", account, k.ID, notice))
 		}
+		if err := s.DropOldWipes(ctx, tx, account, AllWipes); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=? AND org_id=?`, account, org); err != nil {
 			return err
 		}
@@ -723,6 +782,9 @@ func (s *Store) RestoreStrike(ctx context.Context, staff, id, notice string) (in
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		restored = 0
 		if err := admin(ctx, tx, staff); err != nil {
+			return err
+		}
+		if err := s.confirmed(ctx); err != nil {
 			return err
 		}
 		org, err := adminOrg(ctx, tx, staff)

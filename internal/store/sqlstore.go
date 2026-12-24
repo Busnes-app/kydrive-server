@@ -125,6 +125,9 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 			return err
 		}
 		defer tx.Rollback()
+		if err := s.drive.KeepFinalWipes(ctx, tx); err != nil {
+			return err
+		}
 		for _, table := range []string{
 			"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes",
 			"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
@@ -214,8 +217,84 @@ type userStore struct {
 	store *SQLStore
 }
 
+// ErrIdentityRoles: on a multi-tenant server KyIdentity alone makes administrators.
+var ErrIdentityRoles = errors.New("on a multi-tenant server KyIdentity decides who is an administrator: assign the role kydrive.admin there")
+
+func (u *userStore) multi() bool { return u.store.drive != nil && u.store.drive.Multi() }
+
+// SetTokenRole writes only a change. Its one UPDATE takes the row disabling and erasing take, and
+// finds none once either has happened. The database refuses role admin outside the staff org.
+func (u *userStore) SetTokenRole(ctx context.Context, id, subject, role string) error {
+	return qmark.Retry(ctx, func() error {
+		tx, err := u.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		now := time.Now().UTC()
+		res, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET role=?,updated_at=? WHERE id=? AND sso_subject=? AND sso_provider IN ('scim','kysignon') AND status='active' AND role<>?`), role, now, id, subject, role)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, u.store.auditSQL(), id, "auth.role_from_identity", id, "now "+role, "", now); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// EndLocalAccounts runs at every start: a multi-tenant server signs people in through KyIdentity
+// only, and an older release or a restored database may have left accounts with a password.
+func (u *userStore) EndLocalAccounts(ctx context.Context) error {
+	if !u.multi() {
+		return nil
+	}
+	return qmark.Retry(ctx, func() error {
+		tx, err := u.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		now := time.Now().UTC()
+		rows, err := tx.QueryContext(ctx, u.store.rebind(`UPDATE users SET status='inactive',updated_at=? WHERE sso_provider='local' AND status<>'inactive' RETURNING id`), now)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
+				return err
+			}
+			if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "auth.local_account_ended", id, "a multi-tenant server has no local accounts", "", now); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+}
+
 // SetDirectoryRole is an explicit operator grant, never inferred from a directory role.
 func (u *userStore) SetDirectoryRole(ctx context.Context, subject, role string) error {
+	if u.multi() {
+		return ErrIdentityRoles
+	}
 	return qmark.Retry(ctx, func() error {
 		if subject == "" || len(subject) > 512 || strings.TrimSpace(subject) != subject || (role != "admin" && role != "user") {
 			return fmt.Errorf("exact directory subject and role admin or user required")
@@ -519,7 +598,9 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
+	var committing bool
 	err = qmark.Retry(ctx, func() error {
+		committing = false
 		var e error
 		applied, e = func() (*User, error) {
 			// Disabling an existing account changes only its status, so it works whatever its username;
@@ -544,16 +625,14 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			defer tx.Rollback()
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
-				var erased bool
-				// An erasure a bulk restore's fence holds back counts too (EraseDirectoryUser).
-				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM drive_erasures WHERE subject = ?) OR EXISTS(SELECT 1 FROM server_settings WHERE key = ?)`), d.Subject, heldErasureKey(d.Subject)).Scan(&erased); err != nil {
+				if erased, err := u.erased(ctx, tx, d.Subject); err != nil {
 					return nil, err
-				}
-				if erased {
+				} else if erased {
 					return nil, ErrErased
 				}
 			}
 			id := d.ID
+			ending := false // d ends an access there was
 			if id == "" {
 				if d.Provider != "scim" && d.Provider != "kysignon" {
 					return nil, fmt.Errorf("unknown directory provider %q", d.Provider)
@@ -605,6 +684,20 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
+				if status == "inactive" || d.KeepFiles {
+					old := drive.ForbiddenWipes
+					if d.KeepFiles {
+						old = drive.AllWipes
+					}
+					if err = u.store.drive.DropOldWipes(ctx, tx, id, old); err != nil {
+						return nil, err
+					}
+				}
+				if status == "inactive" {
+					if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending); err != nil {
+						return nil, err
+					}
+				}
 				var res sql.Result
 				if res, err = tx.ExecContext(ctx, u.store.rebind(q), args...); err == nil {
 					err = u.directoryRowMissing(ctx, tx, res, id, d.Revision)
@@ -623,10 +716,16 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
 				}
-				if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+				if d.KeepFiles {
+					err = u.store.drive.RevokeUserCredentials(ctx, tx, id)
+				} else {
+					err = u.store.drive.EndUserAccess(ctx, tx, id, ending)
+				}
+				if err != nil {
 					return nil, err
 				}
 			}
+			committing = true
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -634,6 +733,10 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 		}()
 		return e
 	})
+	if err != nil && committing && d.ID == "" {
+		// No revision orders a lost create that lands after the account's removal.
+		err = drive.CommitOutcome(u.store.driver == "postgres", err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -716,6 +819,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		defer tx.Rollback()
+		if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ForbiddenWipes); err != nil {
+			return err
+		}
 		q, args := `DELETE FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`, []any{id}
 		if revision != 0 {
 			q, args = q+" AND directory_rev "+newerThan(false)+" ?", append(args, revision)
@@ -727,6 +833,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 		if err := u.directoryRowMissing(ctx, tx, res, id, revision); err != nil {
 			return err
 		}
+		if err := u.store.drive.EndDeletedUser(ctx, tx, id); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 }
@@ -734,6 +843,13 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 // heldErasureKey is the server_settings key that holds an account closed while a bulk
 // restore's fence holds back its erasure.
 func heldErasureKey(subject string) string { return "held_erasure:" + subject }
+
+// erased reports whether an erasure of subject was read before. One a bulk restore's fence holds
+// back counts too (EraseDirectoryUser).
+func (u *userStore) erased(ctx context.Context, tx *sql.Tx, subject string) (known bool, err error) {
+	err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM drive_erasures WHERE subject = ?) OR EXISTS(SELECT 1 FROM server_settings WHERE key = ?)`), subject, heldErasureKey(subject)).Scan(&known)
+	return known, err
+}
 
 func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error {
 	return qmark.Retry(ctx, func() error {
@@ -757,13 +873,20 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 		case have != org:
 			return ErrOtherOrg
 		default:
+			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
 				return err
 			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 				return err
 			}
-			if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+			known, err := u.erased(ctx, tx, subject)
+			if err != nil {
+				return err
+			}
+			if err := u.store.drive.EraseUserAccess(ctx, tx, id, !known); err != nil {
 				return err
 			}
 		}
@@ -1227,6 +1350,9 @@ func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash,
 
 // ResetAdminPassword is the operator recovery path, including disabled local accounts.
 func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash string) error {
+	if u.multi() {
+		return ErrIdentityRoles
+	}
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {

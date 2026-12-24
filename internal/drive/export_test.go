@@ -129,6 +129,36 @@ func ExecSQL(ctx context.Context, s *Store, q string, args ...any) error {
 	return err
 }
 
+// EndAccess disables user as ApplyDirectoryUser does.
+func EndAccess(ctx context.Context, s *Store, user string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.DropOldWipes(ctx, tx, user, ForbiddenWipes); err != nil {
+			return err
+		}
+		var first bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status<>'inactive')`, user).Scan(&first); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
+			return err
+		}
+		return s.EndUserAccess(ctx, tx, user, first)
+	})
+}
+
+// EraseAccess ends user's access as store.EraseDirectoryUser does, when it reads the erasure first or again.
+func EraseAccess(ctx context.Context, s *Store, user string, first bool) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.DropOldWipes(ctx, tx, user, ComputerWipes); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
+			return err
+		}
+		return s.EraseUserAccess(ctx, tx, user, first)
+	})
+}
+
 // RetainFile and RetainVersion run one retention step in its own transaction, as ApplyRetention does.
 func RetainFile(ctx context.Context, s *Store, id string, at time.Time) ([]string, error) {
 	var blobs []string

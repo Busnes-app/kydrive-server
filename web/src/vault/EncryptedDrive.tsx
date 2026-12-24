@@ -22,7 +22,7 @@ import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, start
 import { secureFetch } from '../api';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { PublicLinkDialog } from './PublicLinkDialog';
-import type { Entitled, Item, Kept, VaultConfig, VaultSession } from './client';
+import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
 // The "Code not verified" notice shows boxed under the app frame's legal footer (useCodeNotice).
@@ -38,6 +38,7 @@ type Tree = { dirs: string[][]; files: Entry[] };
 let queue: Promise<unknown> = Promise.resolve();
 function serial<T>(work: () => Promise<T>): Promise<T> { const next = queue.then(work, work); queue = next.catch(() => {}); return next; }
 const binding = new Map<string, Promise<string>>();
+const title = (role: string) => role[0].toUpperCase() + role.slice(1);
 
 // staleDevice is a refused device a hosted browser links again (internal/api devicePrincipal): an
 // unknown token or bad signature, a device linked before request signing, or one revoked without
@@ -77,8 +78,8 @@ const closes = (e: unknown) => [DeviceWiped, FeedRolledBack, SignInAgain, AckReq
 
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
 // are sealed and opened in this browser, and the tree is the verified feed's.
-export function EncryptedDrive({ workspace, user, config, settings, onBound, onPlaintext }: {
-  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; onBound: () => void; onPlaintext: () => void;
+export function EncryptedDrive({ workspace, user, config, settings, openSettings = false, onBound, onPlaintext }: {
+  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; onBound: () => void; onPlaintext: () => void;
 }) {
   useCodeNotice();
   const [session, setSession] = useState<VaultSession | null>(null);
@@ -109,6 +110,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   const [recovery, setRecovery] = useState('');
   const [copied, setCopied] = useState(false);
   const [waiting, setWaiting] = useState<Entitled[]>([]);
+  const [undecided, setUndecided] = useState<Undecided[]>([]);
   const [people, setPeople] = useState<Checked[]>([]);
   const [parent, setParent] = useState('');
   const [path, setPath] = useState<{ id: string; name: string }[]>([]);
@@ -214,7 +216,8 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
   showNow.current = show;
 
   // open creates and binds the vault (a manager, for an empty workspace) or verifies and opens it.
-  const open = useCallback(async (s: VaultSession) => {
+  // again is somebody a manager lets in once more after a restore (reconcile).
+  const open = useCallback(async (s: VaultSession, again?: Entitled) => {
     const { workspace: id, vault } = shown.current;
     if (!vault) {
       setPhase('opening');
@@ -227,12 +230,12 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
     setPhase('opening');
     const left = await serial(async () => {
       await s.open(vault);
-      const w = workspace.kind === 'shared' ? await s.reconcile() : [];
+      const w = workspace.kind === 'shared' ? await s.reconcile(again) : { waiting: [], undecided: [] };
       await s.loadTree();
       return w;
     });
     if (shown.current.vault !== vault) return;
-    setWaiting(left); setParent(''); setPath([]); setTrash(false);
+    setWaiting(left.waiting); setUndecided(left.undecided); setParent(''); setPath([]); setTrash(false);
     show(s, '', false);
     setNotice(s.restoreNotice());
     // Reduced assurance (§4.5): nothing earlier to compare with, so the user chooses.
@@ -241,7 +244,7 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -460,6 +463,13 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
       'separator' as const,
       { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void act(s => s.change({ Action: 'trash', Kind: item.kind, Item: item.id })) }] : []),
   ];
+  const letIn = async (p: Undecided) => {
+    const name = p.name || p.user_id;
+    if (session && await confirm(p.now
+      ? { title: `Make ${name} ${title(p.role)} again?`, confirm: 'Change the role', danger: true, body: `After the backup, ${name} was made ${title(p.now)}. This undoes it.` }
+      : { title: `Add ${name} again?`, confirm: 'Add again', danger: true, body: `${name} was removed after the backup. They get a key again and can open every file in this workspace.` }))
+      void run(() => open(session, p));
+  };
   const purge = async (item: Item) => {
     if (await confirm({ title: `Delete ${item.name} permanently?`, body: 'It is removed from the drive at once and cannot be restored here; only a backup can bring it back.', confirm: 'Delete permanently', danger: true }))
       void act(s => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }));
@@ -625,6 +635,14 @@ export function EncryptedDrive({ workspace, user, config, settings, onBound, onP
         <p>Only the owner of this account can do this, with their own {names.account} sign-in.</p>
         <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => void resetRecord()}>Reset device record…</button></div>
       </>}
+    </section>}
+    {undecided.length > 0 && <section className="panel" aria-labelledby="vault-undecided-heading" style={{ marginBottom: '1rem' }}>
+      <h2 id="vault-undecided-heading">Check who may open this workspace</h2>
+      <p>This server was restored from a backup, so its groups are older than the changes below. The changes stay in force. If one is right, correct the group in {names.account}, or the group permissions here. If not, undo it.</p>
+      <ul>{undecided.map(p => { const name = p.name || p.user_id; return <li key={p.user_id} className="vault-person">
+        <strong>{name}</strong> {p.now ? `Made ${title(p.now)} after the backup, was ${title(p.role)}` : 'Removed after the backup'}
+        <div><button className="btn-secondary" disabled={busy} onClick={() => void letIn(p)}>{p.now ? `Make ${name} ${title(p.role)} again` : `Add ${name} again`}</button></div>
+      </li>; })}</ul>
     </section>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">

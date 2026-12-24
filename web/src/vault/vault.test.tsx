@@ -350,10 +350,60 @@ describe('vault client', () => {
       expect(kept.sending).toBeUndefined();
     });
 
+  // What each change leaves of a file that was a.txt at the top.
+  const CHANGES = {
+    move: [{ Name: 'b.txt' }, ['b.txt', 'live']],
+    trash: [{}, ['a.txt', 'trashed']],
+    restore: [{}, ['a.txt', 'live']],
+    purge: [{ Revision: 0 }, undefined],
+  } as const;
+  const changing = async (action: keyof typeof CHANGES) => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const [{ id }] = s.list('');
+    if (action === 'restore' || action === 'purge') await s.change({ Action: 'trash', Kind: 'file', Item: id });
+    const at = () => { const i = s.list('').find(i => i.id === id); return i && [i.name, i.state]; };
+    return { s, vault, at, before: at(), send: () => s.change({ Action: action, Kind: 'file', Item: id, ...action === 'move' && { Parent: '' }, ...CHANGES[action][0] }) };
+  };
+  const answers = (answer: (sent: () => Promise<Response>) => Promise<Response>) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === 'POST' && String(input).includes('/items/') ? answer(() => fake.fetch(input, init)) : fake.fetch(input, init));
+
+  it.each(Object.keys(CHANGES) as (keyof typeof CHANGES)[])('does not believe an answer that says a %s was saved, and does it on the next try', async action => {
+    const { s, at, before, send } = await changing(action);
+    answers(async () => new Response(null, { status: 204 }));
+    await expect(send()).rejects.toThrow('the workspace does not have it');
+    expect(at()).toEqual(before);
+    expect(s.assurance().held).toBe(false);
+    vi.stubGlobal('fetch', fake.fetch);
+    await send();
+    expect(at()).toEqual(CHANGES[action][1]);
+  });
+
+  it.each((Object.keys(CHANGES) as (keyof typeof CHANGES)[]).flatMap(action => ['lost', 'a proxy\'s'].map(answer => [action, answer] as const)))('knows a %s that landed although its answer was %s', async (action, answer) => {
+    const { vault, at, send } = await changing(action);
+    const before = fake.feed.get(vault)!.length;
+    answers(async sent => { await sent(); if (answer === 'lost') throw new TypeError('network'); return new Response('<html>', { status: 502 }); });
+    await send();
+    expect(at()).toEqual(CHANGES[action][1]);
+    expect(fake.feed.get(vault)).toHaveLength(before + 1); // once
+  });
+
+  it('does not take somebody else\'s same change for its own', async () => {
+    const { vault, at, send } = await changing('move');
+    // The same new name, from another device, while this one's request gets a refusal.
+    answers(async () => {
+      const list = fake.feed.get(vault)!, op = fake.bridge.call<typeof list[0]['op']>('treeChange', { Action: 'move', Kind: 'file', Item: list.find(e => e.op)!.op!.file, Parent: '', Name: 'b.txt' });
+      fake.feed.set(vault, [...list, { seq: list.length + 1, op }]);
+      return Response.json({ error: 'Not allowed' }, { status: 403 });
+    });
+    await expect(send()).rejects.toThrow('Not allowed');
+    expect(at()).toEqual(['b.txt', 'live']);
+  });
+
   it('says so when a new folder that was answered with a success is not there', async () => {
     const { s } = await readyVault(), folder = { Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Folder' } as const;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).includes('/items/') ? new Response(null, { status: 204 }) : fake.fetch(input, init));
-    await expect(s.change(folder)).rejects.toThrow('it is not in the workspace');
+    await expect(s.change(folder)).rejects.toThrow('the workspace does not have it');
     vi.stubGlobal('fetch', fake.fetch);
     await s.change(folder);
     expect(s.list('').map(i => i.name)).toEqual(['Folder']);
@@ -730,7 +780,21 @@ describe('vault client', () => {
     };
     await expect(unlock(503)).rejects.toThrow('refused');
     expect(await unlock(0)).toBe(RECOVERY);
-    expect(await unlock(429)).toBe(RECOVERY);
+    const refusedPost = (status: number) => {
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/vault-recovery' && init?.method === 'POST' ? Response.json({ error: 'refused' }, { status }) : fake.fetch(input, init));
+      return new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE);
+    };
+    // Too many reloads: the key is shown only if the server still has this very copy. A restored one
+    // may not, and then there is nothing to confirm yet, and the next opening registers it.
+    expect(await refusedPost(429)).toBe(RECOVERY);
+    const copy = fake.recoveryBody;
+    for (const held of [null, { ...copy, copy: 'YW5vdGhlcg==' }, { ...copy, record: { user: 'u1', sequence: 9 } }]) {
+      fake.recoveryBody = held as typeof copy;
+      expect(await refusedPost(429)).toBeNull();
+    }
+    expect(await unlock(429)).toBeNull(); // nor can it be asked
+    expect(await unlock(0)).toBe(RECOVERY);
+    expect(fake.recoveryBody).toEqual(copy);
     expect(await unlock(409)).toBeNull();
     expect(await unlock(0)).toBeNull();
   });
@@ -868,6 +932,92 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // tookBack: u2 (Editor) and u3 (Manager) are in the backup. Then u2 was removed and u3 made Reader,
+  // which this browser saw. The server was restored, and its groups are those of the backup.
+  async function tookBack(after: (s: VaultSession) => Promise<unknown> = async () => {}) {
+    await readyVault();
+    const vault = [...fake.records.keys()][0], { store } = memory();
+    const s = new VaultSession('u1', config, fake.bridge, location.origin, store);
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' }); fake.keys.set('u3', { recipient: 'age1pqu3', signing: 'dTM=' });
+    const me = { user_id: 'u1', name: 'Me', role: 'manager' }, bea = { user_id: 'u2', name: 'Bea', role: 'editor' }, cy = { user_id: 'u3', name: 'Cy', role: 'manager' };
+    const groups = async (...members: typeof fake.members) => { fake.members = members; await s.open(vault); await s.reconcile(); };
+    await groups(me, bea, cy);
+    const backup = fake.records.get(vault)!;
+    await groups(me, { ...cy, role: 'reader' });
+    await after(s);
+    fake.records.set(vault, backup); fake.restored.add(vault);
+    fake.members = [me, bea, cy];
+    const roles = () => Object.fromEntries(fake.records.get(vault)!.at(-1)!.state.members.map(m => [m.user, m.role]));
+    return { s, vault, me, bea, cy, roles };
+  }
+
+  it('lets nobody in again by itself whom a change after the backup removed or gave a lower role', async () => {
+    const { s, vault, bea, cy, roles } = await tookBack();
+    await s.open(vault);
+    const want = [{ ...bea, now: '' }, { ...cy, now: 'reader' }], left = { u1: 'manager', u3: 'reader' };
+    expect((await s.reconcile()).undecided).toEqual(want);
+    expect(roles()).toEqual(left);
+    // Nor after a reload, or in the browser of another manager, which kept nothing.
+    const other = new VaultSession('u1', config, fake.bridge, location.origin, memory().store);
+    await other.open(vault);
+    expect((await other.reconcile()).undecided).toEqual(want);
+    expect(roles()).toEqual(left);
+    // Only for the person and the role that the manager confirmed.
+    expect((await other.reconcile({ ...bea, role: 'manager' })).undecided).toEqual(want);
+    expect((await other.reconcile(bea)).undecided).toEqual([want[1]]);
+    expect(roles()).toEqual({ ...left, u2: 'editor' });
+    expect((await other.reconcile(cy)).undecided).toEqual([]);
+    expect(roles()).toEqual({ u1: 'manager', u2: 'editor', u3: 'manager' });
+    await s.open(vault);
+    expect((await s.reconcile()).undecided).toEqual([]); // decided for everybody
+  });
+
+  it('asks nothing once the groups are right again, or about somebody who was added again', async () => {
+    const { s, vault, me, bea, cy, roles } = await tookBack(async s => {
+      fake.members = [...fake.members, { user_id: 'u2', name: 'Bea', role: 'editor' }];
+      await s.reconcile();
+    });
+    await s.open(vault);
+    expect((await s.reconcile()).undecided).toEqual([{ ...cy, now: 'reader' }]);
+    fake.members = [me, bea, { ...cy, role: 'reader' }];
+    const last = fake.records.get(vault)!.length;
+    expect((await s.reconcile()).undecided).toEqual([]);
+    expect([fake.records.get(vault)!.length, roles()]).toEqual([last, { u1: 'manager', u2: 'editor', u3: 'reader' }]);
+    // Less access than such a change gave is taken without a question.
+    fake.members = [me, { ...bea, role: 'reader' }, { ...cy, role: 'reader' }];
+    expect([(await s.reconcile()).undecided, roles()]).toEqual([[], { u1: 'manager', u2: 'reader', u3: 'reader' }]);
+    // A change made since the restore is followed as always, also for somebody who was never here.
+    fake.keys.set('u4', { recipient: 'age1pqu4', signing: 'dTQ=' });
+    fake.members = [me, { ...cy, role: 'reader' }, { user_id: 'u4', name: 'Di', role: 'editor' }];
+    await s.reconcile();
+    fake.members = [...fake.members, bea];
+    expect((await s.reconcile()).undecided).toEqual([]);
+    expect(roles()).toEqual({ u1: 'manager', u2: 'editor', u3: 'reader', u4: 'editor' });
+  });
+
+  it('shows a manager whom a change after the backup removed, and adds them only when told to', async () => {
+    const { s, vault, roles } = await tookBack();
+    await s.open(vault);
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault, kind: 'shared', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    const box = within(await screen.findByRole('region', { name: 'Check who may open this workspace' }));
+    expect([!!box.getByText('Removed after the backup'), !!box.getByText('Made Reader after the backup, was Manager')]).toEqual([true, true]);
+    fireEvent.click(box.getByRole('button', { name: 'Add Bea again' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(roles()).toEqual({ u1: 'manager', u3: 'reader' });
+    fireEvent.click(box.getByRole('button', { name: 'Add Bea again' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add again' }));
+    await waitFor(() => expect(roles()).toEqual({ u1: 'manager', u2: 'editor', u3: 'reader' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Make Cy Manager again' }));
+    expect(screen.queryByRole('button', { name: 'Add Bea again' })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Change the role' }));
+    await waitFor(() => expect(roles()).toEqual({ u1: 'manager', u2: 'editor', u3: 'manager' }));
+    expect((await screen.findAllByRole('button', { name: 'Upload files' })).length).toBeGreaterThan(0);
+    expect(screen.queryByRole('region', { name: 'Check who may open this workspace' })).toBeNull();
   });
 
   it('opens without the key of a member whom the restored server forgot, when this browser holds it', async () => {
@@ -1056,10 +1206,10 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name)).toEqual(['one']);
   });
 
-  it('crash after the server committed, before the reply: the next check finds it and publishes it', async () => {
+  it('a reply lost after the server committed: the next check finds it and publishes it', async () => {
     const { s, vault } = await readyVault();
     fake.loseReply = true;
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
     expect(fake.cancels).toEqual([]);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toEqual([]);
     expect(s.list('').map(i => i.name)).toEqual(['one']);
@@ -1083,7 +1233,7 @@ describe('vault client', () => {
       if (/\/items\//.test(String(input))) throw new TypeError('network');
       return fake.fetch(input, init);
     });
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('not yet recorded');
     vi.stubGlobal('fetch', fake.fetch);
     expect(s.assurance().held).toBe(true);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toHaveLength(1);
@@ -1760,7 +1910,7 @@ describe('vault client', () => {
     const { s, vault } = await readyVault();
     fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
     fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }, { user_id: 'u3', name: 'Cy', role: 'editor' }];
-    const waiting = await s.reconcile();
+    const { waiting } = await s.reconcile();
     expect(waiting.map(w => w.name)).toEqual(['Cy']);
     let last = fake.records.get(vault)!.at(-1)!;
     expect(last.state.members.find(m => m.user === 'u2')).toEqual({ user: 'u2', fingerprint: await fingerprint({ recipient: 'age1pqu2', signing: 'dTI=' }), role: 'reader' });

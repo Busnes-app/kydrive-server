@@ -104,7 +104,13 @@ type UserStore interface {
 	RevokeDirectoryCredentials(ctx context.Context, id string) error
 	ResetAdminPassword(ctx context.Context, userID, newHash string) error
 	RenameLocalAdmin(ctx context.Context, oldName, newName string) error
+	// SetDirectoryRole is the operator's grant; ErrIdentityRoles on a multi-tenant server.
 	SetDirectoryRole(ctx context.Context, subject, role string) error
+	// SetTokenRole records the role a verified sign-in of an active directory account gave it.
+	SetTokenRole(ctx context.Context, id, subject, role string) error
+	// EndLocalAccounts disables every local account of a multi-tenant server and ends its
+	// sessions and credentials. The accounts stay.
+	EndLocalAccounts(ctx context.Context) error
 	CompletePasswordChange(ctx context.Context, userID, oldHash, newHash, ip string) error
 	DeleteUser(ctx context.Context, id string) error
 	// OpenInNewTab is the user's choice to open files in a new browser tab (default true).

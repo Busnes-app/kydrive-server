@@ -27,7 +27,11 @@ func (s *Server) startVaultUpload(w http.ResponseWriter, r *http.Request, user s
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	u, err := s.store.Drive().StartVaultUpload(r.Context(), user, vaultDeviceOf(r), rev, cp, s.config.Vault.Witness, s.now, s.config.Drive.MaxFileSize)
+	var u drive.VaultUpload
+	err := drive.RetryPool(r.Context(), func() (err error) { // a new org's first report may still be on its way
+		u, err = s.store.Drive().StartVaultUpload(r.Context(), user, vaultDeviceOf(r), rev, cp, s.config.Vault.Witness, s.now, s.config.Drive.MaxFileSize)
+		return err
+	})
 	if err != nil {
 		s.vaultError(w, err)
 		return

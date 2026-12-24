@@ -103,17 +103,26 @@ func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request, action string)
 	if s.takeStepUp(r, action) {
 		return true
 	}
+	s.askStepUp(w, r, action)
+	return false
+}
+
+// askStepUp writes the step_up_required answer.
+func (s *Server) askStepUp(w http.ResponseWriter, r *http.Request, action string) {
 	method := stepUpMethod(s.driveUser(r))
 	if s.multi() && method == "password" {
 		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
-		return false
+		return
 	}
 	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": method, "action": action})
-	return false
 }
 
 // handleStepUp re-proves a local account by its password, under the login limits.
 func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
 	user := s.driveUser(r)
 	sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
 	if sess == nil {
@@ -124,16 +133,9 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Confirm it's you with KyIdentity", "code": "step_up_sso"})
 		return
 	}
-	// Hosted step-ups require a second factor from KyIdentity; Drive has no local MFA, so
-	// local break-glass accounts cannot step up (and cannot approve devices or confirm wipes).
-	if s.multi() {
-		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
-		return
-	}
 	var in struct {
-		Password   string `json:"password"`
-		Action     string `json:"action"`
-		ProofToken string `json:"proof_token"`
+		Password string `json:"password"`
+		Action   string `json:"action"`
 	}
 	if decodeDrive(r, &in) != nil || in.Password == "" || !validStepUpAction(in.Action) {
 		s.writeError(w, http.StatusBadRequest, "Password is required")
@@ -143,11 +145,7 @@ func (s *Server) handleStepUp(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts. Wait a few minutes and try again.")
 		return
 	}
-	switch s.allowGuess(r, user.Username, in.ProofToken) {
-	case guessNeedsProof:
-		s.writeProofRequired(w)
-		return
-	case guessRefused:
+	if !s.allowGuess(r, user.Username) {
 		s.writeError(w, http.StatusTooManyRequests, "Too many attempts. Wait a few minutes and try again.")
 		return
 	}

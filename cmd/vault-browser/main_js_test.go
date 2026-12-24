@@ -204,6 +204,9 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "treeHolds", sealed.Manifest, nil); e == "" {
 		t.Fatal("told a version of an unconfirmed tree")
 	}
+	if e := call(t, "treeHoldsOp", op, nil); e == "" {
+		t.Fatal("told a statement of an unconfirmed tree")
+	}
 	confirm()
 	// The version itself, not another one with its number.
 	var held, other1, next bool
@@ -214,6 +217,15 @@ func TestBrowserVaultActions(t *testing.T) {
 	must(t, "treeHolds", later, &next)
 	if !held || other1 || next {
 		t.Fatalf("treeHolds answered %v, %v, %v", held, other1, next)
+	}
+	// The statement itself, not another one that says the same.
+	var said, unsaid bool
+	must(t, "treeHoldsOp", op, &said)
+	var twin vault.Deletion
+	must(t, "treeChange", vaultclient.TreeChange{Action: vault.Move, Kind: vault.FileItem, Item: file, Name: "notes.txt"}, &twin)
+	must(t, "treeHoldsOp", twin, &unsaid)
+	if !said || unsaid {
+		t.Fatalf("treeHoldsOp answered %v, %v", said, unsaid)
 	}
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
 	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {
@@ -404,6 +416,11 @@ func TestKeepKey(t *testing.T) {
 		t.Fatalf("a wrong passphrase: %q", e)
 	}
 	must(t, "keepKey", keep, &kept)
+	// The kept key is open at once, not only after the next unlock.
+	must(t, "publicKey", nil, &after)
+	if !reflect.DeepEqual(after, before) {
+		t.Fatal("another key is open after keepKey")
+	}
 	device := b.device
 	must(t, "lock", nil, nil)
 	must(t, "unlock", map[string]any{"Passphrase": pass, "Sealed": kept}, nil)

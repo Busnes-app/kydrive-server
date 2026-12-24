@@ -3,12 +3,15 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -185,7 +188,12 @@ func TestMultiTenantLogoutNeedsTheOrg(t *testing.T) {
 // hook posts a signed suite webhook event.
 func hook(t *testing.T, srv *api.Server, event, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/sso/kysignon/sync", strings.NewReader(body))
+	return hookIn(context.Background(), t, srv, event, body)
+}
+
+func hookIn(ctx context.Context, t *testing.T, srv *api.Server, event, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/sso/kysignon/sync", strings.NewReader(body))
 	h, err := syncauth.Sign([]byte(webhookSecret), time.Now(), event, "evt-"+crypto.RandomHex(4), []byte(body))
 	if err != nil {
 		t.Fatal(err)
@@ -226,9 +234,163 @@ func TestMultiTenantWebhookBindsTheOrg(t *testing.T) {
 	if w := hook(t, m.srv, "user.updated", scimBody("dave", false, 4, "org-a")); w.Code != http.StatusOK || status("dave") != "inactive/org-a" {
 		t.Fatalf("update in org-a: %d %s", w.Code, w.Body)
 	}
-	// An org not yet registered is an outage the sender retries, not bad input.
-	if w := hook(t, m.srv, "user.created", scimBody("erin", true, 1, "org-new")); w.Code != http.StatusInternalServerError || status("erin") != "" {
-		t.Fatalf("unregistered org: %d %s", w.Code, w.Body)
+}
+
+// KyIdentity can name an org before the poll lists it. The webhook then reads the orgs itself, once
+// for many people, and answers 503 while the org is unknown: KyIdentity sends the event again after
+// that, and holds the person's updates, a removal included, after a 500.
+func TestWebhookNamesAnUnknownOrg(t *testing.T) {
+	m, f := multiSSO(t)
+	clock := time.Now()
+	api.SetClockForTest(m.srv, func() time.Time { return clock })
+	send := func(when, event, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := hook(t, m.srv, event, body)
+		if w.Code != want {
+			t.Fatalf("%s: %d %s, want %d", when, w.Code, w.Body, want)
+		}
+		return w
+	}
+	status := func(sub, want string) {
+		t.Helper()
+		got := "none"
+		if err := m.db.QueryRow(`SELECT status||'/'||org_id FROM users WHERE sso_subject=?`, sub).Scan(&got); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("%s is %s, want %s", sub, got, want)
+		}
+	}
+	for i, sub := range []string{"dave", "erin"} {
+		w := send("unknown org", "user.created", scimBody(sub, true, 1, "org-new"), http.StatusServiceUnavailable)
+		if after, _ := strconv.Atoi(w.Header().Get("Retry-After")); after <= 60 {
+			t.Fatalf("Retry-After %q does not cover the poll", w.Header().Get("Retry-After"))
+		}
+		if f.polls != 1 {
+			t.Fatalf("%d polls for %d people", f.polls, i+1)
+		}
+		status(sub, "none")
+	}
+
+	// The poll lists it: what is sent again applies. A new org is read at once.
+	f.orgs = orgList("org-new", "active", 5, `{}`)
+	clock = clock.Add(11 * time.Second)
+	send("the org is known", "user.created", scimBody("dave", true, 1, "org-new"), http.StatusOK)
+	status("dave", "active/org-new")
+	send("the org was read", "user.created", scimBody("erin", true, 1, "org-new"), http.StatusOK)
+	if f.polls != 2 {
+		t.Fatalf("%d polls", f.polls)
+	}
+
+	// Disabled before the create was applied: nothing local. The org is not read for that.
+	send("disabled first", "user.updated", scimBody("frank", false, 2, "org-later"), http.StatusOK)
+	send("deleted first", "user.deleted", scimBody("frank", false, 3, "org-later"), http.StatusOK)
+	send("erased first", "user.erased", scimBody("gina", false, 3, "org-later"), http.StatusOK)
+	send("the erased person's create", "user.created", scimBody("gina", true, 4, "org-new"), http.StatusOK)
+	status("frank", "none")
+	status("gina", "none")
+
+	// A deleted org has no members, and never will: the create is done with.
+	m.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-new'`)
+	send("deleted org", "user.created", scimBody("hans", true, 1, "org-new"), http.StatusOK)
+	status("hans", "none")
+	send("a removal in a deleted org", "user.updated", scimBody("dave", false, 2, "org-new"), http.StatusOK)
+	status("dave", "inactive/org-new")
+	if f.polls != 2 {
+		t.Fatalf("%d polls at the end", f.polls)
+	}
+}
+
+// The person signs in, which creates the account, and links a device while their create waits for a
+// 503's repeat. Whatever comes first then, the disabling holds.
+func TestDisabledWhileTheCreateWaits(t *testing.T) {
+	for _, late := range []string{"before", "after", "never"} {
+		t.Run("the create comes "+late, func(t *testing.T) {
+			m, f := multiSSO(t)
+			send := func(event string, active bool, rev, want int) {
+				t.Helper()
+				if w := hook(t, m.srv, event, scimBody("dave", active, rev, "org-new")); w.Code != want {
+					t.Fatalf("%s at %d: %d %s, want %d", event, rev, w.Code, w.Body, want)
+				}
+			}
+			send("user.created", true, 1, http.StatusServiceUnavailable)
+			f.orgs, f.org = orgList("org-new", "active", 5, `{}`), "org-new"
+			cookie := sessionCookie(ssoLogin(t, m.srv, f, "dave", "sid-1"))
+			if cookie == nil || !signedIn(t, m.srv, cookie) {
+				t.Fatal("not signed in")
+			}
+			stepUpSession(t, m.st, cookie, "")
+			device := linkSigned(t, m.srv, cookie, api.DeviceOriginForTest(m.srv))
+			if late == "before" {
+				send("user.created", true, 1, http.StatusOK)
+			}
+			send("user.updated", false, 2, http.StatusOK)
+			if late == "after" {
+				send("user.created", true, 1, http.StatusOK)
+			}
+			got := serve(m.srv, device.request("GET", "/api/drive/workspaces", nil))
+			if signedIn(t, m.srv, cookie) || got.Code != http.StatusUnauthorized || !strings.Contains(got.Body.String(), `"device_revoked"`) ||
+				m.count(t, `SELECT COUNT(*) FROM users WHERE sso_subject='dave' AND status='inactive'`) != 1 {
+				t.Fatal("still has access")
+			}
+		})
+	}
+}
+
+// Whatever fails in the store is a 503, except a new account whose commit has no known outcome.
+func TestWebhookWhenTheDatabaseFails(t *testing.T) {
+	m, _ := multiSSO(t)
+	m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-'||id WHERE id IN ('a1','a2')`)
+	want := func(when, event, body string, code int) {
+		t.Helper()
+		if w := hook(t, m.srv, event, body); w.Code != code {
+			t.Fatalf("%s: %d %s, want %d", when, w.Code, w.Body, code)
+		}
+	}
+	if !testdb.Postgres() { // there a refused commit proves the rollback (drive.CommitOutcome)
+		m.exec(t, `CREATE TABLE commit_fails(id TEXT REFERENCES groups(id) DEFERRABLE INITIALLY DEFERRED)`)
+		m.exec(t, `CREATE TRIGGER fail_insert AFTER INSERT ON users BEGIN INSERT INTO commit_fails VALUES('none'); END`)
+		m.exec(t, `CREATE TRIGGER fail_update AFTER UPDATE ON users BEGIN INSERT INTO commit_fails VALUES('none'); END`)
+		want("a create without an outcome", "user.created", scimBody("dave", true, 1, "org-a"), http.StatusInternalServerError)
+		want("an update without an outcome", "user.updated", scimBody("sub-a1", true, 1, "org-a"), http.StatusServiceUnavailable)
+		want("a disabling without an outcome", "user.updated", scimBody("sub-a1", false, 2, "org-a"), http.StatusServiceUnavailable)
+		m.exec(t, `DROP TRIGGER fail_insert`)
+		m.exec(t, `DROP TRIGGER fail_update`)
+		want("the disabling again", "user.updated", scimBody("sub-a1", false, 2, "org-a"), http.StatusOK)
+	}
+	want("a create that fails before its commit: the name is taken", "user.created", scimBody("staff", true, 1, "org-a"), http.StatusServiceUnavailable)
+	if err := m.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"user.created", "user.updated", "user.deleted", "user.erased", "user.mfa_reset"} {
+		for _, active := range []bool{true, false} {
+			want(event+" without a database", event, scimBody("sub-a2", active, 3, "org-a"), http.StatusServiceUnavailable)
+		}
+	}
+}
+
+// KyIdentity waits five seconds, and holds the person's updates without an answer.
+func TestWebhookAnswersInTime(t *testing.T) {
+	m, f := multiSSO(t)
+	stuck := make(chan struct{})
+	f.orgFeed = func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-stuck:
+		case <-r.Context().Done():
+		}
+	}
+	defer close(stuck)
+	start := time.Now()
+	if w := hook(t, m.srv, "user.created", scimBody("dave", true, 1, "org-new")); w.Code != http.StatusServiceUnavailable || time.Since(start) > 4900*time.Millisecond {
+		t.Fatalf("%d after %s", w.Code, time.Since(start))
+	}
+	// A removal is carried out although nobody waits for the answer any more.
+	m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	hookIn(gone, t, m.srv, "user.updated", scimBody("sub-a1", false, 2, "org-a"))
+	if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='inactive'`); n != 1 {
+		t.Fatal("not disabled")
 	}
 }
 
@@ -770,7 +932,6 @@ func TestHostedResumableUploadReservesQuota(t *testing.T) {
 		t.Fatalf("frozen report must include staged bytes: %+v %v", reports, err)
 	}
 	for _, tc := range []struct{ stale, ceiling, expires, want string }{
-		{"0", "NULL", "0", "storage_grant_missing"},
 		{"0", "0", "0", "storage_grant_missing"}, // answered unknown_org
 		{"9", "report_used", "unixepoch()-1", "storage_grant_expired"},
 	} {

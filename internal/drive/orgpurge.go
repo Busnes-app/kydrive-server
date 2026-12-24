@@ -386,11 +386,20 @@ func hidden(ctx context.Context, st objects.Store, name string) error {
 }
 
 func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
+	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
+	// What each device is told from now on, before anything goes: if this fails, nothing does.
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
+			return err
+		}
+		return s.recordEndedDevices(ctx, tx, `d.org_id=? AND EXISTS(`+deleted+`)`, org, org)
+	}); err != nil {
+		return nil, fmt.Errorf("record its devices: %w", err)
+	}
 	workspaces, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE org_id=? ORDER BY id`, org)
 	if err != nil {
 		return nil, err
 	}
-	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
 	for _, w := range workspaces {
 		var b []string
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -435,6 +444,10 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
 WHERE b.org_id=?1 AND x.checkpoint_digest IS NOT NULL UNION ALL
 SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`, org); err != nil {
+			return err
+		}
+		// Again before the devices and users go. No device can be linked meanwhile either.
+		if err := s.recordEndedDevices(ctx, tx, `d.org_id=?`, org); err != nil {
 			return err
 		}
 		counts := ""
@@ -619,6 +632,9 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 			return nil, err
 		}
 	}
+	if err := s.recordEndedDevices(ctx, tx, `d.user_id=? AND d.org_id=?`, user, org); err != nil {
+		return nil, err
+	}
 	counts := ""
 	for _, st := range []step{
 		{"", `DELETE FROM drive_view_copies WHERE user_id=?1 AND org_id=?2`},
@@ -740,29 +756,19 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	shared := map[string]bool{}
-	// Any share record marks its item shared, even one naming nobody who could keep it.
-	marked, err := column(ctx, tx, `SELECT resource_id FROM drive_shares WHERE workspace=?1 AND principal_kind IN ('user','group')`, workspace)
-	if err != nil {
-		return 0, err
-	}
-	for _, id := range marked {
-		shared[id] = true
-	}
+	// Only an item that is handed on takes what is in it along. One shared with nobody who could keep
+	// it goes, but not with what is shared inside it.
 	topmost := func(id string) bool {
 		for p := parents[id]; p != ""; p = parents[p] {
-			if shared[p] {
+			if _, ok := best[p]; ok {
 				return false
 			}
 		}
 		return true
 	}
 	byHeir := map[string][]string{}
-	for id := range shared {
-		if _, here := parents[id]; !here || !topmost(id) {
-			continue
-		}
-		if heir, ok := best[id]; ok {
+	for id, heir := range best {
+		if _, here := parents[id]; here && topmost(id) {
 			byHeir[heir] = append(byHeir[heir], id)
 		}
 	}

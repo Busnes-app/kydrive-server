@@ -320,6 +320,24 @@ func TestEraseWithNoSuccessorDeletesAll(t *testing.T) {
 	}
 }
 
+// A folder that nobody can keep goes, but not with what is shared inside it with somebody who can.
+func TestEraseHandsOnFromAFolderNobodyKeeps(t *testing.T) {
+	t.Parallel()
+	o, shared, inside, _, _ := eraseFixture(t)
+	o.exec(t, `DELETE FROM drive_shares WHERE resource_id=?`, shared.ID)
+	o.exec(t, `INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created) VALUES('gone-folder',?,'folder',?,'user','a-gone','manager','a1','now')`, shared.Workspace, shared.ID)
+	beside, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: shared.Workspace, Parent: shared.ID, Name: "notes.txt"}, blob(t, o.root, "notes"), 0)
+	noErr(t, "beside", err)
+	_, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM drive_files f JOIN drive_personal_workspaces p ON p.workspace=f.workspace WHERE f.id=? AND p.owner='a2'`, inside.ID) != 1 {
+		t.Fatal("a file shared with an active colleague went with its folder")
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_folders WHERE id=?`, shared.ID)+o.count(t, `SELECT COUNT(*) FROM drive_files WHERE id=?`, beside.ID) != 0 {
+		t.Fatal("what nobody active can keep survived")
+	}
+}
+
 func (o *orgs) exec(t *testing.T, q string, args ...any) {
 	t.Helper()
 	if _, err := o.db.Exec(q, args...); err != nil {

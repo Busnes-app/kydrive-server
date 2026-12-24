@@ -317,6 +317,20 @@ func strongOIDCContext(ctx context.Context) context.Context {
 	return oidc.ClientContext(ctx, &client)
 }
 
+// names reads a list of strings; anything else in it, or another shape, is no list.
+func names(v any) []string {
+	list, _ := v.([]any)
+	out := make([]string, 0, len(list))
+	for _, e := range list {
+		name, ok := e.(string)
+		if !ok {
+			return nil
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	var raw struct {
 		Sub               string        `json:"sub"`
@@ -325,6 +339,7 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 		Name              string        `json:"name"`
 		PreferredUsername string        `json:"preferred_username"`
 		Role              string        `json:"role"`
+		Roles             any           `json:"roles"`
 		OrgID             string        `json:"org_id"`
 		ExportOnly        bool          `json:"export_only"`
 		AuthTime          int64         `json:"auth_time"`
@@ -346,5 +361,5 @@ func claimsFromIDToken(idToken *oidc.IDToken) (*IdentityClaims, error) {
 	if username == "" {
 		username = raw.Sub
 	}
-	return &IdentityClaims{Subject: raw.Sub, Email: raw.Email, Name: raw.Name, PreferredUsername: username, Role: raw.Role, OrgID: raw.OrgID, ExportOnly: raw.ExportOnly, SessionID: raw.SID, IssuedAt: idToken.IssuedAt, AuthTime: authTime, ACR: raw.ACR, AMR: raw.AMR, Issuer: idToken.Issuer, Keyring: raw.Keyring}, nil
+	return &IdentityClaims{Subject: raw.Sub, Email: raw.Email, Name: raw.Name, PreferredUsername: username, Role: raw.Role, Roles: names(raw.Roles), OrgID: raw.OrgID, ExportOnly: raw.ExportOnly, SessionID: raw.SID, IssuedAt: idToken.IssuedAt, AuthTime: authTime, ACR: raw.ACR, AMR: raw.AMR, Issuer: idToken.Issuer, Keyring: raw.Keyring}, nil
 }

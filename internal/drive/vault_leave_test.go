@@ -108,7 +108,7 @@ func TestHostedVaultFitsTheOrgPool(t *testing.T) {
 	id := plantVault(t, o.db, "org-a", uuid.NewString(), [2]string{"a-gone", vault.Manager})
 	noErr(t, "within the grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
 	o.exec(t, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0 WHERE id='org-a'`)
-	wantQuota(t, "no grant", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
+	wantWaiting(t, "no grant yet", drive.VaultFits(o.ctx, o.d, "org-a", id, 1))
 	// Its trash still ages out under the drive-wide trash age.
 	file := uuid.NewString()
 	o.exec(t, `INSERT INTO drive_vault_file_states(org_id,vault_id,file_id,state,at,statement) VALUES('org-a',?,?,'trashed',?,'{}')`, id, file, time.Now().Add(-48*time.Hour).Unix())

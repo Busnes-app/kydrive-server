@@ -26,7 +26,8 @@ type User struct {
 }
 
 // DirectoryUser is what a directory may assert about an account. It has no role: new accounts
-// are "user" and application administration is an operator grant (SetDirectoryRole).
+// are "user" and application administration is an operator grant (SetDirectoryRole), or on a multi-tenant
+// server what the sign-in says (SetTokenRole).
 // ID empty creates a Provider ("scim" or "kysignon") account; otherwise it updates that
 // directory account. A nonzero Revision (the directory's per-account version) applies only when
 // newer than the account's last applied one, else ErrStale.
@@ -42,6 +43,8 @@ type DirectoryUser struct {
 	// end. The account is refused (drive.ErrOrgNotActive) and nothing it holds is revoked. One
 	// whose access already ended stays ended.
 	Paused bool
+	// KeepFiles, with Active false: linked devices are unlinked but not told to wipe.
+	KeepFiles bool
 	// KeepStatus: this update of an account says nothing about its access (Active and Paused are
 	// not read). Its status stays as the row has it, so an edit of a name never ends or lifts a
 	// pause, nor lifts a disablement, one that came in meanwhile included.
