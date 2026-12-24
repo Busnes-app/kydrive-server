@@ -19,7 +19,10 @@ type IdentityClaims struct {
 	Name              string `json:"name"`
 	PreferredUsername string `json:"preferred_username"`
 	Role              string `json:"role,omitempty"`
-	Provider          string `json:"provider"` // "kysignon", "oidc", "saml"
+	// Roles are the user's roles in this app only; a claim of any other shape than a list of
+	// names grants nothing.
+	Roles    []string `json:"-"`
+	Provider string   `json:"provider"` // "kysignon", "oidc", "saml"
 	// OrgID is a multi-tenant KyIdentity's org_id claim; a single-tenant one sends none.
 	OrgID string `json:"-"`
 	// ExportOnly restricts a verified multi-tenant login to personal data export.

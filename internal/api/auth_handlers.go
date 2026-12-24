@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
-	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -22,9 +20,18 @@ type LoginRequest struct {
 	Username     string `json:"username"`
 	Password     string `json:"password"`
 	CaptchaToken string `json:"captcha_token,omitempty"`
-	// ProofToken is the solved proof_required challenge, needed once the account's fleet-wide
-	// guess window is spent (allowGuess).
-	ProofToken string `json:"proof_token,omitempty"`
+}
+
+// passwords answers a password route as if it did not exist on a multi-tenant server, which signs
+// people in through KyIdentity only: 404 before the body is read.
+func (s *Server) passwords(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.multi() {
+			s.writeError(w, http.StatusNotFound, "Not found")
+			return
+		}
+		next(w, r)
+	}
 }
 
 // dummyHash is verified for unknown accounts so their timing matches a real one.
@@ -81,15 +88,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// An exhausted client window looks like a wrong password, and only to that client. In
-	// multi-tenant PostgreSQL a spent fleet window asks every client for a costly proof per
-	// guess instead (allowGuess): it slows guessing and never locks the owner out.
-	switch s.allowGuess(r, req.Username, req.ProofToken) {
-	case guessRefused:
+	// An exhausted client window looks like a wrong password, and only to that client.
+	if !s.allowGuess(r, req.Username) {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
-		return
-	case guessNeedsProof:
-		s.writeProofRequired(w)
 		return
 	}
 
@@ -110,18 +111,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
-	breakGlass := s.multi()
-	need := store.Member
-	if breakGlass {
-		if user.SSOProvider != "local" {
-			s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
-			return
-		}
-		need = store.Admin
-	}
-	// The account's status and its org's hold in one read: during a restore replay the row may
-	// not be current yet, and its status is no answer until the hold ends.
-	switch err := store.Standing(r.Context(), s.store, user, need); {
+	// The account's status and a hold of the cell in one read.
+	switch err := store.Standing(r.Context(), s.store, user, store.Member); {
 	case errors.Is(err, drive.ErrDenied):
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
@@ -133,16 +124,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.refundGuess(r, req.Username) // not a guess
 		s.writeError(w, http.StatusInternalServerError, "Authentication error")
 		return
-	}
-	if breakGlass {
-		if err := s.store.Audit().LogAudit(r.Context(), &store.AuditRecord{
-			UserID: user.ID, Action: "auth.break_glass_login", Resource: "session",
-		}); err != nil {
-			log.Printf("break-glass sign-in refused: audit not recorded: %s", qmark.LogText(err))
-			s.refundGuess(r, req.Username)
-			s.writeError(w, http.StatusInternalServerError, "Authentication error")
-			return
-		}
 	}
 	s.rightGuess(r, req.Username) // the account windows count guesses, not sign-ins
 

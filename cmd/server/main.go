@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/backup"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -361,10 +363,16 @@ func runServer() {
 
 // writeInitialAdminPassword stores a generated bootstrap password in a new 0600 file, so it never
 // reaches a log. O_EXCL refuses to overwrite a file left by an earlier bootstrap.
-// bootstrapAdmin creates the administrator of an empty database, in the staff org on a
-// multi-tenant one. Count and create are one locked transaction (CreateFirstUser), so of
+// bootstrapAdmin creates the administrator of an empty database. A multi-tenant server has no
+// local accounts (KyIdentity decides who is an administrator), so there it ends any it finds. Count and create are one locked transaction (CreateFirstUser), so of
 // replicas starting together exactly one creates it and the rest start without it.
 func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
+	if st.Drive() != nil && st.Drive().Multi() {
+		if err := st.Users().EndLocalAccounts(ctx); err != nil {
+			return fmt.Errorf("failed to end the local accounts: %w", err)
+		}
+		return nil
+	}
 	if count, err := st.Users().CountUsers(ctx); err != nil || count > 0 {
 		if err != nil {
 			return fmt.Errorf("failed to count users: %w", err)
@@ -506,6 +514,12 @@ func runBackup(ctx context.Context, cfg *config.Config, st store.Store) (recover
 // payload collection honour shutdown; sealing and upload do not, and done is closed only once
 // the loop is between runs, so SIGTERM cannot land between KyRecovery storing a capsule and the receipt being written.
 func backupLoop(ctx context.Context, cfg *config.Config, st store.Store) {
+	if cfg.Database.Tenancy == drive.TenancyMulti {
+		if left := backup.Configured(cfg, backup.Settings(ctx, st.Settings())); len(left) > 0 {
+			log.Printf("[BACKUP] off on a multi-tenant server; ignored: %s", strings.Join(left, ", "))
+		}
+		return
+	}
 	// Built once: a deployment key that cannot seal is a configuration fault, not a run that
 	// might succeed next minute. Run never gets far enough to stamp the attempt, so retrying
 	// would log and audit a failure every tick forever.
@@ -643,6 +657,9 @@ func runInitAdmin(args []string) {
 		log.Fatalf("DB error: %v", err)
 	}
 	defer st.Close()
+	if st.Drive() != nil && st.Drive().Multi() {
+		log.Fatal(store.ErrIdentityRoles)
+	}
 
 	hash, err := password.Hash(*passwordFlag)
 	if err != nil {
