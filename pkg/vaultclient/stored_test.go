@@ -29,6 +29,7 @@ import (
 func storedVault(t *testing.T) (*treeVault, *feedWitness, string) {
 	t.Helper()
 	v := newTreeVault(t)
+	v.old = true
 	f := newFeedWitness(t, v)
 	folder, file, gone := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "Reports"})
@@ -54,6 +55,7 @@ func storedVault(t *testing.T) (*treeVault, *feedWitness, string) {
 	if err := v.mgr.VerifyFeed(v.tree, v.entries[len(v.entries)-1:]); err != nil {
 		t.Fatal(err)
 	}
+	v.old = false // changes name their place from here on
 	v.version(file, 4)
 	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FileItem, Item: file})
 	v.change(v.mgr, v.tree, TreeChange{Action: Restore, Kind: FileItem, Item: file})
@@ -312,7 +314,7 @@ func ruled(path string, standard bool) bool {
 // module is built from, assembly included; comments and layout do not count, compiler directives do. The
 // digest is that of the Go release in go.mod, which builds the module: another one here says nothing.
 func TestStoredRulesVersion(t *testing.T) {
-	const want = "1 8ecc1ec62dd8bc425292d1e432379d08ce66b39ddce26c9cf1c14372a9f0751a"
+	const want = "2 0a9a0c948e55aa22295cf9f91fff979c962ed0f4732d1092aa92a71f5bd20fb4"
 	list := func(args ...string) *json.Decoder {
 		cmd := exec.Command("go", append([]string{"list", "-json=ImportPath,Standard,Dir,GoFiles,SFiles,CgoFiles"}, args...)...)
 		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=")

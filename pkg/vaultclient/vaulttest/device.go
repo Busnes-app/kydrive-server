@@ -23,6 +23,7 @@ type Result struct {
 	NotRecorded bool               `json:"not_recorded,omitempty"`
 	Held        bool               `json:"held,omitempty"`
 	Intents     map[string]string  `json:"intents,omitempty"`
+	Late        string             `json:"late,omitempty"`
 	Ack         string             `json:"ack,omitempty"`
 	Restart     *vault.FeedRestart `json:"restart,omitempty"`
 	IntentID    string             `json:"intent_id,omitempty"`
@@ -101,7 +102,7 @@ func (m *MemoryStorage) Update(set map[string][]byte, remove []string) error {
 }
 
 // Reference is the pkg/vaultclient client over a Storage, with the browser's key names:
-// kydrive-vault-head, -feed, -cancelled and -intent (spec §4.4); the cancelled count, the
+// kydrive-vault-head, -feed, -cancelled, -intent (spec §4.4) and -refused (State.Refused); the cancelled count, the
 // record pin, the generation floor and acknowledgements under kydrive-vault-cancelled-recorded,
 // kydrive-vault-seen, kydrive-vault-seen-generation and kydrive-vault-ack.
 type Reference struct {
@@ -161,7 +162,7 @@ func (r *Reference) Seed(s State) error {
 		}
 		remove = append(remove, old...)
 	}
-	remove = append(remove, r.key("head"), r.key("feed"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey(), r.generationKey())
+	remove = append(remove, r.key("head"), r.key("feed"), r.key("refused"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey(), r.generationKey())
 	set := map[string][]byte{r.key("cancelled-recorded"): []byte(strconv.Itoa(s.CancelledRecorded))}
 	put := func(k string, v any) {
 		data, _ := json.Marshal(v)
@@ -184,6 +185,9 @@ func (r *Reference) Seed(s State) error {
 	}
 	for id, text := range s.Intents {
 		set[r.intentPrefix()+id] = []byte(text)
+	}
+	if len(s.Refused) > 0 {
+		put(r.key("refused"), s.Refused)
 	}
 	for _, a := range s.Acks {
 		set[r.ackPrefix()+a] = []byte("1")
@@ -245,6 +249,11 @@ func (r *Reference) Snapshot() (State, error) {
 			s.Intents = map[string]string{}
 		}
 		s.Intents[strings.TrimPrefix(k, r.intentPrefix())] = string(data)
+	}
+	if data, ok, err := r.storage.Get(r.key("refused")); err != nil {
+		return State{}, err
+	} else if ok && json.Unmarshal(data, &s.Refused) != nil {
+		s.Refused = nil // they protect nothing, so a damaged list closes nothing
 	}
 	acks, err := r.storage.Keys(r.ackPrefix())
 	if err != nil {
@@ -789,6 +798,8 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	// Reconcile every stored intent (§4.4).
 	res := Result{Code: OK, Intents: map[string]string{}, Reduced: reduced}
 	var publish, cancelled []vaultclient.WriteIntent
+	aside, late := r.aside(o, head)
+	res.Late = late
 	var evidence []vaultclient.SeenEvidence
 	for _, intent := range o.intents {
 		outcome, err := o.session.SettleIntent(o.tree, intent, "", &o.cancelled)
@@ -811,6 +822,17 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 		case vaultclient.IntentPublish:
 			publish = append(publish, intent)
 			res.Intents[intent.ID] = IntentKeep // until the record holds it
+		case vaultclient.IntentDead:
+			// Nothing to record: no feed can hold it any more. Only while the head is still its base
+			// does that rest on the server's word, so it is kept aside to say so if it comes.
+			if intent.Base == head {
+				aside = append(aside, string(intent.Encode()))
+			}
+			set, remove := r.asideWrite(aside)
+			if err := r.storage.Update(set, append(remove, r.intentPrefix()+intent.ID)); err != nil {
+				return Result{}, err
+			}
+			res.Intents[intent.ID] = IntentDead
 		case vaultclient.IntentCancelled:
 			// The list and its count are stored first. The intent goes only once the record
 			// holds its evidence too, so the evidence always exists somewhere other devices see.
@@ -938,7 +960,7 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 		res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || slot.Held, o.session, o.tree
 		return res, nil
 	}
-	set := map[string][]byte{}
+	set, remove := r.asideWrite(aside)
 	put := func(k string, v any) {
 		data, _ := json.Marshal(v)
 		set[k] = data
@@ -952,7 +974,6 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	for _, a := range o.acks {
 		set[r.ackPrefix()+a] = []byte("1")
 	}
-	var remove []string
 	for _, in := range publish {
 		remove = append(remove, r.intentPrefix()+in.ID)
 		res.Intents[in.ID] = IntentPublished
@@ -972,6 +993,34 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	}
 	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull || slot.Held, o.session, o.tree
 	return res, nil
+}
+
+// maxAside bounds the writes kept aside at one head: they only give the user a sentence.
+const maxAside = 16
+
+// aside is what stays of the writes kept aside (State.Refused) now that the feed is at head: those made
+// for it. late is the item of one the feed holds after all.
+func (r *Reference) aside(o *opened, head vault.Head) (stay []string, late string) {
+	for _, text := range o.state.Refused {
+		var in vaultclient.WriteIntent
+		if json.Unmarshal([]byte(text), &in) != nil {
+			continue
+		}
+		if in.Base == head {
+			stay = append(stay, text)
+		} else if o.tree.Holds(in.Head) {
+			late = in.Item
+		}
+	}
+	return stay, late
+}
+
+func (r *Reference) asideWrite(aside []string) (set map[string][]byte, remove []string) {
+	if len(aside) == 0 {
+		return map[string][]byte{}, []string{r.key("refused")}
+	}
+	data, _ := json.Marshal(aside[max(0, len(aside)-maxAside):])
+	return map[string][]byte{r.key("refused"): data}, nil
 }
 
 // showUnrecorded is a read-only device's open (Config.ReadOnly) of the head every floor, the record

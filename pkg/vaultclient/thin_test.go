@@ -114,6 +114,7 @@ func TestAlteredAutoFlagRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	auto.Manifest, manual.Manifest = must(v.mgr.SignRevision(v.tree, auto.Manifest)), must(v.mgr.SignRevision(v.tree, manual.Manifest))
 	if !auto.Manifest.Auto || auto.Manifest.TimeMS == 0 || manual.Manifest.Auto || manual.Manifest.TimeMS != 0 {
 		t.Fatalf("sealed auto %+v, manual %+v", auto.Manifest, manual.Manifest)
 	}
@@ -144,7 +145,8 @@ func TestThinPurgesByManager(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		v.push(vault.FeedEntry{Revision: &sealed.Manifest})
+		signed := must(v.mgr.SignRevision(v.tree, sealed.Manifest))
+		v.push(vault.FeedEntry{Revision: &signed})
 		if err := v.mgr.VerifyFeed(v.tree, v.entries[len(v.entries)-1:]); err != nil {
 			t.Fatal(err)
 		}

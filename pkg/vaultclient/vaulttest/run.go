@@ -122,6 +122,8 @@ func Check(sc Scenario, step Step, got Result, tr *ServedTransport, before, afte
 		return fmt.Errorf("writes held %v, want %v", got.Held, want.Held)
 	case len(got.Intents)+len(want.Intents) > 0 && !maps.Equal(got.Intents, want.Intents):
 		return fmt.Errorf("intents %v, want %v", got.Intents, want.Intents)
+	case got.Late != want.Late:
+		return fmt.Errorf("saved after all %q, want %q", got.Late, want.Late)
 	case got.Ack != want.Ack:
 		return fmt.Errorf("asks to acknowledge %q, want %q", got.Ack, want.Ack)
 	case (got.Restart == nil) != (want.Restart == nil):
@@ -229,6 +231,8 @@ func sameState(want, got State) error {
 		return fmt.Errorf("cancelled count %d, want %d", got.CancelledRecorded, want.CancelledRecorded)
 	case !slices.Equal(slices.Sorted(maps.Keys(got.Intents)), slices.Sorted(maps.Keys(want.Intents))):
 		return fmt.Errorf("intents %v, want %v", slices.Sorted(maps.Keys(got.Intents)), slices.Sorted(maps.Keys(want.Intents)))
+	case !slices.EqualFunc(got.Refused, want.Refused, sameJSON):
+		return fmt.Errorf("refused writes %v, want %v", got.Refused, want.Refused)
 	case !slices.Equal(slices.Sorted(slices.Values(got.Acks)), slices.Sorted(slices.Values(want.Acks))):
 		return fmt.Errorf("acknowledgements %v, want %v", got.Acks, want.Acks)
 	}
