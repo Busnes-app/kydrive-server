@@ -69,6 +69,10 @@ Interface and behaviour changes, newest first.
   then: a confirmed removal, and an account or organization deleted for good. An administrator's locked "keep files" policy goes on counting here, also for a device
   that an earlier disabling, lifted since, had told to remove its files. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
+- **KyIdentity's account updates are repeated after an outage.** The directory webhook answers `503`
+  instead of `500` when an update can't be applied now, and within four seconds, so that KyIdentity
+  sends it again by itself. On a multi-tenant server that includes a new account whose organization
+  KyDrive doesn't know yet: it reads the organizations at once, and usually needs no second update.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
