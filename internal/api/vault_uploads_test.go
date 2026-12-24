@@ -52,7 +52,7 @@ type uploadVault struct {
 	cp                vault.Checkpoint
 	mgrPrint, edPrint string
 	tree              vault.TreeHead
-	kind              vault.Kind // "" is a workspace's
+	kind              vault.Kind
 }
 
 func newUploadVault(t *testing.T) *uploadVault {
@@ -1010,7 +1010,7 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	v := &uploadVault{t: t, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
+	v := &uploadVault{t: t, kind: vault.Workspace, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
 	var err error
 	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), v.witnessKey, v.publisher.Public()); err != nil {
 		t.Fatal(err)

@@ -200,6 +200,14 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `GET .../workspace-members` call the drive store (`drive/vault_workspace.go`). `driveError`
   answers `drive.ErrEncrypted` 409 "This workspace is end-to-end encrypted"; the new-document
   route and guest uploads do not take it for a name clash.
+- People folders (`people_folders.go`, multi-tenant only, `vaultDevice` routes under
+  `/api/drive/people-folders`): `GET` lists the caller's, `POST` `{record, name}` makes one whole or
+  not at all (the same request again answers the same receipt), `GET /{id}/members`, `PUT /{id}/name`,
+  `POST /{id}/leave`, `DELETE /{id}` and `POST /{id}/restore`. Everything else about them goes
+  through the vault routes. Two refusals carry a `code` for the page: `key_change` (nobody writes
+  until a manager has changed the key; the relay answers it too) and `last_manager`.
+  `GET /api/vault/config` reports `people_folders`, whether new ones can be made.
+  `people_folders_test.go` checks each rule on every way to read, with an editor already open.
 
 - Vault version bodies are streamed ciphertext. Device signing covers the body digest and the
   member signs the revision manifest. The relay uses a short-lived, MACed bearer scoped to a

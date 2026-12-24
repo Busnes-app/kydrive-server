@@ -233,6 +233,35 @@ func TestTheLastManagerStays(t *testing.T) {
 	}
 }
 
+// Of the last two people who leave at the same time, one is the last and takes the folder with them.
+func TestTheLastTwoLeaveAtOnce(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	type left struct {
+		deleted bool
+		err     error
+	}
+	got := make(chan left, 2)
+	go func() {
+		deleted, err := v.st.Drive().LeavePeopleFolder(t.Context(), "usr_upzed", v.head.Vault)
+		got <- left{deleted, err}
+	}()
+	// The manager tries until somebody else can manage it or nobody else is left.
+	go func() {
+		for {
+			deleted, err := v.st.Drive().LeavePeopleFolder(t.Context(), "usr_upmgr", v.head.Vault)
+			if !errors.Is(err, drive.ErrLastManager) {
+				got <- left{deleted, err}
+				return
+			}
+		}
+	}()
+	a, b := <-got, <-got
+	if a.err != nil || b.err != nil || a.deleted == b.deleted {
+		t.Fatalf("%+v %+v", a, b)
+	}
+}
+
 // The folder outlives the erasure of its only manager, for reading. With the last person who can open
 // it, it goes too: at once when they are erased, after the trash age when they leave.
 func TestPeopleFolderAfterAnErasure(t *testing.T) {
@@ -321,6 +350,7 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	}
 	restore()
 	c.expect("restored", c.ed, true)
+	c.call(c.ed, "GET", at+"/feed", nil, 409) // the list may name somebody removed since
 	confirm := func(cp vault.Checkpoint, want int) {
 		t.Helper()
 		c.call(c.ed, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": cp}), want)
@@ -334,6 +364,7 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	c.cp, c.doc.cp = fresh, fresh
 	c.call(c.ed, "POST", at+"/replay", vaultJSON(vault.Replay{Checkpoint: fresh}), 200)
 	c.expect("the members confirmed", c.ed, true)
+	c.call(c.ed, "GET", at+"/feed", nil, 200) // what there is to confirm
 	confirm(before, 409) // from before the restore
 	other := files.Head
 	other.Sequence++
@@ -348,6 +379,21 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	c.coded("key_change", c.ed, "POST", at+"/files/"+op.File+"/deletions", vaultJSON(map[string]any{"deletion": op, "checkpoint": c.cp}))
 	restore()
 	c.expect("restored again", c.ed, true)
+}
+
+// A manager opens the folder again also while somebody's key is to be changed out of it.
+func TestRestoredPeopleFolderWithAKeyChangeDue(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	at := "/api/vaults/" + c.head.Vault
+	c.call(c.ed, "POST", peopleFolders+"/"+c.head.Vault+"/leave", nil, 200)
+	execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=`+strconv.FormatInt(time.Now().UnixMilli()-1, 10))
+	time.Sleep(2 * time.Millisecond)
+	c.expect("restored", c.mgrA, true)
+	c.call(c.mgrA, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": c.forwardFeed(c.mgrA, 0)}), 204)
+	c.want("opened", c.mgrA, readable)
+	c.remove()
+	c.put(c.mgrA, "usr_upmgr", c.mgrKey, c.doc.doc.File, 2, c.seal([]byte("two")))
 }
 
 // A member gives back member changes that the restore lost, also those of a people folder, and the

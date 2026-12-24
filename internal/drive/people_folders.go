@@ -39,7 +39,7 @@ CREATE TABLE drive_people_folders(
 );
 CREATE TABLE drive_people_members(
  org_id TEXT NOT NULL, vault_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, left_at BIGINT NOT NULL DEFAULT 0,
- PRIMARY KEY(org_id,vault_id,user_id), FOREIGN KEY(org_id,vault_id) REFERENCES drive_people_folders(org_id,vault_id) ON DELETE CASCADE
+ PRIMARY KEY(org_id,vault_id,user_id), FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id) ON DELETE CASCADE
 );
 CREATE INDEX drive_people_members_user ON drive_people_members(org_id,user_id);
 ` + d.trigger("drive_vaults_kind_fixed", "UPDATE OF kind", "drive_vaults", "NEW.kind<>OLD.kind", errOrg+" the kind of a vault is immutable") +

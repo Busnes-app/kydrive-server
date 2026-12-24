@@ -30,8 +30,13 @@ Interface and behaviour changes, newest first.
 - **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
   takes 0.14 s instead of 0.8 s.
 - **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
-  and `Session.Kind` says what the founder signed. KyDrive serves `Workspace` vaults only, so
-  nothing changes for people. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
+  and `Session.Kind` says what the founder signed. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
+- **The server side of encrypted folders that people share with each other**, for multi-tenant servers.
+  Off by default (`KYDRIVE_PEOPLE_FOLDERS`), and the pages to use it come later. Such a folder needs
+  no administrator and no workspace: its managers decide who is in it. Whoever leaves can open nothing
+  more at once, and the others only read until a manager's page has made a new key. Switch it on only
+  when every replica runs this release, and don't go back to an older one afterwards
+  (`docs/VAULT-INTEGRATION.md`, "People folders").
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their

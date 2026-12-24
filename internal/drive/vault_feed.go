@@ -412,9 +412,12 @@ func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.
 			return err
 		}
 		lift, action := `feed_restored=0`, "vault.feed_confirmed"
-		if _, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Manager]); errors.Is(err, vault.ErrDenied) && kind == vault.People {
+		_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
+		if errors.Is(err, vault.ErrDenied) && kind == vault.People {
 			lift, action = `feed_read=feed_restored`, "vault.feed_confirmed_reading"
 			err = vaultWritable(ctx, tx, record.Org, id)
+		} else if errors.Is(err, vault.ErrKeyChange) {
+			err = nil // the manager opens the folder first, and then changes the key
 		}
 		if err != nil {
 			return err
