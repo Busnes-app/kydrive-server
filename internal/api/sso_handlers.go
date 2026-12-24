@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -268,20 +269,17 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	user, err := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject)
-	if err == nil {
-		if ok, orgErr := s.inOrg(r, user, org, "sign-in"); orgErr != nil {
-			fail(http.StatusInternalServerError, "Authentication error")
-			return
-		} else if !ok {
-			fail(http.StatusForbidden, "User account not provisioned")
-			return
-		}
-	}
 	if errors.Is(err, store.ErrNotFound) && (s.config.SSO.AutoProvision || multi) && !exportOnly {
 		user, err = s.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{
 			Provider: "kysignon", Subject: claims.Subject, Username: claims.PreferredUsername,
 			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org,
 		})
+		if errors.Is(err, store.ErrAlreadyExists) {
+			// Two first sign-ins at once make one account, and this one lost. Else the name is taken.
+			if made, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); lookupErr == nil {
+				user, err = made, nil
+			}
+		}
 		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) {
 			fail(http.StatusForbidden, "User account not provisioned")
 			return
@@ -300,7 +298,21 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		fail(http.StatusInternalServerError, "Authentication error")
 		return
 	}
+	if ok, err := s.inOrg(r, user, org, "sign-in"); err != nil {
+		fail(http.StatusInternalServerError, "Authentication error")
+		return
+	} else if !ok {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return
+	}
 
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return
+	} else if err != nil {
+		fail(http.StatusInternalServerError, "Authentication error")
+		return
+	}
 	need := store.Member
 	if exportOnly {
 		need = store.Exporter
@@ -342,6 +354,28 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	http.Redirect(w, r, back, http.StatusFound)
+}
+
+// adminRole is the KyIdentity app role that makes a person of the staff org an administrator here.
+const adminRole = "kydrive.admin"
+
+// tokenRole makes a verified ID token of a multi-tenant KyIdentity decide the account's role: an
+// administrator only in the staff org and with adminRole, else an ordinary user. Every request reads
+// the role again, so taking it away ends it in open sessions too. The caller has checked the org, and
+// goes on with the account this returns, as it is stored now: u still has the role from before.
+func (s *Server) tokenRole(ctx context.Context, u *store.User, claims *sso.IdentityClaims) (*store.User, error) {
+	if !s.multi() {
+		return u, nil
+	}
+	role, staff := "user", s.store.Drive().LocalOrg()
+	if staff != "" && claims.OrgID == staff && !claims.ExportOnly &&
+		claims.Issuer == strings.TrimRight(s.config.SSO.KySignOnIssuer, "/") && slices.Contains(claims.Roles, adminRole) {
+		role = "admin"
+	}
+	if err := s.store.Users().SetTokenRole(ctx, u.ID, claims.Subject, role); err != nil {
+		return nil, err
+	}
+	return s.store.Users().GetUserByID(ctx, u.ID)
 }
 
 // inOrg reports whether account u is in org, which a multi-tenant directory asserted at entry.
@@ -415,6 +449,13 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 	}
 	if !same {
 		s.writeError(w, http.StatusForbidden, "That KyIdentity account is not the one signed in here")
+		return
+	}
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
+		return
+	} else if err != nil {
+		s.writeUnavailable(w, err)
 		return
 	}
 	// One minute of clock skew either way; a missing auth_time never passes.

@@ -60,7 +60,7 @@ type Server struct {
 	// leases holds per-replica leased chunks drawn from shared_windows via TakeBatch
 	// (allowLeased), enforcing fleet-wide ceilings without a DB round-trip per request.
 	leases map[string]budgetLease
-	// shared replaces attempts, deviceNonces, powSpent and the KyPost replay guard
+	// shared replaces attempts, deviceNonces and the KyPost replay guard
 	// in multi-tenant PostgreSQL, where every replica must see them (store.Shared).
 	shared *store.Shared
 	// vaultBudget is the vault routes' request budgets (vault.go).
@@ -239,11 +239,6 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 		s.csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' " + extra + "; frame-src 'self' " + extra + "; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 	}
 	s.collecting, s.stopCollecting = context.WithCancel(context.Background())
-	if s.shared != nil {
-		// A salt stays spent through its expiry second, the last one verifyPoW accepts.
-		s.powSpent.Spend = func(salt string, expires int64) bool { return s.spend("pow", salt, time.Unix(expires+1, 0)) }
-	}
-
 	s.openObjects()
 	s.loadExemptNetworks()
 	s.newKyPost()
@@ -576,99 +571,26 @@ func (s *Server) accountKey(kind, username string, r *http.Request) string {
 	return kind + ":" + strings.ToLower(username) + "|" + s.limiterAddr(r)
 }
 
-// Password guesses against one account: the client's window (accountKey) and, where per-address
-// windows are replica-keyed, a fleet-wide window keyed on the account alone.
+// Password guesses against one account, per client (accountKey).
 const (
 	clientGuessLimit = 10
-	fleetGuessLimit  = 20
 	guessWindow      = 15 * time.Minute
-	// guessProofFactor raises the CAPTCHA difficulty for the proof a guess needs once the
-	// account's fleet window is spent: ten times the sign-in puzzle's work per guess.
-	guessProofFactor = 10
 )
 
-// fleetGuessKey is the address-free window on password guesses against username. Only
-// multi-tenant PostgreSQL keeps it: there every replica hashes addresses under its own key, so
-// accountKey binds per replica, and this shared window covers every client and replica
-// together. Single-process installs hold every window under one key, so the per-client window
-// is exact there.
-func fleetGuessKey(username string) string { return "login-account:" + strings.ToLower(username) }
-
-type guessVerdict int
-
-const (
-	guessAllowed    guessVerdict = iota
-	guessRefused                 // the client's own window is spent (single-process installs)
-	guessNeedsProof              // a window is spent (multi-tenant) and no valid proof came with it
-)
-
-// guessProofDifficulty is the proof-of-work difficulty a guess needs past the fleet window.
-func (s *Server) guessProofDifficulty() int {
-	base := s.config.Captcha.DifficultyPoW
-	if base <= 0 {
-		base = 20000 // GeneratePoWChallenge's default
-	}
-	return base * guessProofFactor
-}
-
-// allowGuess reserves one password guess against username: the client's account window and,
-// in multi-tenant PostgreSQL, the fleet-wide one. There a spent window, the client's or the
-// fleet's, slows guessing and never locks out: the guess goes ahead only with proof, a
-// single-use proof-of-work solution (spent on every replica) at guessProofDifficulty, so the
-// right password still works for whoever pays it, even from an address a guesser shares. A
-// refusal hands back what it reserved, since nothing was guessed. Single-process installs keep
-// the plain per-client window, which a guess from elsewhere never touches.
-func (s *Server) allowGuess(r *http.Request, username, proof string) guessVerdict {
-	client := s.accountKey("login-user", username, r)
-	if s.shared == nil {
-		if !s.allowAttempt(client, clientGuessLimit, guessWindow) {
-			return guessRefused
-		}
-		return guessAllowed
-	}
-	clientOK := s.allowAttempt(client, clientGuessLimit, guessWindow)
-	fleetOK := s.allowAttempt(fleetGuessKey(username), fleetGuessLimit, guessWindow)
-	if (!clientOK || !fleetOK) &&
-		(proof == "" || !s.powSpent.VerifyAtLeast(proof, s.config.Security.SessionSecret, s.guessProofDifficulty())) {
-		s.refundAttempt(client)
-		s.refundAttempt(fleetGuessKey(username))
-		return guessNeedsProof
-	}
-	return guessAllowed
-}
-
-// writeProofRequired answers a guess that needs proof with a fresh challenge at the raised
-// difficulty: 403 proof_required. It is not a lockout; the solved challenge goes back as
-// proof_token with the next attempt.
-func (s *Server) writeProofRequired(w http.ResponseWriter) {
-	challenge, err := auth.GeneratePoWChallenge(s.guessProofDifficulty(), s.config.Security.SessionSecret)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, "Failed to generate PoW challenge")
-		return
-	}
-	s.writeJSON(w, http.StatusForbidden, map[string]any{
-		"error":     "Solve the security check to try this account's password again",
-		"code":      "proof_required",
-		"challenge": challenge,
-	})
+// allowGuess reserves one password guess against username in the client's account window, which a
+// guess from elsewhere never touches. A multi-tenant server has no password routes (passwordRoute).
+func (s *Server) allowGuess(r *http.Request, username string) bool {
+	return s.allowAttempt(s.accountKey("login-user", username, r), clientGuessLimit, guessWindow)
 }
 
 // refundGuess returns a reserved guess the request did not spend (an internal error).
 func (s *Server) refundGuess(r *http.Request, username string) {
 	s.refundAttempt(s.accountKey("login-user", username, r))
-	if s.shared != nil {
-		s.refundAttempt(fleetGuessKey(username))
-	}
 }
 
-// rightGuess settles a correct password: the client's window resets, and the fleet window gets
-// back the one attempt this request reserved. It never resets, so an owner signing in does not
-// hand a distributed guesser a fresh budget.
+// rightGuess settles a correct password: the client's window resets.
 func (s *Server) rightGuess(r *http.Request, username string) {
 	s.resetAttempts(s.accountKey("login-user", username, r))
-	if s.shared != nil {
-		s.refundAttempt(fleetGuessKey(username))
-	}
 }
 
 func (s *Server) routes() {
@@ -677,11 +599,11 @@ func (s *Server) routes() {
 		s.publicLinkRoutes()
 	}
 	// Auth
-	s.mux.HandleFunc("/api/auth/pow-challenge", s.handlePoWChallenge)
-	s.mux.HandleFunc("/api/auth/login", s.handleLogin)
+	s.mux.Handle("/api/auth/pow-challenge", passwordRoute(s.handlePoWChallenge))
+	s.mux.Handle("/api/auth/login", passwordRoute(s.handleLogin))
 	s.mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("/api/auth/me", s.handleMe)
-	s.mux.HandleFunc("/api/auth/change-password", s.handleChangePassword)
+	s.mux.Handle("/api/auth/change-password", passwordRoute(s.handleChangePassword))
 	s.mux.HandleFunc("PUT /api/auth/preferences", s.requireAuthenticated(s.handleSetPreferences))
 	s.mux.HandleFunc("GET /api/suite/apps", s.requireAuthenticated(s.handleSuiteApps))
 	// KyPost's signed routes (kypost.go); the ticket upload is ServeHTTP's. Tickets store
@@ -689,7 +611,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/suite/kypost/upload-tickets", s.plaintext(s.kypostSigned(kypostEventTicket, 60, s.kypostTicket)))
 	s.mux.HandleFunc("POST /api/suite/kypost/status", s.kypostSigned(kypostEventStatus, 120, s.kypostStatusRoute))
 	s.mux.HandleFunc("GET /api/settings/kypost", s.platformAdmin(s.handleKyPostStatus))
-	s.mux.HandleFunc("POST /api/auth/step-up", s.requireAuthenticated(s.handleStepUp))
+	s.mux.Handle("/api/auth/step-up", passwordRoute(s.requireAuthenticated(s.handleStepUp)))
 
 	// SSO
 	s.mux.HandleFunc("POST /api/sso/route", s.handleSignInRoute)
@@ -704,14 +626,14 @@ func (s *Server) routes() {
 	// recent step-up for the routes that send a capsule, or the key that opens one, off the install.
 	// Method patterns: only the declared method reaches a handler. Export is a POST so the
 	// CSRF check covers a download that carries the whole instance.
-	s.mux.HandleFunc("POST /api/backup/drill", s.platformAdmin(s.handleBackupDrill))
-	s.mux.HandleFunc("POST /api/backup/export-capsule", s.platformAdmin(s.requireStepUp(s.handleExportCapsule)))
-	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.platformAdmin(s.requireStepUp(s.handlePairRemoteRecovery))))
-	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.platformAdmin(s.handleRunBackup)))
-	s.mux.HandleFunc("DELETE /api/backup/pairing", s.platformAdmin(s.handleUnpair))
-	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.platformAdmin(s.requireStepUp(s.handlePinKey))))
-	s.mux.HandleFunc("PUT /api/backup/schedule", s.platformAdmin(s.handleSetSchedule))
-	s.mux.HandleFunc("PUT /api/backup/bulk-retention", s.platformAdmin(s.handleSetBulkRetention))
+	s.mux.HandleFunc("POST /api/backup/drill", s.capsuleAdmin(s.handleBackupDrill))
+	s.mux.HandleFunc("POST /api/backup/export-capsule", s.capsuleAdmin(s.requireStepUp(s.handleExportCapsule)))
+	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.capsuleAdmin(s.requireStepUp(s.handlePairRemoteRecovery))))
+	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.capsuleAdmin(s.handleRunBackup)))
+	s.mux.HandleFunc("DELETE /api/backup/pairing", s.capsuleAdmin(s.handleUnpair))
+	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.capsuleAdmin(s.requireStepUp(s.handlePinKey))))
+	s.mux.HandleFunc("PUT /api/backup/schedule", s.capsuleAdmin(s.handleSetSchedule))
+	s.mux.HandleFunc("PUT /api/backup/bulk-retention", s.capsuleAdmin(s.handleSetBulkRetention))
 	s.mux.HandleFunc("GET /api/backup/status", s.platformAdmin(s.handleBackupStatus))
 
 	// Settings & Theme. The read endpoint tiers its own payload by role.
@@ -784,13 +706,36 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 // is for these three only.
 
 // platformAdmin is an install-wide setting or operation: one for every org.
-func (s *Server) platformAdmin(h http.HandlerFunc) http.HandlerFunc { return s.requireAdmin(h) }
+func (s *Server) platformAdmin(h http.HandlerFunc) http.HandlerFunc {
+	return s.requireAdmin(s.confirmChange(h))
+}
+
+// capsuleAdmin is platformAdmin for the capsule routes, which a multi-tenant server refuses before
+// it asks for a confirmation.
+func (s *Server) capsuleAdmin(h http.HandlerFunc) http.HandlerFunc {
+	return s.requireAdmin(s.capsules(h))
+}
+
+// confirmChange asks for a recent step-up before an administrator's change on a multi-tenant
+// server. A step-up reads the role from KyIdentity again (tokenRole), so a role that was taken away
+// changes nothing more, although the open session can still read.
+func (s *Server) confirmChange(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.multi() && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if !s.stepUpOK(w, r, "") {
+				return
+			}
+			r = r.WithContext(drive.WithConfirmation(r.Context()))
+		}
+		h(w, r)
+	}
+}
 
 // orgAdmin binds the request to one org. On a multi-tenant install staff select it with
 // X-Ky-Org (400 org_required without one it may select) and each read is audited in that
 // org; a single-tenant install ignores the header and binds its one org.
 func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
-	return s.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+	return s.requireAdmin(s.confirmChange(func(w http.ResponseWriter, r *http.Request) {
 		d := s.store.Drive()
 		if d == nil || !d.Multi() {
 			h(w, r)
@@ -818,7 +763,7 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		h(w, r.WithContext(ctx))
-	})
+	}))
 }
 
 // singleTenantAdmin is shared workspace administration, which a multi-tenant install leaves
@@ -912,6 +857,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", csp)
 	if s.config.Security.CookieSecure {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+
+	// Ahead of everything that can answer a route: preflight, the same-site and type checks, the body.
+	if s.multi() {
+		if h, _ := s.mux.Handler(r); isPasswordRoute(h) {
+			s.writeError(w, http.StatusNotFound, "Not found")
+			return
+		}
 	}
 
 	// A ticket upload is the one route another origin may call: the paired KyPost's origin,

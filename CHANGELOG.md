@@ -4,6 +4,71 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
+  sign-in, password change and password confirmation answer `404` there, for staff too. A person of
+  the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
+  next sign-in, and no longer one from the next sign-in or confirmation without it. Every change by
+  an administrator asks for a confirmation from the last five minutes, the group permissions of a
+  workspace they don't manage themselves included. What was entered is still there afterwards.
+  `set-directory-role` and `init-admin` are refused there, an empty database gets no local
+  administrator, and a start disables local accounts that are left. **Create and assign the role
+  before you update.** If KyIdentity is down, there are no administrator pages; work on the server
+  directly. Self-hosted servers are unchanged.
+- **Backup capsules are off on a multi-tenant server, as in KyPost.** The Recovery page says why. A
+  stored pairing, key or schedule is ignored and named in the log. The hosted build no longer has
+  `backup-drill`, `export-capsule` and `deposit`.
+- **A new organization's first upload no longer fails as "quota exceeded".** Until KyIdentity has
+  given an organization its first storage grant, a few seconds after KyDrive learned of it, an upload
+  waits. If the grant takes longer, the answer is a `503` that says that the storage is being set up,
+  with a time to try again, not a `413`. An organization that KyIdentity gives no storage is refused
+  as before. Hosted servers only.
+- **A hosted organization that has paid can make public links.** KyDrive now takes the time of the
+  first payment from KyIdentity's list of organizations. As documented, links open seven days after
+  it, and without a payment there are none. Payments from before the update are read once, so
+  KyDrive and KyIdentity can be updated in either order (`docs/PUBLIC-LINKS.md`).
+- **Delete everything keeps what others still use.** A folder shared only with somebody who is gone
+  is deleted with its owner's My files, but no longer with a file or folder inside it that is
+  shared with an active colleague: that one is handed on to them.
+- **A recovery key is shown again only if the server has it.** While a new one wasn't confirmed yet
+  and the server refused another try for the moment, the page took it for saved. It now looks first,
+  and otherwise registers it at the next opening.
+- **Hosted servers have no folders for KyIdentity groups.** A group's folder has only editors, and
+  only a manager can encrypt a folder, so on a hosted server, which stores only encrypted files, it
+  never opened. The server no longer makes such folders and leaves out of the list those that
+  exist. Nothing is deleted. Self-hosted servers go on as before.
+- **An encrypted workspace says truthfully whether a change was saved.** Renaming, moving, deleting,
+  restoring and deleting for good, and a new folder, went by the server's answer. When the connection
+  was lost, the page could show an error although the change was saved, and a proxy that answered in
+  place of the server could make a change look saved that was not. The page now looks in the checked
+  history for exactly the change it signed, and only that decides.
+- **Phones of a deleted organization, or of a member who deleted their account, erase their KyDrive
+  files.** Once KyIdentity lists an organization as deleted, which nothing can undo, every phone
+  linked in it is told to erase its files when it next asks, for 365 days from then, whatever
+  the removal policy says. A phone whose link has only run out, before the deletion or while the
+  purge waits, is told the same; only one whose expired link was already cleaned up by the time of
+  the deletion isn't, as nothing is left to know it by. The purge records this first and deletes
+  nothing if that fails. This also holds for an organization
+  that an older release had read as deleted but not purged yet. While a
+  deletion is only scheduled, or the organization is suspended, unpaid, missing from the list or
+  can't be read, no phone is told that. The phones of a member who deletes only their own account are
+  told the same, at once. Computers are only unlinked and keep their files. Hosted servers only.
+- **`/readyz` says when KyDrive has stopped hearing from KyIdentity.** On a hosted server the
+  answer stays `200` and gets `"tenancy_sync":"failing"` once no replica has read KyIdentity's
+  organizations for five minutes. After a day without a reading KyDrive refuses everybody.
+- **Computers and phones of a disabled or deleted account remove their synced files.** They used
+  to be unlinked and keep them. The answer is decided when the device asks: if the account is
+  active again by then, the files stay and the device is linked anew. A device that was offline
+  is told for 365 days from then (it was 30), and anew when the access ends again, also when the account's data is gone by then; for that KyDrive
+  keeps the hash of the device's token, a date and whether to remove, and nothing about the
+  person. This also holds for a removal the person asked for, from the day they confirmed it; on
+  a phone, from the day they delete their account or their organization is deleted, if that is within
+  the year. One
+  they had not confirmed yet when the account was disabled can still be confirmed once the account is
+  back, for 365 days. No files are removed for a suspended organization, a sign-out everywhere, a password change or a
+  KyIdentity restored from a backup. A KyDrive restored from a backup still tells what was final
+  then: a confirmed removal, and an account or organization deleted for good. An administrator's locked "keep files" policy goes on counting here, also for a device
+  that an earlier disabling, lifted since, had told to remove its files. Drive schema 59 adds
+  `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **KyIdentity's account updates are repeated after an outage.** The directory webhook answers `503`
   instead of `500` when an update can't be applied now, and within four seconds, so that KyIdentity
   sends it again by itself. On a multi-tenant server that includes a new account whose organization
@@ -45,6 +110,9 @@ Interface and behaviour changes, newest first.
   its browser again with its passphrase and keeps its encryption key, also when the server lost
   it; the person then saves a new recovery key. Before, both stopped at "tell your administrator".
   Only changes seen by a browser with this version can be given back (`docs/RESTORE.md`).
+  Whoever was removed or got a lower role after the backup keeps it that way, although the restored
+  groups say otherwise: the page names them to a manager, who corrects the group or lets them in
+  again. Drive schema 60 marks the changes that were given back.
 - **The page shows a new recovery key again until you confirm that you saved it.** A reload or a
   closed tab before "I saved my recovery key" no longer loses it: the next unlock shows the same
   key. Until then this browser keeps it, sealed to your encryption key.

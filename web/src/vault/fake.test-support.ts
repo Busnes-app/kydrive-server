@@ -63,6 +63,7 @@ export class FakeVault {
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private cursor = 0;
+  private said = new Set<string>(); // every statement in the verified feed
   // confirmed: as the adapter, nothing is listed or signed until the device showed the feed.
   private confirmed = false;
   // The feed's epochs as the adapter tracks them: restarts move to a later epoch's log.
@@ -73,6 +74,8 @@ export class FakeVault {
   // restored: vaults the restore reset marked; a restart is refused until a replay clears it.
   restored = new Set<string>();
   replays: unknown[] = [];
+  // given: the sequences of the records a replay gave back, by vault.
+  given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
   feedFenced = new Set<string>();
   confirms: unknown[] = [];
@@ -311,7 +314,7 @@ export class FakeVault {
         if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
         return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
       }
-      case 'treeReset': this.tree.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
+      case 'treeReset': this.tree.clear(); this.said.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
       // As the adapter: an intent only on a confirmed tree, and none while one is stored.
       case 'intentCreate': {
         if (!this.confirmed) throw new Error('unconfirmed tree');
@@ -335,6 +338,7 @@ export class FakeVault {
           this.confirmed = false;
           if (e.restart) { this.epoch = e.restart.epoch; this.epochStart = e.seq - 1; this.epochs.push(this.epoch); continue; }
           if (!e.op) continue; // a version's revision entry
+          this.said.add(JSON.stringify(e.op));
           const op = e.op, node = this.tree.get(op.file);
           if (op.action === 'create') this.tree.set(op.file, { id: op.file, kind: op.kind, parent: op.parent ?? '', state: 'live', latest: 1, sealed: op.name! });
           else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
@@ -345,8 +349,9 @@ export class FakeVault {
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
       case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); return JSON.stringify(this.versions.get(String(input.file))?.manifest) === JSON.stringify(input); }
+      case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
-      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag' };
+      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID() };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;
@@ -430,7 +435,7 @@ export class FakeVault {
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
       return json(null, 204);
     }
-    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', keyring_envelope: this.recoveryBody?.keyring_envelope });
+    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
       const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
@@ -463,7 +468,7 @@ export class FakeVault {
       if (rest === 'records' && method === 'POST') { const r = text() as Rec; this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
       if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length }, restored: this.restored.has(vault) });
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
-      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members });
+      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members, replayed: this.given.get(vault) ?? [] });
       if (rest === 'feed/receipts') {
         // Each epoch's links: its anchor, then its entries (a restart is the next epoch's link 2).
         const epoch = Number(new URL(url, 'http://x').searchParams.get('epoch') ?? 0), log = feedLog(vault, epoch);
@@ -495,6 +500,7 @@ export class FakeVault {
         if (!this.restored.has(vault) || given.length && given[0].sequence !== recs.length + 1) return json({ error: 'Vault state changed' }, 409);
         const all = [...recs, ...given];
         this.records.set(vault, all);
+        this.given.set(vault, [...this.given.get(vault) ?? [], ...given.map(r => r.sequence)]);
         this.restored.delete(vault);
         return json({ log: 'log-' + vault, sequence: all.length, hash: 'h' + all.length, restored: false });
       }

@@ -287,11 +287,18 @@ func TestDeviceToken(t *testing.T) {
 				t.Fatal("revoked device listed")
 			}
 		}
-		if err := drive.ExecSQL(ctx, d, `UPDATE drive_devices SET revoked_at=? WHERE id=?`, time.Now().Add(-31*24*time.Hour).Unix(), id); err != nil {
-			t.Fatal(err)
+		// A wipe is answered for a year, as long as a computer waits for a disk; anything else 30 days.
+		days := map[bool]int{true: 365, false: 30}[wipe]
+		for age, known := range map[int]bool{days - 1: true, days + 1: false} {
+			if err := drive.ExecSQL(ctx, d, `UPDATE drive_devices SET revoked_at=? WHERE id=?`, time.Now().AddDate(0, 0, -age).Unix(), id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.DeviceUser(ctx, token, anyKey); errors.As(err, new(drive.ErrDeviceRevoked)) != known || !known && !errors.Is(err, drive.ErrDenied) {
+				t.Fatalf("wipe %v, %d days after revoke: %v", wipe, age, err)
+			}
 		}
-		if _, err := d.DeviceUser(ctx, token, anyKey); !errors.Is(err, drive.ErrDenied) || errors.As(err, new(drive.ErrDeviceRevoked)) {
-			t.Fatalf("31 days after revoke: %v", err)
+		if err := drive.ExecSQL(ctx, d, `UPDATE drive_devices SET revoked_at=? WHERE id=?`, time.Now().AddDate(0, 0, -days-1).Unix(), id); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_events WHERE action='device.revoked'`); n != 2 {

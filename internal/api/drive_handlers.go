@@ -140,7 +140,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrBusy):
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
-		status, message = 503, storageGrantPending(w)
+		status, message = 503, storageGrantPending(w, err)
 	case errors.Is(err, drive.ErrUnclear):
 		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
 	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept
@@ -224,6 +224,11 @@ func (s *Server) driveWorkspaces(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
+	if s.multi() {
+		// The only shared workspaces of a hosted drive are group folders. Nobody can be their
+		// manager, so nobody could make them encrypted and they would never open (docs/SUITE.md).
+		out = slices.DeleteFunc(out, func(w drive.Workspace) bool { return w.Kind == "shared" })
+	}
 	s.writeJSON(w, 200, out)
 }
 func (s *Server) driveCreateWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -290,7 +295,17 @@ func (s *Server) driveGrant(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, drive.ErrInvalid)
 		return
 	}
-	err := s.store.Drive().Grant(r.Context(), s.driveUser(r).ID, r.PathValue("id"), r.PathValue("group"), in.Role)
+	// The workspace's managers need no confirmation, an administrator who isn't one does. Only the
+	// store can tell which right it is.
+	ctx := r.Context()
+	if s.takeStepUp(r, "") {
+		ctx = drive.WithConfirmation(ctx)
+	}
+	err := s.store.Drive().Grant(ctx, s.driveUser(r).ID, r.PathValue("id"), r.PathValue("group"), in.Role)
+	if errors.Is(err, drive.ErrUnconfirmed) {
+		s.askStepUp(w, r, "")
+		return
+	}
 	if err != nil {
 		s.driveError(w, err)
 		return

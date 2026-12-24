@@ -7,6 +7,7 @@ import { Alert } from '../components/Alert';
 import { Dialog } from '../components/Dialog';
 import { When } from '../components/When';
 import { useStepUp } from '../components/StepUp';
+import { useDraft } from '../components/draft';
 import { names } from '../brand';
 
 type Device = { id: string; name: string; platform: string; created: string; last_used: number };
@@ -93,7 +94,7 @@ function RevokeDialog({ device, rules, busy, onCancel, onRevoke }: { device: Dev
     <label className="check">
       <input type="checkbox" checked={rules.wipe_locked ? rules.wipe_default : wipe} disabled={rules.wipe_locked} onChange={e => setWipe(e.target.checked)} /><span>Also remove {names.drive} files from this {kind(device)}{rules.wipe_locked && <small>Your administrator has set this.</small>}</span>
     </label>
-    <p>Files are removed the next time the {kind(device)} reaches {names.drive}. One that stays offline for 30 days is never told, and removal is not guaranteed.{isPhone(device) ? '' : ' Edits that never uploaded are kept in an Unsynced folder.'}</p>
+    <p>Files are removed the next time the {kind(device)} reaches {names.drive}. One that stays offline for a year is never told, and removal is not guaranteed.{isPhone(device) ? '' : ' Edits that never uploaded are kept in an Unsynced folder.'}</p>
   </Dialog>;
 }
 
@@ -151,27 +152,32 @@ export function DevicePolicySettings() {
   const [rules, setRules] = useState<Policy | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  useEffect(() => { void loadPolicy().then(setRules, (e: unknown) => setError(e instanceof Error ? e.message : 'Could not load the computer settings')); }, []);
+  const [stepUp, stepUpNode] = useStepUp();
+  const draft = useDraft('computers', policy);
+  useEffect(() => { void loadPolicy().then(v => setRules(draft.take() ?? v), (e: unknown) => setError(e instanceof Error ? e.message : 'Could not load the computer settings')); }, []);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (!rules) return;
     setBusy(true); setError('');
     try {
-      const v = await change(policyURL, 'PUT', rules);
+      const v = await stepUp(() => change(policyURL, 'PUT', rules), () => draft.keep(rules));
       if (!policy(v)) throw new Error('Unexpected server response');
       setRules(v);
+      draft.done();
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the computer settings'); } finally { setBusy(false); }
   };
 
   return <section className="panel" aria-labelledby="computers-settings-heading">
     <div className="panel-header"><div><Laptop size={20} aria-hidden="true" /><h2 id="computers-settings-heading" className="panel-title" style={{ margin: 0 }}>Computers</h2></div></div>
-    <p className="panel-desc">When someone revokes a computer linked with the desktop app, {names.drive} can tell it to remove its synced files. A computer offline for 30 days is never told.</p>
+    <p className="panel-desc">When someone revokes a computer linked with the desktop app, {names.drive} can tell it to remove its synced files. A computer offline for a year is never told.</p>
     {!rules ? (error ? <Alert>{error}</Alert> : <p className="hint">Loading…</p>) : <form onSubmit={save} className="form">
       <label className="check"><input type="checkbox" checked={rules.wipe_default} onChange={e => setRules({ ...rules, wipe_default: e.target.checked })} /> Remove files when a computer is revoked (default)</label>
       <label className="check"><input type="checkbox" checked={rules.wipe_locked} onChange={e => setRules({ ...rules, wipe_locked: e.target.checked })} /> Users cannot change this</label>
       <div><button className="btn-secondary" disabled={busy}>Save computers</button></div>
+      {draft.note}
       {error && <Alert>{error}</Alert>}
     </form>}
+    {stepUpNode}
   </section>;
 }

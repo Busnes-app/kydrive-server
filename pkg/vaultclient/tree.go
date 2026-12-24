@@ -102,6 +102,9 @@ func (t *Tree) Version(file string, number int64) (vault.Revision, bool) {
 	return vault.Revision{}, false
 }
 
+// HoldsOp reports whether the verified feed holds exactly the signed statement op, whatever came after it.
+func (t *Tree) HoldsOp(op vault.Deletion) bool { return t.records[vault.FeedEntry{Op: &op}.Record()] }
+
 func (t *Tree) Head() vault.TreeHead { return t.head }
 func (t *Tree) Cursor() int64        { return t.cursor }
 

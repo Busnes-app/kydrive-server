@@ -20,11 +20,6 @@ import (
 // Linked devices. Approval and management need a cookie session (/api/devices is never a
 // Bearer path); the token exchange is public, proven by a computer's PKCE verifier or by
 // holding a phone's one-time QR code.
-const (
-	deviceWipeDefaultSetting = "drive_device_wipe_default"
-	deviceWipeLockedSetting  = "drive_device_wipe_locked"
-)
-
 func (s *Server) deviceRoutes() {
 	s.mux.HandleFunc("POST /api/devices/approve", s.requireAuthenticated(s.requireStepUpOrKeyring(s.handleApproveDevice)))
 	s.mux.HandleFunc("POST /api/devices/phone-code", s.requireAuthenticated(s.requireStepUp(s.handlePhoneCode)))
@@ -230,7 +225,7 @@ func (s *Server) handlePendingWipes(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, out)
 }
 
-// handleWipeDevice confirms a queued wipe: the device, revoked in the last 30 days, wipes the
+// handleWipeDevice confirms a queued wipe (drive.PendingWipes): the device wipes the
 // next time it reaches the server. A wipe erases the device's files, so it needs a step-up for this device, spent here.
 func (s *Server) handleWipeDevice(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.credentialActor(w, r)
@@ -280,10 +275,10 @@ func (s *Server) devicePolicy(ctx context.Context) (wipeDefault, locked bool, er
 		}
 		return strconv.ParseBool(v)
 	}
-	if wipeDefault, err = read(deviceWipeDefaultSetting, true); err != nil {
+	if wipeDefault, err = read(drive.DeviceWipeDefaultSetting, true); err != nil {
 		return
 	}
-	locked, err = read(deviceWipeLockedSetting, false)
+	locked, err = read(drive.DeviceWipeLockedSetting, false)
 	return
 }
 
@@ -305,7 +300,7 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 400, "wipe_default and wipe_locked are required")
 		return
 	}
-	for k, v := range map[string]bool{deviceWipeDefaultSetting: *in.WipeDefault, deviceWipeLockedSetting: *in.WipeLocked} {
+	for k, v := range map[string]bool{drive.DeviceWipeDefaultSetting: *in.WipeDefault, drive.DeviceWipeLockedSetting: *in.WipeLocked} {
 		if err := s.store.Settings().SetSetting(r.Context(), k, strconv.FormatBool(v)); err != nil {
 			s.driveError(w, err)
 			return

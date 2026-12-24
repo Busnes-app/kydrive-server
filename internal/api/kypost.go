@@ -279,7 +279,7 @@ func (s *Server) kypostSigned(event string, limit int, h func(r *http.Request, u
 				w.Header().Set("Retry-After", "60")
 			}
 			if out.code == "storage_grant_pending" {
-				storageGrantPending(w)
+				storageGrantPending(w, nil) // for its Retry-After
 			}
 		}
 		rec := &store.AuditRecord{UserID: cmp.Or(user, "kypost"), Action: "kypost." + strings.TrimPrefix(event, "kypost.drive."), Resource: "event:" + id, Details: "outcome=ok"}
@@ -556,7 +556,7 @@ func (s *Server) handleTicketUpload(w http.ResponseWriter, r *http.Request, p *k
 	case errors.Is(err, drive.ErrInvalid):
 		s.ticketRefuse(w, http.StatusBadRequest, "size_mismatch")
 	case errors.Is(err, drive.ErrPoolRefreshing):
-		storageGrantPending(w)
+		storageGrantPending(w, err)
 		s.ticketRefuse(w, http.StatusServiceUnavailable, "storage_grant_pending")
 	case errors.Is(err, drive.ErrQuota):
 		s.ticketRefuse(w, http.StatusInsufficientStorage, "quota")

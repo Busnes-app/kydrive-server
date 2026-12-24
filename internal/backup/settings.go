@@ -59,3 +59,20 @@ func OneRun(ctx context.Context, st store.Store, run func(context.Context) error
 	}
 	return err
 }
+
+// Configured names what an earlier release or the deployment set up for capsules, never a value.
+func Configured(cfg *config.Config, s recoveryclient.Settings) []string {
+	var out []string
+	for _, key := range []string{"kyrecovery_url", "kyrecovery_token_enc", "kyrecovery_key_id", "backup_interval_sec", bulkPolicyKey} {
+		if v, err := s.Get(key); err == nil && v != "" {
+			out = append(out, key)
+		}
+	}
+	if cfg.Backup.DepositInterval > 0 {
+		out = append(out, "KY_BACKUP_DEPOSIT_INTERVAL")
+	}
+	if cfg.Backup.Dir != "" {
+		out = append(out, "KY_BACKUP_DIR")
+	}
+	return out
+}

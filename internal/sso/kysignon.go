@@ -180,7 +180,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 			}
 		}
 		du := &store.DirectoryUser{Provider: "kysignon", Subject: user.ID, Username: user.UserName, Email: user.email(),
-			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, Revision: revision, OrgID: org}
+			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, KeepFiles: knownReason(user.Reason) == ReasonSignInAgain, Revision: revision, OrgID: org}
 		if existing != nil {
 			du.ID = existing.ID
 		}

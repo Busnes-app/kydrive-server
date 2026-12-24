@@ -18,6 +18,8 @@ import { Alert } from '../components/Alert';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
 import { Tabs } from '@base-ui/react/tabs';
+import { useStepUp } from '../components/StepUp';
+import { useDraft } from '../components/draft';
 import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
 import { names } from '../brand';
@@ -70,6 +72,9 @@ export async function setTrashBatch(workspace: string, folders: Folder[], files:
   for (const f of files) await put('files', f.id, { revision: f.revision });
 }
 
+type Permission = { workspace: string; group: string; role: string };
+const isPermission = (v: unknown): v is Permission => record(v) && ['workspace', 'group', 'role'].every(k => typeof v[k] === 'string');
+
 // hosted: the server stores only end-to-end encrypted files (settings e2e_only) and refuses the
 // plaintext upload, download, document and guest-link routes, so only the vault view is offered.
 export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, userId, hosted = false }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; userId?: string; hosted?: boolean }) {
@@ -102,6 +107,12 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   // Checked rows, keyed `file:<id>` or `folder:<id>`; cleared whenever the listing changes place.
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [confirm, confirmNode] = useConfirm();
+  const [stepUp, stepUpNode] = useStepUp();
+  const draft = useDraft('permission', isPermission);
+  // The workspace whose settings a confirmation at KyIdentity left. The first load goes back to it.
+  const [returned, setReturned] = useState('');
+  const left = useRef('');
+  useEffect(() => { const kept = draft.take(); if (kept) { left.current = kept.workspace; setGroupID(kept.group); setRole(kept.role); } }, []);
   // The web vault: undefined while loading, null when this server has it off.
   const [vaultConfig, setVaultConfig] = useState<VaultConfig | null | undefined>(undefined);
   // Workspaces whose vault binding was refused because they hold plaintext files (start empty).
@@ -133,7 +144,9 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     if (stale()) return;
     onWorkspacesChange(listWorkspaces);
     if (!selected) {
-      const personal = listWorkspaces.find(w => w.kind === 'personal') || listWorkspaces[0];
+      const back = listWorkspaces.find(w => w.id === left.current);
+      if (back) setReturned(back.id);
+      const personal = back || listWorkspaces.find(w => w.kind === 'personal') || listWorkspaces[0];
       // Only if still nothing is chosen: an opened link may have picked Shared with me in the same batch.
       if (personal) onSelectWorkspace(cur => cur || personal.id);
       return;
@@ -149,7 +162,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   useEffect(() => { if (current) setQuota(Math.round(current.quota / 1048576)); }, [current?.id, current?.quota]);
   // A search result in another workspace opens its folder once that workspace is selected.
   // Rows of the previous workspace must not linger under the new one: Rename and Move would send them there.
-  useEffect(() => { setFiles([]); setFolders([]); setGrants([]); setParent(''); setHistory(null); setView('files'); }, [selected]);
+  useEffect(() => { setFiles([]); setFolders([]); setGrants([]); setParent(''); setHistory(null); setView(selected && selected === returned ? 'settings' : 'files'); if (selected) setReturned(r => r === selected ? r : ''); }, [selected]);
   useEffect(() => setPicked(new Set()), [selected, parent, trash]);
   const canDrop = (dt: DataTransfer) => canEdit && !trash && view === 'files' && dt.types.includes('Files');
   useEffect(() => { void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable')); }, [reload]);
@@ -172,6 +185,13 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     setNewDocument({ kind, name });
   }
   async function run(action: () => Promise<unknown>) { setBusy(true); setMessage(''); try { await action(); await reload(); } catch (e) { setMessage(e instanceof Error ? e.message : 'Operation failed'); } finally { setBusy(false); } }
+  // role '' takes the access away. Before a confirmation leaves the page, the choice in the form is kept.
+  function setPermission(group: string, to: string) {
+    void run(async () => {
+      await stepUp(() => change(`/api/drive/workspaces/${selected}/grants/${group}`, 'PUT', { role: to }), () => draft.keep({ workspace: selected, group: groupID, role }));
+      draft.done();
+    });
+  }
   // Purges can fail partway; reload either way so the list shows what is really left.
   function runPurge(action: () => Promise<unknown>) { void run(async () => { try { await action(); } catch (e) { await reload().catch(() => {}); throw e; } }); }
   async function purge(url: string, label: string) { if (await confirm({ title: `Delete ${label} permanently?`, body: 'It is removed from the drive at once and cannot be restored here; only a backup can bring it back.', confirm: 'Delete permanently', danger: true })) runPurge(() => remove(url)); }
@@ -296,12 +316,14 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   const settingsPanel = canManage && current && <div className="drive-settings-grid">
     <section className="panel" aria-labelledby="grants-heading">
       <h2 id="grants-heading">Group permissions</h2>
+      {stepUpNode}
       <p>Choose which groups can open this workspace and what they can do. Manage group members in {names.account}.</p>
       {grants.length === 0 ? <p className="empty-note">No group has access yet.</p> : <ul className="item-list" aria-label="Group permissions">{grants.map(g => <li key={g.group_id}>
         <div className="item-main"><span className="item-title">{g.name} <span className="badge">{g.role[0].toUpperCase() + g.role.slice(1)}</span></span></div>
-        <div className="item-actions"><button className="btn-danger-quiet btn-sm" disabled={busy} onClick={() => void run(() => change(`/api/drive/workspaces/${selected}/grants/${g.group_id}`, 'PUT', { role: '' }))}>Remove access</button></div>
+        <div className="item-actions"><button className="btn-danger-quiet btn-sm" disabled={busy} onClick={() => setPermission(g.group_id, '')}>Remove access</button></div>
       </li>)}</ul>}
-      <form className="form-row" style={{ marginTop: '1rem' }} onSubmit={e => { e.preventDefault(); void run(() => change(`/api/drive/workspaces/${selected}/grants/${groupID}`, 'PUT', { role })); }}>
+      {groupID && draft.note}
+      <form className="form-row" style={{ marginTop: '1rem' }} onSubmit={e => { e.preventDefault(); setPermission(groupID, role); }}>
         <label className="field">Group<select required value={groupID} onChange={e => setGroupID(e.target.value)}><option value="">Choose group</option>{groups.map(g => <option key={g.id} value={g.id}>{g.display_name}</option>)}</select></label>
         <label className="field">Access<select value={role} onChange={e => setRole(e.target.value)}><option value="reader">Reader</option><option value="editor">Editor</option><option value="manager">Manager</option></select></label>
         <button disabled={busy || !groupID}>Apply permission</button>
@@ -353,7 +375,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>{title}</h3><p>{body}</p></div></section>;
   }
   if (current?.role && (hosted || userId && encrypted)) {
-    return vaultConfig && userId ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? settingsPanel : undefined}
+    return vaultConfig && userId ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === current.id}
       onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
       onPlaintext={() => setPlaintext(p => new Set(p).add(current.id))} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
   }
