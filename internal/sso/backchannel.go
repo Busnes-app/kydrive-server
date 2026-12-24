@@ -25,7 +25,7 @@ type LogoutClaims struct {
 	// SessionID is then empty.
 	DevicesBefore time.Time
 	// Reason is the token's ky_reason, why the login ended when the person is not the cause:
-	// ReasonOrgNotActive, ReasonSignInAgain, or "" for anything else, which ends it as ever.
+	// ReasonOrgNotActive, ReasonSignInAgain, ReasonAccessRevoked, or "" for anything else, which ends it as ever.
 	Reason string
 }
 
@@ -35,15 +35,19 @@ const (
 	// ReasonOrgNotActive: the org was suspended, its deletion was scheduled, or the app was turned
 	// off. Nothing is revoked; the org's or the account's status refuses the requests.
 	ReasonOrgNotActive = "org_not_active"
-	// ReasonSignInAgain: KyIdentity was restored from a backup. The login ends as expired.
+	// ReasonSignInAgain: KyIdentity was restored from a backup, or the password changed. The login
+	// ends as expired.
 	ReasonSignInAgain = "sign_in_again"
+	// ReasonAccessRevoked: the person or an administrator revoked the account's sign-ins and devices
+	// on purpose, as after a loss. Linked computers and phones erase their files.
+	ReasonAccessRevoked = "access_revoked"
 )
 
 // knownReason is raw's value when this version knows it, else "": an unknown value, a wrong type
 // included, never fails the event that carries it.
 func knownReason(raw json.RawMessage) string {
 	var reason string
-	if json.Unmarshal(raw, &reason) != nil || reason != ReasonOrgNotActive && reason != ReasonSignInAgain {
+	if json.Unmarshal(raw, &reason) != nil || reason != ReasonOrgNotActive && reason != ReasonSignInAgain && reason != ReasonAccessRevoked {
 		return ""
 	}
 	return reason
