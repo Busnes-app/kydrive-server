@@ -22,7 +22,7 @@ var (
 	// ErrStale reports a directory event no newer than the last one applied to the account.
 	ErrStale = errors.New("directory event is not newer than the applied state")
 	// ErrOlder is ErrStale for an event with a lower revision than the applied one: it came late, or
-	// KyIdentity was restored from an older backup. An equal one is only sent again.
+	// KyIdentity's clock was set back. An equal one is only sent again.
 	ErrOlder           = fmt.Errorf("%w: its revision is lower", ErrStale)
 	ErrInvalidUsername = errors.New("directory username must be 1-128 letters, digits or ._@+-")
 	// ErrErased refuses an account KyIdentity erased (Delete everything): never created or

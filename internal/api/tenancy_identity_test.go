@@ -390,8 +390,7 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 			t.Fatal("cannot sign in after the access is back")
 		}
 		is("fay", "active")
-		// KyIdentity restored from an older backup counts from lower: as with an account, such an update
-		// has no effect, but a sign-in makes the account, and from then on it follows the lower ones.
+		// The sign-in has no revision, so the account follows lower ones than the removal's too.
 		send("user.updated", "fay", false, 3)
 		is("fay", "inactive")
 		// A sign-in that KyIdentity signed before the removal.
@@ -433,8 +432,8 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 	}
 }
 
-// Ignored for its lower revision, an event leaves one line, with the opaque ID: after a restore of
-// KyIdentity every event can have one. An event that is only sent again leaves none.
+// Ignored for its lower revision, an event leaves one line, with the opaque ID: with KyIdentity's
+// clock set back every event has one. An event that is only sent again leaves none.
 func TestLowerRevisionsAreLogged(t *testing.T) {
 	m, _ := multiSSO(t)
 	var logs syncBuffer

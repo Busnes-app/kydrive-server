@@ -231,7 +231,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 }
 
 // ignoreStale drops a store.ErrStale: the event is acknowledged without effect. A lower revision than
-// the applied one is logged, as after a restore of KyIdentity every event can have one.
+// the applied one is logged: with KyIdentity's clock set back every event has one.
 func ignoreStale(err error, subject string, revision int64) error {
 	if errors.Is(err, store.ErrOlder) {
 		log.Printf("sso: directory webhook: ignored revision %d of %q, a higher one is applied", revision, subject)
