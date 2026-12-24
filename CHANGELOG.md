@@ -43,9 +43,11 @@ Interface and behaviour changes, newest first.
   history for exactly the change it signed, and only that decides.
 - **Phones of a deleted organization, or of a member who deleted their account, erase their KyDrive
   files.** Once KyIdentity lists an organization as deleted, which nothing can undo, every phone
-  linked in it is told to erase its files when it next asks, for 365 days from the purge, whatever
-  the removal policy says. The purge records this first and deletes nothing if that fails; if it has
-  to wait, a phone whose link runs out meanwhile is told the same. This also holds for an organization
+  linked in it is told to erase its files when it next asks, for 365 days from then, whatever
+  the removal policy says. A phone whose link has only run out, before the deletion or while the
+  purge waits, is told the same; only one whose expired link was already cleaned up by the time of
+  the deletion isn't, as nothing is left to know it by. The purge records this first and deletes
+  nothing if that fails. This also holds for an organization
   that an older release had read as deleted but not purged yet. While a
   deletion is only scheduled, or the organization is suspended, unpaid, missing from the list or
   can't be read, no phone is told that. The phones of a member who deletes only their own account are
