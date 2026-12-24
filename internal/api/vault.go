@@ -185,21 +185,25 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 	}
 }
 
+// vaultOrg is the org of the signed device's user. A store error is no refusal: 503.
+func (s *Server) vaultOrg(r *http.Request, user string) (string, error) {
+	if org, _ := r.Context().Value(vaultOrgContextKey{}).(string); org != "" {
+		return org, nil
+	}
+	org, err := s.store.Drive().UserOrg(r.Context(), user)
+	if err == nil && org == "" {
+		err = vault.ErrDenied
+	}
+	return org, err
+}
+
 // vaultAccount lets native clients learn the vault scope of their signed device,
 // including single-tenant servers whose ordinary sync account omits the org.
 func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user string) {
-	org, _ := r.Context().Value(vaultOrgContextKey{}).(string)
-	if org == "" {
-		var err error
-		org, err = s.store.Drive().UserOrg(r.Context(), user)
-		if err != nil {
-			s.vaultError(w, err) // a store error, never a refusal: 503
-			return
-		}
-		if org == "" {
-			s.vaultError(w, vault.ErrDenied)
-			return
-		}
+	org, err := s.vaultOrg(r, user)
+	if err != nil {
+		s.vaultError(w, err)
+		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"user_id": user, "org_id": org})
 }

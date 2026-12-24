@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
 
 // Workspace vaults in the web app (spec 2026-12-04-workspace-vaults.md, "Server interface").
@@ -87,26 +89,61 @@ func validLog(log string) bool {
 	return true
 }
 
-// vaultWitness relays a signed vault device's checkpoint read or advance to the witness. The
-// release CSP keeps the browser on 'self'; the client verifies every checkpoint against the
-// witness key, so the relay can withhold one but not forge it. Only the body and its
-// Content-Type cross, each way, at most 1 MiB, within 10 s.
-func (s *Server) vaultWitness(w http.ResponseWriter, r *http.Request, _ string) {
+// vaultForHeader names the vault whose log a witness request is about: the log's ID doesn't say.
+const vaultForHeader = "KyDrive-Vault"
+
+// vaultWitness relays a signed vault device's checkpoint read or advance to the witness, for the logs
+// of a vault its user belongs to (drive.VaultWitnessLog): one witness serves every org. The client
+// verifies the answer against the witness key, so the relay adds nothing to it.
+func (s *Server) vaultWitness(w http.ResponseWriter, r *http.Request, user string) {
+	log, id := r.PathValue("log"), r.Header.Get(vaultForHeader)
+	switch {
+	case !validLog(log):
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	case id == "": // a page from before this header
+		s.writeError(w, http.StatusBadRequest, "KyDrive was updated. Reload the page to go on.")
+		return
+	}
+	if err := s.store.Drive().VaultWitnessLog(r.Context(), user, id, log); err != nil {
+		s.vaultError(w, err)
+		return
+	}
 	s.relayWitness(w, r, s.config.Vault.WitnessURL)
 }
 
-// vaultSeenWitness relays the same way to the seen-heads witness, whose checkpoints of an
-// account's record the client verifies with the seen-heads witness key.
-func (s *Server) vaultSeenWitness(w http.ResponseWriter, r *http.Request, _ string) {
-	s.relayWitness(w, r, s.config.Vault.SeenWitnessURL)
-}
+// seenLogs is how many logs of an account's record vaultSeenWitness knows, as the page reads no more
+// (seen.ts MAX_LOGS).
+const seenLogs = 4096
 
-func (s *Server) relayWitness(w http.ResponseWriter, r *http.Request, base string) {
+// vaultSeenWitness relays the same way to the seen-heads witness, for the logs of the user's own
+// record only: each is named by the org, the account, its enrolled key and an index.
+func (s *Server) vaultSeenWitness(w http.ResponseWriter, r *http.Request, user string) {
 	log := r.PathValue("log")
 	if !validLog(log) {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
+	org, err := s.vaultOrg(r, user)
+	var key drive.VaultKey
+	if err == nil {
+		key, err = s.store.Drive().VaultUserKey(r.Context(), user, user)
+	}
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	for i := int64(0); i < seenLogs; i++ {
+		if vaultclient.SeenLog(org, user, key.Fingerprint(), i) == log {
+			s.relayWitness(w, r, s.config.Vault.SeenWitnessURL)
+			return
+		}
+	}
+	s.vaultError(w, vault.ErrMissing)
+}
+
+func (s *Server) relayWitness(w http.ResponseWriter, r *http.Request, base string) {
+	log := r.PathValue("log")
 	var body io.Reader
 	if r.Method == http.MethodPost {
 		data, err := io.ReadAll(io.LimitReader(r.Body, witnessLimit+1))

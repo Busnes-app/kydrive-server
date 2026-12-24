@@ -67,6 +67,35 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	return state, head, nil
 }
 
+// VaultWitnessLog lets user ask the witness about log as one of vault id: the log of its members,
+// which every member reads, or one of its feed's epochs, for those who reach its files. The epoch
+// after the last can be asked for, as a device checks that no restart is hidden from it.
+func (s *Store) VaultWitnessLog(ctx context.Context, user, id, log string) error {
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		org, err := vaultPrincipal(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		head, state, err := vaultHead(ctx, tx, org, id)
+		if err != nil {
+			return err
+		}
+		if _, ok := state.State.Member(user); !ok {
+			return vault.ErrMissing
+		}
+		if log == head.Log {
+			return nil
+		}
+		for epoch := range int64(vault.MaxFeedEpochs + 1) {
+			if log == vault.FeedLog(head.Log, epoch) {
+				_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+				return err
+			}
+		}
+		return vault.ErrMissing
+	})
+}
+
 // verifiedVaultRevision records cryptographic proofs already verified for an immutable
 // (revision, checkpoint, witness) tuple during preflight so publishVaultRow only re-checks
 // live DB state, head equality, checkpoint freshness, and signer key fingerprint.
