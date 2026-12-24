@@ -76,20 +76,33 @@ func newHostedUploadVault(t *testing.T) *uploadVault {
 func newUploadVaultOn(t *testing.T, st store.Store, cfg *config.Config) *uploadVault {
 	t.Helper()
 	v := &uploadVault{t: t, org: st.Drive().LocalOrg(), st: st, cfg: cfg}
-	var err error
-	publisher, witnessKey := mustHybrid(t), mustHybrid(t)
-	v.publisher, v.witnessKey = publisher, witnessKey
-	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { v.witness.Close() })
-	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	v.configure()
 	v.srv = api.NewServer(cfg, st)
-	srv := v.srv
+	v.found(loginAs(t, v.srv, st, "upmgr", "user"), loginAs(t, v.srv, st, "upzed", "user"))
+	return v
+}
+
+// configure gives the server's configuration the vault keys and starts their witness.
+func (v *uploadVault) configure() {
+	v.t.Helper()
+	var err error
+	publisher, witnessKey := mustHybrid(v.t), mustHybrid(v.t)
+	v.publisher, v.witnessKey = publisher, witnessKey
+	if v.witness, err = vault.InitializeWitness(v.t.Context(), filepath.Join(v.t.TempDir(), "witness.db"), witnessMarker(v.t), witnessKey, publisher.Public()); err != nil {
+		v.t.Fatal(err)
+	}
+	v.t.Cleanup(func() { v.witness.Close() })
+	v.cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+}
+
+// found links the devices of usr_upmgr (session mgr) and usr_upzed (session ed), and creates the
+// vault the first manages and the second edits.
+func (v *uploadVault) found(mgr, ed *http.Cookie) {
+	t, srv := v.t, v.srv
+	t.Helper()
 	origin := api.DeviceOriginForTest(srv)
-	mgr := loginAs(t, srv, st, "upmgr", "user")
 	v.mgrA, v.mgrB = linkSigned(t, srv, mgr, origin), linkSigned(t, srv, mgr, origin)
-	v.ed = linkSigned(t, srv, loginAs(t, srv, st, "upzed", "user"), origin)
+	v.ed = linkSigned(t, srv, ed, origin)
 	v.mgrKey, v.edKey = mustHybrid(t), mustHybrid(t)
 	v.mgrAge, v.edAge, v.gen = mustAge(t), mustAge(t), mustAge(t)
 	mk := drive.VaultKey{Recipient: v.mgrAge.Recipient().String(), Signing: v.mgrKey.Public().Bytes()}
@@ -107,7 +120,6 @@ func newUploadVaultOn(t *testing.T, st store.Store, cfg *config.Config) *uploadV
 	add.Sequence, add.Previous, add.Change, add.Target, add.Signature = 2, v.head.Link().Hash(), "add", "usr_upzed", nil
 	add.State.Members = append(slices.Clone(add.State.Members), vault.Member{User: "usr_upzed", Fingerprint: v.edPrint, Role: vault.Editor, Wrap: v.wrap(v.edAge, v.gen.String())})
 	v.commit(add)
-	return v
 }
 
 func mustHybrid(t *testing.T) *hybridsig.PrivateKey {

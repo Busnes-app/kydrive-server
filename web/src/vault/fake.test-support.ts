@@ -265,6 +265,8 @@ export class FakeVault {
       if (notice?.restore_id === 'refused') return { code: 'restore_notice' };
       return { code: 'ok', restart: { from: { log, sequence: at }, lost: pin ?? cp?.head, epoch: this.epoch + 1, signer: this.user, ...notice ? { notice: notice.restore_id } : {} } };
     }
+    // As a read-only device: it asks for no cancellation and pins and records nothing.
+    const reading = (input.Config as { read_only?: boolean }).read_only === true;
     if (this.readSeen) await t.seenHeads('null');
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
@@ -274,7 +276,7 @@ export class FakeVault {
     const dead = cancelled.map(id => this.signed.get(id) ?? id);
     if (entries.some(e => e.intent && dead.includes(this.signed.get(e.intent) ?? e.intent))) return { code: 'cancelled_saved' };
     let held = false;
-    for (const key of Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
+    for (const key of reading ? [] : Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
       try { if ((JSON.parse(localStorage.getItem(key)!) as { intent_id: string }).intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
       if (entries.some(e => e.intent === id)) { localStorage.removeItem(key); continue; }
@@ -287,7 +289,7 @@ export class FakeVault {
     // As the device: a restart past this browser's floor opens only with its own hash acknowledged.
     const restart = entries.filter(e => e.restart).at(-1)?.restart, ack = 'restart-' + this.epoch;
     if (pin && pin.log !== log && !(input.Acknowledge as string[]).includes(ack)) return { code: 'ack_required', ack, acknowledge: restart };
-    localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
+    if (!reading) localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
     if (this.crashAfterFloor && !pin) { this.crashAfterFloor = false; throw new Error('the page stopped'); }
     this.confirmed = true;
     return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...this.reduceUnfloored && !pin && { reduced: true } };
@@ -591,4 +593,40 @@ export function installLocks(): FakeLocks {
   const locks = new FakeLocks();
   Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
   return locks;
+}
+
+// FakeFolder is a folder the person picked (File System Access), in memory. As the browser: what a
+// writable got shows only after close, and a missing name is a NotFoundError. full: the disk is.
+export class FakeFolder {
+  full = false;
+  private readonly at = new Map<string, Uint8Array>();
+  private readonly dirs = new Set<string>(['']);
+  constructor(files: Record<string, string> = {}) { for (const [p, c] of Object.entries(files)) this.write(p, c); }
+  write(path: string, content: string) { this.at.set(path, enc.encode(content)); for (let d = path; d; d = d.slice(0, Math.max(0, d.lastIndexOf('/')))) if (d !== path) this.dirs.add(d); }
+  remove(path: string) { this.at.delete(path); }
+  files(): Record<string, string> { return Object.fromEntries([...this.at].map(([p, c]) => [p, dec.decode(c)])); }
+  get handle(): FileSystemDirectoryHandle { return this.dir(''); }
+  private dir(path: string): FileSystemDirectoryHandle {
+    const join = (n: string) => path ? `${path}/${n}` : n, none = () => new DOMException('none', 'NotFoundError');
+    return {
+      getDirectoryHandle: async (n: string, o?: { create?: boolean }) => { const p = join(n); if (!this.dirs.has(p)) { if (!o?.create) throw none(); this.dirs.add(p); } return this.dir(p); },
+      getFileHandle: async (n: string, o?: { create?: boolean }) => {
+        const p = join(n);
+        if (this.dirs.has(p)) throw new DOMException('a folder', 'TypeMismatchError');
+        if (!this.at.has(p)) { if (!o?.create) throw none(); this.at.set(p, new Uint8Array()); }
+        return {
+          getFile: async () => ({ size: this.at.get(p)!.length }),
+          createWritable: async () => {
+            const parts: Uint8Array[] = [];
+            return {
+              write: async (b: Uint8Array | Blob) => { if (this.full) throw new DOMException('full', 'QuotaExceededError'); parts.push(ArrayBuffer.isView(b) ? b as Uint8Array : enc.encode('a list'));  },
+              abort: async () => {},
+              close: async () => { const all = new Uint8Array(parts.reduce((n2, x) => n2 + x.length, 0)); let i = 0; for (const x of parts) { all.set(x, i); i += x.length; } this.at.set(p, all); },
+            };
+          },
+        };
+      },
+      removeEntry: async (n: string) => { this.at.delete(join(n)); },
+    } as unknown as FileSystemDirectoryHandle;
+  }
 }

@@ -769,7 +769,7 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	if refusal != nil {
 		// A feed holding a write this device cancelled may be the first sign the write was
 		// saved; evidence an earlier open could not publish goes to the record now.
-		if errors.Is(refusal, vaultclient.ErrFeedCancelledSaved) {
+		if errors.Is(refusal, vaultclient.ErrFeedCancelledSaved) && !r.cfg.ReadOnly {
 			if err := r.publishPending(t, o); err != nil {
 				return Result{}, err
 			}
@@ -781,10 +781,13 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	if hash, ok := r.unacknowledged(o); ok {
 		return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
 	}
+	reduced := o.anchorOnly && !r.skipAnchorReduced || o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))
+	if r.cfg.ReadOnly {
+		return r.showUnrecorded(o, head, reduced)
+	}
 
 	// Reconcile every stored intent (§4.4).
-	res := Result{Code: OK, Intents: map[string]string{},
-		Reduced: o.anchorOnly && !r.skipAnchorReduced || o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
+	res := Result{Code: OK, Intents: map[string]string{}, Reduced: reduced}
 	var publish, cancelled []vaultclient.WriteIntent
 	var evidence []vaultclient.SeenEvidence
 	for _, intent := range o.intents {
@@ -969,6 +972,27 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	}
 	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull || slot.Held, o.session, o.tree
 	return res, nil
+}
+
+// showUnrecorded is a read-only device's open (Config.ReadOnly) of the head every floor, the record
+// and the cancelled list accepted. It can neither record the head for the account's other devices
+// nor settle a stored write, so it pins nothing, leaves the intents, and holds writes; only the
+// restarts its user accepted are kept. A later open checks against the same floors as this one.
+func (r *Reference) showUnrecorded(o *opened, head vault.Head, reduced bool) (Result, error) {
+	res := Result{Code: OK, Shown: &head, Held: true, Reduced: reduced, Session: o.session, Tree: o.tree}
+	slot := o.slot(r.vault())
+	res.NotRecorded = slot == nil || slot.Feed != head
+	if slot != nil && slot.Held {
+		res.Code = VaultHeld
+	}
+	if len(o.acks) == 0 {
+		return res, nil
+	}
+	set := map[string][]byte{}
+	for _, a := range o.acks {
+		set[r.ackPrefix()+a] = []byte("1")
+	}
+	return res, r.storage.Update(set, nil)
 }
 
 // unacknowledged is a restart covering a floor of this device, its feed pin or the record's
@@ -1244,6 +1268,9 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 }
 
 func (r *Reference) Restore(t Transport) (Result, error) {
+	if r.cfg.ReadOnly {
+		return Result{}, errors.New("This sign-in can only read")
+	}
 	o, refusal, err := r.open(t)
 	if err != nil {
 		return Result{}, err

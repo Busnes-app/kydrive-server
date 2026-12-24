@@ -15,13 +15,14 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, lockVaultSession, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
-import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
-import { secureFetch } from '../api';
+import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { OtherVault } from './OtherVault';
+import { DownloadAll } from './DownloadAll';
+import { signInAfresh } from './signin';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from './client';
 
@@ -79,8 +80,8 @@ const closes = (e: unknown) => [DeviceWiped, FeedRolledBack, SignInAgain, AckReq
 
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
 // are sealed and opened in this browser, and the tree is the verified feed's.
-export function EncryptedDrive({ workspace, user, config, settings, openSettings = false, onBound, onPlaintext }: {
-  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; onBound: () => void; onPlaintext: () => void;
+export function EncryptedDrive({ workspace, workspaces = [workspace], user, config, settings, openSettings = false, onBound, onPlaintext }: {
+  workspace: Workspace; workspaces?: Workspace[]; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; onBound: () => void; onPlaintext: () => void;
 }) {
   useCodeNotice();
   const [session, setSession] = useState<VaultSession | null>(null);
@@ -128,6 +129,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const [saving, setSaving] = useState(false);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [everything, setEverything] = useState(false);
   const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
   const [linksAllowed, setLinksAllowed] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
@@ -301,16 +303,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     // Only a change of workspace or vault reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role]);
 
-  // signInAgain ends this sign-in and goes to sign-in, as signing out does (App handleLogout).
-  // Ending it ends this browser's link to it too, so the browser is linked again to the new
-  // sign-in, whose KyIdentity tokens the seen-heads relay then uses.
-  const signInAgain = async () => {
-    await lockVaultSession();
-    if (keyringScope()) await clearKeyring();
-    const r = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
-    if (!r?.ok) { setMessage('Sign out failed. Try again.'); return; }
-    location.assign('/');
-  };
+  const signInAgain = () => signInAfresh().catch(e => setMessage(e instanceof Error ? e.message : 'Sign out failed. Try again.'));
   const signInPrompt = <div className="button-row"><button onClick={() => void signInAgain()}>Sign in again</button></div>;
   const unlockWithAccount = () => startSignIn(location.pathname + location.search + location.hash, keyringScope()?.[0] ?? '', true).catch(e => setMessage(e instanceof Error ? e.message : 'Could not start sign-in'));
   async function run(action: () => Promise<unknown>) {
@@ -683,6 +676,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     </section>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     <div className="drive-commands">
+      {!trash && <button className="btn-ghost" disabled={busy || saving} onClick={() => setEverything(true)}><Download size={16} aria-hidden="true" />Download all my files</button>}
       {!trash && <button className="btn-ghost" onClick={enterTrash}><Trash2 size={16} aria-hidden="true" />Trash</button>}
       <button className="icon-btn" aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => void act(s => s.refresh())}><RefreshCw size={16} aria-hidden="true" /></button>
     </div>
@@ -753,6 +747,9 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       <label className="field">Type the workspace name, {workspace.name}, to confirm<input autoFocus required autoComplete="off" value={discard.typed} onChange={e => setDiscard({ ...discard, typed: e.target.value })} /></label>
     </Dialog>}
     {stepUpNode}
+    {/* The download opened other workspaces, so this one is opened again after it. */}
+    {/* serial: the session holds one open workspace, and the download has it until it ends. */}
+    {everything && session && <DownloadAll session={session} user={user} workspaces={workspaces} busy={serial} saveAs={saveAs} onClose={moved => { setEverything(false); if (moved) void run(() => open(session)); }} />}
     {confirmNode}
   </section>;
 }

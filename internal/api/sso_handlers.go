@@ -337,14 +337,13 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if exportOnly {
-		back = "/api/export"
-	} else {
-		s.keepSeenTokens(r.Context(), issued.TokenHash, claims.Tokens)
+		back = "/"
 	}
+	s.keepSeenTokens(r.Context(), issued.TokenHash, claims.Tokens)
 	if keyringPK != "" {
 		// A fragment on Location would be replaced by the handoff's #kh=; the SPA keeps it aside.
 		back, _, _ = strings.Cut(back, "#")
-		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI, exportOnly)
+		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI)
 	}
 	if browser {
 		writeSSOLoopCookie(w, "", -1)

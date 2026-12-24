@@ -413,3 +413,51 @@ func TestWebConformance(t *testing.T) {
 	}
 	ls.Call("clear")
 }
+
+// TestWebReadOnly: the page of an export-only sign-in (config read_only) opens and reads what the
+// ordinary page does, and its device sends nothing (vaulttest TestReadOnlyDevice has every case).
+func TestWebReadOnly(t *testing.T) {
+	ls := js.Global().Get("localStorage")
+	if ls.IsUndefined() || ls.IsNull() {
+		t.Skip("needs browser storage")
+	}
+	current = nil
+	f, err := vaulttest.Generate(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, wrote := 0, 0
+	for _, sc := range f.Scenarios {
+		if step := sc.Steps[0]; sc.Second != nil || step.Action != vaulttest.ActionOpen || step.Want.Code != vaulttest.OK {
+			continue
+		}
+		for _, only := range []bool{false, true} {
+			sc.Config.ReadOnly = only
+			d := newWebDevice(t, sc.Config)
+			if err := d.Seed(sc.Stored); err != nil {
+				t.Fatal(err)
+			}
+			tr, err := vaulttest.NewServedTransport(sc.Steps[0].Served)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := d.Open(tr, sc.Steps[0].Acknowledge)
+			if err != nil || res.Code != vaulttest.OK || res.Shown == nil {
+				t.Fatalf("%s, read-only %v: %+v, %v", sc.Name, only, res, err)
+			}
+			sent := tr.Appended + len(tr.Reserved) + len(tr.Cancels)
+			if only && (sent != 0 || !res.Held) {
+				t.Errorf("%s: a read-only page sent %d requests, held %v", sc.Name, sent, res.Held)
+			}
+			if only {
+				read++
+			} else {
+				wrote += sent
+			}
+		}
+	}
+	if read == 0 || wrote == 0 {
+		t.Fatalf("%d scenarios read, %d requests sent by the ordinary page", read, wrote)
+	}
+	ls.Call("clear")
+}

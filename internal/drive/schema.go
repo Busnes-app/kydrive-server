@@ -177,6 +177,7 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultReplayedSchema,
 	removalsSchema,
 	unreadAccountsSchema,
+	orgExportSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

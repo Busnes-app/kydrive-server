@@ -21,13 +21,13 @@ func (s *Server) vaultRoutes() {
 	}
 	s.mux.HandleFunc("GET /api/vault/account", s.vaultDevice(s.vaultAccount))
 	s.mux.HandleFunc("PUT /api/vault-keys", s.vaultDevice(s.enrollVaultKey))
-	s.mux.HandleFunc("GET /api/vault-keys/{user}", s.vaultDevice(s.vaultUserKey))
+	s.mux.HandleFunc("GET /api/vault-keys/{user}", s.vaultRead(s.vaultUserKey))
 	s.mux.HandleFunc("POST /api/vaults/{id}/records", s.vaultDevice(s.commitVaultRecord))
-	s.mux.HandleFunc("GET /api/vaults/{id}/records", s.vaultDevice(s.vaultRecords))
+	s.mux.HandleFunc("GET /api/vaults/{id}/records", s.vaultRead(s.vaultRecords))
 	s.mux.HandleFunc("POST /api/vaults/{id}/replay", s.vaultDevice(s.replayVault))
 	s.mux.HandleFunc("POST /api/vaults/{id}/check", s.vaultDevice(s.checkVaultAccess))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.writeVaultVersion))
-	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.readVaultVersion))
+	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultRead(s.readVaultVersion))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/uploads", s.vaultDevice(s.startVaultUpload))
 	s.mux.HandleFunc("GET /api/vault-uploads/{sid}", s.vaultDevice(s.vaultUploadStatus))
 	s.mux.HandleFunc("PUT /api/vault-uploads/{sid}", s.vaultDevice(s.appendVaultUpload))
@@ -36,12 +36,12 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/deletions", s.vaultDevice(s.deleteVaultFile))
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", s.vaultDevice(s.vaultDeletions))
 	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", s.vaultDevice(s.postVaultOp))
-	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultDevice(s.vaultFeed))
-	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultDevice(s.vaultFeedReceipts))
+	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultRead(s.vaultFeed))
+	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultRead(s.vaultFeedReceipts))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/restart", s.vaultDevice(s.restartVaultFeed))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/confirm", s.vaultDevice(s.confirmVaultFeed))
 	s.mux.HandleFunc("POST /api/vaults/{id}/intents/{intent}/cancel", s.vaultDevice(s.cancelVaultIntent))
-	s.mux.HandleFunc("GET /api/vaults/{id}/notices", s.vaultDevice(s.vaultNotices))
+	s.mux.HandleFunc("GET /api/vaults/{id}/notices", s.vaultRead(s.vaultNotices))
 	s.mux.HandleFunc("GET /api/vaults/{id}/tree", s.vaultDevice(s.vaultTree))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.bindVaultEditor))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.readVaultEditor))
@@ -49,14 +49,14 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("PUT /api/vaults/{id}/workspace", s.vaultDevice(s.bindVaultWorkspace))
 	s.mux.HandleFunc("GET /api/vaults/{id}/workspace-members", s.vaultDevice(s.vaultWorkspaceMembers))
 	s.mux.HandleFunc("POST /api/vault-recovery", s.vaultDevice(s.commitVaultRecovery))
-	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultDevice(s.vaultRecoveryCopy))
-	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultDevice(s.vaultRecoveryHistory))
+	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultRead(s.vaultRecoveryCopy))
+	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultRead(s.vaultRecoveryHistory))
 	if s.config.Vault.WitnessURL != "" {
-		s.mux.HandleFunc("GET /api/vault-witness/{log}", s.vaultDevice(s.vaultWitness))
-		s.mux.HandleFunc("POST /api/vault-witness/{log}", s.vaultDevice(s.vaultWitness))
+		s.mux.HandleFunc("GET /api/vault-witness/{log}", s.vaultRead(s.vaultWitness))
+		s.mux.HandleFunc("POST /api/vault-witness/{log}", s.vaultRead(s.vaultWitness))
 		if s.config.Vault.SeenWitnessURL != "" {
-			s.mux.HandleFunc("GET /api/vault-seen-witness/{log}", s.vaultDevice(s.vaultSeenWitness))
-			s.mux.HandleFunc("POST /api/vault-seen-witness/{log}", s.vaultDevice(s.vaultSeenWitness))
+			s.mux.HandleFunc("GET /api/vault-seen-witness/{log}", s.vaultRead(s.vaultSeenWitness))
+			s.mux.HandleFunc("POST /api/vault-seen-witness/{log}", s.vaultRead(s.vaultSeenWitness))
 		}
 	}
 	s.seenRoutes()
@@ -122,6 +122,17 @@ func (s *Server) handleVaultBrowserToken(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return s.vaultRequest(handle, false)
+}
+
+// vaultRead is vaultDevice for a route that changes nothing of a person's: a browser linked from
+// an export-only sign-in may use it too. A witness's POST is one: it takes only receipts this
+// server signed, and only moves its log forward.
+func (s *Server) vaultRead(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return s.vaultRequest(handle, true)
+}
+
+func (s *Server) vaultRequest(handle func(http.ResponseWriter, *http.Request, string), export bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		browser := s.vaultBrowser(r)
@@ -139,6 +150,9 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		if browser {
 			r = r.WithContext(drive.WithVaultBrowserDevice(r.Context()))
 		}
+		if export {
+			r = r.WithContext(drive.WithExportReads(r.Context()))
+		}
 		p, ok := s.deviceAuth(w, r, token)
 		if !ok {
 			return
@@ -150,6 +164,9 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
 		ctx = context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID)
+		if p.ExportOnly {
+			ctx = drive.WithExport(ctx)
+		}
 		handle(w, r.WithContext(ctx), p.UserID)
 	}
 }

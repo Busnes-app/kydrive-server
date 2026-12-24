@@ -90,7 +90,7 @@ vault's included, and nothing opens otherwise. `TestWebSeenCost` times an open o
 `vaulttest.LargestRecord` (256 vaults, 5632 items, a full local list) through `kyDriveVaultAsync`
 against the launch budget, 500 ms per open and 200 MB for the instance, and the same spec checks
 the instance's linear memory; `TestWebSeenCatchUp` reports what a device pinned far behind pays.
-Both run in Chromium only.
+Both run in Chromium only, as does `TestWebReadOnly` (`read_only` in the page's config reaches the device).
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

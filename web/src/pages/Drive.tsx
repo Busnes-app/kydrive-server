@@ -384,7 +384,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>{title}</h3><p>{body}</p></div></section>;
   }
   if (current?.role && (hosted || userId && encrypted)) {
-    return vaultConfig && userId ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === current.id}
+    return vaultConfig && userId ? <EncryptedDrive workspace={current} workspaces={workspaces} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === current.id}
       onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
       onPlaintext={() => { setPlaintext(p => new Set(p).add(current.id)); void reload().catch(() => {}); }} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
   }
