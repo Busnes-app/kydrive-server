@@ -206,9 +206,9 @@ func TestRestoreKeepsFinalWipes(t *testing.T) {
 	}
 	for hash, d := range map[string][4]any{ // org, revoked, wipe, platform
 		"confirmed": {drive.DefaultOrg, now, 1, "linux"}, "disabled": {drive.DefaultOrg, now, 3, "ios"}, "queued": {drive.DefaultOrg, now, 2, "ios"}, "unlinked": {drive.DefaultOrg, now, 0, "ios"},
-		"org-gone": {"gone", 0, 0, "android"}, "org-gone-computer": {"gone", 0, 0, "macos"}, "browser": {drive.DefaultOrg, now, 1, drive.VaultBrowserPlatform},
+		"org-gone": {"gone", 0, 0, "android"}, "org-gone-older-release": {"gone", 0, 0, "ios"}, "org-gone-computer": {"gone", 0, 0, "macos"}, "browser": {drive.DefaultOrg, now, 1, drive.VaultBrowserPlatform},
 	} {
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used,revoked_at,wipe) VALUES(?,'owner',?,'Phone',?,?,'now',1,?,?)`, hash, d[0], d[3], hash, d[1], d[2]); err != nil {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used,revoked_at,wipe) VALUES(?,'owner',?,'Phone',?,?,'now',?,?,?)`, hash, d[0], d[3], hash, now, d[1], d[2]); err != nil {
 			t.Fatal(hash, err)
 		}
 	}
@@ -223,7 +223,7 @@ func TestRestoreKeepsFinalWipes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var kept string
-	if err := s.db.QueryRowContext(ctx, `SELECT group_concat(hash||' '||wipe,', ') FROM (SELECT hash,wipe FROM drive_ended_devices ORDER BY hash)`).Scan(&kept); err != nil || kept != "confirmed 1, deleted-before 1, org-gone 1" {
+	if err := s.db.QueryRowContext(ctx, `SELECT group_concat(hash||' '||wipe,', ') FROM (SELECT hash,wipe FROM drive_ended_devices ORDER BY hash)`).Scan(&kept); err != nil || kept != "confirmed 1, deleted-before 1, org-gone 1, org-gone-older-release 1" {
 		t.Fatalf("kept %q, %v", kept, err)
 	}
 }
