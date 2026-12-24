@@ -379,6 +379,9 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 			send("user.updated", sub, true, 6)
 			is(sub, "active")
 		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE until<>0`); n != 0 {
+			t.Fatalf("%d removals are kept beside an account", n)
+		}
 		// Back again, and in through a sign-in that comes before the update that says so.
 		send("user.updated", "fay", false, 5)
 		time.Sleep(1100 * time.Millisecond) // a token's time has whole seconds
@@ -386,6 +389,10 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 			t.Fatal("cannot sign in after the access is back")
 		}
 		is("fay", "active")
+		// KyIdentity restored from an older backup counts from lower: as with an account, such an update
+		// has no effect, but a sign-in makes the account, and from then on it follows the lower ones.
+		send("user.updated", "fay", false, 3)
+		is("fay", "inactive")
 		// Deleted with an account. Only a multi-tenant server keeps its row.
 		send("user.created", "gina", true, 1)
 		send("user.deleted", "gina", false, 2)

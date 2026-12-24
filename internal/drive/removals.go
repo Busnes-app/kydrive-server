@@ -45,6 +45,16 @@ func (s *Store) KeepRemoval(ctx context.Context, tx *sql.Tx, subject string, rev
 	return err
 }
 
+// ForgetRemoval drops what KeepRemoval stored, once tx has made subject's account: from now on its row
+// has the order of updates. The row stays as the lock of this transaction, until PruneDevices.
+func (s *Store) ForgetRemoval(ctx context.Context, tx *sql.Tx, subject string) error {
+	if s == nil {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_removals SET revision=0,until=0 WHERE subject=?`, removalKey(subject))
+	return err
+}
+
 // Removed reports whether subject's access ended after what would create their account: an update
 // at revision, or, with none (0), a sign-in at the time signedIn. LockSubject comes first.
 func (s *Store) Removed(ctx context.Context, tx *sql.Tx, subject string, revision int64, signedIn time.Time) (removed bool, err error) {

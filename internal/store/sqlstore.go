@@ -654,6 +654,9 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					cols, vals, args = ", org_id", ", ?", append(args, d.OrgID)
 				}
 				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
+				if err == nil && d.Provider == "kysignon" {
+					err = u.store.drive.ForgetRemoval(ctx, tx, d.Subject)
+				}
 			} else {
 				set, args := "username = ?, email = ?, display_name = ?, status = ?", []any{d.Username, d.Email, d.DisplayName, status}
 				switch status {
