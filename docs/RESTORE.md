@@ -261,7 +261,7 @@ repeat.
 
 **What offline devices are told.** A device that was linked at the time of the backup
 gets "try again" and keeps its files until step 6 has shown what its account is now, and is then only
-signed out if the account is active. One that was to delete its copies at that time still does so:
+signed out if the account is active; while KyDrive is turned off for the person or the organization is stopped, it goes on getting "try again". One that was to delete its copies at that time still does so:
 
 - if somebody confirmed "sign out and delete" for it, or its account or organization was
   deleted for good: at its next contact;

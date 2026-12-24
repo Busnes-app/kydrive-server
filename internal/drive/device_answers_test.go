@@ -402,7 +402,8 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 
 		{"database restored", []step{restore}, asked, asked},
 		{"the same, account sent", []step{restore, sent}, [4]string{unknown, keep, wipe, confirm}, [4]string{unknown, keep, wipe, confirm}},
-		{"the same, account never sent", []step{restore, after(31)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, wipe, unknown}},
+		{"the same, organization stopped", []step{restore, sent, stopped}, [4]string{later, keep, wipe, confirm}, [4]string{later, keep, wipe, confirm}},
+		{"database restored, account never sent", []step{restore, after(31)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, wipe, unknown}},
 		{"database restored, organization stopped", []step{restore, stopped}, asked, asked},
 		{"database restored, organization deleted", []step{restore, gone}, all, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
 		{"database restored, disabled since", []step{restore, disable}, all, all},

@@ -506,7 +506,7 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	r.send(srv, "still-off", false, 5, "org_not_active")
 	r.send(srv, "back", false, 6, "org_not_active")
 	r.send(srv, "app-off", false, 6, "org_not_active")
-	hears("app off", map[string][]string{later: {stillOff, stillOffPC, back, backPC, askedOff, askedBack}, unknown: {stopped}})
+	hears("app off", map[string][]string{later: {stillOff, stillOffPC, back, backPC, askedOff, askedBack, stopped}})
 	if n := r.count(`SELECT COUNT(*) FROM drive_unread_accounts WHERE user_id IN ('still-off','back','app-off')`); n != 2 {
 		t.Errorf("%d of the three are unread, want the two disabled ones", n)
 	}

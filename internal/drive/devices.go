@@ -562,8 +562,9 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		if t.Sub(time.Unix(revokedAt, 0)) >= revokedKeep(wipe) {
 			return DevicePrincipal{}, ErrDenied
 		}
-		if (atEnd || wipe == linkRestored) && bar == HeldByCell || (atEnd || wipe == linkRestored || wipe == wipeNone) && accountUnread {
-			return DevicePrincipal{}, ErrHeld // whether the access has ended cannot be told now
+		// Whether the access has ended cannot be told now, or a link that only the restore ended is paused.
+		if accountUnread && (atEnd || wipe == wipeNone) || bar == HeldByCell && atEnd || wipe == linkRestored && (accountUnread || bar != NotBarred) {
+			return DevicePrincipal{}, ErrHeld
 		}
 		if wipe == linkRestored {
 			return DevicePrincipal{}, ErrDenied
@@ -660,7 +661,8 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // its row were gone, which stays for 30 days only so that an account that turns out to be disabled or
 // deleted still wipes it. Until KyIdentity has sent the account anew (unread_accounts.go), it, the two that
 // depend on the account and wipeNone, which an end of access since the backup makes one of them, answer
-// "try again"; what was asked for can be confirmed meanwhile.
+// "try again"; what was asked for can be confirmed meanwhile. linkRestored answers so during a pause too, as the
+// link would have been paused.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
