@@ -679,6 +679,9 @@ func revokedKeep(wipe int64) time.Duration {
 // revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
 const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
+// stillTold matches the revoked rows within revokedKeep; its arguments are the two starts of it.
+const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
 func (s *Store) RevokeDevice(ctx context.Context, user, id string, wipe, queued bool) error {
