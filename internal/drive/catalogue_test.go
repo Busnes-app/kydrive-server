@@ -203,6 +203,7 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 // dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 61 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
+	`DROP TABLE IF EXISTS drive_unread_accounts`,                     // schema 62
 	`DROP TABLE IF EXISTS drive_removals`,                            // schema 61
 	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`, // schema 60
 	`DROP TABLE IF EXISTS drive_ended_devices`,                       // schema 59
@@ -277,6 +278,7 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_rates`,
 		`DROP TABLE drive_vault_usage`,
 		`DROP TABLE drive_completions`,
+		`DROP TABLE drive_unread_accounts`,
 		`DROP TABLE drive_removals`,
 		`DROP TABLE drive_ended_devices`,
 		`DROP TABLE drive_upload_receipts`,

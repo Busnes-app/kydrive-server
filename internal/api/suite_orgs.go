@@ -52,9 +52,10 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 	tick := time.NewTicker(suiteOrgsPoll)
 	defer tick.Stop()
 	started := time.Now()
-	var payments time.Time
+	var payments, unread time.Time
 	for {
 		s.orgsPass(ctx, started, &payments)
+		s.alertUnread(ctx, &unread)
 		s.purgeLifecycle(ctx)
 		select {
 		case <-ctx.Done():
@@ -62,6 +63,17 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
+}
+
+// alertUnread says, once an hour, that accounts still wait for KyIdentity's word after a restore: nothing
+// but its resync, which an operator starts, brings it. last is when it said so.
+func (s *Server) alertUnread(ctx context.Context, last *time.Time) {
+	n, since, err := s.store.Drive().UnreadAccounts(ctx)
+	if err != nil || n == 0 || time.Since(since) < drive.UnreadAlertAfter || time.Since(*last) < time.Hour {
+		return
+	}
+	*last = time.Now()
+	log.Printf("ALERT restore: KyIdentity has not sent %d accounts since the restore at %s; their devices wait. Resync the directory there (docs/RESTORE.md, step 6)", n, since.UTC().Format(time.RFC3339))
 }
 
 // orgsPass is one poll by the worker, which runs since started, then the first payments: payments is
@@ -191,7 +203,7 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	}
 	s.orgsOK = time.Now()
 	if replaying {
-		log.Printf("restore replay: done after %s; customer orgs are served again once their groups are applied (within a minute or two)", time.Since(started).Round(time.Second))
+		log.Printf("restore replay: done after %s; customer orgs are served again", time.Since(started).Round(time.Second))
 	}
 	if staffNotActive {
 		log.Printf("ALERT suite orgs: KyIdentity lists the staff org as not active; KyDrive keeps it active")

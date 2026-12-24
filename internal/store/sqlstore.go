@@ -152,17 +152,27 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 	if s.drive == nil || !s.drive.Multi() {
 		return false, errors.New("this fence is for a multi-tenant database; after a capsule restore run restore-reset")
 	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if s.driver == "postgres" {
+		// Before the transaction, whose snapshot then shows what the one before it did: another run, or
+		// a server's start.
+		if err := lockStart(ctx, conn); err != nil {
+			return false, err
+		}
+		defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
+	}
 	err = qmark.Retry(ctx, func() error {
 		done = false
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
 		if s.driver == "postgres" {
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, startLock); err != nil {
-				return err
-			}
 			if err := onlySessions(ctx, tx, app); err != nil {
 				return err
 			}
@@ -198,6 +208,9 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		if err := drive.FenceDevices(ctx, tx, time.Now()); err != nil {
 			return err
 		}
+		if _, err := drive.FenceAccounts(ctx, tx, time.Now()); err != nil {
+			return err
+		}
 	} else {
 		if err := s.drive.KeepFinalWipes(ctx, tx); err != nil {
 			return err
@@ -213,6 +226,8 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		"drive_vault_upload_segments", "drive_vault_uploads",
 		// Public links are bearer grants too; their blobs become orphans the sweep removes.
 		"drive_public_link_segments", "drive_public_links",
+		// KyPost's upload tickets.
+		"drive_peer_tickets",
 	} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
 			return err
@@ -234,10 +249,7 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	if s.drive.Multi() {
-		if err := drive.ResetSuiteFeed(ctx, tx); err != nil {
-			return err
-		}
-		if err := drive.HoldForGroups(ctx, tx); err != nil {
+		if err := drive.ForgetGroups(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -687,6 +699,12 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
+	if d.ID != "" && d.Revision != 0 && !d.KeepStatus && !d.Paused {
+		// First and by itself, as an event that is not newer changes nothing else.
+		if err := u.store.drive.AccessConfirmed(ctx, d.ID, d.Revision); err != nil {
+			return nil, err
+		}
+	}
 	err = qmark.Retry(ctx, func() error {
 		var e error
 		applied, e = func() (*User, error) {
@@ -802,7 +820,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					}
 				}
 				if status == "inactive" {
-					if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending); err != nil {
+					// After a restore the end that the backup knows of is not this one.
+					if ending, err = u.store.drive.Unread(ctx, tx, id); err == nil && !ending {
+						err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending)
+					}
+					if err != nil {
 						return nil, err
 					}
 				}
@@ -819,8 +841,9 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
-			// A pause is not the person's: what it refuses works again when it is lifted.
-			if status == "active" {
+			// A pause is not the person's: what it refuses works again when it is lifted. It says nothing about
+			// the person either, so after a restore the account stays unread.
+			if status == "active" || status == "inactive" {
 				if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
 					return nil, err
 				}
@@ -1015,6 +1038,9 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			return ErrOtherOrg
 		default:
 			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
+				return err
+			}
+			if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+forgetPerson+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {

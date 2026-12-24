@@ -23,7 +23,8 @@ func Open(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Store, er
 	return open(ctx, cfg, key, "")
 }
 
-// OpenAlone is Open, but on PostgreSQL it returns ErrFenceSessions, before it changes the schema,
+// OpenAlone is Open for a command that works on a restored database: it keeps the mark of a fence
+// (drive.ForgetFenceMark), and on PostgreSQL it returns ErrFenceSessions, before it changes the schema,
 // while anybody but the sessions named app is connected.
 func OpenAlone(ctx context.Context, cfg config.DatabaseConfig, key []byte, app string) (Store, error) {
 	return open(ctx, cfg, key, app)
@@ -33,7 +34,7 @@ func open(ctx context.Context, cfg config.DatabaseConfig, key []byte, alone stri
 	driver := strings.ToLower(cfg.Driver)
 	switch driver {
 	case "sqlite", "sqlite3", "":
-		return openSQLite(ctx, cfg, key)
+		return openSQLite(ctx, cfg, key, alone)
 	case "postgres", "postgresql", "pgx":
 		return openPostgres(ctx, cfg, key, alone)
 	default:
@@ -41,7 +42,7 @@ func open(ctx context.Context, cfg config.DatabaseConfig, key []byte, alone stri
 	}
 }
 
-func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Store, error) {
+func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte, alone string) (Store, error) {
 	dsn := cfg.DSN
 	filePath := dsn
 	if idx := strings.Index(dsn, "?"); idx != -1 {
@@ -75,6 +76,11 @@ func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Sto
 
 	if _, err := db.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
 		return nil, errors.Join(err, db.Close())
+	}
+	if alone == "" {
+		if err := drive.ForgetFenceMark(ctx, db); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
 	}
 	return newSQLStore(ctx, db, "sqlite", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells})
 }
@@ -148,6 +154,8 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte, al
 		if err := onlySessions(ctx, conn, alone); err != nil {
 			return nil, errors.Join(err, db.Close())
 		}
+	} else if err := drive.ForgetFenceMark(ctx, db); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 
 	st, err := newSQLStore(ctx, db, "postgres", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells})

@@ -1,7 +1,6 @@
 package drive
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -48,39 +47,50 @@ func ReadRestoredFence(ctx context.Context, q queryer) (*RestoredFence, error) {
 	return &f, nil
 }
 
+// restoredFenceMark is the server_settings key that says that nothing used the database since its last
+// fence: its value is that restore. Every start of a server, and every command that opens the
+// database as one does, deletes it before anything else (ForgetFenceMark).
+const restoredFenceMark = "restored_database_unused"
+
 // ErrFenceUsed refuses the label of an earlier fence: a database fenced for one restore, backed up in
 // use and restored again carries that label, and its sessions are old again.
 var ErrFenceUsed = errors.New("the database was used after that fence")
 
-// FenceStands is nil while nothing happened to this database since its fence f, so that the same
-// restore need not be fenced again. A fence leaves no session, live link or service token, and the
-// lists of KyIdentity to be read from the start.
-func FenceStands(ctx context.Context, q queryer, f RestoredFence) error {
-	var sessions, links, tokens, reading int
-	var last string
-	if err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM sessions),(SELECT COUNT(*) FROM drive_devices WHERE revoked_at=0),(SELECT COUNT(*) FROM drive_service_tokens),
-(SELECT COUNT(*) FROM server_settings WHERE key=?),(SELECT COALESCE(MAX(created),'') FROM drive_events WHERE action NOT LIKE 'platform.%')`, RestoreReplaySetting).
-		Scan(&sessions, &links, &tokens, &reading, &last); err != nil {
+// ForgetFenceMark deletes the mark from a database that may still be empty.
+func ForgetFenceMark(ctx context.Context, db *sql.DB) error {
+	there := `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='server_settings')`
+	if qmark.Is(db) {
+		there = `SELECT to_regclass('server_settings') IS NOT NULL`
+	}
+	var ok bool
+	if err := db.QueryRowContext(ctx, there).Scan(&ok); err != nil || !ok {
 		return err
 	}
-	at, err := time.Parse(time.RFC3339Nano, last)
-	if err != nil && last != "" {
-		return err
-	}
-	if sessions+links+tokens > 0 || reading == 0 || at.After(f.At) {
-		return fmt.Errorf("%w: sessions %d, linked devices %d, service tokens %d, newest activity %s", ErrFenceUsed, sessions, links, tokens, cmp.Or(last, "none"))
-	}
-	return nil
+	_, err := db.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, restoredFenceMark)
+	return err
 }
 
-// RecordRestoredFence stores f and writes it, with report, to the platform log.
+// FenceStands is nil if the mark of the fence f is there, so that the same restore need not be
+// fenced again.
+func FenceStands(ctx context.Context, q queryer, f RestoredFence) error {
+	var there bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM server_settings WHERE key=? AND value=?)`, restoredFenceMark, f.Restore).Scan(&there)
+	if err == nil && !there {
+		err = ErrFenceUsed
+	}
+	return err
+}
+
+// RecordRestoredFence stores f and its mark, and writes f, with report, to the platform log.
 func RecordRestoredFence(ctx context.Context, tx *sql.Tx, f RestoredFence, report string) error {
 	v, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, RestoredFenceSetting, string(v), f.At.UTC()); err != nil {
-		return err
+	for key, value := range map[string]string{RestoredFenceSetting: string(v), restoredFenceMark: f.Restore} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, value, f.At.UTC()); err != nil {
+			return err
+		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES(?,?,?,?,?,NULL)`,
 		uuid.NewString(), "system:operator-cli", "platform.restore_fenced", string(v)+" "+report, now())
@@ -119,11 +129,35 @@ func SchemaVersions(ctx context.Context, db *sql.DB) (have, known int, err error
 	return have, len(schema), err
 }
 
+// CheckRestored refuses, without writing, what opening the database as t under key would refuse: another
+// deployment key, staff org or tenancy, and a database that a bulk restore superseded. Opening finds
+// that out only once the schema is changed.
+func CheckRestored(ctx context.Context, db *sql.DB, key []byte, t Tenancy) error {
+	want, err := keyFingerprint(key)
+	if err != nil {
+		return err
+	}
+	if err := sameKey(ctx, db, want); err != nil {
+		return err
+	}
+	var mode, staff string
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM server_settings WHERE key='tenancy_mode'),''),COALESCE((SELECT value FROM server_settings WHERE key='staff_org'),'')`).Scan(&mode, &staff); err != nil {
+		return err
+	}
+	if mode != t.Mode {
+		return fmt.Errorf("this database is %s-tenant and this server is configured %s-tenant", mode, t.Mode)
+	}
+	if staff != t.StaffOrg {
+		return fmt.Errorf("this database's staff org is %s, not %s", staff, t.StaffOrg)
+	}
+	return refuseSuperseded(ctx, db)
+}
+
 // restoredTables are the grants a fence ends, by what an operator calls them.
 var restoredTables = []struct{ name, table string }{
 	{"sessions", "sessions"}, {"computers and phones", "drive_devices WHERE revoked_at=0"}, {"service tokens", "drive_service_tokens"},
 	{"sharing links", "drive_links"}, {"public links", "drive_public_links"}, {"unfinished uploads", "drive_upload_sessions"},
-	{"unfinished encrypted uploads", "drive_vault_uploads"},
+	{"unfinished encrypted uploads", "drive_vault_uploads"}, {"group memberships", "group_members"},
 }
 
 // RestoredReport is what a fence would end or close.

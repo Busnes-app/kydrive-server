@@ -530,11 +530,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended bool
+	var active, fenced, ended, accountUnread bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &accountUnread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
@@ -559,16 +559,16 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	}
 	if revokedAt != 0 {
 		atEnd := wipe == wipeEnded || wipe == wipeQueuedEnded
-		if wipe >= wipeUnread || atEnd && bar == HeldByCell {
-			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
+		if t.Sub(time.Unix(revokedAt, 0)) >= revokedKeep(wipe) {
+			return DevicePrincipal{}, ErrDenied
+		}
+		if (atEnd || wipe == linkRestored) && (accountUnread || bar == HeldByCell) {
+			return DevicePrincipal{}, ErrHeld // whether the access has ended cannot be told now
 		}
 		if wipe == linkRestored {
 			return DevicePrincipal{}, ErrDenied
 		}
-		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
-			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
-		}
-		return DevicePrincipal{}, ErrDenied
+		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
 	if fenced {
@@ -656,11 +656,10 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // as nobody is left to confirm. If the member deleted it, their phones become wipeNow, and
 // so do those of an org that is gone (endGoneOrg). TestWhatARevokedDeviceIsTold has it all.
 //
-// Two more come from restoring a multi-tenant database (FenceDevices). wipeUnread is added to the two
-// that depend on the account, as it may have ended or come back since the backup: the device is told to
-// try again until KyIdentity has sent the account anew. linkRestored is a link the restore ended: as
-// unknown as if its row were gone, which stays for 30 days only so that an account that turns out to
-// be disabled or deleted still wipes it.
+// linkRestored is a link that restoring a multi-tenant database ended (FenceDevices). It is as unknown as if
+// its row were gone, which stays for 30 days only so that an account that turns out to be disabled or
+// deleted still wipes it. Until KyIdentity has sent the account anew (unread_accounts.go), it and the two that
+// depend on the account answer "try again"; what was asked for can be confirmed meanwhile.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
@@ -669,7 +668,6 @@ const (
 	wipeQueuedEnded = 4
 	wipeQueuedKept  = 5
 	linkRestored    = 6
-	wipeUnread      = 10
 )
 
 // confirmable matches the rows whose wipe the user can still confirm; its arguments are the starts of
@@ -824,6 +822,9 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_unread_accounts WHERE since<?`, at.Add(-unreadKept).Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_removals WHERE until<?`, at.UnixMilli()); err != nil {

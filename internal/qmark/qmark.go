@@ -30,6 +30,15 @@ const ConnectTimeout = 5 * time.Second
 
 // Open opens dsn, rewriting each query's ? placeholders to $1, $2, ... before pgx sees it.
 func Open(dsn string) (*sql.DB, error) {
+	return open(dsn, `SET default_transaction_isolation='serializable'`)
+}
+
+// OpenReadOnly is Open with every transaction read-only, on each connection the handle ever makes.
+func OpenReadOnly(dsn string) (*sql.DB, error) {
+	return open(dsn, `SET default_transaction_isolation='serializable'; SET default_transaction_read_only=on`)
+}
+
+func open(dsn, settings string) (*sql.DB, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -44,7 +53,7 @@ func Open(dsn string) (*sql.DB, error) {
 	return sql.OpenDB(connector{stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
 		ctx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
 		defer cancel()
-		if _, err := c.PgConn().Exec(ctx, `SET default_transaction_isolation='serializable'`).ReadAll(); err != nil {
+		if _, err := c.PgConn().Exec(ctx, settings).ReadAll(); err != nil {
 			return err // pgx closes it
 		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int8", OID: pgtype.Int8OID, Codec: intCodec{pgtype.Int8Codec{}}})
