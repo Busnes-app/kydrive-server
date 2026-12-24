@@ -197,7 +197,7 @@ exactly-once execution or fencing of an external write already in flight, and st
 qualification remains required.
 
 
-The elected bulk suite-group poller holds unapplied snapshots and subjects not yet
+A hosted drive does not start the suite-group poller. When it runs, the elected bulk poller holds unapplied snapshots and subjects not yet
 provisioned as private database state. The org mirror must admit the org and the local
 account must be active, ordinary and in that org before reconciliation can grant access.
 The mirror discards cached data for foreign cells, and erasure discards pending subjects.

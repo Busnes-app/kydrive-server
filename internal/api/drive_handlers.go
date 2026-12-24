@@ -224,6 +224,11 @@ func (s *Server) driveWorkspaces(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, err)
 		return
 	}
+	if s.multi() {
+		// The only shared workspaces of a hosted drive are group folders. Nobody can be their
+		// manager, so nobody could make them encrypted and they would never open (docs/SUITE.md).
+		out = slices.DeleteFunc(out, func(w drive.Workspace) bool { return w.Kind == "shared" })
+	}
 	s.writeJSON(w, 200, out)
 }
 func (s *Server) driveCreateWorkspace(w http.ResponseWriter, r *http.Request) {

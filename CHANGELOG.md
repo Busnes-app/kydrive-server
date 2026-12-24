@@ -8,6 +8,10 @@ Interface and behaviour changes, newest first.
   first payment from KyIdentity's list of organizations. As documented, links open seven days after
   it, and without a payment there are none. Payments from before the update are read once, so
   KyDrive and KyIdentity can be updated in either order (`docs/PUBLIC-LINKS.md`).
+- **Hosted servers have no folders for KyIdentity groups.** A group's folder has only editors, and
+  only a manager can encrypt a folder, so on a hosted server, which stores only encrypted files, it
+  never opened. The server no longer makes such folders and leaves out of the list those that
+  exist. Nothing is deleted. Self-hosted servers go on as before.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history

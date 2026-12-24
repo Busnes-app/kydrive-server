@@ -133,7 +133,7 @@ backup/restore or remove any other R3/R4/hosted qualification gate.
 
 In multi mode on PostgreSQL, replicas coordinate through two session locks. The replica
 holding `scheduled-worker` runs every background job (retention and
-purge, suite groups, the org poll, blob sealing, expired-row cleanup and
+purge, the org poll, blob sealing, expired-row cleanup and
 the backup schedule); the others retry every 10 seconds, and a new holder waits 3 seconds
 before starting so a worker that lost its session has stopped its jobs. Scheduled, manual
 and CLI (`deposit`) backups each take `backup-run`; a second one anywhere is refused as
