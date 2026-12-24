@@ -173,7 +173,9 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	orgUsageSchema(sqlite),
 	uploadReceiptSchema,
 	endedDevicesSchema,
-	// People folders (people_folders.go); drive schema 60.
+	// Vault records given back after a restore (replay.go); drive schema 60.
+	vaultReplayedSchema,
+	// People folders (people_folders.go); drive schema 61.
 	peopleFoldersSchema(sqlite),
 }
 

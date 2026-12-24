@@ -23,23 +23,22 @@ func phoneOf(d string) string { return d + `.platform IN ('android','ios')` }
 // good (applyOrgs), which happens once: an org that is only missing, stopped or scheduled for deletion
 // is not gone. The owner decided that every app then clears its phones, so the administrator's wipe
 // policy has no say, nor anything said about a link before; computers keep their synced files. A link
-// that was over by then, only not cleaned up yet, says nothing any more.
+// that has only run out counts too, as when a member deletes their account. One that was unlinked and
+// is past revokedKeep says nothing any more.
 func (s *Store) endGoneOrg(ctx context.Context, tx *sql.Tx, org string) error {
-	now := s.nowTime().UTC()
-	over, args := s.linkOver(now)
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE org_id=? AND `+phoneOf("drive_devices")+` AND NOT (`+over+`)`,
-		append([]any{wipeNow, now.Unix(), org}, args...)...)
+	now := s.nowTime()
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE org_id=? AND `+phoneOf("drive_devices")+` AND NOT `+revokedOut,
+		wipeNow, now.Unix(), org, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix())
 	return err
 }
 
 // endOlderGoneOrgs is endGoneOrg for orgs that a release before schema 59 read as deleted, before the
-// update or beside this release during it, before their devices are recorded. A phone that is told to
+// update or beside this release during it, before their devices are recorded or cleaned up. A phone that is told to
 // wipe already keeps its date, so a purge that has to be repeated starts no new year.
 func (s *Store) endOlderGoneOrgs(ctx context.Context, tx *sql.Tx) error {
-	now := s.nowTime().UTC()
-	over, args := s.linkOver(now)
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE wipe<>? AND org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0) AND `+phoneOf("drive_devices")+` AND NOT (`+over+`)`,
-		append([]any{wipeNow, now.Unix(), wipeNow}, args...)...)
+	now := s.nowTime()
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE wipe<>? AND org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0) AND `+phoneOf("drive_devices")+` AND NOT `+revokedOut,
+		wipeNow, now.Unix(), wipeNow, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix())
 	return err
 }
 
@@ -61,9 +60,10 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. So is a wipe somebody
-// confirmed long before. Not if this end of access told them so already (first is false): KyIdentity
-// repeats itself. A wipe the person had asked for stays asked for, should the access come back.
+// So do those that an earlier end of access told to wipe, or that somebody confirmed, for as long as
+// they are told. All are dated anew, so that they are told to wipe for all of deviceEndedKeep, but not
+// if this end of access told them so already (first is false): KyIdentity repeats itself. A wipe the
+// person had asked for stays asked for, should the access come back.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, first bool) error {
 	if s == nil {
 		return nil
@@ -80,7 +80,7 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, firs
 	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=1 THEN 1 WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND (revoked_at>? OR wipe IN (1,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
+WHERE user_id=? AND platform<>? AND (revoked_at>? OR wipe IN (1,3,4,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
 		s.nowTime().Unix(), user, VaultBrowserPlatform, month, year)
 	return err
 }
@@ -173,12 +173,12 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 
 // recordEndedDevices records, before their rows are deleted, what the devices d matching where are
 // told from now on. Whatever ended the link or the access has dated it, and that date stays: a purge
-// can come months later. A browser follows its own sign-in and is told nothing. A device already
-// recorded keeps its record.
+// can come months later. A browser follows its own sign-in and is told nothing. A device that a purge
+// recorded when it began is recorded anew: what holds when its row goes counts.
 func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
 SELECT d.hash,CASE WHEN d.revoked_at>0 THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN d.wipe=1 OR (d.wipe IN (3,4,13,14) AND `+accessEnded("d.user_id")+`) THEN 1 ELSE 0 END
-FROM drive_devices d WHERE d.platform<>? AND (`+where+`) ON CONFLICT(hash) DO NOTHING`,
+FROM drive_devices d WHERE d.platform<>? AND (`+where+`) ON CONFLICT(hash) DO UPDATE SET ended=excluded.ended,wipe=excluded.wipe`,
 		append([]any{s.nowTime().Unix(), VaultBrowserPlatform}, args...)...)
 	return err
 }

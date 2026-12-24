@@ -200,11 +200,17 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 59 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 61 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
-	`DROP TABLE IF EXISTS drive_ended_devices`,   // schema 59
-	`DROP TABLE IF EXISTS drive_upload_receipts`, // schema 58
+	// schema 61
+	`DROP FUNCTION IF EXISTS drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
+	`DROP TABLE IF EXISTS drive_people_members, drive_people_folders`,
+	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS kind`,
+	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS kind, DROP COLUMN IF EXISTS feed_read`,
+	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`, // schema 60
+	`DROP TABLE IF EXISTS drive_ended_devices`,                       // schema 59
+	`DROP TABLE IF EXISTS drive_upload_receipts`,                     // schema 58
 	`DROP VIEW IF EXISTS drive_org_usage`,
 	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
 	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_head_seq, DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
