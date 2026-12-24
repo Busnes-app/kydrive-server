@@ -276,6 +276,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP FUNCTION IF EXISTS drive_search_index_org_fixed()`,
 		`DROP TABLE drive_cells`,
 		`ALTER TABLE drive_orgs DROP COLUMN home_region`,
+		`DROP FUNCTION drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
+		`DROP TABLE drive_people_members, drive_people_folders`,
 		`DROP TABLE drive_workspace_vaults`,
 		`DROP FUNCTION drive_workspace_vaults_org_fixed()`,
 		`DROP TABLE drive_vault_rates`,
