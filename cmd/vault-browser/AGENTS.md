@@ -24,6 +24,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
 - `createVault` takes `{ Kind }` and signs nothing without it; `vaultKind` answers the open
   vault's kind as its founder signed it, for the page's rules about members.
+- `createPeopleFolder` (`Name`) answers `{ record, name }` to send together, `renamePeopleFolder` a new
+  signed name for the open one, and `folderName` (`openVault`'s input and `Name`) the name of a folder
+  that isn't open, which stays closed. `changeMembership` passes `Clicked` on (`TestPeopleFolderActions`).
 - `xwingGenerate` and `xwingOpen` are the keyring handoff's X-Wing adapter (`ky-ui` `keyring`): a fresh pair, and a packet opened with a seed, info and AAD. The seed stays in the page for one sign-in. `TestXWingForKeyringHandoff`.
 - `keepKey` seals the account's key from an earlier link's sealed key under the browser's new link,
   for a server that no longer knows the old one, only for the same account (`TestKeepKey`).

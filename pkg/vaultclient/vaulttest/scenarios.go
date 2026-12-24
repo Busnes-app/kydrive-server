@@ -19,7 +19,7 @@ func Generate(now time.Time) (Fixtures, error) {
 	if err != nil {
 		return Fixtures{}, err
 	}
-	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.cancelled, g.evidence, g.limits, g.recovery} {
+	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.cancelled, g.evidence, g.limits, g.recovery, g.people} {
 		if err := add(); err != nil {
 			return Fixtures{}, err
 		}
@@ -46,7 +46,7 @@ type generator struct {
 }
 
 func newGenerator(now time.Time) (*generator, error) {
-	w, err := newWorld(now)
+	w, err := newWorld(now, vault.Workspace)
 	if err != nil {
 		return nil, err
 	}

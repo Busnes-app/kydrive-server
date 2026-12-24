@@ -422,8 +422,8 @@ func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.
 		if err != nil {
 			return err
 		}
-		var fenced, witnessRestored int64
-		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,witness_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &witnessRestored); err != nil {
+		var fenced, read, witnessRestored int64
+		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,feed_read,witness_restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &read, &witnessRestored); err != nil {
 			return err
 		}
 		head, _, _, err := vaultFeedHead(ctx, tx, record.Org, id)
@@ -433,8 +433,8 @@ func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.
 		if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil || cp.RestoredMS > witnessRestored {
 			return vault.ErrConflict
 		}
-		if fenced == 0 {
-			return nil
+		if fenced == 0 || read == fenced && action == "vault.feed_confirmed_reading" {
+			return nil // already: a member's page confirms at each opening
 		}
 		if cp.IssuedMS <= fenced {
 			return vault.ErrConflict

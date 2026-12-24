@@ -61,7 +61,7 @@ func (w *world) invite() vaultclient.Invitation {
 	return vaultclient.Invitation{Vault: w.records[0].Vault, Owner: vaultclient.MemberPin{User: managerUser, Fingerprint: w.mgrID.PublicKey().Fingerprint()}}
 }
 
-func newWorld(now time.Time) (*world, error) {
+func newWorld(now time.Time, kind vault.Kind) (*world, error) {
 	w := &world{now: now, org: uuid.NewString()}
 	var err error
 	for _, k := range []**hybridsig.PrivateKey{&w.witness, &w.seen, &w.operator} {
@@ -82,7 +82,7 @@ func newWorld(now time.Time) (*world, error) {
 		return nil, err
 	}
 	w.keys = map[string]vaultclient.MemberKey{managerUser: w.mgrID.PublicKey(), editorUser: w.edID.PublicKey()}
-	create, err := w.mgr.CreateVault(vault.Workspace)
+	create, err := w.mgr.CreateVault(kind)
 	if err != nil {
 		return nil, err
 	}
@@ -90,20 +90,35 @@ func newWorld(now time.Time) (*world, error) {
 	if err := w.openSession(w.mgr); err != nil {
 		return nil, err
 	}
-	add, err := w.mgr.ChangeMembership(vaultclient.MembershipChange{Action: "add",
-		Target: vaultclient.MemberPin{User: editorUser, Fingerprint: w.edID.PublicKey().Fingerprint()}, Key: w.edID.PublicKey()})
-	if err != nil {
+	if err := w.admit(editorUser, w.edID); err != nil {
 		return nil, err
 	}
-	w.records = append(w.records, add)
-	w.membership = w.head()
-	for _, b := range []*vaultclient.Session{w.mgr, w.ed} {
-		if err := w.openSession(b); err != nil {
-			return nil, err
-		}
+	if err := w.openSession(w.ed); err != nil {
+		return nil, err
 	}
 	w.tree = vaultclient.NewTree(w.vaultID())
 	return w, nil
+}
+
+// admit lets user in with the key a manager was shown and chose; expel takes them out with a new key.
+func (w *world) admit(user string, id *vaultclient.Identity) error {
+	w.keys[user] = id.PublicKey()
+	pin := vaultclient.MemberPin{User: user, Fingerprint: id.PublicKey().Fingerprint()}
+	return w.member(vaultclient.MembershipChange{Action: "add", Target: pin, Key: id.PublicKey(), Clicked: pin.Fingerprint})
+}
+
+func (w *world) expel(user string) error {
+	return w.member(vaultclient.MembershipChange{Action: "remove", Target: vaultclient.MemberPin{User: user, Fingerprint: w.keys[user].Fingerprint()}})
+}
+
+func (w *world) member(in vaultclient.MembershipChange) error {
+	record, err := w.mgr.ChangeMembership(in)
+	if err != nil {
+		return err
+	}
+	w.records = append(w.records, record)
+	w.membership = w.head()
+	return w.openSession(w.mgr)
 }
 
 func (w *world) push(e vault.FeedEntry) error {

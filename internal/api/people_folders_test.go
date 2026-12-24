@@ -391,7 +391,14 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	other.Sequence++
 	confirm(signCheckpoint(t, c.uploadVault, other, 0), 409)                           // the witness saw more
 	confirm(signCheckpoint(t, c.uploadVault, files.Head, time.Now().UnixMilli()), 409) // a witness that lost something
+	confirmed := func() int {
+		return c.count(`SELECT COUNT(*) FROM drive_events WHERE action='vault.feed_confirmed_reading'`)
+	}
 	confirm(files, 204)
+	confirm(files, 204) // each member's page confirms at each opening, and it is one event
+	if n := confirmed(); n != 1 {
+		t.Errorf("%d events for one confirmation", n)
+	}
 	open := maps.Clone(readable)
 	open["relay read"], open["relay write"], open["checkpoint read"] = 204, 409, 404
 	c.want("opened for reading", c.ed, open)
@@ -426,7 +433,6 @@ func TestReadingOnlyUntilAManagerOpensThePeopleFolder(t *testing.T) {
 	}
 	other, body := uuid.NewString(), c.seal([]byte("two"))
 	c.open(c.mgrA, c.revision("usr_upmgr", c.mgrKey, other, 1, vault.Digest(body), int64(len(body))), 409)
-	restore()
 	confirm(c.mgrA)
 	c.expect("opened by the manager", c.ed, false)
 	c.put(c.ed, "usr_upzed", c.edKey, other, 1, body)
@@ -604,6 +610,63 @@ func TestMakingAPeopleFolder(t *testing.T) {
 	}
 	if code := mk(s.srv, s.mgrA, single, s.folderName(single, "Trip")); code != http.StatusForbidden {
 		t.Errorf("self-hosted: %d", code)
+	}
+}
+
+// Whoever makes a folder sees the first colleagues without typing, each with the address to tell two
+// people of one name apart. A server without people folders gives out neither.
+func TestPeopleToChooseFrom(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	execSQL(t, v, `UPDATE users SET email='mgr@acme.example' WHERE id='usr_upmgr'`, `UPDATE users SET email='' WHERE id='usr_upzed'`)
+	name := func(user string) (s string) {
+		if err := testdb.Open(t, v.cfg.Database).QueryRowContext(t.Context(), `SELECT username FROM users WHERE id='`+user+`'`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	addresses := func(st store.Store, user, q string) map[string]string {
+		t.Helper()
+		people, err := st.Drive().People(t.Context(), user, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, p := range people {
+			out[p.ID] = p.Address
+		}
+		return out
+	}
+	if got := addresses(v.st, "usr_upzed", ""); got["usr_upmgr"] != "mgr@acme.example" || got["usr_upzed"] != "" {
+		t.Errorf("without typing: %v", got)
+	}
+	if got := addresses(v.st, "usr_upmgr", ""); got["usr_upzed"] != name("usr_upzed") {
+		t.Errorf("without a mail address: %v", got)
+	}
+	if _, err := v.st.Drive().People(t.Context(), "usr_upmgr", "a"); !errors.Is(err, drive.ErrInvalid) {
+		t.Errorf("one letter: %v", err)
+	}
+	var out struct{ Members []drive.PeopleMember }
+	if err := json.Unmarshal(v.call(v.ed, "GET", peopleFolders+"/"+v.head.Vault+"/members", nil, 200).Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range out.Members {
+		if want := map[string]string{"usr_upmgr": "mgr@acme.example", "usr_upzed": name("usr_upzed")}[m.User]; m.Address != want {
+			t.Errorf("%s in the folder: %q, want %q", m.User, m.Address, want)
+		}
+	}
+	off := *v.cfg
+	off.Database.PeopleFolders = false
+	st, err := store.Open(t.Context(), off.Database, off.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.Drive().People(t.Context(), "usr_upzed", ""); !errors.Is(err, drive.ErrInvalid) {
+		t.Errorf("switched off, without typing: %v", err)
+	}
+	if got := addresses(st, "usr_upzed", name("usr_upmgr")); len(got) != 1 || got["usr_upmgr"] != "" {
+		t.Errorf("switched off: %v", got)
 	}
 }
 

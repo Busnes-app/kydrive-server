@@ -70,6 +70,8 @@ A multi-tenant server makes no sealed backups either: a capsule would hold the d
 
 ## Sharing
 
+On a multi-tenant server with people folders on, people share encrypted folders with each other under **Shared folders** ([People folders](VAULT-INTEGRATION.md#people-folders)). Only there does nobody get in without a manager's click. In an encrypted group workspace, a manager's browser goes on adding everybody the group's grant lets in, by itself.
+
 Beyond workspace group grants, any folder or file can be shared with a person or a group as reader, editor or manager from its Actions menu. A folder share covers everything inside it. Shares only add access; they never take away what a workspace grant gives. Workspace managers share; editors can share up to editor access when a manager turns on "Editors may share" in Workspace settings. People who received a share, even as manager, cannot pass it on. The owner of My files can share from it too; those shares stop while the owner's account is deactivated and are dropped when an administrator hands the files over. Moving a file to another workspace drops its shares.
 
 Organisation links are removed (whole-drive E2E decision 6): the Share dialog no longer makes them, their routes and the `/l/` page answer 404, and a link made before grants nothing.

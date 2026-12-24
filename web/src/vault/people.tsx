@@ -1,0 +1,220 @@
+import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { FolderOpen, RotateCcw, UserPlus } from 'lucide-react';
+import { Alert } from '../components/Alert';
+import { Dialog, useConfirm } from '../components/Dialog';
+import { HttpError, list, person } from '../pages/drive/client';
+import type { Person } from '../pages/drive/client';
+import { DeviceWiped, isGone, otherKey } from './client';
+import type { Candidate, Checked, FolderMember, Invite, PeopleFolder, VaultSession } from './client';
+import { serial } from './serial';
+
+// The pages of a folder that people share with each other (docs/VAULT-INTEGRATION.md, "People
+// folders"). Nobody gets in, or gets a higher role, without a manager's click beside their key.
+
+export const FOLDER = 'Shared folder';
+export const titleOf = (f: PeopleFolder) => f.name || FOLDER;
+const words = (names: string[]) => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+// short is the start of a key's fingerprint, enough to notice that it changed, not to prove whose it is.
+const short = (fingerprint: string) => `key ${fingerprint.slice(0, 4)} ${fingerprint.slice(4, 8)}`.toUpperCase().replace('KEY', 'key');
+const why = (e: unknown, otherwise: string) => e instanceof Error ? e.message : otherwise;
+
+// loadFolders lists the folders and then reads the names that this page has not read yet.
+export async function loadFolders(session: VaultSession, show: (folders: PeopleFolder[]) => void): Promise<void> {
+  const folders = await session.peopleFolders();
+  show(folders);
+  for (const f of folders) if (f.name === null) { f.name = await session.folderName(f); show([...folders]); }
+}
+
+function Line({ name, address, fingerprint, safety, off, children, actions }: { name: string; address: string; fingerprint?: string; safety?: string; off?: boolean; children?: ReactNode; actions?: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return <li style={off ? { opacity: 0.6 } : undefined}>
+    <div className="item-main">
+      <span className="item-title">{name}</span>
+      <span className="item-meta">{[address, fingerprint && short(fingerprint)].filter(Boolean).join(' · ')}</span>
+      {children}
+      {open && <span className="item-meta">Safety number: <code data-testid="safety-number">{safety || 'unavailable for this key'}</code></span>}
+    </div>
+    <div className="item-actions">
+      {fingerprint && <button type="button" className="btn-ghost btn-sm" aria-expanded={open} aria-label={`Safety number of ${name}`} onClick={() => setOpen(o => !o)}>Safety number</button>}
+      {actions}
+    </div>
+  </li>;
+}
+
+type Found = { person: Person; who: Candidate | null };
+
+// Choose finds colleagues, the first of them without typing, and shows the key of each.
+function Choose({ session, without, first = [], action }: { session: VaultSession; without: Set<string>; first?: Invite[]; action: (who: Candidate) => ReactNode }) {
+  const [q, setQ] = useState('');
+  const [found, setFound] = useState<Found[] | null>(null);
+  const [error, setError] = useState('');
+  const chosenFirst = useRef(first);
+  useEffect(() => {
+    const text = q.trim();
+    if ([...text].length === 1) return;
+    let live = true;
+    const timer = setTimeout(() => void (async () => {
+      const people = await list(`/api/drive/people?q=${encodeURIComponent(text)}`, person);
+      const missing = text ? [] : chosenFirst.current.filter(i => !people.some(p => p.id === i.user)).map(i => ({ id: i.user, name: i.name, username: '', key: true }));
+      const all = [...missing, ...people], keys = await session.candidates(all.filter(p => p.key));
+      if (live) { setFound(all.map(p => ({ person: p, who: keys.find(k => k.user === p.id) ?? null }))); setError(''); }
+    })().catch(e => { if (live) { setFound([]); setError(why(e, 'People can’t be listed right now.')); } }), text ? 300 : 0);
+    return () => { live = false; clearTimeout(timer); };
+  }, [q, session]);
+  const shown = found?.filter(f => !without.has(f.person.id));
+  return <>
+    <p>Names and addresses come from our server. To be sure it is really them, compare safety numbers first.</p>
+    <label className="field">Find a person<input type="search" value={q} placeholder="Name or username" onChange={e => setQ(e.target.value)} /></label>
+    {error && <Alert>{error}</Alert>}
+    {shown && !error && !shown.length && <p className="empty-note">{q.trim() ? 'Nobody found.' : 'There is nobody else to add.'}</p>}
+    {!!shown?.length && <ul className="item-list" aria-label="People you can add">{shown.map(({ person: p, who }) =>
+      <Line key={p.id} name={p.name} address={p.address ?? p.username} fingerprint={who?.fingerprint} safety={who?.safety} off={!who || who.other} actions={who && !who.other && action(who)}>
+        {!who && <span className="item-meta">{p.name} needs to open Drive once first</span>}
+        {who?.other && <span className="item-meta">{otherKey(p.name)}</span>}
+      </Line>)}</ul>}
+    {(found?.length ?? 0) >= 20 && <p className="hint">Type a name to find more people.</p>}
+  </>;
+}
+
+const Manages = ({ name, on, set }: { name: string; on: boolean; set: (on: boolean) => void }) =>
+  <label className="check"><input type="checkbox" aria-label={`${name} can also manage people`} checked={on} onChange={e => set(e.target.checked)} /> Can also manage people</label>;
+
+// NewFolder makes a folder and lets in the people ticked, each for the key shown when it was ticked.
+export function NewFolder({ session, onClose, onMade }: { session: VaultSession; onClose: () => void; onMade: (id: string, joined: string[]) => void }) {
+  const [name, setName] = useState('');
+  const [chosen, setChosen] = useState<Map<string, { who: Candidate; manages: boolean }>>(new Map());
+  const [step, setStep] = useState('');
+  const [error, setError] = useState('');
+  const [confirm, confirmNode] = useConfirm();
+  const kept = useRef<Parameters<VaultSession['createPeopleFolder']>[1]>({});
+  const set = (who: Candidate, value: { who: Candidate; manages: boolean } | null) => setChosen(m => { const next = new Map(m); if (value) next.set(who.user, value); else next.delete(who.user); return next; });
+
+  const create = async () => {
+    const invites: Invite[] = [...chosen.values()].map(({ who, manages }) => ({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: manages ? 'manager' : 'editor' }));
+    if (session.isSaving()) { setError('Wait until your uploads are finished, then create the folder.'); return; }
+    if (invites.length && !invites.some(i => i.role === 'manager') && !await confirm({ title: 'Nobody else can manage this folder', confirm: 'Create anyway',
+      body: 'If you lose your account, nobody can add people and the folder may become read-only for good. Create anyway?' })) return;
+    setError(''); setStep('Creating…');
+    const joined: string[] = [];
+    let made = '';
+    try {
+      await serial(async () => {
+        made = await session.createPeopleFolder(name.trim(), kept.current);
+        await session.open(made);
+        session.invite(invites);
+        for (const i of invites) { setStep(`Adding ${i.name}…`); await session.letIn(i, false); joined.push(i.name); }
+        await session.openAgain(made);
+        session.confirmReduced(); // this page made it a moment ago: there is nothing earlier to compare with
+      });
+    } catch (e) {
+      // The folder is there; its page says who is missing.
+      if (!made) { setStep(''); setError(why(e, 'The folder could not be made.')); return; }
+    }
+    onMade(made, joined);
+  };
+
+  return <><Dialog wide title="New shared folder" description="Everyone in it can open, add and change files. They are encrypted before they leave this browser." onClose={() => { if (!step) onClose(); }} onSubmit={() => void create()}
+    footer={<>{step && <span role="status">{step}</span>}<button type="button" className="btn-secondary" disabled={!!step} onClick={onClose}>Cancel</button><button disabled={!!step || !name.trim()}>Create</button></>}>
+    {/* Sent once without an answer, the folder may exist under this name. */}
+    <label className="field">Folder name<input autoFocus required maxLength={255} value={name} disabled={!!step || !!kept.current.made} onChange={e => setName(e.target.value)} /></label>
+    <Choose session={session} without={new Set()} action={who => {
+      const at = chosen.get(who.user);
+      return <>{at && <Manages name={who.name} on={at.manages} set={manages => set(who, { who, manages })} />}
+        <label className="check"><input type="checkbox" aria-label={`Add ${who.name}`} disabled={!!step} checked={!!at} onChange={e => set(who, e.target.checked ? { who, manages: true } : null)} /> Add</label></>;
+    }} />
+    {error && <Alert>{error}</Alert>}
+  </Dialog>{confirmNode}</>;
+}
+
+const STATES: Record<string, string> = { paused: 'account is paused', off: 'account is switched off' };
+
+// People shows who is in the folder, and lets its managers change that.
+export function People({ session, folder, members, checked, user, manager, invited, act, onVerify, onClose }: {
+  session: VaultSession; folder: string; members: FolderMember[]; checked: Checked[]; user: string; manager: boolean; invited: Invite[];
+  act: (work: () => Promise<unknown>, done?: string) => Promise<void>; onVerify: (p: Checked) => void; onClose: () => void;
+}) {
+  const [manages, setManages] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [confirm, confirmNode] = useConfirm();
+  const run = async (what: string, work: () => Promise<unknown>, done: string) => {
+    setBusy(what); setError('');
+    try { await act(work, done); } catch (e) { setError(why(e, 'This change did not work.')); if (e instanceof DeviceWiped) onClose(); } finally { setBusy(''); }
+  };
+  const remove = async (m: FolderMember) => {
+    if (await confirm({ title: `Remove ${m.name} from this folder?`, confirm: 'Remove', danger: true, body: `${m.name} can open nothing that is added from then on. What ${m.name} already has stays readable for them.` }))
+      void run(`Removing ${m.name}…`, () => session.removePerson(m.user_id), `${m.name} was removed. They can’t read what is added from now on.`);
+  };
+  const others = members.filter(m => m.user_id !== user), me = members.find(m => m.user_id === user);
+  return <><Dialog wide title={`People in ${folder}`} onClose={onClose} footer={<>{busy && <span role="status">{busy}</span>}<button type="button" className="btn-secondary" onClick={onClose}>Done</button></>}>
+    {error && <Alert>{error}</Alert>}
+    <p>Compare a person’s safety number with them in person or on a call you trust; they see the same number for you.</p>
+    <ul className="item-list" aria-label="People in this folder">
+      {me && <Line name={`${me.name} (you)`} address={me.address}>{me.role === 'manager' && <span className="item-meta">Can manage people</span>}</Line>}
+      {others.map(m => {
+        const at = checked.find(c => c.user === m.user_id), name = m.name || 'Deleted account';
+        return <Line key={m.user_id} name={name} address={m.address} fingerprint={at?.fingerprint} safety={at?.safety} off={isGone(m)} actions={!isGone(m) && at && <>
+          {!at.verified && at.safety && <button type="button" className="btn-ghost btn-sm" disabled={!!busy} aria-label={`Mark ${name} as verified`} onClick={() => onVerify(at)}>Mark as verified</button>}
+          {manager && <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={at.role === 'manager' ? `Stop ${name} managing people` : `Let ${name} manage people`}
+            onClick={() => void run('Saving…', () => session.setFolderRole(at, at.role === 'manager' ? 'editor' : 'manager'), at.role === 'manager' ? `${name} no longer manages people.` : `${name} can manage people now.`)}>{at.role === 'manager' ? 'Stop managing' : 'Let them manage'}</button>}
+          {manager && <button type="button" className="btn-danger-quiet btn-sm" disabled={!!busy} aria-label={`Remove ${name} from folder`} onClick={() => void remove({ ...m, name })}>Remove from folder</button>}
+        </>}>
+          <span className="item-meta">{isGone(m) ? 'Access stopped. Key change pending.' : [at?.verified ? 'Verified' : 'Not verified', m.role === 'manager' && 'can manage people', m.role === 'reader' && 'can only read'].filter(Boolean).join(', ')}</span>
+          {STATES[m.state] && <span className="item-meta">{`${name}’s ${STATES[m.state]}`}</span>}
+        </Line>;
+      })}
+    </ul>
+    {manager && <section className="dialog-section" aria-labelledby="add-people-heading">
+      <h3 id="add-people-heading">Add people</h3>
+      <Choose session={session} without={new Set(members.map(m => m.user_id))} first={invited} action={who => <>
+        <Manages name={who.name} on={manages[who.user] ?? true} set={on => setManages(m => ({ ...m, [who.user]: on }))} />
+        <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Add ${who.name}`} onClick={() => void run(`Adding ${who.name}…`, () => session.letIn({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: manages[who.user] ?? true ? 'manager' : 'editor' }), `${who.name} joined. Compare safety numbers.`)}><UserPlus size={16} aria-hidden="true" />Add</button>
+      </>} />
+    </section>}
+  </Dialog>{confirmNode}</>;
+}
+
+// Notices says what holds the folder back, and what to do about it.
+export function Notices({ members, user, manager, tidying, invited, onPeople, onForgetInvited, onNewFolder }: {
+  members: FolderMember[]; user: string; manager: boolean; tidying: boolean; invited: Invite[]; onPeople: () => void; onForgetInvited: () => void; onNewFolder?: () => void;
+}) {
+  const gone = members.filter(isGone), left = gone.filter(m => m.state === 'left').map(m => m.name), erased = gone.length - left.length;
+  const managers = members.filter(m => m.role === 'manager' && !isGone(m)), active = managers.filter(m => m.state === 'active');
+  const box = (children: ReactNode) => <div className="alert alert-warn" role="status" style={{ marginBottom: '1rem', display: 'block' }}>{children}</div>;
+  if (!members.length) return null;
+  if (!managers.length) return box(<>
+    <p><strong>No one can manage this folder any more.</strong> You can still open and download everything, but nobody can add or change files. To go on, make a new shared folder, download the files here and upload them there. Tip: choose a second person who can manage the new folder.</p>
+    {onNewFolder && <div className="button-row"><button className="btn-secondary" onClick={onNewFolder}>New shared folder</button></div>}
+  </>);
+  return <>
+    {gone.length > 0 && box(<p>{[left.length > 0 && `${words(left)} ${left.length === 1 ? 'is' : 'are'} gone.`, erased > 0 && (erased === 1 ? 'Somebody’s account was deleted.' : `${erased} accounts were deleted.`)].filter(Boolean).join(' ')}{' '}
+      {tidying ? 'Making a new key…' : 'Changes wait until a manager opens this folder.'}</p>)}
+    {!active.length && box(<p>Nobody can manage this folder at the moment: {managers.length === 1 ? `${managers[0].name}’s account is` : 'the accounts of its managers are'} paused or switched off.</p>)}
+    {manager && active.length === 1 && active[0].user_id === user && box(<>
+      <p>You are the only one who can manage this folder. If you lose your account, it may become read-only for good.</p>
+      <div className="button-row"><button className="btn-secondary" onClick={onPeople}>Choose a second manager</button></div></>)}
+    {manager && invited.length > 0 && box(<>
+      <p>Not in this folder yet: {words(invited.map(i => i.name))}.</p>
+      <div className="button-row"><button className="btn-secondary" onClick={onPeople}>Add people</button><button className="btn-ghost" onClick={onForgetInvited}>Leave it</button></div></>)}
+  </>;
+}
+
+// DeletedFolder is all that its managers see of a deleted folder.
+export function DeletedFolder({ session, folder, onRestored }: { session: VaultSession; folder: PeopleFolder; onRestored: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const restore = async () => {
+    setBusy(true); setError('');
+    try { await session.restorePeopleFolder(folder.id); onRestored(); } catch (e) { setError(why(e, 'The folder could not be restored.')); setBusy(false); }
+  };
+  return <section className="page drive-page">
+    <header className="ky-page-head drive-head"><h1 className="ky-page-title">{titleOf(folder)}</h1></header>
+    {error && <div style={{ marginBottom: '1rem' }}><Alert>{error}</Alert></div>}
+    <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>This folder was deleted</h3>
+      <p>Nobody can open it. Somebody who manages it can restore it until deleted items are removed for good.</p>
+      <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => void restore()}><RotateCcw size={16} aria-hidden="true" />Restore folder</button></div></div>
+  </section>;
+}
+
+export const isLastManager = (e: unknown) => e instanceof HttpError && e.code === 'last_manager';

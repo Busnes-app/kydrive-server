@@ -448,6 +448,76 @@ func TestKeepKey(t *testing.T) {
 }
 
 // TestBrowserReplay gives a restored server back the record past its head.
+// A people folder is made with its name, its name reads before it is opened, and nobody gets in
+// without the key a manager was shown.
+func TestPeopleFolderActions(t *testing.T) {
+	b := &browser{}
+	register(b)
+	if e := call(t, "createPeopleFolder", map[string]string{"Name": "Trip"}, nil); e == "" {
+		t.Fatal("made a folder without a key")
+	}
+	link(t, b, account{Token: "kyd_test", User: "usr_a", Org: uuid.NewString()})
+	must(t, "createKey", "correct horse battery", nil)
+	var pin vaultclient.MemberPin
+	var key vaultclient.MemberKey
+	must(t, "identity", nil, &pin)
+	must(t, "publicKey", nil, &key)
+	type made struct {
+		Record vault.Record     `json:"record"`
+		Name   vault.FolderName `json:"name"`
+	}
+	folder := func(name string) (m made, history map[string]any) {
+		must(t, "createPeopleFolder", map[string]string{"Name": name}, &m)
+		return m, map[string]any{"Invite": vaultclient.Invitation{Vault: m.Record.Vault, Owner: pin}, "Records": []vault.Record{m.Record},
+			"Keys": map[string]vaultclient.MemberKey{"usr_a": key}, "FirstOpen": true, "Name": m.Name}
+	}
+	trip, history := folder("Trip")
+	if e := call(t, "createPeopleFolder", map[string]string{"Name": "a/b"}, nil); e == "" {
+		t.Error("took a name with a slash")
+	}
+	var name string
+	must(t, "folderName", history, &name)
+	if name != "Trip" {
+		t.Errorf("the name of a folder that is not open: %q", name)
+	}
+	witness, _ := hybridsig.Generate()
+	head := vault.Head{Log: trip.Record.Link().Hash(), Sequence: 1, Hash: trip.Record.Link().Hash()}
+	cp, err := vault.SignCheckpoint(witness, head, time.Now(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history["Checkpoint"], history["WitnessKey"] = cp, base64.StdEncoding.EncodeToString(witness.Public().Bytes())
+	must(t, "openVault", history, nil)
+	var kind string
+	must(t, "vaultKind", nil, &kind)
+	if kind != string(vault.People) {
+		t.Errorf("opened as %q", kind)
+	}
+	// Another folder's name reads beside it, and the open one stays open.
+	_, other := folder("Budget")
+	must(t, "folderName", other, &name)
+	if name != "Budget" {
+		t.Errorf("another folder's name: %q", name)
+	}
+	var renamed vault.FolderName
+	must(t, "renamePeopleFolder", map[string]string{"Name": "Trip 2"}, &renamed)
+	history["Name"] = renamed
+	must(t, "folderName", history, &name)
+	if name != "Trip 2" || renamed.Vault != trip.Record.Vault {
+		t.Errorf("renamed %s to %q", renamed.Vault, name)
+	}
+	ben, err := vaultclient.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := vaultclient.MembershipChange{Action: "add", Target: vaultclient.MemberPin{User: "usr_b", Fingerprint: ben.PublicKey().Fingerprint()}, Key: ben.PublicKey(), Role: vault.Editor}
+	if e := call(t, "changeMembership", add, nil); e == "" {
+		t.Error("let somebody in without a click")
+	}
+	add.Clicked = add.Target.Fingerprint
+	must(t, "changeMembership", add, nil)
+}
+
 func TestBrowserReplay(t *testing.T) {
 	b := &browser{}
 	register(b)

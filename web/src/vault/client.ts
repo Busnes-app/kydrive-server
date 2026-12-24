@@ -18,7 +18,7 @@ import type { SeenPin, SeenToken } from './seen';
 // The rollback trust (rollback protection spec §4.2, §5.1) comes from the page's own server too:
 // the restore notice trust, KyIdentity's origin (the record, through KyDrive's relay) and the
 // optional seen-heads witness key.
-export type VaultConfig = { enabled: boolean; witness_key: string; origin: string; deployment?: string; notice_keys?: string[]; seen_witness_key?: string; identity_origin?: string };
+export type VaultConfig = { enabled: boolean; witness_key: string; origin: string; deployment?: string; notice_keys?: string[]; seen_witness_key?: string; identity_origin?: string; people_folders?: boolean };
 // vaultConfigFrom reads GET /api/vault/config: null unless the web vault is on; each rollback trust
 // field is kept only when well formed.
 export function vaultConfigFrom(v: unknown): VaultConfig | null {
@@ -26,7 +26,7 @@ export function vaultConfigFrom(v: unknown): VaultConfig | null {
   const text = (x: unknown) => typeof x === 'string' && x ? x : undefined;
   const keys = Array.isArray(v.notice_keys) && v.notice_keys.every(k => typeof k === 'string') ? v.notice_keys as string[] : undefined;
   return { enabled: true, witness_key: v.witness_key, origin: v.origin, deployment: text(v.deployment), notice_keys: keys,
-    seen_witness_key: text(v.seen_witness_key), identity_origin: text(v.identity_origin) };
+    seen_witness_key: text(v.seen_witness_key), identity_origin: text(v.identity_origin), people_folders: v.people_folders === true };
 }
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
 export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; size?: number; name: string; name_error?: boolean };
@@ -37,6 +37,19 @@ type Pin = { user: string; fingerprint: string };
 type Member = { user: string; fingerprint: string; role: string };
 // Checked is a member with the shared safety number for their key and whether this user verified it.
 export type Checked = Member & { safety: string; verified: boolean };
+// PeopleFolder is a folder that people of one organization share, as the server lists it; name is null
+// until it was read and '' when it can't be. managers counts those who can manage it today, and
+// key_change says that somebody is gone and nobody can write until a manager made a new key.
+export type PeopleFolder = { id: string; name: string | null; sealed: unknown; role: string; members: number; managers: number; key_change: boolean; deleted: boolean };
+// FolderMember is a member in the folder's newest record; the names come from the server.
+export type FolderMember = { user_id: string; name: string; address: string; role: string; state: string };
+export const isGone = (m: FolderMember) => m.state === 'left' || m.state === 'gone';
+// Candidate is somebody a manager can let in, with the key the page shows beside them. other: this
+// browser has seen another key for them, so they are never let in.
+export type Candidate = { user: string; name: string; address: string; fingerprint: string; safety: string; other: boolean };
+// Invite is somebody chosen for a new folder; those not let in yet are kept in this browser, sealed.
+export type Invite = { user: string; name: string; fingerprint: string; role: string };
+type Made = { record: VaultRecord; name: unknown };
 type Head = { log: string; sequence: number; hash: string };
 type Checkpoint = { head: Head; issued_ms: number; restored_ms?: number; signature: string };
 type VaultRecord = { vault: string; sequence: number; signer: string; state: { members: Member[] } };
@@ -102,6 +115,9 @@ const generationName = (user: string) => `kydrive-vault-seen-generation:${user}`
 const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
 const UPLOADS = 'kydrive-vault-upload:';
 const uploadName = (user: string, vault: string) => `${UPLOADS}${user}:${vault}:`;
+const INVITED = 'kydrive-vault-invited:';
+const invitedName = (user: string, vault: string) => `${INVITED}${user}:${vault}`;
+const PEOPLE = '/api/drive/people-folders';
 const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
 // recordLock serialises the account's seen record across vaults and tabs: one device run reads
 // it, then saves and reports its pin, and another vault's run must not save an older pin over it.
@@ -154,10 +170,11 @@ class Sessionless extends Error {}
 // a refusal named, which confirms no part. note is where this browser remembers a new file's place (remind).
 type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; asked: boolean; saved: boolean; note?: string };
 // Unplaced is a finished upload whose file is in no folder and can't go where it belongs (finishUploads).
-export type Unplaced = { note: string; id: string; parent: string; name: string };
+// again: the page closed before the file was saved, and this browser no longer has it.
+export type Unplaced = { note: string; id: string; parent: string; name: string; again?: boolean };
 // Kept is what a retry of the same upload goes on with (upload). content is a digest of the file as it
 // was read first: sealed again, it has to be the same.
-export type Kept = { sending?: Sending; content?: string };
+export type Kept = { sending?: Sending; content?: string; note?: string };
 // FILE_CHANGED: the browser holds a file by reference, so what is there can change or go.
 export const FILE_CHANGED = 'The file on this computer was changed, moved or deleted, or can no longer be read, so it was not saved. Choose it again to upload it.';
 // CHECKING is shown while an upload that may be saved is checked again, and MAYBE_SAVED once the
@@ -169,6 +186,21 @@ const NOT_THERE = 'The server said this was saved, but the workspace does not ha
 const CHECK_AGAIN = [2_000, 5_000, 15_000];
 // unanswered tells a request or check that got no answer from one that was refused.
 const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRecorded || e instanceof Held || e instanceof HttpError && e.status >= 500;
+
+// KeyChange refuses a write to a folder that somebody left until a manager's browser made a new key,
+// or an upload that was sealed for the old one.
+export const KEY_CHANGE = 'Changes wait until a manager opens this folder.';
+export class KeyChange extends Error { constructor() { super(KEY_CHANGE); } }
+const KEY_PAUSE = 15_000;
+const isKeyChange = async (r: Response) => { if (r.status !== 409) return false; const v: unknown = await r.clone().json().catch(() => null); return record(v) && v.code === 'key_change'; };
+// Unconfirmed: the server has the change and the witness not yet.
+export class Unconfirmed extends Error { constructor() { super('This change is saved but not confirmed yet. Refresh to check it again.'); } }
+const NOT_MANAGER = 'You can no longer manage this folder.';
+// otherKey: a person whose key this browser knows differently is never let in, not even with a click.
+export const otherKey = (name: string) => `This browser has seen another key for ${name}. Someone may be trying to read these files, so ${name} can't be added. Ask them before you go on.`;
+const CHANGING = 'Other people are changing this folder right now. Try again in a moment.';
+export const FOLDER_LIMIT = (max: number) => `You can be in at most ${max} encrypted folders.`;
+const RESTORE_READING = 'This folder was restored from a backup. You can read it; changes wait until somebody who manages it opens it.';
 
 // VaultChanged is work begun for one workspace's vault after another one was opened.
 export class VaultChanged extends Error { constructor() { super('You switched workspaces, so this was not done. Open the workspace and try again.'); } }
@@ -308,6 +340,9 @@ export class DeviceWiped extends Error { constructor() { super('This browser was
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
+
+// founderOf is who signed a history's first record, with the key it names.
+const founderOf = (genesis: VaultRecord): Pin => ({ user: genesis.signer, fingerprint: genesis.state.members.find(m => m.user === genesis.signer)?.fingerprint ?? '' });
 
 // fingerprint is the server's and the vault log's: hex SHA-256 of the key's JSON.
 export async function fingerprint(k: Key): Promise<string> {
@@ -774,13 +809,209 @@ export class VaultSession {
     return rec.vault;
   }
 
+  // people is true while the open vault is a folder that people share, as its founder signed.
+  people(): boolean { return !!this.active && this.b.call('vaultKind') === 'people'; }
+
+  // peopleFolders lists the folders people share with this account, with the names read so far.
+  async peopleFolders(): Promise<PeopleFolder[]> {
+    const v = await this.api('GET', PEOPLE);
+    if (!record(v) || !Array.isArray(v.folders)) throw invalid();
+    return v.folders.map((f: unknown) => {
+      if (!record(f) || typeof f.id !== 'string' || typeof f.role !== 'string' || typeof f.members !== 'number' || typeof f.managers !== 'number') throw invalid();
+      const read = this.names.get(f.id);
+      return { id: f.id, name: read?.sealed === JSON.stringify(f.name) ? read.name : null, sealed: f.name, role: f.role, members: f.members, managers: f.managers, key_change: f.key_change === true, deleted: typeof f.deleted === 'number' && f.deleted > 0 };
+    });
+  }
+  private readonly names = new Map<string, { sealed: string; name: string }>();
+
+  // folderName reads a folder's sealed name without opening it, from the history this browser keeps
+  // of it if that is new enough, and '' when there is no name to trust. The witness is asked when
+  // the folder opens.
+  async folderName(f: PeopleFolder): Promise<string> {
+    const pin = this.headPin(f.id), pinned = this.pins().vaults[f.id];
+    const read = (h: History<VaultRecord, Key>) => this.b.call<string>('folderName', { Invite: { vault: f.id, owner: pinned ?? founderOf(h.records[0]) },
+      Records: h.records, Keys: h.keys, Recovery: h.recovery, Pin: pin, FirstOpen: pin === null, Name: f.sealed });
+    let name = '';
+    const held = await this.held.get(this.user, f.id).catch(() => null) as History<VaultRecord, Key> | null | undefined;
+    try { if (held) name = read(held); } catch { /* it lacks the newest records */ }
+    if (!name) try {
+      const { records } = await this.readRecords(f.id);
+      name = read({ records, ...await this.readKeys(records) });
+    } catch (e) { if (e instanceof DeviceWiped || e instanceof HttpError && e.status === 401) throw e; }
+    this.names.set(f.id, { sealed: JSON.stringify(f.sealed), name });
+    return name;
+  }
+
+  // createPeopleFolder makes a folder that people share and returns its ID. kept is for asking again
+  // after a try without an answer: it is sent as it was made, so there is never a second folder.
+  async createPeopleFolder(name: string, kept: { made?: Made }): Promise<string> {
+    const owner = this.b.call<Pin>('identity');
+    const made = kept.made ??= this.b.call<Made>('createPeopleFolder', { Name: name }), vault = made.record.vault;
+    try {
+      await this.roomForVault(vault, owner, true);
+      const receipt = await this.api('POST', PEOPLE, made);
+      if (!record(receipt) || typeof receipt.log !== 'string') throw invalid();
+      await this.forward(receipt.log, [receipt as Receipt]).catch(() => {}); // opening it does that again
+    } catch (e) {
+      if (!unanswered(e)) kept.made = undefined;
+      throw e;
+    }
+    const p = this.pins();
+    p.vaults[vault] = owner;
+    this.savePins(p);
+    return vault;
+  }
+
+  // renamePeopleFolder signs a new name for the open folder.
+  async renamePeopleFolder(name: string): Promise<void> {
+    const { vault } = this.need();
+    for (let tries = 0; ; tries++) {
+      const r = await this.request('PUT', `${PEOPLE}/${vault}/name`, this.b.call('renamePeopleFolder', { Name: name }));
+      if (await isKeyChange(r)) throw new KeyChange();
+      if (r.status !== 409 || tries === 2) { await response(r); return; }
+      await this.reopen(vault);
+    }
+  }
+
+  // leavePeopleFolder ends this account's access at once; true when that deleted the folder.
+  async leavePeopleFolder(vault: string): Promise<boolean> {
+    const v = await this.api('POST', `${PEOPLE}/${vault}/leave`);
+    if (this.active?.vault === vault) this.close();
+    localStorage.removeItem(invitedName(this.user, vault));
+    await forget(this.user, vault);
+    return record(v) && v.deleted === true;
+  }
+  async deletePeopleFolder(vault: string): Promise<void> { await this.api('DELETE', `${PEOPLE}/${vault}`); if (this.active?.vault === vault) this.close(); }
+  async restorePeopleFolder(vault: string): Promise<void> { await this.api('POST', `${PEOPLE}/${vault}/restore`); }
+
+  // folderMembers are the open folder's members and whether each still has a place in it.
+  async folderMembers(): Promise<FolderMember[]> {
+    const { vault } = this.need(), v = await this.api('GET', `${PEOPLE}/${vault}/members`);
+    if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && ['user_id', 'name', 'address', 'role', 'state'].every(k => typeof m[k] === 'string'))) throw invalid();
+    return v.members as FolderMember[];
+  }
+
+  // candidates adds to each person with a key what a manager compares before the click.
+  async candidates(people: { id: string; name: string; address?: string }[]): Promise<Candidate[]> {
+    const own = this.b.call<Pin>('identity').fingerprint, seen = this.pins().keys;
+    const found = await together(people.map(async p => {
+      const key = await this.enrolled(p.id);
+      return key && { user: p.id, name: p.name, address: p.address ?? '', fingerprint: key.fp, safety: this.safety(own, key.fp), other: (seen[p.id] ?? key.fp) !== key.fp };
+    }));
+    return found.filter(c => c !== null);
+  }
+  private async enrolled(user: string): Promise<{ key: Key; fp: string } | null> {
+    const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
+    if (r.status === 404) return null;
+    const key = await response(r);
+    if (!isKey(key)) throw invalid();
+    return { key, fp: await fingerprint(key) };
+  }
+
+  // letIn signs in the person the manager clicked on, for exactly the key shown beside them, and
+  // nobody for whom this browser has seen another key. Between several, settled is false: openAgain once.
+  async letIn(who: Invite, settled = true): Promise<void> {
+    const changed = () => new Error(`The key of ${who.name} is not the one you saw. Check the key number and try again.`);
+    await this.changePeople(async members => {
+      const already = members.find(m => m.user === who.user);
+      if (already) { if (already.fingerprint !== who.fingerprint) throw changed(); return null; }
+      const now = await this.enrolled(who.user);
+      if (now?.fp !== who.fingerprint) throw changed();
+      if ((this.pins().keys[who.user] ?? now.fp) !== now.fp) throw new Error(otherKey(who.name));
+      return { Action: 'add', Target: { user: who.user, fingerprint: now.fp }, Key: now.key, Role: who.role, Clicked: who.fingerprint };
+    }, settled);
+    this.invite(this.invited().filter(i => i.user !== who.user));
+  }
+
+  // setFolderRole changes what a member may do; shown is the member with the key the manager saw.
+  async setFolderRole(shown: Member, role: string): Promise<void> {
+    await this.changePeople(async members => {
+      const now = members.find(m => m.user === shown.user);
+      if (!now) throw new Error('This person is no longer in the folder.');
+      if (now.role === role) return null;
+      if (now.fingerprint !== shown.fingerprint || now.role !== shown.role) throw new Error('This person\'s key or role changed meanwhile. Look again and repeat it if you still want to.');
+      return { Action: 'role', Target: { user: now.user, fingerprint: now.fingerprint }, Role: role, Clicked: shown.fingerprint };
+    }, true);
+  }
+
+  // removePerson takes somebody out: the server stores the new key they don't get with it.
+  async removePerson(user: string, settled = true): Promise<void> {
+    await this.changePeople(async members => {
+      const now = members.find(m => m.user === user);
+      return now ? { Action: 'remove', Target: { user, fingerprint: now.fingerprint } } : null;
+    }, settled);
+  }
+
+  // removeGone, run by a manager without a question, takes out everyone who left the folder or whose
+  // account was erased, one record each. Writing goes on after the last one.
+  async removeGone(): Promise<void> {
+    if (!this.people() || this.role() !== 'manager') return;
+    const { vault } = this.need(), gone = (await this.folderMembers()).filter(isGone);
+    try { for (const m of gone) await this.removePerson(m.user_id, false); } finally { await this.openAgain(vault); }
+  }
+
+  // openAgain opens the folder again after changes of its members, with its files checked.
+  async openAgain(vault: string): Promise<void> {
+    if (this.active?.vault !== vault) await this.open(vault);
+    if (this.checked !== vault) await this.loadTree();
+  }
+
+  // changePeople signs one change of the open folder's members, which next makes from the members
+  // it holds now, or null when there is nothing left to do. When somebody else's change came first the
+  // history is read again and next decides anew; what was signed before is never sent again.
+  // It returns once the witness has signed the new list, with the files checked again.
+  private async changePeople(next: (members: Member[]) => Promise<Record<string, unknown> | null>, settled: boolean): Promise<void> {
+    const { vault } = this.need();
+    const signed = async () => {
+      for (let tries = 0; ; tries++) {
+        if (!this.people()) throw new VaultRefused(REFUSED);
+        if (this.role() !== 'manager') throw new Error(NOT_MANAGER);
+        const change = await next(this.need(vault).state.members);
+        if (!change) return;
+        // A restored server takes no change of the members before it knows that it has the newest list.
+        if (this.pending.membership) await this.replayUnchanged(await this.fresh());
+        let stored = false;
+        try { await this.api('POST', `/api/vaults/${vault}/records`, this.b.call('changeMembership', change)); stored = true; } catch (e) {
+          if (!unanswered(e) && !(e instanceof HttpError && e.status === 409)) throw e;
+          if (tries === 2) throw unanswered(e) ? e : new Error(CHANGING);
+        }
+        // Opening it gives the witness the new record and asks for its signature.
+        try { await this.open(vault); } catch (e) { throw stored && unanswered(e) ? new Unconfirmed() : e; }
+        if (stored) return;
+      }
+    };
+    return this.saved(async () => {
+      try { await signed(); } catch (e) {
+        // A refused change leaves the page the folder as it is, unless that can't be shown either.
+        try { if (settled) await this.openAgain(vault); } catch (at) { if (!unanswered(at)) throw at; }
+        throw e;
+      }
+      if (settled) await this.openAgain(vault);
+    });
+  }
+
+  // invite keeps who was chosen for the open folder and isn't in it yet, sealed; invited reads it.
+  invite(list: Invite[]) {
+    const { vault } = this.need(), name = invitedName(this.user, vault);
+    if (!list.length) { localStorage.removeItem(name); return; }
+    try { localStorage.setItem(name, this.b.call<string>('localSeal', { Vault: vault, Device: this.deviceId(), Note: JSON.stringify(list) })); } catch { /* no room */ }
+  }
+  invited(): Invite[] {
+    const { vault, state } = this.need(), sealed = localStorage.getItem(invitedName(this.user, vault));
+    if (sealed === null) return [];
+    try {
+      const v: unknown = JSON.parse(this.b.call<string>('localOpen', { Vault: vault, Device: this.deviceId(), Sealed: sealed }));
+      return (v as Invite[]).filter(i => typeof i.name === 'string' && !state.members.some(m => m.user === i.user));
+    } catch { return []; }
+  }
+
   // limits are the record's caps and buckets (pkg/vaultclient Limits) from the WebAssembly.
   limits(): Limits { return this.b.call<Limits>('seenLimits'); }
 
   // roomForVault refuses a new vault when the account's record cannot take another (rollback spec
   // §4.2, MaxSeenVaults) or cannot be read; it stores nothing. Two tabs creating at once can both
   // pass, and the device then refuses to open the one past the limit (too_many_vaults).
-  private async roomForVault(vault: string, owner: Pin) {
+  private async roomForVault(vault: string, owner: Pin, people = false) {
     this.identityOrigin();
     const seen = this.seenRecord();
     const config = { device: this.deviceId(), invite: { vault, owner }, keys: {}, recovery: {}, witness_key: this.config.witness_key,
@@ -793,7 +1024,7 @@ export class VaultSession {
       if (this.isWiped()) throw new DeviceWiped();
       throw this.failure ?? e;
     }
-    if (u.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(u.limits.max_vaults));
+    if (u.code === 'too_many_vaults') throw new VaultRefused((people ? FOLDER_LIMIT : tooManyVaults)(u.limits.max_vaults));
     if (u.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
@@ -811,39 +1042,16 @@ export class VaultSession {
   // history was read a second time, because another device may have changed it since the first.
   private async openHistory(vault: string, retried = false): Promise<State> {
     this.close();
-    let records: VaultRecord[] = [];
-    const receipts: Receipt[] = [];
-    let head: Head;
-    do {
-      const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`)
-        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : e; });
-      if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
-      records.push(...page.records as VaultRecord[]);
-      receipts.push(...page.receipts as Receipt[]);
-      head = page.head as Head;
-      this.pending.membership = page.restored === true;
-    } while (records.length < head.sequence);
+    const read = await this.readRecords(vault), { receipts, head } = read;
+    let records = read.records;
+    this.pending.membership = read.restored;
     const held = await this.held.get(this.user, vault).catch(() => null) as History<VaultRecord, Key> | null | undefined;
     const lost = held && held.records.length > records.length ? held : null;
     if (lost) records = lost.records;
-    const genesis = records[0], pins = this.pins();
-    const founder = { user: genesis.signer, fingerprint: genesis.state.members.find(m => m.user === genesis.signer)?.fingerprint ?? '' };
+    const pins = this.pins(), founder = founderOf(records[0]);
     const owner = pins.vaults[vault] ?? founder;
     if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new PinChanged('This workspace\'s encrypted history no longer starts from the key this browser saw first. Someone may have replaced it. Do not add files here; tell your administrator.', 'vault', vault);
-    const users = [...new Set(records.flatMap(r => r.state.members.map(m => m.user)))];
-    const keys: Record<string, Key> = { ...lost?.keys }, recovery: Record<string, unknown[]> = { ...lost?.recovery };
-    if (!lost) for (const user of users) {
-      const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
-      if (r.status === 404 && !held?.keys[user]) throw new VaultRefused(KEY_LOST);
-      const k = r.status === 404 ? held!.keys[user] : await response(r);
-      if (!isKey(k)) throw invalid();
-      keys[user] = k;
-      // A member whose key was replaced is pinned in older records by an earlier key: their
-      // public recovery chain, from the first key the log pins, proves the replacement.
-      const pinned = records.flatMap(r => r.state.members.filter(m => m.user === user).map(m => m.fingerprint));
-      const current = await fingerprint(k);
-      if (pinned.some(fp => fp !== current)) recovery[user] = await this.recoveryChain(user, pinned[0]);
-    }
+    const { keys, recovery } = lost ?? await this.readKeys(records, held);
     // Pin: the WebAssembly refuses a history without the head this browser saw last, whatever
     // a restored or dishonest witness signs (docs/superpowers/specs/2026-12-06-vault-witness-rollback.md).
     const pinned = () => { const pin = this.headPin(vault); return { Pin: pin, FirstOpen: pin === null }; };
@@ -876,6 +1084,40 @@ export class VaultSession {
     }
     if (records.length > (held?.records.length ?? 0)) await this.held.put(this.user, vault, { records, keys, recovery }).catch(() => {});
     return state;
+  }
+
+  // readRecords reads the vault's signed records and the server's receipts for them; restored is
+  // what the server says of its list of members.
+  private async readRecords(vault: string): Promise<{ records: VaultRecord[]; receipts: Receipt[]; head: Head; restored: boolean }> {
+    const records: VaultRecord[] = [], receipts: Receipt[] = [];
+    for (;;) {
+      const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`)
+        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : e; });
+      if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
+      records.push(...page.records as VaultRecord[]);
+      receipts.push(...page.receipts as Receipt[]);
+      const head = page.head as Head;
+      if (records.length >= head.sequence) return { records, receipts, head, restored: page.restored === true };
+    }
+  }
+
+  // readKeys reads the public key of everyone the records ever named, from held when the server
+  // no longer has one, with the recovery chains that prove a replaced key.
+  private async readKeys(records: VaultRecord[], held?: History<VaultRecord, Key> | null): Promise<{ keys: Record<string, Key>; recovery: Record<string, unknown[]> }> {
+    const keys: Record<string, Key> = {}, recovery: Record<string, unknown[]> = {};
+    for (const user of new Set(records.flatMap(r => r.state.members.map(m => m.user)))) {
+      const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
+      if (r.status === 404 && !held?.keys[user]) throw new VaultRefused(KEY_LOST);
+      const k = r.status === 404 ? held!.keys[user] : await response(r);
+      if (!isKey(k)) throw invalid();
+      keys[user] = k;
+      // A member whose key was replaced is pinned in older records by an earlier key: their
+      // public recovery chain, from the first key the log pins, proves the replacement.
+      const pinned = records.flatMap(r => r.state.members.filter(m => m.user === user).map(m => m.fingerprint));
+      const current = await fingerprint(k);
+      if (pinned.some(fp => fp !== current)) recovery[user] = await this.recoveryChain(user, pinned[0]);
+    }
+    return { keys, recovery };
   }
 
   // giveBack sends a restored server the verified records past its head, in the batches the
@@ -1036,7 +1278,12 @@ export class VaultSession {
 
   // loadTree and sync check the whole feed against every floor (rollback spec §4.3, §4.4): nothing
   // is listed or signed on the tree until the device confirmed and published it.
-  async loadTree() { await this.sync(); }
+  // Any member of a folder that people share may first confirm that a restore lost no member change;
+  // in a workspace a manager's check does (finishRestore).
+  async loadTree() {
+    if (this.pending.membership && this.people()) await this.replayUnchanged(await this.fresh());
+    await this.sync();
+  }
   async sync() { const { vault } = this.need(); await this.locked(vault, () => this.check()); }
 
   // locked runs work inside the vault's Web Lock, which the browser gives one tab at a time and
@@ -1358,7 +1605,7 @@ export class VaultSession {
     if (r.code === 'rolled_back' || r.code === 'behind') throw new FeedRolledBack(ROLLED_BACK_MESSAGE, this.role() === 'manager');
     if (signIn && (r.code === 'unrecorded' || r.code === 'seen_behind')) throw new SignInAgain();
     if (r.code === 'record_full') throw new VaultRefused(recordFull(full, false));
-    if (r.code === 'too_many_vaults') throw new VaultRefused(tooManyVaults(this.limits().max_vaults));
+    if (r.code === 'too_many_vaults') throw new VaultRefused((this.people() ? FOLDER_LIMIT : tooManyVaults)(this.limits().max_vaults));
     void vault;
     if (r.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     throw new (r.code === 'unrecorded' ? NotRecorded : VaultRefused)(REFUSALS[r.code] ?? REFUSED);
@@ -1478,8 +1725,14 @@ export class VaultSession {
   private async finishRestore(feedCheckpoint: Checkpoint) {
     this.notice = '';
     if (!this.pending.feed && !this.pending.membership) return;
-    if (this.role() !== 'manager') { this.notice = RESTORE_PENDING; return; }
     const { vault } = this.need();
+    if (this.role() !== 'manager') {
+      if (!this.people()) { this.notice = RESTORE_PENDING; return; }
+      // For reading: writing needs a manager.
+      if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
+      this.notice = RESTORE_READING;
+      return;
+    }
     if (this.pending.membership) await this.replayUnchanged(await this.fresh());
     if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
     this.pending = { feed: false, membership: false };
@@ -1588,6 +1841,7 @@ export class VaultSession {
         return r;
       });
       if (!r) return;
+      if (await isKeyChange(r)) throw new KeyChange();
       if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
       await response(r);
       return;
@@ -1605,9 +1859,9 @@ export class VaultSession {
   // until a check tells: a few times by itself (paused hears why), then in the next call with the
   // same kept. A refusal before that point starts over.
   async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean, why?: string) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work(), kept: Kept = {}): Promise<void> {
-    let resealed = false, reopen = false, waited = false, waiting = false, checks = 0;
+    let resealed = false, reopen = false, waited = false, waiting = false, checks = 0, keys = 0;
     const went = () => { if (waiting) { waiting = false; paused(false); } };
-    return this.saved(async () => {
+    return this.noted(target, kept, () => this.saved(async () => {
       for (;;) {
         const stops = this.stops;
         try {
@@ -1616,11 +1870,21 @@ export class VaultSession {
             // An open the stop cut short, here or by the user, leaves no vault open.
             if (reopen || waited && !this.active) { await this.reopen(target); reopen = false; }
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
-            await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name });
+            await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name }, replace ?? { parent, name });
             kept.sending = undefined;
           });
         } catch (e) {
           const s = kept.sending, maybe = !!s && (s.asked || s.saved);
+          // Sealed for a key that is going: once there is a new one the file is sealed again, from the
+          // original. A version that was saved before stays, and only its place is still to come.
+          if (e instanceof KeyChange && keys++ < 5) {
+            if (!s?.saved) kept.sending = undefined;
+            reopen = waiting = true;
+            paused(true, KEY_CHANGE);
+            await turn(async () => { if (this.active) { this.need(target); await this.removeGone(); } });
+            await this.keyChanged(target);
+            continue;
+          }
           if (e instanceof Sessionless) { kept.sending = undefined; continue; }
           if (e instanceof Stale && !resealed) { resealed = reopen = true; kept.sending = undefined; continue; }
           if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) {
@@ -1637,7 +1901,20 @@ export class VaultSession {
         paused(true);
         await pause(ORG_PAUSE);
       }
-    }).finally(went);
+    })).finally(went);
+  }
+
+  // keyChanged waits until a manager's browser made the folder's new key.
+  private async keyChanged(vault: string) {
+    while ((await this.peopleFolders()).some(f => f.id === vault && f.key_change)) await pause(KEY_PAUSE);
+  }
+
+  // noted holds a lock while a file goes into a folder that people share, so another tab doesn't take
+  // the note of its upload (remind) for one that a closed page left.
+  private async noted<T>(vault: string, kept: Kept, work: () => Promise<T>): Promise<T> {
+    if (this.active?.vault !== vault || !this.people()) return work();
+    kept.note ??= uploadName(this.user, vault) + crypto.randomUUID();
+    return navigator.locks.request(kept.note, { mode: 'exclusive' }, work);
   }
 
   private async seal(target: string, file: File, progress: (fraction: number) => void, replace: Item | undefined, kept: Kept): Promise<Sending> {
@@ -1662,7 +1939,7 @@ export class VaultSession {
     parts.push(new Blob([fromBase64(end.tail ?? '')]));
     const sealed = new Blob(parts);
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
-    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, asked: false, saved: false };
+    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, asked: false, saved: false, note: kept.note };
   }
 
   // send uploads the ciphertext through a resumable session and completes it as a feed write,
@@ -1672,7 +1949,7 @@ export class VaultSession {
   // before the lock is taken, so another tab waits at most for one chunk; the last goes while the
   // completion's first check runs, which then serves as that write's check. s holds how far it
   // came: a paused upload is sent again from there.
-  private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }) {
+  private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }, about = place) {
     const size = s.manifest.size;
     if (s.asked) {
       await this.sync();
@@ -1687,6 +1964,7 @@ export class VaultSession {
     }
     if (!s.url && !s.saved) {
       const begun = await this.request('POST', `/api/vaults/${vault}/files/${s.id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(s.manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
+      if (await isKeyChange(begun)) throw new KeyChange();
       if (begun.status === 409) throw new Stale();
       const start = await response(begun);
       if (!record(start)) throw invalid();
@@ -1695,6 +1973,8 @@ export class VaultSession {
         if (typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();
         s.url = `/api/vault-uploads/${start.id}`;
         s.offset = start.received;
+        // In a folder that people share a key change ends uploads: a page that closed says which file to choose again.
+        if (about && this.people()) this.remind(vault, s, about);
       }
       progress(s.offset);
     }
@@ -1713,6 +1993,7 @@ export class VaultSession {
       }
       const resume = Number(r.headers.get('Upload-Offset'));
       if (r.status === 409 && r.headers.has('Upload-Offset') && Number.isSafeInteger(resume) && resume !== s.offset) { s.offset = resume; s.counted = false; continue; }
+      if (await isKeyChange(r) || r.status === 404 && this.people()) throw new KeyChange();
       await response(r);
       s.offset = end; s.counted = true; failures = 0;
       progress(s.offset);
@@ -1742,6 +2023,7 @@ export class VaultSession {
         this.landed(s);
         if (!s.saved) {
           s.asked = done.ok || done.status >= 500; // asked again (upload)
+          if (await isKeyChange(done) || done.status === 404 && this.people()) throw new KeyChange();
           await response(done);
           throw new TypeError(NOT_THERE);
         }
@@ -1778,6 +2060,7 @@ export class VaultSession {
       for (const note of notes) {
         const u = this.reminded(vault, note);
         if (!u) { localStorage.removeItem(note); continue; }
+        if (u.again) { if (await this.abandoned(note)) left.push(u); continue; }
         const there = u.parent === '' || this.all().some(i => i.id === u.parent && i.kind === 'folder' && i.state === 'live');
         if (!there || !this.canWrite()) { left.push(u); continue; }
         try { await this.placeUpload(u, u.parent); } catch (e) {
@@ -1802,8 +2085,13 @@ export class VaultSession {
     try { v = JSON.parse(this.b.call<string>('localOpen', { Vault: vault, Device: this.deviceId(), Sealed: sealed })); } catch { return null; }
     if (!record(v) || !record(v.manifest) || typeof v.manifest.file !== 'string' || typeof v.parent !== 'string' || typeof v.name !== 'string') return null;
     const id = v.manifest.file;
-    return this.b.call<boolean>('treeHolds', v.manifest) && !this.all().some(i => i.id === id) ? { note, id, parent: v.parent, name: v.name } : null;
+    if (!this.b.call<boolean>('treeHolds', v.manifest)) return this.people() ? { note, id, parent: v.parent, name: v.name, again: true } : null;
+    return this.all().some(i => i.id === id) ? null : { note, id, parent: v.parent, name: v.name };
   }
+
+  // abandoned is true for the note of an upload that no open page is still sending (noted).
+  private abandoned(note: string): Promise<boolean> { return navigator.locks.request(note, { ifAvailable: true }, async lock => lock !== null); }
+  forgetUpload(u: Unplaced) { localStorage.removeItem(u.note); }
 
   // placeUpload puts a finished upload into a folder ('' is the top), under a free name.
   async placeUpload(u: Unplaced, parent: string): Promise<void> {
@@ -1825,6 +2113,7 @@ export class VaultSession {
   // Only KyDrive's own answer counts: one that can't be read, as a proxy's, is no answer.
   private async sessionGone(url: string, size: number): Promise<boolean> {
     const known = async (r: Response) => {
+      if (await isKeyChange(r)) throw new KeyChange(); // it can't be saved any more
       const said: unknown = await r.clone().json().catch(() => null);
       if (r.status === 404 && record(said) && typeof said.error === 'string') return null;
       if (r.status === 404 || r.ok && r.status !== 204 && !(record(said) && typeof said.received === 'number')) throw new TypeError('No readable answer');
@@ -1843,7 +2132,7 @@ export class VaultSession {
     s.saved = this.b.call<boolean>('treeHolds', s.manifest);
     if (!s.saved) {
       this.settled();
-      if (s.note) localStorage.removeItem(s.note);
+      if (s.note && !this.people()) localStorage.removeItem(s.note); // else the upload starts again
     }
     s.asked = false;
   }
@@ -1885,9 +2174,9 @@ export function vaultSession(user: string, config: VaultConfig, load: () => Prom
 // resetVaultSession is a page reload for tests: it also forgets which accounts were wiped.
 export function resetVaultSession() { shared = undefined; wipedAccounts.clear(); }
 
-// dropUploads forgets the places of one account's unfinished uploads, or of every account's.
+// dropUploads forgets one account's notes of unfinished uploads and of people not let in yet, or every account's.
 function dropUploads(user?: string) {
-  for (const k of Object.keys(localStorage)) if (k.startsWith(user === undefined ? UPLOADS : `${UPLOADS}${user}:`)) localStorage.removeItem(k);
+  for (const k of Object.keys(localStorage)) if ([UPLOADS, INVITED].some(p => k.startsWith(user === undefined ? p : `${p}${user}:`))) localStorage.removeItem(k);
 }
 
 // lockVaultSession locks this page's session at sign-out: the WebAssembly forgets the account,

@@ -206,28 +206,38 @@ func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
 	if err != nil || vault.VerifyCheckpoint(witness, in.Checkpoint, verified.head, time.Now()) != nil {
 		return vault.State{}, errors.New("The vault witness checkpoint did not verify")
 	}
-	state := verified.records[len(verified.records)-1].State
-	member, ok := state.Member(b.user)
-	if !ok {
-		return vault.State{}, errors.New("This account is no longer a vault member")
-	}
-	if member.Fingerprint != b.publicKey().Fingerprint() {
-		return vault.State{}, errors.New("The vault key fingerprint changed")
-	}
-	key, err := unwrapIdentity(member.Wrap, b.member, state.Recipient)
+	open, err := b.unwrap(verified)
 	if err != nil {
 		return vault.State{}, err
 	}
-	index, err := decrypt(state.NameIndex, key, 32)
-	if err != nil || len(index) != 32 {
-		return vault.State{}, errors.New("The vault name-index key did not verify")
-	}
-	b.active = &openVault{verified, key, index, in.Checkpoint, witness}
+	open.checkpoint, open.witness = in.Checkpoint, witness
+	b.active = open
 	if b.floor == nil {
 		b.floor = map[string]vault.Head{}
 	}
 	b.floor[in.Invite.Vault] = verified.head
-	return state, nil
+	return verified.records[len(verified.records)-1].State, nil
+}
+
+// unwrap opens a verified history's newest key for this account, without a checkpoint.
+func (b *Session) unwrap(verified verifiedHistory) (*openVault, error) {
+	state := verified.records[len(verified.records)-1].State
+	member, ok := state.Member(b.user)
+	if !ok {
+		return nil, errors.New("This account is no longer a vault member")
+	}
+	if member.Fingerprint != b.publicKey().Fingerprint() {
+		return nil, errors.New("The vault key fingerprint changed")
+	}
+	key, err := unwrapIdentity(member.Wrap, b.member, state.Recipient)
+	if err != nil {
+		return nil, err
+	}
+	index, err := decrypt(state.NameIndex, key, 32)
+	if err != nil || len(index) != 32 {
+		return nil, errors.New("The vault name-index key did not verify")
+	}
+	return &openVault{verifiedHistory: verified, identity: key, index: index}, nil
 }
 
 func unwrapIdentity(wrap []byte, recipient *age.HybridIdentity, expected string) (*age.HybridIdentity, error) {
