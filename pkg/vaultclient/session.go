@@ -146,12 +146,16 @@ func (b *Session) Kind() vault.Kind {
 
 // CreateVault makes the first record of a new vault of the kind, with this account as its founder.
 func (b *Session) CreateVault(kind vault.Kind) (vault.Record, error) {
-	if b.member == nil {
-		return vault.Record{}, errors.New("Unlock the vault key first")
-	}
 	key, err := age.GenerateHybridIdentity()
 	if err != nil {
 		return vault.Record{}, err
+	}
+	return b.createVault(kind, key)
+}
+
+func (b *Session) createVault(kind vault.Kind, key *age.HybridIdentity) (vault.Record, error) {
+	if b.member == nil {
+		return vault.Record{}, errors.New("Unlock the vault key first")
 	}
 	wrapped, err := encrypt([]byte(key.String()), b.member.Recipient())
 	if err != nil {

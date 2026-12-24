@@ -2,6 +2,10 @@ package vault
 
 import "errors"
 
+// ErrKeyChange refuses a write to a people folder that somebody left, until a manager's device has
+// made a new key without them.
+var ErrKeyChange = errors.New("a member is gone: a manager must make a new key first")
+
 // ErrRestored refuses a write to a vault restored from a backup until a member replays it.
 var ErrRestored = errors.New("vault restored from a backup: replay its log first")
 

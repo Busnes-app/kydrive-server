@@ -39,6 +39,7 @@ type Person struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Username string `json:"username"`
+	Key      bool   `json:"key"` // has a vault key: they opened Drive, and can be in a people folder
 }
 
 var roles = []string{"", "reader", "editor", "manager"}
@@ -293,14 +294,14 @@ func (s *Store) People(ctx context.Context, user, q string) ([]Person, error) {
 	// The matches and the bar from one snapshot: a barred caller's empty answer is its error.
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out = []Person{}
-		rows, err := tx.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username FROM (SELECT CAST(? AS TEXT) AS u) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\') AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, like, like)
+		rows, err := tx.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username,EXISTS(SELECT 1 FROM drive_vault_user_keys k WHERE k.org_id=u.org_id AND k.user_id=u.id) FROM (SELECT CAST(? AS TEXT) AS u) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\') AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, like, like)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var p Person
-			if err = rows.Scan(&p.ID, &p.Name, &p.Username); err != nil {
+			if err = rows.Scan(&p.ID, &p.Name, &p.Username, &p.Key); err != nil {
 				return err
 			}
 			out = append(out, p)

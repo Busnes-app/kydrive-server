@@ -218,7 +218,7 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 	noErr(t, "register", o.d.CommitVaultRecovery(o.ctx, "m_1", drive.VaultRecovery{Record: registered.Record, Copy: registered.Copy, Envelope: append([]byte{1}, make([]byte, 40)...)}))
 	founder := pin("m_1", id["m_1"])
 	create := func() string {
-		r, err := recoveryMust(vaultclient.NewSession("m_1", org, id["m_1"])).CreateVault()
+		r, err := recoveryMust(vaultclient.NewSession("m_1", org, id["m_1"])).CreateVault(vault.Workspace)
 		commit("m_1", r, err)
 		return r.Vault
 	}

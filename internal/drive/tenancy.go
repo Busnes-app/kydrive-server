@@ -30,6 +30,9 @@ const (
 type Tenancy struct {
 	Mode, StaffOrg string
 	Cells          []string
+	// PeopleFolders lets people make people folders and add others to them (people_folders.go). Off,
+	// those that exist go on without new people.
+	PeopleFolders bool
 }
 
 func (t Tenancy) check() error {

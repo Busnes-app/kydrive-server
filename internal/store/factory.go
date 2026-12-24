@@ -76,7 +76,7 @@ func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Sto
 	if _, err := db.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	return newSQLStore(ctx, db, "sqlite", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells})
+	return newSQLStore(ctx, db, "sqlite", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells, PeopleFolders: cfg.PeopleFolders})
 }
 
 // startLock is the PostgreSQL advisory lock a starting process holds while it opens the schema.
@@ -150,7 +150,7 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte, al
 		}
 	}
 
-	st, err := newSQLStore(ctx, db, "postgres", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells})
+	st, err := newSQLStore(ctx, db, "postgres", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells, PeopleFolders: cfg.PeopleFolders})
 	if err != nil {
 		return nil, err
 	}

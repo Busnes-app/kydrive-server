@@ -396,11 +396,26 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 // exactly the feed's head, from a witness not restored with loss since the vault's state
 // (Checkpoint.RestoredMS no newer than witness_restored, as ReplayVault requires). Nothing was
 // lost, so no restart is needed. The checkpoint is checked whether or not the fence holds.
-// A manager is required: the server cannot see whether the witness knows a later epoch, which
+// In a people folder any other member confirms it for reading only, once the list of members is
+// back: feed_read then names this fence, everybody reads, and nobody writes before a manager has
+// confirmed. A folder whose managers are all gone opens again no other way.
+// Otherwise a manager is required: the server cannot see whether the witness knows a later epoch, which
 // the manager's device checks (vaultclient FeedCheck.NextUnknown) before confirming.
 func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
+		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+		if err != nil {
+			return err
+		}
+		kind, err := vaultKind(ctx, tx, record.Org, id)
+		if err != nil {
+			return err
+		}
+		lift, action := `feed_restored=0`, "vault.feed_confirmed"
+		if _, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Manager]); errors.Is(err, vault.ErrDenied) && kind == vault.People {
+			lift, action = `feed_read=feed_restored`, "vault.feed_confirmed_reading"
+			err = vaultWritable(ctx, tx, record.Org, id)
+		}
 		if err != nil {
 			return err
 		}
@@ -421,9 +436,9 @@ func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id string, cp vault.
 		if cp.IssuedMS <= fenced {
 			return vault.ErrConflict
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_restored=0 WHERE org_id=? AND id=? AND feed_restored=?`, record.Org, id, fenced); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET `+lift+` WHERE org_id=? AND id=? AND feed_restored=?`, record.Org, id, fenced); err != nil {
 			return err
 		}
-		return event(WithOrg(ctx, record.Org), tx, user, "vault.feed_confirmed", id)
+		return event(WithOrg(ctx, record.Org), tx, user, action, id)
 	})
 }

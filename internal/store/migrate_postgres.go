@@ -39,7 +39,7 @@ var migrationTables = []string{
 	"drive_app_passwords", "drive_devices", "drive_ended_devices", "drive_device_codes", "drive_view_copies",
 	"drive_peer_settings", "drive_peer_folders", "drive_peer_tickets", "drive_peer_picks",
 	"drive_peer_guest", "drive_erasures", "drive_erasure_blobs", "drive_erasure_staging", "drive_unresolved_writes", "drive_cells", "drive_search_index", "drive_search_queue",
-	"drive_vault_user_keys", "drive_vaults", "drive_vault_records", "drive_workspace_vaults",
+	"drive_vault_user_keys", "drive_vaults", "drive_vault_records", "drive_workspace_vaults", "drive_people_folders", "drive_people_members",
 	"drive_vault_versions", "drive_vault_bindings", "drive_vault_rooms", "drive_vault_editor_blobs",
 	"drive_vault_recovery",
 	"drive_vault_uploads", "drive_vault_upload_segments", "drive_vault_file_states",
