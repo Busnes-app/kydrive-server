@@ -112,6 +112,19 @@ describe('the page of an export-only sign-in', () => {
     expect(await download()).toEqual({ 'My files/a.txt': 'content of a.txt' });
   });
 
+  it('names a wrong clock, and links nothing because of it', async () => {
+    await used();
+    const kept = localStorage.getItem(KEY);
+    fake.clock = 600_000;
+    page();
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    expect(sent()).toEqual([]);
+    expect(localStorage.getItem(KEY)).toBe(kept);
+    fake.clock = 0;
+    reload(); page();
+    expect(Object.values(await download())).toEqual(['content of a.txt']);
+  });
+
   it('makes no key and finishes no registration, and says so when the account has none', async () => {
     await used();
     localStorage.setItem(PENDING, '1');

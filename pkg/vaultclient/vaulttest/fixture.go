@@ -70,6 +70,9 @@ const (
 	SeenRefused = "seen_refused"
 	// The seen-heads witness names a later record head than KyIdentity served (ErrSeenBehind).
 	SeenBehind = "seen_behind"
+	// Only a checkpoint's date does not fit the device's clock (ErrClock): the user sets the
+	// clock and tries again. Nothing is shown or stored.
+	Clock = "clock"
 	// The head could not be recorded for the account's other devices (§4.4): the record is
 	// unavailable, the PUT failed, three 412s, or the witness never named the append.
 	Unrecorded = "unrecorded"

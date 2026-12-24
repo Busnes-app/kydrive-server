@@ -78,6 +78,18 @@ Interface and behaviour changes, newest first.
   owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
   a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
   the first items meanwhile, the next ones go into a new folder that only they see.
+- **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
+  a fraction of a second behind the witness's was refused, and the page said that the workspace did not
+  verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
+  page says what is wrong: "Your computer's clock is wrong. It shows <time and time zone>. Set the
+  time and the time zone to automatic and try again.", with **Try again**. The files on the screen,
+  an upload and what was typed stay, and the browser is not linked again. A signed request more than
+  5 minutes off is now answered with the code `device_clock` (still 401); apps treat it as before,
+  as a pause.
+- **Files uploaded together never take each other's names.** With **Keep both** a numbered file could get
+  the name of a later file of the same upload, which then failed. An upload also ends, and says so,
+  when its workspace is left. Hosted accounts are no longer shown a recovery key to save after they
+  entered an old passphrase: their account key holds it.
 - **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
   server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
   the same one again. The workspace then stayed closed with "A change this device cancelled was saved

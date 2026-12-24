@@ -238,6 +238,7 @@ every vault except a personal one that is not `escrowable` (below).
     vault block (The rule), and the device forwards the records at once.
 - **The rule.** Before each upload to a witnessed vault, the client asks the witness for its
   current checkpoint. It reuses one for at most 5 minutes, for a batch of uploads (question 6).
+  One dated up to 2 minutes ahead of its clock counts as current (native clients spec, §4.3).
   It encrypts only when that checkpoint names exactly the head it has verified.
 
   A checkpoint naming a newer head proves records are being withheld. Then, and whenever the
