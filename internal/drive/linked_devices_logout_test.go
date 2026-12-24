@@ -53,7 +53,7 @@ func TestEndLinkedDevices(t *testing.T) {
 	later := link(annAgain, "desktop")
 
 	token := store.LogoutToken{JTI: "everywhere", Expires: time.Now().Add(time.Minute)}
-	if other, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, false, token); err != nil || other != 0 {
+	if other, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, drive.LinksRevoked, token); err != nil || other != 0 {
 		t.Fatalf("%d %v", other, err)
 	}
 	revoked := func(what, token string, want drive.ErrDeviceRevoked) {
@@ -85,7 +85,7 @@ func TestEndLinkedDevices(t *testing.T) {
 		t.Fatalf("a logout of devices left %d sessions, want 2: %v", n, err)
 	}
 	// Delivered again, even as if for a later time, it changes nothing.
-	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Hour), false, token); !errors.Is(err, store.ErrLogoutTokenSpent) {
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Hour), drive.LinksRevoked, token); !errors.Is(err, store.ErrLogoutTokenSpent) {
 		t.Fatalf("a replay was not recognised: %v", err)
 	}
 	works("a device linked later, after a replay", ctx, later, "ann")
@@ -130,7 +130,7 @@ func TestLateDeviceLogoutGoesByApproval(t *testing.T) {
 	before, after := redeem(spentBefore), redeem(spentAfter)
 
 	token := store.LogoutToken{JTI: "late", Expires: time.Now().Add(time.Minute)}
-	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, false, token); err != nil {
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, drive.LinksRevoked, token); err != nil {
 		t.Fatal(err)
 	}
 	for i, grant := range grants {

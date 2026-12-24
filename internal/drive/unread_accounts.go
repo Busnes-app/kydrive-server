@@ -136,14 +136,15 @@ WHERE u.status<>'`+UserPaused+`' AND o.status='active' AND o.enabled=1`).Scan(&n
 	return n, time.Unix(unix, 0), err
 }
 
-// keepEndedFiles unlinks a device that would wipe only if its person's access has ended, with its files; a
-// wipe the person had asked for can still be confirmed.
-const keepEndedFiles = `UPDATE drive_devices SET wipe=CASE WHEN wipe=3 THEN 0 ELSE 5 END WHERE wipe IN (3,4)`
+// keepEndedFiles gives a device that would wipe only if its person's access has ended the state of its
+// argument instead; a wipe they had asked for can still be confirmed.
+const keepEndedFiles = `UPDATE drive_devices SET wipe=CASE WHEN wipe=3 THEN CAST(? AS BIGINT) ELSE 5 END WHERE wipe IN (3,4)`
 
 // forgetUnread ends the wait for the accounts unread since before then. That the backup has one as disabled
-// is nobody's word that it is now, and a wipe can't be undone, so its devices keep their files.
+// is nobody's word that it is now, and a wipe can't be undone, so its devices keep their files unless that
+// word still comes while their rows are kept (linkExpired).
 func forgetUnread(ctx context.Context, tx *sql.Tx, then time.Time) error {
-	_, err := tx.ExecContext(ctx, keepEndedFiles+` AND user_id IN (SELECT user_id FROM drive_unread_accounts WHERE since<?)`, then.Unix())
+	_, err := tx.ExecContext(ctx, keepEndedFiles+` AND user_id IN (SELECT user_id FROM drive_unread_accounts WHERE since<?)`, linkExpired, then.Unix())
 	if err != nil {
 		return err
 	}
@@ -156,7 +157,7 @@ func forgetUnread(ctx context.Context, tx *sql.Tx, then time.Time) error {
 // access had ended keeps its files; phones wipe anyway (endGoneOrg).
 func settleGoneOrgs(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
 	_, err := tx.ExecContext(ctx, keepEndedFiles+` AND NOT `+phoneOf("drive_devices")+` AND `+unread("drive_devices.user_id")+`
-AND org_id IN (SELECT id FROM drive_orgs WHERE `+where+`)`, args...)
+AND org_id IN (SELECT id FROM drive_orgs WHERE `+where+`)`, append([]any{wipeNone}, args...)...)
 	if err != nil {
 		return err
 	}
