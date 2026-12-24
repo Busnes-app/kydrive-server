@@ -570,7 +570,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const showVersions = (item: Item) => { try { if (session) setHistory({ item, versions: session.versions(item.id) }); } catch (e) { fail(e); } };
   const deleteVersion = async ({ item }: { item: Item }, v: Version) => {
     if (!await confirm({ title: `Delete version ${v.number} permanently?`, body: `${label(item)} keeps its other versions. Only a backup can bring this one back.`, confirm: 'Delete version', danger: true })) return;
-    void act(async s => { await s.change({ Action: 'purge', Kind: 'file', Item: item.id, Revision: v.number }); setHistory(h => h && { ...h, versions: s.versions(item.id) }); });
+    void act(async (s, vault) => { await s.change({ Action: 'purge', Kind: 'file', Item: item.id, Revision: v.number }, vault); setHistory(h => h && { ...h, versions: s.versions(item.id) }); });
   };
   const actions = (item: Item): MenuEntry[] => [
     ...(item.kind === 'folder' ? [{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => go(item.id, item.name) }] : [{ label: 'Download', icon: <Download size={16} />, onSelect: () => void saveFile(item) },
