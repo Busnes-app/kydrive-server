@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -45,6 +46,25 @@ func TestSessionsAreSerializable(t *testing.T) {
 		if err := tx.Rollback(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// One after the other, too: behind a pool each gets the session of the one before, reset.
+	last := 0
+	for i := range 3 {
+		one, err := qmark.Open(testdb.Config(t).DSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var level string
+		var pid int
+		err = one.QueryRowContext(ctx, `SELECT current_setting('transaction_isolation'),pg_backend_pid()`).Scan(&level, &pid)
+		one.Close()
+		if err != nil || level != "serializable" {
+			t.Fatalf("connection %d in a row: %q %v", i, level, err)
+		}
+		if os.Getenv("KY_TEST_POOLED") != "" && i > 0 && pid != last { // scripts/test-pgbouncer.sh
+			t.Fatalf("the pool gave connection %d another session", i)
+		}
+		last = pid
 	}
 	// Nothing else goes with the start of a connection that a pooler might not pass on.
 	var others int
