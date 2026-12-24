@@ -540,7 +540,8 @@ func TestPublicLinkStaffOnly(t *testing.T) {
 	noErr(t, "payment", o.d.RecordFirstPayment(o.ctx, "org-b", time.Now().Add(-8*24*time.Hour).Unix()))
 	lb, err := o.d.CreatePublicLink(o.ctx, "b1", 3, 7, 100, 1<<20)
 	noErr(t, "org-b link", err)
-	inA, inB := drive.WithOrg(o.ctx, "org-a"), drive.WithOrg(o.ctx, "org-b")
+	staff := drive.WithConfirmation(o.ctx)
+	inA, inB := drive.WithOrg(staff, "org-a"), drive.WithOrg(staff, "org-b")
 	if _, err := o.d.RecordStrike(inA, "staff", "b1", "", "N1"); !errors.Is(err, drive.ErrNotFound) {
 		t.Fatalf("staff in org A strikes an org B account: %v", err)
 	}
@@ -579,7 +580,7 @@ func TestPublicLinksLeaveWithTheirOrgAndMember(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := o.d.RecordStrike(drive.WithOrg(o.ctx, "org-a"), "staff", "a1", "", "N1"); err != nil {
+	if _, err := o.d.RecordStrike(drive.WithConfirmation(drive.WithOrg(o.ctx, "org-a")), "staff", "a1", "", "N1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := o.d.CreatePublicLink(o.ctx, "a1", 3, 7, 100, 1<<20); err != nil { // an upload in progress
