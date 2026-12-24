@@ -7,8 +7,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func tokenHash(token string) string {
@@ -132,22 +136,23 @@ const (
 	otherOrgDevicesSQL = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
 
-// linkedDevicesOfSubjectSQL goes by login_at, KyIdentity's time of the proof behind the approval,
-// never by created, this server's. A link from before login_at was kept for these has 0 and counts
-// as older than any. Its second argument adds the links that expired or that a restore ended, its
-// third all that are not yet told to wipe.
-const linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
+// endLinkedDevicesSQL ends the linked devices of a subject, however many, in one statement. It goes by
+// login_at, KyIdentity's time of the proof behind the approval, never by created, this server's. A link
+// from before login_at was kept for these has 0 and counts as older than any. Of the two arguments after
+// the platform, the first adds the links that expired or that a restore ended, the second all that are
+// not yet told to wipe.
+const endLinkedDevicesSQL = `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<? RETURNING id,user_id`
 
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved through a
 // sign-in last proved before a time in whole seconds.
 var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
 
-// serviceTokensOfSubjectSQL finds the service tokens made or renewed before a time in whole
+// endServiceTokensSQL ends the service tokens made or renewed before a time in whole
 // seconds, expired ones too, so none is left to renew. The time a token counts from is its expiry
 // less ServiceTokenMaxTTL (ServiceTokenExpiry). One of an older release is dated by this server's
 // clock, which says nothing about the order, so it counts as older than any (provedToken). It
 // scans the table, which holds a few rows per workspace and has no index by user.
-var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (id NOT LIKE '` + provedToken + `%' OR expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?)`
+var endServiceTokensSQL = `UPDATE drive_service_tokens SET revoked=true WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (id NOT LIKE '` + provedToken + `%' OR expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?) RETURNING id,user_id`
 
 const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND expires>? AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 
@@ -251,42 +256,29 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 		}
 	}
 	now := s.nowTime()
-	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform,
+	state := map[LinksEnd]int{LinksRevoked: wipeNone, LinksExpired: linkExpired, LinksWiped: wipeNow}[end]
+	devices, err := issuedRows(ctx, tx, endLinkedDevicesSQL, now.Unix(), state, VaultBrowserPlatform,
 		end != LinksExpired, end == LinksWiped, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix(),
 		subject, provider, provider, org, org, limit)
 	if err != nil {
 		return 0, err
 	}
-	state := map[LinksEnd]int{LinksRevoked: wipeNone, LinksExpired: linkExpired, LinksWiped: wipeNow}[end]
-	for _, d := range devices {
-		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=?`, now.Unix(), state, d.id, d.org); err != nil {
-			return 0, err
-		}
-		action, detail := "device.revoked", d.id+" wipe="+strconv.FormatBool(state == wipeNow)
-		if end == LinksExpired {
-			action, detail = "device.expired", d.id
-		}
-		if err = event(ctx, tx, d.user, action, detail); err != nil {
-			return 0, err
-		}
+	action, detail := "device.revoked", " wipe="+strconv.FormatBool(state == wipeNow)
+	if end == LinksExpired {
+		action, detail = "device.expired", ""
 	}
-	tokens, err := issuedRows(ctx, tx, serviceTokensOfSubjectSQL, subject, provider, provider, org, org, limit)
+	if err = issuedEvents(ctx, tx, action, detail, devices); err != nil {
+		return 0, err
+	}
+	tokens, err := issuedRows(ctx, tx, endServiceTokensSQL, subject, provider, provider, org, org, limit)
 	if err != nil {
 		return 0, err
 	}
-	for _, t := range tokens {
-		if _, err = tx.ExecContext(ctx, `UPDATE drive_service_tokens SET revoked=true WHERE id=? AND org_id=? AND revoked=false`, t.id, t.org); err != nil {
-			return 0, err
-		}
-		if err = event(ctx, tx, t.user, "service.token_revoked", t.id); err != nil {
-			return 0, err
-		}
-	}
-	return other, nil
+	return other, issuedEvents(ctx, tx, "service.token_revoked", "", tokens)
 }
 
-// issued is a device or service token with the user who issued it and its org.
-type issued struct{ id, user, org string }
+// issued is a device or service token with the user who issued it.
+type issued struct{ id, user string }
 
 func issuedRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (out []issued, err error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -295,12 +287,30 @@ func issuedRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (out
 	}
 	for rows.Next() {
 		var i issued
-		if err = rows.Scan(&i.id, &i.user, &i.org); err != nil {
+		if err = rows.Scan(&i.id, &i.user); err != nil {
 			break
 		}
 		out = append(out, i)
 	}
 	return out, errors.Join(err, rows.Err(), rows.Close())
+}
+
+// issuedEvents records action for each of list, eventBatch rows to a statement; detail follows the ID.
+func issuedEvents(ctx context.Context, tx *sql.Tx, action, detail string, list []issued) error {
+	const eventBatch = 500 // times 7 values, far below what either database takes
+	org, _ := ctx.Value(orgKey{}).(string)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for part := range slices.Chunk(list, eventBatch) {
+		args := make([]any, 0, 7*len(part))
+		for _, i := range part {
+			args = append(args, uuid.NewString(), i.user, action, i.id+detail, now, org, i.user)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES `+
+			strings.TrimSuffix(strings.Repeat(eventValues+",", len(part)), ","), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // fenceBatch bounds the fences of each kind one prune transaction reconciles.
