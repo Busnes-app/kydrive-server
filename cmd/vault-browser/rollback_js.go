@@ -208,7 +208,9 @@ func (b *browser) reference(input json.RawMessage) (*vaulttest.Reference, rollba
 	if err != nil {
 		return nil, in, err
 	}
-	return vaulttest.NewReference(*c, storage), in, nil
+	d := vaulttest.NewReference(*c, storage)
+	d.Store = true // stored_js.go
+	return d, in, nil
 }
 
 // invokeAsync runs an action that waits on the page's requests.

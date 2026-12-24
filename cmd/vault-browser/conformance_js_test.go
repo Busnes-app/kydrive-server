@@ -226,9 +226,44 @@ func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result,
 		}
 		// The page lists and reads files exactly when the open showed a head (a held vault too,
 		// read-only): every list and read goes through what this open verified.
-		return readPath(t, res)
+		if err := readPath(t, res); err != nil {
+			return err
+		}
+		return d.reload(res)
 	})
 	return res, err
+}
+
+// reload is the page after a reload: of the feed this open verified it has only what it stored.
+func (d *webDevice) reload(res vaulttest.Result) error {
+	vault := d.cfg.Invite.Vault
+	feed := func(vault string, sealed any) (js.Value, string) {
+		out := js.Global().Call("kyDriveVaultFeed", vault, d.cfg.Device, sealed)
+		if e := out.Get("error"); e.Type() == js.TypeString {
+			return js.Value{}, e.String()
+		}
+		return out.Get("bytes"), ""
+	}
+	sealed, refusal := feed(vault, nil)
+	if (refusal == "") != (res.Shown != nil) {
+		return fmt.Errorf("%s: the feed to store: %q", res.Code, refusal)
+	}
+	if refusal != "" {
+		return nil
+	}
+	if _, refusal := feed("00000000-0000-4000-8000-000000000001", nil); refusal == "" {
+		return errors.New("the feed was sealed as another vault's")
+	}
+	if _, err := vaultCall("treeReset", map[string]any{"Vault": vault, "Whole": true}); err != nil {
+		return err
+	}
+	if _, refusal := feed(vault, nil); refusal == "" {
+		return errors.New("a whole reset left the feed")
+	}
+	if _, refusal := feed(vault, sealed); refusal != "" || d.b.kept == nil || d.b.kept.Confirmed() {
+		return fmt.Errorf("the stored feed: %q", refusal)
+	}
+	return nil
 }
 
 // vaultCall is the page's kyDriveVault(action, json): its value, or its error.
@@ -325,7 +360,7 @@ func readPath(t vaulttest.Transport, res vaulttest.Result) error {
 	return nil
 }
 
-// continued counts the reads that continued the feed the page kept from the step before.
+// continued counts the reads that continued the feed the page stored in the step before.
 var continued int
 
 // readsChecked counts the opens whose read path was checked, and heldReads the files read in a
@@ -374,7 +409,7 @@ func TestWebConformance(t *testing.T) {
 		t.Fatalf("the read path ran after %d opens, and read %d files in held vaults", readsChecked, heldReads)
 	}
 	if continued < 30 {
-		t.Fatalf("only %d opens continued a kept feed", continued)
+		t.Fatalf("only %d opens continued a stored feed", continued)
 	}
 	ls.Call("clear")
 }

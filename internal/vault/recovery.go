@@ -134,7 +134,7 @@ func VerifyRecovery(before *RecoveryRecord, after RecoveryRecord) error {
 // selfSigned checks a record's form and its new account and recovery keys' signatures.
 func selfSigned(r RecoveryRecord) error {
 	if !ID(r.Org) || !ValidUserID(r.User) || !r.Key.valid() || !r.Recovery.valid() ||
-		!validDigest(r.Copy) || !distinct(r.Key, r.Recovery) {
+		!ValidDigest(r.Copy) || !distinct(r.Key, r.Recovery) {
 		return ErrInvalid
 	}
 	msg := r.message()
@@ -154,7 +154,7 @@ func VerifyRecoveryStart(first RecoveryRecord) error {
 	if err := selfSigned(first); err != nil {
 		return err
 	}
-	if first.Sequence < 1 || !validDigest(first.Previous) || (first.Change != "replace" && first.Change != "rotate") {
+	if first.Sequence < 1 || !ValidDigest(first.Previous) || (first.Change != "replace" && first.Change != "rotate") {
 		return ErrConflict
 	}
 	return nil

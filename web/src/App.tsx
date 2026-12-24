@@ -23,6 +23,7 @@ import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { lockVaultSession } from './vault/client';
+import { finishForgetting } from './vault/stored';
 import { clearKeyring, setKeyringScope } from './vault/keyring';
 import { Alert } from './components/Alert';
 import { names, profile } from './brand';
@@ -104,7 +105,7 @@ export const App: React.FC = () => {
     }
   };
 
-  useEffect(() => { void loadSession(); }, []);
+  useEffect(() => { void finishForgetting(); void loadSession(); }, []);
 
   // The app rail: once per signed-in account. Any failure leaves it hidden.
   useEffect(() => {
