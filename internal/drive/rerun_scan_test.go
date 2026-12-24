@@ -10,7 +10,7 @@ import (
 )
 
 // rerunners take a closure that runs again when PostgreSQL reports a serialization failure or deadlock.
-var rerunners = map[string]bool{"transaction": true, "readCommittedTransaction": true, "Retry": true}
+var rerunners = map[string]bool{"transaction": true, "patientTransaction": true, "readCommittedTransaction": true, "Retry": true, "RetryUntil": true}
 
 // A closure that a transaction may run again starts from the same state each run: every
 // variable from outside it that it writes (bar err) is set in its leading statements, so a

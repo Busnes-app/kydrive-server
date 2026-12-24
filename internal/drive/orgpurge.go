@@ -161,11 +161,12 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if err != nil {
 		return nil, errors.Join(append(errs, err)...)
 	}
+	until := time.Now().Add(patience)
 	for _, org := range orgs {
 		if ctx.Err() != nil {
 			break
 		}
-		b, err := s.purgeOrg(ctx, org)
+		b, err := s.purgeOrg(ctx, org, until)
 		blobs = append(blobs, inOrg(org, b)...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
@@ -385,10 +386,10 @@ func hidden(ctx context.Context, st objects.Store, name string) error {
 	return err
 }
 
-func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
+func (s *Store) purgeOrg(ctx context.Context, org string, until time.Time) (blobs []string, err error) {
 	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
 	// What each device is told from now on, before anything goes: if this fails, nothing does.
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+	if err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
 			return err
 		}
@@ -402,7 +403,7 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 	}
 	for _, w := range workspaces {
 		var b []string
-		err := s.transaction(ctx, func(tx *sql.Tx) error {
+		err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 			b = nil
 			var one int
 			if err := tx.QueryRowContext(ctx, deleted+` AND EXISTS(SELECT 1 FROM drive_workspaces WHERE id=? AND org_id=?)`, org, w, org).Scan(&one); err != nil {
@@ -429,7 +430,7 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 		storageErr = fmt.Errorf("object storage: %w", err)
 	}
 	var vaultBlobs []string
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 		vaultBlobs = nil
 		var one int
 		if err := tx.QueryRowContext(ctx, deleted, org).Scan(&one); err != nil {
@@ -552,12 +553,13 @@ JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND N
 	// One member's failure never holds up the next: it is recorded, the rest go on, and the
 	// next pass (every org poll) tries it again from the start, since erase is idempotent.
 	var errs []error
+	until := time.Now().Add(patience)
 	for _, p := range todo {
 		if ctx.Err() != nil {
 			break
 		}
 		var b []string
-		err := s.transaction(ctx, func(tx *sql.Tx) error {
+		err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 			var err error
 			b, err = s.erase(ctx, tx, p[0], p[1])
 			return err

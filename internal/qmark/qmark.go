@@ -86,18 +86,39 @@ func Retry(ctx context.Context, f func() error) error { return RetryN(ctx, MaxAt
 
 // RetryN is Retry with at most attempts runs, for a transaction too long to run MaxAttempts times.
 func RetryN(ctx context.Context, attempts int, f func() error) error {
+	return retry(ctx, f, func(attempt int) (time.Duration, bool) {
+		return time.Duration(min(attempt, 20)) * time.Millisecond, attempt < attempts
+	})
+}
+
+// RetryUntil is Retry for work nobody waits for. A long serializable transaction elsewhere on the
+// server can refuse every run until it ends, and Retry is through its runs in seconds. This one
+// pauses longer each time, up to a second, and goes on until the given time; a run then in its
+// first minAttempts is still repeated, so a list of such work gets through what is free.
+func RetryUntil(ctx context.Context, until time.Time, f func() error) error {
+	return retry(ctx, f, func(attempt int) (time.Duration, bool) {
+		return min(time.Duration(attempt*attempt)*time.Millisecond, time.Second), attempt < minAttempts || time.Now().Before(until)
+	})
+}
+
+const minAttempts = 20
+
+// retry runs f until next, asked after each interrupted run, says to stop; it also gives the
+// longest pause before the following run.
+func retry(ctx context.Context, f func() error, next func(attempt int) (time.Duration, bool)) error {
 	for attempt := 1; ; attempt++ {
 		err := f()
 		code := Interrupted(err)
 		if code == "" || ctx.Err() != nil {
 			return err
 		}
-		if attempt >= attempts {
+		pause, more := next(attempt)
+		if !more {
 			// Fixed text for an alert to match: nothing from the error, which can name data.
-			log.Printf("[DATABASE] category=transaction_retries_exhausted sqlstate=%s attempts=%d", code, attempts)
+			log.Printf("[DATABASE] category=transaction_retries_exhausted sqlstate=%s attempts=%d", code, attempt)
 			return err
 		}
-		timer := time.NewTimer(time.Duration(rand.Int64N(int64(min(attempt, 20)) * int64(time.Millisecond))))
+		timer := time.NewTimer(time.Duration(rand.Int64N(int64(pause))))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
