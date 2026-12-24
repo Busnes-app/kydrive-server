@@ -729,7 +729,7 @@ async function joined(vault: string) {
   const before = fake.records.get(vault)!, last = before.at(-1)!;
   fake.records.set(vault, [...before, { vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } }]);
   fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-  await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: last.sequence + 1 } }]) });
+  await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: last.sequence + 1 } }]) });
 }
 // The clock stops that: no workspace is open then.
 it('keeps the uploads when the clock stopped the workspace from opening again', async () => {
