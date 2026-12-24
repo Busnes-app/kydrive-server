@@ -224,7 +224,7 @@ Own drive schema and domain operations over the application's database and blob 
   stays the restored log's until the staged log reaches the witness's head; that batch installs
   it and clears the mark in one conditional update. A batch starts after the head, at most one
   past the staged tip, and replaces staged records from there. It extends the log under
-  `vault.VerifyRecord`, with the signer's pinned key from the request or the enrolled key, and
+  `vault.Workspace.Verify`, with the signer's pinned key from the request or the enrolled key, and
   each `rekey` against the target's stored recovery chain or the public authority proof for
   that sequence. Proofs start at the prior pin, verify the era start and every linked
   authority transition in the same org and account, and end at the replacement pin.

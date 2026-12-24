@@ -229,7 +229,7 @@ var (
 // digest beside it: every device then reads its workspaces whole once. Comments and layout do
 // not count.
 func TestStoredRulesVersion(t *testing.T) {
-	const want = "1 ed864d4f4b4ea6a4056aaddbee4a26e4f32af37ce6bff3d33db0637ed6f2f65f"
+	const want = "2 e81397a7874359f32314365a6de1f310227e821ffad36e28089137d7b9a7903e"
 	out, err := exec.Command("go", append([]string{"list", "-f", "{{.Dir}}"}, signatureChecks...)...).Output()
 	if err != nil {
 		t.Fatal(err)

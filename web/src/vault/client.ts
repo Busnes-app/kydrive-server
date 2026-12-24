@@ -755,7 +755,7 @@ export class VaultSession {
   // of vaults refuses, since the new vault could never be recorded or opened.
   async createWorkspaceVault(workspace: string): Promise<string> {
     this.close();
-    const rec = this.b.call<VaultRecord>('createVault');
+    const rec = this.b.call<VaultRecord>('createVault', { Kind: 'workspace' });
     const owner = this.b.call<Pin>('identity');
     await this.roomForVault(rec.vault, owner);
     await this.commit(rec.vault, rec);
@@ -990,6 +990,9 @@ export class VaultSession {
   async reconcile(): Promise<Entitled[]> {
     const { vault } = this.need();
     if (this.role() !== 'manager') return [];
+    // The founder's signature says what the vault is for, never the server: into a folder that people
+    // share, nobody is ever added from a list.
+    if (this.b.call('vaultKind') !== 'workspace') throw new VaultRefused('The members of this folder are only changed by hand.');
     const v = await this.api('GET', `/api/vaults/${vault}/workspace-members`);
     if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && typeof m.user_id === 'string' && typeof m.role === 'string')) throw invalid();
     // A restored server takes no change of the members before it knows that it has the newest list.

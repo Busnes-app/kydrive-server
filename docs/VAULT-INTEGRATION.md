@@ -4,6 +4,9 @@ KyDrive can store and commit signed vault membership records. A separate witness
 checkpoint those records. Linked devices can store immutable ciphertext versions and
 bind a CryptPad editing session to a signed vault head.
 
+Every record is signed for one kind of vault, for good. The server takes records of the kind
+`workspace` only. Clients can read the other kind, `people`, which is not in use yet.
+
 ## Start a fixture
 
 Install the command with `go install ./cmd/vault-witness` or build the local image with
@@ -254,7 +257,7 @@ date with the workspace.
   again.
 - The server accepts a replay only for a restored vault. Each record must extend the log in
   order, signed by a manager as the log stood before it under the key that state pins
-  (`vault.VerifyRecord`). A replayed `rekey` must match the target's stored recovery chain
+  (`vault.Workspace.Verify`). A replayed `rekey` must match the target's stored recovery chain
   or a public proof in `recovery`, keyed by the rekey's sequence. The proof starts at the
   previous pinned key, validates its era start and each subsequent recovery authority
   transition for the same org and member, and ends at the replacement key. Self-rekey

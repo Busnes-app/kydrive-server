@@ -91,6 +91,7 @@ export class FakeVault {
   links = new Map<string, { link: Record<string, unknown>; parts: Uint8Array[] }>();
   private nextHandle = 1;
   private opened: Rec[] = [];
+  kind = 'workspace'; // what the founder's signature says the vault is for
   private active?: { vault: string; members: Member[]; sequence: number };
 
   bridge: Bridge = {
@@ -311,6 +312,7 @@ export class FakeVault {
       case 'closeVault': this.active = undefined; this.kept = null; return null;
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
+      case 'vaultKind': return this.kind;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = this.pinned(action, input); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }

@@ -82,7 +82,7 @@ func newWorld(now time.Time) (*world, error) {
 		return nil, err
 	}
 	w.keys = map[string]vaultclient.MemberKey{managerUser: w.mgrID.PublicKey(), editorUser: w.edID.PublicKey()}
-	create, err := w.mgr.CreateVault()
+	create, err := w.mgr.CreateVault(vault.Workspace)
 	if err != nil {
 		return nil, err
 	}

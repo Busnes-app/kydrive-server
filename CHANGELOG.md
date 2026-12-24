@@ -11,6 +11,11 @@ Interface and behaviour changes, newest first.
   50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
   opening in a browser, the first one after the members change, and the first one after some updates
   read everything. The histories of all workspaces take 64 MB at most. Signing out deletes them.
+- **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
+  takes 0.14 s instead of 0.8 s.
+- **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
+  and `Session.Kind` says what the founder signed. KyDrive serves `Workspace` vaults only, so
+  nothing changes for people. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their

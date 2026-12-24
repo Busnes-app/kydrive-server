@@ -1824,6 +1824,16 @@ describe('vault client', () => {
     expect(last.state.members.map(m => m.user)).toEqual(['u1']);
   });
 
+  it('never adds anybody from the server\'s list to a folder that people share', async () => {
+    const { s, vault } = await readyVault();
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
+    fake.kind = 'people';
+    const before = fake.records.get(vault)!.length;
+    await expect(s.reconcile()).rejects.toThrow('only changed by hand');
+    expect(fake.records.get(vault)!.length).toBe(before);
+  });
+
   it('finishes a restore although the people of the workspace changed since the backup', async () => {
     const { s, vault } = await readyVault();
     fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });

@@ -6,6 +6,10 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 ## Local Contracts
 - Sign each record type with its own hybridsig domain. Membership uses a manager's pinned
   hybrid signing key. KyDrive signs receipts only after the store commits the record.
+- A vault is of one `Kind` for good: `Workspace` or `People`, each with its own domain. The
+  founder's signature decides (`KindOf`), and every later record must verify under that kind, so
+  nothing a server says can turn one into the other. The server commits and replays only
+  `Workspace` records.
 - Witness checkpoints bind the exact log ID, sequence, hash and issue time. A delayed response
   must not renew a superseded head. The witness signs only extensions or the exact current head.
 - The witness receives opaque hashes and keeps its own durable state and distinct signing key.

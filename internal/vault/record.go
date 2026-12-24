@@ -13,12 +13,45 @@ import (
 )
 
 const (
-	recordDomain = "kydrive-vault-member-v1"
-	Manager      = "manager"
-	Editor       = "editor"
-	Reader       = "reader"
-	MaxMembers   = 64
+	Manager    = "manager"
+	Editor     = "editor"
+	Reader     = "reader"
+	MaxMembers = 64
 )
+
+// Kind is what a vault is for, for good. The records of each kind are signed under a domain of
+// their own, so no record or history of one passes for the other, whatever a server says it is.
+type Kind string
+
+const (
+	// Workspace is the vault of a workspace: its managers' pages keep its members equal to the
+	// people the server lists for that workspace.
+	Workspace Kind = "workspace"
+	// People is a folder that people share. Nobody is added to it without a manager's click.
+	People Kind = "people"
+)
+
+// domain is the signing domain of the kind's records; no signature verifies under "".
+func (k Kind) domain() string {
+	switch k {
+	case Workspace:
+		return "kydrive-vault-member-v1"
+	case People:
+		return "kydrive-vault-people-v1"
+	}
+	return ""
+}
+
+// KindOf is the kind of the history that starts with first, by its founder's signature, or ""
+// if the founder signed it for neither.
+func KindOf(first Record, founder *hybridsig.PublicKey) Kind {
+	for _, k := range []Kind{Workspace, People} {
+		if k.Signed(first, founder) {
+			return k
+		}
+	}
+	return ""
+}
 
 // Member holds a public-key fingerprint and ciphertext for one user.
 type Member struct {
@@ -86,10 +119,19 @@ func (r Record) message() []byte {
 	return body
 }
 
-func (r Record) Sign(key *hybridsig.PrivateKey) (Record, error) {
+// Sign signs r for a vault of the kind.
+func (k Kind) Sign(r Record, key *hybridsig.PrivateKey) (Record, error) {
+	if k.domain() == "" {
+		return r, ErrInvalid
+	}
 	var err error
-	r.Signature, err = key.Sign(recordDomain, r.message())
+	r.Signature, err = key.Sign(k.domain(), r.message())
 	return r, err
+}
+
+// Signed reports whether signer signed r for a vault of the kind.
+func (k Kind) Signed(r Record, signer *hybridsig.PublicKey) bool {
+	return k.domain() != "" && signer != nil && len(r.Signature) == hybridsig.SignatureBytes && signer.Verify(k.domain(), r.message(), r.Signature) == nil
 }
 
 func (r Record) Link() Link {
@@ -120,12 +162,15 @@ func (r Record) valid() bool {
 	return managers > 0
 }
 
-// VerifyRecord checks a signed transition. Its caller supplies the signer's pinned key,
-// and checks fingerprints against verified recipient keys before using a wrap.
+// Verify checks a signed transition in a vault of the kind. Its caller supplies the signer's
+// pinned key, and checks fingerprints against verified recipient keys before using a wrap.
 // A replaying client also checks every new generation recipient against all recipients it
 // verified earlier. The database prevents reuse across committed vault generations.
-func VerifyRecord(before *Record, after Record, signer *hybridsig.PublicKey) error {
-	if !after.valid() || signer == nil || signer.Verify(recordDomain, after.message(), after.Signature) != nil {
+func (k Kind) Verify(before *Record, after Record, signer *hybridsig.PublicKey) error {
+	if !k.Signed(after, signer) {
+		return ErrInvalid
+	}
+	if !after.valid() {
 		return ErrInvalid
 	}
 	if before == nil {

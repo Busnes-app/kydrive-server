@@ -143,7 +143,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 					return err
 				}
 			}
-			if err := vault.VerifyRecord(&before, record, signer); err != nil {
+			if err := vault.Workspace.Verify(&before, record, signer); err != nil {
 				return err
 			}
 			if _, ok := record.State.Member(user); ok {
