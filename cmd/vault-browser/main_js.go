@@ -80,7 +80,7 @@ type treeEntry struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
-		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -290,6 +290,21 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
+	case "localSeal":
+		var in struct{ Vault, Device, Note string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.SealLocal(in.Vault, in.Device, in.Note)
+	case "localOpen":
+		var in struct {
+			Vault, Device string
+			Sealed        []byte
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.OpenLocal(in.Vault, in.Device, in.Sealed)
 	case "sealBegin":
 		var in vaultclient.RevisionInput
 		if err := json.Unmarshal(input, &in); err != nil {
