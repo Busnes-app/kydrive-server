@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"golang.org/x/oauth2"
@@ -101,6 +102,13 @@ var ErrWebhookUnauthorized = errors.New("webhook signature or timestamp rejected
 // ErrWebhookMalformed is a signed body that is not a usable event.
 var ErrWebhookMalformed = errors.New("malformed webhook payload")
 
+// ErrWebhookOrgUnknown is a new account in an org that KyDrive has not read from KyIdentity yet.
+var ErrWebhookOrgUnknown = errors.New("webhook names an org that is not known yet")
+
+// removalLimit bounds a removal: disabling, deleting, erasing. It is carried out also if the sender
+// no longer waits, as what was too slow now can be too slow each time.
+const removalLimit = 30 * time.Second
+
 // HandleSyncWebhook applies one syncauth-signed user event from KyIdentity's suite webhook.
 // Events apply only when their revision is newer than the account's last applied one; a
 // redelivery or an out-of-order older event is acknowledged without effect.
@@ -125,6 +133,11 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		return ErrWebhookMalformed
 	}
 	revision, _ := strconv.ParseInt(match[1], 10, 64)
+	if event.Type == "user.deleted" || event.Type == "user.erased" || !user.Active && event.Type != "user.mfa_reset" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), removalLimit)
+		defer cancel()
+	}
 
 	// Multi-tenant: the signed body names the org, and an account never changes org. Single-tenant
 	// ignores the field.
@@ -155,6 +168,16 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	case "user.created", "user.updated":
 		if existing == nil && !user.Active {
 			return nil // nothing local to disable
+		}
+		if multi && existing == nil {
+			switch known, err := d.OrgStanding(ctx, org); {
+			case known && errors.Is(err, drive.ErrDenied):
+				return nil // deleted, for good: there is nothing to be a member of
+			case errors.Is(err, drive.ErrDenied):
+				return ErrWebhookOrgUnknown
+			case !known:
+				return err
+			}
 		}
 		du := &store.DirectoryUser{Provider: "kysignon", Subject: user.ID, Username: user.UserName, Email: user.email(),
 			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, Revision: revision, OrgID: org}
