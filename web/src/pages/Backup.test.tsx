@@ -36,6 +36,15 @@ describe('Backup', () => {
   const copy = (n: number) => ({ name: `c${n}.capsule`, size_bytes: 10, created_at: '2026-10-30T12:00:00Z' });
   const tone = (text: string) => screen.getByText(text, { selector: '.ky-status' }).getAttribute('data-ky-status');
 
+  it('says why a server makes no capsules, and offers nothing to press', async () => {
+    mockStatus({ off: 'Sealed backups are off on a multi-tenant server.' });
+    render(<Backup />);
+    expect(await screen.findByText(/Sealed backups are off/)).toBeTruthy();
+    expect(screen.getAllByRole('button').map((b) => b.textContent)).toEqual(['Refresh']);
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByText(/PostgreSQL|No backups are being made/)).toBeNull();
+  });
+
   it('rates local copies against the number kept', async () => {
     for (const [copies, text, want] of [[0, '0 of 3', 'danger'], [2, '2 of 3', 'warning'], [3, '3 of 3', 'success']] as const) {
       mockStatus({ ...PAIRED, local_dir: '/backups', local_keep: 3, local_copies: Array.from({ length: copies }, (_, i) => copy(i)) });

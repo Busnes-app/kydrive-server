@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
@@ -365,7 +366,7 @@ func TestErasedAccountKeepsFiles(t *testing.T) {
 		o := poolOrgs(t)
 		live, disabled, other := device(o, "b1", "live", 0, 0), device(o, "b2", "disabled", now, 3), device(o, "a1", "other", 0, 0)
 		o.exec(t, `UPDATE users SET status='inactive' WHERE id='b2'`)
-		o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+		o.deleted(t, "org-b")
 		if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -378,6 +379,21 @@ func TestErasedAccountKeepsFiles(t *testing.T) {
 			t.Fatalf("another org's device: %v", err)
 		}
 	})
+}
+
+// deleted has KyIdentity say that org is deleted for good.
+func (o *orgs) deleted(t *testing.T, org string) {
+	t.Helper()
+	o.says(t, org, suitedir.OrgDeleted, 1<<40)
+}
+
+// says has KyIdentity say what org is.
+func (o *orgs) says(t *testing.T, org, status string, revision int64) {
+	t.Helper()
+	home := o.str(t, `SELECT home_region FROM drive_orgs WHERE id=?`, org)
+	if _, err := o.d.ApplyOrgs(o.ctx, []suitedir.Org{{ID: org, HomeRegion: home, Status: status, Revision: revision, Enabled: true}}, revision); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // A member's own deletion of their account erases their phones, and only theirs, whatever was said
@@ -422,7 +438,7 @@ func TestErasedAccountPhones(t *testing.T) {
 }
 
 // Every phone of a deleted org is told to erase its files, whatever was said about it before and
-// whatever the wipe policy, for a year from the purge.
+// whatever the wipe policy, for a year from the day the org is deleted.
 func TestDeletedOrgErasesPhones(t *testing.T) {
 	t.Parallel()
 	o, start := poolOrgs(t), time.Now()
@@ -445,7 +461,7 @@ func TestDeletedOrgErasesPhones(t *testing.T) {
 		}
 		e.told(when+", a computer", computer, false)
 	}
-	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	o.deleted(t, "org-b")
 	for what, token := range phones {
 		(&ended{t: t, d: o.d}).told("before the purge, "+what, token, true)
 	}
@@ -468,9 +484,9 @@ func TestDeletedOrgErasesPhones(t *testing.T) {
 	}
 }
 
-// While the purge of a deleted org waits, its phones' rows can go in other ways. Whatever takes
-// them, the phone is still told to erase its files, for a year. The same ends in an org that goes on
-// tell no phone that.
+// While the purge of a deleted org waits, its phones' rows stay, as they are to be told for a year, and
+// its computers' rows can go in other ways, with a record. A link that was over before the deletion
+// tells no phone to erase its files, however late the clean-up, nor does one in an org that goes on.
 func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 	t.Parallel()
 	start := time.Now()
@@ -491,15 +507,16 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 		set  string
 		arg  any
 		goes func(*orgs) error
-		stay bool // in a deleted org the whole step is refused, as it can't log it, and the row stays
+		over bool // before the org is deleted
+		stay bool // in a deleted org the whole step is refused, as it can't log it, and the rows stay
 	}{
-		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false},
-		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false},
-		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false},
-		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, false},
-		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, false},
-		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, true},
-		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, true},
+		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, true, false},
+		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, true, false},
+		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, true, false},
+		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, true, false},
+		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, true, false},
+		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, false, true},
+		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, true, true},
 	} {
 		for _, gone := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, org gone %v", name, gone), func(t *testing.T) {
@@ -509,9 +526,13 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 				o.exec(t, `UPDATE drive_devices SET `+c.set, c.arg)
 				e := &ended{t: t, d: o.d}
 				if gone {
-					o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+					o.deleted(t, "org-b")
 					o.polled(t, 2*time.Hour)
-					e.told("deleted", phone, true) // also past its limit
+					if c.over {
+						e.unknown("deleted, over before", phone)
+					} else {
+						e.told("deleted", phone, true)
+					}
 				}
 				if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
 					t.Fatal(err)
@@ -534,32 +555,34 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 					}
 					return
 				}
-				e.told("afterwards", phone, true)
-				if stays {
+				if !c.over {
+					e.told("afterwards", phone, true)
 					return
 				}
-				o.d.SetClock(func() time.Time { return start.AddDate(0, 0, 364) })
-				if err := o.d.PruneDevices(o.ctx, start.AddDate(0, 0, 364)); err != nil {
-					t.Fatal(err)
-				}
-				e.told("364 days later", phone, true)
-				var told drive.ErrDeviceRevoked
-				if _, err := o.d.DeviceUser(o.ctx, computer, anyKey); errors.As(err, &told) && told.Wipe {
-					t.Fatal("a computer is told to wipe")
+				for _, days := range []int{0, 364} {
+					o.d.SetClock(func() time.Time { return start.AddDate(0, 0, days) })
+					for _, token := range []string{phone, computer} {
+						var told drive.ErrDeviceRevoked
+						if _, err := o.d.DeviceUser(o.ctx, token, anyKey); err == nil || errors.As(err, &told) && told.Wipe {
+							t.Fatalf("%d days later: %v", days, err)
+						}
+					}
 				}
 			})
 		}
 	}
 	t.Run("nothing goes without the record", func(t *testing.T) {
 		o := poolOrgs(t)
-		phone := o.device(t, "b1", "phone", "android", 0, 0)
+		o.device(t, "b1", "computer", "linux", 0, 0)
 		o.exec(t, `UPDATE drive_devices SET last_used=?`, ago(15).Unix())
-		o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+		o.deleted(t, "org-b")
 		o.exec(t, `ALTER TABLE drive_ended_devices RENAME TO unwritable`)
 		if err := prune(o); err == nil {
 			t.Fatal("pruned without the record")
 		}
-		(&ended{t: t, d: o.d}).told("not pruned", phone, true)
+		if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); n != 1 {
+			t.Fatalf("%d devices left", n)
+		}
 	})
 }
 
@@ -575,7 +598,7 @@ func TestNoPurgeWithoutTheDeviceRecords(t *testing.T) {
 		}
 		return n + o.count(t, `SELECT COUNT(*) FROM drive_files`)
 	}
-	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	o.deleted(t, "org-b")
 	before := rows()
 	o.exec(t, `ALTER TABLE drive_ended_devices RENAME TO unwritable`)
 	if blobs, err := o.d.PurgeOrgs(o.ctx); err == nil || len(blobs) != 0 {
@@ -598,7 +621,7 @@ func TestNoPhoneIsLinkedToADeletedOrg(t *testing.T) {
 	o := poolOrgs(t)
 	b1 := signIn(t, o.d, "b1", "sid-b1")
 	code := approveFor(t, o.d, b1, "phone")
-	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	o.deleted(t, "org-b")
 	if token, _, err := spend(o.d, "phone", code); !errors.Is(err, drive.ErrDenied) || token != "" {
 		t.Fatalf("linked: %q, %v", token, err)
 	}

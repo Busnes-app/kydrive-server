@@ -135,10 +135,14 @@ func EndAccess(ctx context.Context, s *Store, user string) error {
 		if err := s.DropOldWipes(ctx, tx, user, ForbiddenWipes); err != nil {
 			return err
 		}
+		var first bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status<>'inactive')`, user).Scan(&first); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
 			return err
 		}
-		return s.EndUserAccess(ctx, tx, user)
+		return s.EndUserAccess(ctx, tx, user, first)
 	})
 }
 

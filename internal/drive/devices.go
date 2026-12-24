@@ -530,11 +530,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended, gone bool
+	var active, fenced, ended bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+phoneOf("d")+` AND `+orgGone("d")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &gone)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
@@ -556,9 +556,6 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		if err := verify(id, key); err != nil {
 			return DevicePrincipal{}, err
 		}
-	}
-	if gone {
-		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: true}
 	}
 	if revokedAt != 0 {
 		atEnd := wipe == wipeEnded || wipe == wipeQueuedEnded
@@ -653,8 +650,8 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // comes back. While the cell holds the account, the two that depend on it answer "try again".
 //
 // A deleted account's rows are recorded as "ended" says (recordEndedDevices), with "wait" as "keep",
-// as nobody is left to confirm. If the member deleted it, their phones become wipeNow. Every phone
-// wipes, whatever its state, once its org is gone (orgGone). TestWhatARevokedDeviceIsTold has it all.
+// as nobody is left to confirm. If the member deleted it, their phones become wipeNow, and
+// so do those of an org that is gone (endGoneOrg). TestWhatARevokedDeviceIsTold has it all.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
@@ -768,6 +765,26 @@ func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 // maxFenceBatches bounds the batches one prune reconciles; the next prune continues.
 const maxFenceBatches = 20
 
+// linkOver matches the links that are over at a time: past what a revoked one is told, or past the idle
+// or hard limit of a live one. Their rows wait only for PruneDevices.
+func (s *Store) linkOver(at time.Time) (string, []any) {
+	args := []any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix()}
+	if !s.Multi() {
+		return revokedOut + ` OR (revoked_at=0 AND last_used<?)`, append(args, at.Add(-deviceIdle).Unix())
+	}
+	nowUnix := at.Unix()
+	vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()
+	vbCreated := at.Add(-HostedVaultBrowserHard).Format(time.RFC3339Nano)
+	natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
+	natCreated := at.Add(-HostedNativeDeviceHard).Format(time.RFC3339Nano)
+	return revokedOut + `
+		OR (revoked_at=0 AND platform=? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))
+		OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
+		append(args,
+			VaultBrowserPlatform, vbIdle, nowUnix, vbCreated,
+			VaultBrowserPlatform, natIdle, nowUnix, natCreated)
+}
+
 // PruneDevices deletes devices past revocation retention or idle/hard lifetime limits and
 // expired device codes. Before it removes an expired logout fence it ends what the fence still
 // covers, in bounded batches (ReconcileLogoutFences), so an interrupted logout never revives
@@ -784,20 +801,7 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		}
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		out, args := revokedOut+` OR (revoked_at=0 AND last_used<?)`, []any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceIdle).Unix()}
-		if s.Multi() {
-			nowUnix := at.Unix()
-			vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()
-			vbCreated := at.Add(-HostedVaultBrowserHard).Format(time.RFC3339Nano)
-			natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
-			natCreated := at.Add(-HostedNativeDeviceHard).Format(time.RFC3339Nano)
-			out = revokedOut + `
-				OR (revoked_at=0 AND platform=? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))
-				OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`
-			args = append(args[:2],
-				VaultBrowserPlatform, vbIdle, nowUnix, vbCreated,
-				VaultBrowserPlatform, natIdle, nowUnix, natCreated)
-		}
+		out, args := s.linkOver(at)
 		// The purge that records what a deleted org's devices are told may still be waiting.
 		if err := s.recordGoneDevices(ctx, tx, out, args...); err != nil {
 			return err

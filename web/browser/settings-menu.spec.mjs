@@ -64,3 +64,37 @@ test('settings menu: keyboard, current section and closing', async ({ page }) =>
   await page.mouse.click(4, height - 4);
   await expect(menu).toBeHidden();
 });
+
+// A hosted server confirms an administrator's change at KyIdentity: the page is left and loaded anew.
+test('a server setting survives the confirmation at the identity provider', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/server-settings');
+  await page.getByRole('tab', { name: 'Office networks' }).click();
+  const field = page.getByRole('textbox', { name: /Networks that skip/ });
+  const before = await field.inputValue();
+  let puts = 0;
+  await page.route('**/api/settings/rate-limit-networks', route => {
+    if (route.request().method() !== 'PUT') return route.continue();
+    if (puts++) return route.continue();
+    return route.fulfill({ status: 403, json: { error: "Confirm it's you to continue", code: 'step_up_required', method: 'sso', action: '' } });
+  });
+  await page.route('**/api/sso/kysignon/login?*', route => route.fulfill({
+    contentType: 'text/html', body: `<a href="${new URL(route.request().url()).searchParams.get('return')}">Confirmed</a>`,
+  }));
+  await field.fill('203.0.113.0/24');
+  await page.getByRole('button', { name: 'Save networks' }).click();
+  await page.getByRole('button', { name: /^Continue to/ }).click();
+  await page.getByRole('link', { name: 'Confirmed' }).click();
+
+  await expect(page.getByText("isn't saved yet")).toBeVisible();
+  await expect(field).toHaveValue('203.0.113.0/24');
+  expect(puts).toBe(1);
+  await page.getByRole('button', { name: 'Save networks' }).click();
+  await expect(page.getByText('Saved. These networks now skip')).toBeVisible();
+  await expect(page.getByText("isn't saved yet")).toHaveCount(0);
+  await field.fill(before);
+  await page.getByRole('button', { name: 'Save networks' }).click();
+  await expect(field).toHaveValue(before);
+  await page.reload();
+  await expect(page.getByRole('tab', { name: 'Trash' })).toHaveAttribute('aria-selected', 'true');
+});

@@ -117,12 +117,10 @@ key, device identity key, tenancy mode and staff org are immutable here. A corru
 also fails closed: restore a valid record rather than accepting over an unknown key check.
 The command currently reaches the same closed multi-mode loader gate as startup.
 
-After that check, an empty multi-mode database gets one local `admin` in the staff org
-(`KYDRIVE_STAFF_ORG`). Replicas starting together count and create it in one transaction under
-a PostgreSQL advisory lock, so exactly one creates it and writes `initial-admin-password` to its
-own data directory; the others start without one. A database that already holds any account,
-such as a pre-seeded disabled staff administrator, creates nothing; `init-admin` resets that
-row's password. Multi mode has no inbound SCIM, so `KY_SCIM_ENABLED` defaults to false there
+A multi-mode server creates no local account and writes no `initial-admin-password`: its
+administrators come from KyIdentity ([Permissions](PERMISSIONS.md#administrators-of-a-multi-tenant-server)),
+also on an empty database. Each start disables local accounts that are still there. If KyIdentity
+is down, there are no administrator pages; work on the server directly. Multi mode has no inbound SCIM, so `KY_SCIM_ENABLED` defaults to false there
 and needs no `KY_SCIM_TOKEN`.
 
 The private row is omitted from all bulk settings responses (including administrators).
