@@ -161,6 +161,11 @@ to one replica (with `maxSurge: 0` the one old pod stops before the new one star
 strategy to `Recreate`; restore the replica count and strategy once every pod runs the new
 release. Later releases roll as usual. See [VAULT-INTEGRATION.md](VAULT-INTEGRATION.md).
 
+**Deploy the release that keeps an erased member's public key without overlapping versions.** An
+older replica still deletes that key, and the encrypted workspaces the member was in then open for
+nobody. Stop every older replica before the first new one starts (scale to one with
+`maxSurge: 0`, or `Recreate`, as above).
+
 **Upgrade hosted fixtures to drive schema 45 offline.** Drain and stop every Drive replica
 before starting the new build, and bring all replicas back on the new version. A running
 older replica does not count the new upload reservations and must not share this database.
@@ -253,6 +258,17 @@ hidden, its dates are withdrawn and given again later, and the server logs
 provider are assumed within five minutes of each other. Erasures recorded before this release
 stay undated. Provider-managed backups need their own retention policy and become
 unreadable when the org key is destroyed.
+
+A member's erasure keeps one thing about them: if an encrypted workspace of others names them in
+its signed membership history, their account ID stays there, and KyDrive keeps their public
+encryption key with the public record of its replacements. The other members need these to check
+that history and open the workspace. They cannot open anything with them. The workspace's
+`member.erased` audit entry then ends with `vault_key=kept`. The key goes when the last workspace
+that names the member is purged. After a restore it also stays until every encrypted workspace of the
+organisation has its history back. The member's encrypted recovery copy goes at once.
+
+The erased member gets no new key of an encrypted workspace: the next manager who opens it takes them
+out, and until then the server takes no other change that gives out a new key.
 
 Provider durability/read-after-write, cold-fetch costs,
 restore against object storage, real desktop clients and hosted Office remain unqualified.

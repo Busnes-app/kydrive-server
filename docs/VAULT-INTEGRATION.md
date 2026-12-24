@@ -373,7 +373,9 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   uploads or editor bindings to a workspace with no files that the caller manages, in the same
   org, for good. The vault's quota moves to the workspace. Audited `vault.bind_workspace`.
 - `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
-  with workspace roles.
+  with workspace roles. `gone` names the vault's members whose account was erased. A record with
+  a new vault key is answered 409 while it wraps that key for one of them, unless it removes one:
+  remove them first, one record each.
 - In a bound vault a membership record never adds someone without workspace access or gives a
   vault role above the workspace role, and only a workspace manager signs one. A member who
   loses access keeps only the records. The workspace refuses plaintext with 409.

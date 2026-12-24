@@ -185,7 +185,7 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 	id := f.bound(t, f.ws, [2]string{"wed", vault.Reader}, [2]string{"wmgr", vault.Manager}, [2]string{"wout", vault.Editor})
 	list := func() string {
 		t.Helper()
-		_, members, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
+		_, members, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
 		noErr(t, "members", err)
 		out := ""
 		for _, m := range members {
@@ -207,6 +207,21 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 		if status(c.status); list() != c.want {
 			t.Fatalf("%s: %q, want %q", c.status, list(), c.want)
 		}
+	}
+}
+
+// TestWorkspaceMembersNamesTheErased: only a member without an account is gone, not a disabled one.
+func TestWorkspaceMembersNamesTheErased(t *testing.T) {
+	t.Parallel()
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wed", vault.Reader}, [2]string{"wmgr", vault.Manager}, [2]string{"wout", vault.Editor}, [2]string{"wrd", vault.Reader})
+	for _, q := range []string{`DELETE FROM users WHERE id='wout'`, `UPDATE users SET status='inactive' WHERE id='wed'`} {
+		if _, err := f.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, gone, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id); err != nil || !slices.Equal(gone, []string{"wout"}) {
+		t.Fatalf("gone: %v %v", gone, err)
 	}
 }
 
