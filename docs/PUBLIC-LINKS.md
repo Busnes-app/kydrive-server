@@ -142,7 +142,8 @@ who names the customer org in `X-Ky-Org` (400 `org_required` without it); single
 administrators act in the one org. A member is 403. An account or link in another org is 404,
 as one that does not exist. Each GET is audited `staff.read`; each write is a drive event in the
 customer org carrying the notice ID. A notice ID is 1 to 128 of `A-Z a-z 0-9 . _ : / # -`
-(else 400).
+(else 400). On a multi-tenant server the three `POST` routes also need a confirmation at KyIdentity from
+the last five minutes (403 `step_up_required` without it).
 
 | Method and path | Body | Answer, audit |
 |---|---|---|
