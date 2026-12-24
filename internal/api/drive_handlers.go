@@ -27,7 +27,7 @@ const uploadLimit int64 = 128 << 20
 
 func (s *Server) driveRoutes() {
 	if s.multi() {
-		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(s.driveExport))
+		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(unhurried(s.driveExport)))
 		s.mux.HandleFunc("GET /api/export/workspaces", s.requireAuthenticated(s.exportWorkspaces))
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
@@ -144,7 +144,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status, message = 503, storageGrantPending(w, err)
 	case errors.Is(err, drive.ErrUnclear):
 		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
-	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept
+	case qmark.Interrupted(err) != "", qmark.TimedOut(err): // nothing was kept
 		s.writeUnavailable(w, err)
 		return
 	}
@@ -616,6 +616,8 @@ func (s *Server) driveFileInfo(w http.ResponseWriter, r *http.Request) {
 		"name":      f.Name,
 		"size":      f.Size,
 		"revision":  f.Revision,
+		"digest":    f.Digest,
+		"modified":  f.Modified,
 		"mtime":     f.Mtime,
 		"editable":  canEdit,
 	})

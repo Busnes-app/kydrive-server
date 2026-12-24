@@ -262,7 +262,7 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	if err != nil {
 		return File{}, admissionLookupErr(lookup, err)
 	}
-	ctx, admitted, err := s.admit(ctx, key.org, id, u.Size)
+	ctx, admitted, _, err := s.admit(ctx, key.org, id, u.Size)
 	if err != nil {
 		return File{}, err
 	}

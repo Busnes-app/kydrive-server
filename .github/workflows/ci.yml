@@ -17,11 +17,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The race and strong-key passes run beside everything else.
-  # The real-password API suite can exceed Go's 10-minute package default.
+  # Shard internal/api across 3 runners (scripts/test-api-shard.sh) and run the remaining
+  # packages in parallel so the race gate finishes in ~10m instead of ~30m.
   race:
+    name: race (${{ matrix.leg }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [api-1, api-2, api-3, packages]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,8 +35,28 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
+          cache: true
       - run: sudo apt-get update && sudo apt-get install -y restic
-      - run: go test -race -count=1 -timeout=40m ./... && go vet ./...
+      - name: Run race shard
+        env:
+          LEG: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          case "$LEG" in
+            api-*)
+              scripts/test-api-shard.sh "${LEG#api-}" 3 -timeout=20m
+              ;;
+            packages)
+              mapfile -t rest < <(go list ./... | grep -vx 'github\.com/Busnes-app/kydrive-server/internal/api')
+              [ "${#rest[@]}" -gt 0 ] || { echo "no non-api packages found"; exit 1; }
+              go test -race -count=1 -timeout=20m "${rest[@]}"
+              go vet ./...
+              ;;
+            *)
+              echo "unknown leg: $LEG" >&2
+              exit 1
+              ;;
+          esac
 
   fips:
     if: github.event.pull_request.draft != true

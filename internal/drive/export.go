@@ -11,8 +11,10 @@ import (
 // orgExportSchema is drive schema 63: whether KyIdentity's list lets the members of an org that is
 // not active sign in to take their data out (suitedir.Org.Export), and whether a device was linked
 // from such a sign-in. The device keeps that itself: its session's row may go before it does.
+// The index lets an erasure read the shares of one workspace alone (heirShares).
 const orgExportSchema = `ALTER TABLE drive_orgs ADD COLUMN export_allowed BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE drive_devices ADD COLUMN export_only BIGINT NOT NULL DEFAULT 0;`
+ALTER TABLE drive_devices ADD COLUMN export_only BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX drive_shares_workspace ON drive_shares(workspace);`
 
 // ErrExportOnly refuses a browser linked from an export-only sign-in on any route but the reads
 // it may use (WithExportReads).
