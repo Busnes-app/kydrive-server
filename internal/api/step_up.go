@@ -103,13 +103,18 @@ func (s *Server) stepUpOK(w http.ResponseWriter, r *http.Request, action string)
 	if s.takeStepUp(r, action) {
 		return true
 	}
+	s.askStepUp(w, r, action)
+	return false
+}
+
+// askStepUp writes the step_up_required answer.
+func (s *Server) askStepUp(w http.ResponseWriter, r *http.Request, action string) {
 	method := stepUpMethod(s.driveUser(r))
 	if s.multi() && method == "password" {
 		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": hostedStepUpError, "code": "step_up_mfa_required"})
-		return false
+		return
 	}
 	s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Confirm it's you to continue", "code": "step_up_required", "method": method, "action": action})
-	return false
 }
 
 // handleStepUp re-proves a local account by its password, under the login limits.

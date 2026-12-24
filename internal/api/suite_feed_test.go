@@ -173,7 +173,7 @@ func TestBulkGroupsRescansAndOnlyExplicitlyArchives(t *testing.T) {
 	if err := m.db.QueryRow(`SELECT grp FROM drive_suite_groups WHERE kyid='archive'`).Scan(&groupID); err != nil {
 		t.Fatal(err)
 	}
-	staffCtx := drive.WithOrg(ctx, feedOrgA)
+	staffCtx := drive.WithConfirmation(drive.WithOrg(ctx, feedOrgA))
 	for _, role := range []string{"manager", ""} {
 		if err := m.st.Drive().Grant(staffCtx, "staff", archived, groupID, role); !errors.Is(err, drive.ErrDenied) {
 			t.Fatalf("staff changed the directory editor grant to %q: %v", role, err)

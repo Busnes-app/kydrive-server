@@ -420,6 +420,7 @@ func TestStaffActInTheSelectedOrg(t *testing.T) {
 	if deleted, err = d.DeletedWorkspaces(inB, "staff"); err != nil || len(deleted) != 1 {
 		t.Fatalf("B's deleted workspaces: %+v %v", deleted, err)
 	}
+	inA, inB = drive.WithConfirmation(inA), drive.WithConfirmation(inB)
 	missing := uuid.NewString()
 	same(t, "Restore another org's workspace", d.RestoreWorkspace(inA, "staff", o.teamB.ID), d.RestoreWorkspace(inA, "staff", missing))
 	events, err := d.Events(inB, "staff")

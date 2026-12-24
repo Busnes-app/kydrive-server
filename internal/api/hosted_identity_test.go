@@ -408,6 +408,62 @@ func TestAdministratorChangesNeedAConfirmation(t *testing.T) { // not parallel: 
 	}
 }
 
+// The permissions of a workspace can be changed by its managers, by their own right, and by an
+// administrator, who needs a fresh confirmation for it like for every other change.
+func TestGrantNeedsAConfirmationFromAdministrators(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	f.org, f.roles = testStaffOrg, []string{"kydrive.admin"}
+	ops := sessionCookie(ssoLogin(t, m.srv, f, "ops", "sid-1"))
+	f.roles = nil
+	mia := sessionCookie(ssoLogin(t, m.srv, f, "mia", "sid-2"))
+	if ops == nil || mia == nil {
+		t.Fatal("no session")
+	}
+	m.exec(t, `INSERT INTO groups(id,display_name,external_id,created_at,updated_at,org_id) VALUES('g-lead','Lead','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'`+testStaffOrg+`'),('g-all','All','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'`+testStaffOrg+`')`)
+	m.exec(t, `INSERT INTO group_members SELECT 'g-lead',id FROM users WHERE sso_subject='mia'`)
+	m.exec(t, `INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES('w-staff','Staff',1048576,'`+testStaffOrg+`')`)
+	m.exec(t, `INSERT INTO drive_grants VALUES('w-staff','g-lead','manager')`)
+	grant := func(who *http.Cookie, role string) *httptest.ResponseRecorder {
+		return send(t, m.srv, "PUT", "/api/drive/workspaces/w-staff/grants/g-all", `{"role":"`+role+`"}`, who, "")
+	}
+	has := func(when, want string) {
+		t.Helper()
+		if got := m.count(t, `SELECT COUNT(*) FROM drive_grants WHERE group_id='g-all'`); (got == 1) != (want != "") {
+			t.Fatalf("%s: %d grants", when, got)
+		}
+		if want != "" && m.count(t, `SELECT COUNT(*) FROM drive_grants WHERE group_id='g-all' AND role=?`, want) != 1 {
+			t.Fatalf("%s: not %s", when, want)
+		}
+	}
+	// The role is gone in KyIdentity; this session has not heard of it.
+	if !isAdmin(t, m.srv, ops) {
+		t.Fatal("no administrator")
+	}
+	if w := grant(ops, "manager"); stepUpCode(w) != "sso" {
+		t.Fatalf("without a confirmation: %d %s", w.Code, w.Body)
+	}
+	has("without a confirmation", "")
+	if w := hostedStepUp(t, m.srv, f, ops, "ops"); w.Code != http.StatusFound {
+		t.Fatalf("step-up: %d %s", w.Code, w.Body)
+	}
+	if w := grant(ops, "manager"); w.Code != http.StatusForbidden || stepUpCode(w) != "" {
+		t.Fatalf("a confirmation without the role: %d %s", w.Code, w.Body)
+	}
+	has("after a confirmation without the role", "")
+	if w := grant(mia, "reader"); w.Code != http.StatusOK {
+		t.Fatalf("a manager by their own right: %d %s", w.Code, w.Body)
+	}
+	has("a manager by their own right", "reader")
+	f.roles = []string{"kydrive.admin"}
+	if w := hostedStepUp(t, m.srv, f, ops, "ops"); w.Code != http.StatusFound {
+		t.Fatalf("step-up: %d %s", w.Code, w.Body)
+	}
+	if w := grant(ops, "editor"); w.Code != http.StatusOK {
+		t.Fatalf("with the role and a confirmation: %d %s", w.Code, w.Body)
+	}
+	has("with the role and a confirmation", "editor")
+}
+
 // Ending the person's sessions in KyIdentity, or their account, ends administration at once, even
 // with a confirmation from a moment ago. A new sign-in reads the role anew.
 func TestEndingSessionsBeatsAConfirmation(t *testing.T) { // not parallel: newFakeKySignOn
