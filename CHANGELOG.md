@@ -21,8 +21,8 @@ Interface and behaviour changes, newest first.
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
   next sign-in, and no longer one from the next sign-in or confirmation without it. Every change by
-  an administrator asks for a confirmation from the last five minutes. What was entered is
-  still there afterwards.
+  an administrator asks for a confirmation from the last five minutes, the group permissions of a
+  workspace they don't manage themselves included. What was entered is still there afterwards.
   `set-directory-role` and `init-admin` are refused there, an empty database gets no local
   administrator, and a start disables local accounts that are left. **Create and assign the role
   before you update.** If KyIdentity is down, there are no administrator pages; work on the server

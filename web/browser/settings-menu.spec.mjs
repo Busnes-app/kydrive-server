@@ -1,14 +1,27 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
+
+// Shares file-management's saved session to stay under the server's 20 sign-ins a minute.
+const sessionFile = 'test-results/file-management-session.json';
 
 async function signIn(page) {
   await page.goto('/');
+  const saved = await readFile(sessionFile, 'utf8').then(JSON.parse, () => null);
+  if (saved) {
+    await page.context().addCookies(saved);
+    if ((await page.request.get('/api/auth/me')).ok()) return { 'X-CSRF-Token': saved.find(c => c.name === 'ky_csrf').value };
+  }
   expect((await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
-  await page.reload();
+  const cookies = await page.context().cookies();
+  await mkdir('test-results', { recursive: true });
+  await writeFile(sessionFile, JSON.stringify(cookies));
+  return { 'X-CSRF-Token': cookies.find(c => c.name === 'ky_csrf').value };
 }
 
 // The gear opens a menu of the Settings sections (ky-ui 0.11.0), in the footer and the phone header.
 test('settings menu: keyboard, current section and closing', async ({ page }) => {
   await signIn(page);
+  await page.reload();
   const gear = page.getByRole('button', { name: 'Settings', exact: true });
   const menu = page.getByRole('menu', { name: 'Settings' });
   const items = menu.getByRole('menuitem');
@@ -69,6 +82,7 @@ test('settings menu: keyboard, current section and closing', async ({ page }) =>
 test('a server setting survives the confirmation at the identity provider', async ({ page }) => {
   await signIn(page);
   await page.goto('/#/server-settings');
+  await page.reload();
   await page.getByRole('tab', { name: 'Office networks' }).click();
   const field = page.getByRole('textbox', { name: /Networks that skip/ });
   const before = await field.inputValue();
