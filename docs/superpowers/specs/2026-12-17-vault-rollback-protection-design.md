@@ -495,6 +495,8 @@ intent:
     device's **cancelled list**, then publish it to the record (below), then delete the
     intent. The evidence is H and the digests of the entry records the write carried
     (`FeedEntry.Record`, which is position-independent).
+    The entry is then never sent again, under any intent: its record is listed, so a feed holding it is
+    refused. One more try needs a newly signed entry (a file is sealed anew).
   - On `expired`: treat it as unknown and decide from the verified feed. If the feed holds H,
     publish H as above. If not, the write window has long passed, so treat it as `cancelled`.
   - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
