@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"syscall/js"
 	"testing"
@@ -383,6 +384,98 @@ func TestBrowserVaultActions(t *testing.T) {
 }
 
 // Public links work on a page with no account and no vault: the share page has neither.
+// TestKeepKey links a browser again to a server that forgot it and keeps the account's key.
+func TestKeepKey(t *testing.T) {
+	b := &browser{}
+	register(b)
+	const pass = "correct horse battery"
+	acct := account{Token: "kyd_old", User: "usr_a", Org: uuid.NewString()}
+	link(t, b, acct)
+	var old, kept []byte
+	must(t, "createKey", pass, &old)
+	var before, after vaultclient.MemberKey
+	must(t, "publicKey", nil, &before)
+	keep := map[string]any{"Passphrase": pass, "Sealed": old}
+	if e := call(t, "keepKey", keep, nil); !strings.Contains(e, "Link your browser first") {
+		t.Fatalf("kept a key over the open one: %q", e)
+	}
+	relink := func(a account) {
+		t.Helper()
+		must(t, "lock", nil, nil)
+		link(t, b, a)
+	}
+	for _, other := range []account{{Token: "kyd_new", User: "usr_b", Org: acct.Org}, {Token: "kyd_new", User: acct.User, Org: uuid.NewString()}} {
+		relink(other)
+		if e := call(t, "keepKey", keep, nil); !strings.Contains(e, "another account") {
+			t.Fatalf("kept the key of another account: %q", e)
+		}
+	}
+	acct.Token = "kyd_new"
+	relink(acct)
+	if e := call(t, "keepKey", map[string]any{"Passphrase": pass + "!", "Sealed": old}, nil); !strings.Contains(e, "Could not unlock") {
+		t.Fatalf("a wrong passphrase: %q", e)
+	}
+	must(t, "keepKey", keep, &kept)
+	device := b.device
+	must(t, "lock", nil, nil)
+	must(t, "unlock", map[string]any{"Passphrase": pass, "Sealed": kept}, nil)
+	must(t, "publicKey", nil, &after)
+	if after.Recipient != before.Recipient || !reflect.DeepEqual(after, before) {
+		t.Fatal("the kept key differs")
+	}
+	if b.account.Token != "kyd_new" || !reflect.DeepEqual(b.device, device) {
+		t.Fatal("the kept key was not sealed with the new link")
+	}
+}
+
+// TestBrowserReplay gives a restored server back the record past its head.
+func TestBrowserReplay(t *testing.T) {
+	b := &browser{}
+	register(b)
+	link(t, b, account{Token: "kyd_test", User: "usr_a", Org: uuid.NewString()})
+	must(t, "createKey", "correct horse battery", nil)
+	var pin vaultclient.MemberPin
+	var key vaultclient.MemberKey
+	must(t, "identity", nil, &pin)
+	must(t, "publicKey", nil, &key)
+	member, err := vaultclient.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var create, add vault.Record
+	must(t, "createVault", nil, &create)
+	witness, _ := hybridsig.Generate()
+	open := func(records ...vault.Record) vault.Head {
+		t.Helper()
+		in := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: records,
+			Keys:       map[string]vaultclient.MemberKey{"usr_a": key, "usr_b": member.PublicKey()},
+			WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
+		var head vault.Head
+		must(t, "verifyHistory", in, &head)
+		in.Checkpoint = vault.Checkpoint{Head: head, IssuedMS: time.Now().UnixMilli()}
+		msg, _ := json.Marshal(struct {
+			Head     vault.Head `json:"head"`
+			IssuedMS int64      `json:"issued_ms"`
+		}{head, in.Checkpoint.IssuedMS})
+		in.Checkpoint.Signature, _ = witness.Sign("kydrive-vault-checkpoint-v1", msg)
+		must(t, "openVault", in, nil)
+		return head
+	}
+	backup := open(create)
+	must(t, "changeMembership", vaultclient.MembershipChange{Action: "add", Target: vaultclient.MemberPin{User: "usr_b", Fingerprint: member.PublicKey().Fingerprint()}, Key: member.PublicKey(), Role: vault.Editor}, &add)
+	head := open(create, add)
+	var batches []vaultclient.Replay
+	must(t, "replay", backup, &batches)
+	if len(batches) != 1 || len(batches[0].Records) != 1 || batches[0].Records[0].Link().Hash() != add.Link().Hash() || batches[0].Checkpoint.Head != head {
+		t.Fatalf("replay gave %+v", batches)
+	}
+	fork := backup
+	fork.Hash = strings.Repeat("0", 64)
+	if e := call(t, "replay", fork, nil); !strings.Contains(e, "not a prefix") {
+		t.Fatalf("replayed to another log: %q", e)
+	}
+}
+
 func TestBrowserLinkActions(t *testing.T) {
 	b := &browser{}
 	register(b)
