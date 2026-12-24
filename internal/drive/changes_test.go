@@ -354,6 +354,7 @@ var noChange = map[string]string{
 	"EndUserAccess":              "credential",
 	"DropOldWipes":               "credential",
 	"EraseUserAccess":            "credential",
+	"KeepFinalWipes":             "credential",
 	"EndDeletedUser":             "credential",
 	"SealLegacyBlobs":            "same bytes under a new blob ID; digest and revision unchanged",
 	"UpgradeBlobs":               "same bytes and blob ID, new sealing format",
