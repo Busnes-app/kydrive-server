@@ -41,8 +41,13 @@ func TestUsernameOfADeletedPersonIsFree(t *testing.T) {
 						t.Fatalf("%s: %d %s, want %d", event, w.Code, w.Body, want)
 					}
 				}
-				hooked("user.created", namedBody("old", true, 1, "org-a", ""), http.StatusOK)
+				withMail := strings.Replace(namedBody("old", true, 1, "org-a", ""), `"active"`, `"emails":[{"value":"dave@mail.example","primary":true}],"active"`, 1)
+				hooked("user.created", withMail, http.StatusOK)
 				old := m.account(t, "old")
+				mail := func() int { return m.count(t, `SELECT COUNT(*) FROM users WHERE id=? AND email<>''`, old[0]) }
+				if mail() != 1 {
+					t.Fatal("no address to begin with")
+				}
 				ids, d := m.ids["org-a"], m.st.Drive()
 				if _, err := d.Share(t.Context(), "a1", "file", ids["file"], "user", old[0], "reader"); err != nil {
 					t.Fatal(err)
@@ -71,6 +76,8 @@ func TestUsernameOfADeletedPersonIsFree(t *testing.T) {
 				}
 
 				// Whoever held the name that the row gets would hold up the removal, so no directory can give it.
+				// Another spelling of the old name is the same name.
+				hooked("user.created", strings.Replace(namedBody("shout", true, 1, org, ""), usedTwice, strings.ToUpper(usedTwice), 1), http.StatusServiceUnavailable)
 				taken := strings.Replace(namedBody("rival", true, 1, org, ""), usedTwice, "removed:"+old[0], 1)
 				hooked("user.created", taken, http.StatusBadRequest)
 				// The new person first: KyIdentity sends it again.
@@ -96,6 +103,9 @@ func TestUsernameOfADeletedPersonIsFree(t *testing.T) {
 				if got := m.account(t, "old"); got != gone {
 					t.Fatalf("after the new account: %q, want %q", got, gone)
 				}
+				if n := mail(); n != map[string]int{"user.deleted": 1, "user.erased": 0}[event] {
+					t.Fatalf("after the removal: %d addresses", n)
+				}
 				now := m.account(t, "new")
 				if now[0] == old[0] || now[1] != "active" || now[2] != usedTwice || m.state(t, "new") != "active/"+org {
 					t.Fatalf("the new account: %q", now)
@@ -118,6 +128,63 @@ func TestUsernameOfADeletedPersonIsFree(t *testing.T) {
 					t.Fatalf("people: %s", found)
 				}
 			})
+		}
+	}
+}
+
+// Once somebody is erased, their row, and the folder that hands on what they shared, no longer say who
+// they were: not after a deletion either, which keeps the name, and not while their organization is
+// suspended, when nothing else of theirs is erased yet.
+func TestErasedPersonIsNotNamed(t *testing.T) {
+	for _, display := range []string{"", "Dave Doe"} {
+		for _, deleted := range []bool{false, true} {
+			m, _ := multiSSO(t)
+			hooked := func(event, body string) {
+				t.Helper()
+				if w := hook(t, m.srv, event, body); w.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", event, w.Code, w.Body)
+				}
+			}
+			hooked("user.created", namedBody("old", true, 1, "org-a", fmt.Sprintf(`,"displayName":%q,"emails":[{"value":"dave@mail.example"}]`, display)))
+			id := m.account(t, "old")[0]
+			d := m.st.Drive()
+			mine, err := d.EnsurePersonalWorkspace(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			folder, err := d.AddFolder(t.Context(), id, mine, "", "Plans")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Share(t.Context(), id, "folder", folder.ID, "user", "a1", "editor"); err != nil {
+				t.Fatal(err)
+			}
+			if deleted {
+				hooked("user.deleted", scimBody("old", false, 2, "org-a"))
+				if got := m.account(t, "old"); display != "" && got[3] != display || display == "" && got[3] != usedTwice {
+					t.Fatalf("deleted: %q", got)
+				}
+			}
+			m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
+			hooked("user.erased", scimBody("old", false, 3, "org-a"))
+			if got := m.account(t, "old"); got != [4]string{id, "inactive", "removed:" + id, "a removed account"} {
+				t.Fatalf("erased: %q", got)
+			}
+			if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id=? AND email<>''`, id) + m.count(t, `SELECT COUNT(*) FROM drive_personal_workspaces WHERE owner=? AND owner_name<>''`, id); n != 0 {
+				t.Fatal("the address or the folder's label is still there")
+			}
+			m.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
+			if _, err := d.EraseMembers(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			theirs, err := d.EnsurePersonalWorkspace(t.Context(), "a1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			list := m.call("a1", "", http.MethodGet, "/api/drive/workspaces/"+theirs+"/folders").Body.String()
+			if !strings.Contains(list, "Handover from a removed account ") || strings.Contains(strings.ToLower(list), "dave") {
+				t.Fatalf("display %q, deleted %v: %s", display, deleted, list)
+			}
 		}
 	}
 }

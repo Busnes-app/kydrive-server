@@ -572,10 +572,10 @@ JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND N
 }
 
 func (s *Store) erase(ctx context.Context, tx *sql.Tx, subject, user string) (blobs []string, err error) {
-	var org, owner string
-	err = tx.QueryRowContext(ctx, `SELECT u.org_id,`+ownerLabel+` FROM users u LEFT JOIN drive_personal_workspaces p ON p.owner=u.id
+	var org string
+	err = tx.QueryRowContext(ctx, `SELECT u.org_id FROM users u
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
-AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org, &owner)
+AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // erased or the org stopped meanwhile
 	}
@@ -624,7 +624,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 	vaultBlobs = append(vaultBlobs, linkBlobs...)
 	moved, purged := 0, ""
 	if mine != "" {
-		if moved, err = s.handOn(ctx, tx, user, mine, org, owner); err != nil {
+		if moved, err = s.handOn(ctx, tx, user, mine, org); err != nil {
 			return nil, err
 		}
 		if blobs, purged, err = purgeWorkspace(ctx, tx, mine); err != nil {
@@ -697,7 +697,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 
 // handOn moves each topmost shared item of workspace (user's My files) to its successor and
 // returns how many moved.
-func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org, owner string) (int, error) {
+func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org string) (int, error) {
 	parents := map[string]string{} // item ID to parent folder ID ("" at the root)
 	kinds := map[string]string{}
 	for _, kind := range []string{"folder", "file"} {
@@ -772,7 +772,7 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 			return 0, err
 		}
 		folder := uuid.NewString()
-		if err := s.handoverFolder(ctx, tx, folder, target, owner); err != nil {
+		if err := s.handoverFolder(ctx, tx, folder, target); err != nil {
 			return 0, err
 		}
 		items := byHeir[heir]

@@ -387,11 +387,12 @@ func caseVariantTaken(ctx context.Context, q interface {
 
 // freeUsername is the SET clause that takes the username off a row whose person KyIdentity deleted:
 // it can be given to somebody new, or to the same person with a new ID. No directory can give the name
-// that replaces it (directoryUsername), so nobody can hold it. label, SQL, becomes the display name if
+// that replaces it (directoryUsername), so nobody can hold it. The old one becomes the display name if
 // there was none.
-func freeUsername(label string) string {
-	return `username = 'removed:' || id, display_name = CASE WHEN display_name = '' THEN ` + label + ` ELSE display_name END`
-}
+const freeUsername = `username = 'removed:' || id, display_name = CASE WHEN display_name = '' THEN username ELSE display_name END`
+
+// forgetPerson is freeUsername for somebody who was erased: nothing on the row names them any more.
+const forgetPerson = `username = 'removed:' || id, display_name = 'a removed account', email = ''`
 
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 	return u.insertUser(ctx, u.store.db, user)
@@ -630,14 +631,19 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				return nil, err
 			}
 			defer tx.Rollback()
+			revision := d.Revision
 			if d.ID == "" && d.Provider == "kysignon" {
-				switch at, err := u.store.drive.Removed(ctx, tx, d.Subject, d.Revision, d.SignedIn); {
+				switch told, ended, err := u.store.drive.Removal(ctx, tx, d.Subject); {
 				case err != nil:
 					return nil, err
-				case d.Revision != 0 && at > d.Revision:
+				case told == 0:
+				case told > d.Revision && d.Revision != 0:
 					return nil, ErrOlder
-				case at != 0:
+				case told == d.Revision, d.Revision == 0 && d.SignedIn.Unix() <= ended.Unix(): // a sign-in's time has whole seconds
 					return nil, ErrStale
+				case d.Revision == 0:
+					// Access is back since: neither that end sent again nor an older one is for this account.
+					revision = told + 1
 				}
 			}
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
@@ -657,12 +663,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err = caseVariantTaken(ctx, tx, u.store.rebind, d.Username, id); err != nil {
 					return nil, err
 				}
-				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, d.Revision, now, now}
+				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, revision, now, now}
 				if d.OrgID != "" {
 					cols, vals, args = ", org_id", ", ?", append(args, d.OrgID)
 				}
 				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
-				if err == nil && d.Provider == "kysignon" {
+				if err == nil && d.Subject != "" {
 					err = u.store.drive.ForgetRemoval(ctx, tx, d.Subject)
 				}
 			} else {
@@ -689,7 +695,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				default:
 					set, args = "status = ?", []any{status}
 					if d.Deleted {
-						set += ", " + freeUsername(`username`)
+						set += ", " + freeUsername
 					}
 				}
 				set, args = set+", updated_at = ?", append(args, now)
@@ -829,7 +835,7 @@ func (s *sessionStore) LogoutNoted(ctx context.Context, subject, notice string) 
 // stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
 func stopNote(subject, notice string) string { return "stop:" + subject + ":" + notice }
 
-func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
+func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64, signed time.Time) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -859,7 +865,7 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		if subject != "" && revision != 0 {
-			if _, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+			if _, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision, signed); err != nil {
 				return err
 			}
 		}
@@ -867,7 +873,7 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 	})
 }
 
-func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revision int64) error {
+func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revision int64, signed time.Time) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -881,7 +887,7 @@ func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revi
 		if exists {
 			return ErrAlreadyExists
 		}
-		if kept, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+		if kept, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision, signed); err != nil {
 			return err
 		} else if !kept {
 			return ErrOlder
@@ -926,7 +932,10 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+freeUsername(`'a removed account'`)+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+forgetPerson+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_personal_workspaces SET owner_name = '' WHERE owner = ?`), id); err != nil {
 				return err
 			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
