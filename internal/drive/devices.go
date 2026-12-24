@@ -530,11 +530,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended bool
+	var active, fenced, ended, accountUnread bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &accountUnread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
@@ -559,13 +559,17 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	}
 	if revokedAt != 0 {
 		atEnd := wipe == wipeEnded || wipe == wipeQueuedEnded
-		if atEnd && bar == HeldByCell {
-			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
+		if t.Sub(time.Unix(revokedAt, 0)) >= revokedKeep(wipe) {
+			return DevicePrincipal{}, ErrDenied
 		}
-		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
-			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
+		// Whether the access has ended cannot be told now, or a link that only the restore ended is paused.
+		if accountUnread && (atEnd || wipe == wipeNone) || bar == HeldByCell && atEnd || wipe == linkRestored && (accountUnread || bar != NotBarred) {
+			return DevicePrincipal{}, ErrHeld
 		}
-		return DevicePrincipal{}, ErrDenied
+		if wipe == linkRestored {
+			return DevicePrincipal{}, ErrDenied
+		}
+		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
 	if fenced {
@@ -652,6 +656,13 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // A deleted account's rows are recorded as "ended" says (recordEndedDevices), with "wait" as "keep",
 // as nobody is left to confirm. If the member deleted it, their phones become wipeNow, and
 // so do those of an org that is gone (endGoneOrg). TestWhatARevokedDeviceIsTold has it all.
+//
+// linkRestored is a link that restoring a multi-tenant database ended (FenceDevices). It is as unknown as if
+// its row were gone, which stays for 30 days only so that an account that turns out to be disabled or
+// deleted still wipes it. Until KyIdentity has sent the account anew, or for unreadKept (forgetUnread), it, the two that
+// depend on the account and wipeNone, which an end of access since the backup makes one of them, answer
+// "try again"; what was asked for can be confirmed meanwhile. linkRestored answers so during a pause too, as the
+// link would have been paused.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
@@ -659,6 +670,7 @@ const (
 	wipeEnded       = 3
 	wipeQueuedEnded = 4
 	wipeQueuedKept  = 5
+	linkRestored    = 6
 )
 
 // confirmable matches the rows whose wipe the user can still confirm; its arguments are the starts of
@@ -667,17 +679,17 @@ const confirmable = `(wipe=2 AND revoked_at>? OR wipe IN (4,5) AND revoked_at>?)
 
 // revokedKeep is how long a revoked device is told so.
 func revokedKeep(wipe int64) time.Duration {
-	if wipe == wipeNone || wipe == wipeQueued {
+	if wipe == wipeNone || wipe == wipeQueued || wipe == linkRestored {
 		return deviceRevokedKeep
 	}
 	return deviceEndedKeep
 }
 
 // revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
-const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2,6) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // stillTold matches the revoked rows within revokedKeep; its arguments are the two starts of it.
-const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2,6) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
@@ -813,6 +825,12 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
+			return err
+		}
+		if err := forgetUnread(ctx, tx, at.Add(-unreadKept)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET resync_since=0 WHERE resync_since>0 AND restored_at<?`, at.Add(-unreadKept).Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_removals WHERE until<?`, at.UnixMilli()); err != nil {

@@ -8,6 +8,28 @@ Interface and behaviour changes, newest first.
   asks "Nothing earlier to compare with", as long as nobody else is in it: nothing can be older. If the
   server then names another workspace in its place, the page refuses it. Everywhere else the question
   stays, in plainer words.
+- **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
+  point in time.** It runs before any server starts on it, and does in one step what a capsule restore
+  does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
+  the start, and storage reports get new numbers. An offline device that was already due to delete its copies at
+  the time of the backup still learns so, after a disabled account only if KyIdentity says within 30 days that it is
+  still disabled. A "sign out and delete" that was asked for after the backup is lost. Without `-confirm` it only reports
+  (`docs/RESTORE.md`, "Restoring a hosted database in place").
+- **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
+  account has come, its devices are told to try again. An erasure waits up to a day for the people
+  the files were shared with, and for an encrypted folder of theirs that is still closed. The day starts when
+  KyIdentity can send the accounts, not with the restore. The server alerts after six hours (`docs/RESTORE.md`, step 6).
+- **A restore of a hosted database empties its groups.** Who was in them is as old as the backup, and a hosted
+  server doesn't read KyIdentity's groups. The groups and their workspaces stay.
+- **Nothing is removed from the trash of an encrypted folder that a restore closed** until it is open again.
+- **A confirmed "sign out and delete" holds for a year from the day the account is disabled**, if that
+  comes later, as it already does when an account is deleted. A server whose policy keeps files on
+  devices doesn't extend it.
+- **On a hosted server, encrypted folders stay closed after a restore until a manager opens them.**
+  The page says so to everybody else, and only managers get the list of files until then. On a self-hosted server restored folders can be read meanwhile,
+  as before.
+- **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
+  restore**, instead of one command for each. It runs only while nobody else is connected to the database.
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
   Nothing is shown from it alone: every opening still compares the whole of it with the witness's

@@ -44,6 +44,29 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 	return 0, nil
 }
 
+// vaultReadable refuses the content of a restored vault on a multi-tenant server. Its list of
+// members may be older than a removal, so nobody reads before a member's device has shown that
+// nothing is lost, or given back what was: ReplayVault for the members, ConfirmVaultFeed or
+// RestartVaultFeed for the files. What those devices need stays readable: records, feed, receipts
+// and notices. A self-hosted vault stays readable: one without a manager would never open again,
+// and its administrator checks accounts and members before the server goes back into use.
+func (s *Store) vaultReadable(ctx context.Context, q queryer, org, id string) error {
+	if !s.Multi() {
+		return nil
+	}
+	var restored, feed int64
+	if err := q.QueryRowContext(ctx, `SELECT restored,feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&restored, &feed); err != nil {
+		return err
+	}
+	if restored != 0 {
+		return vault.ErrRestored
+	}
+	if feed != 0 {
+		return vault.ErrFeedRestored
+	}
+	return nil
+}
+
 // ReplayVault takes back the records a member's device held past a restored vault's head,
 // in batches. Batches are staged past the head, where nothing reads them: the head, and so
 // every member's access, stays the restored one until the staged log reaches the witness's
