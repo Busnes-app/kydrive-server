@@ -253,8 +253,9 @@ and member lists from the time of the backup.
    its end, KyIdentity doesn't know them at this connection, or couldn't deliver them. Look there for
    failed deliveries and run it again. The rest ends by itself 30 days after the restore: nothing waits
    for those accounts any more, their devices are signed out and keep their files, and the alert ends.
-   That holds also for an account that the backup has as disabled, because only the backup says so. If its
-   devices are to delete their copies, KyIdentity has to send it as disabled before that day.
+   That holds also for an account that the backup has as disabled, because only the backup says so. If
+   KyIdentity sends it as disabled later, its devices still delete their copies, if less than a year has passed
+   since their link ended.
    Accounts of people for whom KyDrive is turned off are not in the number, except those that the backup
    has as disabled: that KyDrive is off doesn't say whether they still are.
 
@@ -278,7 +279,7 @@ What else a device is told depends on what it was at the time of the backup:
 - **Its account was disabled, then or earlier.** It deletes its copies once step 6 has shown that the
   account is disabled now. Until then it gets "try again" and keeps its files. If the account is active,
   or if KyIdentity hasn't sent it 30 days after the restore, the device is only signed out and keeps
-  them.
+  them, unless KyIdentity still sends it as disabled within the year.
 - **"Sign out and delete" was asked for, but not confirmed.** It can still be confirmed, for as long as
   without a restore. Whoever did so after the backup has to confirm it again.
 - **It had been signed out without that.** It deletes its copies only if the account turns out to be
@@ -291,7 +292,9 @@ it.
 **A "sign out and delete" that was asked for after the backup is lost.** The backup has that device as
 linked, or not at all, so it is only signed out and keeps its files, and nobody can ask for it again, as
 it is not linked any more. Whoever removed a lost or stolen device since that time must treat its copies
-as still being there.
+as still being there. There is one way left for a phone that was linked at the time of the backup: revoking the
+person's access in KyIdentity, if its release sends that reason (`access_revoked`), still erases it, for a
+year after the restore, together with all their other phones.
 
 **Access that is as old as the backup.** KyIdentity doesn't hold what is decided in KyDrive itself, so
 step 6 corrects none of this, and from step 5 on it applies:

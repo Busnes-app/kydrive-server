@@ -563,7 +563,7 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 			return DevicePrincipal{}, ErrDenied
 		}
 		// Whether the access has ended cannot be told now, or a link that only the restore ended is paused.
-		if accountUnread && (atEnd || wipe == wipeNone) || bar == HeldByCell && atEnd || wipe == linkRestored && (accountUnread || bar != NotBarred) {
+		if accountUnread && (atEnd || wipe == wipeNone || wipe == linkExpired) || bar == HeldByCell && atEnd || wipe == linkRestored && (accountUnread || bar != NotBarred) {
 			return DevicePrincipal{}, ErrHeld
 		}
 		if wipe == linkRestored || wipe == linkExpired {
@@ -659,9 +659,9 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 //
 // linkRestored is a link that restoring a multi-tenant database ended (FenceDevices). It is as unknown as if
 // its row were gone, which stays for 30 days only so that an account that turns out to be disabled or
-// deleted still wipes it. Until KyIdentity has sent the account anew, or for unreadKept (forgetUnread), it, the two that
-// depend on the account and wipeNone, which an end of access since the backup makes one of them, answer
-// "try again"; what was asked for can be confirmed meanwhile. linkRestored answers so during a pause too, as the
+// deleted still wipes it, and then becomes linkExpired. Until KyIdentity has sent the account anew, or for
+// unreadKept (forgetUnread), it, linkExpired, wipeNone and the two that depend on the account, which an end of
+// access since the backup makes of the others, answer "try again"; what was asked for can be confirmed meanwhile. linkRestored answers so during a pause too, as the
 // link would have been paused.
 //
 // linkExpired is a link that ran out, or that a sign-out everywhere ended only to have the person sign in again
@@ -691,11 +691,11 @@ func revokedKeep(wipe int64) time.Duration {
 	return deviceEndedKeep
 }
 
-// revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
-const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2,6) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+// revokedOut matches the rows to delete, past revokedKeep; its arguments are the two starts of it.
+const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
-// stillTold matches the revoked rows within revokedKeep; its arguments are the two starts of it.
-const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2,6) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+// stillTold matches the revoked rows that are kept; its arguments are the two starts of revokedKeep.
+const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
@@ -798,7 +798,8 @@ func (s *Store) ranOut(at time.Time, browsers bool) (string, []any) {
 }
 
 // PruneDevices deletes devices past revocation retention, vault browsers past their idle or hard limit
-// and expired device codes. A computer or phone past its limit becomes linkExpired. Before it removes
+// and expired device codes. A computer or phone past its limit becomes linkExpired, as does
+// a linkRestored past its time. Before it removes
 // an expired logout fence it ends what the fence still covers, in bounded batches
 // (ReconcileLogoutFences), so an interrupted logout never revives a stranded device or code. What a device of a deleted org is told stays (recordGoneDevices).
 func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
@@ -815,6 +816,9 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		ranOut, args := s.ranOut(at, false)
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE `+ranOut, append([]any{at.Unix(), linkExpired}, args...)...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE wipe=? AND revoked_at<?`, linkExpired, linkRestored, at.Add(-deviceRevokedKeep).Unix()); err != nil {
 			return err
 		}
 		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
