@@ -229,6 +229,18 @@ func eraseFixture(t *testing.T) (o *orgs, shared drive.Folder, inside, private, 
 	return o, shared, inside, private, toGone
 }
 
+// An heir the app is turned off for keeps what was shared with them: their access did not end.
+func TestEraseHandsOnToAPausedHeir(t *testing.T) {
+	t.Parallel()
+	o, _, _, _, toGone := eraseFixture(t)
+	o.exec(t, `UPDATE users SET status=? WHERE id='a-gone'`, drive.UserPaused)
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM drive_files f JOIN drive_personal_workspaces p ON p.workspace=f.workspace WHERE f.id=? AND p.owner='a-gone'`, toGone.ID) != 1 {
+		t.Fatal("a file shared with a paused colleague went with its owner")
+	}
+}
+
 // Delete everything: a topmost shared item goes, with its subtree and shares, to its
 // strongest-role active member; the rest goes, and so does the account. Not while the org is
 // not active.

@@ -58,6 +58,36 @@ describe('resumable upload', () => {
     expect((err as UploadInterrupted).session).toEqual({ id: 's1', size: 10, received: 4 });
   });
 
+  it('waits out a stopped org at every step and goes on where it was', async () => {
+    const stopped = () => json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, 403);
+    const heard: boolean[] = [], waits: number[] = [];
+    const options = { chunk: 4, retries: 0, wait: async (ms: number) => { waits.push(ms); }, onPaused: (paused: boolean) => { heard.push(paused); } };
+    const f = new File(['0123456789'], 'a.bin');
+    // The start, the second chunk and the completion are refused; the second chunk twice.
+    const calls = server((c, n) => [1, 4, 5, 8].includes(n) ? stopped()
+      : c.url.endsWith('/upload-sessions') ? json({ id: 's1', size: 10, received: 0 }, 201)
+      : c.method === 'PUT' ? new Response(null, { status: 204 }) : json(done, 201));
+    const s = await startUpload('w1', '', f, undefined, options);
+    expect(await sendUpload(s, f, () => {}, options)).toEqual(done);
+    const start = 'POST /api/drive/workspaces/w1/upload-sessions', complete = 'POST /api/drive/upload-sessions/s1/complete';
+    expect(calls.map(c => c.range ?? `${c.method} ${c.url}`)).toEqual([start, start, 'bytes 0-3/10', 'bytes 4-7/10', 'bytes 4-7/10', 'bytes 4-7/10', 'bytes 8-9/10', complete, complete]);
+    expect(heard).toEqual([true, false, true, false, true, false]);
+    expect(waits).toEqual([30_000, 30_000, 30_000, 30_000]);
+  });
+
+  it('takes any other 403 as a refusal, and says it goes on when a pause ends without an answer', async () => {
+    const f = new File(['0123456789'], 'a.bin'), heard: boolean[] = [];
+    for (const refusal of [json({ error: 'Document access denied' }, 403), json({ error: 'x', code: 'e2e_only' }, 403), new Response('org_not_active', { status: 403 }), json({ error: 'x', code: 'org_not_active' }, 409)]) {
+      const calls = server(() => refusal);
+      await expect(sendUpload({ id: 's1', size: 10, received: 0 }, f, () => {}, { wait: now, onPaused: p => heard.push(p) })).rejects.toThrow();
+      expect(calls).toHaveLength(1);
+    }
+    expect(heard).toEqual([]);
+    server((_, n) => { if (n > 1) throw new TypeError('network down'); return json({ code: 'org_not_active' }, 403); });
+    await expect(sendUpload({ id: 's1', size: 10, received: 0 }, f, () => {}, { retries: 0, wait: now, onPaused: p => heard.push(p) })).rejects.toBeInstanceOf(UploadInterrupted);
+    expect(heard).toEqual([true, false]);
+  });
+
   // A link at 22 KB/s behind a proxy that cuts any request after 60 s (D7): every chunk must
   // finish inside the timeout, and a cut one (504) resumes smaller from the server's count.
   function slowLink(rate: (t: number) => number) {

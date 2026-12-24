@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -210,6 +211,58 @@ func TestSCIMPatchAcceptsSchemaURNPaths(t *testing.T) {
 		var patched struct{ Active bool }
 		if json.Unmarshal(w.Body.Bytes(), &patched) != nil || w.Code != http.StatusOK || patched.Active {
 			t.Errorf("%s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+}
+
+// A PATCH or PUT that says nothing of active leaves an account KyIdentity turned the app off for
+// as it is, with what it holds, and one that was disabled disabled; an explicit active decides.
+func TestSCIMEditKeepsAPausedAccountPaused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.Config(t), testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv := scim.NewServer(st, config.SCIMConfig{Enabled: true, BearerToken: "tok"}, "http://localhost")
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux)
+	user, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "scim", Subject: "ann", Username: "ann", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: user.ID, Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(more map[string]any) map[string]any {
+		body := map[string]any{"schemas": []string{scim.SchemaUser}, "userName": "ann", "externalId": "ann", "displayName": "Ann Two"}
+		maps.Copy(body, more)
+		return body
+	}
+	for _, c := range []struct {
+		method string
+		value  map[string]any
+		want   string
+	}{
+		{"PATCH", map[string]any{"displayName": "Ann"}, "paused"}, {"PUT", put(nil), "paused"},
+		{"PATCH", map[string]any{"active": false}, "inactive"},
+		{"PATCH", map[string]any{"displayName": "Ann"}, "inactive"}, {"PUT", put(nil), "inactive"},
+		{"PATCH", map[string]any{"active": true}, "active"}, {"PUT", put(nil), "active"},
+		{"PUT", put(map[string]any{"active": false}), "inactive"}, {"PUT", put(map[string]any{"active": true}), "active"},
+	} {
+		value := c.value
+		if c.method == "PATCH" {
+			value = map[string]any{"schemas": []string{scim.SchemaPatchOp}, "Operations": []any{map[string]any{"op": "replace", "value": c.value}}}
+		}
+		body, _ := json.Marshal(value)
+		req := httptest.NewRequest(c.method, "/scim/v2/Users/"+user.ID, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.AuthMiddleware(mux).ServeHTTP(w, req)
+		if got, err := st.Users().GetUserByID(ctx, user.ID); w.Code != http.StatusOK || err != nil || got.Status != c.want {
+			t.Fatalf("after %s %v: %d %s, status %q (%v), want %q", c.method, c.value, w.Code, w.Body, got.Status, err, c.want)
 		}
 	}
 }

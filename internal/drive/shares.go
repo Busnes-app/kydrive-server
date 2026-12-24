@@ -233,7 +233,7 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
  LEFT JOIN drive_folders d ON g.kind='folder' AND d.id=g.rid AND d.trashed=false
  WHERE (f.id IS NOT NULL OR d.id IS NOT NULL)
  AND `+activePrincipal("q.u")+` AND `+sameOrg("q.u", "g.workspace")+`
- AND (p.workspace IS NULL OR `+activePrincipal("p.owner")+`)
+ AND (p.workspace IS NULL OR `+presentPrincipal("p.owner")+`)
  AND `+rankSQL("q.u", "g.workspace")+`<CASE g.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END`, user)
 		if err != nil {
 			return err
@@ -256,7 +256,7 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
 		rows.Close()
 		if len(best) == 0 {
 			s.pauseAt("shared")
-			return heldOr(ctx, tx, user, nil)
+			return barredOr(ctx, tx, user, nil)
 		}
 		return nil
 	})
@@ -290,7 +290,7 @@ func (s *Store) People(ctx context.Context, user, q string) ([]Person, error) {
 	}
 	like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
 	var out []Person
-	// The matches and the hold from one snapshot: a held caller's empty answer is ErrHeld.
+	// The matches and the bar from one snapshot: a barred caller's empty answer is its error.
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out = []Person{}
 		rows, err := tx.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username FROM (SELECT CAST(? AS TEXT) AS u) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\') AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, like, like)
@@ -310,7 +310,7 @@ func (s *Store) People(ctx context.Context, user, q string) ([]Person, error) {
 		}
 		if len(out) == 0 {
 			s.pauseAt("people")
-			return heldOr(ctx, tx, user, nil)
+			return barredOr(ctx, tx, user, nil)
 		}
 		return nil
 	})

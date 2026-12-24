@@ -52,6 +52,8 @@ type Tree struct {
 	records     map[string]bool            // the record digest of every verified feed entry
 	restartList []vault.FeedRestart        // the verified restarts, oldest first
 	confirmed   bool                       // CheckFeed accepted the feed as it stands
+	last        string                     // the record digest of the entry at cursor
+	members     vault.Head                 // the membership head the first entry was verified at
 }
 
 type feedPos struct {
@@ -286,6 +288,9 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		return err
 	}
 	membership := b.active.head.Log
+	if t.cursor == 0 {
+		t.members = b.active.head
+	}
 	for _, e := range entries {
 		if e.Seq <= t.cursor || !e.Valid() {
 			return errors.New("The vault feed is out of order")
@@ -307,9 +312,51 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		t.feed.Sequence, t.feed.Hash = link.Sequence, link.Hash()
 		t.links[feedPos{t.feed.Log, t.feed.Sequence}] = t.feed.Hash
 		t.records[link.Record] = true
-		t.cursor, t.confirmed = e.Seq, false
+		t.last, t.cursor, t.confirmed = link.Record, e.Seq, false
 	}
 	return nil
+}
+
+// Continues reports whether t can be brought up to date (ContinueFeed) instead of read again: it
+// holds entries of the open vault, all verified with exactly the members the vault has now.
+func (b *Session) Continues(t *Tree) bool {
+	return b.active != nil && t != nil && t.cursor > 0 && t.members == b.active.head
+}
+
+// Resume is the feed position to ask after for ContinueFeed: the one before the last entry t
+// holds, so the answer starts with that entry.
+func (t *Tree) Resume() int64 { return t.cursor - 1 }
+
+// Lengths are the lengths of every epoch's feed log, in FeedLogs' order: its anchor and entries.
+func (t *Tree) Lengths() []int64 {
+	out := make([]int64, 0, t.epoch+1)
+	for e := range t.epoch {
+		n := int64(1) // a skipped epoch holds its anchor alone
+		if c, ok := t.closed[vault.FeedLog(t.members.Log, e)]; ok {
+			n = c[0].Sequence
+		}
+		out = append(out, n)
+	}
+	return append(out, t.feed.Sequence)
+}
+
+// ErrFeedNotContinued: the answer does not start with the last entry the tree holds. Read the
+// whole feed into a new tree.
+var ErrFeedNotContinued = errors.New("The vault feed does not continue the verified one")
+
+// ContinueFeed adds what came after a tree an earlier check verified. entries are the feed after
+// Resume: the first must be the last entry t holds; the rest are verified as VerifyFeed does. So
+// the tree holds only what this session verified, and is the one a read of the whole feed gives
+// if the server still has the entries before that one. It does not show whether the server has:
+// only a read of the whole feed notices that one of them changed. CheckFeed has to accept the
+// tree like a whole one, but its refusal is of this tree: read the whole feed before it counts.
+// After an error t may hold part of the answer: drop it.
+func (b *Session) ContinueFeed(t *Tree, entries []vault.FeedEntry) error {
+	t.confirmed = false
+	if !b.Continues(t) || len(entries) == 0 || entries[0].Seq != t.cursor || entries[0].Record() != t.last {
+		return ErrFeedNotContinued
+	}
+	return b.VerifyFeed(t, entries[1:])
 }
 
 // initFeed starts the feed log at epoch 0's anchor, fixed by the open vault's membership log.

@@ -45,10 +45,26 @@ row. A future multi-mode startup records its effective configuration afresh.
 The restore reset also marks every vault restored. Members can still read a restored vault,
 but it takes no new version, upload, deletion, membership change or editing session until a
 member's device replays the vault records written after the snapshot
-(`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). Devices that hold those records do
-this when they next open the vault. A removal made after the snapshot is restored this way,
-so a removed member stays removed. If no device holds the later records, the vault stays
-read-only and its members are told which head is missing.
+(`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A removal made after the snapshot is
+restored this way, so a removed member stays removed.
+
+Tell the people who use the drive:
+
+- Every browser must be linked to its account again. The web app asks for the browser's
+  encryption passphrase and does it (KyIdentity accounts with a keyring: by itself). The browser
+  keeps its key. If the key was made after the snapshot, the server gets the same one back, and
+  the person saves a new recovery key.
+- If a workspace's members changed after the snapshot, someone who opened the workspace after the
+  last of those changes must open it once more, in the same browser. The web app keeps the list of
+  members it saw (since the release that added this) and gives it back. Until then the workspace
+  does not open in browsers that hold less.
+- Then a manager must open the workspace once, so that files can be saved again.
+
+If no device holds the later records, a workspace whose members changed stays closed in the web
+app. If files changed after the snapshot, a manager accepts the restored copy
+(`docs/VAULT-INTEGRATION.md`). A workspace with no manager left can still be read
+after a restore, but nothing can be saved in it: there is no way yet to finish the restore without
+a manager. Copy its files to another workspace.
 
 Only exported revisions are backed up (decision 7B). A restore returns each document to its
 last export. **Edits made after a document's last export are lost**, and so are files

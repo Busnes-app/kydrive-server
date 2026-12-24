@@ -22,11 +22,17 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   base64. Handles are small integers, at most `maxStreams`; an error, `End`, `closeVault` or
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
 - `xwingGenerate` and `xwingOpen` are the keyring handoff's X-Wing adapter (`ky-ui` `keyring`): a fresh pair, and a packet opened with a seed, info and AAD. The seed stays in the page for one sign-in. `TestXWingForKeyringHandoff`.
+- `keepKey` seals the account's key from an earlier link's sealed key under the browser's new link,
+  for a server that no longer knows the old one, only for the same account (`TestKeepKey`).
+  `replay` returns `Session.Replay`'s batches for the server's head, once `openVault` opened the
+  records this browser kept.
 - `recoveryRestore` restores only the linked account's copy and seals it like `createKey`.
 - The feed log: `treeFeed` returns the current epoch's head, the epochs the feed holds and their
   logs plus the next one's, `treeFeedLog` names one epoch's log, `treeCheckFeed` takes a
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
-  restart into the given epoch. `treeList`, `treeChange` and `openBegin` refuse a
+  restart into the given epoch. `treeHolds` takes a manifest and tells
+  whether the tree has exactly that version, placed or not. `treeList`, `treeHolds`,
+  `treeChange` and `openBegin` refuse a
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
@@ -38,7 +44,11 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   promise-returning methods, awaited from a goroutine). The account, org and keys come from the
   linked account and unlocked identity, never from the page. An open that shows a head (`ok`, or a
   held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
-  confirmed tree as the open vault; anything else leaves an unconfirmed tree. `jsTransport.PutSeen`
+  confirmed tree as the open vault; anything else leaves an unconfirmed tree. The feed it verified
+  stays (`browser.kept`) for the next `rollbackOpen` to continue (`feedFrom`; `Whole` reads all of
+  it): `treeKept` says from where, or null, before that run. `closeVault`, `lock`, `unlock`,
+  `rollbackRestore` and every refusal but `behind` drop it. A feed read whole comes in parts: `feed`
+  gives the first and `moreFeed` the others, an empty one the end (`vaulttest.FeedParts`). `jsTransport.PutSeen`
   passes `full` (KyIdentity's `409 seen_heads_full`) and `refused` (`403 record_key_refused`)
   through, with the generation the open signs with, and sends the cancellation reserve tier an
   append claims as `reserve` (`seen.ts` sends it, and `seenOp` signs it as an append's fifth

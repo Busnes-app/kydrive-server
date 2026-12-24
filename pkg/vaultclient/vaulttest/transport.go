@@ -105,6 +105,21 @@ type Transport interface {
 	Notice() (*vault.RestoreNotice, error)
 }
 
+// FeedContinuer is a Transport that can also read the part of the feed after a position
+// (Reference.Kept). lengths are the feed logs' lengths so far (Tree.Lengths), so it can tell
+// which receipts a witness may lack. whole says it read the feed from its start instead, as it
+// must after a restore.
+type FeedContinuer interface {
+	FeedAfter(after int64, lengths []int64) (entries []vault.FeedEntry, whole bool, err error)
+}
+
+// FeedParts is a Transport that gives a feed read from its start in parts, so the device verifies
+// one while the next is on its way. Feed, or a FeedAfter that answers whole, gives the first part
+// and MoreFeed each part after it; an empty one is the end.
+type FeedParts interface {
+	MoreFeed() ([]vault.FeedEntry, error)
+}
+
 // ServedTransport plays the servers of one step: KyDrive and the feed witness answer from the
 // fixture; KyIdentity and the seen-heads witness start from it and take the device's appends.
 type ServedTransport struct {
@@ -117,6 +132,8 @@ type ServedTransport struct {
 	Reserved []string
 	// Floors are the generation floors the device's reads sent, in order.
 	Floors []int64
+	// WholeFeeds counts the device's reads of the whole feed, FeedsAfter those that continue one.
+	WholeFeeds, FeedsAfter int
 
 	logs       []vaultclient.SeenLogLinks
 	compacted  []vaultclient.SeenPin
@@ -175,7 +192,21 @@ func (s *ServedTransport) Membership() ([]vault.Record, vault.Checkpoint, error)
 	return s.Served.Membership, s.Served.MembershipCheckpoint, nil
 }
 
-func (s *ServedTransport) Feed() ([]vault.FeedEntry, error) { return s.Served.Feed, nil }
+func (s *ServedTransport) Feed() ([]vault.FeedEntry, error) {
+	s.WholeFeeds++
+	return s.Served.Feed, nil
+}
+
+// FeedAfter serves the entries after a position, as KyDrive does whether or not it still holds
+// the ones before.
+func (s *ServedTransport) FeedAfter(after int64, _ []int64) ([]vault.FeedEntry, bool, error) {
+	s.FeedsAfter++
+	i := slices.IndexFunc(s.Served.Feed, func(e vault.FeedEntry) bool { return e.Seq > after })
+	if i < 0 {
+		return nil, false, nil
+	}
+	return s.Served.Feed[i:], false, nil
+}
 
 func (s *ServedTransport) Checkpoint(log string) (vault.Checkpoint, bool, error) {
 	cp, ok := s.Served.Checkpoints[log]

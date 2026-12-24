@@ -279,8 +279,8 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		}
 		var log drive.VaultHistory
 		json.Unmarshal(request(manager, "GET", path+"/records?after=0", nil, 200).Body.Bytes(), &log)
-		if len(log.Records) != 2 {
-			t.Fatalf("staged records were listed: %d", len(log.Records))
+		if len(log.Records) != 2 || !log.Restored {
+			t.Fatalf("staged records were listed: %d, restored=%v", len(log.Records), log.Restored)
 		}
 	}
 	staged(fork)
@@ -300,6 +300,11 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	check(manager, latest, true, 204)
 	check(member, latest, false, 404) // the removal stays applied
 	replay(manager, nil, latest, 409) // and the mark is gone
+	var log drive.VaultHistory
+	json.Unmarshal(request(manager, "GET", path+"/records", nil, 200).Body.Bytes(), &log)
+	if len(log.Records) != 5 || log.Restored {
+		t.Fatalf("after the replay: %d records, restored=%v", len(log.Records), log.Restored)
+	}
 }
 
 // The restore reset marks every vault restored.

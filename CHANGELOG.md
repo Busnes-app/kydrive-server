@@ -4,6 +4,74 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
+  files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
+  they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
+  of an encrypted workspace is compressed as well, and checked while the rest of it is still
+  arriving. Nothing is shown before the whole check has passed. On a 50 Mbit/s line a workspace of 200
+  files opens in 2.3 s instead of 3.5 s, one of 2,000 files in 4.7 s instead of 8.8 s. A page that was
+  open during an update says "Reload the page" when it needs a file the new release no longer has.
+- **Retry no longer saves a file twice in an encrypted workspace.** When the connection was lost
+  just as a file was saved, the upload showed an error, and Retry saved the file a second time.
+  The page now says that the file may already be saved and checks that by itself. If it can't,
+  Retry looks for the file first and only does what is missing. This also holds when a proxy
+  answers in place of the server, with an error or with a success.
+- **Encrypted workspaces with many files stay fast.** Every check downloaded and verified the
+  whole history of the workspace, three times for each uploaded file. While the page is open it
+  now asks only for what is new since its last check, starting with the last entry it verified.
+  If the answer does not start with that entry, it reads the whole history once more, and only
+  that counts. The page shows only what it verified itself; if the server changed something older,
+  the next opening, or another device, notices it. With 2,000 files on a 50 Mbit/s line a refresh
+  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s. Opening a workspace after
+  loading the page still reads all of it.
+- **Saving to an encrypted workspace takes about half as long.** The page asked for the same
+  things several times in each check, one after another. It now asks once and asks for things
+  that don't depend on each other together. A small file needs 28 rounds of requests instead of
+  56. Every check stays, and each now ends by asking once more whether anything moved meanwhile.
+  In a batch, each file is listed as soon as it is saved.
+- **An encrypted workspace that is refused leaves the screen at once.** When a refresh or a save
+  finds that a workspace has to stay closed, the page now takes its files off the screen and says
+  why, as when it is opened. If the check only got no answer, the list from the last complete
+  check stays with a message, and folders open again after a refresh that works.
+- **After a restore, a shared folder takes back its membership changes from its members'
+  devices.** The web app now keeps the list of members it last saw for each workspace. When the
+  server is restored from an older backup, the first browser that saw the latest changes gives
+  them back as it opens the workspace; then it opens for everyone, and a manager can finish the
+  restore, also when the workspace's people changed since the backup. A self-hosted account links
+  its browser again with its passphrase and keeps its encryption key, also when the server lost
+  it; the person then saves a new recovery key. Before, both stopped at "tell your administrator".
+  Only changes seen by a browser with this version can be given back (`docs/RESTORE.md`).
+- **The page shows a new recovery key again until you confirm that you saved it.** A reload or a
+  closed tab before "I saved my recovery key" no longer loses it: the next unlock shows the same
+  key. Until then this browser keeps it, sealed to your encryption key.
+- **A suspended organization pauses its people instead of signing them out.** While an
+  organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
+  request of its people is refused with `403` and the code `org_not_active` (it was `401`, and
+  the session was deleted). Browser sessions, linked computers and phones, and service tokens
+  are kept and work again when the organization does; the web page says so and offers Try again
+  and Sign out. An upload under way in the browser waits, without holding up anything
+  else on the page, and goes on from where it was; an unfinished one still expires 24 hours after its start. KyDrive reads KyIdentity's `ky_reason`
+  for this, on logout notices and on account updates: `org_not_active` ends nothing. If
+  KyIdentity's list of organizations can't be read when such a logout arrives, KyDrive stops
+  trusting what it knew about that organization: every request of its people is answered `503`,
+  on every replica and also from linked devices and service tokens, until the list is read again.
+  If the list says that the organization is active, KyDrive asks KyIdentity whether the person may
+  open it. If so, the notice is out of date and nothing changes; if not, the account is paused at
+  once, without waiting for its own update. Where KyIdentity gives no answer, or never sends
+  updates for the account, the sign-in, the linked devices and the service tokens end as expired;
+  nothing is erased. For a minute after such a pause, an update that says "active" is answered
+  `503` and has to come again, since it may have been sent before the stop. A notice that
+  KyIdentity repeats within 20 minutes ends nothing if KyIdentity can't be asked then. The reason
+  counts only when the notice names the account's own organization. `access_ended`, no reason
+  or an unknown one signs the person out of everything as before, also during a pause.
+  `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
+  expired, so no phone erases its copy. A signed KyPost request for a paused person gets
+  `403 org_not_active`, not `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
+  access; a `PUT` without it used to enable the account. A paused person's vaults stay charged
+  to their storage. A poll of KyIdentity's organizations reads the list to its end before it
+  counts as current. Accounts have a new status, `paused`;
+  no schema change. **Update every KyDrive replica first and KyIdentity last. Before going back
+  to an older KyDrive nobody may be paused** (`docs/PERMISSIONS.md`).
 - **An upload that is saved while the database connection drops keeps its content.** On
   PostgreSQL the connection can end just as an upload is saved, as in a restart or a switch to
   another server. KyDrive now asks the database what became of it and answers with that. If it
@@ -19,8 +87,10 @@ Interface and behaviour changes, newest first.
 - **A shared folder stays open for its other members after one account is erased.** The others
   check the folder's signed member history, so KyDrive keeps the erased account's ID and public
   key while a folder names it, and deletes the key with the last such folder. The encrypted
-  recovery copy still goes at once. The audit entry says `vault_key=kept`
-  (`docs/DEPLOYMENT.md`). Hosted only; no schema change.
+  recovery copy still goes at once. The audit entry says `vault_key=kept`. The next manager who
+  opens the folder takes the erased account out before anything else gets a new key. Hosted only; no
+  schema change. Stop every older replica before the first new one starts
+  (`docs/DEPLOYMENT.md`).
 - **`kydrive-server missing-files` finds files whose content is not in storage.** It only reads
   and can run beside the server. [Restore KyDrive](docs/RESTORE.md) says how to bring one back.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.
@@ -33,14 +103,19 @@ Interface and behaviour changes, newest first.
 - **Signing out everywhere ends service tokens.** When an account signs out its other sessions
   in KyIdentity, changes or resets its password there, or an administrator revokes its
   sessions, KyDrive now also revokes the service tokens the account made or renewed up to that
-  second. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
+  second. A token counts from the moment its maker last signed in or confirmed it was them, at
+  most five minutes before it was made, and its 90 days run from there. KyIdentity dates both
+  that moment and the sign-out, so a wrong clock on KyDrive's server doesn't change which came
+  first. A token from before this release was dated by KyDrive's own clock, so it ends with the
+  next such sign-out, whenever it was made. Scripts that use them stop, and each needs a new token. An ordinary sign-out and other
   people's tokens are not affected. A service token or link approval that is under way at that
   moment is covered too: it is refused or ended. Workspace settings and the docs now list what
   ends a token. No schema or configuration change.
 - **Signing out everywhere disconnects linked computers and phones.** When an account signs
   out its other sessions in KyIdentity, changes or resets its password there, or an
   administrator revokes its sessions, KyDrive now disconnects every computer and phone the
-  account linked up to that second. A link counts from its approval. Nothing is wiped: files
+  account linked up to that second. A link counts from its approval, or from the sign-in or
+  confirmation that the approval rested on. Nothing is wiped: files
   on a computer stay, and each device must be linked again. An ordinary sign-out still leaves devices connected. It takes
   effect with a KyIdentity release that sends the notice. No schema or configuration change.
 - **The Settings menu opens on the first click.** The gear was visible for a moment before it

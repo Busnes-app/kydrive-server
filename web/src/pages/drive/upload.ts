@@ -1,5 +1,5 @@
 import { secureFetch } from '../../api';
-import { change, file, folder, record, response } from './client';
+import { ORG_PAUSE, change, file, folder, orgStopped, record, response } from './client';
 import type { DriveFile, Folder } from './client';
 
 // Resumable uploads: the server counts what it has stored, so every resume starts from its count.
@@ -17,21 +17,34 @@ export function session(v: unknown): v is Session { return record(v) && typeof v
 // UploadInterrupted keeps the session so Retry resumes instead of starting over.
 export class UploadInterrupted extends Error { constructor(readonly session: Session) { super('Upload interrupted; retry to resume'); } }
 
-type Options = { chunk?: number; retries?: number; wait?: (ms: number) => Promise<void>; clock?: () => number };
+type Options = { chunk?: number; retries?: number; wait?: (ms: number) => Promise<void>; clock?: () => number; onPaused?: (paused: boolean) => void };
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+// whenActive sends a request again until the org is active. The refusal changed nothing.
+async function whenActive(send: () => Promise<Response>, { wait = pause, onPaused }: Options): Promise<Response> {
+  let paused = false;
+  try {
+    for (;;) {
+      const r = await send();
+      if (!await orgStopped(r)) return r;
+      if (!paused) onPaused?.(paused = true);
+      await wait(ORG_PAUSE);
+    }
+  } finally { if (paused) onPaused?.(false); }
+}
 
 // Target is where an upload lands: a new file called name, or a new version of an existing file.
 export type Target = { name: string; replace?: { id: string; revision: number } };
 
-export async function startUpload(workspace: string, parent: string, f: File, target: Target = { name: f.name }): Promise<Session> {
+export async function startUpload(workspace: string, parent: string, f: File, target: Target = { name: f.name }, options: Options = {}): Promise<Session> {
   const body = target.replace ? { file: target.replace.id, revision: target.replace.revision, size: f.size } : { parent, name: target.name, size: f.size };
-  const v = await change(`/api/drive/workspaces/${workspace}/upload-sessions`, 'POST', body);
+  const v = await response(await whenActive(() => secureFetch(`/api/drive/workspaces/${workspace}/upload-sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), options));
   if (!session(v)) throw new Error('Invalid upload response');
   return v;
 }
 
 // chunk is the largest chunk sent (CHUNK by default); clock is for tests.
-export async function sendUpload(s: Session, f: File, onProgress: (done: number) => void, { chunk = CHUNK, retries = 3, wait = pause, clock = Date.now }: Options = {}): Promise<DriveFile> {
+export async function sendUpload(s: Session, f: File, onProgress: (done: number) => void, { chunk = CHUNK, retries = 3, wait = pause, clock = Date.now, onPaused }: Options = {}): Promise<DriveFile> {
   const url = `/api/drive/upload-sessions/${s.id}`;
   const least = Math.min(MIN_CHUNK, chunk);
   let offset = s.received, failures = 0, size = least;
@@ -41,7 +54,8 @@ export async function sendUpload(s: Session, f: File, onProgress: (done: number)
     const began = clock();
     let r: Response | undefined;
     try {
-      r = await secureFetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${s.size}`, 'Content-Type': 'application/octet-stream' }, body: f.slice(offset, end) });
+      const from = offset;
+      r = await whenActive(() => secureFetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${from}-${end - 1}/${s.size}`, 'Content-Type': 'application/octet-stream' }, body: f.slice(from, end) }), { wait, onPaused });
     } catch { /* no answer: retried below */ }
     if (!r || transient(r.status)) {
       // Too slow or cut off: start small again, from wherever the server got to.
@@ -58,7 +72,7 @@ export async function sendUpload(s: Session, f: File, onProgress: (done: number)
     offset = end; failures = 0;
     onProgress(offset);
   }
-  const done = await response(await secureFetch(`${url}/complete`, { method: 'POST' }));
+  const done = await response(await whenActive(() => secureFetch(`${url}/complete`, { method: 'POST' }), { wait, onPaused }));
   if (!file(done)) throw new Error('Invalid upload response');
   return done;
 }

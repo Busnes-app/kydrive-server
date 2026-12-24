@@ -53,7 +53,7 @@ func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving string) (stri
 			continue
 		}
 		ws, err := ensurePersonal(ctx, tx, m.User)
-		if errors.Is(err, ErrDenied) {
+		if errors.Is(err, ErrDenied) || errors.Is(err, ErrOrgNotActive) {
 			continue // no active account in this org
 		}
 		if err != nil {
@@ -115,22 +115,82 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, i
 	if _, err := tx.ExecContext(ctx, retireRooms+` WHERE b.org_id=? AND b.vault_id=? ON CONFLICT DO NOTHING`, org, id); err != nil {
 		return nil, err
 	}
+	named, err := column(ctx, tx, goneKeys+` AND EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=k.org_id AND r.vault_id=? AND `+namesKey+`)`, org, id)
+	if err != nil {
+		return nil, err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id); err != nil {
 		return nil, err
 	}
-	return b, dropUnnamedKeys(ctx, tx, org)
+	return b, dropUnnamedKeys(ctx, tx, org, named)
 }
 
-// dropUnnamedKeys deletes the public keys (and their replacement chains, which cascade) of
-// accounts that are gone and that no record of a vault in org names. Every member checks a
-// vault's whole history, so a key it names stays readable until the last such vault is dropped.
-func dropUnnamedKeys(ctx context.Context, tx *sql.Tx, org string) error {
-	// An ID is letters, digits, "_" and "-" (vault.ValidUserID); LIKE takes "_" for any character.
-	_, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_user_keys WHERE org_id=?1
-AND NOT EXISTS(SELECT 1 FROM users u WHERE u.id=drive_vault_user_keys.user_id)
-AND NOT EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=?1
- AND r.body LIKE '%"user":"'||replace(drive_vault_user_keys.user_id,'_','\_')||'"%' ESCAPE '\')`, org)
-	return err
+// goneKeys selects the accounts of an org that are gone and whose public vault key is still here;
+// namesKey is true for a record r that names the account of k. An ID is letters, digits, "_" and
+// "-" (vault.ValidUserID); LIKE takes "_" for any character.
+const (
+	goneKeys = `SELECT k.user_id FROM drive_vault_user_keys k WHERE k.org_id=? AND NOT EXISTS(SELECT 1 FROM users u WHERE u.id=k.user_id)`
+	namesKey = `r.body LIKE '%"user":"'||replace(k.user_id,'_','\_')||'"%' ESCAPE '\'`
+)
+
+// dropUnnamedKeys deletes the public keys (and their replacement chains, which cascade) of those
+// of users, all gone, that no record of a vault in org names. Every member checks a vault's whole
+// history, so a key it names stays readable until the last such vault is dropped. A vault still
+// waiting for its history after a restore may name anybody: until none does, every key stays, and
+// ReplayVault calls this again.
+func dropUnnamedKeys(ctx context.Context, tx *sql.Tx, org string, users []string) error {
+	if len(users) == 0 {
+		return nil
+	}
+	var waiting bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_vaults WHERE org_id=? AND restored<>0)`, org).Scan(&waiting); err != nil || waiting {
+		return err
+	}
+	for _, user := range users {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_user_keys AS k WHERE k.org_id=?1 AND k.user_id=?2
+AND NOT EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=?1 AND `+namesKey+`)`, org, user); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// goneMembers are the members in record whose account was erased. A disabled or paused one has an
+// account.
+func goneMembers(ctx context.Context, tx *sql.Tx, record vault.Record) ([]string, error) {
+	gone := []string{}
+	for _, m := range record.State.Members {
+		if here, err := hasAccount(ctx, tx, record.Org, m.User); err != nil {
+			return nil, err
+		} else if !here {
+			gone = append(gone, m.User)
+		}
+	}
+	return gone, nil
+}
+
+func hasAccount(ctx context.Context, tx *sql.Tx, org, user string) (here bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND org_id=?)`, user, org).Scan(&here)
+	return here, err
+}
+
+// noKeyForTheGone refuses a record whose new vault key is wrapped for a member who is gone. Only a
+// record that takes one of them out may do it, since each takes out one member and several can be
+// gone at once.
+func noKeyForTheGone(ctx context.Context, tx *sql.Tx, before, record vault.Record) error {
+	if record.State.Generation == before.State.Generation {
+		return nil
+	}
+	gone, err := goneMembers(ctx, tx, record)
+	if err != nil || len(gone) == 0 {
+		return err
+	}
+	if record.Change == "remove" {
+		if here, err := hasAccount(ctx, tx, record.Org, record.Target); err != nil || !here {
+			return err
+		}
+	}
+	return vault.ErrConflict
 }
 
 // lastMember is true when user is in members and no other member has an account in org.
@@ -142,8 +202,7 @@ func lastMember(ctx context.Context, tx *sql.Tx, org, user string, members []vau
 		if m.User == user {
 			continue
 		}
-		var n int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=? AND org_id=?`, m.User, org).Scan(&n); err != nil || n > 0 {
+		if here, err := hasAccount(ctx, tx, org, m.User); err != nil || here {
 			return false, err
 		}
 	}

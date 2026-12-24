@@ -107,6 +107,15 @@ func (m *MemoryStorage) Update(set map[string][]byte, remove []string) error {
 type Reference struct {
 	cfg     Config
 	storage Storage
+	// Kept is the feed the last open verified, nil in a new Reference. A caller that holds it for
+	// the next open of the same account, in memory only, saves reading it again: over a
+	// FeedContinuer that open reads only what came after it, and a refusal counts only from the whole
+	// feed. It is nil after a refusal, so the next open reads the whole feed, except Behind (another
+	// device just wrote): a caller asks again, and believes that only without Kept.
+	// What a continued open shows is what this device verified. A server that changed an entry
+	// before the last one kept is refused by the next open that reads the whole feed.
+	Kept      *vaultclient.Tree
+	continued bool // the last open continued Kept
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
@@ -399,15 +408,51 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if _, err := o.session.OpenHistory(in); err != nil {
 		return nil, err, nil
 	}
-	entries, err := t.Feed()
-	if err != nil {
-		return nil, nil, err
+	tree, refusal, err := r.readFeed(o.session, t)
+	if refusal != nil || err != nil {
+		return nil, refusal, err
 	}
-	o.tree = vaultclient.NewTree(r.vault())
-	if err := o.session.VerifyFeed(o.tree, entries); err != nil {
-		return nil, err, nil
-	}
+	o.tree = tree
 	return o, nil, nil
+}
+
+// readFeed verifies the feed: after Kept when that is possible, else, and once when the answer
+// does not continue Kept, from the first entry.
+func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultclient.Tree, refusal, err error) {
+	var entries []vault.FeedEntry
+	whole := false
+	if c, ok := t.(FeedContinuer); ok && s.Continues(r.Kept) {
+		if entries, whole, err = c.FeedAfter(r.Kept.Resume(), r.Kept.Lengths()); err != nil {
+			return nil, nil, err
+		}
+		// A whole answer is only the first part: that it also continues Kept says nothing of the rest.
+		if !whole && s.ContinueFeed(r.Kept, entries) == nil {
+			r.continued = true
+			return r.Kept, nil, nil
+		}
+	}
+	r.Kept = nil
+	if !whole {
+		if entries, err = t.Feed(); err != nil {
+			return nil, nil, err
+		}
+	}
+	tree = vaultclient.NewTree(r.vault())
+	parts, more := t.(FeedParts)
+	for {
+		// A part that fails takes the ones before it along: nothing of this tree is kept or shown.
+		if err := s.VerifyFeed(tree, entries); err != nil {
+			return nil, err, nil
+		}
+		if !more || len(entries) == 0 {
+			break
+		}
+		if entries, err = parts.MoreFeed(); err != nil {
+			return nil, nil, err
+		}
+	}
+	r.Kept = tree
+	return tree, nil, nil
 }
 
 // seenRead is one verified read of the record.
@@ -685,6 +730,22 @@ func (r *Reference) OpenAcknowledging(t Transport, acks []string) (Result, error
 }
 
 func (r *Reference) openWith(t Transport, acknowledge func(hash string) bool) (Result, error) {
+	r.continued = false // also when a refusal comes before the feed is read
+	res, err := r.openOnce(t, acknowledge)
+	if err != nil || res.Shown != nil || res.Code == Behind {
+		return res, err
+	}
+	// What this answer says of a feed it continued may not be what the whole feed says: after a
+	// restore the last entry kept can stand at its place again, past a restart the kept feed lacks.
+	// Unrecorded says nothing of the feed.
+	again := r.continued && res.Code != Unrecorded
+	if r.Kept = nil; again {
+		return r.openWith(t, acknowledge) // reads the whole feed, so not again
+	}
+	return res, err
+}
+
+func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (Result, error) {
 	o, refusal, err := r.open(t)
 	if err != nil {
 		return Result{}, err

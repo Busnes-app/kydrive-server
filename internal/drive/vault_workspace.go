@@ -128,12 +128,13 @@ type WorkspaceMember struct {
 }
 
 // VaultWorkspaceMembers lists, for a member of a bound vault, the active accounts entitled to
-// its workspace, groups expanded, with their workspace roles (rankSQL).
-func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (string, []WorkspaceMember, error) {
-	var workspace string
-	var members []WorkspaceMember
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		workspace, members = "", []WorkspaceMember{}
+// its workspace, groups expanded, with their workspace roles (rankSQL). An entitled account the
+// app is turned off for (UserPaused) is listed while it is in the vault, with its role there: a
+// manager's browser removes whoever this leaves out and rotates the key, and a pause must not.
+// gone are the vault's members whose account was erased: they come out first (noKeyForTheGone).
+func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (workspace string, members []WorkspaceMember, gone []string, err error) {
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		workspace, members, gone = "", []WorkspaceMember{}, nil
 		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		if err != nil {
 			return err
@@ -145,10 +146,13 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (str
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id,name,r FROM (SELECT u.id AS id,COALESCE(NULLIF(u.display_name,''),u.username) AS name,`+rankSQL("u.id", "q.w")+` AS r
+		if gone, err = goneMembers(ctx, tx, record); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id,name,r,status FROM (SELECT u.id AS id,COALESCE(NULLIF(u.display_name,''),u.username) AS name,`+rankSQL("u.id", "q.w")+` AS r,u.status AS status
  FROM users u,(SELECT CAST(? AS TEXT) AS w) q WHERE u.org_id=? AND u.id IN (
   SELECT gm.user_id FROM drive_grants g JOIN group_members gm ON gm.group_id=g.group_id WHERE g.workspace=q.w
-  UNION SELECT p.owner FROM drive_personal_workspaces p WHERE p.workspace=q.w)) m WHERE r>0 ORDER BY id`, workspace, record.Org)
+  UNION SELECT p.owner FROM drive_personal_workspaces p WHERE p.workspace=q.w)) m WHERE r>0 OR status='`+UserPaused+`' ORDER BY id`, workspace, record.Org)
 		if err != nil {
 			return err
 		}
@@ -156,15 +160,23 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (str
 		for rows.Next() {
 			var m WorkspaceMember
 			var rank int
-			if err := rows.Scan(&m.User, &m.Name, &rank); err != nil {
+			var status string
+			if err := rows.Scan(&m.User, &m.Name, &rank, &status); err != nil {
 				return err
 			}
 			m.Role = []string{"", vault.Reader, vault.Editor, vault.Manager}[rank]
+			if status == UserPaused {
+				member, ok := record.State.Member(m.User)
+				if !ok {
+					continue
+				}
+				m.Role = member.Role
+			}
 			members = append(members, m)
 		}
 		return rows.Err()
 	})
-	return workspace, members, err
+	return workspace, members, gone, err
 }
 
 // WorkspaceVault is the vault bound to workspace, or "".

@@ -104,15 +104,15 @@ func TestOrgMirrorIsTrustedForADay(t *testing.T) {
 			t.Fatal(err)
 		}
 		o.exec(t, `UPDATE server_settings SET value=CAST(CAST(value AS BIGINT)-? AS TEXT) WHERE key='orgs_fresh_until'`, int64(c.ago/time.Second))
-		if ok, held, err := d.Standing(ctx, "a1", drive.Member); err != nil || ok != c.served || held == c.served {
-			t.Fatalf("%s after the poll: ok=%v held=%v %v, want served=%v", c.ago, ok, held, err, c.served)
+		if err := d.Standing(ctx, "a1", drive.Member); (err == nil) != c.served || !c.served && !errors.Is(err, drive.ErrHeld) {
+			t.Fatalf("%s after the poll: %v, want served=%v", c.ago, err, c.served)
 		}
 		if !c.served {
 			continue
 		}
 		o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
-		if ok, held, err := d.Standing(ctx, "a1", drive.Member); err != nil || ok || held {
-			t.Fatalf("%s after the poll, suspended: ok=%v held=%v %v, want a refusal", c.ago, ok, held, err)
+		if err := d.Standing(ctx, "a1", drive.Member); !errors.Is(err, drive.ErrOrgNotActive) {
+			t.Fatalf("%s after the poll, suspended: %v, want ErrOrgNotActive", c.ago, err)
 		}
 		o.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
 	}
@@ -138,11 +138,11 @@ func TestStaleOrgMirrorServesNothing(t *testing.T) {
 		if known, active, err := d.OrgActive(ctx, "org-a"); err != nil || !known || active {
 			t.Fatalf("%s: stale mirror reports org-a known=%v active=%v: %v", stale, known, active, err)
 		}
-		if _, active, held, err := d.OrgStanding(ctx, "org-a"); err != nil || active || !held {
-			t.Fatalf("%s: stale mirror does not hold org-a: active=%v held=%v %v", stale, active, held, err)
+		if known, err := d.OrgStanding(ctx, "org-a"); !known || !errors.Is(err, drive.ErrHeld) {
+			t.Fatalf("%s: stale mirror does not hold org-a: %v", stale, err)
 		}
-		if ok, held, err := d.Standing(ctx, "a1", drive.Member); err != nil || ok || !held {
-			t.Fatalf("%s: stale mirror does not hold a1: ok=%v held=%v %v", stale, ok, held, err)
+		if err := d.Standing(ctx, "a1", drive.Member); !errors.Is(err, drive.ErrHeld) {
+			t.Fatalf("%s: stale mirror does not hold a1: %v", stale, err)
 		}
 		if orgs, err := d.ActiveOrgs(ctx); err != nil || len(orgs) != 1 || orgs[0] != drive.TestStaffOrg {
 			t.Fatalf("%s: stale mirror lists %v (%v), want only the staff org", stale, orgs, err)
@@ -156,8 +156,61 @@ func TestStaleOrgMirrorServesNothing(t *testing.T) {
 		if ok, err := d.ActivePrincipal(ctx, "a1"); err != nil || !ok {
 			t.Fatalf("%s: a successful poll did not restore the member: %v %v", stale, ok, err)
 		}
-		if _, active, held, err := d.OrgStanding(ctx, "org-a"); err != nil || !active || held {
-			t.Fatalf("%s: a successful poll left org-a held: active=%v held=%v %v", stale, active, held, err)
+		if _, err := d.OrgStanding(ctx, "org-a"); err != nil {
+			t.Fatalf("%s: a successful poll left org-a held: %v", stale, err)
+		}
+	}
+}
+
+// What each state of an org answers: only a deleted or unknown one is a refusal for good.
+func TestOrgStanding(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	for _, c := range []struct {
+		set  string
+		want error
+	}{
+		{`status='active'`, nil}, {`status='suspended'`, drive.ErrOrgNotActive}, {`status='deletion_scheduled'`, drive.ErrOrgNotActive},
+		{`status='active',enabled=0`, drive.ErrOrgNotActive}, {`status='deleted'`, drive.ErrDenied},
+	} {
+		o.exec(t, `UPDATE drive_orgs SET `+c.set+` WHERE id='org-a'`)
+		if known, err := o.d.OrgStanding(o.ctx, "org-a"); !known || !errors.Is(err, c.want) {
+			t.Fatalf("%s: known=%v %v, want %v", c.set, known, err, c.want)
+		}
+		if err := o.d.Standing(o.ctx, "a1", drive.Member); !errors.Is(err, c.want) {
+			t.Fatalf("%s: a1 %v, want %v", c.set, err, c.want)
+		}
+	}
+	if known, err := o.d.OrgStanding(o.ctx, "org-x"); known || !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("unknown org: known=%v %v", known, err)
+	}
+}
+
+// KyIdentity turns the app off for one person after another. Until it reaches a colleague, what
+// a paused person shared with them stays open, and the paused person may do nothing with it.
+func TestPausedOwnersShares(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "a1")
+	noErr(t, "My files", err)
+	folder, err := o.d.AddFolder(o.ctx, "a1", mine, "", "Project")
+	noErr(t, "folder", err)
+	_, err = o.d.Share(o.ctx, "a1", "folder", folder.ID, "user", "a2", "editor")
+	noErr(t, "share", err)
+	for _, c := range []struct {
+		status string
+		shared int
+		owner  error
+	}{{"active", 1, nil}, {drive.UserPaused, 1, drive.ErrOrgNotActive}, {"inactive", 0, drive.ErrDenied}} {
+		o.exec(t, `UPDATE users SET status=? WHERE id='a1'`, c.status)
+		if got, err := o.d.SharedWithMe(o.ctx, "a2"); err != nil || len(got) != c.shared {
+			t.Fatalf("owner %s: a2 sees %v (%v), want %d", c.status, got, err, c.shared)
+		}
+		if err := o.d.AuthorizeItem(o.ctx, "a2", mine, folder.ID, "", 2); (err == nil) != (c.shared == 1) {
+			t.Fatalf("owner %s: a2 on the shared folder: %v", c.status, err)
+		}
+		if err := o.d.AuthorizeItem(o.ctx, "a1", mine, folder.ID, "", 1); !errors.Is(err, c.owner) {
+			t.Fatalf("owner %s on their own: %v, want %v", c.status, err, c.owner)
 		}
 	}
 }

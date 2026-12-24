@@ -215,8 +215,8 @@ witness account.
    until then). A vault with no file changes after the backup opens with no restart. A backup
    older than an earlier restore works the same way: the restart skips the epochs the witness
    already holds (up to 64). If the vault's members did not change after the backup, the web
-   app replays them itself first; if they did, a device that saw the changes must replay them
-   before the restored copy can be accepted.
+   app replays them itself first; if they did, a browser that saw the changes gives them back when
+   it opens the vault, which must happen before the restored copy can be accepted.
 
 Never copy an older database over a running witness, delete or edit the marker to make it
 start, run `-initialize` to replace a database (it refuses while the marker exists), or back
@@ -235,7 +235,9 @@ checks the pins independently and creates and opens each age wrap locally.
 The restore reset marks every vault restored (`drive_vaults.restored` holds the reset's time).
 A restored vault can still be read, but it refuses every write until a member replays it:
 records, versions, uploads, deletions, editor binding and relay checks all answer 409
-`Vault restored from a backup; replay its log`.
+`Vault restored from a backup; replay its log`. `GET /api/vaults/{id}/records` then says
+`"restored": true`, so that a manager's page replays first and only then brings the members up to
+date with the workspace.
 
 - `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
   the server's head (at most 256 per call, with a 1 MiB signed JSON limit), the signing
@@ -243,6 +245,13 @@ records, versions, uploads, deletions, editor binding and relay checks all answe
   vault the device has open; send them in order. Forward the records to the witness first, so
   the checkpoint names the device's head. The answer is the head plus `restored`: true while
   the vault still waits for the next batch.
+- The web app keeps the newest history it verified for each vault, with its members' public keys
+  and recovery chains, in IndexedDB (`kydrive-vault-history`). When that is longer than the
+  server's, it verifies and opens its own at the witness's checkpoint and sends the rest. It
+  never sends `confirm_head`, and no other app does yet: after a restore that took the witness
+  back too, a vault whose members changed since stays closed in the web app. A wipe deletes them
+  and leaves a mark that refuses later saves, also from another tab, until the account is linked
+  again.
 - The server accepts a replay only for a restored vault. Each record must extend the log in
   order, signed by a manager as the log stood before it under the key that state pins
   (`vault.VerifyRecord`). A replayed `rekey` must match the target's stored recovery chain
@@ -354,7 +363,9 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   uploads or editor bindings to a workspace with no files that the caller manages, in the same
   org, for good. The vault's quota moves to the workspace. Audited `vault.bind_workspace`.
 - `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
-  with workspace roles.
+  with workspace roles. `gone` names the vault's members whose account was erased. A record with
+  a new vault key is answered 409 while it wraps that key for one of them, unless it removes one:
+  remove them first, one record each.
 - In a bound vault a membership record never adds someone without workspace access or gives a
   vault role above the workspace role, and only a workspace manager signs one. A member who
   loses access keeps only the records. The workspace refuses plaintext with 409.

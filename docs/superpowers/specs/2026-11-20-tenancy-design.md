@@ -571,7 +571,7 @@ too, so it would suggest the link reaches people outside the org. Business plans
 - **Desktop sync** (`kydrive-desktop`, unreleased) uses device tokens. It links by browser
   approval with step-up (`internal/api/devices.go:29-31`) and reads the per-workspace change feed and
   snapshot (`drive_changes.go:14-15`). Both go through rank.
-  - A suspended org's device gets `ErrDenied` (`devices.go:249`), never the wipe answer.
+  - A suspended org's device gets `ErrOrgNotActive` (403 `org_not_active`), never the wipe answer.
   - Unverified: that the desktop client keeps its local copy on a plain 401.
 - **MCP agents** (`/mcp`, `server.go:488`) use agent tokens, run every tool as the user
   (`internal/api/AGENTS.md`, "MCP tools"), and are limited by rank.
@@ -821,16 +821,16 @@ separate verified export-only exception described under Export.
 
 | What | Effect |
 |---|---|
-| Browser sessions | Refused through `activePrincipal`. KyIdentity also sends back-channel logouts for every client session (T "Suspension", step 3), which delete them (`sso_handlers.go:264-289`). |
-| App passwords, agent tokens, device tokens, service tokens | Refused at each use. Not revoked: a resume brings them back without re-linking every computer. Devices get the plain refusal, never wipe. |
+| Browser sessions | Refused through `activePrincipal` with 403 `org_not_active`, and kept (amended 22 Dec 2026, ky-launch#51). KyIdentity also sends back-channel logouts for every client session (T "Suspension", step 3); they carry `ky_reason: org_not_active`, which ends nothing. One without it, from an older KyIdentity, still deletes them. |
+| App passwords, agent tokens, device tokens, service tokens | Refused at each use. Not revoked: a resume brings them back without re-linking every computer. Devices get 403 `org_not_active`, never wipe. |
 | Editor sessions | Revoked in the status transaction (`RevokeUserEditors` for each of the org's users, as `internal/store/AGENTS.md` describes for revocation paths), so Euro-Office callbacks in flight are fenced. |
 | Guest links, organisation links, KyPost tickets and routes, viewing copies | Refused, through the creator's or owner's `activePrincipal` |
 | Suite group reconcile | Skips the org |
 | Trash retention, version pruning (none at launch: D10), deleted-workspace purge | Paused for the org (D11). On resume, `drive_orgs.retention_after` is set to the resume time plus 14 days. Until then, retention, version pruning and workspace purge skip the org, so a customer whose trash aged during the suspension has two weeks to restore it. After that, the usual ages apply. A test suspends an org past its trash age, resumes it, and expects nothing purged until `retention_after`. |
 | Data | Nothing changed or deleted |
 
-`resume` (back to `active`) needs no action in KyDrive beyond the status row. Sessions do not
-come back (T), but long-lived credentials do.
+`resume` (back to `active`) needs no action in KyDrive beyond the status row. Sessions still
+within their limits and long-lived credentials work again.
 
 ### `deleted`
 
@@ -1520,7 +1520,8 @@ this server plan creates no duplicate mobile owner or implementation.
   default (root `AGENTS.md`).
 - **Stale status.** If `/api/suite/orgs` cannot be read, KyDrive keeps the last status it
   saw, and alerts the operator after 10 minutes. A suspension is then late until the next
-  successful poll, by at most 24 hours (question 4). Its content is safe meanwhile: purges and
+  successful poll, by at most 24 hours (question 4). A signed logout that names the suspension
+  ends that at once: its org is held (503) until the list is read again. Its content is safe meanwhile: purges and
   retention stop after an hour without a poll.
 - **Shared pair secret.** A stolen KyPost pair secret reaches every org's users whose
   subjects it can name, though only the three peer actions.

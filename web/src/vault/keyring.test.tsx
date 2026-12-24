@@ -427,8 +427,35 @@ describe('hosted EncryptedDrive', () => {
     expect(calls.approve).toBe(1);
   });
 
-  it('makes a new key when the rebuilt server holds none', async () => {
-    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; seedPending(); });
+  it('gives a server that holds no key the one saved in this browser', async () => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; });
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 0, create: 0, signIn: 0 });
+    expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+    // Its new recovery copy is under the keyring key, so another browser can restore it.
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+    expect(localStorage.getItem(PENDING)).toBeNull();
+    expect(atob(localStorage.getItem('kydrive-vault-key:u1')!)).toBe(atob(before.key!).replace('sealed-under:', 'kept-under:'));
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-archive:u1:'))).toEqual([]);
+    noPassphrase();
+  });
+
+  it('keeps the key saved here when registering it again fails', async () => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; fake.failKeyPut = true; });
+    expect(await screen.findByText('network')).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 1, create: 0 });
+    expect(atob(localStorage.getItem('kydrive-vault-key:u1')!)).toBe(atob(before.key!).replace('sealed-under:', 'kept-under:'));
+    expect(localStorage.getItem(PENDING)).toBeTruthy(); // the next unlock registers it
+    expect(bound).not.toHaveBeenCalled();
+  });
+
+  it('makes a new key when the rebuilt server holds none and the saved one does not open', async () => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => {
+      fake.keys.clear(); fake.recoveryBody = null; seedPending();
+      const real = fake.bridge.call;
+      fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'keepKey') throw new Error('Could not unlock the browser vault key'); return real<T>(action, input); };
+    });
     await waitFor(() => expect(bound).toHaveBeenCalled());
     expect(calls).toMatchObject({ approve: 1, restore: 0, create: 1, signIn: 0 });
     expect(fake.keys.has('u1')).toBe(true);

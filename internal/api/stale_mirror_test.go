@@ -259,10 +259,14 @@ func TestStaleMirrorIsNeverLostAccessToADesktop(t *testing.T) {
 // Within the day a refusal the server already knows still ends access at once.
 func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 	t.Parallel()
-	for name, change := range map[string]string{
-		"account disabled": `UPDATE users SET status='disabled' WHERE id='a1'`,
-		"org suspended":    `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`,
-		"org disabled":     `UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`,
+	for name, c := range map[string]struct {
+		change string
+		want   int
+		code   string // tells a linked computer that its copies stay
+	}{
+		"account disabled": {`UPDATE users SET status='disabled' WHERE id='a1'`, http.StatusUnauthorized, ""},
+		"org suspended":    {`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`, http.StatusForbidden, "org_not_active"},
+		"org disabled":     {`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`, http.StatusForbidden, "org_not_active"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -272,11 +276,20 @@ func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 			desktop := linkSigned(t, m.srv, m.session["a1"], strings.ToLower(strings.TrimRight(m.cfg.Server.AppURL, "/")))
 			m.lastPoll(t, 23*time.Hour)
 			m.lastStorageAnswer(t, 23*time.Hour)
+			refused := ""
+			answer := func(w *httptest.ResponseRecorder) int {
+				var body struct{ Code string }
+				if w.Code/100 != 2 && json.Unmarshal(w.Body.Bytes(), &body) != nil {
+					t.Fatalf("%d %s", w.Code, w.Body)
+				}
+				refused = body.Code
+				return w.Code
+			}
 			upload := func() int {
-				return serve(m.srv, desktop.request("POST", "/api/drive/workspaces/"+m.ids["org-a"]["workspace"]+"/upload-sessions", []byte(`{"name":"x.txt","size":4}`))).Code
+				return answer(serve(m.srv, desktop.request("POST", "/api/drive/workspaces/"+m.ids["org-a"]["workspace"]+"/upload-sessions", []byte(`{"name":"x.txt","size":4}`))))
 			}
 			ask := func() (device, session int) {
-				return serve(m.srv, desktop.request("GET", "/api/drive/workspaces", nil)).Code, m.call("a1", "", "GET", "/api/drive/workspaces").Code
+				return answer(serve(m.srv, desktop.request("GET", "/api/drive/workspaces", nil))), m.call("a1", "", "GET", "/api/drive/workspaces").Code
 			}
 			if d, s := ask(); d != http.StatusOK || s != http.StatusOK {
 				t.Fatalf("before: device %d, session %d", d, s)
@@ -284,14 +297,14 @@ func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 			if got := upload(); got != http.StatusCreated {
 				t.Fatalf("upload before: %d", got)
 			}
-			if _, err := m.db.Exec(change); err != nil {
+			if _, err := m.db.Exec(c.change); err != nil {
 				t.Fatal(err)
 			}
-			if d, s := ask(); d != http.StatusUnauthorized || s != http.StatusUnauthorized {
-				t.Fatalf("after: device %d, session %d, want 401", d, s)
+			if d, s := ask(); d != c.want || s != c.want || refused != c.code {
+				t.Fatalf("after: device %d %q, session %d, want %d %q", d, refused, s, c.want, c.code)
 			}
-			if got := upload(); got != http.StatusUnauthorized {
-				t.Fatalf("upload after: %d, want 401", got)
+			if got := upload(); got != c.want || refused != c.code {
+				t.Fatalf("upload after: %d %q, want %d %q", got, refused, c.want, c.code)
 			}
 		})
 	}

@@ -92,6 +92,33 @@ func (j jsTransport) Feed() ([]vault.FeedEntry, error) {
 	return out.Entries, err
 }
 
+// feedFrom is where a feed read continues: after a position, with the length of every epoch's log
+// up to it, which tells the page the receipts a witness may lack.
+type feedFrom struct {
+	After   int64   `json:"after"`
+	Lengths []int64 `json:"lengths"`
+}
+
+// FeedAfter asks the page's feed for a continuation. The page answers whole when it read the
+// feed from its start instead.
+func (j jsTransport) FeedAfter(after int64, lengths []int64) ([]vault.FeedEntry, bool, error) {
+	var out struct {
+		Entries []vault.FeedEntry `json:"entries"`
+		Whole   bool              `json:"whole"`
+	}
+	err := j.call("feed", feedFrom{after, lengths}, &out)
+	return out.Entries, out.Whole, err
+}
+
+// MoreFeed asks for the next part of a feed read from its start.
+func (j jsTransport) MoreFeed() ([]vault.FeedEntry, error) {
+	var out struct {
+		Entries []vault.FeedEntry `json:"entries"`
+	}
+	err := j.call("moreFeed", nil, &out)
+	return out.Entries, err
+}
+
 func (j jsTransport) Checkpoint(log string) (vault.Checkpoint, bool, error) {
 	var out struct {
 		Checkpoint *vault.Checkpoint `json:"checkpoint"`
@@ -160,6 +187,8 @@ type rollbackConfig struct {
 	// Acknowledge lists the hashes of the covering restarts the user chose to open (the Ack of
 	// each open that asked); only those are acknowledged.
 	Acknowledge []string
+	// Whole reads the feed from its start, whatever an earlier check left.
+	Whole bool
 }
 
 // reference is the Reference client for this account over localStorage.
@@ -199,7 +228,13 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	}
 	switch action {
 	case "rollbackOpen":
+		if d.Kept, b.kept = b.kept, nil; in.Whole {
+			d.Kept = nil
+		}
 		res, err := d.OpenAcknowledging(jsTransport{t}, in.Acknowledge)
+		if b.generation == generation {
+			b.kept = d.Kept
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -227,6 +262,7 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 			Acknowledge *vault.FeedRestart `json:"acknowledge,omitempty"`
 		}{res, acknowledge}, nil
 	case "rollbackRestore":
+		b.kept = nil
 		return d.Restore(jsTransport{t})
 	case "rollbackUsage":
 		// The record against its caps, read live before the page creates a vault (Config.Invite

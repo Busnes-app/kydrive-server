@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { UploadList, useUploads } from './Uploads';
 import type { Choice } from './Uploads';
 import { freeName, numbered } from './upload';
+import { PAUSED } from './client';
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -56,6 +57,30 @@ describe('upload queue', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Clear finished' }));
     expect(screen.queryByText('ok.txt')).toBeNull();
     expect(screen.getByText('bad.txt')).toBeTruthy();
+  });
+
+  it('pauses while the org is stopped, keeps the session and finishes after its return', async () => {
+    const { calls } = server();
+    const answer = globalThis.fetch;
+    let stopped = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT' && !calls.some(c => c.startsWith('PUT'))) { stopped = true; calls.push('PUT refused'); }
+      return stopped ? json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, 403) : answer(input, init);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      render(<Harness files={[new File(['ok'], 'ok.txt')]} onIdle={() => {}} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+      await vi.waitFor(() => expect(screen.getByText(PAUSED)).toBeTruthy());
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText(PAUSED)).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      stopped = false;
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await vi.waitFor(() => expect(screen.getByText('Done')).toBeTruthy());
+    } finally { vi.useRealTimers(); }
+    expect(screen.queryByText(PAUSED)).toBeNull();
+    expect(calls.filter(c => c.startsWith('DELETE') || c.endsWith('/upload-sessions'))).toHaveLength(1); // one start, no cancel
   });
 
   it('asks once about taken names and uploads a new version on Replace', async () => {

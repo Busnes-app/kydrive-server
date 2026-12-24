@@ -214,11 +214,12 @@ test('two tabs write the same vault', async ({ browser }, info) => {
   expect(keyed, 'the vault test above ran').toBeTruthy();
   const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
   await withRecord(context);
-  const events = [];
+  const events = [], reads = [];
   const tab1 = await unlockedTab(context), tab2 = await unlockedTab(context);
   for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) {
     tab.on('request', r => events.push(`${name} ${r.method()} ${new URL(r.url()).pathname}`));
     tab.on('requestfinished', r => events.push(`${name} done ${r.method()} ${new URL(r.url()).pathname}`));
+    tab.on('request', r => { const u = new URL(r.url()); if (u.pathname.endsWith('/feed')) reads.push(u.searchParams.get('after')); });
   }
   let release, sending;
   const held = new Promise(r => { release = r; }), sent = new Promise(r => { sending = r; });
@@ -241,6 +242,10 @@ test('two tabs write the same vault', async ({ browser }, info) => {
   await expect(tab1.getByRole('button', { name: one, exact: true })).toBeVisible({ timeout: 20000 });
   await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
   expect(items().map(e => e.split(' ')[0])).toEqual(['tab1', 'tab2']);
+  // tab2 continued its own verified feed over tab1's entry; neither tab read the whole feed again.
+  await expect(tab2.getByRole('button', { name: one, exact: true })).toBeVisible();
+  expect(reads.length).toBeGreaterThan(3);
+  expect(reads).not.toContain('0');
   const at = e => events.indexOf(e);
   const tab1Done = events.findIndex(e => e.startsWith('tab1 done POST') && ITEM.test(e.split(' ').at(-1)));
   const tab1Reconciled = events.findIndex((e, i) => i > tab1Done && e.startsWith('tab1 done GET') && e.endsWith('/feed'));
@@ -325,5 +330,42 @@ test('a reload while an upload is still saving asks first', async ({ browser }, 
   tab.on('dialog', d => { asked.push(d.type()); void d.dismiss(); });
   await tab.reload();
   expect(asked).toEqual(['beforeunload']);
+  await context.close();
+});
+
+test('a connection lost while a file is being saved does not save it twice', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
+  test.setTimeout(180000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  let lost = false, step = null;
+  await tab.route('**/api/**', async route => {
+    if (lost) return route.abort('connectionfailed');
+    const request = route.request();
+    if (!step || request.method() !== 'POST' || !step.test(request.url())) return route.fallback();
+    // The server takes it, and its answer never comes.
+    step = null;
+    await route.fetch();
+    lost = true;
+    await route.abort('connectionfailed');
+  });
+  const suffix = randomBytes(3).toString('hex'), files = [];
+  for (const [at, retry] of [[/\/complete$/, false], [/\/items\//, false], [/\/items\//, true]]) {
+    const name = `lost-${files.length}-${suffix}.bin`;
+    files.push(name);
+    step = at;
+    await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+    await expect(tab.getByText('This file may already be saved. Checking again…')).toBeVisible({ timeout: 30000 });
+    if (retry) await expect(tab.getByText(/^This file may already be saved, but the connection was lost/)).toBeVisible({ timeout: 60000 });
+    lost = false;
+    if (retry) await tab.getByRole('button', { name: 'Retry' }).click();
+    await expect(tab.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 40000 });
+  }
+  await tab.unroute('**/api/**');
+  await tab.getByRole('button', { name: 'Refresh' }).click();
+  for (const name of files) await expect(tab.getByRole('button', { name, exact: true })).toHaveCount(1);
+  await expect(tab.locator('.drive-table button.drive-file-name', { hasText: suffix })).toHaveCount(files.length);
   await context.close();
 });

@@ -128,6 +128,26 @@ func TestNothingIsPurgedInAnOutage(t *testing.T) {
 	}
 }
 
+// While an org is held for one unread notice (HoldOrg) nothing of it is purged or erased either.
+// Other orgs go on, and it does once the list is read.
+func TestNothingIsPurgedInAHeldOrg(t *testing.T) {
+	t.Parallel()
+	o, workers, left := expiring(t)
+	o.polled(t, 0)
+	noErr(t, "hold", o.d.HoldOrg(o.ctx, "org-a"))
+	workers()
+	if got := strings.Join(left(), " "); got != "file folder version workspace vault file member" {
+		t.Fatalf("held: %q left", got)
+	}
+	holds, err := o.d.OrgHolds(o.ctx)
+	noErr(t, "holds", err)
+	noErr(t, "release", o.d.ReleaseOrgs(o.ctx, holds))
+	workers()
+	if got := left(); len(got) > 0 {
+		t.Fatalf("released: %q left", got)
+	}
+}
+
 // A poll within the hour is recent enough, so one missed poll delays nothing.
 func TestPurgesRunWithinTheHour(t *testing.T) {
 	t.Parallel()

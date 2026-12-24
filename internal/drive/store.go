@@ -287,19 +287,16 @@ func authorize(ctx context.Context, q queryer, user, workspace string, need int)
 	if a, ok := ctx.Value(serviceAccessKey{}).(ServiceAccess); ok && (a.Workspace != workspace || a.Rank < need) {
 		return ErrDenied
 	}
-	// The hold is read in the same statement, so a refusal it causes is never ErrDenied: a
-	// linked computer drops its copy of a workspace on a 403.
+	// The bar is read in the same statement, so a refusal it causes is never ErrDenied: a
+	// linked computer drops its copy of a workspace on that.
 	var rank int
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "q.w")+`,`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w) q`, user, workspace).Scan(&rank, &held)
+	var bar Bar
+	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "q.w")+`,`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u, CAST(? AS TEXT) AS w) q`, user, workspace).Scan(&rank, &bar)
 	if err != nil {
 		return err
 	}
-	if rank < need && held {
-		return ErrHeld
-	}
 	if rank < need {
-		return ErrDenied
+		return bar.Or(ErrDenied)
 	}
 	return nil
 }
@@ -308,16 +305,13 @@ func admin(ctx context.Context, q queryer, user string) error {
 		return ErrDenied
 	}
 	var n int
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.id=q.u AND u.role='admin' AND `+activePrincipal("u.id")+` AND `+staffSQL("u.id")+`),`+userHeld("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&n, &held)
+	var bar Bar
+	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM users u WHERE u.id=q.u AND u.role='admin' AND `+activePrincipal("u.id")+` AND `+staffSQL("u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&n, &bar)
 	if err != nil {
 		return err
 	}
-	if n != 1 && held {
-		return ErrHeld
-	}
 	if n != 1 {
-		return ErrDenied
+		return bar.Or(ErrDenied)
 	}
 	return nil
 }
@@ -457,8 +451,8 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 			return err
 		}
 		if len(out) == 0 {
-			// A held cell lists nothing, and a linked computer drops what a list leaves out.
-			return heldOr(ctx, tx, user, nil)
+			// A barred account lists nothing, and a linked computer drops what a list leaves out.
+			return barredOr(ctx, tx, user, nil)
 		}
 		return nil
 	})
@@ -484,10 +478,15 @@ func (s *Store) EnsurePersonalWorkspace(ctx context.Context, user string) (strin
 
 // ensurePersonal records the owner's name so a deleted account's workspace stays labelled.
 func ensurePersonal(ctx context.Context, tx *sql.Tx, user string) (string, error) {
+	return ensurePersonalIf(ctx, tx, user, activePrincipal("u.id"))
+}
+
+// ensurePersonalIf is ensurePersonal for a user u who passes test, a principal test on u.id.
+func ensurePersonalIf(ctx context.Context, tx *sql.Tx, user, test string) (string, error) {
 	var name string
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(u.display_name,''),u.username) FROM users u WHERE u.id=? AND `+activePrincipal("u.id"), user).Scan(&name)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(u.display_name,''),u.username) FROM users u WHERE u.id=? AND `+test, user).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", heldOr(ctx, tx, user, ErrDenied)
+		return "", barredOr(ctx, tx, user, ErrDenied)
 	}
 	if err != nil {
 		return "", err

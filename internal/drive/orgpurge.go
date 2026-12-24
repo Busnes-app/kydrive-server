@@ -520,7 +520,7 @@ func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 		return nil, err // a bulk restore holds the fence: erase after it (restorefence.go)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
-JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND `+orgsRead(OrgsPurgeAge)+` ORDER BY e.revision`)
+JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+` ORDER BY e.revision`)
 	if err != nil {
 		return nil, err
 	}
@@ -563,7 +563,7 @@ func (s *Store) erase(ctx context.Context, tx *sql.Tx, subject, user string) (bl
 	var org, owner string
 	err = tx.QueryRowContext(ctx, `SELECT u.org_id,`+ownerLabel+` FROM users u LEFT JOIN drive_personal_workspaces p ON p.owner=u.id
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
-AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org, &owner)
+AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // erased or the org stopped meanwhile
 	}
@@ -631,6 +631,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 		{"", `DELETE FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_upload_receipts WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_vault_usage WHERE user_id=?1 AND org_id=?2`},                                          // their share of the allowance; the org's own row keeps the sum
 		{"", `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE user_id=?1 AND org_id=?2`}, // dropUnnamedKeys below takes the public rest
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
 		{"", `DELETE FROM drive_link_users WHERE link IN (SELECT id FROM drive_links WHERE created_by=?1)`},
@@ -664,7 +665,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 			counts += fmt.Sprintf(" %s=%d", st.label, n)
 		}
 	}
-	if err := dropUnnamedKeys(ctx, tx, org); err != nil {
+	if err := dropUnnamedKeys(ctx, tx, org, []string{user}); err != nil {
 		return nil, err
 	}
 	var named bool
@@ -714,11 +715,12 @@ func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org, ow
 		}
 	}
 	// Share records, read whether or not they work now. A deactivated owner's shares still
-	// count; links do not (organisation links are removed, guest links name nobody).
+	// count, and an heir the app is turned off for is still an heir; links do not (organisation
+	// links are removed, guest links name nobody).
 	rows, err := tx.QueryContext(ctx, `SELECT x.resource_id,u.id FROM (
 SELECT s.resource_id,s.principal_id AS uid,s.role FROM drive_shares s WHERE s.workspace=?1 AND s.principal_kind='user'
 UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN group_members m ON m.group_id=s.principal_id WHERE s.workspace=?1 AND s.principal_kind='group') x
-JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND u.status='active'
+JOIN users u ON u.id=x.uid WHERE u.id<>?2 AND u.org_id=?3 AND u.status IN ('active','`+UserPaused+`')
 ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END DESC,u.created_at,u.id`, workspace, user, org)
 	if err != nil {
 		return 0, err
@@ -771,7 +773,7 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 	slices.Sort(heirs)
 	moved := 0
 	for _, heir := range heirs {
-		target, err := ensurePersonal(ctx, tx, heir)
+		target, err := ensurePersonalIf(ctx, tx, heir, presentPrincipal("u.id"))
 		if err != nil {
 			return 0, err
 		}

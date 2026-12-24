@@ -136,7 +136,8 @@ func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 }
 
 // The notice counts whole seconds. A device linked a second before the sign-out or in the same
-// second is disconnected, one linked a second later stays.
+// second is disconnected, one linked a second later stays: its step-up from that second counts,
+// not the older sign-in.
 func TestDeviceLogoutCountsWholeSeconds(t *testing.T) {
 	srv, st, cfg := setupTestServer(t)
 	f := newFakeKySignOn(t)
@@ -155,8 +156,8 @@ func TestDeviceLogoutCountsWholeSeconds(t *testing.T) {
 		var device string
 		var at int64
 		for try := 0; device == ""; try++ { // approval and redemption within one second
-			stepUpSession(t, st, c, "approve")
 			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			stepUpSession(t, st, c, "approve")
 			at = time.Now().Unix()
 			device = redeemToken(t, srv, approveStepped(t, srv, c))
 			if time.Now().Unix() != at {

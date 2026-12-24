@@ -53,6 +53,9 @@ type browser struct {
 	// or tree is closed or replaced, so an async open that finishes after it installs nothing.
 	busy       bool
 	generation int
+	// kept is the verified feed the last check left, for the next one to continue (treeKept,
+	// rollbackOpen): of this account and one vault, in this page only.
+	kept *vaultclient.Tree
 }
 
 // stream is a revision or public link sealer or opener behind a small-integer handle.
@@ -76,8 +79,8 @@ type treeEntry struct {
 
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
-	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint",
-		"recoveryCreate", "treeReset", "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -126,6 +129,15 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return b.unlock(in.Passphrase, in.Sealed)
+	case "keepKey":
+		var in struct {
+			Passphrase string
+			Sealed     []byte
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.keepKey(in.Passphrase, in.Sealed)
 	case "xwingGenerate":
 		// The keyring handoff's ephemeral pair (ky-ui keyring XWingAdapter); the seed stays in the page for one sign-in.
 		key, err := xwing.Generate()
@@ -218,12 +230,18 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return nil, b.vault.RefreshCheckpoint(checkpoint)
+	case "replay":
+		var server vault.Head
+		if err := json.Unmarshal(input, &server); err != nil {
+			return nil, err
+		}
+		return b.vault.Replay(server)
 	case "closeVault":
 		if b.vault != nil {
 			b.vault.Close()
 		}
 		b.closeStreams()
-		b.tree, b.treeVault = nil, ""
+		b.tree, b.treeVault, b.kept = nil, "", nil
 		b.generation++
 		return nil, nil
 	case "lock":
@@ -257,12 +275,18 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		b.tree, b.treeVault = vaultclient.NewTree(in.Vault), in.Vault
 		b.generation++
 		return nil, nil
-	case "treeVerify", "treeList", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
+	case "treeKept":
+		// Where the next check's feed read starts, so the page can ask early: null for the start.
+		if !b.vault.Continues(b.kept) {
+			return nil, nil
+		}
+		return feedFrom{b.kept.Resume(), b.kept.Lengths()}, nil
+	case "treeVerify", "treeList", "treeHolds", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
 		}
 		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
-		if (action == "treeList" || action == "treeChange") && !b.tree.Confirmed() {
+		if (action == "treeList" || action == "treeHolds" || action == "treeChange") && !b.tree.Confirmed() {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
@@ -411,6 +435,13 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 			restart.Floors = []vault.Head{*in.Pin}
 		}
 		return b.vault.SignFeedRestart(b.tree, restart)
+	case "treeHolds":
+		var in vault.Revision
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		held, ok := b.tree.Version(in.File, in.Number)
+		return ok && bytes.Equal(held.Unsigned(), in.Unsigned()), nil
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {
@@ -644,26 +675,48 @@ func (b *browser) seal(identity *vaultclient.Identity, passphrase string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	b.identity, b.vault = identity, session
+	b.identity, b.vault, b.kept = identity, session, nil
 	b.generation++
 	return sealed, nil
 }
 
-func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
+// keepKey seals the identity of an earlier link's sealed key with the browser's new link: the
+// server no longer knows the old one (a restore), and the account's key stays the same.
+func (b *browser) keepKey(passphrase string, sealed []byte) ([]byte, error) {
+	if b.device == nil || !validAccount(b.account) || b.identity != nil {
+		return nil, errors.New("Link your browser first")
+	}
+	secret, key, err := openSealed(passphrase, sealed)
+	if err != nil {
+		return nil, err
+	}
+	if secret.Account.User != b.account.User || secret.Account.Org != b.account.Org {
+		return nil, errors.New("This browser key belongs to another account")
+	}
+	return b.seal(key, passphrase)
+}
+
+// openSealed opens what seal stored.
+func openSealed(passphrase string, sealed []byte) (browserIdentity, *vaultclient.Identity, error) {
+	var secret browserIdentity
 	identity, err := age.NewScryptIdentity(passphrase)
 	if err != nil {
-		return "", err
+		return secret, nil, err
 	}
 	identity.SetMaxWorkFactor(17)
 	opened, err := decrypt(sealed, identity, 16<<10)
 	if err != nil {
-		return "", errors.New("Could not unlock the browser vault key")
+		return secret, nil, errors.New("Could not unlock the browser vault key")
 	}
-	var secret browserIdentity
 	if err := json.Unmarshal(opened, &secret); err != nil || !validAccount(secret.Account) {
-		return "", errors.New("Invalid browser vault key")
+		return secret, nil, errors.New("Invalid browser vault key")
 	}
 	key, err := vaultclient.RestoreIdentity(secret.RecipientSecret, secret.MLDSASeed, secret.EdSeed)
+	return secret, key, err
+}
+
+func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
+	secret, key, err := openSealed(passphrase, sealed)
 	if err != nil {
 		return "", err
 	}

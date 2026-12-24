@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -159,12 +160,13 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 	o.exec(t, `INSERT INTO drive_orgs(id,status) VALUES(?,'active')`, org)
 	noErr(t, "org key", drive.CreateOrgKey(o.ctx, o.d, org))
 	grant(t, o.db, org, 1<<40)
-	for _, user := range []string{"m_0", "m_1", "m_2", "__1"} {
+	people := []string{"m_0", "m_1", "m_2", "m_3", "m_4", "m_5", "__1"}
+	for _, user := range people {
 		o.exec(t, `INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES(?,?,?,?,'user','active','kysignon',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, user, user, user+"@local.test", user, "sub-"+user, org)
 	}
 	witness := recoveryMust(hybridsig.Generate())
 	id := map[string]*vaultclient.Identity{}
-	for _, user := range []string{"m_0", "m_1", "m_2", "__1"} {
+	for _, user := range people {
 		id[user] = recoveryMust(vaultclient.GenerateIdentity())
 		noErr(t, "enrol "+user, o.d.EnrollVaultKey(o.ctx, user, drive.VaultKey(id[user].PublicKey())))
 	}
@@ -222,6 +224,8 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 	}
 	shared, second := create(), create()
 	add(recoveryMust(open("m_1", shared, id["m_1"], founder)), "m_1", "m_2", vault.Manager)
+	add(recoveryMust(open("m_1", shared, id["m_1"], founder)), "m_1", "m_3", vault.Reader)
+	add(recoveryMust(open("m_1", shared, id["m_1"], founder)), "m_1", "m_4", vault.Editor)
 	add(recoveryMust(open("m_1", second, id["m_1"], founder)), "m_1", "m_0", vault.Reader)
 	replaced := recoveryMust(vaultclient.GenerateIdentity())
 	replacement := recoveryMust(vaultclient.ReplaceIdentity(registered.Record, recovery, replaced))
@@ -230,7 +234,14 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 	commit("m_2", r, err)
 
 	// No vault names __1, though as a LIKE pattern that ID would match m_1.
-	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-__1',?,1),('sub-m_1',?,2)`, org, org)
+	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-__1',?,1),('sub-m_1',?,2),('sub-m_3',?,3)`, org, org, org)
+	spent := func(user string) int {
+		return o.count(t, `SELECT COALESCE(SUM(items),0) FROM drive_vault_usage WHERE org_id=? AND user_id=?`, org, user)
+	}
+	before := spent("")
+	if spent("m_1") == 0 {
+		t.Fatal("m_1 signed records and spent nothing")
+	}
 	keys := func(user string) int {
 		return o.count(t, `SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id=?`, user)
 	}
@@ -248,17 +259,57 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='member.erased' AND resource LIKE 'm_1 % vault_key=kept'`); n != 1 {
 		t.Fatal("the erasure does not say that the public key is kept")
 	}
+	if spent("m_1") != 0 || spent("") != before {
+		t.Fatalf("after the erasure: %d of m_1's allowance and %d of the org's, want 0 and %d", spent("m_1"), spent(""), before)
+	}
 	s, err := open("m_2", shared, id["m_2"], founder)
 	noErr(t, "m_2 opens the shared vault after m_1's erasure", err)
 	_, err = open("m_0", second, id["m_0"], founder)
 	noErr(t, "m_0 opens the other one", err)
 
-	// m_2 goes on managing it: m_1 is removed and m_0 comes in. Their history still names m_1.
+	// m_1 and m_3 are gone. No new vault key is wrapped for them: they come out first, one by one.
+	refused := func(why string, c vaultclient.MembershipChange) {
+		t.Helper()
+		r, err := recoveryMust(open("m_2", shared, id["m_2"], founder)).ChangeMembership(c)
+		noErr(t, "sign", err)
+		if _, err := o.d.CommitVaultRecord(o.ctx, "m_2", r); !errors.Is(err, vault.ErrConflict) {
+			t.Fatalf("%s: %v, want a conflict", why, err)
+		}
+	}
+	demote := vaultclient.MembershipChange{Action: "role", Target: pin("m_4", id["m_4"]), Role: vault.Reader}
+	refused("a new role with two gone members", demote)
+	refused("a removal of somebody else", vaultclient.MembershipChange{Action: "remove", Target: pin("m_4", id["m_4"])})
 	r, err = s.ChangeMembership(vaultclient.MembershipChange{Action: "remove", Target: pin("m_1", replaced)})
 	commit("m_2", r, err)
+	refused("a new role with one gone member", demote)
+	for _, c := range []vaultclient.MembershipChange{{Action: "remove", Target: pin("m_3", id["m_3"])}, demote} {
+		r, err = recoveryMust(open("m_2", shared, id["m_2"], founder)).ChangeMembership(c)
+		commit("m_2", r, err)
+	}
+
+	// m_2 goes on managing it: m_0 comes in. Their history still names m_1.
 	add(recoveryMust(open("m_2", shared, id["m_2"], founder)), "m_2", "m_0", vault.Editor)
 	_, err = open("m_0", shared, id["m_0"], founder)
 	noErr(t, "a newcomer opens it", err)
+
+	// While a vault waits for its history after a restore, it may name anybody.
+	restored := time.Now().Add(-time.Minute).UnixMilli()
+	o.exec(t, `UPDATE drive_vaults SET restored=? WHERE id=?`, restored, shared)
+	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-m_5',?,4)`, org)
+	_, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase m_5", err)
+	if keys("m_5") != 1 {
+		t.Fatal("a key was deleted while a vault's history was not known")
+	}
+	history, err := o.d.VaultRecords(o.ctx, "m_2", shared, 0)
+	noErr(t, "history", err)
+	_, still, err := o.d.ReplayVault(o.ctx, "m_2", shared, vault.Replay{Checkpoint: recoveryMust(vault.SignCheckpoint(witness, history.Head, time.Now(), 0))}, witness.Public(), time.Now)
+	if err != nil || still {
+		t.Fatalf("replay: %v %v", still, err)
+	}
+	if keys("m_5") != 0 || keys("m_1") != 1 || keys("m_3") != 1 {
+		t.Fatalf("after the replay: %d %d %d keys, want 0 1 1", keys("m_5"), keys("m_1"), keys("m_3"))
+	}
 
 	// The public key goes with the last vault that names them, not before.
 	for i, v := range []string{second, shared} {
@@ -269,8 +320,8 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 		if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, v) != 0 {
 			t.Fatal("vault not purged")
 		}
-		if got, want := keys("m_1"), 1-i; got != want {
-			t.Fatalf("after purging vault %d: %d keys of the erased member, want %d", i+1, got, want)
+		if got, want := keys("m_1")+keys("m_3"), 2-2*i; got != want {
+			t.Fatalf("after purging vault %d: %d keys of the erased members, want %d", i+1, got, want)
 		}
 	}
 	if keys("m_0") != 1 || keys("m_2") != 1 {
@@ -278,5 +329,37 @@ func TestEraseKeepsAMembersPublicKeys(t *testing.T) {
 	}
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='m_1'`); n != 0 {
 		t.Fatal("the erased member's replacement chain outlived their key")
+	}
+}
+
+// Single-tenant: a vault without a recorded workspace is charged to its founder's My files, also
+// while the founder is paused, since a move is for good. It moves when their account has ended,
+// and never to somebody paused.
+func TestPausedFounderKeepsTheVaultCharge(t *testing.T) {
+	t.Parallel()
+	ctx, cfg := context.Background(), testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	d, db := st.Drive(), testdb.Open(t, cfg)
+	for status, owner := range map[string]string{"active": "founder", drive.UserPaused: "founder", "inactive": "worker"} {
+		name := func(u string) string { return u + "-" + status }
+		for u, s := range map[string]string{"founder": status, "heir": drive.UserPaused, "worker": "active"} {
+			if err := st.Users().CreateUser(ctx, &store.User{ID: name(u), Username: name(u), Role: "user", Status: s, SSOProvider: "scim"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		id := plantVault(t, db, drive.DefaultOrg, "", [2]string{name("founder"), vault.Manager}, [2]string{name("heir"), vault.Manager}, [2]string{name("worker"), vault.Reader})
+		for range 2 { // recorded by the first write, read by the second
+			if err := drive.VaultFits(ctx, d, drive.DefaultOrg, id, 1); err != nil {
+				t.Fatalf("%s founder: %v", status, err)
+			}
+			var got string
+			if err := db.QueryRow(`SELECT p.owner FROM drive_vaults v JOIN drive_personal_workspaces p ON p.workspace=v.workspace WHERE v.id=?`, id).Scan(&got); err != nil || got != name(owner) {
+				t.Fatalf("%s founder: charged to %q, want %q (%v)", status, got, name(owner), err)
+			}
+		}
 	}
 }

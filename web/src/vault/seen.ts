@@ -79,6 +79,8 @@ export class SeenRecord {
   private reserve = false;
   // read: the current read got at least one page (a 410 or 404 is none).
   private read = false;
+  // given is the witness's head the device was last given (checkpoint), hash '' when it had none.
+  private given: { log: string; sequence: number; hash: string; restored: number } | null = null;
   // full is the scope of KyIdentity's last 409 seen_heads_full ('account', 'org' or 'instance';
   // 'account' when it names none), or '' when no append was refused for space.
   full = '';
@@ -223,18 +225,38 @@ export class SeenRecord {
     const log = JSON.parse(arg) as string;
     // After sign_in_again the record is unreadable: no checkpoint vouches for what it last showed.
     if (!this.witness || this.signInAgain) return unavailable;
+    this.given = null;
     try {
       let current = await this.witness('GET', log);
       const seen = current.ok ? (await current.clone().json() as { head?: { sequence?: number } }).head?.sequence ?? 0 : 0;
       const needed = this.receipts.filter(r => r.log === log && r.link.sequence > seen);
       if (needed.length && (current.ok || current.status === 404)) {
-        for (let i = 0; i < needed.length; i += 32) if ((await this.witness('POST', log, needed.slice(i, i + 32))).status === 409) break;
-        current = await this.witness('GET', log);
+        // The witness answers a POST with its newest checkpoint, signed as a GET's.
+        for (let i = 0; i < needed.length; i += 32) {
+          current = await this.witness('POST', log, needed.slice(i, i + 32));
+          if (!current.ok) { current = await this.witness('GET', log); break; }
+        }
       }
-      if (current.status === 404) return JSON.stringify({ available: true });
+      if (current.status === 404) { this.given = { log, sequence: 0, hash: '', restored: 0 }; return JSON.stringify({ available: true }); }
       if (!current.ok) return unavailable;
-      return JSON.stringify({ available: true, checkpoint: await current.json() });
+      const cp = await current.json() as { head?: { sequence?: number; hash?: string }; restored_ms?: number };
+      this.given = { log, sequence: cp.head?.sequence ?? 0, hash: cp.head?.hash ?? '', restored: cp.restored_ms ?? 0 };
+      return JSON.stringify({ available: true, checkpoint: cp });
     } catch { return unavailable; }
+  }
+
+  // unmoved asks the witness whether the head the device was last given is still the newest, and
+  // the witness not restored since (VaultSession.unmoved). No answer is no: the device then runs
+  // again and says what that means.
+  async unmoved(): Promise<boolean> {
+    if (this.signInAgain) return true; // the vault is held or closed for it (VaultSession.settle)
+    if (!this.witness || !this.given) return true; // the device compared none
+    try {
+      const { log, sequence, hash, restored } = this.given, r = await this.witness('GET', log);
+      if (r.status === 404) return hash === '';
+      const cp = r.ok ? await r.json() as { head?: { sequence?: number; hash?: string }; restored_ms?: number } : null;
+      return cp?.head?.sequence === sequence && cp.head.hash === hash && (cp.restored_ms ?? 0) === restored;
+    } catch { return false; }
   }
 
   // put appends one entry with If-Match on the head this device read, signed with the record key

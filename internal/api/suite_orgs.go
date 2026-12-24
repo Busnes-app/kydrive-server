@@ -49,9 +49,9 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 	started := time.Now()
 	for {
 		if err := s.pollOrgs(ctx); err != nil && ctx.Err() == nil {
-			s.orgsMu.Lock()
+			s.orgsTurn <- struct{}{}
 			last := s.orgsOK
-			s.orgsMu.Unlock()
+			<-s.orgsTurn
 			if last.IsZero() {
 				last = started
 			}
@@ -109,20 +109,27 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 // pollOrgs applies KyIdentity's erasures, then the orgs changed since the last poll. A failed
 // call changes nothing. Erasures come first, so a fresh org mirror means they are applied.
 //
-// A routine poll of a live cell reads each feed once (the client returns up to its page cap,
-// and the next poll goes on from there) and renews the mirror's freshness, so a slow or
-// failing KyIdentity tail never takes a healthy cell's orgs out of service. A restored cell
-// (drive.RestoreReplaySetting) instead replays both feeds to their head, saving progress per
-// batch, and serves no customer org until it has: only then does ApplyOrgs make the mirror
-// fresh and end the replay.
+// The mirror is fresh only once the org feed is read to its head: the client cuts a long answer
+// at its page cap, and what follows may be a pause. A routine poll of a live cell reads the
+// erasures once, and the next poll goes on from there. A restored cell
+// (drive.RestoreReplaySetting) replays both feeds to their head, and serves no customer org
+// until it has. Progress is saved per batch.
 func (s *Server) pollOrgs(ctx context.Context) error {
 	client, ok := s.suiteClient()
 	if !ok {
 		return errNoSuite
 	}
-	s.orgsMu.Lock()
-	defer s.orgsMu.Unlock()
+	select {
+	case s.orgsTurn <- struct{}{}:
+		defer func() { <-s.orgsTurn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	d := s.store.Drive()
+	holds, err := d.OrgHolds(ctx) // before anything is asked
+	if err != nil {
+		return err
+	}
 	started, replaying, err := d.RestoreReplay(ctx)
 	if err != nil {
 		return err
@@ -140,8 +147,9 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if !replaying || len(orgs) == 0 || next <= since {
-			// A routine poll, or the replay at the feed's head: the mirror is fresh.
+		if len(orgs) == 0 || next <= since || !replaying && next >= orgs[len(orgs)-1].Revision {
+			// The feed's head: the mirror is fresh. A read that stopped at the client's page cap
+			// returns one less than its last revision, so it is not taken for the head.
 			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since))
 			if err != nil {
 				return err
@@ -154,7 +162,12 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 			return err
 		}
 		staffNotActive = staffNotActive || notActive
-		replayProgress(started, "orgs", next)
+		if replaying {
+			replayProgress(started, "orgs", next)
+		}
+	}
+	if err := d.ReleaseOrgs(ctx, holds); err != nil {
+		return err
 	}
 	s.orgsOK = time.Now()
 	if replaying {
@@ -236,17 +249,16 @@ func (s *Server) applyErased(ctx context.Context, client *suitedir.Client, repla
 	}
 }
 
-// orgActive reports whether org is registered, active and enabled, polling once for an org not
-// yet registered (a sign-in can arrive before the poll that lists a new org).
-func (s *Server) orgActive(ctx context.Context, org string) (active, held bool, err error) {
-	d := s.store.Drive()
-	known, active, held, err := d.OrgStanding(ctx, org)
-	if err != nil || known {
-		return active, held, err
+// orgStanding is drive.OrgStanding, polling once for an org not yet registered (a sign-in can
+// arrive before the poll that lists a new org).
+func (s *Server) orgStanding(ctx context.Context, org string) error {
+	known, err := s.store.Drive().OrgStanding(ctx, org)
+	if known || !errors.Is(err, drive.ErrDenied) {
+		return err
 	}
 	if err := s.pollOrgs(ctx); err != nil {
 		log.Printf("suite orgs: %s", qmark.LogText(err))
 	}
-	_, active, held, err = d.OrgStanding(ctx, org)
-	return active, held, err
+	_, err = s.store.Drive().OrgStanding(ctx, org)
+	return err
 }
