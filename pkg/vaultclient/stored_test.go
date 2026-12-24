@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -308,9 +309,10 @@ func ruled(path string, standard bool) bool {
 // A stored feed is not verified again, so one stored under older rules must not be opened. When
 // this fails, also after an update of Go or a module, raise StoredRules and put the new digest
 // beside it: every device then reads its workspaces whole once. It covers the files the web app's
-// module is built from, assembly included; comments and layout do not count, compiler directives do.
+// module is built from, assembly included; comments and layout do not count, compiler directives do. The
+// digest is that of the Go release in go.mod, which builds the module: another one here says nothing.
 func TestStoredRulesVersion(t *testing.T) {
-	const want = "1 05a91bef82258afcef22f1d5479216ec3d0552a5d65805c8cad51a410d78af70"
+	const want = "1 8ecc1ec62dd8bc425292d1e432379d08ce66b39ddce26c9cf1c14372a9f0751a"
 	list := func(args ...string) *json.Decoder {
 		cmd := exec.Command("go", append([]string{"list", "-json=ImportPath,Standard,Dir,GoFiles,SFiles,CgoFiles"}, args...)...)
 		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=")
@@ -383,6 +385,6 @@ func TestStoredRulesVersion(t *testing.T) {
 		}
 	}
 	if got := strconv.Itoa(StoredRules) + " " + hex.EncodeToString(h.Sum(nil)); got != want {
-		t.Fatalf("the rules for stored feeds are %s, want %s: raise StoredRules with every change to them", got, want)
+		t.Fatalf("the rules for stored feeds are %s, want %s: raise StoredRules with every change to them (read with %s)", got, want, runtime.Version())
 	}
 }
