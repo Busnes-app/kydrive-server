@@ -622,7 +622,7 @@ describe('vault client', () => {
       const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
       recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
       fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-      await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+      await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
       return r;
     });
     vi.useFakeTimers({ toFake: ['setTimeout'] });

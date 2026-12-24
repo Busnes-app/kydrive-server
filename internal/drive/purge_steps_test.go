@@ -371,7 +371,7 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 				t.Error("the item was not handed on")
 			}
 		}},
-		{"the organization is suspended", func(e env) { e.o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`) }, func(e env) {
+		{"the organization is due for deletion", func(e env) { e.o.exec(t, `UPDATE drive_orgs SET status='deletion_scheduled' WHERE id='org-a'`) }, func(e env) {
 			if owner(e, "drive_files", e.second.ID) != "a1" || owner(e, "drive_files", e.unshared.ID) != "a1" || e.o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
 				t.Error("it went on")
 			}
@@ -411,10 +411,10 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 			_, err := o.d.EraseMembers(o.ctx)
 			noErr(t, "erase", err)
 			o.d.SetPauseHook(nil)
-			if c.name == "the organization is suspended" && n != 1 {
+			if c.name == "the organization is due for deletion" && n != 1 {
 				t.Errorf("%d steps, it tried the others too", n)
 			}
-			if c.name != "the organization is suspended" && o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+			if c.name != "the organization is due for deletion" && o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
 				t.Fatal("not erased")
 			}
 			c.check(e)
