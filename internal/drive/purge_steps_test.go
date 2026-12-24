@@ -553,6 +553,8 @@ func TestPurgesReadOneWorkspace(t *testing.T) {
 	o, shared, _, _, _ := eraseFixture(t)
 	o.fill(t, o.teamB.ID, "", "other-", 3000, false)
 	o.fill(t, o.teamB.ID, "", "gone-", 3000, true)
+	o.exec(t, `INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created)
+SELECT 'other-share-'||i,?,'folder','other-folder-'||i,'user','b2','reader','b1','now' FROM generate_series(1,3000) i`, o.teamB.ID)
 	cfg := o.cfg
 	cfg.DSN += "&enable_seqscan=off" // tables this small are read whole otherwise
 	d, err := drive.OpenMulti(o.ctx, testdb.Open(t, cfg), testdb.Key)
@@ -579,9 +581,9 @@ func TestPurgesReadOneWorkspace(t *testing.T) {
 		var n int
 		noErr(t, "snapshot", tx.QueryRow(`SELECT COUNT(*) FROM drive_blob_retire`).Scan(&n))
 		noErr(t, c.name, c.run())
-		much := strs(t, o.db, `SELECT c.relname||' '||l.locktype||' '||COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
+		much := strs(t, o.db, `SELECT c.relname||' '||l.locktype||' '||COUNT(DISTINCT (l.page,l.tuple)) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
 LEFT JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_class o ON o.oid=COALESCE(i.indrelid,c.oid)
-WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files') GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(*)>12 ORDER BY 1`)
+WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files','drive_shares') GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(DISTINCT (l.page,l.tuple))>12 ORDER BY 1`)
 		tx.Rollback()
 		if len(much) > 0 {
 			t.Errorf("%s reads others' too: %v", c.name, much)
