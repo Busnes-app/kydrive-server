@@ -271,7 +271,7 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
       if (shared) { const members = await s.folderMembers(); setInside({ folder: vault, members }); setInvited(s.invited()); }
       const w = workspace.kind === 'shared' && !shared ? await s.reconcile(again) : { waiting: [], undecided: [] };
       await s.loadTree();
-      return { waiting: w, unplaced: await s.finishUploads() };
+      return { ...w, unplaced: await s.finishUploads() };
     });
     if (shown.current.vault !== vault) return;
     setWaiting(left.waiting); setUndecided(left.undecided); setUnplaced(left.unplaced); setParent(''); setPath([]); setTrash(false);
