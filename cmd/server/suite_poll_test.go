@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,6 +78,119 @@ func TestOnlySelfHostedFollowsGroups(t *testing.T) {
 				t.Error("a hosted drive asked for", <-calls)
 			}
 		})
+	}
+}
+
+// KyIdentity reports the groups of a hosted drive as archived. A folder one already has stays as
+// it is, down to the last row, and is the same folder with the same people once groups are
+// followed again, whether or not the archiving was read then.
+func TestHostedKeepsAnArchivedGroupsFolder(t *testing.T) {
+	const org, staff = "10000000-0000-4000-8000-000000000001", "00000000-0000-0000-0000-000000000099"
+	var entry atomic.Pointer[suitedir.GroupChange]
+	report := func(revision int64, state string) {
+		members := []string{"sub-ann"}
+		if state == suitedir.GroupArchived {
+			members = []string{}
+		}
+		entry.Store(&suitedir.GroupChange{OrgID: org, Revision: revision, Group: suitedir.Group{ID: "family", Name: "Family", Slug: "family", State: state, Members: members}})
+	}
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"groups": []suitedir.GroupChange{*entry.Load()}, "restore_generation": "epoch"})
+	}))
+	t.Cleanup(idp.Close)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Database = testdb.Config(t)
+	cfg.Database.Tenancy, cfg.Database.StaffOrg = "multi", staff
+	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer = true, idp.URL
+	cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = "drive", "secret"
+	st, err := store.Open(t.Context(), cfg.Database, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.Drive().ApplyOrgs(t.Context(), []suitedir.Org{{ID: org, Status: suitedir.OrgActive, Revision: 1, Enabled: true}}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Settings().SetSetting(t.Context(), "orgs_fresh_until", strconv.FormatInt(time.Now().Add(drive.OrgsMaxAge).Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+	ann, err := st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "kysignon", Subject: "sub-ann", Username: "ann", Email: "ann@local.test", Active: true, Revision: 1, OrgID: org})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, raw := api.NewServer(cfg, st), testdb.Open(t, cfg.Database)
+	// folder is the group's folder, when it was deleted, and how many people it has.
+	folder := func() (id, deleted string, people int) {
+		t.Helper()
+		err := raw.QueryRow(`SELECT s.workspace,w.deleted_at,(SELECT COUNT(*) FROM group_members m WHERE m.group_id=s.grp) FROM drive_suite_groups s JOIN drive_workspaces w ON w.id=s.workspace WHERE s.kyid='family'`).Scan(&id, &deleted, &people)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		return id, deleted, people
+	}
+	follow := func(when string, done func() bool) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan struct{})
+		go func() { srv.RunSuiteGroups(ctx); close(stopped) }()
+		defer func() { cancel(); <-stopped }()
+		for end := time.Now().Add(20 * time.Second); !done(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(when)
+			}
+		}
+	}
+	live := func() bool { id, deleted, people := folder(); return id != "" && deleted == "" && people == 1 }
+	contents := func() (out []string) {
+		t.Helper()
+		for _, table := range []string{"drive_suite_groups", "drive_suite_feed", "drive_suite_subjects", "groups", "group_members", "drive_grants", "drive_workspaces", "drive_workspace_vaults", "drive_vaults", "audit_records", "server_settings"} {
+			rows, err := raw.Query(`SELECT * FROM ` + table)
+			if err != nil {
+				t.Fatal(table, err)
+			}
+			cols, err := rows.Columns()
+			for err == nil && rows.Next() {
+				row, at := make([]any, len(cols)), make([]any, len(cols))
+				for i := range row {
+					at[i] = &row[i]
+				}
+				err = rows.Scan(at...)
+				out = append(out, fmt.Sprint(table, row))
+			}
+			if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+				t.Fatal(table, err)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	report(1, suitedir.GroupActive)
+	follow("no folder for the group", live)
+	first, _, _ := folder()
+	if list, err := st.Drive().Workspaces(t.Context(), ann.ID, false); err != nil || len(list) != 1 || list[0].ID != first {
+		t.Fatalf("the member's folders: %v %v", list, err)
+	}
+
+	report(2, suitedir.GroupArchived)
+	before := contents()
+	suiteGroupsJob(st, srv)(t.Context())
+	if after := contents(); !slices.Equal(after, before) {
+		t.Fatalf("a hosted drive changed the archived group's folder:\n%s\nwas\n%s", after, before)
+	}
+
+	report(3, suitedir.GroupActive)
+	follow("the folder is gone", live)
+	report(4, suitedir.GroupArchived)
+	follow("the archiving wasn't read", func() bool { _, deleted, _ := folder(); return deleted != "" })
+	report(5, suitedir.GroupActive)
+	follow("the folder did not come back", live)
+	if again, _, _ := folder(); again != first {
+		t.Fatalf("another folder came back: %s, was %s", again, first)
 	}
 }
 
