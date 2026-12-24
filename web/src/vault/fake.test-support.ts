@@ -148,6 +148,8 @@ export class FakeVault {
   // cancelAnswer is the server's answer to an intent cancel; null is no answer.
   cancelAnswer: string | null = 'cancelled';
   cancels: string[] = [];
+  // signed is the version each intent was made for: a cancelled one is refused under any intent.
+  private signed = new Map<string, string>();
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
   // readSeen: the device reads the seen-heads record through the transport before it answers.
@@ -269,7 +271,8 @@ export class FakeVault {
     if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
     const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
     const cancelled = JSON.parse(localStorage.getItem(cancelledKey) ?? '[]') as string[];
-    if (entries.some(e => e.intent && cancelled.includes(e.intent))) return { code: 'cancelled_saved' };
+    const dead = cancelled.map(id => this.signed.get(id) ?? id);
+    if (entries.some(e => e.intent && dead.includes(this.signed.get(e.intent) ?? e.intent))) return { code: 'cancelled_saved' };
     let held = false;
     for (const key of Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
@@ -347,6 +350,7 @@ export class FakeVault {
         if (!this.confirmed) throw new Error('unconfirmed tree');
         const v = String(input.Vault), id = Date.now().toString(16).padStart(12, '0') + crypto.randomUUID().replaceAll('-', '').slice(0, 20);
         if (Object.keys(localStorage).some(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) throw new Error('An earlier change is still being checked. Try again shortly.');
+        if (input.Revision) this.signed.set(id, JSON.stringify(input.Revision));
         return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
       }
       // As the adapter (Session.CheckFeed): a genuine, fresh checkpoint of every epoch, the last one
@@ -383,7 +387,7 @@ export class FakeVault {
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;
         this.handles.delete(Number(input.Handle));
-        return { manifest: { vault: this.active!.vault, file: h.file, number: h.number, size: h.size, digest: 'c'.repeat(64) }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
+        return { manifest: { vault: this.active!.vault, file: h.file, number: h.number, size: h.size, digest: String(input.Handle).padStart(64, 'c') }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
       }
       case 'openBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'openEnd': this.handles.delete(Number(input.Handle)); return '';
