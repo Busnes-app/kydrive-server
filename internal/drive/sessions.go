@@ -397,8 +397,8 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 	return len(hashes) == fenceBatch || len(sids) == fenceBatch || len(subjects) == fenceBatch, nil
 }
 
-// RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
-// outlive a password: pending computer links are deleted,
+// RevokeUserCredentials ends, in the caller's transaction, everything that a user whose access ends
+// had given out: pending computer links are deleted,
 // linked computers revoked (no wipe), and service tokens, guest links and public links revoked. Nil (no
 // drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
@@ -427,8 +427,8 @@ func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user stri
 }
 
 // RequireSignInAgain ends, in the caller's transaction, what user must set up anew after signing in
-// again, and deletes nothing: a two-step reset, or KyIdentity's word that an account only has to sign
-// in again. Computers and phones end as expired and waiting codes and service tokens go, as when a
+// again, and deletes nothing: a changed or reset local password, a two-step reset, or KyIdentity's
+// word that an account only has to sign in again. Computers and phones end as expired and waiting codes and service tokens go, as when a
 // password changes in KyIdentity (RevokeLinkedDevices). Guest and public links stay: they end with the
 // account (EndUserAccess), and serve nothing while it isn't active. Nil (no drive store) is a no-op.
 func (s *Store) RequireSignInAgain(ctx context.Context, tx *sql.Tx, user string) error {

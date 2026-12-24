@@ -23,6 +23,15 @@ func TestSignInAgainKeepsLinks(t *testing.T) {
 			e.t.Fatal(err)
 		}
 	}
+	// password runs change on an account with a local password, which a test alone turns back.
+	password := func(change func(*ended) error) func(*ended) {
+		return func(e *ended) {
+			e.t.Helper()
+			noErr(e.t, "local account", drive.ExecSQL(ctx, e.d, `UPDATE users SET sso_provider='local',password_hash='old' WHERE id='ann'`))
+			noErr(e.t, "password", change(e))
+			noErr(e.t, "directory account", drive.ExecSQL(ctx, e.d, `UPDATE users SET sso_provider='kysignon',password_hash='' WHERE id='ann'`))
+		}
+	}
 	for name, c := range map[string]struct {
 		end      func(e *ended)
 		inactive bool // until KyIdentity sends the account again
@@ -32,6 +41,8 @@ func TestSignInAgainKeepsLinks(t *testing.T) {
 				e.t.Fatal(err)
 			}
 		}},
+		"changed local password":  {end: password(func(e *ended) error { return e.st.Users().CompletePasswordChange(ctx, "ann", "old", "new", "") })},
+		"reset local password":    {end: password(func(e *ended) error { return e.st.Users().ResetAdminPassword(ctx, "ann", "reset") })},
 		"KyIdentity was restored": {end: func(e *ended) { apply(e, store.DirectoryUser{KeepFiles: true}) }, inactive: true},
 	} {
 		t.Run(name, func(t *testing.T) {
