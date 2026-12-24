@@ -561,8 +561,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: true}
 	}
 	if revokedAt != 0 {
-		if wipe == wipeEnded && bar == HeldByCell {
+		if wipe == wipeUnread || wipe == wipeEnded && bar == HeldByCell {
 			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
+		}
+		if wipe == linkRestored {
+			return DevicePrincipal{}, ErrDenied
 		}
 		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
 			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || wipe == wipeEnded && ended, WipePending: wipe == wipeQueued}
@@ -642,18 +645,24 @@ const (
 	wipeNow    = 1
 	wipeQueued = 2
 	wipeEnded  = 3
+	// wipeUnread is wipeEnded from before a restore (FenceDevices): the access may be back since, so
+	// the device is told to try again until KyIdentity has sent the account's state anew.
+	wipeUnread = 4
+	// linkRestored: a restore ended this link. Its device is as unknown as if the row were gone, which
+	// stays only so that an account that turns out to be disabled or deleted can still wipe it.
+	linkRestored = 5
 )
 
 // revokedKeep is how long a revoked device is told so.
 func revokedKeep(wipe int64) time.Duration {
-	if wipe == wipeNow || wipe == wipeEnded {
+	if wipe == wipeNow || wipe == wipeEnded || wipe == wipeUnread {
 		return deviceEndedKeep
 	}
 	return deviceRevokedKeep
 }
 
 // revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
-const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (1,3) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (1,3,4) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.

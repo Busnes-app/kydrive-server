@@ -125,7 +125,7 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 			return err
 		}
 		defer tx.Rollback()
-		if err := s.resetRestored(ctx, tx); err != nil {
+		if err := s.resetRestored(ctx, tx, false); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -137,8 +137,8 @@ var ErrFenceSessions = errors.New("the database has other sessions")
 
 // FenceRestored is ResetAfterRestore for a restored multi-tenant database, before a server runs on
 // it: with the new report numbers and the record of f in the same transaction, so a fence is done or
-// not begun. The same restore is fenced once: again, it changes nothing and returns false, since
-// people may have signed in meanwhile. On PostgreSQL it refuses while anybody but the sessions named
+// not begun. The same restore is fenced once: again, it changes nothing and returns false, or
+// drive.ErrFenceUsed if the database was used since. On PostgreSQL it refuses while anybody but the sessions named
 // app is connected. A server that starts meanwhile waits for it.
 func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, report, app string) (done bool, err error) {
 	if s.drive == nil || !s.drive.Multi() {
@@ -166,9 +166,9 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 			return err
 		}
 		if last != nil && last.Restore == f.Restore {
-			return nil
+			return drive.FenceStands(ctx, tx, *last)
 		}
-		if err := s.resetRestored(ctx, tx); err != nil {
+		if err := s.resetRestored(ctx, tx, true); err != nil {
 			return err
 		}
 		orgs, err := s.drive.AdvanceRestoredReports(ctx, tx)
@@ -184,16 +184,24 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 	return done && err == nil, err
 }
 
-// resetRestored is what every restore resets, whichever way it came.
-func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
-	for _, table := range []string{
-		"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes",
+// resetRestored is what every restore resets, whichever way it came. With fence, devices that were
+// to erase their files are not forgotten (drive.FenceDevices).
+func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx, fence bool) error {
+	devices := []string{"drive_devices", "drive_ended_devices"}
+	if fence {
+		devices = nil
+		if err := drive.FenceDevices(ctx, tx, time.Now()); err != nil {
+			return err
+		}
+	}
+	for _, table := range append(devices,
+		"sessions", "mfa_challenges", "drive_app_passwords", "drive_device_codes",
 		"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
 		"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
 		"drive_vault_upload_segments", "drive_vault_uploads",
 		// Public links are bearer grants too; their blobs become orphans the sweep removes.
 		"drive_public_link_segments", "drive_public_links",
-	} {
+	) {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
 			return err
 		}
@@ -688,6 +696,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
 			// A pause is not the person's: what it refuses works again when it is lifted.
+			if status == "active" {
+				if err := u.store.drive.AccessBack(ctx, tx, id); err != nil {
+					return nil, err
+				}
+			}
 			if status == "inactive" {
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err

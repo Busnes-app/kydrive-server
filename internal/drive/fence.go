@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -45,6 +46,31 @@ func ReadRestoredFence(ctx context.Context, q queryer) (*RestoredFence, error) {
 		return nil, fmt.Errorf("server_settings key %q: %w", RestoredFenceSetting, err)
 	}
 	return &f, nil
+}
+
+// ErrFenceUsed refuses the label of an earlier fence: a database fenced for one restore, backed up in
+// use and restored again carries that label, and its sessions are old again.
+var ErrFenceUsed = errors.New("the database was used after that fence")
+
+// FenceStands is nil while nothing happened to this database since its fence f, so that the same
+// restore need not be fenced again. A fence leaves no session, live link or service token, and the
+// lists of KyIdentity to be read from the start.
+func FenceStands(ctx context.Context, q queryer, f RestoredFence) error {
+	var sessions, links, tokens, reading int
+	var last string
+	if err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM sessions),(SELECT COUNT(*) FROM drive_devices WHERE revoked_at=0),(SELECT COUNT(*) FROM drive_service_tokens),
+(SELECT COUNT(*) FROM server_settings WHERE key=?),(SELECT COALESCE(MAX(created),'') FROM drive_events WHERE action NOT LIKE 'platform.%')`, RestoreReplaySetting).
+		Scan(&sessions, &links, &tokens, &reading, &last); err != nil {
+		return err
+	}
+	at, err := time.Parse(time.RFC3339Nano, last)
+	if err != nil && last != "" {
+		return err
+	}
+	if sessions+links+tokens > 0 || reading == 0 || at.After(f.At) {
+		return fmt.Errorf("%w: sessions %d, linked devices %d, service tokens %d, newest activity %s", ErrFenceUsed, sessions, links, tokens, cmp.Or(last, "none"))
+	}
+	return nil
 }
 
 // RecordRestoredFence stores f and writes it, with report, to the platform log.
@@ -95,7 +121,7 @@ func SchemaVersions(ctx context.Context, db *sql.DB) (have, known int, err error
 
 // restoredTables are the grants a fence ends, by what an operator calls them.
 var restoredTables = []struct{ name, table string }{
-	{"sessions", "sessions"}, {"computers and phones", "drive_devices"}, {"service tokens", "drive_service_tokens"},
+	{"sessions", "sessions"}, {"computers and phones", "drive_devices WHERE revoked_at=0"}, {"service tokens", "drive_service_tokens"},
 	{"sharing links", "drive_links"}, {"public links", "drive_public_links"}, {"unfinished uploads", "drive_upload_sessions"},
 	{"unfinished encrypted uploads", "drive_vault_uploads"},
 }
@@ -109,6 +135,7 @@ type RestoredReport struct {
 	Ends          []string // "<count> <what>"
 	Folders       int
 	Fence         *RestoredFence // the last one
+	Used          error          // ErrFenceUsed if the database was used after it
 }
 
 // ReadRestoredReport reads it without writing, so that it also works on a read-only session.
@@ -130,7 +157,12 @@ func ReadRestoredReport(ctx context.Context, db *sql.DB) (r RestoredReport, err 
 		}
 		r.Ends = append(r.Ends, fmt.Sprintf("%d %s", n, t.name))
 	}
-	r.Fence, err = ReadRestoredFence(ctx, db)
+	if r.Fence, err = ReadRestoredFence(ctx, db); err != nil || r.Fence == nil {
+		return r, err
+	}
+	if err = FenceStands(ctx, db, *r.Fence); errors.Is(err, ErrFenceUsed) {
+		r.Used, err = err, nil
+	}
 	return r, err
 }
 

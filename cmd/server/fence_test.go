@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -167,6 +169,12 @@ func (r *restored) run(in fenceRequest) (string, error) {
 	return out.String(), err
 }
 
+// fenceHash is how the database names a device token.
+func fenceHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
 func (r *restored) untouched(when string) {
 	r.t.Helper()
 	if n := r.count(`SELECT (SELECT COUNT(*) FROM sessions)+(SELECT COUNT(*) FROM drive_devices)`); n != 2 {
@@ -213,7 +221,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for what, q := range map[string]string{
-		"sessions": `SELECT COUNT(*) FROM sessions`, "devices": `SELECT COUNT(*) FROM drive_devices`,
+		"sessions": `SELECT COUNT(*) FROM sessions`, "devices": `SELECT COUNT(*) FROM drive_devices WHERE revoked_at=0 OR platform='vault-browser'`,
 		"open folders": `SELECT COUNT(*) FROM drive_vaults WHERE restored=0 OR feed_restored=0`,
 		"list cursors": `SELECT COUNT(*) FROM server_settings WHERE key IN ('orgs_since','erased_since','orgs_fresh_until')`,
 		"old reports":  `SELECT COUNT(*) FROM drive_orgs WHERE seeded=0 AND (report_stale<>0 OR report_due=0)`,
@@ -231,23 +239,154 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if n := r.count(`SELECT COUNT(*) FROM drive_events WHERE action='platform.restore_fenced' AND resource LIKE '%20261223-010203F%rehearsal%ahead of 1 encrypted folders%ended=%1 sessions%'`); n != 1 {
 		t.Error("not in the platform log")
 	}
-	// Again for the same restore: a retry. Whoever signed in since stays signed in.
-	r.exec(`INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES('new','ann','','',?,?)`, time.Now().UTC(), time.Now().Add(time.Hour).UTC())
-	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") || r.count(`SELECT COUNT(*) FROM sessions`) != 1 {
+	// Again for the same restore: a retry.
+	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") {
 		t.Fatalf("again: %v\n%s", err, out)
 	}
-	// Also when two run at the same moment, where only the transaction can tell.
+	fenceAgain := func() (bool, error) { // what a second run at the same moment meets in its transaction
+		st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		r.db.Close()
+		done, err := st.FenceRestored(t.Context(), drive.RestoredFence{Restore: "20261223-010203F"}, "", "")
+		r.db = testdb.Open(t, r.cfg.Database)
+		return done, err
+	}
+	if done, err := fenceAgain(); err != nil && !errors.Is(err, store.ErrFenceSessions) || done {
+		t.Fatalf("at the same moment: %v %v", done, err)
+	}
+	// Used since, it may be a backup of that use that was restored: the old label is no answer.
+	now := time.Now().UTC()
+	for name, q := range map[string][3]any{
+		"a sign-in":       {`INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES('new','ann','','',?,?)`, now, now.Add(time.Hour)},
+		"a linked device": {`INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used) VALUES('new','ann',?,'Phone','ios','new',?,1)`, fenceOrg, now.Format(time.RFC3339Nano)},
+		"activity":        {`INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES('new','ann','file.created','f',?,?)`, now.Add(time.Second).Format(time.RFC3339Nano), fenceOrg},
+		"a server ran":    {`DELETE FROM server_settings WHERE key=? AND ?<>''`, drive.RestoreReplaySetting, "x"},
+	} {
+		r.exec(q[0].(string), q[1:]...)
+		if out, err = r.run(confirmed("20261223-010203F")); !errors.Is(err, drive.ErrFenceUsed) || !strings.Contains(err.Error(), "-restore-id of its own") || !strings.Contains(out, "Since then: ") {
+			t.Fatalf("%s: %v\n%s", name, err, out)
+		}
+		if done, err := fenceAgain(); err == nil || done {
+			t.Fatalf("%s, at the same moment: %v %v", name, done, err)
+		}
+		if name == "a sign-in" && r.count(`SELECT COUNT(*) FROM sessions`) != 1 {
+			t.Fatal("the refusal ended a session")
+		}
+		r.exec(`DELETE FROM sessions`)
+		r.exec(`DELETE FROM drive_devices WHERE id='new'`)
+		r.exec(`DELETE FROM drive_events WHERE id='new'`)
+		r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1',CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING`, drive.RestoreReplaySetting)
+	}
+	r.exec(`INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES('new','ann','','',?,?)`, now, now.Add(time.Hour))
+	if out, err = r.run(confirmed("20261224-010203F")); err != nil || !strings.Contains(out, "\nDone.") || r.count(`SELECT COUNT(*) FROM sessions`) != 0 {
+		t.Fatalf("another restore: %v\n%s", err, out)
+	}
+}
+
+// What offline devices are told after a fence. A link that was live is unknown, and one that was to
+// wipe is neither told to nor forgotten, until KyIdentity has sent the account's state again.
+func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
+	r := newRestored(t)
+	ago := func(days int) int64 { return time.Now().AddDate(0, 0, -days).Unix() }
+	for _, user := range []string{"still-off", "back", "off-later", "deleted-later"} {
+		status := map[bool]string{true: "active", false: "inactive"}[strings.HasSuffix(user, "later")]
+		r.exec(`INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,directory_rev,created_at,updated_at,org_id) VALUES(?,?,?,'','user',?,'kysignon',?,5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`,
+			user, user, user+"@local.test", status, "sub-"+user, fenceOrg)
+	}
+	token := func(user, platform string, revoked, wipe int64) string {
+		name := fmt.Sprintf("%s-%s-%d-%d", user, platform, revoked, wipe)
+		r.exec(`INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used,revoked_at,wipe) VALUES(?,?,?,'x',?,?,?,?,?,?)`,
+			name, user, fenceOrg, platform, fenceHash("kyd_"+name), time.Now().UTC().Format(time.RFC3339Nano), time.Now().Unix(), revoked, wipe)
+		return "kyd_" + name
+	}
+	stillOff, stillOffPC := token("still-off", "ios", ago(200), 3), token("still-off", "windows", ago(2), 3)
+	back, backPC := token("back", "android", ago(200), 3), token("back", "linux", ago(2), 3)
+	offLater, offLaterPC, deletedLater := token("off-later", "ios", 0, 0), token("off-later", "macos", 0, 0), token("deleted-later", "ios", 0, 0)
+	lost, asked, lifted := token("back", "ios", ago(3), 1), token("ann", "ios", ago(3), 2), token("ann", "linux", ago(3), 3)
+	r.exec(`INSERT INTO drive_ended_devices(hash,ended,wipe) VALUES(?,?,1)`, fenceHash("kyd_gone"), ago(300))
+	if out, err := r.run(confirmed("one")); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
 	st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done, err := st.FenceRestored(t.Context(), drive.RestoredFence{Restore: "20261223-010203F"}, "", "")
-	if st.Close(); err != nil && !errors.Is(err, store.ErrFenceSessions) || done {
-		t.Fatalf("at the same moment: %v %v", done, err)
+	t.Cleanup(func() { st.Close() })
+	const held, unknown = "try again", "unknown"
+	want := func(when, token string, want any) {
+		t.Helper()
+		_, err := st.Drive().DeviceUser(t.Context(), token, func(string, *drive.DeviceKey) error { return nil })
+		var told drive.ErrDeviceRevoked
+		var got any
+		switch {
+		case errors.As(err, &told):
+			got = told
+		case errors.Is(err, drive.ErrHeld):
+			got = held
+		case errors.Is(err, drive.ErrDenied):
+			got = unknown
+		}
+		if got != want {
+			t.Errorf("%s, %s: %v (%v), want %v", when, token, got, err, want)
+		}
 	}
-	if out, err = r.run(confirmed("20261224-010203F")); err != nil || !strings.Contains(out, "\nDone.") || r.count(`SELECT COUNT(*) FROM sessions`) != 0 {
-		t.Fatalf("another restore: %v\n%s", err, out)
+	wipe, only := drive.ErrDeviceRevoked{Wipe: true}, drive.ErrDeviceRevoked{}
+	disabledBefore := func(when string, off, on any) {
+		t.Helper()
+		for _, d := range []string{stillOff, stillOffPC} {
+			want(when, d, off)
+		}
+		want(when, backPC, on)
+		if on == only { // told so for 30 days, then nothing
+			on = unknown
+		}
+		want(when, back, on)
+		want(when+": a wipe somebody confirmed", lost, wipe)
+		want(when+": one not confirmed yet", asked, drive.ErrDeviceRevoked{WipePending: true})
+		want(when+": active again before the backup", lifted, only)
+		want(when+": deleted before the backup", "kyd_gone", wipe)
 	}
+	disabledBefore("fenced", held, held)
+	for _, d := range []string{offLater, offLaterPC, deletedLater} {
+		want("fenced", d, unknown)
+	}
+	// The organizations and the deleted accounts are read again. That says nothing about a disabled one.
+	r.exec(`DELETE FROM server_settings WHERE key=?`, drive.RestoreReplaySetting)
+	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, drive.OrgsFreshUntil, fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+	disabledBefore("lists read", held, held)
+	update := func(user string, rev int64, active, paused bool) {
+		t.Helper()
+		if _, err := st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{ID: user, Provider: "kysignon", Subject: "sub-" + user, Username: user, Email: user + "@local.test", Active: active, Paused: paused, Revision: rev}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The app is off for the org: that says nothing about the person.
+	update("still-off", 5, false, true)
+	update("back", 6, false, true)
+	disabledBefore("app off", held, held)
+	// KyIdentity sends every account again: the disabled one at the revision it had.
+	update("still-off", 5, false, false)
+	update("back", 7, true, false)
+	update("off-later", 6, false, false)
+	disabledBefore("sent again", wipe, only)
+	want("disabled after the backup", offLater, wipe)
+	want("disabled after the backup", offLaterPC, wipe)
+	// The list of deleted accounts is read from the start.
+	if err := st.Users().EraseDirectoryUser(t.Context(), "sub-deleted-later", fenceOrg, 6); err != nil {
+		t.Fatal(err)
+	}
+	want("deleted after the backup", deletedLater, wipe)
+	// Disabled once more: a link that ended long ago is not part of that.
+	update("back", 8, false, false)
+	want("disabled again", back, unknown)
+	want("disabled again", backPC, wipe)
+	if err := st.Drive().PruneDevices(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	want("after the hourly clean-up", stillOff, wipe)
 }
 
 // Each doubt stops it before it changes anything.

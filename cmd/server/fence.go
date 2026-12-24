@@ -86,6 +86,9 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		return fmt.Errorf("the database served %s, this configuration %s: is it the right one?", cmp.Or(strings.Join(r.Cells, ","), "no cell"), in.confirm)
 	}
 	if r.Fence != nil && r.Fence.Restore == in.fence.Restore {
+		if r.Used != nil {
+			return usedSince(r.Fence, r.Used)
+		}
 		fmt.Fprintf(out, "Already done for %s on %s. Nothing was changed.\n", r.Fence.Restore, r.Fence.At.Format(time.RFC3339))
 		return nil
 	}
@@ -106,6 +109,9 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 	}
 	defer st.Close()
 	done, err := st.FenceRestored(ctx, in.fence, fmt.Sprintf("ended=%q witness_ahead=%d witness_unsure=%d folders=%d", strings.Join(r.Ends, ", "), len(groups.Ahead), len(groups.Unsure), r.Folders), app)
+	if errors.Is(err, drive.ErrFenceUsed) {
+		return usedSince(&in.fence, err)
+	}
 	if errors.Is(err, store.ErrFenceSessions) {
 		return fmt.Errorf("%w. Stop every KyDrive server and anything else that uses it, then run this again", err)
 	}
@@ -118,6 +124,10 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 	}
 	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start.")
 	return nil
+}
+
+func usedSince(f *drive.RestoredFence, err error) error {
+	return fmt.Errorf("%w. If it was restored again since, give this restore a -restore-id of its own instead of %q. If not, it is fenced and there is nothing to do", err, f.Restore)
 }
 
 // fenceReport prints what a fence would do, on a session that cannot write.
@@ -149,6 +159,9 @@ func fenceReport(ctx context.Context, cfg *config.Config, app string, out io.Wri
 	fmt.Fprintf(out, "Cells: %s\nSchema: %d (this release: %d)\nNewest activity: %s\nCustomers: %d\n", strings.Join(r.Cells, ","), r.Schema, r.Known, r.LastEvent, r.Customers)
 	if r.Fence != nil {
 		fmt.Fprintf(out, "Last fenced: %s, for %s\n", r.Fence.At.Format(time.RFC3339), r.Fence.Restore)
+		if r.Used != nil {
+			fmt.Fprintf(out, "Since then: %v\n", r.Used)
+		}
 	}
 	fmt.Fprintf(out, "Would end: %s\nWould close: %d encrypted folders\n", strings.Join(r.Ends, ", "), r.Folders)
 	switch {

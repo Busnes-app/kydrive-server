@@ -55,6 +55,38 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND platform<>? AND revoked_at>? AND wipe<>? AND NOT (`+wipeForbidden+`)`,
 		wipeEnded, s.nowTime().Unix(), user, VaultBrowserPlatform, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
+	if err != nil {
+		return err
+	}
+	return settleWipes(ctx, tx, user, wipeEnded)
+}
+
+// FenceDevices ends the links of a restored multi-tenant database and keeps what was said about
+// ended ones. The account of a disabled person may be active again since the backup, or still be
+// disabled: neither may be guessed, as one erases files wrongly and the other loses the wipe. A wipe
+// that somebody confirmed holds whatever the account is now, as that link never comes back.
+func FenceDevices(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE platform=?`, VaultBrowserPlatform); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN `+accessEnded("drive_devices.user_id")+` THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END WHERE wipe=?`, wipeUnread, wipeNone, wipeEnded); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE revoked_at=0`, now.Unix(), linkRestored)
+	return err
+}
+
+// AccessBack drops what a restore left open about user's devices: KyIdentity says that the account
+// is active, so they are only unlinked.
+func (s *Store) AccessBack(ctx context.Context, tx *sql.Tx, user string) error {
+	if s == nil {
+		return nil
+	}
+	return settleWipes(ctx, tx, user, wipeNone)
+}
+
+func settleWipes(ctx context.Context, tx *sql.Tx, user string, wipe int) error {
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND wipe=?`, wipe, user, wipeUnread)
 	return err
 }
 
@@ -119,11 +151,11 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 // told from now on. A browser follows its own sign-in and is told nothing. A device already
 // recorded keeps its record.
 func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
-	wipes := `((` + phoneOf("d") + ` AND ` + orgGone("d") + `) OR d.wipe=? OR (d.wipe=? AND ` + accessEnded("d.user_id") + `))`
+	wipes := `((` + phoneOf("d") + ` AND ` + orgGone("d") + `) OR d.wipe=? OR (d.wipe IN (?,?) AND ` + accessEnded("d.user_id") + `))`
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
 SELECT d.hash,CASE WHEN d.revoked_at>0 AND NOT `+wipes+` THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN `+wipes+` THEN 1 ELSE 0 END
 FROM drive_devices d WHERE d.platform<>? AND `+where+` ON CONFLICT(hash) DO NOTHING`,
-		append([]any{wipeNow, wipeEnded, s.nowTime().Unix(), wipeNow, wipeEnded, VaultBrowserPlatform}, args...)...)
+		append([]any{wipeNow, wipeEnded, wipeUnread, s.nowTime().Unix(), wipeNow, wipeEnded, wipeUnread, VaultBrowserPlatform}, args...)...)
 	return err
 }
 
