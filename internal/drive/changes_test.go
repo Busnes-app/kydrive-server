@@ -356,7 +356,7 @@ var noChange = map[string]string{
 	"RevokeServiceToken":         "credential",
 	"RevokeUserCredentials":      "credential",
 	"EndUserAccess":              "credential",
-	"AccessBack":                 "credential",
+	"AccessRead":                 "credential",
 	"DropOldWipes":               "credential",
 	"EraseUserAccess":            "credential",
 	"KeepFinalWipes":             "credential",

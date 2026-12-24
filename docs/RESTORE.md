@@ -224,8 +224,9 @@ out. One that was to delete its copies at that time still does so:
 
 - if somebody confirmed "sign out and delete" for it, or its account or organization was
   deleted for good: at its next contact;
-- if its account was disabled: once step 6 has shown that it still is. Until then the device gets "try
-  again" and keeps its files. If the account is active again, the device is only signed out.
+- if its account was disabled, then or earlier: once step 6 has shown that it is disabled now. Until
+  then the device gets "try again" and keeps its files. If the account is active, the device is only
+  signed out, and a removal the person had asked for but not confirmed waits for them again.
 
 An account that was disabled or deleted after the backup is treated the same way once KyIdentity has
 sent it.

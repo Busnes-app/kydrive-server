@@ -45,7 +45,8 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// They are dated anew, so that they are told to wipe for all of deviceEndedKeep.
+// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. A wipe the person had
+// asked for stays asked for, should the access come back.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
@@ -53,40 +54,34 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND platform<>? AND revoked_at>? AND wipe<>? AND NOT (`+wipeForbidden+`)`,
-		wipeEnded, s.nowTime().Unix(), user, VaultBrowserPlatform, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
-	if err != nil {
+	if err := s.AccessRead(ctx, tx, user); err != nil {
 		return err
 	}
-	return settleWipes(ctx, tx, user, wipeEnded)
+	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
+WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`,
+		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
+	return err
 }
 
-// FenceDevices ends the links of a restored multi-tenant database and keeps what was said about
-// ended ones. The account of a disabled person may be active again since the backup, or still be
-// disabled: neither may be guessed, as one erases files wrongly and the other loses the wipe. A wipe
-// that somebody confirmed holds whatever the account is now, as that link never comes back.
+// FenceDevices ends the links of a restored multi-tenant database and keeps what was said about ended
+// ones. What depends on the account waits (wipeUnread): guessing it erases files wrongly or loses the
+// wipe. One that somebody confirmed holds whatever the account is now, as that link never comes back.
 func FenceDevices(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE platform=?`, VaultBrowserPlatform); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN `+accessEnded("drive_devices.user_id")+` THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END WHERE wipe=?`, wipeUnread, wipeNone, wipeEnded); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE revoked_at=0`, now.Unix(), linkRestored)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=CASE WHEN revoked_at=0 THEN CAST(? AS BIGINT) ELSE revoked_at END,
+wipe=CASE WHEN revoked_at=0 THEN 6 WHEN wipe IN (3,4) THEN wipe+10 ELSE wipe END`, now.Unix())
 	return err
 }
 
-// AccessBack drops what a restore left open about user's devices: KyIdentity says that the account
-// is active, so they are only unlinked.
-func (s *Store) AccessBack(ctx context.Context, tx *sql.Tx, user string) error {
+// AccessRead ends the wait after a restore for user's devices: KyIdentity has sent the account.
+func (s *Store) AccessRead(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
 	}
-	return settleWipes(ctx, tx, user, wipeNone)
-}
-
-func settleWipes(ctx context.Context, tx *sql.Tx, user string, wipe int) error {
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND wipe=?`, wipe, user, wipeUnread)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=wipe-10 WHERE user_id=? AND wipe>=10`, user)
 	return err
 }
 
@@ -100,9 +95,10 @@ var (
 
 // DropOldWipes, in the transaction that ends user's access and before it changes the account, takes
 // back which of what an earlier disabling said about their devices. That was lifted when the account
-// became active again. An account that is still disabled keeps it. A mark that stays is needed: it
-// is all that tells a device whose link ended more than deviceRevokedKeep ago. The row lock keeps
-// another replica from changing the account meanwhile.
+// became active again. A wipe the person had asked for is kept, as they can confirm it once their
+// access is back (wipeQueuedKept). What an account that is still disabled was told stays. A mark that
+// stays is needed: it is all that tells a device whose link ended more than deviceRevokedKeep ago.
+// The row lock keeps another replica from changing the account meanwhile.
 func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user, which string) error {
 	if s == nil {
 		return nil
@@ -110,7 +106,8 @@ func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user, which string
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET status=status WHERE id=?`, user); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND wipe=? AND `+which+` AND NOT (`+accessEnded("drive_devices.user_id")+`)`, wipeNone, user, wipeEnded)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (3,13) THEN 0 ELSE 5 END
+WHERE user_id=? AND (wipe IN (3,4,13,14) OR wipe=2 AND revoked_at>?) AND `+which+` AND NOT (`+accessEnded("drive_devices.user_id")+`)`, user, s.nowTime().Add(-deviceRevokedKeep).Unix())
 	return err
 }
 
@@ -151,11 +148,11 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 // told from now on. A browser follows its own sign-in and is told nothing. A device already
 // recorded keeps its record.
 func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
-	wipes := `((` + phoneOf("d") + ` AND ` + orgGone("d") + `) OR d.wipe=? OR (d.wipe IN (?,?) AND ` + accessEnded("d.user_id") + `))`
+	wipes := `((` + phoneOf("d") + ` AND ` + orgGone("d") + `) OR d.wipe=1 OR (d.wipe IN (3,4,13,14) AND ` + accessEnded("d.user_id") + `))`
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
 SELECT d.hash,CASE WHEN d.revoked_at>0 AND NOT `+wipes+` THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN `+wipes+` THEN 1 ELSE 0 END
 FROM drive_devices d WHERE d.platform<>? AND (`+where+`) ON CONFLICT(hash) DO NOTHING`,
-		append([]any{wipeNow, wipeEnded, wipeUnread, s.nowTime().Unix(), wipeNow, wipeEnded, wipeUnread, VaultBrowserPlatform}, args...)...)
+		append([]any{s.nowTime().Unix(), VaultBrowserPlatform}, args...)...)
 	return err
 }
 

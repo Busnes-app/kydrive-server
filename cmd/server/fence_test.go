@@ -353,6 +353,7 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	back, backPC := token("back", "android", ago(200), 3), token("back", "linux", ago(2), 3)
 	offLater, offLaterPC, deletedLater := token("off-later", "ios", 0, 0), token("off-later", "macos", 0, 0), token("deleted-later", "ios", 0, 0)
 	lost, asked, lifted := token("back", "ios", ago(3), 1), token("ann", "ios", ago(3), 2), token("ann", "linux", ago(3), 3)
+	askedOff, askedBack := token("still-off", "linux", ago(40), 4), token("back", "macos", ago(40), 4)
 	r.exec(`INSERT INTO drive_ended_devices(hash,ended,wipe) VALUES(?,?,1)`, fenceHash("kyd_gone"), ago(300))
 	if out, err := r.run(confirmed("one")); err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -381,29 +382,28 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 		}
 	}
 	wipe, only := drive.ErrDeviceRevoked{Wipe: true}, drive.ErrDeviceRevoked{}
-	disabledBefore := func(when string, off, on any) {
+	disabledBefore := func(when string, off, on, onAsked any) {
 		t.Helper()
+		want(when+": a wipe not confirmed when it was disabled", askedOff, off)
+		want(when+": a wipe not confirmed when it was disabled", askedBack, onAsked)
 		for _, d := range []string{stillOff, stillOffPC} {
 			want(when, d, off)
 		}
 		want(when, backPC, on)
-		if on == only { // told so for 30 days, then nothing
-			on = unknown
-		}
 		want(when, back, on)
 		want(when+": a wipe somebody confirmed", lost, wipe)
 		want(when+": one not confirmed yet", asked, drive.ErrDeviceRevoked{WipePending: true})
-		want(when+": active again before the backup", lifted, only)
 		want(when+": deleted before the backup", "kyd_gone", wipe)
 	}
-	disabledBefore("fenced", held, held)
+	disabledBefore("fenced", held, held, held)
+	want("fenced: active again before the backup", lifted, held)
 	for _, d := range []string{offLater, offLaterPC, deletedLater} {
 		want("fenced", d, unknown)
 	}
 	// The organizations and the deleted accounts are read again. That says nothing about a disabled one.
 	r.exec(`DELETE FROM server_settings WHERE key=?`, drive.RestoreReplaySetting)
 	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, drive.OrgsFreshUntil, fmt.Sprint(time.Now().Add(time.Hour).Unix()))
-	disabledBefore("lists read", held, held)
+	disabledBefore("lists read", held, held, held)
 	update := func(user string, rev int64, active, paused bool) {
 		t.Helper()
 		if _, err := st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{ID: user, Provider: "kysignon", Subject: "sub-" + user, Username: user, Email: user + "@local.test", Active: active, Paused: paused, Revision: rev}); err != nil {
@@ -413,12 +413,12 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	// The app is off for the org: that says nothing about the person.
 	update("still-off", 5, false, true)
 	update("back", 6, false, true)
-	disabledBefore("app off", held, held)
+	disabledBefore("app off", held, held, held)
 	// KyIdentity sends every account again: the disabled one at the revision it had.
 	update("still-off", 5, false, false)
 	update("back", 7, true, false)
 	update("off-later", 6, false, false)
-	disabledBefore("sent again", wipe, only)
+	disabledBefore("sent again", wipe, only, drive.ErrDeviceRevoked{WipePending: true})
 	want("disabled after the backup", offLater, wipe)
 	want("disabled after the backup", offLaterPC, wipe)
 	// The list of deleted accounts is read from the start.
@@ -426,9 +426,9 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("deleted after the backup", deletedLater, wipe)
-	// Disabled once more: a link that ended long ago is not part of that.
+	// Disabled once more: as without a restore, what an earlier disabling said counts again.
 	update("back", 8, false, false)
-	want("disabled again", back, unknown)
+	want("disabled again", back, wipe)
 	want("disabled again", backPC, wipe)
 	if err := st.Drive().PruneDevices(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)

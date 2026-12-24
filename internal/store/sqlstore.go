@@ -709,7 +709,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			// password, agent or service token or linked computer minted before (by an intruder, say).
 			// A pause is not the person's: what it refuses works again when it is lifted.
 			if status == "active" {
-				if err := u.store.drive.AccessBack(ctx, tx, id); err != nil {
+				if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
 					return nil, err
 				}
 			}

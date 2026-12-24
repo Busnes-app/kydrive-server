@@ -225,7 +225,7 @@ func (s *Server) handlePendingWipes(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, out)
 }
 
-// handleWipeDevice confirms a queued wipe: the device, revoked in the last 30 days, wipes the
+// handleWipeDevice confirms a queued wipe (drive.PendingWipes): the device wipes the
 // next time it reaches the server. A wipe erases the device's files, so it needs a step-up for this device, spent here.
 func (s *Server) handleWipeDevice(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.credentialActor(w, r)
