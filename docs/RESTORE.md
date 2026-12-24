@@ -48,7 +48,9 @@ The restore reset also marks every vault restored. Members can still read a rest
 but it takes no new version, upload, deletion, membership change or editing session until a
 member's device replays the vault records written after the snapshot
 (`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A removal made after the snapshot is
-restored this way, so a removed member stays removed.
+restored this way, so a removed member stays removed. The restored groups may still list them, or
+with a higher role: the web app then gives nobody their access back by itself. It names them to a
+manager, who corrects the group or lets them in again.
 
 Tell the people who use the drive:
 

@@ -420,12 +420,13 @@ func TestVaultWorkspaceMembers(t *testing.T) {
 	var got struct {
 		Workspace string                  `json:"workspace"`
 		Members   []drive.WorkspaceMember `json:"members"`
+		Replayed  []int64                 `json:"replayed"`
 	}
 	if err := json.Unmarshal(w.call(w.ed, "GET", "/api/vaults/"+id+"/workspace-members", nil, 200).Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
 	want := []drive.WorkspaceMember{{User: "usr_upmgr", Name: "upmgr", Role: "manager"}, {User: "usr_upthird", Name: "upthird", Role: "reader"}, {User: "usr_upzed", Name: "upzed", Role: "editor"}}
-	if got.Workspace != w.ws || !slices.Equal(got.Members, want) {
+	if got.Workspace != w.ws || !slices.Equal(got.Members, want) || got.Replayed == nil || len(got.Replayed) > 0 {
 		t.Fatalf("members %+v, want %+v in %s", got, want, w.ws)
 	}
 	third := linkSigned(t, w.srv, loginAsExisting(t, w.srv, w.st, "upthird"), api.DeviceOriginForTest(w.srv))

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,7 +32,8 @@ type keyringHarness struct {
 	pk  string
 	now time.Time
 	n   int
-	sub string // the subject of the latest sign-in
+	sub string         // the subject of the latest sign-in
+	say map[string]any // said in every ID token, over what signIn says
 }
 
 func newKeyringHarness(t *testing.T) *keyringHarness {
@@ -75,6 +77,7 @@ func (h *keyringHarness) signIn(back string, claim map[string]any) (session *htt
 	if claim != nil {
 		claims["keyring_handoff"] = claim
 	}
+	maps.Copy(claims, h.say)
 	h.f.idToken = h.f.sign(h.t, "", claims)
 	r := httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/callback?code=local&state="+q.Get("state"), nil)
 	for _, c := range w.Result().Cookies() {
@@ -334,6 +337,32 @@ func TestKeyringApproveFlag(t *testing.T) {
 		}
 		wantStepUp(t, h.approve(session, vb), "after the successful approval")
 	})
+}
+
+// The role this sign-in gives decides, not the one the account had before it: an administrator has no
+// handoff from the first sign-in on, and somebody who is none any more has one again.
+func TestKeyringFollowsTheRoleOfThisSignIn(t *testing.T) {
+	h := newKeyringHarness(t)
+	ring := keyringClaim(true)
+	ring["org_id"] = testStaffOrg
+	signIn := func(want bool, roles ...string) *http.Cookie {
+		t.Helper()
+		h.say = map[string]any{"sub": "staff-1", "preferred_username": "staff-1", "org_id": testStaffOrg, "roles": roles}
+		session, cb := h.signIn("/", ring)
+		if cb.Code != 302 || session == nil {
+			t.Fatalf("sign-in: %d %s", cb.Code, cb.Body)
+		}
+		var b keyringhandoff.Binding
+		if w := h.claim(session); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &b) != nil || b.HandoffExpected != want {
+			t.Fatalf("with roles %v: %d %s, want a handoff %v", roles, w.Code, w.Body, want)
+		}
+		return session
+	}
+	wantStepUp(t, h.approve(signIn(false, "kydrive.admin"), "vault-browser"), "a new administrator")
+	if w := h.approve(signIn(true), "vault-browser"); w.Code != 200 {
+		t.Fatalf("no administrator any more: %d %s", w.Code, w.Body)
+	}
+	wantStepUp(t, h.approve(signIn(false, "kydrive.admin"), "vault-browser"), "an administrator again")
 }
 
 // A member who still holds a session cookie (a locked screen, a stale cookie) must be able to

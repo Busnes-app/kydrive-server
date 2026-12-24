@@ -801,6 +801,9 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		}
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
+			return err
+		}
 		out, args := s.linkOver(at)
 		// The purge that records what a deleted org's devices are told may still be waiting.
 		if err := s.recordGoneDevices(ctx, tx, out, args...); err != nil {

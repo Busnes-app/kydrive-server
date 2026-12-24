@@ -304,6 +304,16 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	}
 	check(manager, latest, true, 204)
 	check(member, latest, false, 404) // the removal stays applied
+	// The workspace's groups are the backup's and may still have the removed member, so a manager's
+	// browser is told which records came back: it adds nobody whom those took out.
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO drive_workspace_vaults(org_id,workspace,vault_id) SELECT org_id,workspace,id FROM drive_vaults WHERE id=?`, create.Vault); err != nil {
+		t.Fatal(err)
+	}
+	var listed struct{ Replayed []int64 }
+	json.Unmarshal(request(manager, "GET", path+"/workspace-members", nil, 200).Body.Bytes(), &listed)
+	if !slices.Equal(listed.Replayed, []int64{3, 4, 5}) {
+		t.Fatalf("records given back: %v", listed.Replayed)
+	}
 	replay(manager, nil, latest, 409) // and the mark is gone
 	var log drive.VaultHistory
 	json.Unmarshal(request(manager, "GET", path+"/records", nil, 200).Body.Bytes(), &log)

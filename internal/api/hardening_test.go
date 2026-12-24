@@ -314,8 +314,8 @@ func TestDirectoryWebhookStatusCodes(t *testing.T) {
 	if u, err := st.Users().GetUserBySSO(context.Background(), "kysignon", "s1"); err != nil || u.Username != "web" {
 		t.Fatalf("valid delivery not applied: %+v %v", u, err)
 	}
-	st.Close() // an outage is a 500 so the sender retries
-	if w := call(user("s2", "web2"), secret); w.Code != http.StatusInternalServerError {
+	st.Close() // an outage is a 503, so KyIdentity sends the event again
+	if w := call(user("s2", "web2"), secret); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("store outage: %d %s", w.Code, w.Body)
 	}
 }
