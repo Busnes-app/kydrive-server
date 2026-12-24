@@ -4,6 +4,16 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
+  checked, sealed with a key only the account has, and at the next opening reads only what is new.
+  Nothing is shown from it alone: every opening still compares the whole of it with the witness's
+  signed answer of that moment, and a workspace that is refused is read again from the start. On a
+  50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
+  opening in a browser, the first one after the members change, and the first one after some updates
+  read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
+  and a changed password delete them, and so does a browser that was removed or signed out from
+  elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
+  off is finished when KyDrive is next opened.
 - **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
   startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
   direct connection behaves as before.
@@ -106,9 +116,8 @@ Interface and behaviour changes, newest first.
   now asks only for what is new since its last check, starting with the last entry it verified.
   If the answer does not start with that entry, it reads the whole history once more, and only
   that counts. The page shows only what it verified itself; if the server changed something older,
-  the next opening, or another device, notices it. With 2,000 files on a 50 Mbit/s line a refresh
-  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s. Opening a workspace after
-  loading the page still reads all of it.
+  another device, or the next opening that reads everything, notices it. With 2,000 files on a 50 Mbit/s line a refresh
+  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s.
 - **Saving to an encrypted workspace takes about half as long.** The page asked for the same
   things several times in each check, one after another. It now asks once and asks for things
   that don't depend on each other together. A small file needs 28 rounds of requests instead of

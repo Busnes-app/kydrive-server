@@ -268,9 +268,16 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		return b.restore(in.Recovery, in.Upload, in.Passphrase)
 	case "treeReset":
-		var in struct{ Vault string }
+		// Whole drops the feed the last check left too, after a refusal: the next one reads all of it.
+		var in struct {
+			Vault string
+			Whole bool
+		}
 		if err := json.Unmarshal(input, &in); err != nil || !vaultclient.ValidID(in.Vault) {
 			return nil, errors.New("Choose a vault")
+		}
+		if in.Whole {
+			b.kept = nil
 		}
 		b.tree, b.treeVault = vaultclient.NewTree(in.Vault), in.Vault
 		b.generation++
@@ -785,12 +792,13 @@ func main() {
 	select {}
 }
 
-// register installs the two JavaScript entry points.
+// register installs the JavaScript entry points.
 func register(b *browser) {
 	js.Global().Set("kyDriveVault", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return envelope(b.invoke(args[0].String(), json.RawMessage(args[1].String())))
 	}))
 	registerAsync(b)
+	registerStored(b)
 	// kyDriveVaultBytes(action, handle, Uint8Array) carries stream bytes without JSON:
 	// sealWrite and linkSealWrite return ciphertext, openWrite and linkOpenWrite plaintext,
 	// as {bytes} or {error}.

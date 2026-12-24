@@ -108,13 +108,15 @@ type Reference struct {
 	cfg     Config
 	storage Storage
 	// Kept is the feed the last open verified, nil in a new Reference. A caller that holds it for
-	// the next open of the same account, in memory only, saves reading it again: over a
+	// the next open of the same account, in memory or sealed (vaultclient.SealFeed), saves reading it again: over a
 	// FeedContinuer that open reads only what came after it, and a refusal counts only from the whole
 	// feed. It is nil after a refusal, so the next open reads the whole feed, except Behind (another
 	// device just wrote): a caller asks again, and believes that only without Kept.
 	// What a continued open shows is what this device verified. A server that changed an entry
 	// before the last one kept is refused by the next open that reads the whole feed.
-	Kept      *vaultclient.Tree
+	Kept *vaultclient.Tree
+	// Store: Kept can be sealed (vaultclient.Tree.Storable).
+	Store     bool
 	continued bool // the last open continued Kept
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
@@ -437,7 +439,9 @@ func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultcl
 			return nil, nil, err
 		}
 	}
-	tree = vaultclient.NewTree(r.vault())
+	if tree = vaultclient.NewTree(r.vault()); r.Store {
+		tree.Storable()
+	}
 	parts, more := t.(FeedParts)
 	for {
 		// A part that fails takes the ones before it along: nothing of this tree is kept or shown.
