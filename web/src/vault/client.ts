@@ -464,7 +464,8 @@ export class VaultSession {
   // account's key, until the server acknowledges it: a reply lost after the commit resumes with
   // the same key on the next unlock (the server takes the same registration again). Without a keyring,
   // which holds it, it stays here until the person confirms that they saved it (recoverySaved), so a
-  // reload before that shows it again. null: another device has registered a newer one since.
+  // reload before that shows it again. null: another device has registered a newer one since,
+  // or the server can't take it now and may not have it any more, so there is nothing to confirm yet.
   private async registerRecovery(): Promise<string | null> {
     const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
     const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
@@ -474,7 +475,7 @@ export class VaultSession {
     const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
     try { await this.api('POST', '/api/vault-recovery', upload); } catch (e) {
       if (!sent || !(e instanceof HttpError)) throw e;
-      if (e.status === 429) return made.recovery; // too many reloads: the server has it already
+      if (e.status === 429) return await this.serverHasRecovery(made.upload) ? made.recovery : null; // too many reloads
       if (e.status !== 409) throw e;
       this.recoverySaved();
       return null;
@@ -482,6 +483,12 @@ export class VaultSession {
     if (this.keys) this.recoverySaved();
     else try { localStorage.setItem(pendingName(this.user), SENT + made.sealed); } catch { /* storage full: it stays as not sent */ }
     return made.recovery;
+  }
+  // serverHasRecovery is true only if the server holds exactly this registration: one that was
+  // restored from a backup may have lost it.
+  private async serverHasRecovery(upload: unknown): Promise<boolean> {
+    const has = await this.api('GET', '/api/vault-recovery').catch(() => null);
+    return record(has) && record(upload) && JSON.stringify([has.record, has.copy]) === JSON.stringify([upload.record, upload.copy]);
   }
   // recoverySaved forgets the recovery key here once the person has it.
   recoverySaved() { localStorage.removeItem(pendingName(this.user)); }

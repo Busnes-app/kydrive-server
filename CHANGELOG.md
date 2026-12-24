@@ -26,6 +26,12 @@ Interface and behaviour changes, newest first.
   first payment from KyIdentity's list of organizations. As documented, links open seven days after
   it, and without a payment there are none. Payments from before the update are read once, so
   KyDrive and KyIdentity can be updated in either order (`docs/PUBLIC-LINKS.md`).
+- **Delete everything keeps what others still use.** A folder shared only with somebody who is gone
+  is deleted with its owner's My files, but no longer with a file or folder inside it that is
+  shared with an active colleague: that one is handed on to them.
+- **A recovery key is shown again only if the server has it.** While a new one wasn't confirmed yet
+  and the server refused another try for the moment, the page took it for saved. It now looks first,
+  and otherwise registers it at the next opening.
 - **Hosted servers have no folders for KyIdentity groups.** A group's folder has only editors, and
   only a manager can encrypt a folder, so on a hosted server, which stores only encrypted files, it
   never opened. The server no longer makes such folders and leaves out of the list those that

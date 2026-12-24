@@ -433,7 +433,7 @@ export class FakeVault {
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
       return json(null, 204);
     }
-    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', keyring_envelope: this.recoveryBody?.keyring_envelope });
+    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
       const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
