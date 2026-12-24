@@ -215,6 +215,10 @@ func TestRestoreKeepsFinalWipes(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE drive_orgs SET status='deleted' WHERE id='gone'`); err != nil {
 		t.Fatal(err)
 	}
+	// What reading that deletion says to the org's phones (drive endGoneOrg).
+	if _, err := s.db.ExecContext(ctx, `UPDATE drive_devices SET wipe=1,revoked_at=? WHERE hash='org-gone'`, now); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ResetAfterRestore(ctx); err != nil {
 		t.Fatal(err)
 	}
