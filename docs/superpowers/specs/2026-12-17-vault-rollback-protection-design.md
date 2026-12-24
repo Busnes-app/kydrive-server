@@ -649,13 +649,18 @@ creates anything:
 - another vault in that workspace, and that vault in another workspace;
 - no vault: the page makes no new one by itself;
 - a workspace shown as not encrypted, whatever the page has heard about encryption on this server. It never
-  shows the readable view there.
+  shows the readable view there. Shared with me opens and offers nothing of such a workspace, and no readable
+  file is copied or moved into it.
+
+When it refuses, the page reads the list of workspaces once more by itself, once per chosen workspace.
 
 The way out is for managers, by their own choice, and only for the first two answers about the workspace
-itself (another vault, or none): they type the workspace's name. What they accept is that one vault, or one
-new one, for as long as the page is unlocked. The remembered vault stays until the files of the other one
+itself (another vault, or none): they type the workspace's name. What they accept is the one vault they were
+shown, for as long as the page is unlocked, or one attempt to make a new one; if the server shows something
+else by then, they are asked again. A vault known in another workspace is refused without a question. The remembered vault stays until the files of the other one
 were shown, so a server that then calls the workspace readable is still refused. It then moves to an entry
-that nothing reads (`kydrive-vault-workspace-was:…`). Nothing is deleted on the server. A wipe removes both.
+that nothing reads (`kydrive-vault-workspace-was:…`). Nothing is deleted on the server. A wipe removes both, and a tab still open then keeps nothing
+anew and shows no files.
 
 What this doesn't do:
 

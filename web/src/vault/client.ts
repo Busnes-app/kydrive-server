@@ -281,10 +281,10 @@ async function together<T>(work: Promise<T>[]): Promise<T[]> {
 
 // VaultRefused is a vault the rollback check closed: nothing is shown, and what was goes.
 export class VaultRefused extends Error {}
-// OtherVaultShown: the server gives a workspace another vault than the one this browser knows there,
+// OtherVaultShown: the server gives workspace another vault than the one this browser knows there,
 // or none (now is '').
 export class OtherVaultShown extends VaultRefused {
-  constructor(readonly now: string) { super('This is not the encrypted folder this browser knows in this workspace. Do not add files here; tell your administrator.'); }
+  constructor(readonly workspace: string, readonly now: string) { super('This is not the encrypted folder this browser knows in this workspace. Do not add files here; tell your administrator.'); }
 }
 // NotRecorded is a check that got no answer from the account's record (unrecorded; an older record
 // than its witness signed, seen_behind, is a refusal). Like a lost connection it
@@ -350,6 +350,8 @@ export class VaultSession {
   // is made) a manager accepted in place of the known one, per workspace, until its check passed.
   private place: { workspace: string; vault: string } | null = null;
   private given = new Map<string, string>();
+  // making are the workspaces a vault is being created for: none is what the server still shows there.
+  private making = new Set<string>();
   private assured: Assurance = { notRecorded: false, held: false, reduced: false, warning: '', signIn: false, accountCap: false };
   private checkpoints = new Map<string, Checkpoint | null>();
   // newest is each feed log's witness checkpoint, asked for after this check read the feed (null: the
@@ -802,19 +804,24 @@ export class VaultSession {
   // of vaults refuses, since the new vault could never be recorded or opened.
   async createWorkspaceVault(workspace: string): Promise<string> {
     this.expectKnown(workspace, '');
-    this.close();
-    const rec = this.b.call<VaultRecord>('createVault');
-    const owner = this.b.call<Pin>('identity');
-    await this.roomForVault(rec.vault, owner);
-    await this.commit(rec.vault, rec);
-    const p = this.pins();
-    p.vaults[rec.vault] = owner;
-    this.savePins(p);
-    await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
-    this.made.set(workspace, rec.vault);
-    this.mine.add(rec.vault);
-    if (this.given.has(workspace)) this.given.set(workspace, rec.vault);
-    return rec.vault;
+    // A choice of none is used up by this one attempt: a failed one needs another choice.
+    const chosen = this.given.delete(workspace);
+    this.making.add(workspace);
+    try {
+      this.close();
+      const rec = this.b.call<VaultRecord>('createVault');
+      const owner = this.b.call<Pin>('identity');
+      await this.roomForVault(rec.vault, owner);
+      await this.commit(rec.vault, rec);
+      const p = this.pins();
+      p.vaults[rec.vault] = owner;
+      this.savePins(p);
+      await this.api('PUT', `/api/vaults/${rec.vault}/workspace`, { workspace });
+      this.made.set(workspace, rec.vault);
+      this.mine.add(rec.vault);
+      if (chosen) this.given.set(workspace, rec.vault);
+      return rec.vault;
+    } finally { this.making.delete(workspace); }
   }
 
   // expectVault refuses another vault than the one this page has just created for the workspace or
@@ -827,13 +834,15 @@ export class VaultSession {
   }
   // expectKnown is the part of it that outlives the page; vault is '' for none.
   expectKnown(workspace: string, vault: string) {
-    const known = knownVault(this.user, workspace);
-    if (known !== null && known !== vault && this.given.get(workspace) !== vault) throw new OtherVaultShown(vault);
+    // First what no choice gets past, so that nobody is asked for one.
     const mine = placeName(this.user, '');
     for (let i = 0; vault && i < localStorage.length; i++) {
       const k = localStorage.key(i)!;
       if (k.startsWith(mine) && k !== mine + workspace && localStorage.getItem(k) === vault) throw new VaultRefused(ELSEWHERE);
     }
+    const known = knownVault(this.user, workspace);
+    if (known === null || known === vault || this.given.get(workspace) === vault || !vault && this.making.has(workspace)) return;
+    throw new OtherVaultShown(workspace, vault);
   }
   // giveVault is a manager's confirmed choice of what the server shows now. The known vault stays the
   // workspace's until the other one's files are shown, so nothing else gets past it meanwhile.
@@ -841,6 +850,8 @@ export class VaultSession {
   // keepPlace keeps the open vault as its workspace's. Another tab may have kept one since the
   // opening began, so it looks again. One given up goes to an entry of its own first.
   private keepPlace(vault: string) {
+    // Another tab was told to forget everything: this one keeps nothing anew and shows no files.
+    if (!this.hasKey()) { this.lock(); throw new DeviceWiped(); }
     if (this.place?.vault !== vault) return;
     const { workspace } = this.place;
     this.expectKnown(workspace, vault);

@@ -2540,7 +2540,7 @@ describe('EncryptedDrive', () => {
     expect(s.assurance()).toMatchObject({ reduced: true, fresh: false });
   });
 
-  it('refuses another vault than the new one, and the new one elsewhere, until it was shown or the session is locked', async () => {
+  it('refuses another vault than the new one, and the new one elsewhere, until its first check passed or the session is locked', async () => {
     const other = '7b0c0000-0000-4000-8000-000000000000', wrong = 'shows another encrypted workspace than the one this browser has just created';
     const s = await fresh(), first = await s.createWorkspaceVault('w1');
     expect(() => s.expectVault('w1', other)).toThrow(wrong);

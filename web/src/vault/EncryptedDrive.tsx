@@ -164,6 +164,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   }, [canEdit]);
 
   const fail = useCallback((e: unknown) => {
+    // Late news of what the server showed in a workspace that was left, or no longer shows.
+    if (e instanceof OtherVaultShown && (e.workspace !== shown.current.workspace || e.now !== (shown.current.vault ?? ''))) return;
     // What closes the workspace (on open, or on a later refresh or write) takes it off the screen:
     // its files are no longer vouched for, so the view drops them, the folder's name with them, and
     // shows only why. A check that got no answer (a lost connection, NotRecorded, a workspace that
@@ -240,7 +242,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       await s.loadTree();
       return w;
     });
-    if (shown.current.vault !== vault) return;
+    if (shown.current.workspace !== id || shown.current.vault !== vault) return;
     setWaiting(left.waiting); setUndecided(left.undecided); setParent(''); setPath([]); setTrash(false);
     show(s, '', false);
     setNotice(s.restoreNotice());
@@ -252,7 +254,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     let live = true;
     setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') {
-      if (knownVault(user, workspace.id) !== null) setOther(new OtherVaultShown(''));
+      if (knownVault(user, workspace.id) !== null) setOther(new OtherVaultShown(workspace.id, ''));
       setPhase('needs-manager');
       return;
     }
@@ -315,8 +317,11 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     setBusy(true); setMessage('');
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
   }
-  // The list of workspaces may be older than what another tab kept: it is read once more.
-  useEffect(() => { if (other) onBound(); }, [other]);
+  // The list of workspaces may be older than what another tab kept: it is read once more, and only
+  // once until another workspace is chosen, or a server that alternates would keep the page reading.
+  const readAgain = useRef('');
+  useEffect(() => { readAgain.current = ''; }, [workspace.id]);
+  useEffect(() => { if (other && readAgain.current !== other.workspace) { readAgain.current = other.workspace; onBound(); } }, [other]);
   // A manager facing older files sees Accept the restored copy only with an operator notice the
   // device accepts (rollback spec §5.1).
   useEffect(() => {
@@ -330,12 +335,12 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const accept = (o: RestoreOffer) => session && run(async () => {
     await serial(() => session.acceptRestart(o)); setRolled(null); setOffer(null); setDiscard(null); await open(session);
   });
-  // replace opens what the server shows in place of the vault this browser knows, after the manager
-  // typed the workspace's name.
-  const replace = () => session && run(async () => {
-    const { workspace: id, vault } = shown.current;
-    binding.delete(id);
-    session.giveVault(id, vault ?? ''); setOther(null); await open(session);
+  // replace opens what the manager saw the server show (seen) in place of the vault this browser
+  // knows, after they typed the workspace's name. The choice is for that one: if the server shows
+  // something else by now, open refuses it again.
+  const replace = (seen: OtherVaultShown) => session && run(async () => {
+    binding.delete(seen.workspace);
+    session.giveVault(seen.workspace, seen.now); setOther(null); await open(session);
   });
   const acceptRestored = async (o: RestoreOffer) => {
     if (o.notice && await confirm({ title: 'Accept the restored copy?', confirm: 'Accept the restored copy', danger: true, body: <>
@@ -378,8 +383,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   });
   // act runs a tree change and shows the verified result.
   const act = (action: (s: VaultSession) => Promise<unknown>) => {
-    const vault = shown.current.vault;
-    return session && run(() => serial(async () => { if (shown.current.vault !== vault) throw new VaultChanged(); await action(session); show(session); }));
+    const { workspace: id, vault } = shown.current;
+    return session && run(() => serial(async () => { if (shown.current.workspace !== id || shown.current.vault !== vault) throw new VaultChanged(); await action(session); show(session); }));
   };
 
   const keyStep = (work: (s: VaultSession) => Promise<string | null | void>) => session && run(async () => {
@@ -418,9 +423,9 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // vault, the session refuses it once another is open, and a batch stops when its workspace
   // is left.
   function upload(tree: Tree | Promise<Tree>) {
-    const s = session, dest = shown.current.vault;
+    const s = session, { workspace: id, vault: dest } = shown.current;
     if (!s || !dest) return;
-    const left = () => shown.current.vault !== dest;
+    const left = () => shown.current.workspace !== id || shown.current.vault !== dest;
     // Listed in the session's turn: during another's check the tree is empty.
     const list = () => { if (!left()) showNow.current(s); };
     const target = parent;
@@ -545,7 +550,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         <div className="button-row"><button className="btn-danger" disabled={busy} onClick={() => void acceptRestored(offer)}>Accept the restored copy</button></div>
       </>}
     </section>
-    : other ? <OtherVault now={other.now ? 'other' : 'none'} name={workspace.name} busy={busy} onCheck={onBound} onReplace={workspace.role === 'manager' ? () => void replace() : undefined} />
+    : other ? <OtherVault now={other.now ? 'other' : 'none'} name={workspace.name} busy={busy} onCheck={onBound} onReplace={workspace.role === 'manager' ? () => void replace(other) : undefined} />
     : refused ? <section className="panel" role="alert" aria-labelledby="vault-refused-heading">
       <h2 id="vault-refused-heading">Can't check this workspace</h2>
       <p className="alert alert-error">{refused.message}</p>

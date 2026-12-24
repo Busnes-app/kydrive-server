@@ -73,6 +73,18 @@ describe('hosted (e2e_only) web client', () => {
     expect(urls.filter(isRefused)).toEqual([]);
   });
 
+  it('app: Shared with me knows whose browser it is', async () => {
+    server(false);
+    localStorage.setItem('kydrive-vault-workspace:u1:w1', 'v');
+    const { App } = await import('./App');
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /Shared with me/ }));
+    expect(await screen.findByText('draft.txt')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'This isn\'t the encrypted folder this browser knows' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Budgets' })).toBeNull();
+    localStorage.clear();
+  });
+
   it('drive: never shows the plaintext view or requests a refused route', async () => {
     for (const [vault, title] of [[{ enabled: false }, 'Encrypted files are unavailable on this server right now'], [vaultOn, 'Encrypted files only']] as const) {
       const urls = server(true, vault);

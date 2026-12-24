@@ -372,7 +372,10 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   // A workspace this browser knows as encrypted never gets the plaintext view, whatever the server says.
   if (current?.role && userId && !current.vault && !encrypted && knownVault(userId, current.id) !== null) {
     return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
-      {vaultConfig === undefined ? <p role="status">Loading…</p> : <OtherVault now="readable" name={current.name} busy={busy} onCheck={() => void run(async () => {})} />}</section>;
+      {vaultConfig === undefined ? <p role="status">Loading…</p> : <OtherVault now="readable" name={current.name} busy={busy} onCheck={() => void run(async () => {
+        setVaultConfig(vaultConfigFrom(await response(await fetch('/api/vault/config'))));
+        setPlaintext(p => { const next = new Set(p); next.delete(current.id); return next; });
+      })} />}{message && <Alert>{message}</Alert>}</section>;
   }
   // Hosted never shows the plaintext view of a workspace with files: only a state saying why.
   if (hosted && current?.role && vaultConfig !== undefined && !(userId && encrypted)) {
@@ -454,7 +457,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version; earlier versions stay in Version history. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}; other files still upload.</p>
       {clash.names.length > 1 && <ul className="drive-conflict-list" aria-label="Files that already exist">{clash.names.map((n, i) => <li key={i}>{n}</li>)}</ul>}
     </Dialog>}
-    {dialog && current && <MoveDialog {...dialog} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
+    {dialog && current && <MoveDialog {...dialog} user={userId} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
     {sharing && <ShareDialog {...sharing} hosted={hosted} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
     {history && <Versions file={history.file} versions={history.versions} busy={busy} canRestore={canEdit && !history.file.trashed} canDelete={canPurge}
       onClose={() => setHistory(null)}

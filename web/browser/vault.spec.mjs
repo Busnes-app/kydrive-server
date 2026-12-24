@@ -345,7 +345,7 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   await context.close();
 });
 
-test('refuses a workspace whose encrypted folder the server no longer shows, until its manager says otherwise', async ({ browser }, info) => {
+test('refuses a workspace whose encrypted folder the server no longer shows, and opens it again once it does', async ({ browser }, info) => {
   test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
   test.setTimeout(120000);
   expect(keyed, 'the vault test above ran').toBeTruthy();
@@ -353,11 +353,12 @@ test('refuses a workspace whose encrypted folder the server no longer shows, unt
   await withRecord(context);
   // What the server says of the workspace: another vault, none, or files that are not encrypted.
   let shows = {};
-  const writes = [];
+  const foreign = randomUUID(), asked = [], writes = [];
   await context.route(/\/api\/drive\/workspaces(\?|$)/, async route => {
     const answer = await route.fetch(), list = await answer.json();
     await route.fulfill({ response: answer, json: list.map(w => ({ ...w, ...shows })) });
   });
+  context.on('request', r => { if (r.url().includes(foreign)) asked.push(`${r.method()} ${r.url()}`); });
   context.on('request', r => { if (r.method() !== 'GET' && /\/api\/(vaults|drive\/workspaces)\b/.test(r.url())) writes.push(r.url()); });
   const tab = await context.newPage(), refusal = tab.getByRole('alert', { name: "This isn't the encrypted folder this browser knows" });
   const open = async (as) => {
@@ -378,12 +379,13 @@ test('refuses a workspace whose encrypted folder the server no longer shows, unt
   await expect(refusal.getByText('shows this workspace as not encrypted')).toBeVisible({ timeout: 20000 });
   await expect(refusal.getByRole('button')).toHaveText(['Check again']);
   await expect(tab.locator('input[type=file]')).toHaveCount(0);
-  await open({ vault: randomUUID(), role: 'editor' });
+  await open({ vault: foreign, role: 'editor' });
   await expect(refusal.getByText('shows a different one')).toBeVisible({ timeout: 20000 });
   await expect(refusal.getByRole('button')).toHaveText(['Check again']);
   await open({ vault: '', items: 0 });
   await expect(refusal.getByText('shows none')).toBeVisible({ timeout: 20000 });
   expect(writes.filter(u => !u.includes(before[0][1]))).toEqual([]); // no new vault
+  expect(asked).toEqual([]); // and nothing read from the other one
   await refusal.getByRole('button', { name: 'Start a new encrypted folder…' }).click();
   const dialog = tab.getByRole('dialog'), go = dialog.getByRole('button', { name: 'Start a new encrypted folder' });
   await expect(go).toBeDisabled();

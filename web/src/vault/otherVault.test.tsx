@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { FakeLocks, FakeVault } from './fake.test-support';
-import { OtherVaultShown, VaultSession, fingerprint, resetVaultSession } from './client';
+import { DeviceWiped, OtherVaultShown, VaultSession, fingerprint, resetVaultSession } from './client';
 import type { Workspace } from '../pages/drive/client';
 
 let fake: FakeVault;
 vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
 const { EncryptedDrive } = await import('./EncryptedDrive');
 const { Drive } = await import('../pages/Drive');
+const { OtherVault } = await import('./OtherVault');
 
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const PASSPHRASE = 'correct horse battery staple';
@@ -106,6 +107,42 @@ describe('the vault this browser knows in a workspace', () => {
     expect(known('w1')).toBe(vault);
   });
 
+  it('names a vault this browser knows elsewhere before it asks for any choice', async () => {
+    const { s, vault, other } = await opened();
+    know('w2', other);
+    expect(() => s.expectVault('w1', other)).toThrow('knows this encrypted folder in another workspace');
+    s.giveVault('w1', other);
+    expect(() => s.expectVault('w1', other)).toThrow('knows this encrypted folder in another workspace');
+    expect(known('w1')).toBe(vault);
+  });
+
+  it('needs a new choice of none after a new vault failed, and after it was made', async () => {
+    const { s } = await opened();
+    s.giveVault('w1', '');
+    vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch'); });
+    await expect(s.createWorkspaceVault('w1')).rejects.toThrow('Failed to fetch');
+    vi.stubGlobal('fetch', fake.fetch);
+    expect(() => s.expectKnown('w1', '')).toThrow(OtherVaultShown);
+    await expect(s.createWorkspaceVault('w1')).rejects.toBeInstanceOf(OtherVaultShown);
+    expect(made()).toBe(0);
+    s.giveVault('w1', '');
+    const making = s.createWorkspaceVault('w1');
+    expect(() => s.expectKnown('w1', '')).not.toThrow(); // the page may look again meanwhile
+    const next = await making;
+    expect(() => s.expectKnown('w1', '')).toThrow(OtherVaultShown);
+    expect(() => s.expectVault('w1', next)).not.toThrow();
+  });
+
+  it('is not kept anew by a tab still open when another tab was told to forget everything', async () => {
+    const { s, vault, other } = await opened();
+    s.giveVault('w1', other);
+    await view(s, 'w1', other);
+    localStorage.clear();
+    expect(() => s.confirmReduced()).toThrow(DeviceWiped);
+    expect([localStorage.length, s.isUnlocked()]).toEqual([0, false]);
+    expect(vault).not.toBe(other);
+  });
+
   it('is each account\'s own', async () => {
     const { vault, other } = await opened();
     const theirs = new VaultSession('u2', config, fake.bridge);
@@ -157,12 +194,181 @@ describe('a workspace whose vault changed', () => {
     expect(fake.requests.some(r => r.method === 'DELETE')).toBe(false);
   });
 
+  it('opens nothing when the server shows something else than what the manager saw', async () => {
+    const { vault, other } = await opened();
+    const give = vi.spyOn(VaultSession.prototype, 'giveVault');
+    const { rerender } = render(page({ vault: other }));
+    await unlock();
+    await screen.findByRole('heading', { name: TITLE });
+    fireEvent.click(screen.getByRole('button', { name: 'Use the folder the server shows…' }));
+    fireEvent.change(screen.getByLabelText(/Type the workspace name/), { target: { value: 'Team' } });
+    const form = screen.getByRole('dialog').querySelector('form')!;
+    rerender(page({}));
+    fireEvent.submit(form);
+    expect(await screen.findByText(/The server now shows none/)).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull(); // the name is typed again for what is shown now
+    expect(give).not.toHaveBeenCalled();
+    give.mockRestore();
+    expect([known('w1'), made()]).toEqual([vault, 0]);
+  });
+
+  it('starts one new vault however often the choice is sent', async () => {
+    await opened();
+    const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), give = vi.spyOn(VaultSession.prototype, 'giveVault'), onBound = vi.fn();
+    render(page({}, { onBound }));
+    await unlock();
+    await screen.findByRole('heading', { name: TITLE });
+    onBound.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new encrypted folder…' }));
+    fireEvent.change(screen.getByLabelText(/Type the workspace name/), { target: { value: 'Team' } });
+    const form = screen.getByRole('dialog').querySelector('form')!;
+    fireEvent.submit(form); fireEvent.submit(form);
+    await waitFor(() => expect(onBound).toHaveBeenCalled());
+    expect([create.mock.calls.length, give.mock.calls.length]).toEqual([1, 1]);
+    create.mockRestore(); give.mockRestore();
+  });
+
+  it('asks again after a new vault failed and the workspace is opened once more', async () => {
+    const { vault } = await opened();
+    const { rerender } = render(page({}));
+    await unlock();
+    await screen.findByRole('heading', { name: TITLE });
+    const real = fake.fetch;
+    vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => { if (o?.method === 'POST' && String(i).endsWith('/records')) throw new TypeError('Failed to fetch'); return real(i, o); });
+    confirmBy('Start a new encrypted folder', 'Team');
+    expect(await screen.findByText('Failed to fetch')).toBeTruthy();
+    vi.stubGlobal('fetch', real);
+    rerender(page({ id: 'w-known', vault }));
+    expect(await screen.findByText(/knows this encrypted folder in another workspace/)).toBeTruthy();
+    rerender(page({}));
+    expect(await screen.findByRole('heading', { name: TITLE })).toBeTruthy();
+    expect(made()).toBe(0);
+  });
+
+  it('reads the list again by itself only once while the server alternates, and once more for another workspace', async () => {
+    const { other } = await opened();
+    const onBound = vi.fn();
+    const { rerender } = render(page({ vault: other }, { onBound }));
+    await unlock();
+    await screen.findByText(/shows a different one/);
+    for (let i = 0; i < 3; i++) {
+      rerender(page({}, { onBound }));
+      await screen.findByText(/The server now shows none/);
+      rerender(page({ vault: other }, { onBound }));
+      await screen.findByText(/shows a different one/);
+    }
+    expect(onBound).toHaveBeenCalledTimes(1);
+    know('w9', 'known');
+    rerender(page({ id: 'w9' }, { onBound }));
+    await screen.findByText(/The server now shows none/);
+    expect(onBound).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(onBound).toHaveBeenCalledTimes(3);
+    rerender(page({ id: 'w8', role: 'reader' }, { onBound })); // one that is as it was
+    await screen.findByText(/A manager of this workspace must open it once/);
+    rerender(page({ id: 'w9' }, { onBound }));
+    await screen.findByText(/The server now shows none/);
+    expect(onBound).toHaveBeenCalledTimes(4);
+  });
+
+  it('takes no choice while something else is under way', () => {
+    const onReplace = vi.fn(), at = (busy: boolean) => <OtherVault now="none" name="Team" busy={busy} onCheck={() => {}} onReplace={onReplace} />;
+    const { rerender } = render(at(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new encrypted folder…' }));
+    fireEvent.change(screen.getByLabelText(/Type the workspace name/), { target: { value: 'Team' } });
+    rerender(at(true));
+    const form = screen.getByRole('dialog').querySelector('form')!;
+    fireEvent.submit(form);
+    expect(onReplace).not.toHaveBeenCalled();
+    rerender(at(false));
+    fireEvent.submit(form);
+    expect(onReplace).toHaveBeenCalledTimes(1);
+  });
+
+  // hold keeps the first answer whose URL matches until it is let go.
+  function hold(url: RegExp) {
+    let reached = () => {}, go = () => {}, done = false;
+    const asked = new Promise<void>(r => { reached = r; }), held = new Promise<void>(r => { go = r; });
+    vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => {
+      if (!done && url.test(String(i))) { done = true; reached(); await held; }
+      return fake.fetch(i, o);
+    });
+    return { asked, go };
+  }
+
+  it('asks nothing under another workspace with the same vault before that one was checked itself', async () => {
+    const { other } = await opened(); // never opened here, so it asks
+    const { VaultSession } = await import('./client');
+    const loads = vi.spyOn(VaultSession.prototype, 'loadTree');
+    const { rerender } = render(page({ id: 'w3', vault: other }));
+    const { asked, go } = hold(new RegExp(other));
+    await unlock();
+    await asked;
+    rerender(page({ id: 'w4', name: 'Elsewhere', vault: other }));
+    let checks = 0;
+    const look = new MutationObserver(() => { if (!checks && screen.queryByRole('heading', { name: 'Nothing earlier to compare with' })) checks = loads.mock.calls.length; });
+    look.observe(document.body, { childList: true, subtree: true });
+    go();
+    await waitFor(() => expect(checks).toBeGreaterThan(0));
+    look.disconnect(); loads.mockRestore();
+    expect(checks).toBe(2);
+  });
+
+  it('says nothing about a workspace that was left meanwhile', async () => {
+    const { vault, other } = await opened();
+    localStorage.removeItem('kydrive-vault-workspace:u1:w1');
+    const { rerender } = render(page({ vault }));
+    const { asked, go } = hold(new RegExp(vault));
+    await unlock();
+    await asked;
+    rerender(page({ id: 'w5', role: 'reader' }));
+    know('w1', other); // another tab kept another one
+    go();
+    await new Promise(r => setTimeout(r, 50));
+    expect(screen.getByText(/A manager of this workspace must open it once/)).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: TITLE })).toBeNull();
+  });
+
+  it('never shows the files under another workspace that the server gives the same vault', async () => {
+    const { vault } = await opened();
+    const { rerender } = render(page({ vault }));
+    const { asked, go } = hold(new RegExp(vault));
+    await unlock();
+    await asked;
+    const seen: string[] = [], look = new MutationObserver(() => seen.push(document.body.textContent ?? ''));
+    rerender(page({ id: 'w2', name: 'Elsewhere', vault }));
+    look.observe(document.body, { childList: true, subtree: true, characterData: true });
+    go();
+    expect(await screen.findByText(/knows this encrypted folder in another workspace/)).toBeTruthy();
+    look.disconnect();
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.filter(t => t.includes('No files here yet'))).toEqual([]);
+  });
+
+  it('stops an upload when another workspace that the server gives the same vault is chosen', async () => {
+    const { vault } = await opened();
+    const send = vi.spyOn(VaultSession.prototype, 'upload');
+    const { rerender } = render(page({ vault }));
+    await unlock();
+    await screen.findByText('No files here yet');
+    const { asked, go } = hold(/uploads/);
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['1'], 'one.txt'), new File(['2'], 'two.txt')] } });
+    await asked;
+    rerender(page({ id: 'w2', name: 'Elsewhere', vault }));
+    go();
+    expect(await screen.findByText(/knows this encrypted folder in another workspace/)).toBeTruthy();
+    await Promise.allSettled(send.mock.results.map(r => r.value));
+    await new Promise(r => setTimeout(r, 50));
+    expect(send.mock.calls.length).toBe(1);
+    send.mockRestore();
+  });
+
   it.each(['reader', 'editor'])('gives a %s no way out, only whom to ask', async (role) => {
     const { other } = await opened();
     render(page({ vault: other, role, kind: 'shared' }));
     await unlock();
     expect(await screen.findByRole('heading', { name: TITLE })).toBeTruthy();
-    expect(screen.getByText(/Tell your administrator, or ask a manager of this workspace/)).toBeTruthy();
+    expect(screen.getByText(/Tell your administrator, or ask a manager of this workspace\. Don't add files here\./)).toBeTruthy();
     expect(screen.getAllByRole('button').map(b => b.textContent)).toEqual(expect.arrayContaining(['Check again']));
     expect(screen.queryByRole('button', { name: /…$/ })).toBeNull();
   });
@@ -257,6 +463,50 @@ describe('a workspace the server shows as not encrypted', () => {
     await refused();
   });
 
+  it('asks the server everything once more with Check again, and says when that failed', async () => {
+    const { vault } = await opened();
+    server({ enabled: false }, { items: 0 });
+    render(<Page hosted={false} />);
+    await refused();
+    expect(screen.getByText(/somebody changed the server\. Tell your administrator\. Don't add files here\.$/)).toBeTruthy();
+    vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch'); });
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(await screen.findByText('Failed to fetch')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: TITLE })).toBeTruthy();
+    // The server shows the folder again and has encryption on again.
+    const answers = async (i: RequestInfo | URL, o?: RequestInit) => {
+      const url = String(i);
+      if (url === '/api/vault/config') return Response.json(config);
+      if (url === '/api/drive/workspaces') return Response.json([ws({ vault })]);
+      return url.startsWith('/api/drive/') ? Response.json(url === '/api/drive/personal-workspace' ? {} : []) : fake.fetch(i, o);
+    };
+    vi.stubGlobal('fetch', answers);
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await unlock();
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+  });
+
+  it('opens it encrypted again with Check again after the server had claimed readable files', async () => {
+    const { vault } = await opened();
+    fake.bindStatus = 409;
+    let shows: Partial<Workspace> = { items: 0 };
+    vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => {
+      const url = String(i);
+      if (url === '/api/vault/config') return Response.json(config);
+      if (url === '/api/drive/workspaces') return Response.json([ws(shows)]);
+      return url.startsWith('/api/drive/') ? Response.json(url === '/api/drive/personal-workspace' ? {} : []) : fake.fetch(i, o);
+    });
+    render(<Page hosted={false} />);
+    await unlock();
+    await screen.findByText(/The server now shows none/);
+    confirmBy('Start a new encrypted folder', 'Team');
+    await refused();
+    shows = { items: 0 };
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    expect(await screen.findByText(/The server now shows none/)).toBeTruthy();
+    expect(known('w1')).toBe(vault);
+  });
+
   it('shows no readable view while the page still asks whether encryption is on', async () => {
     know('w1', 'known');
     let answer = (_: Response) => {};
@@ -266,6 +516,21 @@ describe('a workspace the server shows as not encrypted', () => {
     expect(screen.queryByText('Readable.txt')).toBeNull();
     answer(Response.json(config));
     await refused();
+  });
+
+  it('is not offered for moving a readable file from another one', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/vault/config') return Response.json({ enabled: false });
+      if (url === '/api/drive/workspaces') return Response.json([ws({ items: 1 }), ws({ id: 'w2', name: 'Sealed', kind: 'shared' })]);
+      if (url.startsWith('/api/drive/workspaces/w1/files')) return Response.json([{ id: 'f1', name: 'Readable.txt', parent: '', revision: 1, size: 1, trashed: false }]);
+      return Response.json(url === '/api/drive/personal-workspace' ? {} : []);
+    }));
+    know('w2', 'known');
+    render(<Page hosted={false} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for Readable.txt' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Move' }));
+    expect([...(await screen.findByLabelText('Workspace') as HTMLSelectElement).options].map(o => o.text)).toEqual(['Team']);
   });
 
   it('stays readable where this account never knew it as encrypted', async () => {
