@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Tabs } from '@base-ui/react/tabs';
 import { Database, Trash2 } from 'lucide-react';
 import { Alert } from '../components/Alert';
+import { useStepUp } from '../components/StepUp';
 import { change, record, response } from './drive/client';
 import { GuestLinkSettings } from './GuestLinkSettings';
 import { DevicePolicySettings } from './Devices';
@@ -19,6 +20,7 @@ function trashDays(v: unknown): number {
 // TrashRetention is the drive-wide trash purge age; a workspace's own trash setting overrides it.
 export const TrashRetention: React.FC = () => {
   const [days, setDays] = useState<number | null>(null);
+  const [stepUp, stepUpNode] = useStepUp();
   const [saved, setSaved] = useState<number | null>(null);
   const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
@@ -42,7 +44,7 @@ export const TrashRetention: React.FC = () => {
     setBusy(true);
     setError('');
     try {
-      const d = trashDays(await change(trashURL, 'PUT', { trash_days: days }));
+      const d = trashDays(await stepUp(() => change(trashURL, 'PUT', { trash_days: days })));
       setDays(d);
       setSaved(d);
     } catch (err) {
@@ -73,6 +75,7 @@ export const TrashRetention: React.FC = () => {
         </p>
       )}
       {error && <div style={{ marginTop: '.75rem' }}><Alert>{error}</Alert></div>}
+      {stepUpNode}
     </section>
   );
 };

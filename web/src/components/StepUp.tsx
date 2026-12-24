@@ -8,8 +8,8 @@ import { names } from '../brand';
 type Ask = { method: 'password' | 'sso'; action: string; resolve: (ok: boolean) => void; beforeLeave?: () => void };
 
 // useStepUp runs a request that mints a credential outliving the session (service token,
-// linked computer, guest link, backup key or capsule) or wipes a device. When the server answers
-// step_up_required it asks the user
+// linked computer, guest link, backup key or capsule), wipes a device or, on a hosted server, changes
+// an administrator setting. When the server answers step_up_required it asks the user
 // to confirm it's them and retries once: by password in place, or through KyIdentity, which
 // leaves the page and returns to it. beforeLeave saves what the return needs to finish the action.
 export function useStepUp(): [<T>(action: () => Promise<T>, beforeLeave?: () => void) => Promise<T>, ReactNode] {
@@ -21,7 +21,7 @@ export function useStepUp(): [<T>(action: () => Promise<T>, beforeLeave?: () => 
     try { return await action(); } catch (e) {
       if (!(e instanceof HttpError) || e.code !== 'step_up_required') throw e;
       const method = e.method === 'sso' ? 'sso' : 'password';
-      if (!await new Promise<boolean>(resolve => setAsk({ method, action: e.action, resolve, beforeLeave }))) throw new Error('Nothing was created because you did not confirm it was you.');
+      if (!await new Promise<boolean>(resolve => setAsk({ method, action: e.action, resolve, beforeLeave }))) throw new Error('Nothing was changed because you did not confirm it was you.');
       return action();
     }
   }, []);

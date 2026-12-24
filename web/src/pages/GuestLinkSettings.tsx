@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Link2 } from 'lucide-react';
 import { change, record, response } from './drive/client';
 import { Alert } from '../components/Alert';
+import { useStepUp } from '../components/StepUp';
 
 const policyURL = '/api/drive/guest-links-policy';
 
@@ -15,6 +16,7 @@ export function GuestLinkSettings() {
   const [policy, setPolicy] = useState<GuestPolicy | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [stepUp, stepUpNode] = useStepUp();
 
   useEffect(() => {
     void (async () => {
@@ -31,7 +33,7 @@ export function GuestLinkSettings() {
     if (!policy) return;
     setBusy(true); setError('');
     try {
-      const v = await change(policyURL, 'PUT', policy);
+      const v = await stepUp(() => change(policyURL, 'PUT', policy));
       if (!guestPolicy(v)) throw new Error('Unexpected server response');
       setPolicy(v);
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the guest link setting'); } finally { setBusy(false); }
@@ -48,5 +50,6 @@ export function GuestLinkSettings() {
       <div><button className="btn-secondary" disabled={busy}>Save guest links</button></div>
       {error && <Alert>{error}</Alert>}
     </form>}
+    {stepUpNode}
   </section>;
 }

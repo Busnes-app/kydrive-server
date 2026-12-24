@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Network } from 'lucide-react';
 import { change, record, response } from './drive/client';
 import { Alert } from '../components/Alert';
+import { useStepUp } from '../components/StepUp';
 
 const networksURL = '/api/settings/rate-limit-networks';
 
@@ -17,6 +18,7 @@ export function OfficeNetworks() {
   const [status, setStatus] = useState<ExemptStatus | null>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [stepUp, stepUpNode] = useStepUp();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
@@ -38,7 +40,7 @@ export function OfficeNetworks() {
     e.preventDefault();
     setBusy(true); setMessage(''); setError('');
     try {
-      const v = await change(networksURL, 'PUT', { networks: text.split(/[\s,]+/).filter(Boolean).join(',') });
+      const v = await stepUp(() => change(networksURL, 'PUT', { networks: text.split(/[\s,]+/).filter(Boolean).join(',') }));
       if (!exemptStatus(v)) throw new Error('Unexpected server response');
       show(v);
       setMessage(v.networks ? 'Saved. These networks now skip the per-address limit.' : 'Saved. No network skips the limit.');
@@ -68,5 +70,6 @@ export function OfficeNetworks() {
       {status.environment && <><dt>Also set by the server environment</dt><dd className="font-mono">{status.environment.split(',').join(', ')}</dd></>}
       <dt>Requests that skipped the limit</dt><dd>{status.exempted} since the last change or restart</dd>
     </dl>}
+    {stepUpNode}
   </section>;
 }

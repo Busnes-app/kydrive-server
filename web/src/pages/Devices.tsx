@@ -151,6 +151,7 @@ export function DevicePolicySettings() {
   const [rules, setRules] = useState<Policy | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [stepUp, stepUpNode] = useStepUp();
   useEffect(() => { void loadPolicy().then(setRules, (e: unknown) => setError(e instanceof Error ? e.message : 'Could not load the computer settings')); }, []);
 
   const save = async (e: FormEvent) => {
@@ -158,7 +159,7 @@ export function DevicePolicySettings() {
     if (!rules) return;
     setBusy(true); setError('');
     try {
-      const v = await change(policyURL, 'PUT', rules);
+      const v = await stepUp(() => change(policyURL, 'PUT', rules));
       if (!policy(v)) throw new Error('Unexpected server response');
       setRules(v);
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the computer settings'); } finally { setBusy(false); }
@@ -173,5 +174,6 @@ export function DevicePolicySettings() {
       <div><button className="btn-secondary" disabled={busy}>Save computers</button></div>
       {error && <Alert>{error}</Alert>}
     </form>}
+    {stepUpNode}
   </section>;
 }

@@ -625,14 +625,14 @@ func (s *Server) routes() {
 	// recent step-up for the routes that send a capsule, or the key that opens one, off the install.
 	// Method patterns: only the declared method reaches a handler. Export is a POST so the
 	// CSRF check covers a download that carries the whole instance.
-	s.mux.HandleFunc("POST /api/backup/drill", s.platformAdmin(s.capsules(s.handleBackupDrill)))
-	s.mux.HandleFunc("POST /api/backup/export-capsule", s.platformAdmin(s.capsules(s.requireStepUp(s.handleExportCapsule))))
-	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.platformAdmin(s.capsules(s.requireStepUp(s.handlePairRemoteRecovery)))))
-	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.platformAdmin(s.capsules(s.handleRunBackup))))
-	s.mux.HandleFunc("DELETE /api/backup/pairing", s.platformAdmin(s.capsules(s.handleUnpair)))
-	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.platformAdmin(s.capsules(s.requireStepUp(s.handlePinKey)))))
-	s.mux.HandleFunc("PUT /api/backup/schedule", s.platformAdmin(s.capsules(s.handleSetSchedule)))
-	s.mux.HandleFunc("PUT /api/backup/bulk-retention", s.platformAdmin(s.capsules(s.handleSetBulkRetention)))
+	s.mux.HandleFunc("POST /api/backup/drill", s.capsuleAdmin(s.handleBackupDrill))
+	s.mux.HandleFunc("POST /api/backup/export-capsule", s.capsuleAdmin(s.requireStepUp(s.handleExportCapsule)))
+	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.capsuleAdmin(s.requireStepUp(s.handlePairRemoteRecovery))))
+	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.capsuleAdmin(s.handleRunBackup)))
+	s.mux.HandleFunc("DELETE /api/backup/pairing", s.capsuleAdmin(s.handleUnpair))
+	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.capsuleAdmin(s.requireStepUp(s.handlePinKey))))
+	s.mux.HandleFunc("PUT /api/backup/schedule", s.capsuleAdmin(s.handleSetSchedule))
+	s.mux.HandleFunc("PUT /api/backup/bulk-retention", s.capsuleAdmin(s.handleSetBulkRetention))
 	s.mux.HandleFunc("GET /api/backup/status", s.platformAdmin(s.handleBackupStatus))
 
 	// Settings & Theme. The read endpoint tiers its own payload by role.
@@ -705,13 +705,33 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 // is for these three only.
 
 // platformAdmin is an install-wide setting or operation: one for every org.
-func (s *Server) platformAdmin(h http.HandlerFunc) http.HandlerFunc { return s.requireAdmin(h) }
+func (s *Server) platformAdmin(h http.HandlerFunc) http.HandlerFunc {
+	return s.requireAdmin(s.confirmChange(h))
+}
+
+// capsuleAdmin is platformAdmin for the capsule routes, which a multi-tenant server refuses before
+// it asks for a confirmation.
+func (s *Server) capsuleAdmin(h http.HandlerFunc) http.HandlerFunc {
+	return s.requireAdmin(s.capsules(h))
+}
+
+// confirmChange asks for a recent step-up before an administrator's change on a multi-tenant
+// server. A step-up reads the role from KyIdentity again (tokenRole), so a role that was taken away
+// changes nothing more, although the open session can still read.
+func (s *Server) confirmChange(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.multi() && r.Method != http.MethodGet && r.Method != http.MethodHead && !s.stepUpOK(w, r, "") {
+			return
+		}
+		h(w, r)
+	}
+}
 
 // orgAdmin binds the request to one org. On a multi-tenant install staff select it with
 // X-Ky-Org (400 org_required without one it may select) and each read is audited in that
 // org; a single-tenant install ignores the header and binds its one org.
 func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
-	return s.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+	return s.requireAdmin(s.confirmChange(func(w http.ResponseWriter, r *http.Request) {
 		d := s.store.Drive()
 		if d == nil || !d.Multi() {
 			h(w, r)
@@ -739,7 +759,7 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		h(w, r.WithContext(ctx))
-	})
+	}))
 }
 
 // singleTenantAdmin is shared workspace administration, which a multi-tenant install leaves

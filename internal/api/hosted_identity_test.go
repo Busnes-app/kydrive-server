@@ -313,6 +313,58 @@ func TestLosingTheRoleEndsItInOpenSessions(t *testing.T) { // not parallel: newF
 	}
 }
 
+// Every administrator's change asks for a fresh confirmation, which reads the role again. With the
+// role gone and the session still open, the pages can be read until then, but nothing changes.
+func TestAdministratorChangesNeedAConfirmation(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	f.org, f.roles = testStaffOrg, []string{"kydrive.admin"}
+	session := sessionCookie(ssoLogin(t, m.srv, f, "ops", "sid-1"))
+	if session == nil {
+		t.Fatal("no session")
+	}
+	asked := 0
+	for route, class := range adminClass {
+		method, path, found := strings.Cut(route, " ")
+		if !found {
+			method, path = "POST", route
+		}
+		if method == "GET" || class != "platformAdmin" && class != "orgAdmin" {
+			continue
+		}
+		asked++
+		if w := unread(t, m.srv, method, strings.ReplaceAll(path, "{id}", "x"), session); stepUpCode(w) != "sso" {
+			t.Errorf("%s without a confirmation: %d %s", route, w.Code, w.Body)
+		}
+	}
+	if asked < 9 {
+		t.Fatalf("only %d routes were asked", asked)
+	}
+	change := func() *httptest.ResponseRecorder {
+		return send(t, m.srv, "PUT", "/api/drive/trash-retention", `{"trash_days":7}`, session, "")
+	}
+	// The role is taken away in KyIdentity; this session has not heard of it.
+	f.roles = nil
+	if !isAdmin(t, m.srv, session) || stepUpCode(change()) != "sso" {
+		t.Fatal("an open session should read, and be asked before a change")
+	}
+	if w := hostedStepUp(t, m.srv, f, session, "ops"); w.Code != http.StatusFound {
+		t.Fatalf("step-up: %d %s", w.Code, w.Body)
+	}
+	if w := change(); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "Administrator role required") {
+		t.Fatalf("a change after the role was taken away: %d %s", w.Code, w.Body)
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM server_settings WHERE value='7'`); n != 0 {
+		t.Fatal("the refused change was stored")
+	}
+	f.roles = []string{"kydrive.admin"}
+	if w := hostedStepUp(t, m.srv, f, session, "ops"); w.Code != http.StatusFound {
+		t.Fatalf("step-up: %d %s", w.Code, w.Body)
+	}
+	if w := change(); w.Code != http.StatusOK {
+		t.Fatalf("with the role and a confirmation: %d %s", w.Code, w.Body)
+	}
+}
+
 // racingUsers runs before ahead of its first ApplyDirectoryUser.
 type racingUsers struct {
 	store.UserStore
