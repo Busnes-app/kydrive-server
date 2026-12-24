@@ -39,7 +39,7 @@ const (
 	// ends as expired.
 	ReasonSignInAgain = "sign_in_again"
 	// ReasonAccessRevoked: the person or an administrator revoked the account's sign-ins and devices
-	// on purpose, as after a loss. Linked phones erase their files.
+	// on purpose, as after a loss. Linked computers and phones erase their files.
 	ReasonAccessRevoked = "access_revoked"
 )
 

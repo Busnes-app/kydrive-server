@@ -135,8 +135,8 @@ const (
 // linkedDevicesOfSubjectSQL goes by login_at, KyIdentity's time of the proof behind the approval,
 // never by created, this server's. A link from before login_at was kept for these has 0 and counts
 // as older than any. Its second argument adds the links that expired or that a restore ended, its
-// third all phones not yet told to wipe.
-var linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1 AND ` + phoneOf("drive_devices") + `) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
+// third all that are not yet told to wipe.
+const linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
 
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved through a
 // sign-in last proved before a time in whole seconds.
@@ -200,7 +200,7 @@ type LinksEnd int
 const (
 	LinksRevoked LinksEnd = iota // they are unlinked, and keep their files
 	LinksExpired                 // as if their time were up: a plain 401, which asks to link again (linkExpired)
-	LinksWiped                   // phones erase their files; computers are unlinked and keep them
+	LinksWiped                   // they erase their files, as when the account is disabled
 )
 
 // RevokeLinkedDevices ends, in the caller's transaction, the computers and phones whose link
@@ -212,9 +212,9 @@ const (
 // before cutoff (signedOutEverywhere).
 //
 // LinksRevoked and LinksWiped also reach the links that expired, or that a restore ended, before.
-// LinksWiped is somebody's own decision about devices they may have lost, so, like the end of an
-// account (EraseUserAccess), it holds for every phone that is still told something about its link. A
-// policy locked to no wipe makes it LinksRevoked.
+// LinksWiped is somebody's own decision about devices they may have lost, so it holds for every computer
+// and phone that is still told something about its link, like the end of an account for phones
+// (EraseUserAccess). A policy locked to no wipe makes it LinksRevoked.
 func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time, end LinksEnd) (other int, err error) {
 	if s == nil || subject == "" {
 		return 0, nil
@@ -257,13 +257,9 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 	if err != nil {
 		return 0, err
 	}
+	state := map[LinksEnd]int{LinksRevoked: wipeNone, LinksExpired: linkExpired, LinksWiped: wipeNow}[end]
 	for _, d := range devices {
-		state := wipeNone
-		if end == LinksExpired {
-			state = linkExpired
-		}
-		if err = tx.QueryRowContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=CASE WHEN ? AND `+phoneOf("drive_devices")+` THEN 1 ELSE CAST(? AS BIGINT) END WHERE id=? AND org_id=? RETURNING wipe`,
-			now.Unix(), end == LinksWiped, state, d.id, d.org).Scan(&state); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=?`, now.Unix(), state, d.id, d.org); err != nil {
 			return 0, err
 		}
 		action, detail := "device.revoked", d.id+" wipe="+strconv.FormatBool(state == wipeNow)
