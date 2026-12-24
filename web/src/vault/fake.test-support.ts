@@ -27,6 +27,8 @@ type Op = { vault: string; file: string; action: string; revision?: number; kind
 // intent is the write's intent ID, which the fake server keeps with the entry it committed.
 type FeedEntry = { seq: number; op?: Op; version?: { file: string; number: number }; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
 type Head = { log: string; sequence: number };
+// place names the head of a feed with so many entries: a change is signed for one.
+const place = (entries: number) => 'after-' + entries;
 export const feedLog = (vault: string, epoch: number) => epoch === 0 ? 'feed-' + vault : `feed-${vault}-${epoch}`;
 type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
 
@@ -37,7 +39,8 @@ export class FakeVault {
   records = new Map<string, Rec[]>();
   checkpoints = new Map<string, { head: { log: string; sequence: number; hash: string }; issued_ms: number; restored_ms?: number; signature: string }>();
   feed = new Map<string, FeedEntry[]>();
-  versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array }>();
+  // seq is the version's place in the feed: a tree holds it from there on.
+  versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array; seq?: number }>();
   uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[]; done?: boolean }>();
   members: { user_id: string; name: string; role: string }[] = [];
   bound = new Map<string, string>();
@@ -58,7 +61,7 @@ export class FakeVault {
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
   histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
-  // conflicts answers that many tree changes and upload starts 409, as a server whose head moved.
+  // conflicts answers that many tree changes and completions 409, as a server whose head moved.
   conflicts = 0;
   closed: number[] = [];
   private tree = new Map<string, Node>();
@@ -167,8 +170,6 @@ export class FakeVault {
   // cancelAnswer is the server's answer to an intent cancel; null is no answer.
   cancelAnswer: string | null = 'cancelled';
   cancels: string[] = [];
-  // signed is the version or folder change each intent was made for: a cancelled one is refused under any intent.
-  private signed = new Map<string, string>();
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
   // readSeen: the device reads the seen-heads record through the transport before it answers.
@@ -290,17 +291,24 @@ export class FakeVault {
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
     if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
-    const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
-    const cancelled = JSON.parse(localStorage.getItem(cancelledKey) ?? '[]') as string[];
-    const dead = cancelled.map(id => this.signed.get(id) ?? id);
-    if (entries.some(e => e.intent && dead.includes(this.signed.get(e.intent) ?? e.intent))) return { code: 'cancelled_saved' };
+    // As the device: a write called cancelled at the feed's head is kept aside, and told of (late) if the
+    // feed holds it after all.
+    type Aside = { intent_id: string; item: string; base: string };
+    const asideKey = `kydrive-vault-refused:${this.user}:${v}`, here = place(entries.length), holds = (id: string) => entries.some(e => e.intent === id);
+    const before = JSON.parse(localStorage.getItem(asideKey) ?? '[]') as Aside[], aside = before.filter(a => a.base === here);
+    let late = before.find(a => holds(a.intent_id))?.item;
     let held = false;
     for (const key of reading ? [] : Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
-      try { if ((JSON.parse(localStorage.getItem(key)!) as { intent_id: string }).intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
-      if (entries.some(e => e.intent === id)) { localStorage.removeItem(key); continue; }
-      const answer = JSON.parse(await t.cancel(JSON.stringify(id))) as { state?: string };
-      if (answer.state === 'cancelled') { cancelled.push(id); localStorage.setItem(cancelledKey, JSON.stringify(cancelled)); localStorage.removeItem(key); } else held = true;
+      let intent: Aside;
+      try { intent = JSON.parse(localStorage.getItem(key)!) as Aside; if (intent.intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
+      if (holds(id)) { localStorage.removeItem(key); if (intent.item === late) late = undefined; continue; }
+      // Another head: no feed can hold it any more, so the server is not asked.
+      if (intent.base === here) {
+        if ((JSON.parse(await t.cancel(JSON.stringify(id))) as { state?: string }).state !== 'cancelled') { held = true; continue; }
+        aside.push(intent);
+      }
+      localStorage.removeItem(key);
       if (this.record) await t.checkpoint(JSON.stringify(log)); // the feed again, against the new list
     }
     if (!cp || cp.head.sequence > at) return { code: 'behind' };
@@ -308,11 +316,17 @@ export class FakeVault {
     // As the device: a restart past this browser's floor opens only with its own hash acknowledged.
     const restart = entries.filter(e => e.restart).at(-1)?.restart, ack = 'restart-' + this.epoch;
     if (pin && pin.log !== log && !(input.Acknowledge as string[]).includes(ack)) return { code: 'ack_required', ack, acknowledge: restart };
+    if (!reading) { if (aside.length) localStorage.setItem(asideKey, JSON.stringify(aside)); else localStorage.removeItem(asideKey); }
     if (!reading) localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
     if (this.crashAfterFloor && !pin) { this.crashAfterFloor = false; throw new Error('the page stopped'); }
     this.confirmed = true;
-    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...this.reduceUnfloored && !pin && { reduced: true } };
+    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...late && { late }, ...this.reduceUnfloored && !pin && { reduced: true } };
   }
+
+  // held is the version the verified tree has of a file; generation counts the vault's keys, which all
+  // but adding somebody change.
+  private held(file: string) { const v = this.versions.get(file); return v && (v.seq ?? 0) <= this.cursor ? v.manifest : undefined; }
+  private generation() { return this.opened.filter(r => r.change && r.change !== 'add').length; }
 
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
@@ -371,8 +385,9 @@ export class FakeVault {
         if (!this.confirmed) throw new Error('unconfirmed tree');
         const v = String(input.Vault), id = Date.now().toString(16).padStart(12, '0') + crypto.randomUUID().replaceAll('-', '').slice(0, 20);
         if (Object.keys(localStorage).some(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) throw new Error('An earlier change is still being checked. Try again shortly.');
-        this.signed.set(id, JSON.stringify(input.Revision ?? input.Op));
-        return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
+        const e = (input.Revision ?? input.Op) as { file: string; after?: string };
+        if (e.after !== place(this.cursor)) throw new Error('The change was signed for another place in the vault feed');
+        return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v, item: e.file, base: e.after }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
       }
       // As the adapter (Session.CheckFeed): a genuine, fresh checkpoint of every epoch, the last one
       // naming the feed's own head, and none of the next epoch.
@@ -403,16 +418,23 @@ export class FakeVault {
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
-      case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); return JSON.stringify(this.versions.get(String(input.file))?.manifest) === JSON.stringify(input); }
+      // As the adapter: the same sealed content under its number, however often it was signed.
+      case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); const held = this.held(String(input.file)); return held?.number === input.number && held?.digest === input.digest; }
+      case 'signRevision': {
+        if (!this.confirmed) throw new Error('unconfirmed tree');
+        if (input.generation !== this.generation()) return { rekeyed: true };
+        if (Number(this.held(String(input.file))?.number ?? 0) >= Number(input.number)) throw new Error('This file was changed, moved to the trash or deleted while it was being saved. Look at it before you save it again.');
+        return { manifest: { ...input, after: place(this.cursor), signature: crypto.randomUUID() } };
+      }
       case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
       case 'treeVersions': { if (!this.confirmed) throw new Error('unconfirmed tree'); const f = String(input.File), n = this.tree.get(f)?.latest ?? 0; return Array.from({ length: n }, (_, i) => ({ number: n - i, size: 1536 })).filter(v => !this.purgedVersions.has(`${f}:${v.number}`)); }
-      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, revision: input.Revision, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID() };
+      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, revision: input.Revision, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID(), after: place(this.cursor) };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;
         this.handles.delete(Number(input.Handle));
-        return { manifest: { vault: this.active!.vault, file: h.file, number: h.number, size: h.size, digest: String(input.Handle).padStart(64, 'c') }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
+        return { manifest: { vault: this.active!.vault, generation: this.generation(), file: h.file, number: h.number, size: h.size, digest: String(input.Handle).padStart(64, 'c') }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
       }
       case 'openBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'openEnd': this.handles.delete(Number(input.Handle)); return '';
@@ -439,6 +461,9 @@ export class FakeVault {
     if (this.loseReply) { this.loseReply = false; throw new TypeError('network'); }
   }
 
+  // moved: a change signed for another head than the feed has.
+  private moved = (vault: string, e: { after?: string }) => e.after !== place((this.feed.get(vault) ?? []).length);
+
   // fetch is the server: it records every request as sent.
   fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
     const r = await this.answer(input, init), date = this.date === undefined ? new Date(Date.now() + this.clock).toUTCString() : this.date;
@@ -455,6 +480,7 @@ export class FakeVault {
     const path = url.split('?')[0], after = Number(new URL(url, 'http://x').searchParams.get('after') ?? 0);
     let m: RegExpMatchArray | null;
     if (headers['kydrive-date'] && Math.abs(this.clock) > 300_000) return json({ error: 'device_clock' }, 401);
+    if (headers['kydrive-date'] && headers['kydrive-vault-format'] !== '2' && url !== '/api/vault-browser/token') return json({ error: 'The server was updated after this page was opened. Reload the page to open encrypted files.' }, 400);
     if (path === '/api/public-links/status') return json(this.sharing);
     if (path === '/api/public-links' && method === 'POST') {
       if (this.stepUp) { this.stepUp = false; return json({ error: 'Confirm it is you', code: 'step_up_required', method: 'password' }, 403); }
@@ -580,12 +606,12 @@ export class FakeVault {
       if (rest === 'feed' && this.hosted && (this.feedFenced.has(vault) || this.restored.has(vault)) && recs[recs.length - 1].state.members.find(x => x.user === this.user)?.role !== 'manager')
         return json({ error: 'Vault files restored from a backup; open the workspace to check them' }, 409);
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault) }); }
-      if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
-      if ((m = rest.match(/^items\/(.+)$/))) { this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }
+      if (/^items\//.test(rest) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
+      if ((m = rest.match(/^items\/(.+)$/))) { if (this.moved(vault, text().op)) return json({ error: 'Vault state changed' }, 409); this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }
       if ((m = rest.match(/^intents\/([^/]+)\/cancel$/))) { this.cancels.push(m[1]); return this.cancelAnswer === null ? json({ error: 'Try again' }, 503) : json({ state: this.cancelAnswer }); }
       if (rest === 'notices') return json({ notices: this.notices });
       if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {
-        const manifest = header('KyDrive-Vault-Revision'), sid = crypto.randomUUID();
+        const manifest = text() as Record<string, unknown>, sid = crypto.randomUUID();
         this.uploads.set(sid, { vault, file: m[1], manifest, parts: [] });
         return json({ id: sid, vault, file: m[1], revision: manifest.number, size: manifest.size, received: 0 }, 201);
       }
@@ -597,7 +623,16 @@ export class FakeVault {
       if (!u || u.done) return json({ error: 'not found' }, 404);
       if (method === 'GET') return json({ received: u.parts.reduce((n, p) => n + p.length, 0) });
       if (method === 'DELETE') { u.done = true; return json(null, 204); }
-      if (m[2]) { u.done = true; this.commit(u.vault, { intent: header('KyDrive-Vault-Intent').id }); const bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; } this.versions.set(u.file, { manifest: u.manifest, bytes }); return json(null, 204); }
+      if (m[2]) {
+        const manifest = header('KyDrive-Vault-Revision'), bytes = new Uint8Array(u.parts.reduce((n, p) => n + p.length, 0));
+        if (['number', 'size', 'digest'].some(k => manifest[k] !== u.manifest[k])) return json({ error: 'Invalid vault request' }, 400);
+        if (this.conflicts > 0 ? this.conflicts-- : bytes.length !== manifest.size || this.moved(u.vault, manifest)) return json({ error: 'Vault state changed' }, 409);
+        u.done = true;
+        let at = 0; for (const p of u.parts) { bytes.set(p, at); at += p.length; }
+        this.versions.set(u.file, { manifest, bytes, seq: (this.feed.get(u.vault) ?? []).length + 1 });
+        this.commit(u.vault, { intent: header('KyDrive-Vault-Intent').id });
+        return json(null, 204);
+      }
       u.parts.push(body);
       return json(null, 204, { 'Upload-Offset': String(u.parts.reduce((n, p) => n + p.length, 0)) });
     }

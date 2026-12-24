@@ -113,6 +113,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const stopped = useRef<(() => Promise<void>)[]>([]);
   const [assurance, setAssurance] = useState<Assurance>(NONE);
   const [notice, setNotice] = useState('');
+  const [late, setLate] = useState(''); // a change that is saved after all (VaultSession.takeLate)
   // resetLink: KyIdentity's reset page with the record reset this browser signed (account cap).
   const [resetLink, setResetLink] = useState('');
   const [lockedBy, setLockedBy] = useState<KeyringErrorCode | null>(null);
@@ -209,7 +210,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
       setNewFolder(null); setEdit(null); setSharing(null); setHistory(null); setPin(null);
-      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice('');
+      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice(''); setLate('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
       return;
@@ -231,6 +232,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
     setItems(inTrash ? all.filter(i => i.state === 'trashed' && !purged.current.has(i.id)) : s.list(place).filter(i => i.state === 'live'));
     setPeople(s.members());
+    const l = s.takeLate();
+    if (l) setLate(l);
     const a = s.assurance();
     setAssurance(a);
     // Reduced assurance is asked before use on every path: a refresh or a write whose check
@@ -272,7 +275,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files');
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files');
     // Try again keeps the uploads; another workspace does not.
     if (tried.current === tries) { visit.current++; setUploads([]); stopped.current = []; }
     tried.current = tries;
@@ -807,6 +810,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     </header>
     {message && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
     {notice && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{notice}</p>}
+    {late && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{late}</p>}
     {settings ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>
       <Tabs.List className="tabs" aria-label="Workspace views">
         <Tabs.Tab value="files" className="tab">Files</Tabs.Tab>
