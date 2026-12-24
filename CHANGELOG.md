@@ -20,6 +20,9 @@ Interface and behaviour changes, newest first.
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
   restore**, instead of one command for each.
+- **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
+  startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
+  direct connection behaves as before.
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
