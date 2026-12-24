@@ -90,7 +90,8 @@ WHERE user_id=? AND (wipe IN (3,4) OR wipe=2 AND revoked_at>?) AND `+which+` AND
 // EraseUserAccess is RevokeUserCredentials for an account its owner deleted, or whose organization
 // was (multi-tenant only): KyIdentity's notice does not say which, and it is final. The owner
 // decided that every app then clears their phones, so the server's wipe policy has no say, nor
-// anything said about a link that ended in the last 30 days; computers keep their synced files.
+// anything said about a link that ended in the last 30 days, or a wipe that is still asked for;
+// computers keep their synced files.
 func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
@@ -99,8 +100,9 @@ func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string) er
 		return err
 	}
 	// Dated anew, as the year starts here; only once, however often the erasure is read.
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND revoked_at>? AND wipe<>?`,
-		wipeNow, s.nowTime().Unix(), user, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
+	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?)`,
+		wipeNow, s.nowTime().Unix(), user, wipeNow, month, year)
 	return err
 }
 
