@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Several people saving in one encrypted workspace no longer get in each other's way.** Each save needs the
+  newest state of the workspace, so of two at the same moment one was refused and had to start again. The page
+  now waits for its turn first; when that takes more than five seconds, it says how many come before it. With an
+  older server, or when the server doesn't answer, it saves as before. Most of an upload is sent
+  before the turn, so a slow connection holds nobody up. Database schema 65.
 - **A save in an encrypted workspace that was refused or interrupted no longer leaves a mark for good.** Every
   change and every file version now names the place in the workspace's history it was made for, and is worth
   nothing anywhere else. Before, each refused save was noted for good, up to about 2,000 for a workspace and

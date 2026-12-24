@@ -41,6 +41,8 @@ export class FakeVault {
   feed = new Map<string, FeedEntry[]>();
   // seq is the version's place in the feed: a tree holds it from there on.
   versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array; seq?: number }>();
+  turns: number[] | null = [];
+  turnAsks: string[] = [];
   uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[]; done?: boolean }>();
   members: { user_id: string; name: string; role: string }[] = [];
   bound = new Map<string, string>();
@@ -609,6 +611,15 @@ export class FakeVault {
       if (/^items\//.test(rest) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { if (this.moved(vault, text().op)) return json({ error: 'Vault state changed' }, 409); this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }
       if ((m = rest.match(/^intents\/([^/]+)\/cancel$/))) { this.cancels.push(m[1]); return this.cancelAnswer === null ? json({ error: 'Try again' }, 503) : json({ state: this.cancelAnswer }); }
+      // turns answers the vault's line: how many come before the page each time it asks, 0 once there
+      // are no more answers; null is a server that knows no turns.
+      if (rest.startsWith('turns/')) {
+        this.turnAsks.push(`${method} ${rest.slice(6)}`);
+        if (this.turns === null) return json({ error: 'Not found' }, 404);
+        if (method === 'DELETE') return json(null, 204);
+        const ahead = this.turns.shift() ?? 0;
+        return json({ yours: ahead === 0, ahead });
+      }
       if (rest === 'notices') return json({ notices: this.notices });
       if ((m = rest.match(/^files\/([^/]+)\/uploads$/))) {
         const manifest = text() as Record<string, unknown>, sid = crypto.randomUUID();

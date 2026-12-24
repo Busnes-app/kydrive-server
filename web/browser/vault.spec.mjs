@@ -354,7 +354,8 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   drop();
   await aborted;
   await tab1.close();
-  await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
+  // Frozen, it could not give back its turn either: that ends 15 seconds after it was last asked for.
+  await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 40000 });
   expect(cancels).toEqual([`tab2 ${new URL(`http://x/api/vaults/${intent.vault}/intents/${intent.intent_id}/cancel`).pathname}`]);
   expect(items).toHaveLength(1);
   expect(await intents(tab2)).toEqual([]);

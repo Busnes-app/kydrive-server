@@ -22,7 +22,7 @@ var (
 		"drive_vault_rooms": "drive_vault_bindings", "drive_vault_editor_blobs": "drive_vault_bindings",
 		"drive_vault_recovery": "drive_vault_user_keys",
 		"drive_vault_uploads":  "drive_vaults", "drive_vault_upload_segments": "drive_vault_uploads",
-		"drive_vault_file_states": "drive_vaults", "drive_vault_version_purges": "drive_vaults", "drive_vault_nonces": "drive_vaults", "drive_vault_feed": "drive_vaults", "drive_vault_unplaced": "drive_vaults", "drive_vault_intents": "drive_vaults",
+		"drive_vault_file_states": "drive_vaults", "drive_vault_turns": "drive_vaults", "drive_vault_version_purges": "drive_vaults", "drive_vault_nonces": "drive_vaults", "drive_vault_feed": "drive_vaults", "drive_vault_unplaced": "drive_vaults", "drive_vault_intents": "drive_vaults",
 		"drive_vault_notices": "drive_vaults", "drive_vault_restart_reports": "drive_vaults", "drive_vault_window_probes": "drive_vaults",
 		"drive_vault_usage": "drive_orgs", "drive_vault_rates": "drive_vaults", "drive_workspace_vaults": "drive_vaults",
 		"sessions": "users", "drive_unread_accounts": "users", "group_members": "groups", "mfa_challenges": "users",

@@ -188,6 +188,12 @@ const CHECK_AGAIN = [2_000, 5_000, 15_000];
 // RACES is how often a version is sent before the person is asked, after a random wait of up to RACE_MS
 // more each time, so that two devices do not meet again.
 const RACES = 8, RACE_MS = 500;
+// A page waiting for its turn (inLine) asks again after LINE_MS, growing to LINE_MOST, tells the person after
+// LINE_SHOWN and saves without one after LINE_WAIT. One that has it renews it every LINE_RENEW.
+const LINE_MS = 200, LINE_MOST = 1_000, LINE_SHOWN = 5_000, LINE_WAIT = 60_000, LINE_RENEW = 5_000, LINE_ANSWER = 10_000;
+// TAIL is the most of an upload that is sent while the vault is held for its completion: more would
+// make everybody else wait for this browser's connection.
+const TAIL = 256 << 10;
 // FORMAT names the form of the feed this page reads and writes. A server refuses a page without it.
 const FORMAT = { 'KyDrive-Vault-Format': '2' };
 const LATE = 'A change you were told wasn\'t saved is there after all';
@@ -416,9 +422,10 @@ export class VaultSession {
   // seenToken: the hash of the KyIdentity access token KyDrive's relay attaches and the account's
   // subject, kept for every check of this page until a 401 (re-read) or sign_in_again (forgotten).
   private readonly seenToken: SeenToken = { tokenSHA256: '', sub: '' };
-  // saving: writes and uploads under way; onSaving's listeners hear when it starts and stops.
+  // saving: writes and uploads under way; onSaving's listeners hear when it starts and stops, and
+  // while it waits long for its turn (inLine), how many others save before it.
   private saving = 0;
-  private readonly savingListeners = new Set<(saving: boolean) => void>();
+  private readonly savingListeners = new Set<(saving: boolean, ahead: number) => void>();
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin, private readonly held: Histories = histories) {}
 
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
@@ -465,7 +472,7 @@ export class VaultSession {
     if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
     const own = stop && new AbortController(), end = () => own?.abort();
     stop?.addEventListener('abort', end);
-    const r = await fetch(path, { method, headers: { ...headers, ...FORMAT, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error', ...(own && { signal: own.signal }) });
+    const r = await fetch(path, { method, headers: { ...headers, ...FORMAT, ...extra }, body: body === undefined ? undefined : bytes as Uint8Array<ArrayBuffer>, credentials: 'omit', cache: 'no-store', redirect: 'error', ...(method === 'DELETE' && { keepalive: true }), ...(own && { signal: own.signal }) });
     if (r.status === 401) stop?.removeEventListener('abort', end);
     heardDate(r.headers.get('Date'));
     // A hosted browser revoked with a wipe forgets everything it holds before the caller sees the
@@ -1133,10 +1140,50 @@ export class VaultSession {
   // isSaving is true while a write or an upload is under way: leaving the page then could lose it
   // (an upload whose item is not yet placed), so EncryptedDrive asks before the page unloads.
   isSaving(): boolean { return this.saving > 0; }
-  onSaving(listener: (saving: boolean) => void): () => void { this.savingListeners.add(listener); return () => { this.savingListeners.delete(listener); }; }
+  onSaving(listener: (saving: boolean, ahead: number) => void): () => void { this.savingListeners.add(listener); return () => { this.savingListeners.delete(listener); }; }
   private async saved<T>(work: () => Promise<T>): Promise<T> {
-    if (this.saving++ === 0) for (const l of this.savingListeners) l(true);
-    try { return await work(); } finally { if (--this.saving === 0) for (const l of this.savingListeners) l(false); }
+    if (this.saving++ === 0) this.tell(0);
+    try { return await work(); } finally { if (--this.saving === 0) this.tell(0); }
+  }
+  private tell(ahead: number) { for (const l of this.savingListeners) l(this.saving > 0, ahead); }
+
+  // inLine runs a save in this page's turn among everybody who saves in the vault, so that nobody
+  // else moves the head between its check and its save. A turn gives no right, and no save depends on
+  // it: with an older server, a lost answer or after a long wait it goes ahead without one, and may
+  // then meet another's. The turn is asked for before the vault's lock, so waiting holds up no other tab.
+  private async inLine<T>(vault: string, work: () => Promise<T>): Promise<T> {
+    if (this.holding === vault) return work(); // part of a save that asked already
+    const path = `/api/vaults/${vault}/turns/${crypto.randomUUID()}`, since = Date.now();
+    // ahead is how many save before this page: 0 once it is its turn, or nobody can say.
+    const ask = async () => {
+      try {
+        const r = await this.request('PUT', path, undefined, {}, AbortSignal.timeout(LINE_ANSWER));
+        const v: unknown = r.ok ? await r.json() : null;
+        return record(v) && v.yours === false && typeof v.ahead === 'number' ? Math.max(1, v.ahead) : 0;
+      } catch { return 0; }
+    };
+    const back = () => this.request('DELETE', path).catch(() => {});
+    // A page that is closed gives it back too; only after a crash do the others wait until it ends.
+    addEventListener('pagehide', back);
+    let shown = false, asking: Promise<unknown> | undefined, renew: ReturnType<typeof setInterval> | undefined;
+    try {
+      for (let ahead = await ask(), wait = LINE_MS; ahead && Date.now() - since < LINE_WAIT; ahead = await ask()) {
+        if (Date.now() - since >= LINE_SHOWN) { shown = true; this.tell(ahead); }
+        await pause(wait * (0.75 + Math.random() / 4));
+        wait = Math.min(wait * 1.5, LINE_MOST);
+      }
+      if (shown) { shown = false; this.tell(0); }
+      if (this.isWiped()) throw new DeviceWiped();
+      this.need(vault);
+      renew = setInterval(() => { asking = ask(); }, LINE_RENEW);
+      return await work();
+    } finally {
+      if (shown) this.tell(0);
+      clearInterval(renew);
+      // Not before the last renewal, which would take the turn again; nobody waits for the answer.
+      void Promise.resolve(asking).then(back);
+      removeEventListener('pagehide', back);
+    }
   }
 
   // fresh asks the witness for its newest checkpoint and has the WebAssembly verify it. A
@@ -1820,9 +1867,14 @@ export class VaultSession {
   // change signs a tree statement for the verified head and posts it as a write with its intent
   // (write); a stale head is re-read and the change signed again. No answer decides that it is saved,
   // and a lost one not that it isn't: the check that ends the write does, by the very statements
-  // that were signed. One that is not there can be sent again: each fits only one place.
+  // that were signed. One that is not there can be sent again: each fits only one place. After a
+  // refusal it is sent once more.
   async change(input: TreeChange, expect?: string): Promise<void> {
-    const { vault } = this.need(expect), signed: unknown[] = [], own = !this.repeating.has(input.Item);
+    const { vault } = this.need(expect);
+    return this.saved(() => this.inLine(vault, () => this.changeNow(vault, input)));
+  }
+  private async changeNow(vault: string, input: TreeChange): Promise<void> {
+    const signed: unknown[] = [], own = !this.repeating.has(input.Item);
     const held = () => signed.some(op => this.b.call<boolean>('treeHoldsOp', op));
     this.repeating.add(input.Item);
     try {
@@ -1844,7 +1896,7 @@ export class VaultSession {
           return r;
         }).catch(e => { if (e instanceof Already) return null; throw e; });
         if (!r) return;
-        if (r.status === 409 && attempt < 2) { await this.reopen(vault); continue; }
+        if (r.status === 409 && attempt < 1) { await this.reopen(vault); continue; }
         await response(r);
         return;
       }
@@ -1948,9 +2000,9 @@ export class VaultSession {
   // send uploads the ciphertext through a resumable session and completes it as a feed write,
   // then places a new file (place). A new file is placed in the same hold of the vault's lock as
   // its version's completion, right after the check that published it: until the item lands, a
-  // reload would leave the version with no file in the folder. Every chunk but the last goes
-  // before the lock is taken, so another tab waits at most for one chunk; the last goes while the
-  // completion's first check runs, which then serves as that write's check. s holds how far it
+  // reload would leave the version with no file in the folder. All but the last TAIL goes before the
+  // page asks for its turn and takes the lock, so nobody waits for more than that; the tail goes while
+  // the completion's first check runs, which then serves as that write's check. s holds how far it
   // came: a paused upload is sent again from there.
   private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }) {
     const { number, size, digest } = s.manifest;
@@ -1989,8 +2041,8 @@ export class VaultSession {
       s.offset = end; s.counted = true; failures = 0;
       progress(s.offset);
     } };
-    if (!s.saved) await put(size - CHUNK);
-    await this.locked(vault, async () => {
+    if (!s.saved) await put(size - TAIL);
+    await this.inLine(vault, () => this.locked(vault, async () => {
       if (s.saved) {
         // Saved before a pause or a lost answer, which may have cut short the check that follows a
         // write, and the server may have taken the item too. Someone may have moved it since.
@@ -2025,7 +2077,7 @@ export class VaultSession {
       if (!place) return;
       s.placing = true;
       await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault);
-    });
+    }));
   }
 
   // session is what the server has of an upload, and there the same of an answer about it: with a 404

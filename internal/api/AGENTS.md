@@ -274,6 +274,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   30 days. `TestVaultWriteIntentDelayedCommit` (cases a and b; c is the web client's),
   `TestVaultWriteIntentRules`, `TestVaultWriteIntentSurvivesPrune`,
   `TestVaultWriteIntentFutureIDAtTheRetentionBoundary`.
+- `PUT /api/vaults/{id}/turns/{turn}` (editors and managers; `turn` is a UUID the device made up) joins or
+  renews the vault's line and answers `{"yours":true,"ahead":0}` or `{"yours":false,"ahead":n}`; `DELETE` gives
+  it back (204). `drive.TakeVaultTurn`; no write asks for one, and an export-only sign-in has none.
 - The opt-in DOCX test hands off Office bytes in a private test directory. The loopback
   controller accepts fixed save operations and compares the restored plaintext with the export.
 

@@ -561,7 +561,7 @@ describe('vault client', () => {
     off = true;
     expect(await send()).toBe('saved');
     expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
-    expect(fake.requests.filter(r => r.method === 'DELETE' || r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/'))).toHaveLength(1);
+    expect(fake.requests.filter(r => ['DELETE', 'PUT'].includes(r.method) && r.url.startsWith('/api/vault-uploads/'))).toHaveLength(1);
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
     // None of the refused ones is noted anywhere.
     expect(Object.keys(localStorage).filter(k => /-(cancelled|refused|intent):/.test(k))).toEqual([]);
@@ -1469,7 +1469,7 @@ describe('vault client', () => {
 
   it('a 409 behind another member\'s change: the refused write can stand nowhere any more, and nothing is noted', async () => {
     const { s, vault } = await readyVault();
-    let conflicts = 2;
+    let conflicts = 1;
     const refused: string[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       // Another member's statement lands first and takes this one's place: a stale head.
@@ -1481,9 +1481,14 @@ describe('vault client', () => {
       return fake.fetch(input, init);
     });
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'mine' }, vault);
-    expect(refused).toHaveLength(2);
+    expect(refused).toHaveLength(1);
     expect([fake.cancels, keysOf('kydrive-vault-cancelled:'), keysOf('kydrive-vault-refused:'), keysOf('kydrive-vault-intent:')]).toEqual([[], [], [], []]);
     expect(s.list('').map(i => i.name).filter(n => n === 'mine')).toEqual(['mine']);
+    // It is sent again by itself once; a second refusal is told.
+    conflicts = 2;
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'other' }, vault)).rejects.toThrow('Vault state changed');
+    expect(refused).toHaveLength(3);
+    expect(s.list('').map(i => i.name)).not.toContain('other');
   });
 
   it('a server that answers 409 but committed the write: the write is published as committed, not cancelled', async () => {
@@ -3124,6 +3129,34 @@ describe('EncryptedDrive', () => {
     expect(screen.getByText(FILE_CHANGED)).toBeTruthy();
     expect(screen.getByText('gone.txt')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'gone.txt' })).toBeNull();
+  });
+
+  it('says that others are saving in the folder once a save has waited a while for its turn', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    let now = Date.now(), before = 2, asked = false;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'PUT' || !String(input).includes('/turns/')) return fake.fetch(input, init);
+      asked = true;
+      return new Response(JSON.stringify({ yours: before === 0, ahead: before }));
+    });
+    try {
+      fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
+      expect(await screen.findByText('Still saving. Keep this page open until it finishes.')).toBeTruthy();
+      await waitFor(() => expect(asked).toBe(true));
+      now += 5_000;
+      expect(await screen.findByText('Others are saving in this folder. 2 come before you. Keep this page open until it finishes.')).toBeTruthy();
+      before = 1;
+      expect(await screen.findByText('Someone else is saving in this folder. Yours is next in line. Keep this page open until it finishes.', {}, { timeout: 5000 })).toBeTruthy();
+      before = 0;
+      expect(await screen.findByRole('button', { name: 'one.txt' }, { timeout: 5000 })).toBeTruthy();
+      await waitFor(() => expect(screen.queryByText(/saving in this folder|Still saving/)).toBeNull());
+    } finally { clock.mockRestore(); }
   });
 
   it('asks before the page unloads while an upload is still saving, and says so', async () => {

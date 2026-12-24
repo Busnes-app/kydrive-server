@@ -755,6 +755,16 @@ days (days in which the organization was stopped or a restore was being checked 
 server deletes it: nobody can see it, and it counts against the quota. Its ID can't be used again,
 so a late `create` or first version gets 409.
 
+Every save in a vault, a version as well as a statement, takes the one place after the feed head, so two at
+the same moment mean a 409 for one of them. A device avoids that by asking for its turn before it reads the
+feed: `PUT /api/vaults/{id}/turns/{turn}` with a UUID it makes up for this save. `{"yours":true}` lets it go on;
+`{"yours":false,"ahead":n}` says how many come first. Ask again after 0.2 s, growing to 1 s: a device
+that has not asked for 3 seconds loses its place. Renew a turn every 5 s while saving (it ends after 15 s
+without, and after 2 minutes in any case), and give it back with `DELETE` on the same path. A new file
+and its `create` belong in one turn; send all of the upload but its end before it. A turn is a courtesy and
+gives no right: nothing refuses a save without one, so save anyway when the route answers an error or after
+a minute, and treat a 409 as above. One vault takes about 30 new files a minute, whoever saves them.
+
 The server can still destroy ciphertext: availability is not protected, only detection.
 
 `GET /api/vaults/{id}/feed?after=<seq>` pages every accepted statement and version manifest in
