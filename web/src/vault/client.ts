@@ -4,6 +4,7 @@ import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
 import { histories } from './history';
 import type { Histories, History } from './history';
+import { freeName } from '../pages/drive/upload';
 import { SeenRecord } from './seen';
 import { forget, forgetAll, store, stored } from './stored';
 import type { SeenPin, SeenToken } from './seen';
@@ -99,6 +100,8 @@ const seenName = (user: string) => `kydrive-vault-seen:${user}`;
 // generationName is the account's seen-heads generation floor (KyIdentity #473 §7.5, K3).
 const generationName = (user: string) => `kydrive-vault-seen-generation:${user}`;
 const ROLLBACK_PREFIXES = ['kydrive-vault-intent:', 'kydrive-vault-cancelled:', 'kydrive-vault-cancelled-recorded:', 'kydrive-vault-ack:'];
+const UPLOADS = 'kydrive-vault-upload:';
+const uploadName = (user: string, vault: string) => `${UPLOADS}${user}:${vault}:`;
 const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:${vault}`;
 // recordLock serialises the account's seen record across vaults and tabs: one device run reads
 // it, then saves and reports its pin, and another vault's run must not save an older pin over it.
@@ -146,10 +149,12 @@ class Stale extends Error { constructor() { super('The encrypted workspace chang
 class Sessionless extends Error {}
 
 // Sending is a sealed upload and how far it came: its session, the bytes the server has, whether
-// its version was sent and is not known to be saved or refused (asked), is saved, and whether placing
-// its file was tried. sealed goes once the server has all of it: what is left needs the manifest only.
-// counted is false while offset is what a refusal named, which confirms no part.
-type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; asked: boolean; saved: boolean; placing: boolean };
+// its version was sent and is not known to be saved or refused (asked), and is saved. sealed goes once
+// the server has all of it: what is left needs the manifest only. counted is false while offset is what
+// a refusal named, which confirms no part. note is where this browser remembers a new file's place (remind).
+type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; asked: boolean; saved: boolean; note?: string };
+// Unplaced is a finished upload whose file is in no folder and can't go where it belongs (finishUploads).
+export type Unplaced = { note: string; id: string; parent: string; name: string };
 // Kept is what a retry of the same upload goes on with (upload). content is a digest of the file as it
 // was read first: sealed again, it has to be the same.
 export type Kept = { sending?: Sending; content?: string };
@@ -414,6 +419,7 @@ export class VaultSession {
   private wipeLocal() {
     wipedAccounts.add(this.user);
     this.lock();
+    dropUploads(this.user);
     void forgetAll();
     void this.held.forget(this.user).catch(() => {});
     const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName, generationName].map(name => name(this.user));
@@ -1646,7 +1652,7 @@ export class VaultSession {
     parts.push(new Blob([fromBase64(end.tail ?? '')]));
     const sealed = new Blob(parts);
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
-    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, asked: false, saved: false, placing: false };
+    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, asked: false, saved: false };
   }
 
   // send uploads the ciphertext through a resumable session and completes it as a feed write,
@@ -1709,7 +1715,6 @@ export class VaultSession {
         await this.check();
         this.landed(s);
         if (!s.saved) throw invalid();
-        if (s.placing && this.all().some(i => i.id === s.id)) return;
       } else {
         // Both settle before either's failure is passed on, so no request or device run is left going.
         const [checked, sent] = await Promise.allSettled([this.check(), put(size)]);
@@ -1719,6 +1724,7 @@ export class VaultSession {
         const done = await this.write(vault, async () => ({ Revision: s.manifest }), async (header, members) => {
           const checkpoint = jsonHeader(await members());
           s.asked = true;
+          if (place) this.remind(vault, s, place);
           if (s.offset === size && s.counted) s.sealed = undefined; // the server confirmed every part
           return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header });
         });
@@ -1730,10 +1736,79 @@ export class VaultSession {
           throw new TypeError(NOT_THERE);
         }
       }
-      if (!place) return;
-      s.placing = true;
-      await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault);
+      // An earlier try, or another tab by the note, may have placed it.
+      if (place && !this.all().some(i => i.id === s.id)) await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault);
+      if (s.note) localStorage.removeItem(s.note);
     });
+  }
+
+  // remind notes where a new file belongs, sealed, before its version is saved: a page that closes
+  // between that and placing it would leave the file in no folder, where nobody finds it. An upload
+  // does not depend on it: without the note it only is as it was before there were any.
+  private remind(vault: string, s: Sending, place: { parent: string; name: string }) {
+    const note = s.note ?? uploadName(this.user, vault) + crypto.randomUUID();
+    try {
+      localStorage.setItem(note, this.b.call<string>('localSeal', { Vault: vault, Device: this.deviceId(), Note: JSON.stringify({ manifest: s.manifest, ...place }) }));
+      s.note = note;
+    } catch { /* no room */ }
+  }
+
+  // finishUploads places the files whose upload an earlier page of this browser left before it placed
+  // them, and returns those it can't. Only a check that passes says what is saved and not placed, in
+  // one hold of the lock with placing it: no file is placed twice, or beside the page that uploads it.
+  async finishUploads(): Promise<Unplaced[]> {
+    const { vault } = this.need(), prefix = uploadName(this.user, vault);
+    const notes = Object.keys(localStorage).filter(k => k.startsWith(prefix));
+    if (!notes.length) return [];
+    return this.saved(() => this.locked(vault, async () => {
+      await this.check();
+      const left: Unplaced[] = [];
+      // Nothing is written before the user opened the workspace, or while a change is unsettled.
+      if (this.assured.held || this.assured.reduced) return left;
+      for (const note of notes) {
+        const u = this.reminded(vault, note);
+        if (!u) { localStorage.removeItem(note); continue; }
+        const there = u.parent === '' || this.all().some(i => i.id === u.parent && i.kind === 'folder' && i.state === 'live');
+        if (!there || !this.canWrite()) { left.push(u); continue; }
+        try { await this.placeUpload(u, u.parent); } catch (e) {
+          if (e instanceof DeviceWiped) throw e;
+          // Refused, or no answer: the file is as it was, and the workspace opens without it.
+          if (this.checked !== vault) await this.check();
+          left.push(u);
+          if (this.assured.held) break;
+        }
+      }
+      return left;
+    }));
+  }
+
+  private canWrite(): boolean { return this.role() === 'editor' || this.role() === 'manager'; }
+
+  // reminded is the upload a note is about while its version is saved and its file not placed.
+  private reminded(vault: string, note: string): Unplaced | null {
+    const sealed = localStorage.getItem(note);
+    if (sealed === null) return null;
+    let v: unknown;
+    try { v = JSON.parse(this.b.call<string>('localOpen', { Vault: vault, Device: this.deviceId(), Sealed: sealed })); } catch { return null; }
+    if (!record(v) || !record(v.manifest) || typeof v.manifest.file !== 'string' || typeof v.parent !== 'string' || typeof v.name !== 'string') return null;
+    const id = v.manifest.file;
+    return this.b.call<boolean>('treeHolds', v.manifest) && !this.all().some(i => i.id === id) ? { note, id, parent: v.parent, name: v.name } : null;
+  }
+
+  // placeUpload puts a finished upload into a folder ('' is the top), under a free name.
+  async placeUpload(u: Unplaced, parent: string): Promise<void> {
+    const { vault } = this.need();
+    const taken = new Set(this.list(parent).filter(i => i.state === 'live').map(i => i.name));
+    await this.change({ Action: 'create', Kind: 'file', Item: u.id, Parent: parent, Name: taken.has(u.name) ? freeName(u.name, taken) : u.name }, vault);
+    localStorage.removeItem(u.note);
+  }
+
+  // discardUpload moves a finished upload to the trash, or only forgets it if this user may not write.
+  async discardUpload(u: Unplaced): Promise<void> {
+    if (this.canWrite()) {
+      await this.placeUpload(u, '');
+      await this.change({ Action: 'trash', Kind: 'file', Item: u.id });
+    } else localStorage.removeItem(u.note);
   }
 
   // sessionGone asks for an upload session that has every byte, and ends one that lost some of them.
@@ -1756,7 +1831,10 @@ export class VaultSession {
   // be; until then it stays open (settled).
   private landed(s: Sending) {
     s.saved = this.b.call<boolean>('treeHolds', s.manifest);
-    if (!s.saved) this.settled();
+    if (!s.saved) {
+      this.settled();
+      if (s.note) localStorage.removeItem(s.note);
+    }
     s.asked = false;
   }
 
@@ -1797,11 +1875,17 @@ export function vaultSession(user: string, config: VaultConfig, load: () => Prom
 // resetVaultSession is a page reload for tests: it also forgets which accounts were wiped.
 export function resetVaultSession() { shared = undefined; wipedAccounts.clear(); }
 
+// dropUploads forgets the places of one account's unfinished uploads, or of every account's.
+function dropUploads(user?: string) {
+  for (const k of Object.keys(localStorage)) if (k.startsWith(user === undefined ? UPLOADS : `${UPLOADS}${user}:`)) localStorage.removeItem(k);
+}
+
 // lockVaultSession locks this page's session at sign-out: the WebAssembly forgets the account,
 // device key and identity, so nothing signs or decrypts until the passphrase unlocks it again.
 export async function lockVaultSession(): Promise<void> {
   const current = shared;
   shared = undefined;
   if (current) await current.session.then(s => s.lock(), () => {});
+  dropUploads();
   await forgetAll();
 }

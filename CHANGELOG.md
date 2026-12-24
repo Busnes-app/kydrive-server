@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An upload whose page was closed too early is finished the next time.** An upload saves the file
+  and then puts it into its folder. A page that closed in between left the file in no folder, where
+  nobody could find it. The browser now remembers, sealed, where the file belongs, and puts it there
+  when the workspace is opened again in the same browser. If the folder is gone or the person may not
+  write there any more, the page says so and offers another folder or to discard the file. Signing
+  out forgets it.
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
   Nothing is shown from it alone: every opening still compares the whole of it with the witness's
