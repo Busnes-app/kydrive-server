@@ -1,7 +1,8 @@
 # Vault browser WebAssembly
 
 ## Purpose
-Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`). Under D13's 29 Nov
+Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`,
+`kyDriveVaultFeed`). Under D13's 29 Nov
 amendment it also ships inside the main web app, which shows the persistent unverified-code
 notice. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
 actions are the contract in `docs/superpowers/specs/2026-12-04-workspace-vaults.md` (Browser
@@ -37,6 +38,12 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
+- `kyDriveVaultFeed(vault, device, bytes or null)` (`stored_js.go`): null seals the feed the last
+  check left (`browser.kept`) for the page to store, bytes open one an earlier page stored as
+  `browser.kept`, unconfirmed, for the next `rollbackOpen` to continue (`vaultclient.SealFeed`,
+  `OpenFeed`). Refused while a check runs, without an open vault and for another vault; empty
+  bytes when the feed is too large to store. The page decides when, and where it is stored.
+  `treeReset` with `Whole` drops `browser.kept` too, so the next check reads the whole feed. `TestWebConformance` reloads the page between all steps this way.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
   json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every

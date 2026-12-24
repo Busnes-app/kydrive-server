@@ -92,6 +92,8 @@ func newRestored(t *testing.T) *restored {
 		store.ErasedSince, drive.OrgsFreshUntil, fmt.Sprint(time.Now().Add(time.Hour).Unix()))
 	r.exec(`INSERT INTO groups(id,display_name,external_id,created_at,updated_at,org_id) VALUES('g','Family','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, fenceOrg)
 	r.exec(`INSERT INTO group_members VALUES('g','ann')`)
+	r.exec(`INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES('shares','Shares',1000,?)`, fenceOrg)
+	r.exec(`INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created) VALUES('to-ann','shares','folder','plans','user','ann','editor','ben','now')`)
 	r.exec(`INSERT INTO drive_suite_feed(org_id,kyid,name,slug,state,pending) VALUES(?,'family','Family','family','active',?)`, fenceOrg, true)
 	r.exec(`INSERT INTO drive_peer_tickets(id,token_hash,owner,name,size,expires,pairing,org_id) VALUES('t','t','ann','x',1,?,'p',?)`, time.Now().Add(time.Hour).Unix(), fenceOrg)
 	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('suite_groups_cursor','{}',CURRENT_TIMESTAMP)`)
@@ -308,6 +310,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 	if groups, unread := r.count(`SELECT COUNT(*) FROM groups`), r.count(`SELECT COUNT(*) FROM drive_unread_accounts WHERE user_id='ann'`); groups != 1 || unread != 1 {
 		t.Errorf("%d groups and %d unread accounts, want 1 and 1", groups, unread)
+	}
+	// What somebody shared with a person stays as the backup has it, so the operator is told to say so.
+	if n := r.count(`SELECT COUNT(*) FROM drive_shares WHERE id='to-ann' AND role='editor'`); n != 1 || !strings.Contains(out, "shared as at the time of the backup again") || !strings.Contains(out, "tell the owners to check their shares") {
+		t.Errorf("%d shares, want 1, and a reminder in:\n%s", n, out)
 	}
 	// Again for the same restore: a retry, before a server runs.
 	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") {

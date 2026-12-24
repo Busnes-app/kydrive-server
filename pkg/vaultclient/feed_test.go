@@ -120,7 +120,7 @@ func (f *feedWitness) check(t *testing.T, b *Session, tree *Tree, pin *vault.Hea
 func (f *feedWitness) open(t *testing.T, b *Session, entries []vault.FeedEntry, pin *vault.Head) (*Tree, vault.Head, error) {
 	t.Helper()
 	b.feedFloor = nil
-	tree := NewTree(f.v.records[0].Vault)
+	tree := NewTree(f.v.records[0].Vault).Storable()
 	if err := b.VerifyFeed(tree, entries); err != nil {
 		return tree, vault.Head{}, err
 	}

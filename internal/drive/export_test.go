@@ -575,3 +575,11 @@ func CommitErr(s *Store, err error) error { return s.commitErr(err) }
 
 // EraseBatch is how many files one transaction of an erasure deletes.
 const EraseBatch = eraseBatch
+
+// ExpireLink ends one linked device as a logout that only asks for a new sign-in does.
+func ExpireLink(ctx context.Context, s *Store, id string) error {
+	return ExecSQL(ctx, s, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=?`, s.nowTime().Unix(), linkExpired, id)
+}
+
+// Now is the store's time.
+func Now(s *Store) time.Time { return s.nowTime() }

@@ -129,11 +129,14 @@ const (
 	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
 
-	// By login_at, KyIdentity's time of the proof behind the approval, never by created, this
-	// server's. A link from before login_at was kept for these has 0 and counts as older than any.
-	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
-	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
+	otherOrgDevicesSQL = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
+
+// linkedDevicesOfSubjectSQL goes by login_at, KyIdentity's time of the proof behind the approval,
+// never by created, this server's. A link from before login_at was kept for these has 0 and counts
+// as older than any. Its second argument adds the links that expired or that a restore ended, its
+// third all phones not yet told to wipe.
+var linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1 AND ` + phoneOf("drive_devices") + `) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
 
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved through a
 // sign-in last proved before a time in whole seconds.
@@ -191,16 +194,28 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 	return err
 }
 
+// LinksEnd is what a sign-out everywhere tells the computers and phones it ends (RevokeLinkedDevices).
+type LinksEnd int
+
+const (
+	LinksRevoked LinksEnd = iota // they are unlinked, and keep their files
+	LinksExpired                 // as if their time were up: a plain 401, which asks to link again (linkExpired)
+	LinksWiped                   // phones erase their files; computers are unlinked and keep them
+)
+
 // RevokeLinkedDevices ends, in the caller's transaction, the computers and phones whose link
-// provider's subject approved before cutoff, without a wipe, and its codes approved before then
+// provider's subject approved before cutoff, as end says, and its codes approved before then
 // and still waiting: the account signed out everywhere. Vault browsers follow their own sign-in
 // instead. The service tokens the account made or renewed before cutoff are revoked too. A
 // non-empty org limits it to that org, and other counts the live devices and service tokens it
 // left because they belong elsewhere. Its fence refuses what is issued from here on for a time
-// before cutoff (signedOutEverywhere). With expire the devices end as if their time were up
-// instead: their rows go, so each is told a plain 401 and asks to be linked again, never that it
-// was revoked, which a phone answers by erasing its copy.
-func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time, expire bool) (other int, err error) {
+// before cutoff (signedOutEverywhere).
+//
+// LinksRevoked and LinksWiped also reach the links that expired, or that a restore ended, before.
+// LinksWiped is somebody's own decision about devices they may have lost, so, like the end of an
+// account (EraseUserAccess), it holds for every phone that is still told something about its link. A
+// policy locked to no wipe makes it LinksRevoked.
+func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time, end LinksEnd) (other int, err error) {
 	if s == nil || subject == "" {
 		return 0, nil
 	}
@@ -226,24 +241,36 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
 		return 0, err
 	}
-	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit)
+	if end == LinksWiped {
+		var forbidden bool
+		if err = tx.QueryRowContext(ctx, `SELECT `+wipeForbidden).Scan(&forbidden); err != nil {
+			return 0, err
+		}
+		if forbidden {
+			end = LinksRevoked
+		}
+	}
+	now := s.nowTime()
+	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform,
+		end != LinksExpired, end == LinksWiped, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix(),
+		subject, provider, provider, org, org, limit)
 	if err != nil {
 		return 0, err
 	}
 	for _, d := range devices {
-		if expire {
-			if _, err = tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=? AND org_id=? AND revoked_at=0`, d.id, d.org); err != nil {
-				return 0, err
-			}
-			if err = event(ctx, tx, d.user, "device.expired", d.id); err != nil {
-				return 0, err
-			}
-			continue
+		state := wipeNone
+		if end == LinksExpired {
+			state = linkExpired
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=? AND revoked_at=0`, s.nowTime().Unix(), wipeNone, d.id, d.org); err != nil {
+		if err = tx.QueryRowContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=CASE WHEN ? AND `+phoneOf("drive_devices")+` THEN 1 ELSE CAST(? AS BIGINT) END WHERE id=? AND org_id=? RETURNING wipe`,
+			now.Unix(), end == LinksWiped, state, d.id, d.org).Scan(&state); err != nil {
 			return 0, err
 		}
-		if err = event(ctx, tx, d.user, "device.revoked", d.id+" wipe=false"); err != nil {
+		action, detail := "device.revoked", d.id+" wipe="+strconv.FormatBool(state == wipeNow)
+		if end == LinksExpired {
+			action, detail = "device.expired", d.id
+		}
+		if err = event(ctx, tx, d.user, action, detail); err != nil {
 			return 0, err
 		}
 	}

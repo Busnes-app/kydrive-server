@@ -28,7 +28,7 @@ Owns the application adapters around OAuth/OIDC login and KyIdentity's `syncauth
   `iat`, `sub` or `sid`, the back-channel logout event as a JSON object and no `nonce`;
   a present `typ` must be `logout+jwt` or `application/logout+jwt`. Every failure is
   `ErrInvalidLogoutToken`. A `sid` starting `devices.` is not a login: it needs `sub`, sets
-  `DevicesBefore` and leaves `SessionID` empty; a malformed one is refused. `LogoutClaims.Reason` is `ky_reason` when it is `org_not_active` or `sign_in_again`; any other value, a wrong type included, is "" and never refuses the token (`knownReason`). `IdentityClaims.SessionID` and `IssuedAt` carry the ID token
+  `DevicesBefore` and leaves `SessionID` empty; a malformed one is refused. `LogoutClaims.Reason` is `ky_reason` when it is `org_not_active`, `sign_in_again` or `access_revoked`; any other value, a wrong type included, is "" and never refuses the token (`knownReason`). `IdentityClaims.SessionID` and `IssuedAt` carry the ID token
   `sid` and `iat` so sessions can be ended by them. KySignOn is the only provider, so a `sid` is never
   ambiguous between issuers.
 - KyDrive links verified OIDC `sub` to SCIM `externalId`, never email/username. Disabled accounts cannot receive a session. The base-named KySignOn callback can point at the actual KyIdentity issuer.

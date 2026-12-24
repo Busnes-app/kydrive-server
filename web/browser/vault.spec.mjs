@@ -105,11 +105,32 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(download.suggestedFilename()).toBe(name);
   expect(Buffer.compare(await readFile(await download.path()), content)).toBe(0);
 
-  // After a reload the key unlocks with the passphrase and the verified listing shows the name.
+  // After a reload the key unlocks with the passphrase and the verified listing shows the name,
+  // continuing the history this browser stored, which has no name in the clear.
+  const stored = () => page.evaluate(() => new Promise(resolve => {
+    const open = indexedDB.open('kydrive-vault-sealed');
+    open.onsuccess = () => {
+      const all = open.result.transaction('sealed').objectStore('sealed').getAll();
+      all.onsuccess = () => { open.result.close(); resolve(all.result.map(b => new TextDecoder('latin1').decode(b))); };
+    };
+  }));
+  await expect.poll(async () => (await stored()).length).toBe(1);
+  expect((await stored())[0]).not.toContain(name);
+  await page.addInitScript(() => {
+    let real;
+    Object.defineProperty(globalThis, 'kyDriveVaultFeed', { configurable: true, set: f => { real = f; },
+      get: () => real && ((vault, device, sealed) => { const r = real(vault, device, sealed); if (sealed) globalThis.historyOpened = r.error ?? true; return r; }) });
+  });
+  const starts = [], reading = request => { const from = /\/feed\?after=(\d+)/.exec(request.url()); if (from) starts.push(Number(from[1])); };
+  page.on('request', reading);
   await page.reload();
   await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
   await page.getByRole('button', { name: 'Unlock' }).click();
   await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  expect(await page.evaluate(() => globalThis.historyOpened)).toBe(true);
+  expect(starts.length).toBeGreaterThan(0);
+  expect(Math.min(...starts)).toBeGreaterThan(0); // only what came after it was read
+  page.off('request', reading);
 
   // The shipped vault WebAssembly gives ky-primitives' frozen kydrive safety numbers, either order.
   const vectors = JSON.parse(await readFile(new URL('../../cmd/vault-browser/testdata/safety-number.json', import.meta.url), 'utf8'));
