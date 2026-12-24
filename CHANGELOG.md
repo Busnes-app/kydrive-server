@@ -11,8 +11,9 @@ Interface and behaviour changes, newest first.
   so. Without `-confirm` it only reports
   (`docs/RESTORE.md`, "Restoring a hosted database in place").
 - **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
-  account has come, its devices are told to try again, and an erasure waits up to a day for the people
-  the files were shared with. The server alerts after six hours (`docs/RESTORE.md`, step 6).
+  account has come, its devices are told to try again. An erasure waits up to a day for the people
+  the files were shared with, and for an encrypted folder of theirs that is still closed. The day starts when
+  KyIdentity can send the accounts, not with the restore. The server alerts after six hours (`docs/RESTORE.md`, step 6).
 - **A restore of a hosted database empties its groups.** Who was in them is as old as the backup, and a hosted
   server doesn't read KyIdentity's groups. The groups and their workspaces stay.
 - **Nothing is removed from the trash of an encrypted folder that a restore closed** until it is open again.

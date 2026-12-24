@@ -841,9 +841,16 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
-			// A pause is not the person's: what it refuses works again when it is lifted. It says nothing about
-			// the person either, so after a restore the account stays unread.
-			if status == "active" || status == "inactive" {
+			// A pause is not the person's: what it refuses works again when it is lifted. KyIdentity sends
+			// one only to those with an access of their own, so after a restore it has sent them; not
+			// those whom the backup has as disabled, whom a pause leaves so.
+			read := status == "active" || status == "inactive"
+			if status == drive.UserPaused {
+				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = ?)`), id, status).Scan(&read); err != nil {
+					return nil, err
+				}
+			}
+			if read {
 				if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
 					return nil, err
 				}

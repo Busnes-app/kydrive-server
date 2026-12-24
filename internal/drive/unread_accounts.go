@@ -3,20 +3,34 @@ package drive
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"slices"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
 // unreadAccountsSchema is drive schema 62: the accounts of a restored multi-tenant database that
 // KyIdentity has not sent since, so nobody knows whether they are still what the backup says. since is
 // the restore, in Unix seconds. It is empty on every database that was never restored.
 //
+// drive_orgs.resync_since is since when KyIdentity can send an org's people: the restore, and again each
+// time that begins anew, when the replay ends, its list is readable again or the org comes back
+// (applyOrgs). It is 0 without a restore, and again unreadKept after one (restored_at, PruneDevices), so
+// that nothing that counts from it can wait longer, however often it starts again.
+//
 // What depends on such an account waits, never for ever: a device that would wipe only if the access
 // has ended is told to try again (DeviceAuth) until PruneDevices drops the row after unreadKept, when
-// what the backup says counts; an erasure waits for a possible successor (waitsForHeir) for heirWait
-// and then passes them over (handOn). A sign-in doesn't drop the row: the token carries no revision
-// to compare with the account's, and KyIdentity's resync sends everybody who can sign in.
+// what the backup says counts; an erasure waits for a possible successor (waitsForHeir) and for the
+// members of a closed encrypted folder (waitsForFolder) for heirWait from resync_since. Then it passes
+// the first over (handOn), and the folder goes if the account was its last.
+//
+// A sign-in doesn't drop the row: the token carries no revision to compare with the account's, and
+// KyIdentity's resync sends everybody who can sign in.
 const unreadAccountsSchema = `
 CREATE TABLE drive_unread_accounts(user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,since BIGINT NOT NULL);
+ALTER TABLE drive_orgs ADD COLUMN restored_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_orgs ADD COLUMN resync_since BIGINT NOT NULL DEFAULT 0;
 `
 
 const (
@@ -31,15 +45,53 @@ func unread(user string) string {
 }
 
 // waitsForHeir is true while somebody whom user row $U shares something of their My files with is
-// unread; its argument is the start of heirWait. Whether they can keep it is not known yet.
+// unread; its argument is heirsUnreadSince. Whether they can keep it is not known yet.
 func waitsForHeir(u string) string {
 	return `EXISTS(SELECT 1 FROM drive_personal_workspaces hw JOIN drive_shares hs ON hs.workspace=hw.workspace AND hs.principal_kind='user'
-JOIN drive_unread_accounts hu ON hu.user_id=hs.principal_id WHERE hw.owner=` + u + `.id AND hs.principal_id<>` + u + `.id AND hu.since>?)`
+JOIN drive_unread_accounts hu ON hu.user_id=hs.principal_id JOIN drive_orgs ho ON ho.id=` + u + `.org_id
+WHERE hw.owner=` + u + `.id AND hs.principal_id<>` + u + `.id AND ho.resync_since>?)`
+}
+
+// waitsForFolder is true, for as long, while an encrypted folder that the restore closed names user among
+// its members and is not in their own My files (mine): somebody added since the backup may still give
+// its records back, and leaveVaults would find nobody left.
+func (s *Store) waitsForFolder(ctx context.Context, tx *sql.Tx, org, user, mine string) (bool, error) {
+	heads, err := column(ctx, tx, `SELECT r.body FROM drive_vaults v JOIN drive_orgs o ON o.id=v.org_id
+JOIN drive_vault_records r ON r.org_id=v.org_id AND r.vault_id=v.id AND r.sequence=v.sequence
+WHERE v.org_id=? AND v.restored<>0 AND o.resync_since>? AND NOT EXISTS(SELECT 1 FROM drive_workspace_vaults b WHERE b.org_id=v.org_id AND b.vault_id=v.id AND b.workspace=?)`,
+		org, s.heirsUnreadSince(), mine)
+	if err != nil {
+		return false, err
+	}
+	for _, body := range heads {
+		var rec vault.Record
+		if err := json.Unmarshal([]byte(body), &rec); err != nil {
+			return false, err
+		}
+		if slices.ContainsFunc(rec.State.Members, func(m vault.Member) bool { return m.User == user }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// startResync starts resync_since anew for the restored orgs when the last poll before this one is too
+// old for an erasure: KyIdentity could not be heard, or no server ran. A replay begins without any.
+func (s *Store) startResync(ctx context.Context, tx *sql.Tx) error {
+	var heard bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+orgsRead(OrgsPurgeAge)).Scan(&heard); err != nil || heard {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET resync_since=? WHERE resync_since>0`, s.nowTime().Unix())
+	return err
 }
 
 // FenceAccounts marks every account of a restored database that KyIdentity decides as unread. An
 // erased account and those of a deleted org are what they are for good.
 func FenceAccounts(ctx context.Context, tx *sql.Tx, now time.Time) (int64, error) {
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET restored_at=?1,resync_since=?1`, now.Unix()); err != nil {
+		return 0, err
+	}
 	return rowsAffected(tx.ExecContext(ctx, `INSERT INTO drive_unread_accounts(user_id,since) SELECT u.id,CAST(? AS BIGINT) FROM users u JOIN drive_orgs o ON o.id=u.org_id
 WHERE u.sso_provider='kysignon' AND o.status<>'deleted' AND NOT EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject) ON CONFLICT(user_id) DO UPDATE SET since=excluded.since`, now.Unix()))
 }
@@ -96,5 +148,5 @@ AND org_id IN (SELECT id FROM drive_orgs WHERE `+where+`)`, args...)
 	return err
 }
 
-// heirsUnreadSince is the start of heirWait: who is unread since before it is passed over.
+// heirsUnreadSince is the start of heirWait: an org whose resync_since is before it is waited for no more.
 func (s *Store) heirsUnreadSince() int64 { return s.nowTime().Add(-heirWait).Unix() }

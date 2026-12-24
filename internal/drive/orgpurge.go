@@ -589,6 +589,9 @@ AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	if waits, err := s.waitsForFolder(ctx, tx, org, user, mine); err != nil || waits {
+		return nil, err
+	}
 	// The member's upload staging (file sessions anywhere in the org, their My files' sessions,
 	// vault uploads and public-link uploads) is hidden after commit and confirmed before the
 	// erasure is dated (hideErasureStaging). A session claimed for completion holds the erasure

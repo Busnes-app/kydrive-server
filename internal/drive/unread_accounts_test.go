@@ -102,6 +102,166 @@ func TestErasureWaitsForAnUnreadHeir(t *testing.T) {
 	}
 }
 
+// The day for a possible heir starts when KyIdentity can send them, not with the restore: a server
+// that starts late, an organization that comes back late and an outage of KyIdentity each start it again. It
+// all ends a month after the restore.
+func TestTheDayForAnHeirStartsWhenTheyCanBeSent(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T) (o *orgs, pass func(time.Duration) time.Time, left func(string, int)) {
+		o, _, _, _, _ = eraseFixture(t)
+		o.exec(t, `DELETE FROM group_members`)
+		now := time.Now()
+		o.d.SetClock(func() time.Time { return now })
+		o.fenced(t, now, int64(o.count(t, `SELECT COUNT(*) FROM users WHERE org_id='org-a'`)-1))
+		return o, func(d time.Duration) time.Time { now = now.Add(d); return now }, func(when string, want int) {
+			t.Helper()
+			_, err := o.d.EraseMembers(o.ctx)
+			noErr(t, when, err)
+			if n := o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`); n != want {
+				t.Fatalf("%s: %d accounts left, want %d", when, n, want)
+			}
+		}
+	}
+	day := func(t *testing.T, pass func(time.Duration) time.Time, left func(string, int)) {
+		t.Helper()
+		left("at once", 1)
+		pass(23 * time.Hour)
+		left("23 hours later", 1)
+		pass(2 * time.Hour)
+		left("a day later", 0)
+	}
+	t.Run("late start", func(t *testing.T) {
+		t.Parallel()
+		o, pass, left := setup(t)
+		o.exec(t, `DELETE FROM server_settings WHERE key=?`, drive.OrgsFreshUntil)
+		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1',CURRENT_TIMESTAMP)`, drive.RestoreReplaySetting)
+		pass(25 * time.Hour)
+		_, err := o.d.ApplyOrgPage(o.ctx, nil, 1)
+		noErr(t, "a page of the replay", err)
+		left("during the replay", 1)
+		o.poll(t)
+		day(t, pass, left)
+	})
+	t.Run("late organization", func(t *testing.T) {
+		t.Parallel()
+		for i, off := range []suitedir.Org{{ID: "org-a", Status: suitedir.OrgSuspended, Enabled: true}, {ID: "org-a", Status: suitedir.OrgActive}} {
+			o, pass, left := setup(t)
+			off.Revision = 1 << 39
+			o.poll(t, off)
+			pass(25 * time.Hour)
+			left(fmt.Sprint("off ", i), 1)
+			o.says(t, "org-a", suitedir.OrgActive, 1<<40)
+			day(t, pass, left)
+		}
+	})
+	t.Run("no other change", func(t *testing.T) {
+		t.Parallel()
+		o, pass, left := setup(t)
+		pass(25 * time.Hour)
+		o.says(t, "org-a", suitedir.OrgActive, 1<<40) // it was active before
+		o.poll(t)
+		left("a day later", 0)
+	})
+	t.Run("KyIdentity away", func(t *testing.T) {
+		t.Parallel()
+		o, pass, left := setup(t)
+		o.polled(t, 2*drive.OrgsPurgeAge)
+		pass(25 * time.Hour)
+		o.poll(t)
+		day(t, pass, left)
+	})
+	t.Run("not for ever", func(t *testing.T) {
+		t.Parallel()
+		o, pass, left := setup(t)
+		v := plantVault(t, o.db, "org-a", o.teamA.ID, [2]string{"a1", "manager"})
+		o.exec(t, `UPDATE drive_vaults SET restored=1 WHERE id=?`, v)
+		for i := range int64(62) { // stopped and back every 12 hours
+			o.says(t, "org-a", suitedir.OrgSuspended, 1<<40+2*i)
+			pass(12 * time.Hour)
+			o.says(t, "org-a", suitedir.OrgActive, 1<<40+2*i+1)
+			if i < 59 {
+				noErr(t, "prune", o.d.PruneDevices(o.ctx, pass(0)))
+				left(fmt.Sprintf("after %d half days", i+1), 1)
+			}
+		}
+		noErr(t, "prune", o.d.PruneDevices(o.ctx, pass(0)))
+		left("after a month", 0)
+		o.says(t, "org-a", suitedir.OrgSuspended, 1<<41)
+		o.says(t, "org-a", suitedir.OrgActive, 1<<41+1)
+		if n := o.num(t, `SELECT MAX(resync_since) FROM drive_orgs`); n != 0 {
+			t.Fatalf("it starts again at %d", n)
+		}
+	})
+}
+
+// Somebody added to an encrypted folder since the backup can give its records back for a day before
+// the erasure of the last member the backup knows takes it away.
+func TestErasureWaitsForAClosedFolder(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		waits bool
+		plant func(*orgs, string) string // a1's My files
+	}{
+		{"theirs alone", true, func(o *orgs, _ string) string {
+			return plantVault(o.t, o.db, "org-a", o.teamA.ID, [2]string{"a1", "manager"})
+		}},
+		{"charged to their My files", true, func(o *orgs, mine string) string {
+			return plantVault(o.t, o.db, "org-a", mine, [2]string{"a1", "manager"})
+		}},
+		{"in their My files", false, func(o *orgs, mine string) string {
+			v := plantVault(o.t, o.db, "org-a", mine, [2]string{"a1", "manager"})
+			o.exec(o.t, `INSERT INTO drive_workspace_vaults(org_id,workspace,vault_id) VALUES('org-a',?,?)`, mine, v)
+			return v
+		}},
+		{"of others", false, func(o *orgs, _ string) string {
+			return plantVault(o.t, o.db, "org-a", o.teamA.ID, [2]string{"a2", "manager"})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o, shared, _, _, _ := eraseFixture(t)
+			now := time.Now()
+			o.d.SetClock(func() time.Time { return now })
+			o.fenced(t, now, int64(o.count(t, `SELECT COUNT(*) FROM users WHERE org_id='org-a'`)-1))
+			o.exec(t, `DELETE FROM drive_unread_accounts`) // KyIdentity has sent everybody
+			v := c.plant(o, shared.Workspace)
+			o.exec(t, `UPDATE drive_vaults SET restored=1 WHERE id=?`, v)
+			gone := func(when string, want bool) {
+				t.Helper()
+				_, err := o.d.EraseMembers(o.ctx)
+				noErr(t, when, err)
+				if n := o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`); (n == 0) != want {
+					t.Fatalf("%s: %d accounts left", when, n)
+				}
+			}
+			gone("at once", !c.waits)
+			if !c.waits {
+				return
+			}
+			now = now.Add(23 * time.Hour)
+			gone("23 hours later", false)
+			// Its records come back, and name somebody else too.
+			o.exec(t, `UPDATE drive_vaults SET restored=0 WHERE id=?`, v)
+			o.exec(t, `UPDATE drive_vault_records SET body=REPLACE(body,'"members":[','"members":[{"user":"a2","role":"manager"},') WHERE vault_id=?`, v)
+			gone("open again", true)
+			if o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, v) != 1 {
+				t.Fatal("the folder went with them")
+			}
+		})
+	}
+	o, _, _, _, _ := eraseFixture(t)
+	now := time.Now().Add(-25 * time.Hour)
+	o.fenced(t, now, int64(o.count(t, `SELECT COUNT(*) FROM users WHERE org_id='org-a'`)-1))
+	v := plantVault(t, o.db, "org-a", o.teamA.ID, [2]string{"a1", "manager"})
+	o.exec(t, `UPDATE drive_vaults SET restored=1 WHERE id=?`, v)
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "a day later", err)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`)+o.count(t, `SELECT COUNT(*) FROM drive_vaults WHERE id=?`, v) != 0 {
+		t.Fatal("a day with nobody: it still waits")
+	}
+}
+
 // Nothing is purged from an encrypted folder that a restore closed: what happened to it since the backup
 // is lost until a manager's device gives it back. A deleted workspace with one has all its days again.
 // An org deleted for good, and a member who deleted their account, go as ever.

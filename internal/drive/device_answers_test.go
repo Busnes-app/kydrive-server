@@ -351,7 +351,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 	all := [4]string{wipe, wipe, wipe, wipe}
 	dropOld := inTx(func(o *orgs, tx *sql.Tx) error { return o.d.DropOldWipes(o.ctx, tx, "a1", drive.ForbiddenWipes) })
 	waits, back := [4]string{later, later, wipe, laterYet}, [4]string{keep, keep, wipe, confirm}
-	asked := [4]string{later, keep, wipe, confirm}
+	asked := [4]string{later, later, wipe, confirm}
 	for _, c := range []struct {
 		when             string
 		steps            []step

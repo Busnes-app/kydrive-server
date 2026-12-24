@@ -562,7 +562,7 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		if t.Sub(time.Unix(revokedAt, 0)) >= revokedKeep(wipe) {
 			return DevicePrincipal{}, ErrDenied
 		}
-		if (atEnd || wipe == linkRestored) && (accountUnread || bar == HeldByCell) {
+		if (atEnd || wipe == linkRestored) && bar == HeldByCell || (atEnd || wipe == linkRestored || wipe == wipeNone) && accountUnread {
 			return DevicePrincipal{}, ErrHeld // whether the access has ended cannot be told now
 		}
 		if wipe == linkRestored {
@@ -658,8 +658,9 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 //
 // linkRestored is a link that restoring a multi-tenant database ended (FenceDevices). It is as unknown as if
 // its row were gone, which stays for 30 days only so that an account that turns out to be disabled or
-// deleted still wipes it. Until KyIdentity has sent the account anew (unread_accounts.go), it and the two that
-// depend on the account answer "try again"; what was asked for can be confirmed meanwhile.
+// deleted still wipes it. Until KyIdentity has sent the account anew (unread_accounts.go), it, the two that
+// depend on the account and wipeNone, which an end of access since the backup makes one of them, answer
+// "try again"; what was asked for can be confirmed meanwhile.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
@@ -825,6 +826,9 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_unread_accounts WHERE since<?`, at.Add(-unreadKept).Unix()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET resync_since=0 WHERE resync_since>0 AND restored_at<?`, at.Add(-unreadKept).Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_removals WHERE until<?`, at.UnixMilli()); err != nil {

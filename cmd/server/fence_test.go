@@ -451,8 +451,8 @@ func (r *restored) send(srv http.Handler, user string, active bool, rev int, rea
 func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	r := newRestored(t)
 	ago := func(days int) int64 { return time.Now().AddDate(0, 0, -days).Unix() }
-	for _, user := range []string{"still-off", "back", "off-later", "still-on", "deleted-later"} {
-		status := map[bool]string{true: "active", false: "inactive"}[strings.HasSuffix(user, "later") || user == "still-on"]
+	for _, user := range []string{"still-off", "back", "off-later", "still-on", "app-off", "deleted-later"} {
+		status := map[bool]string{true: "active", false: "inactive"}[strings.HasSuffix(user, "later") || user == "still-on" || user == "app-off"]
 		r.exec(`INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,directory_rev,created_at,updated_at,org_id) VALUES(?,?,?,'','user',?,'kysignon',?,5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`,
 			user, user, user+"@local.test", status, "sub-"+user, fenceOrg)
 	}
@@ -465,6 +465,7 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	stillOff, stillOffPC := token("still-off", "ios", ago(200), 3), token("still-off", "windows", ago(2), 3)
 	back, backPC := token("back", "android", ago(200), 3), token("back", "linux", ago(2), 3)
 	offLater, offLaterPC, deletedLater := token("off-later", "ios", 0, 0), token("off-later", "macos", 0, 0), token("deleted-later", "ios", 0, 0)
+	stopped := token("app-off", "ios", 0, 0)
 	stillOn, unlinked := token("still-on", "ios", 0, 0), token("still-on", "macos", ago(2), 0)
 	lost, asked := token("back", "ios", ago(3), 1), token("still-on", "windows", ago(3), 2)
 	askedOff, askedBack := token("still-off", "linux", ago(40), 4), token("back", "macos", ago(40), 4)
@@ -496,21 +497,26 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	}
 	always := func(when string) { // nothing that KyIdentity can say changes these
 		t.Helper()
-		hears(when, map[string][]string{wipe: {lost, "kyd_gone", deletedLater}, pending: {asked}, keep: {unlinked}})
+		hears(when, map[string][]string{wipe: {lost, "kyd_gone", deletedLater}, pending: {asked}})
 	}
 	always("lists read")
-	hears("lists read", map[string][]string{later: {stillOff, stillOffPC, back, backPC, offLater, offLaterPC, stillOn, askedOff, askedBack}})
-	// The app is off for the org: that says nothing about the person.
+	hears("lists read", map[string][]string{later: {stillOff, stillOffPC, back, backPC, offLater, offLaterPC, stillOn, unlinked, askedOff, askedBack, stopped}})
+	// The app is off for the org. That is only sent about a person with an access of their own, but these two
+	// are disabled as far as the backup knows.
 	r.send(srv, "still-off", false, 5, "org_not_active")
 	r.send(srv, "back", false, 6, "org_not_active")
-	hears("app off", map[string][]string{later: {stillOff, stillOffPC, back, backPC, askedOff, askedBack}})
+	r.send(srv, "app-off", false, 6, "org_not_active")
+	hears("app off", map[string][]string{later: {stillOff, stillOffPC, back, backPC, askedOff, askedBack}, unknown: {stopped}})
+	if n := r.count(`SELECT COUNT(*) FROM drive_unread_accounts WHERE user_id IN ('still-off','back','app-off')`); n != 2 {
+		t.Errorf("%d of the three are unread, want the two disabled ones", n)
+	}
 	// KyIdentity sends every account again, those unchanged at the revision they had.
 	r.send(srv, "still-off", false, 5, "")
 	r.send(srv, "still-on", true, 5, "")
 	r.send(srv, "back", true, 7, "")
 	r.send(srv, "off-later", false, 6, "")
 	always("sent")
-	hears("sent", map[string][]string{wipe: {stillOff, stillOffPC, askedOff, offLater, offLaterPC}, keep: {back, backPC}, pending: {askedBack}, unknown: {stillOn}})
+	hears("sent", map[string][]string{wipe: {stillOff, stillOffPC, askedOff, offLater, offLaterPC}, keep: {back, backPC, unlinked}, pending: {askedBack}, unknown: {stillOn}})
 	if n := r.count(`SELECT COUNT(*) FROM drive_unread_accounts WHERE user_id<>'ann'`); n != 0 {
 		t.Errorf("%d accounts are still unread", n)
 	}

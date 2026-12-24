@@ -225,7 +225,8 @@ and member lists from the time of the backup.
    that this database was restored; add `-without-evidence` if you know that it was. The
    platform log keeps that.
 4. Run `missing-files` to the end (below) and bring back what the database names.
-5. Start KyDrive. It serves customers once it has read both lists to their end. It logs its progress,
+5. Start KyDrive. **Do steps 3 to 6 in one go:** if more than a few hours have passed since step 3, first run it
+   again with a new label. It serves customers once it has read both lists to their end. It logs its progress,
    and alerts after 30 minutes.
 6. **Right after that**, have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under
    the connected systems in KyIdentity's administration. Its lists of organizations and deleted accounts
@@ -237,15 +238,20 @@ and member lists from the time of the backup.
    - Every computer and phone that was linked gets "try again" instead of being signed out.
    - Who deleted their account loses their access at once, but their files are erased only when everybody
      they had shared some of them with has been sent. **After 24 hours that is no longer waited for**, and
-     whoever has not been sent by then doesn't get those files.
+     whoever has not been sent by then doesn't get those files. The 24 hours start when KyDrive has read
+     both lists to their end. They start again when it couldn't read them for more than an hour, and for an
+     organization that was stopped or had KyDrive turned off, when it comes back; but 30 days after
+     the restore all of this ends.
+   - Such an erasure also waits, for as long, while an encrypted folder that names the person is still closed
+     and isn't in their own My files. If they were its only member at the time of the backup, it is
+     deleted with their account after that, also when somebody was added since.
 
    Six hours after step 3 the server logs `ALERT restore: KyIdentity has not sent … accounts`, with their
    number and the time of the restore, once an hour until none is left. If accounts are left although the resync ran to
    its end, KyIdentity doesn't know them at this connection, or couldn't deliver them. Look there for
    failed deliveries and run it again. You need not do anything about the rest: 30 days after the
    restore they count as what the backup says, which signs their devices out, and the alert ends.
-   Accounts of people for whom KyDrive is turned off are not in the number. They are sent when it is
-   turned on again.
+   Accounts of people for whom KyDrive is turned off are not in the number.
 
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
 number above this computer's clock (the clock was ahead before the restore). It has refused one more
@@ -261,7 +267,9 @@ signed out if the account is active. One that was to delete its copies at that t
   deleted for good: at its next contact;
 - if its account was disabled, then or earlier: once step 6 has shown that it is disabled now. Until
   then the device gets "try again" and keeps its files. If the account is active, the device is only
-  signed out. A removal the person had asked for but not confirmed can be confirmed all along.
+  signed out. A removal the person had asked for but not confirmed can be confirmed all along;
+- if it was signed out without that in the last 30 days: only if the account turns out to be disabled now, as without a
+  restore. Until step 6 has shown that, it gets "try again" too.
 
 An account that was disabled or deleted after the backup is treated the same way once KyIdentity has
 sent it.
