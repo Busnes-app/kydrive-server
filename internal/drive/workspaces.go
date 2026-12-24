@@ -239,9 +239,13 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 	}
 	stamp := at.UTC().Format(time.RFC3339Nano)
 	// Suite group workspaces are kept forever (suitegroups.go).
-	// A suspended org's deleted workspaces wait (orgRetains).
-	expired := `deleted_at!='' AND julianday(?)-julianday(deleted_at)>? AND id NOT IN (SELECT workspace FROM drive_suite_groups) AND ` + orgRetains("drive_workspaces")
-	ids, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE `+expired+` ORDER BY deleted_at`, stamp, days)
+	// A suspended org's deleted workspaces wait (orgRetains). After a restore one with an encrypted folder has
+	// all its time again: what came after the backup, a restored workspace too, is lost, and the folder
+	// can't be opened to compare.
+	expired := `deleted_at!='' AND julianday(?1)-julianday(deleted_at)>?2 AND id NOT IN (SELECT workspace FROM drive_suite_groups) AND ` + orgRetains("drive_workspaces") + `
+AND NOT EXISTS(SELECT 1 FROM drive_vaults v WHERE v.workspace=drive_workspaces.id AND (v.restored>?3 OR v.feed_restored>?3))`
+	restored := at.AddDate(0, 0, -days).UnixMilli()
+	ids, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE `+expired+` ORDER BY deleted_at`, stamp, days, restored)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +255,7 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
 			var org string
-			err := tx.QueryRowContext(ctx, `SELECT org_id FROM drive_workspaces WHERE id=? AND `+expired, id, stamp, days).Scan(&org)
+			err := tx.QueryRowContext(ctx, `SELECT org_id FROM drive_workspaces WHERE id=?4 AND `+expired, stamp, days, restored, id).Scan(&org)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil // restored meanwhile
 			}

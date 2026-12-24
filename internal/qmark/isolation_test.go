@@ -53,6 +53,32 @@ func TestSessionsAreSerializable(t *testing.T) {
 	}
 }
 
+// A read-only handle writes on no connection, one that replaces a lost one included.
+func TestReadOnlySessions(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only")
+	}
+	db, err := qmark.OpenReadOnly(testdb.Config(t).DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var pids [2]int
+	for i := range pids {
+		if err := db.QueryRow(`SELECT pg_backend_pid()`).Scan(&pids[i]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE written(x INTEGER)`); qmark.SQLState(err) != "25006" {
+			t.Fatalf("connection %d: %v, want a refusal to write", i, err)
+		}
+		_, _ = db.Exec(`SELECT pg_terminate_backend(pg_backend_pid())`)
+	}
+	if pids[0] == pids[1] {
+		t.Fatal("the connection was not replaced")
+	}
+}
+
 // A server that takes the connection and then goes silent holds nobody for longer than the dial may take.
 func TestSettingTheSessionIsBounded(t *testing.T) {
 	t.Parallel()

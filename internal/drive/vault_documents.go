@@ -25,6 +25,16 @@ func vaultDocumentScope(ctx context.Context, q queryer, user, id string, editabl
 	return vaultAccess(ctx, q, user, id, need)
 }
 
+// vaultContentScope is vaultDocumentScope for whoever reads what the vault holds, which a restored
+// vault does not give out yet (vaultReadable).
+func (s *Store) vaultContentScope(ctx context.Context, q queryer, user, id string) (vault.Record, vault.Head, error) {
+	record, head, err := vaultDocumentScope(ctx, q, user, id, false)
+	if err == nil {
+		err = s.vaultReadable(ctx, q, record.Org, id)
+	}
+	return record, head, err
+}
+
 // vaultAccess is where every ciphertext, tree and editor route resolves vault access: user is
 // an active member whose role, capped by their workspace role while the vault is bound
 // (vaultCeiling), ranks at least need. A member without workspace access is refused here, so
@@ -426,7 +436,7 @@ func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id
 	var size int64
 	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		r, blob, size = vault.Revision{}, "", 0
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}
@@ -547,7 +557,7 @@ func (s *Store) VaultEditorBinding(ctx context.Context, user, id, file string) (
 	var binding vault.Binding
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		binding = vault.Binding{}
-		record, head, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, head, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}
@@ -579,7 +589,7 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
 	// could see a bar that ended and answer a refusal.
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM drive_vault_bindings b
- JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0
+ JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0 AND v.feed_restored=0
  JOIN drive_devices d ON d.org_id=b.org_id AND d.user_id=? AND d.id=?
  WHERE b.org_id=? AND b.vault_id=? AND b.file_id=? AND b.binding_id=?
  AND (EXISTS(SELECT 1 FROM drive_vault_rooms r WHERE r.binding_id=b.binding_id AND r.room=?)

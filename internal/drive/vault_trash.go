@@ -70,7 +70,7 @@ func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDelet
 	out := VaultDeletions{Files: []VaultFileDeletion{}, Versions: []VaultVersionDeletion{}}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out.Files, out.Versions = out.Files[:0], out.Versions[:0]
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}
@@ -118,7 +118,7 @@ func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDelet
 func (s *Store) ApplyVaultRetention(ctx context.Context, at time.Time, trashDays int) ([]OrgBlob, error) {
 	expired := `FROM drive_vault_file_states s JOIN drive_vaults va ON va.org_id=s.org_id AND va.id=s.vault_id
 LEFT JOIN drive_workspaces w ON w.id=va.workspace
-WHERE s.state='trashed' AND COALESCE(w.deleted_at,'')='' AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
+WHERE s.state='trashed' AND va.restored=0 AND va.feed_restored=0 AND COALESCE(w.deleted_at,'')='' AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
 	now := at.Unix()
 	rows, err := s.db.QueryContext(ctx, `SELECT s.org_id,s.vault_id,s.file_id `+expired+` ORDER BY s.at LIMIT 500`, now, trashDays)
 	if err != nil {

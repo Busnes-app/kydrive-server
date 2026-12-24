@@ -125,65 +125,157 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 			return err
 		}
 		defer tx.Rollback()
-		if err := s.drive.KeepFinalWipes(ctx, tx); err != nil {
-			return err
-		}
-		for _, table := range []string{
-			"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes",
-			"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
-			"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
-			"drive_vault_upload_segments", "drive_vault_uploads",
-			// Public links are bearer grants too; their blobs become orphans the sweep removes.
-			"drive_public_link_segments", "drive_public_links",
-		} {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
-				return err
-			}
-		}
-		// A restored org mirror is not fresh, however recent the backup: no customer org is
-		// served until a poll succeeds.
-		// Nor is the erased list: it is read again from the start, so an erasure the backup
-		// predates is applied again.
-		for _, key := range []string{drive.OrgsFreshUntil, ErasedSince, config.ReplicaConfigSetting} {
-			if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM server_settings WHERE key=?`), key); err != nil {
-				return err
-			}
-		}
-		// The replay of both feeds from the start must reach their head before any customer
-		// org is served (drive.RestoreReplaySetting).
-		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`),
-			drive.RestoreReplaySetting, strconv.FormatInt(time.Now().Unix(), 10), time.Now().UTC()); err != nil {
-			return err
-		}
-		if s.drive.Multi() {
-			if err := drive.ResetSuiteFeed(ctx, tx); err != nil {
-				return err
-			}
-		}
-		// Restored storage grants are old: KyIdentity may have replaced them since. Every org asks
-		// again; a restored sequence answered stale waits for the operator (drive.AdvanceReportSeq).
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0,report_due=1`); err != nil {
-			return err
-		}
-		// Devices may hold vault records the snapshot lacks: every vault takes no write until a
-		// member replays them (drive.ReplayVault), so a removal made since stays in force; and no
-		// file or folder write until its feed is confirmed or restarted (drive.ConfirmVaultFeed).
-		reset := time.Now().UnixMilli()
-		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE drive_vaults SET restored=?,feed_restored=?`), reset, reset); err != nil {
-			return err
-		}
-		// A restored copy must not deposit over the history of the server still in service: scheduled
-		// deposits stay off (a stored 0 overrides KY_BACKUP_DEPOSIT_INTERVAL) until an admin turns them on.
-		now := time.Now().UTC()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES('backup_interval_sec','0',?) ON CONFLICT(key) DO UPDATE SET value='0', updated_at=excluded.updated_at`, now); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, s.auditSQL(),
-			"system", "system.restore_reset", "store", "sessions, MFA challenges, DAV and agent passwords, desktop devices, service tokens, sharing links, editor sessions and unfinished uploads revoked; scheduled deposits turned off", "", now); err != nil {
+		if err := s.resetRestored(ctx, tx); err != nil {
 			return err
 		}
 		return tx.Commit()
 	})
+}
+
+// ErrFenceSessions is a fence refused because someone else is connected to the database.
+var ErrFenceSessions = errors.New("the database has other sessions")
+
+func onlySessions(ctx context.Context, q drive.RowsQueryer, app string) error {
+	others, err := drive.OtherSessions(ctx, q, app)
+	if err == nil && others != "" {
+		err = fmt.Errorf("%w: %s", ErrFenceSessions, others)
+	}
+	return err
+}
+
+// FenceRestored is ResetAfterRestore for a restored multi-tenant database, before a server runs on
+// it: with the new report numbers and the record of f in the same transaction, so a fence is done or
+// not begun. The same restore is fenced once: again, it changes nothing and returns false, or
+// drive.ErrFenceUsed if the database was used since. On PostgreSQL it refuses while anybody but the sessions named
+// app is connected. A server that starts meanwhile waits for it.
+func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, report, app string) (done bool, err error) {
+	if s.drive == nil || !s.drive.Multi() {
+		return false, errors.New("this fence is for a multi-tenant database; after a capsule restore run restore-reset")
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if s.driver == "postgres" {
+		// Before the transaction, whose snapshot then shows what the one before it did: another run, or
+		// a server's start.
+		if err := lockStart(ctx, conn); err != nil {
+			return false, err
+		}
+		defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
+	}
+	err = qmark.Retry(ctx, func() error {
+		done = false
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if s.driver == "postgres" {
+			if err := onlySessions(ctx, tx, app); err != nil {
+				return err
+			}
+		}
+		last, err := drive.ReadRestoredFence(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if last != nil && last.Restore == f.Restore {
+			return drive.FenceStands(ctx, tx, *last)
+		}
+		if err := s.resetRestored(ctx, tx); err != nil {
+			return err
+		}
+		orgs, err := s.drive.AdvanceRestoredReports(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := drive.RecordRestoredFence(ctx, tx, f, fmt.Sprintf("%s report_numbers=%d", report, orgs)); err != nil {
+			return err
+		}
+		done = true
+		return tx.Commit()
+	})
+	return done && err == nil, err
+}
+
+// resetRestored is what every restore resets, whichever way it came. What a device must still hear
+// is not forgotten: a multi-tenant server reads later who was deleted since the backup, so it keeps
+// more (drive.FenceDevices).
+func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
+	if s.drive.Multi() {
+		if err := drive.FenceDevices(ctx, tx, time.Now()); err != nil {
+			return err
+		}
+		if _, err := drive.FenceAccounts(ctx, tx, time.Now()); err != nil {
+			return err
+		}
+	} else {
+		if err := s.drive.KeepFinalWipes(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices`); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{
+		"sessions", "mfa_challenges", "drive_app_passwords", "drive_device_codes",
+		"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
+		"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
+		"drive_vault_upload_segments", "drive_vault_uploads",
+		// Public links are bearer grants too; their blobs become orphans the sweep removes.
+		"drive_public_link_segments", "drive_public_links",
+		// KyPost's upload tickets.
+		"drive_peer_tickets",
+	} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			return err
+		}
+	}
+	// A restored org mirror is not fresh, however recent the backup: no customer org is
+	// served until a poll succeeds.
+	// Both lists are read again from the start, so an erasure or a deletion the backup predates is
+	// applied again.
+	for _, key := range []string{drive.OrgsFreshUntil, ErasedSince, "orgs_since", config.ReplicaConfigSetting} {
+		if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM server_settings WHERE key=?`), key); err != nil {
+			return err
+		}
+	}
+	// The replay of both feeds from the start must reach their head before any customer
+	// org is served (drive.RestoreReplaySetting).
+	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`),
+		drive.RestoreReplaySetting, strconv.FormatInt(time.Now().Unix(), 10), time.Now().UTC()); err != nil {
+		return err
+	}
+	if s.drive.Multi() {
+		if err := drive.ForgetGroups(ctx, tx); err != nil {
+			return err
+		}
+	}
+	// Restored storage grants are old: KyIdentity may have replaced them since. Every org asks
+	// again; a restored sequence answered stale waits for the operator (drive.AdvanceReportSeq).
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0,report_due=1`); err != nil {
+		return err
+	}
+	// Devices may hold vault records the snapshot lacks: every vault takes no write until a
+	// member replays them (drive.ReplayVault), so a removal made since stays in force; and no
+	// file or folder write until its feed is confirmed or restarted (drive.ConfirmVaultFeed).
+	reset := time.Now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE drive_vaults SET restored=?,feed_restored=?`), reset, reset); err != nil {
+		return err
+	}
+	// A restored copy must not deposit over the history of the server still in service: scheduled
+	// deposits stay off (a stored 0 overrides KY_BACKUP_DEPOSIT_INTERVAL) until an admin turns them on.
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES('backup_interval_sec','0',?) ON CONFLICT(key) DO UPDATE SET value='0', updated_at=excluded.updated_at`, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.auditSQL(),
+		"system", "system.restore_reset", "store", "sessions, MFA challenges, DAV and agent passwords, desktop devices, service tokens, sharing links, editor sessions and unfinished uploads revoked; scheduled deposits turned off", "", now); err != nil {
+		return err
+	}
+	return nil
 }
 
 // rebind converts '?' placeholders to '$1, $2, ...' for Postgres
@@ -607,6 +699,12 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
+	if d.ID != "" && d.Revision != 0 && !d.KeepStatus && !d.Paused {
+		// First and by itself, as an event that is not newer changes nothing else.
+		if err := u.store.drive.AccessConfirmed(ctx, d.ID, d.Revision); err != nil {
+			return nil, err
+		}
+	}
 	err = qmark.Retry(ctx, func() error {
 		var e error
 		applied, e = func() (*User, error) {
@@ -722,7 +820,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					}
 				}
 				if status == "inactive" {
-					if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending); err != nil {
+					// After a restore the end that the backup knows of is not this one.
+					if ending, err = u.store.drive.Unread(ctx, tx, id); err == nil && !ending {
+						err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending)
+					}
+					if err != nil {
 						return nil, err
 					}
 				}
@@ -739,7 +841,20 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
-			// A pause is not the person's: what it refuses works again when it is lifted.
+			// A pause is not the person's: what it refuses works again when it is lifted. KyIdentity sends
+			// one only to those with an access of their own, so after a restore it has sent them; not
+			// those whom the backup has as disabled, whom a pause leaves so.
+			read := status == "active" || status == "inactive"
+			if status == drive.UserPaused {
+				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = ?)`), id, status).Scan(&read); err != nil {
+					return nil, err
+				}
+			}
+			if read {
+				if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
+					return nil, err
+				}
+			}
 			if status == "inactive" {
 				if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 					return nil, err
@@ -930,6 +1045,9 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			return ErrOtherOrg
 		default:
 			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
+				return err
+			}
+			if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+forgetPerson+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {

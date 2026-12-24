@@ -37,11 +37,10 @@ var ErrWrongKey = errors.New("drive: deployment key does not match this database
 // checkKey records a fingerprint of the key on first open and refuses any other key after,
 // so a lost or regenerated key cannot mix new names and blobs in with unreadable old ones.
 func checkKey(ctx context.Context, db *sql.DB, key []byte) error {
-	fp, err := hkdf.Key(sha256.New, key, nil, "kydrive:key-check", 32)
+	want, err := keyFingerprint(key)
 	if err != nil {
 		return err
 	}
-	want := hex.EncodeToString(fp)
 	id := "INTEGER"
 	if qmark.Is(db) {
 		id = "BIGINT"
@@ -52,8 +51,17 @@ func checkKey(ctx context.Context, db *sql.DB, key []byte) error {
 	if _, err = db.ExecContext(ctx, `INSERT INTO drive_key VALUES(1,?) ON CONFLICT DO NOTHING`, want); err != nil {
 		return err
 	}
+	return sameKey(ctx, db, want)
+}
+
+func keyFingerprint(key []byte) (string, error) {
+	fp, err := hkdf.Key(sha256.New, key, nil, "kydrive:key-check", 32)
+	return hex.EncodeToString(fp), err
+}
+
+func sameKey(ctx context.Context, q queryer, want string) error {
 	var got string
-	if err = db.QueryRowContext(ctx, `SELECT fingerprint FROM drive_key`).Scan(&got); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT fingerprint FROM drive_key`).Scan(&got); err != nil {
 		return err
 	}
 	if !hmac.Equal([]byte(got), []byte(want)) {

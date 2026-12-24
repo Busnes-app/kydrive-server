@@ -61,7 +61,7 @@ func (s *Store) Children(ctx context.Context, user, workspace, parent string) ([
 
 // rowQueryer is a *sql.DB or *sql.Tx.
 type rowQueryer interface {
-	rowser
+	RowsQueryer
 	queryer
 }
 

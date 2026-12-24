@@ -48,7 +48,7 @@ var migrationTables = []string{
 	"drive_vault_notices", "drive_vault_restart_reports", "drive_vault_selfcheck", "drive_vault_window_probes",
 	"drive_completions",
 	"drive_vault_usage", "drive_vault_rates",
-	"drive_suite_feed", "drive_suite_subjects", "drive_suite_foreign_orgs", "drive_removals",
+	"drive_suite_feed", "drive_suite_subjects", "drive_suite_foreign_orgs", "drive_removals", "drive_unread_accounts",
 	"drive_public_links", "drive_public_link_segments", "drive_public_link_usage", "drive_public_strikes",
 	"drive_org_usage_buckets",
 }
@@ -222,7 +222,7 @@ func upgradedSnapshot(ctx context.Context, source string, key []byte) (_ *SQLSto
 	if err != nil {
 		return nil, "", errors.New("cannot read the SQLite database's tenancy")
 	}
-	st, err := openSQLite(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: snapshot, Tenancy: tenancy.Mode, StaffOrg: tenancy.StaffOrg}, key)
+	st, err := openSQLite(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: snapshot, Tenancy: tenancy.Mode, StaffOrg: tenancy.StaffOrg}, key, "")
 	if err != nil {
 		return nil, "", fmt.Errorf("upgrade the snapshot: %w", err)
 	}

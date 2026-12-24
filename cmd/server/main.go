@@ -131,6 +131,11 @@ func main() {
 				log.Fatal("missing-files: ", err)
 			}
 			return
+		case "fence-restored-database":
+			if err := fenceRestored(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Fatal("fence-restored-database: ", err)
+			}
+			return
 		case "rename-local-admin":
 			fs := flag.NewFlagSet("rename-local-admin", flag.ExitOnError)
 			from := fs.String("from", "", "existing local administrator username")

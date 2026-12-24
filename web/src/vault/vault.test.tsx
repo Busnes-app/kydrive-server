@@ -1836,6 +1836,26 @@ describe('vault client', () => {
     expect(s.list('')).toEqual([]); // still readable
   });
 
+  it('keeps a restored workspace closed for a non-manager on a hosted server', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const recs = fake.records.get(vault)!, state = recs[recs.length - 1].state, before = state.members;
+    state.members = before.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    fake.hosted = true; fake.restored.add(vault); fake.feedFenced.add(vault);
+    await expect(s.loadTree()).rejects.toThrow('stays closed until a manager of the workspace opens it');
+    expect(() => s.list('')).toThrow(); // nothing is shown
+    expect(fake.replays).toHaveLength(0);
+    state.members = before;
+    await s.open(vault);
+    await s.loadTree(); // the manager's page opens it
+    expect(fake.confirms).toHaveLength(1);
+    state.members = before.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    await s.loadTree();
+    expect(s.list('')).toHaveLength(1);
+  });
+
   it('forwards a long feed to the witness in full on a first open', async () => {
     const { vault } = await readyVault();
     // A vault older than the feed log: thousands of entries, none of them witnessed yet.

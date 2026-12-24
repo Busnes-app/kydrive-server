@@ -9,6 +9,7 @@ Owns the rewriting connector. Imports only pgx.
 ## Local Contracts
 - `Open(dsn)` returns a `*sql.DB` whose every query has `?` and `?NNN` renumbered to `$n` before pgx sees it, with SQLite's rule for a bare `?` after a numbered one. Literals, quoted identifiers, comments and dollar-quoted bodies are left alone. Never mix `$n` and `?` in one query.
 - A Go `bool` bound to an integer parameter is 1 or 0, as on SQLite; the shared schema keeps SQLite's INTEGER flag columns. A PostgreSQL `boolean` result still scans only into `bool`.
+- `OpenReadOnly(dsn)` is `Open` for a command that only looks: every connection the handle makes, one after a lost one too, refuses to write (`TestReadOnlySessions`).
 - `Is(db)` reports a handle from `Open`; the drive store reads its dialect from it.
 - `Checkouts(db)` counts the units of work a handle from `Open` has started: each `BeginTx` and each statement outside a transaction, which is each time a caller takes a pool connection (statements on a pinned `db.Conn` count one each). One atomic add per statement; tests and measurements read it.
 - Every connection attempt gives up after `ConnectTimeout` (5 s) unless the DSN or `PGCONNECT_TIMEOUT` sets a positive `connect_timeout`: `database/sql` dials for waiting callers in one background goroutine, so one dial a router accepts and never answers would otherwise hold every waiting slot until TCP gives up (`TestPoolDialIsBounded`, `TestDSNConnectTimeoutWins`).

@@ -20,18 +20,29 @@ import (
 // Open initializes and returns the configured database store backend. key is the
 // deployment key (Security.EncryptionKey); the SQLite drive store refuses to open without it.
 func Open(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Store, error) {
+	return open(ctx, cfg, key, "")
+}
+
+// OpenAlone is Open for a command that works on a restored database: it keeps the mark of a fence
+// (drive.ForgetFenceMark), and on PostgreSQL it returns ErrFenceSessions, before it changes the schema,
+// while anybody but the sessions named app is connected.
+func OpenAlone(ctx context.Context, cfg config.DatabaseConfig, key []byte, app string) (Store, error) {
+	return open(ctx, cfg, key, app)
+}
+
+func open(ctx context.Context, cfg config.DatabaseConfig, key []byte, alone string) (Store, error) {
 	driver := strings.ToLower(cfg.Driver)
 	switch driver {
 	case "sqlite", "sqlite3", "":
-		return openSQLite(ctx, cfg, key)
+		return openSQLite(ctx, cfg, key, alone)
 	case "postgres", "postgresql", "pgx":
-		return openPostgres(ctx, cfg, key)
+		return openPostgres(ctx, cfg, key, alone)
 	default:
 		return nil, fmt.Errorf("unsupported database driver: %q (supported: sqlite, postgres)", cfg.Driver)
 	}
 }
 
-func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Store, error) {
+func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte, alone string) (Store, error) {
 	dsn := cfg.DSN
 	filePath := dsn
 	if idx := strings.Index(dsn, "?"); idx != -1 {
@@ -66,6 +77,11 @@ func openSQLite(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Sto
 	if _, err := db.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
+	if alone == "" {
+		if err := drive.ForgetFenceMark(ctx, db); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	}
 	return newSQLStore(ctx, db, "sqlite", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells})
 }
 
@@ -88,7 +104,7 @@ func lockStart(ctx context.Context, conn *sql.Conn) error {
 	return tx.Commit()
 }
 
-func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte) (Store, error) {
+func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte, alone string) (Store, error) {
 	maxOpen, maxIdle, maxLifetime := cfg.MaxOpenConns, cfg.MaxIdleConns, cfg.ConnMaxLifetime
 	db, err := qmark.Open(cfg.DSN)
 	if err != nil {
@@ -134,6 +150,13 @@ func openPostgres(ctx context.Context, cfg config.DatabaseConfig, key []byte) (S
 		return nil, errors.Join(err, db.Close())
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
+	if alone != "" {
+		if err := onlySessions(ctx, conn, alone); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	} else if err := drive.ForgetFenceMark(ctx, db); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
 
 	st, err := newSQLStore(ctx, db, "postgres", key, drive.Tenancy{Mode: cmp.Or(cfg.Tenancy, drive.TenancySingle), StaffOrg: cfg.StaffOrg, Cells: cfg.Cells})
 	if err != nil {

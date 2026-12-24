@@ -8,11 +8,12 @@ import (
 	"github.com/google/uuid"
 )
 
-type rowser interface {
+// RowsQueryer is a database, a connection or a transaction.
+type RowsQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func column(ctx context.Context, q rowser, query string, args ...any) ([]string, error) {
+func column(ctx context.Context, q RowsQueryer, query string, args ...any) ([]string, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
