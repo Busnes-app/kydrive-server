@@ -598,9 +598,7 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
-	var committing bool
 	err = qmark.Retry(ctx, func() error {
-		committing = false
 		var e error
 		applied, e = func() (*User, error) {
 			// Disabling an existing account changes only its status, so it works whatever its username;
@@ -624,6 +622,16 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				return nil, err
 			}
 			defer tx.Rollback()
+			if d.ID == "" && d.Provider == "kysignon" {
+				if err := u.store.drive.LockSubject(ctx, tx, d.Subject); err != nil {
+					return nil, err
+				}
+				if removed, err := u.store.drive.Removed(ctx, tx, d.Subject, d.Revision, d.SignedIn); err != nil {
+					return nil, err
+				} else if removed {
+					return nil, ErrStale
+				}
+			}
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
 				if erased, err := u.erased(ctx, tx, d.Subject); err != nil {
 					return nil, err
@@ -725,7 +733,6 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					return nil, err
 				}
 			}
-			committing = true
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -733,10 +740,6 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 		}()
 		return e
 	})
-	if err != nil && committing && d.ID == "" {
-		// No revision orders a lost create that lands after the account's removal.
-		err = drive.CommitOutcome(u.store.driver == "postgres", err)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -819,6 +822,16 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		defer tx.Rollback()
+		// Its row is gone afterwards, and with it the revision that a late update is compared with.
+		var subject string
+		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COALESCE(sso_subject, '') FROM users WHERE id = ?`), id).Scan(&subject); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if subject != "" && revision != 0 {
+			if err := u.store.drive.LockSubject(ctx, tx, subject); err != nil {
+				return err
+			}
+		}
 		if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ForbiddenWipes); err != nil {
 			return err
 		}
@@ -834,6 +847,35 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		if err := u.store.drive.EndDeletedUser(ctx, tx, id); err != nil {
+			return err
+		}
+		if subject != "" && revision != 0 {
+			if err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+}
+
+func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revision int64) error {
+	return qmark.Retry(ctx, func() error {
+		tx, err := u.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := u.store.drive.LockSubject(ctx, tx, subject); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE sso_subject = ? AND sso_provider IN ('scim', 'kysignon'))`), subject).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrAlreadyExists
+		}
+		if err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -862,6 +904,9 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 		// with KyIdentity, for the restored cell to apply (drive/restorefence.go).
 		fenced, err := drive.RecordErasureFenced(ctx, tx, u.store.driver == "postgres", time.Now())
 		if err != nil {
+			return err
+		}
+		if err := u.store.drive.LockSubject(ctx, tx, subject); err != nil {
 			return err
 		}
 		var id, have string

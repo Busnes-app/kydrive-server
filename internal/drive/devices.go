@@ -815,6 +815,9 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_removals WHERE until<?`, at.UnixMilli()); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE expires<?`, at.Unix())
 		return err
 	})

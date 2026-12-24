@@ -150,6 +150,16 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		}
 	}
 	existing, err := store.DirectorySubject(ctx, k.store.Users(), user.ID)
+	ends := event.Type == "user.deleted" || (event.Type == "user.created" || event.Type == "user.updated") && !user.Active
+	if errors.Is(err, store.ErrNotFound) && ends {
+		// Nobody to disable yet. What was sent before this can still come, and must create nobody.
+		if err = k.store.Users().RemoveBeforeCreate(ctx, user.ID, revision); !errors.Is(err, store.ErrAlreadyExists) {
+			return err
+		}
+		if existing, err = store.DirectorySubject(ctx, k.store.Users(), user.ID); err != nil {
+			return err
+		}
+	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -166,9 +176,6 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	}
 	switch event.Type {
 	case "user.created", "user.updated":
-		if existing == nil && !user.Active {
-			return nil // nothing local to disable
-		}
 		if multi && existing == nil {
 			switch known, err := d.OrgStanding(ctx, org); {
 			case known && errors.Is(err, drive.ErrDenied):
@@ -186,9 +193,6 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		}
 		_, err = k.store.Users().ApplyDirectoryUser(ctx, du)
 	case "user.deleted":
-		if existing == nil {
-			return nil
-		}
 		if multi {
 			// A multi-tenant KyIdentity means "disable": its files stay, and only an erasure
 			// (user.erased) removes the person.

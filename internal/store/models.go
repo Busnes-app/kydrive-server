@@ -50,6 +50,8 @@ type DirectoryUser struct {
 	// pause, nor lifts a disablement, one that came in meanwhile included.
 	KeepStatus bool
 	Revision   int64
+	// SignedIn is when KyIdentity signed the sign-in that creates the account, which has no Revision.
+	SignedIn time.Time
 	// OrgID is the account's org on a multi-tenant drive, set at creation only; "" leaves the
 	// column default (the default org; refused on a multi-tenant database).
 	OrgID string

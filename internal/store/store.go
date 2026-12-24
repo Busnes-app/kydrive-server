@@ -96,6 +96,9 @@ type UserStore interface {
 	PauseDirectoryUser(ctx context.Context, id string, revision int64) (bool, error)
 	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
 	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
+	// RemoveBeforeCreate remembers that the access of a person without an account ended at revision, so
+	// that an older update or sign-in makes none (ErrStale). ErrAlreadyExists if there is one by now.
+	RemoveBeforeCreate(ctx context.Context, subject string, revision int64) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.
 	EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error
