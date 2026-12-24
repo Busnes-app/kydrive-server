@@ -1,11 +1,14 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +135,40 @@ func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 	}
 	if err := approveEarlier(); !errors.Is(err, drive.ErrDenied) {
 		t.Fatalf("a link approved before its own org's sign-out: %v, want ErrDenied", err)
+	}
+}
+
+// A device logout that names another org than the account's own is recorded there without the account, and
+// reported, also when the account has nothing left but an expired phone.
+func TestDeviceLogoutNamingAnotherOrgIsReported(t *testing.T) { // not parallel: newFakeKySignOn, the log
+	m, f := multiSSO(t)
+	m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+	stepUpSession(t, m.st, m.session["a1"], "")
+	linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
+	m.exec(t, `UPDATE drive_devices SET platform='android',revoked_at=unixepoch(),wipe=7`)
+	m.exec(t, `DELETE FROM drive_service_tokens`)
+	own := func() int {
+		return m.count(t, `SELECT COUNT(*) FROM audit_records WHERE action='auth.sso_backchannel_logout' AND resource='device' AND user_id='a1'`)
+	}
+	post := func(org string) string {
+		t.Helper()
+		var out bytes.Buffer
+		defer log.SetOutput(log.Writer())
+		log.SetOutput(&out)
+		f.org = org
+		if w := postLogout(m.srv, f.logoutToken(t, "sub-a1", "devices."+strconv.FormatInt(time.Now().Unix(), 10)+"."+org)); w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", org, w.Code, w.Body)
+		}
+		return out.String()
+	}
+	if said := post("org-b"); !strings.Contains(said, "ALERT sso: back-channel logout for the devices of a1 names another org") || own() != 0 || m.mismatches(t, "logout") != 1 {
+		t.Fatalf("another org: %q, %d records of the account, %d mismatches", said, own(), m.mismatches(t, "logout"))
+	}
+	if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE wipe=7`); n != 1 {
+		t.Fatal("another org's token reached the phone")
+	}
+	if said := post("org-a"); strings.Contains(said, "ALERT") || own() != 1 {
+		t.Fatalf("its own org: %q, %d records of the account", said, own())
 	}
 }
 

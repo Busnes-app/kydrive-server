@@ -31,7 +31,7 @@ func ssoManagers(t *testing.T, st store.Store, w drive.Workspace, users ...strin
 func signOutEverywhere(t *testing.T, st store.Store, user, jti string, cutoff time.Time) {
 	t.Helper()
 	token := store.LogoutToken{JTI: jti, Expires: time.Now().Add(time.Hour)}
-	if _, err := st.Sessions().EndLinkedDevices(context.Background(), "kysignon", "sub-"+user, "", cutoff, false, token); err != nil {
+	if _, err := st.Sessions().EndLinkedDevices(context.Background(), "kysignon", "sub-"+user, "", cutoff, drive.LinksRevoked, token); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -120,7 +120,7 @@ func TestSignOutElsewhereCountsLiveServiceTokens(t *testing.T) {
 	elsewhere := func(jti string) int {
 		t.Helper()
 		d.SetClock(func() time.Time { return now })
-		left, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "another-org", now, false, store.LogoutToken{JTI: jti, Expires: now.Add(time.Hour)})
+		left, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "another-org", now, drive.LinksRevoked, store.LogoutToken{JTI: jti, Expires: now.Add(time.Hour)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -520,7 +520,7 @@ func TestSignInAgainRevokesServiceTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := store.LogoutToken{JTI: "restored", Expires: time.Now().Add(time.Hour)}
-	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(2*time.Second), true, token); err != nil {
+	if _, err := st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(2*time.Second), drive.LinksExpired, token); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := d.ServiceToken(ctx, "backup"); !errors.Is(err, drive.ErrDenied) {
