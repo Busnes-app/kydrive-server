@@ -164,6 +164,9 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"disabled twice", []step{disable, enable, disable}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled twice at once, back", []step{disable, disable, enable}, [4]string{keep, keep, wipe, confirm}},
 		{"disabled, back, disabled, back", []step{disable, enable, disable, enable}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, said again after 20 days, 364 days", []step{disable, after(20), disable, after(364)}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled, said again after 20 days, 366 days", []step{disable, after(20), disable, after(366)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled, back, disabled after 20 days, 370 days", []step{disable, enable, after(20), disable, after(370)}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled twice, 40 days between", []step{disable, enable, after(40), disable}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled twice, back", []step{disable, enable, after(40), disable, after(80), enable}, [4]string{keep, keep, wipe, confirm}},
 
@@ -186,6 +189,7 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"the same, 40 days between", []step{noWipes, disable, enable, after(40), wipes, disable}, [4]string{unknown, unknown, wipe, wipe}},
 
 		{"KyIdentity was restored", []step{keepFiles}, [4]string{keep, keep, wipe, confirm}},
+		{"KyIdentity was restored, disabled after 20 days, 370 days", []step{keepFiles, after(20), disable, after(370)}, [4]string{wipe, wipe, unknown, wipe}},
 		{"KyIdentity was restored, back after 40 days", []step{keepFiles, after(40), enable}, [4]string{unknown, unknown, wipe, confirm}},
 		{"disabled, back, KyIdentity was restored", []step{disable, enable, keepFiles}, [4]string{keep, keep, wipe, confirm}},
 		{"closed by strikes", []step{strikes}, [4]string{keep, keep, wipe, confirm}},
@@ -226,6 +230,27 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The policy is read as devicePolicy (internal/api) reads it, whatever way it is spelled.
+func TestWipePolicySpellings(t *testing.T) {
+	t.Parallel()
+	for no, yes := range map[string]string{"0": "1", "f": "t", "F": "T", "false": "true", "FALSE": "TRUE", "False": "True"} {
+		for _, c := range []struct{ wipes, locked, want string }{{no, yes, keep}, {yes, yes, wipe}, {no, no, wipe}} {
+			e := endedAccount(t)
+			token := e.link("desktop")
+			for k, v := range map[string]string{drive.DeviceWipeDefaultSetting: c.wipes, drive.DeviceWipeLockedSetting: c.locked} {
+				if err := e.st.Settings().SetSetting(context.Background(), k, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := mustDevices(t, e.d, "ann")[0].ID
+			e.directory(false)
+			if got := e.hears(token, id); got != c.want {
+				t.Errorf("default %q, locked %q: %s, want %s", c.wipes, c.locked, got, c.want)
+			}
+		}
 	}
 }
 

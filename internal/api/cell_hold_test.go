@@ -3,7 +3,6 @@ package api_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -269,26 +268,6 @@ func TestSignInDuringACellHold(t *testing.T) { // not parallel: newFakeKySignOn
 	}
 }
 
-// Staff password recovery while the restore fence holds the cell is told to try again, not
-// that the credentials are wrong; it signs in once the fence serves.
-func TestStaffRecoveryDuringACellHold(t *testing.T) {
-	t.Parallel()
-	m := setupMultiServer(t)
-	credentials := map[string]string{"username": "staff", "password": "SuperSecretPass123!"}
-	if _, err := m.db.Exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'restore-1 123 HELD',CURRENT_TIMESTAMP)`, drive.RestoreFenceSetting); err != nil {
-		t.Fatal(err)
-	}
-	if got := postLogin(m.srv, "192.0.2.16", credentials); got.Code != http.StatusServiceUnavailable || sessionCookie(got) != nil {
-		t.Fatalf("staff recovery while held: %d %s", got.Code, got.Body.String())
-	}
-	if _, err := m.db.Exec(`DELETE FROM server_settings WHERE key=?`, drive.RestoreFenceSetting); err != nil {
-		t.Fatal(err)
-	}
-	if got := postLogin(m.srv, "192.0.2.16", credentials); got.Code != http.StatusOK || sessionCookie(got) == nil {
-		t.Fatalf("staff recovery once served: %d %s", got.Code, got.Body.String())
-	}
-}
-
 // KyPost asking for a member of a held org is told the cell is unavailable, never that the
 // account does not exist; a fresh reading of a suspended org answers org_not_active.
 func TestKyPostDuringACellHold(t *testing.T) {
@@ -402,63 +381,6 @@ func TestAdminRouteWhenAHoldEnds(t *testing.T) {
 	unavailable(t, "a hold that ended after the role check read", call())
 	if w := call(); w.Code != http.StatusOK {
 		t.Fatal("after:", w.Code, w.Body.String())
-	}
-}
-
-// Password sign-in proves the password before anything about the account or the cell is
-// said: a wrong password is "Invalid credentials" whatever the hold, and the right one for an
-// account the reading shows inactive is 503 while the cell holds its org (a restore replay may
-// not have brought its row back yet), even when the hold ends right after that read; once the
-// hold is over the status counts.
-func TestPasswordSignInDuringAHold(t *testing.T) {
-	t.Parallel()
-	m := setupMultiServer(t)
-	exec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := m.db.Exec(q, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ip := 0
-	login := func(user, pass string) *httptest.ResponseRecorder {
-		ip++ // a fresh client each time: the guess windows are not under test
-		return postLogin(m.srv, fmt.Sprintf("192.0.2.%d", 100+ip), map[string]string{"username": user, "password": pass})
-	}
-	refused := login("nobody", "SuperSecretPass123!")
-	if refused.Code != http.StatusUnauthorized {
-		t.Fatalf("unknown account: %d %s", refused.Code, refused.Body.String())
-	}
-	same := func(what string, got *httptest.ResponseRecorder) {
-		t.Helper()
-		if got.Code != refused.Code || got.Body.String() != refused.Body.String() || got.Header().Get("Retry-After") != "" || sessionCookie(got) != nil {
-			t.Fatalf("%s: %d %s, want the unknown account's %d %s", what, got.Code, got.Body.String(), refused.Code, refused.Body.String())
-		}
-	}
-	held := func(what string, got *httptest.ResponseRecorder) {
-		t.Helper()
-		unavailable(t, what, got)
-		if sessionCookie(got) != nil {
-			t.Fatalf("%s: a session", what)
-		}
-	}
-	for _, c := range []struct{ user, hold, set, clear string }{
-		// A customer account during a restore replay.
-		{"a1", "replay", `INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.RestoreReplaySetting + `','123',CURRENT_TIMESTAMP)`, `DELETE FROM server_settings WHERE key='` + drive.RestoreReplaySetting + `'`},
-		// Staff recovery while the restore fence holds every org.
-		{"staff", "fence", `INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.RestoreFenceSetting + `','restore-1 123 HELD',CURRENT_TIMESTAMP)`, `DELETE FROM server_settings WHERE key='` + drive.RestoreFenceSetting + `'`},
-	} {
-		exec(`UPDATE users SET status='inactive' WHERE id=?`, c.user)
-		exec(c.set)
-		same(c.hold+": wrong password", login(c.user, "WrongPassword123!"))
-		held(c.hold+": right password", login(c.user, "SuperSecretPass123!"))
-		pauseOnce(t, m.st.Drive(), "standing", func() { exec(c.clear) })
-		held(c.hold+": the hold ended after the read", login(c.user, "SuperSecretPass123!"))
-		m.st.Drive().SetPauseHook(nil)
-		same(c.hold+": inactive once the hold is over", login(c.user, "SuperSecretPass123!"))
-		exec(`UPDATE users SET status='active' WHERE id=?`, c.user)
-	}
-	if got := login("staff", "SuperSecretPass123!"); got.Code != http.StatusOK || sessionCookie(got) == nil {
-		t.Fatalf("staff once served: %d %s", got.Code, got.Body.String())
 	}
 }
 

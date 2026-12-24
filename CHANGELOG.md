@@ -20,6 +20,19 @@ Interface and behaviour changes, newest first.
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
   restore**, instead of one command for each.
+- **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
+  sign-in, password change and password confirmation answer `404` there, for staff too. A person of
+  the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
+  next sign-in, and no longer one from the next sign-in or confirmation without it. Every change by
+  an administrator asks for a confirmation from the last five minutes. What was entered is
+  still there afterwards.
+  `set-directory-role` and `init-admin` are refused there, an empty database gets no local
+  administrator, and a start disables local accounts that are left. **Create and assign the role
+  before you update.** If KyIdentity is down, there are no administrator pages; work on the server
+  directly. Self-hosted servers are unchanged.
+- **Backup capsules are off on a multi-tenant server, as in KyPost.** The Recovery page says why. A
+  stored pairing, key or schedule is ignored and named in the log. The hosted build no longer has
+  `backup-drill`, `export-capsule` and `deposit`.
 - **A new organization's first upload no longer fails as "quota exceeded".** Until KyIdentity has
   given an organization its first storage grant, a few seconds after KyDrive learned of it, an upload
   waits. If the grant takes longer, the answer is a `503` that says that the storage is being set up,
@@ -52,7 +65,7 @@ Interface and behaviour changes, newest first.
 - **Computers and phones of a disabled or deleted account remove their synced files.** They used
   to be unlinked and keep them. The answer is decided when the device asks: if the account is
   active again by then, the files stay and the device is linked anew. A device that was offline
-  is told for 365 days (it was 30), also when the account's data is gone by then; for that KyDrive
+  is told for 365 days from then (it was 30), also when the account's data is gone by then; for that KyDrive
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
   person. This also holds for a removal the person asked for, from the day they confirmed it; on
   a phone, from the day they delete their account, if that is within the year. One

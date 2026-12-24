@@ -107,12 +107,12 @@ func TestHostedBuildMode(t *testing.T) {
 }
 
 // In multi mode the hosted build runs the server, the probe and the multi-tenant maintenance
-// and capsule recovery commands; every command for a single-tenant install, its local accounts
-// or its directory is refused.
+// and restore commands; every command for a single-tenant install, its local accounts, its
+// directory or its capsules is refused.
 func TestHostedBuildCommands(t *testing.T) {
 	setMultiEnv(t, "https://id.krotri.app")
 	for _, args := range [][]string{nil, {"healthcheck"}, {"version"}, {"accept-replica-config"}, {"storage-seq", "-h"}, {"missing-files"},
-		{"backup-drill"}, {"export-capsule"}, {"deposit"}, {"restore"}, {"restore-reset"}} {
+		{"restore"}, {"restore-reset"}} {
 		if err := HostedCommand(args); err != nil {
 			t.Errorf("%v: %v", args, err)
 		}
@@ -126,6 +126,7 @@ func TestHostedBuildCommands(t *testing.T) {
 		t.Errorf("bulk-restore enabled: %v", err)
 	}
 	for _, cmd := range []string{"apply-setup", "init-admin", "rename-local-admin", "set-directory-role", "bulk-init",
+		"backup-drill", "export-capsule", "deposit",
 		"migrate-postgres", "-addr", "unknown"} {
 		if err := HostedCommand([]string{cmd}); err == nil || err.Error() != cmd+": not available in this hosted build" {
 			t.Errorf("%s: got %v, want the hosted refusal", cmd, err)

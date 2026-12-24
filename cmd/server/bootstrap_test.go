@@ -101,84 +101,81 @@ func TestBootstrapAdminSingleTenantDefaultOrg(t *testing.T) {
 	}
 }
 
-// F2: an empty multi-tenant database gets its administrator, in the staff org.
-func TestBootstrapAdminMultiTenantStaffOrg(t *testing.T) {
-	t.Setenv("KY_ADMIN_PASSWORD", "")
+// An empty multi-tenant database stays empty at a start: no local administrator and no password
+// file, also when replicas start together. KyIdentity makes the administrators.
+func TestMultiTenantStartMakesNoAccount(t *testing.T) {
+	t.Setenv("KY_ADMIN_PASSWORD", "SuperSecretPass123!")
 	cfg := multiBootstrapConfig(t)
-	st := bootstrapStore(t, cfg)
-	if err := bootstrapAdmin(t.Context(), t.TempDir(), st); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	startTogether(t, dir, bootstrapStore(t, cfg), bootstrapStore(t, cfg))
+	if n, err := bootstrapStore(t, cfg).Users().CountUsers(t.Context()); err != nil || n != 0 {
+		t.Fatalf("%d accounts, %v", n, err)
 	}
-	if orgs := adminOrgs(t, cfg); len(orgs) != 1 || orgs[0] != bootstrapStaff {
-		t.Fatalf("admin orgs %v, want the staff org", orgs)
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Fatalf("files written: %v, %v", left, err)
 	}
 }
 
-// F2: replicas starting together on one empty database create exactly one administrator,
-// and none of them fails.
-func TestBootstrapAdminTwoReplicasEmptyDatabase(t *testing.T) {
-	t.Setenv("KY_ADMIN_PASSWORD", "")
+func startTogether(t *testing.T, dir string, replicas ...store.Store) {
+	t.Helper()
+	errs := make([]error, len(replicas))
+	var wg sync.WaitGroup
+	for i, st := range replicas {
+		wg.Go(func() { errs[i] = bootstrapAdmin(t.Context(), dir, st) })
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Local accounts an earlier release or a restored database left end at a multi-tenant start:
+// disabled, their sessions gone, each audited once however many replicas start. They are not
+// deleted, directory accounts are untouched, and no operator command brings a role back.
+func TestMultiTenantStartEndsLocalAccounts(t *testing.T) {
 	cfg := multiBootstrapConfig(t)
-	replicas := []store.Store{bootstrapStore(t, cfg), bootstrapStore(t, cfg)}
+	st := bootstrapStore(t, cfg)
 	db := testdb.Open(t, cfg)
-	for round := range 8 {
-		if _, err := db.ExecContext(t.Context(), `DELETE FROM users`); err != nil {
+	now := time.Now().UTC()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), q, args...); err != nil {
 			t.Fatal(err)
 		}
-		start := make(chan struct{})
-		errs := make([]error, len(replicas))
-		dirs := []string{t.TempDir(), t.TempDir()}
-		var wg sync.WaitGroup
-		for i, st := range replicas {
-			wg.Go(func() {
-				<-start
-				errs[i] = bootstrapAdmin(t.Context(), dirs[i], st)
-			})
+	}
+	for _, u := range [][3]string{{"usr_admin", "local", "active"}, {"usr_off", "local", "inactive"}, {"usr_person", "kysignon", "active"}} {
+		exec(`INSERT INTO users(id,username,role,status,sso_provider,sso_subject,org_id,created_at,updated_at) VALUES(?,?,'admin',?,?,?,?,?,?)`, u[0], u[0], u[2], u[1], "sub-"+u[0], bootstrapStaff, now, now)
+		if u[2] != "active" {
+			continue
 		}
-		close(start)
-		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
-			t.Fatalf("round %d: %v", round, err)
-		}
-		if orgs := adminOrgs(t, cfg); len(orgs) != 1 || orgs[0] != bootstrapStaff {
-			t.Fatalf("round %d: admin orgs %v, want one in the staff org", round, orgs)
-		}
-		files := 0
-		for _, d := range dirs {
-			if _, err := os.Stat(filepath.Join(d, "initial-admin-password")); err == nil {
-				files++
-			}
-		}
-		if files != 1 {
-			t.Fatalf("round %d: %d password files, want the creator's only", round, files)
+		if err := st.Sessions().CreateSession(t.Context(), &store.Session{TokenHash: "h-" + u[0], UserID: u[0], ExpiresAt: now.Add(time.Hour), CreatedAt: now}, "", false); err != nil {
+			t.Fatal(err)
 		}
 	}
-}
-
-// The live test cell pre-seeded a disabled staff administrator to get past F2. That
-// database still starts, creates nothing, and init-admin's reset revives the row.
-func TestBootstrapAdminKeepsPreSeededStaffAdmin(t *testing.T) {
-	t.Setenv("KY_ADMIN_PASSWORD", "")
-	cfg := multiBootstrapConfig(t)
-	st := bootstrapStore(t, cfg)
-	now := time.Now().UTC()
-	if _, err := testdb.Open(t, cfg).ExecContext(t.Context(), `INSERT INTO users(id,username,role,status,org_id,created_at,updated_at) VALUES('usr_seeded','admin','admin','inactive',?,?,?)`, bootstrapStaff, now, now); err != nil {
-		t.Fatal(err)
+	startTogether(t, t.TempDir(), st, bootstrapStore(t, cfg))
+	startTogether(t, t.TempDir(), st)
+	for id, want := range map[string]string{"usr_admin": "inactive", "usr_off": "inactive", "usr_person": "active"} {
+		if u, err := st.Users().GetUserByID(t.Context(), id); err != nil || u.Status != want || u.Role != "admin" {
+			t.Errorf("%s: %+v, %v, want %s", id, u, err, want)
+		}
 	}
-	dir := t.TempDir()
-	if err := bootstrapAdmin(t.Context(), dir, st); err != nil {
-		t.Fatal(err)
+	count := func(q string) (n int) {
+		t.Helper()
+		if err := db.QueryRowContext(t.Context(), q).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	if n, _ := st.Users().CountUsers(t.Context()); n != 1 {
-		t.Fatalf("%d users, want the pre-seeded one only", n)
+	if a, b := count(`SELECT COUNT(*) FROM sessions WHERE user_id='usr_admin'`), count(`SELECT COUNT(*) FROM sessions WHERE user_id='usr_person'`); a != 0 || b != 1 {
+		t.Errorf("sessions: local %d, directory %d", a, b)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "initial-admin-password")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("password file written for a database with an account: %v", err)
+	if n := count(`SELECT COUNT(*) FROM audit_records WHERE action='auth.local_account_ended'`); n != 1 {
+		t.Errorf("audited %d times", n)
 	}
-	if err := st.Users().ResetAdminPassword(t.Context(), "usr_seeded", "hash"); err != nil {
-		t.Fatal(err)
+	if err := st.Users().ResetAdminPassword(t.Context(), "usr_admin", "hash"); !errors.Is(err, store.ErrIdentityRoles) {
+		t.Errorf("password reset: %v", err)
 	}
-	if u, err := st.Users().GetUserByID(t.Context(), "usr_seeded"); err != nil || u.Status != "active" {
-		t.Fatalf("pre-seeded admin %+v, %v", u, err)
+	if err := st.Users().SetDirectoryRole(t.Context(), "sub-usr_person", "admin"); !errors.Is(err, store.ErrIdentityRoles) {
+		t.Errorf("set-directory-role: %v", err)
 	}
 }
