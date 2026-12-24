@@ -389,6 +389,9 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
 	// What each device is told from now on, before anything goes: if this fails, nothing does.
 	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
+			return err
+		}
 		return s.recordEndedDevices(ctx, tx, `d.org_id=? AND EXISTS(`+deleted+`)`, org, org)
 	}); err != nil {
 		return nil, fmt.Errorf("record its devices: %w", err)
