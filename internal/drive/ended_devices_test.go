@@ -511,8 +511,8 @@ func TestNoPhoneIsLinkedToADeletedOrg(t *testing.T) {
 	}
 }
 
-// Whoever is told to wipe is told for a year from the end of the access that says so, not from an
-// earlier end of the link. A record without a wipe keeps the date of the link's end.
+// Whoever is told to wipe is told for a year from the moment that says so (the end of the access, the
+// confirmation of a queued wipe), not from an earlier end of the link. A record without a wipe keeps the date of the link's end.
 func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 	t.Parallel()
 	start := time.Now()
@@ -541,6 +541,46 @@ func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 		e.unknown("340 days later, a computer", computer)
 		after(e, 366)
 		e.unknown("a year later", phone)
+	})
+	// The member's data can wait for its purge: their organization is suspended, or a restore holds
+	// the cell. An erasure that is read again meanwhile does not start the year anew.
+	t.Run("a member's own deletion, not purged yet", func(t *testing.T) {
+		o, _, _, _, _ := eraseFixture(t)
+		phone := o.device(t, "a1", "phone", "ios", ago(29), 0)
+		for _, days := range []int{0, 20, 40} {
+			at := start.AddDate(0, 0, days)
+			o.d.SetClock(func() time.Time { return at })
+			if err := drive.EraseAccess(o.ctx, o.d, "a1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e := &ended{t: t, d: o.d}
+		after(e, 340)
+		e.told("340 days later", phone, true)
+		after(e, 366)
+		e.unknown("a year later", phone)
+	})
+	t.Run("a wipe confirmed later", func(t *testing.T) {
+		e, ctx := endedAccount(t), context.Background()
+		laptop := e.link("desktop")
+		id := mustDevices(t, e.d, "ann")[0].ID
+		if err := e.d.RevokeDevice(ctx, "ann", id, false, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := drive.ExecSQL(ctx, e.d, `UPDATE drive_devices SET revoked_at=? WHERE id=?`, ago(29), id); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.d.WipeRevokedDevice(ctx, "ann", id); err != nil {
+			t.Fatal(err)
+		}
+		after(e, 20)
+		if err := e.d.WipeRevokedDevice(ctx, "ann", id); !errors.Is(err, drive.ErrDenied) {
+			t.Fatalf("confirmed twice: %v", err)
+		}
+		after(e, 340)
+		e.told("340 days later", laptop, true)
+		after(e, 366)
+		e.unknown("a year later", laptop)
 	})
 	for name, deleted := range map[string]bool{"disabled": false, "disabled, then deleted": true} {
 		t.Run(name, func(t *testing.T) {
