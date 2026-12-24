@@ -66,7 +66,7 @@ func (s *Server) vaultFeed(w http.ResponseWriter, r *http.Request, user string) 
 	if len(entries) > 0 {
 		next = entries[len(entries)-1].Seq
 	}
-	rest, err := json.Marshal(map[string]any{"tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership, "closed": state.Closed})
+	rest, err := json.Marshal(map[string]any{"tree": head, "next": next, "more": more, "restored": state.Feed, "membership_restored": state.Membership})
 	if err != nil {
 		s.vaultError(w, err)
 		return

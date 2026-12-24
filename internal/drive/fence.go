@@ -94,8 +94,8 @@ func (s *Store) AdvanceRestoredReports(ctx context.Context, tx *sql.Tx) (int64, 
 
 // OtherSessions names who else is connected to this PostgreSQL database: user and count, "" for
 // nobody. Those of the session named app are left out.
-func OtherSessions(ctx context.Context, tx *sql.Tx, app string) (string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT COALESCE(usename,'?'),COUNT(*) FROM pg_stat_activity
+func OtherSessions(ctx context.Context, q RowsQueryer, app string) (string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT COALESCE(usename,'?'),COUNT(*) FROM pg_stat_activity
 WHERE datname=current_database() AND usesysid IS NOT NULL AND pid<>pg_backend_pid() AND application_name IS DISTINCT FROM ? GROUP BY 1 ORDER BY 1`, app)
 	if err != nil {
 		return "", err
@@ -166,19 +166,63 @@ func ReadRestoredReport(ctx context.Context, db *sql.DB) (r RestoredReport, err 
 	return r, err
 }
 
+// MaxFenceSkew is how far the clocks a fence goes by may be from this one's: its time decides which
+// of the witness's answers are later than the restore, and the new report numbers count from it.
+const MaxFenceSkew = 5 * time.Second
+
+// DatabaseSkew is how far the PostgreSQL server's clock is ahead of this one's; 0 on SQLite.
+func DatabaseSkew(ctx context.Context, db *sql.DB) (time.Duration, error) {
+	if !qmark.Is(db) {
+		return 0, nil
+	}
+	var ms int64
+	before := time.Now()
+	err := db.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)`).Scan(&ms)
+	return skew(before, time.UnixMilli(ms), time.Now()), err
+}
+
+// skew is how far another clock is ahead that showed at between before and after.
+func skew(before, at, after time.Time) time.Duration {
+	switch before = before.Truncate(time.Millisecond); {
+	case at.Before(before):
+		return at.Sub(before)
+	case at.After(after):
+		return at.Sub(after)
+	}
+	return 0
+}
+
 // WitnessGroups are the encrypted folders by what the witness says about them, as "<org>/<folder>".
 type WitnessGroups struct {
-	Agree  int
-	Ahead  []string // the witness has seen something this database lacks
-	Unsure []string // no answer, or none that can be checked
+	Agree    int
+	Ahead    []string       // it signed a later state than this database has: that is what a restore looks like
+	Conflict []string       // it signed another history, or forgot a part it had: something is wrong, but not proof
+	Unsure   []string       // it has nothing about the folder, gave no answer, or none that can be checked
+	Clock    *time.Duration // how far the witness's clock is ahead of this one's; nil if it signed nothing
 }
 
 // CompareWithWitness asks the witness about each folder's members and files. db may be read-only;
 // it has this release's schema. A witness ahead proves a restore: a server commits a change before
-// any device forwards its receipt.
+// any device forwards its receipt. Any other difference has more than one possible cause.
 func CompareWithWitness(ctx context.Context, db *sql.DB, in VaultSelfCheckInput) (g WitnessGroups, err error) {
-	s := &Store{db: db, pg: qmark.Is(db), now: time.Now}
+	// A witness as far ahead as it may be has not signed in the future.
+	s := &Store{db: db, pg: qmark.Is(db), now: func() time.Time { return time.Now().Add(MaxFenceSkew) }}
 	var mu sync.Mutex
+	fetch := in.Fetch
+	in.Fetch = func(ctx context.Context, log string) (vault.Checkpoint, error) {
+		before := time.Now()
+		cp, err := fetch(ctx, log)
+		after := time.Now()
+		if err == nil && vault.VerifyHistoricalCheckpoint(in.Witness, cp, cp.Head) == nil {
+			d := skew(before, time.UnixMilli(cp.IssuedMS), after)
+			mu.Lock()
+			if g.Clock == nil || d.Abs() > g.Clock.Abs() {
+				g.Clock = &d
+			}
+			mu.Unlock()
+		}
+		return cp, err
+	}
 	for org, id := "", ""; ; {
 		page, err := s.vaultPage(ctx, org, id)
 		if err != nil {
@@ -190,14 +234,17 @@ func CompareWithWitness(ctx context.Context, db *sql.DB, in VaultSelfCheckInput)
 			sem <- struct{}{}
 			wg.Go(func() {
 				defer func() { <-sem }()
-				ahead, err := s.witnessAhead(ctx, v[0], v[1], in)
+				state, err := s.askWitness(ctx, v[0], v[1], in)
 				mu.Lock()
 				defer mu.Unlock()
-				switch name := v[0] + "/" + v[1]; {
-				case err != nil:
-					g.Unsure = append(g.Unsure, name)
-				case ahead:
+				name := v[0] + "/" + v[1]
+				switch {
+				case state == witnessAhead:
 					g.Ahead = append(g.Ahead, name)
+				case state == witnessConflict:
+					g.Conflict = append(g.Conflict, name)
+				case err != nil || state == witnessSilent:
+					g.Unsure = append(g.Unsure, name)
 				default:
 					g.Agree++
 				}
@@ -214,23 +261,62 @@ func CompareWithWitness(ctx context.Context, db *sql.DB, in VaultSelfCheckInput)
 	}
 }
 
-// witnessAhead reports whether the witness's member list is another or newer than the folder's, or
-// its files are (checkVaultFeed).
-func (s *Store) witnessAhead(ctx context.Context, org, id string, in VaultSelfCheckInput) (bool, error) {
+type witnessState int
+
+const (
+	witnessSilent witnessState = iota // it knows neither the members nor the files
+	witnessAgrees
+	witnessConflict
+	witnessAhead
+)
+
+// askWitness compares the folder's member list and its files (checkVaultFeed) with the witness. A
+// later signed state of either counts, whatever is wrong with the other.
+func (s *Store) askWitness(ctx context.Context, org, id string, in VaultSelfCheckInput) (witnessState, error) {
+	members, err := s.membersAtWitness(ctx, org, id, in)
+	if err != nil || members == witnessAhead {
+		return members, err
+	}
+	files, err := s.checkVaultFeed(ctx, org, id, in, false)
+	switch {
+	case err != nil:
+		return witnessSilent, err
+	case files.later:
+		return witnessAhead, nil
+	case files.divergent:
+		return witnessConflict, nil
+	case files.skipped:
+		return witnessSilent, nil
+	}
+	return members, nil
+}
+
+func (s *Store) membersAtWitness(ctx context.Context, org, id string, in VaultSelfCheckInput) (witnessState, error) {
 	head, _, err := vaultHead(ctx, s.db, org, id)
 	if err != nil {
-		return false, err
+		return witnessSilent, err
 	}
 	cp, err := in.Fetch(ctx, head.Log)
 	switch {
-	case errors.Is(err, vault.ErrMissing): // it never got a receipt
+	case errors.Is(err, vault.ErrMissing):
+		return witnessSilent, nil // no browser has forwarded a receipt yet, or it lost what it had
 	case err != nil:
-		return false, err
+		return witnessSilent, err
 	case cp.Head.Log != head.Log || vault.VerifyCheckpoint(in.Witness, cp, cp.Head, s.nowTime()) != nil:
-		return false, errCheckpoint
-	case cp.Head.Sequence > head.Sequence || cp.Head.Sequence == head.Sequence && cp.Head.Hash != head.Hash:
-		return true, nil
+		return witnessSilent, errCheckpoint
+	case cp.Head.Sequence > head.Sequence:
+		return witnessAhead, nil
 	}
-	v, err := s.checkVaultFeed(ctx, org, id, in, false)
-	return v.divergent, err
+	have := head.Hash
+	if cp.Head.Sequence < head.Sequence {
+		record, err := vaultRecordAt(ctx, s.db, org, id, cp.Head.Sequence)
+		if err != nil {
+			return witnessSilent, err
+		}
+		have = record.Link().Hash()
+	}
+	if cp.Head.Hash != have {
+		return witnessConflict, nil
+	}
+	return witnessAgrees, nil
 }

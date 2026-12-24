@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -39,6 +41,7 @@ type restored struct {
 	cfg     *config.Config
 	db      *sql.DB
 	witness *httptest.Server
+	key     *hybridsig.PrivateKey // the witness's
 }
 
 func newRestored(t *testing.T) *restored {
@@ -57,8 +60,8 @@ func newRestored(t *testing.T) *restored {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := &restored{t: t, cfg: cfg, db: testdb.Open(t, cfg.Database)}
 	publisher, key := newHybrid(t), newHybrid(t)
+	r := &restored{t: t, cfg: cfg, db: testdb.Open(t, cfg.Database), key: key}
 	marker := filepath.Join(t.TempDir(), "private")
 	if err := os.Mkdir(marker, 0o700); err != nil {
 		t.Fatal(err)
@@ -188,6 +191,22 @@ func (r *restored) untouched(when string) {
 	}
 }
 
+// witnessClock makes every answer of the witness one it signed at its own time, off from ours.
+func (r *restored) witnessClock(off time.Duration) {
+	real := r.witness.Config.Handler
+	r.witness.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		rec := httptest.NewRecorder()
+		real.ServeHTTP(rec, q)
+		var cp vault.Checkpoint
+		if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &cp) == nil {
+			cp, _ = vault.SignCheckpoint(r.key, cp.Head, time.Now().Add(off), cp.RestoredMS)
+			json.NewEncoder(w).Encode(cp)
+			return
+		}
+		w.WriteHeader(rec.Code)
+	})
+}
+
 func confirmed(restore string) fenceRequest {
 	return fenceRequest{confirm: "eu-1", fence: drive.RestoredFence{Restore: restore, Reason: "rehearsal"}}
 }
@@ -200,14 +219,14 @@ func TestFenceReportChangesNothing(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for _, want := range []string{"Cells: eu-1\n", "Customers: 1\n", "1 sessions, 1 computers and phones", "Would close: 2 encrypted folders",
-		"agrees with 1 folders, is ahead of 1 and gave no usable answer for 0", "ahead\t" + fenceOrg + "/ahead\n"} {
+		"agrees with 1 folders, is ahead of 1, has another history of 0 and gave no usable answer for 0", "ahead\t" + fenceOrg + "/ahead\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is missing in\n%s", want, out)
 		}
 	}
 	r.untouched("report")
 	r.witness.Close()
-	if out, _ = r.run(fenceRequest{}); !strings.Contains(out, "agrees with 0 folders, is ahead of 0 and gave no usable answer for 2") {
+	if out, _ = r.run(fenceRequest{}); !strings.Contains(out, "agrees with 0 folders, is ahead of 0, has another history of 0 and gave no usable answer for 2") {
 		t.Errorf("without a witness:\n%s", out)
 	}
 }
@@ -404,9 +423,17 @@ func TestFenceRefuses(t *testing.T) {
 			r.exec(`UPDATE drive_vaults SET sequence=3 WHERE id='ahead'`)
 			r.exec(`UPDATE drive_vault_records SET sequence=3 WHERE vault_id='ahead'`)
 		}, "nothing shows that this database was restored"},
+		// The witness signed another second change than the database has, and knows nothing of a third folder.
+		"a conflicting history is no proof": {func(r *restored, _ *fenceRequest) {
+			r.exec(`UPDATE drive_vaults SET sequence=2,hash=log_id WHERE id='ahead'`)
+			r.exec(`UPDATE drive_vault_records SET sequence=2 WHERE vault_id='ahead'`)
+			r.exec(`UPDATE drive_vaults SET log_id=? WHERE id='agree'`, strings.Repeat("0", 64))
+		}, "another history of 1 encrypted folders"},
 		"another cell's files": {func(r *restored, _ *fenceRequest) {
 			r.exec(`INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,digest,size,blob,manifest) VALUES(?,'agree','f',1,'x',1,?,'{}')`, fenceOrg, uuid.NewString())
 		}, "none of 1 files"},
+		"the witness's clock is behind": {func(r *restored, _ *fenceRequest) { r.witnessClock(-time.Hour) }, "clock of the witness is 1h0m"},
+		"the witness's clock is ahead":  {func(r *restored, _ *fenceRequest) { r.witnessClock(time.Minute) }, "ahead of this computer's"},
 		"a failure in the middle": {func(r *restored, _ *fenceRequest) {
 			if testdb.Postgres() {
 				r.exec(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''refused''; END'`)
@@ -424,6 +451,9 @@ func TestFenceRefuses(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("%v, want %q\n%s", err, c.want, out)
 			}
+			if strings.HasPrefix(name, "a conflicting") && (!strings.Contains(out, "agrees with 0 folders, is ahead of 0, has another history of 1 and gave no usable answer for 1") || !strings.Contains(out, "conflict\t"+fenceOrg+"/ahead\n")) {
+				t.Errorf("report:\n%s", out)
+			}
 			r.untouched(name)
 		})
 	}
@@ -436,6 +466,31 @@ func TestFenceRefuses(t *testing.T) {
 		if out, err := r.run(in); err != nil || r.count(`SELECT COUNT(*) FROM drive_events WHERE resource LIKE '%went on without%'`) != 1 {
 			t.Fatalf("%v\n%s", err, out)
 		}
+	})
+	t.Run("clocks a little apart", func(t *testing.T) {
+		for _, off := range []time.Duration{-3 * time.Second, 3 * time.Second} {
+			r := newRestored(t)
+			r.witnessClock(off)
+			if out, err := r.run(confirmed("one")); err != nil || strings.Contains(out, "Clocks:") || !strings.Contains(out, "is ahead of 1,") {
+				t.Fatalf("%s: %v\n%s", off, err, out)
+			}
+		}
+	})
+	t.Run("the database's clock", func(t *testing.T) {
+		if err := clocksApart(-time.Minute, nil); err == nil || !strings.Contains(err.Error(), "clock of the database is 1m0s behind") {
+			t.Fatal(err)
+		}
+		maxFenceSkew = -1
+		defer func() { maxFenceSkew = drive.MaxFenceSkew }()
+		r := newRestored(t)
+		r.witness.Close()
+		in := confirmed("one")
+		in.force = true
+		out, err := r.run(in)
+		if err == nil || !strings.Contains(err.Error(), "clock of the database") || !strings.Contains(out, "\nClocks: ") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		r.untouched("the database's clock")
 	})
 	t.Run("a server is still connected", func(t *testing.T) {
 		if !testdb.Postgres() {
@@ -450,6 +505,19 @@ func TestFenceRefuses(t *testing.T) {
 			t.Fatalf("%v, want %v", err, store.ErrFenceSessions)
 		}
 		r.untouched("a server is connected")
+		// Not even the schema of an older release changes under that server.
+		r.exec(`DELETE FROM drive_schema WHERE version=(SELECT MAX(version) FROM drive_schema)`)
+		older := r.count(`SELECT MAX(version) FROM drive_schema`)
+		in := confirmed("one")
+		in.force = true
+		out, err := r.run(in)
+		if !errors.Is(err, store.ErrFenceSessions) || !strings.Contains(err.Error(), "Stop every KyDrive server") || !strings.Contains(out, "older schema") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if n := r.count(`SELECT MAX(version) FROM drive_schema`); n != older {
+			t.Fatalf("schema %d under a running server, was %d", n, older)
+		}
+		r.untouched("a server is connected, older schema")
 	})
 }
 

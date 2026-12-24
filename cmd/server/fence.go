@@ -70,7 +70,7 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 	if err := os.Setenv("PGAPPNAME", app); err != nil {
 		return err
 	}
-	r, groups, err := fenceReport(ctx, cfg, app, out)
+	r, groups, clocks, err := fenceReport(ctx, cfg, app, out)
 	if err != nil {
 		return err
 	}
@@ -92,9 +92,15 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		fmt.Fprintf(out, "Already done for %s on %s. Nothing was changed.\n", r.Fence.Restore, r.Fence.At.Format(time.RFC3339))
 		return nil
 	}
+	if clocks != nil {
+		return clocks
+	}
 	in.fence.Evidence = fmt.Sprintf("the witness is ahead of %d encrypted folders", len(groups.Ahead))
 	if len(groups.Ahead) == 0 {
 		if !in.force {
+			if n := len(groups.Conflict); n > 0 {
+				return fmt.Errorf("the witness has another history of %d encrypted folders. That can have other causes than a restore, so find out first. If you know that this database was restored, add -without-evidence", n)
+			}
 			return errors.New("nothing shows that this database was restored. If you know that it was, add -without-evidence")
 		}
 		in.fence.Evidence = "none; the operator went on without"
@@ -103,17 +109,20 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		return err
 	}
 	in.fence.At = time.Now().UTC()
-	st, err := store.Open(ctx, cfg.Database, cfg.Security.EncryptionKey) // brings an older schema up to date
+	st, err := store.OpenAlone(ctx, cfg.Database, cfg.Security.EncryptionKey, app) // brings an older schema up to date
+	if errors.Is(err, store.ErrFenceSessions) {
+		return stopServers(err)
+	}
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	done, err := st.FenceRestored(ctx, in.fence, fmt.Sprintf("ended=%q witness_ahead=%d witness_unsure=%d folders=%d", strings.Join(r.Ends, ", "), len(groups.Ahead), len(groups.Unsure), r.Folders), app)
+	done, err := st.FenceRestored(ctx, in.fence, fmt.Sprintf("ended=%q witness_ahead=%d witness_conflict=%d witness_unsure=%d folders=%d", strings.Join(r.Ends, ", "), len(groups.Ahead), len(groups.Conflict), len(groups.Unsure), r.Folders), app)
 	if errors.Is(err, drive.ErrFenceUsed) {
 		return usedSince(&in.fence, err)
 	}
 	if errors.Is(err, store.ErrFenceSessions) {
-		return fmt.Errorf("%w. Stop every KyDrive server and anything else that uses it, then run this again", err)
+		return stopServers(err)
 	}
 	if err != nil {
 		return err
@@ -122,39 +131,65 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		fmt.Fprintln(out, "Already done by another run. Nothing was changed.")
 		return nil
 	}
-	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start.")
+	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start. Then have KyIdentity\nsend KyDrive every account again (resync), so that devices of disabled accounts hear it.")
 	return nil
+}
+
+func stopServers(err error) error {
+	return fmt.Errorf("%w. Stop every KyDrive server and anything else that uses it, then run this again", err)
 }
 
 func usedSince(f *drive.RestoredFence, err error) error {
 	return fmt.Errorf("%w. If it was restored again since, give this restore a -restore-id of its own instead of %q. If not, it is fenced and there is nothing to do", err, f.Restore)
 }
 
-// fenceReport prints what a fence would do, on a session that cannot write.
-func fenceReport(ctx context.Context, cfg *config.Config, app string, out io.Writer) (r drive.RestoredReport, g drive.WitnessGroups, err error) {
+// maxFenceSkew is drive.MaxFenceSkew; tests change it, as the database's clock is the machine's.
+var maxFenceSkew = drive.MaxFenceSkew
+
+// clocksApart is an error if the clocks a fence goes by are not close to this computer's.
+func clocksApart(database time.Duration, witness *time.Duration) error {
+	apart := func(what string, d time.Duration) error {
+		if d.Abs() <= maxFenceSkew {
+			return nil
+		}
+		way := "ahead of"
+		if d < 0 {
+			way = "behind"
+		}
+		return fmt.Errorf("the clock of the %s is %s %s this computer's: set the clocks right first", what, d.Abs().Round(time.Millisecond), way)
+	}
+	err := apart("database", database)
+	if witness != nil {
+		err = errors.Join(err, apart("witness", *witness))
+	}
+	return err
+}
+
+// fenceReport prints what a fence would do, on a session that cannot write. clocks is clocksApart.
+func fenceReport(ctx context.Context, cfg *config.Config, app string, out io.Writer) (r drive.RestoredReport, g drive.WitnessGroups, clocks, err error) {
 	db, err := openReadOnly(ctx, cfg)
 	if err != nil {
-		return r, g, err
+		return r, g, clocks, err
 	}
 	defer db.Close()
 	if cfg.Database.Driver != "sqlite" {
 		var name string
 		if err := db.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&name); err != nil {
-			return r, g, err
+			return r, g, clocks, err
 		}
 		if name != app {
-			return r, g, errors.New("remove application_name from the database address: this command tells its own connections by that name")
+			return r, g, clocks, errors.New("remove application_name from the database address: this command tells its own connections by that name")
 		}
 	}
 	have, known, err := drive.SchemaVersions(ctx, db)
 	if err != nil {
-		return r, g, err
+		return r, g, clocks, err
 	}
 	if have > known {
-		return r, g, fmt.Errorf("the database has schema %d and this release knows %d: use the release that served it, or a newer one", have, known)
+		return r, g, clocks, fmt.Errorf("the database has schema %d and this release knows %d: use the release that served it, or a newer one", have, known)
 	}
 	if r, err = drive.ReadRestoredReport(ctx, db); err != nil {
-		return r, g, err
+		return r, g, clocks, err
 	}
 	fmt.Fprintf(out, "Cells: %s\nSchema: %d (this release: %d)\nNewest activity: %s\nCustomers: %d\n", strings.Join(r.Cells, ","), r.Schema, r.Known, r.LastEvent, r.Customers)
 	if r.Fence != nil {
@@ -174,17 +209,27 @@ func fenceReport(ctx context.Context, cfg *config.Config, app string, out io.Wri
 		g, err = drive.CompareWithWitness(ctx, db, drive.VaultSelfCheckInput{
 			Fetch: vault.WitnessGetter(cfg.Vault.WitnessURL, cfg.Vault.WitnessPins, 5*time.Second), Witness: cfg.Vault.Witness})
 		if err != nil {
-			return r, g, err
+			return r, g, clocks, err
 		}
-		fmt.Fprintf(out, "The witness agrees with %d folders, is ahead of %d and gave no usable answer for %d.\n", g.Agree, len(g.Ahead), len(g.Unsure))
+		fmt.Fprintf(out, "The witness agrees with %d folders, is ahead of %d, has another history of %d and gave no usable answer for %d.\n", g.Agree, len(g.Ahead), len(g.Conflict), len(g.Unsure))
 		for _, f := range g.Ahead {
 			fmt.Fprintln(out, "ahead\t"+f)
+		}
+		for _, f := range g.Conflict {
+			fmt.Fprintln(out, "conflict\t"+f)
 		}
 		for _, f := range g.Unsure {
 			fmt.Fprintln(out, "no answer\t"+f)
 		}
 	}
-	return r, g, nil
+	database, err := drive.DatabaseSkew(ctx, db)
+	if err != nil {
+		return r, g, clocks, err
+	}
+	if clocks = clocksApart(database, g.Clock); clocks != nil {
+		fmt.Fprintf(out, "Clocks: %v\n", clocks)
+	}
+	return r, g, clocks, nil
 }
 
 // inBucket refuses a database none of whose stored files is where this configuration keeps them.

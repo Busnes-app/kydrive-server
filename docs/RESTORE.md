@@ -180,7 +180,9 @@ and member lists from the time of the backup.
    Run it with the server's own settings, `KY_CELLS` included. It prints the cells, the schema, the
    newest activity (is that the time you restored to?), what it would end, and what the
    witness says about each encrypted folder: `ahead` lists the folders that changed after the
-   backup, `no answer` those it could not check. Folders appear only as IDs.
+   backup, `conflict` those of which the witness has another history, `no answer` those it could not
+   check. Folders appear only as IDs. Only `ahead` shows that the database was restored. A `conflict`
+   can have other causes: find out before you go on.
 3. Do it:
 
    ```sh
@@ -189,20 +191,44 @@ and member lists from the time of the backup.
    ```
 
    In one transaction it ends every session, linked computer and phone, service token, sharing
-   link, public link and unfinished upload; closes every encrypted folder; makes KyDrive read
+   link, public link and unfinished upload; keeps what an offline device must still be told (below); closes every encrypted folder; makes KyDrive read
    KyIdentity's organizations and erasures again from the start; starts new numbers for the storage
    reports of every organization (as `storage-seq -all` does); and records the restore in the
    platform log. It is done completely or not at all. The same `-restore-id` a second time changes
-   nothing, so a run whose end you did not see can be repeated.
+   nothing, so a run whose end you did not see can be repeated. If the database was used since that
+   fence, it refuses the old label: a backup of a fenced database carries it too. Give every restore
+   a label of its own.
 
-   It refuses when another session is connected to the database, when the cells are not
+   It refuses, before it changes anything (the schema included), when another session is connected to
+   the database, when the cells are not
    the ones the database served, when none of the files it looks for is in the configured storage,
-   and when the database is from a newer release. If the witness is ahead of no folder, nothing shows
+   when the database is from a newer release, and when the clock of the database or of the witness is
+   more than 5 seconds away from this computer's: set the clocks right first. If the witness is ahead of no folder, nothing shows
    that this database was restored; add `-without-evidence` if you know that it was. The
    platform log keeps that.
 4. Run `missing-files` to the end (below) and bring back what the database names.
 5. Start KyDrive. It serves customers once it has read both lists to their end (it logs its
    progress, and alerts after 30 minutes).
+6. Have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under the connected systems
+   in KyIdentity's administration. Its lists of organizations and deleted accounts don't say who is
+   disabled.
+
+If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
+number above this computer's clock (the clock was ahead before the restore). It has refused one more
+report, and the number it holds is now recorded. Stop every KyDrive server, run
+`kydrive-server storage-seq -all`, which starts from that number, and start them. It is safe to
+repeat.
+
+**What offline devices are told.** A device that was linked at the time of the backup is only signed
+out. One that was to delete its copies at that time still does so:
+
+- if somebody confirmed "sign out and delete" for it, or its account or organization was
+  deleted for good: at its next contact;
+- if its account was disabled: once step 6 has shown that it still is. Until then the device gets "try
+  again" and keeps its files. If the account is active again, the device is only signed out.
+
+An account that was disabled or deleted after the backup is treated the same way once KyIdentity has
+sent it.
 
 Then tell the people of the cell: everyone signs in again and links their computers and
 phones again, and sharing links have to be made again. Files uploaded after the restored time are
@@ -213,6 +239,20 @@ manager of the folder has opened it in the web app; until then the others see th
 open it. If the folder's members changed after the backup, first someone who saw the last change
 opens it in the same browser as before ("Vaults and documents after a restore" above). On a
 self-hosted server restored folders can be read meanwhile.
+
+Meanwhile the server gives out only what a device needs to open the folder again, and only to people
+whose account and access to the workspace are live now:
+
+- **To every member in the restored list:** the list of members with their public keys and roles, the
+  folder's keys wrapped for each of them, and the hashes that the witness compares. Any member may
+  be the one who saw the last change.
+- **To the managers in the restored list:** also the file list, with encrypted names and the versions'
+  sizes and times, because only a manager can open the folder.
+- **To nobody:** file content, through any route.
+
+Somebody who was removed from the folder after the backup, but still has access to the workspace, is in
+the restored list too. They get what they could already read at the time of the backup, and nothing
+newer. This ends when the later records are back, or when the folder has been opened and they are removed again.
 
 ## Finding and bringing back missing file content
 

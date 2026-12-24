@@ -95,8 +95,9 @@ func (c *closedVault) expect(when string, d *signer, closed bool) {
 	}
 }
 
-// repair is what a device needs to open the folder again, readable all along. members is whether its list
-// of members is still to be confirmed.
+// repair is what a device needs to open the folder again, readable all along: the names and versions
+// (feed) for a manager alone while the folder is closed. members is whether its list of members is
+// still to be confirmed.
 func (c *closedVault) repair(when string, members, closed bool) {
 	c.t.Helper()
 	at := "/api/vaults/" + c.head.Vault
@@ -107,12 +108,13 @@ func (c *closedVault) repair(when string, members, closed bool) {
 		}
 		c.call(d, "GET", at+"/feed/receipts?epoch=0&after=0", nil, 200)
 		c.call(d, "GET", at+"/notices", nil, 200)
-		var page struct {
-			Entries []json.RawMessage
-			Closed  bool
+		if closed && d != c.mgrA {
+			c.call(d, "GET", at+"/feed", nil, 409)
+			continue
 		}
-		if err := json.Unmarshal(c.call(d, "GET", at+"/feed", nil, 200).Body.Bytes(), &page); err != nil || len(page.Entries) != 2 || page.Closed != closed {
-			c.t.Fatalf("%s: the feed says closed=%v with %d entries, %v", when, page.Closed, len(page.Entries), err)
+		var page struct{ Entries []json.RawMessage }
+		if err := json.Unmarshal(c.call(d, "GET", at+"/feed", nil, 200).Body.Bytes(), &page); err != nil || len(page.Entries) != 2 {
+			c.t.Fatalf("%s: the feed has %d entries, %v", when, len(page.Entries), err)
 		}
 	}
 }
@@ -164,12 +166,20 @@ func TestRestoredFolderGivesItsRecordsOnlyToTheWorkspace(t *testing.T) {
 		`INSERT INTO group_members VALUES('m','usr_upmgr'),('e','usr_upzed')`,
 		`INSERT INTO drive_grants VALUES('`+ws+`','m','manager'),('`+ws+`','e','editor')`)
 	v.call(v.mgrA, "PUT", "/api/vaults/"+v.head.Vault+"/workspace", vaultJSON(map[string]string{"workspace": ws}), 204)
-	path := "/api/vaults/" + v.head.Vault + "/records"
+	path, feed := "/api/vaults/"+v.head.Vault+"/records", "/api/vaults/"+v.head.Vault+"/feed"
 	execSQL(t, v, `UPDATE drive_vaults SET restored=1,feed_restored=1`)
+	v.call(v.mgrA, "GET", feed, nil, 200)
 	v.call(v.ed, "GET", path, nil, 200)
 	execSQL(t, v, `DELETE FROM drive_grants WHERE group_id='e'`)
 	v.call(v.ed, "GET", path, nil, 403)
+	v.call(v.ed, "GET", feed, nil, 403)
 	v.call(v.mgrA, "GET", path, nil, 200)
+	// The folder's manager was made a reader of the workspace meanwhile, then taken out of it.
+	execSQL(t, v, `UPDATE drive_grants SET role='reader' WHERE group_id='m'`)
+	v.call(v.mgrA, "GET", feed, nil, 409)
+	execSQL(t, v, `DELETE FROM drive_grants`)
+	v.call(v.mgrA, "GET", feed, nil, 403)
+	v.call(v.mgrA, "GET", path, nil, 403)
 }
 
 // On a self-hosted server a restored folder stays readable, and says so.

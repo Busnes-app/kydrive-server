@@ -293,11 +293,14 @@ Own drive schema and domain operations over the application's database and blob 
   membership mark (`VaultRestore`). `TestVaultFeedLinkFill`.
 - On a multi-tenant store a vault with `restored` or `feed_restored` gives out no content
   (`vaultReadable`): a new read of files, tree, deletions or editor data goes through
-  `vaultContentScope`. Records, feed, receipts and notices stay open, as repair needs them;
-  `VaultRecords` then asks for live workspace access. The relay check refuses either mark in both
+  `vaultContentScope`. Records, receipts and notices stay open, as repair needs them, and the feed
+  for managers alone (`VaultFeed`); `VaultRecords` then asks for live workspace access. The relay check refuses either mark in both
   modes. A self-hosted vault stays readable: one without a manager would never open again.
 - `fence.go` is what `kydrive-server fence-restored-database` reads (report, witness comparison,
-  other sessions, `RestoredFenceSetting`); the reset itself is `store.FenceRestored`. A table that
+  clocks, other sessions, `RestoredFenceSetting`). Only a later head or epoch at the witness is proof
+  of a restore; another history is reported apart. A restore's label holds only while the database is
+  unused since (`FenceStands`). Devices are kept by `FenceDevices` (`ended_devices.go`); a wipe of a
+  disabled account waits as `wipeUnread` until KyIdentity's resync settles it. The reset itself is `store.FenceRestored`. A table that
   holds a grant belongs in `store.resetRestored` and, for the report, in `restoredTables`.
 - Schema 54 (`vault_intents.go`, rollback spec 2026-12-17 §4.4): `drive_vault_intents(org_id,
   vault_id, intent_id, user_id, state committed|cancelled, head_log/head_sequence/head_hash, intent_ms)`,

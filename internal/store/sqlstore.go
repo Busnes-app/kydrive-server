@@ -135,6 +135,14 @@ func (s *SQLStore) ResetAfterRestore(ctx context.Context) error {
 // ErrFenceSessions is a fence refused because someone else is connected to the database.
 var ErrFenceSessions = errors.New("the database has other sessions")
 
+func onlySessions(ctx context.Context, q drive.RowsQueryer, app string) error {
+	others, err := drive.OtherSessions(ctx, q, app)
+	if err == nil && others != "" {
+		err = fmt.Errorf("%w: %s", ErrFenceSessions, others)
+	}
+	return err
+}
+
 // FenceRestored is ResetAfterRestore for a restored multi-tenant database, before a server runs on
 // it: with the new report numbers and the record of f in the same transaction, so a fence is done or
 // not begun. The same restore is fenced once: again, it changes nothing and returns false, or
@@ -155,10 +163,8 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, startLock); err != nil {
 				return err
 			}
-			if others, err := drive.OtherSessions(ctx, tx, app); err != nil {
+			if err := onlySessions(ctx, tx, app); err != nil {
 				return err
-			} else if others != "" {
-				return fmt.Errorf("%w: %s", ErrFenceSessions, others)
 			}
 		}
 		last, err := drive.ReadRestoredFence(ctx, tx)

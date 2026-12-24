@@ -410,11 +410,10 @@ func TestVaultFeedPacked(t *testing.T) {
 		More    *bool             `json:"more"`
 		Feed    *bool             `json:"restored"`
 		Members *bool             `json:"membership_restored"`
-		Closed  *bool             `json:"closed"`
 	}
 	d := json.NewDecoder(bytes.NewReader(got))
 	d.DisallowUnknownFields()
-	if err := d.Decode(&out); err != nil || len(out.Entries) != 16 || out.Tree.Sequence != 16 || out.Next != 16 || out.More == nil || out.Feed == nil || out.Members == nil || out.Closed == nil {
+	if err := d.Decode(&out); err != nil || len(out.Entries) != 16 || out.Tree.Sequence != 16 || out.Next != 16 || out.More == nil || out.Feed == nil || out.Members == nil {
 		t.Fatalf("page %+v, %v", out, err)
 	}
 	for range 200 {

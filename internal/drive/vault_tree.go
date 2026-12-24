@@ -286,11 +286,10 @@ statement=excluded.statement,kind=excluded.kind,parent=excluded.parent,tag=exclu
 }
 
 // VaultRestore is a vault's state after a restore reset: Feed while its feed is fenced,
-// Membership until its membership replay. While it is Closed, nobody reads its files (vaultReadable).
+// Membership until its membership replay.
 type VaultRestore struct {
 	Feed       bool `json:"feed"`
 	Membership bool `json:"membership"`
-	Closed     bool `json:"closed"`
 }
 
 // VaultFeed returns up to limit feed entries after the cursor, the tree head, whether more
@@ -306,11 +305,25 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 		if err != nil {
 			return err
 		}
+		// The feed names files and versions, and a restored list of members may still name someone
+		// removed since. Only a manager's device can open the vault again, so only it gets the feed.
+		if err := s.vaultReadable(ctx, tx, record.Org, id); errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
+			member, _ := record.State.Member(user)
+			ceiling, cerr := vaultCeiling(ctx, tx, record.Org, id, user)
+			if cerr != nil {
+				return cerr
+			}
+			if min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
 		var fenced, restored int64
 		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &restored); err != nil {
 			return err
 		}
-		state = VaultRestore{Feed: fenced != 0, Membership: restored != 0, Closed: s.Multi() && (fenced != 0 || restored != 0)}
+		state = VaultRestore{Feed: fenced != 0, Membership: restored != 0}
 		if head, _, err = vaultTreeHead(ctx, tx, record.Org, id); err != nil {
 			return err
 		}
