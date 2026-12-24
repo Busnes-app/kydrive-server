@@ -365,6 +365,59 @@ func TestAdministratorChangesNeedAConfirmation(t *testing.T) { // not parallel: 
 	}
 }
 
+// Ending the person's sessions in KyIdentity, or their account, ends administration at once, even
+// with a confirmation from a moment ago. A new sign-in reads the role anew.
+func TestEndingSessionsBeatsAConfirmation(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	f.org = testStaffOrg
+	for name, end := range map[string]func(sub, sid string) *httptest.ResponseRecorder{
+		"this sign-in ended": func(sub, sid string) *httptest.ResponseRecorder {
+			return postLogout(m.srv, f.logoutToken(t, sub, sid))
+		},
+		"every sign-in ended": func(sub, _ string) *httptest.ResponseRecorder {
+			return postLogout(m.srv, f.logoutToken(t, sub, ""))
+		},
+		"account disabled": func(sub, _ string) *httptest.ResponseRecorder {
+			return hook(t, m.srv, "user.updated", scimBody(sub, false, 9, testStaffOrg))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sub := strings.ReplaceAll(name, " ", "-")
+			f.roles = []string{"kydrive.admin"}
+			session := sessionCookie(ssoLogin(t, m.srv, f, sub, "sid-"+sub))
+			if session == nil {
+				t.Fatal("no session")
+			}
+			if w := hostedStepUp(t, m.srv, f, session, sub); w.Code != http.StatusFound {
+				t.Fatalf("step-up: %d %s", w.Code, w.Body)
+			}
+			change := func(session *http.Cookie) *httptest.ResponseRecorder {
+				return send(t, m.srv, "PUT", "/api/drive/trash-retention", `{"trash_days":7}`, session, "")
+			}
+			f.roles = nil // no sign-in or confirmation has told KyDrive
+			if w := change(session); w.Code != http.StatusOK {
+				t.Fatalf("within the five minutes: %d %s", w.Code, w.Body)
+			}
+			if w := end(sub, "sid-"+sub); w.Code != http.StatusOK {
+				t.Fatalf("ending it: %d %s", w.Code, w.Body)
+			}
+			if w := change(session); w.Code != http.StatusUnauthorized {
+				t.Fatalf("a change afterwards: %d %s", w.Code, w.Body)
+			}
+			if name == "account disabled" {
+				return
+			}
+			again := sessionCookie(ssoLoginAt(t, m.srv, f, sub, "sid-again-"+sub, time.Now().Add(2*time.Second)))
+			if again == nil || isAdmin(t, m.srv, again) {
+				t.Fatal("a new sign-in without the role should work, as an ordinary user")
+			}
+			if w := change(again); w.Code != http.StatusForbidden {
+				t.Fatalf("a change after the new sign-in: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 // racingUsers runs before ahead of its first ApplyDirectoryUser.
 type racingUsers struct {
 	store.UserStore

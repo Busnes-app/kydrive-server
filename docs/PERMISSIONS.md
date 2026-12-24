@@ -60,7 +60,9 @@ KyIdentity decides. A person of the staff organization (`KYDRIVE_STAFF_ORG`) wit
 
 Every change an administrator makes there, such as a server setting or restoring a deleted workspace, asks them to confirm it's them with KyIdentity, unless they did in the last five minutes.
 
-**When the role is taken away**, an open session can still read the administrator pages until the person signs in again anywhere or confirms something with KyIdentity, whichever is first, and at the longest until the session ends: 8 hours without use, 24 hours in any case. It can't change anything any more, except in the five minutes after a confirmation made while the person still had the role. To end it at once, end the person's sessions in KyIdentity as well.
+**When the role is taken away**, an open session can still read the administrator pages until the person signs in again anywhere or confirms something with KyIdentity, whichever is first, and at the longest until the session ends: 8 hours without use, 24 hours in any case. A change is refused, because the confirmation it needs reads the role again.
+
+**Known limit:** a confirmation made while the person still had the role counts for five minutes, so for that long they can still change something; to end it at once, end the person's sessions in KyIdentity or disable their account.
 
 **Before you install the release that brings this**, create the role in KyIdentity and give it to the staff who need it. Until one of them has it, nobody can open the administrator pages. After going back to an older release the local administrator stays disabled; `init-admin` on that release enables it again.
 
