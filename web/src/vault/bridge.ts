@@ -1,5 +1,5 @@
 import { integrity, url } from 'virtual:vault-wasm';
-import { profile } from '../brand';
+import { askForHelp } from '../brand';
 
 // Bridge is the vault WebAssembly's surface (cmd/vault-browser): JSON actions through
 // kyDriveVault and byte streams through kyDriveVaultBytes. Tests pass a fake.
@@ -30,7 +30,7 @@ type Exports = {
 export class ClockWrong extends Error {
   constructor() {
     const shows = new Date().toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-    super(`Your computer's clock is wrong. It shows ${shows}. Set the time and the time zone to automatic and try again. If the time and the time zone shown are right, ${profile === 'krotri' ? 'please contact Krotri support' : 'tell your administrator'}.`);
+    super(`Your computer's clock is wrong. It shows ${shows}. Set the time and the time zone to automatic and try again. If the time and the time zone shown are right, ${askForHelp}.`);
   }
 }
 
