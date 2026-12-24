@@ -3,7 +3,6 @@ package drive_test
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
@@ -17,37 +16,6 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/google/uuid"
 )
-
-// counted opens SQLite connections that count their statements.
-type counted struct {
-	driver.Driver
-	dsn string
-	n   *atomic.Int64
-}
-
-func (c counted) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.Driver.Open(c.dsn)
-	return countedConn{conn, c.n}, err
-}
-
-type countedConn struct {
-	driver.Conn
-	n *atomic.Int64
-}
-
-func (c countedConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
-	c.n.Add(1)
-	return c.Conn.(driver.ExecerContext).ExecContext(ctx, q, args)
-}
-
-func (c countedConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	c.n.Add(1)
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, q, args)
-}
-
-func (c countedConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
-	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, o)
-}
 
 // fill puts n files into folder parent of workspace ws, each with two versions and in every third a
 // folder of its own.
@@ -141,10 +109,6 @@ func TestPurgesDoNotAskPerFile(t *testing.T) {
 		}
 	}
 }
-
-type connector struct{ counted }
-
-func (c connector) Driver() driver.Driver { return c.counted.Driver }
 
 // eraseBatchFiles fills a1's My files with more unshared files than one transaction deletes.
 const eraseBatchFiles = drive.EraseBatch + 100
