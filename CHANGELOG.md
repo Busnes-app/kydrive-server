@@ -42,6 +42,11 @@ Interface and behaviour changes, newest first.
   expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
   before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
   serve nothing until it is active again. Disabling or deleting an account still ends all of them.
+- **`GET /api/drive/files/{id}` also answers `digest` and `modified`,** as the lists do, so an app can check a
+  file that was shared by itself.
+- **On a hosted (multi-tenant) KyDrive, being in a group gives no access.** Such a server doesn't follow
+  KyIdentity's groups, so it no longer counts memberships an older version left. Self-hosted servers don't
+  change.
 - **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
   the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
   account or organization leaves. The number of questions to the database no longer grows with the files.

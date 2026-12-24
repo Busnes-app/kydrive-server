@@ -4,10 +4,27 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"testing"
 )
 
 // The only definition of drive access. A rank is 0 none, 1 reader, 2 editor, 3 manager.
 // Every argument is a column reference (never "?"), since each appears more than once.
+
+// groupMembers is, in the place of the table group_members, every membership that grants anything
+// (TestGroupsGrantInOnePlace). On a multi-tenant database it is empty: a hosted server doesn't read
+// KyIdentity's groups, so a row in the table is a leftover that nobody would take away again.
+var groupMembers = grantingMembers(testing.Testing())
+
+// grantingMembers has a way around that in test binaries alone, for tests that reach a shared workspace
+// on a multi-tenant database: there is no other. The linker decides what is one, so nothing a server
+// reads can open it.
+func grantingMembers(test bool) string {
+	members := `(SELECT group_id,user_id FROM group_members WHERE NOT ` + multiTenantSQL
+	if test {
+		members += ` OR EXISTS(SELECT 1 FROM server_settings WHERE key='test_groups')`
+	}
+	return members + `)`
+}
 
 // rankSQL is the rank a user holds on a whole workspace. The active owner of a personal
 // workspace is its manager and has no co-owners; a shared workspace grants the highest role
@@ -18,13 +35,13 @@ func rankSQL(user, workspace string) string { return rankAs(activePrincipal(user
 
 // rankAs is rankSQL for the principal test member (memberSQL).
 func rankAs(member, user, workspace string) string {
-	return strings.NewReplacer("$U", user, "$W", workspace, "$A", member, "$O", sameOrg(user, workspace)).Replace(`(CASE
+	return strings.NewReplacer("$U", user, "$W", workspace, "$A", member, "$O", sameOrg(user, workspace), "$G", groupMembers).Replace(`(CASE
  WHEN NOT $O THEN 0
  WHEN EXISTS(SELECT 1 FROM drive_workspaces dw WHERE dw.id=$W AND dw.deleted_at!='') THEN 0
  WHEN NOT $A THEN 0
  WHEN EXISTS(SELECT 1 FROM drive_personal_workspaces pw WHERE pw.workspace=$W AND pw.owner=$U) THEN 3
  WHEN EXISTS(SELECT 1 FROM drive_personal_workspaces pw WHERE pw.workspace=$W) THEN 0
- ELSE COALESCE((SELECT MAX(CASE g.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END) FROM drive_grants g JOIN group_members gm ON gm.group_id=g.group_id WHERE g.workspace=$W AND gm.user_id=$U),0)
+ ELSE COALESCE((SELECT MAX(CASE g.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END) FROM drive_grants g JOIN $G gm ON gm.group_id=g.group_id WHERE g.workspace=$W AND gm.user_id=$U),0)
 END)`)
 }
 
@@ -36,9 +53,9 @@ END)`)
 // folder is the item's own folder (for a folder) or its parent (for a file, "" at the root);
 // file is the file's ID, or empty for a folder.
 func itemRankSQL(user, workspace, folder, file string) string {
-	grants := strings.NewReplacer("$U", user, "$W", workspace, "$D", folder, "$F", file, "$A", activePrincipal(user), "$P", presentPrincipal("sp.owner"), "$O", sameOrg(user, workspace)).Replace(`COALESCE((SELECT MAX(CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END) FROM (
+	grants := strings.NewReplacer("$U", user, "$W", workspace, "$D", folder, "$F", file, "$A", activePrincipal(user), "$P", presentPrincipal("sp.owner"), "$O", sameOrg(user, workspace), "$G", groupMembers).Replace(`COALESCE((SELECT MAX(CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 ELSE 1 END) FROM (
   SELECT s.resource_kind AS kind,s.resource_id AS rid,s.role FROM drive_shares s WHERE s.workspace=$W
-   AND ((s.principal_kind='user' AND s.principal_id=$U) OR (s.principal_kind='group' AND EXISTS(SELECT 1 FROM group_members sm WHERE sm.group_id=s.principal_id AND sm.user_id=$U)))
+   AND ((s.principal_kind='user' AND s.principal_id=$U) OR (s.principal_kind='group' AND EXISTS(SELECT 1 FROM $G sm WHERE sm.group_id=s.principal_id AND sm.user_id=$U)))
  ) x
  WHERE ((x.kind='file' AND x.rid=$F)
   OR (x.kind='folder' AND x.rid IN (WITH RECURSIVE up(id) AS (SELECT $D WHERE $D!='' UNION SELECT f.parent FROM drive_folders f JOIN up ON f.id=up.id WHERE f.parent!='') SELECT id FROM up)))
