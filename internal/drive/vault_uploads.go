@@ -51,6 +51,7 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, draft
 		if err != nil {
 			return err
 		}
+		r := r
 		r.Org = record.Org
 		if err := vaultFeedOpen(ctx, tx, r.Org, r.Vault); err != nil {
 			return err

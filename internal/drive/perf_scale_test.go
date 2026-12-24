@@ -556,7 +556,7 @@ func signTestVaultRevision(t testing.TB, h testVaultHandle, org, user, fileID st
 	}
 	body := append([]byte("age-encryption.org/v1\n"), payload...)
 	sum := sha256.Sum256(body)
-	after, err := h.store.FeedAfter(t.Context(), org, h.id)
+	after, err := drive.FeedAfter(t.Context(), h.store, org, h.id)
 	if err != nil {
 		t.Fatal(err)
 	}
