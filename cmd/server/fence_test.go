@@ -42,6 +42,7 @@ type restored struct {
 	db      *sql.DB
 	witness *httptest.Server
 	key     *hybridsig.PrivateKey // the witness's
+	seen    *vault.Witness
 }
 
 func newRestored(t *testing.T) *restored {
@@ -71,6 +72,7 @@ func newRestored(t *testing.T) *restored {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { witness.Close() })
+	r.seen = witness
 	r.witness = httptest.NewServer(witness.Handler())
 	t.Cleanup(r.witness.Close)
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: key.Public(), WitnessURL: r.witness.URL}
@@ -189,6 +191,32 @@ func (r *restored) untouched(when string) {
 	if n := r.count(`SELECT COUNT(*) FROM server_settings WHERE key IN ('orgs_since',?)`, drive.RestoredFenceSetting); n != 1 {
 		r.t.Fatalf("%s: settings changed", when)
 	}
+}
+
+// files leaves only the folder "agree", whose members agree, and gives the witness links more of its
+// files in epoch.
+func (r *restored) files(epoch int64, links ...vault.Link) {
+	r.t.Helper()
+	r.exec(`DELETE FROM drive_vault_records WHERE vault_id='ahead'`)
+	r.exec(`DELETE FROM drive_vaults WHERE id='ahead'`)
+	log := (vault.Link{Sequence: 1, Record: vault.Digest([]byte("agree"))}).Hash()
+	var receipts []vault.Receipt
+	for _, l := range append([]vault.Link{vault.FeedAnchor(log, epoch)}, links...) {
+		receipt, err := vault.SignReceipt(r.cfg.Vault.Publisher, vault.FeedLog(log, epoch), l)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		receipts = append(receipts, receipt)
+	}
+	if _, err := r.seen.Advance(r.t.Context(), vault.FeedLog(log, epoch), receipts); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// second is the first change to the files of "agree" in epoch 0.
+func second() vault.Link {
+	log := (vault.Link{Sequence: 1, Record: vault.Digest([]byte("agree"))}).Hash()
+	return vault.Link{Sequence: 2, Previous: vault.FeedLog(log, 0), Record: vault.Digest([]byte("a file"))}
 }
 
 // witnessClock makes every answer of the witness one it signed at its own time, off from ours.
@@ -432,7 +460,7 @@ func TestFenceRefuses(t *testing.T) {
 		"another cell's files": {func(r *restored, _ *fenceRequest) {
 			r.exec(`INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,digest,size,blob,manifest) VALUES(?,'agree','f',1,'x',1,?,'{}')`, fenceOrg, uuid.NewString())
 		}, "none of 1 files"},
-		"the witness's clock is behind": {func(r *restored, _ *fenceRequest) { r.witnessClock(-time.Hour) }, "clock of the witness is 1h0m"},
+		"the witness's clock is behind": {func(r *restored, _ *fenceRequest) { r.witnessClock(-time.Hour) }, "behind this computer's"},
 		"the witness's clock is ahead":  {func(r *restored, _ *fenceRequest) { r.witnessClock(time.Minute) }, "ahead of this computer's"},
 		"a failure in the middle": {func(r *restored, _ *fenceRequest) {
 			if testdb.Postgres() {
@@ -465,6 +493,28 @@ func TestFenceRefuses(t *testing.T) {
 		in.force = true
 		if out, err := r.run(in); err != nil || r.count(`SELECT COUNT(*) FROM drive_events WHERE resource LIKE '%went on without%'`) != 1 {
 			t.Fatalf("%v\n%s", err, out)
+		}
+	})
+	t.Run("what the witness knows of the files", func(t *testing.T) {
+		for name, c := range map[string]struct {
+			epoch int64
+			links []vault.Link
+			have  string // the head of the files in the database
+			want  string
+		}{
+			"a later change": {0, []vault.Link{second()}, "", "agrees with 0 folders, is ahead of 1, has another history of 0"},
+			"a later epoch":  {1, nil, "", "agrees with 0 folders, is ahead of 1, has another history of 0"},
+			"the same":       {0, []vault.Link{second()}, second().Hash(), "agrees with 1 folders, is ahead of 0, has another history of 0"},
+			"another change": {0, []vault.Link{second()}, strings.Repeat("0", 64), "agrees with 0 folders, is ahead of 0, has another history of 1"},
+		} {
+			r := newRestored(t)
+			r.files(c.epoch, c.links...)
+			if c.have != "" {
+				r.exec(`UPDATE drive_vaults SET feed_sequence=1,feed_head_seq=1,feed_link_seq=2,feed_head_hash=? WHERE id='agree'`, c.have)
+			}
+			if out, _ := r.run(fenceRequest{}); !strings.Contains(out, c.want) {
+				t.Errorf("%s: want %q in\n%s", name, c.want, out)
+			}
 		}
 	})
 	t.Run("clocks a little apart", func(t *testing.T) {
@@ -505,6 +555,16 @@ func TestFenceRefuses(t *testing.T) {
 			t.Fatalf("%v, want %v", err, store.ErrFenceSessions)
 		}
 		r.untouched("a server is connected")
+		// One that connected after the schema was opened stops it too.
+		st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if done, err := st.FenceRestored(t.Context(), confirmed("one").fence, "", "nobody"); done || !errors.Is(err, store.ErrFenceSessions) {
+			t.Fatalf("in the transaction: %v %v", done, err)
+		}
+		r.untouched("a server connected late")
 		// Not even the schema of an older release changes under that server.
 		r.exec(`DELETE FROM drive_schema WHERE version=(SELECT MAX(version) FROM drive_schema)`)
 		older := r.count(`SELECT MAX(version) FROM drive_schema`)
