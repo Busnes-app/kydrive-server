@@ -26,6 +26,10 @@ import (
 // report, not that KyIdentity refused it or that a confirmed grant has run out of room.
 var ErrPoolRefreshing = errors.New("storage grant refreshing")
 
+// ErrPoolPending is ErrPoolRefreshing for an org without any grant yet, as in the seconds after it
+// became known: its first report goes out with the next pass.
+var ErrPoolPending = fmt.Errorf("%w: no grant yet", ErrPoolRefreshing)
+
 var (
 	ErrGrantMissing   = fmt.Errorf("%w: no storage grant", ErrQuota)
 	ErrGrantExpired   = fmt.Errorf("%w: storage grant expired", ErrQuota)
@@ -283,7 +287,10 @@ func poolFits(ctx context.Context, q execQueryer, org string, extra int64, pg, r
 		return ErrGrantMissing
 	}
 	if !ceiling.Valid && !inflight {
-		return ErrGrantMissing
+		if stale { // not reported until an operator acts
+			return ErrGrantMissing
+		}
+		return ErrPoolPending // the next pass reports it
 	}
 	if expires > now+grantAhead { // the database clock was set back: no telling how old it is
 		return ErrPoolRefreshing

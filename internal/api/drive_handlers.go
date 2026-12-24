@@ -140,7 +140,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, drive.ErrBusy):
 		status, message = 503, completionsBusy(w)
 	case errors.Is(err, drive.ErrPoolRefreshing):
-		status, message = 503, storageGrantPending(w)
+		status, message = 503, storageGrantPending(w, err)
 	case errors.Is(err, drive.ErrUnclear):
 		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
 	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept

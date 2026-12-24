@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A new organization's first upload no longer fails as "quota exceeded".** Until KyIdentity has
+  given an organization its first storage grant, a few seconds after KyDrive learned of it, an upload
+  waits. If the grant takes longer, the answer is a `503` that says that the storage is being set up,
+  with a time to try again, not a `413`. An organization that KyIdentity gives no storage is refused
+  as before. Hosted servers only.
 - **A hosted organization that has paid can make public links.** KyDrive now takes the time of the
   first payment from KyIdentity's list of organizations. As documented, links open seven days after
   it, and without a payment there are none. Payments from before the update are read once, so

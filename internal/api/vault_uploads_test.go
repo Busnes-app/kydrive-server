@@ -22,6 +22,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -960,4 +961,85 @@ func TestVaultTransitionsAreMetered(t *testing.T) {
 		Previous: v.wrap(gen, v.gen.String()), NameIndex: v.wrap(gen, "index3"),
 		Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, gen.String())}}}
 	v.commit(next)
+}
+
+// A new org's first encrypted upload waits for the answer to its first storage report. While that
+// doesn't come, it is told to try again, not that the storage is full.
+func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
+	t.Parallel()
+	const org = "10000000-0000-4000-8000-00000000000a"
+	m := setupEmptyMultiServer(t)
+	recordOrgs(t, m.st.Drive(), m.db, org)
+	for _, q := range []string{
+		`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		`INSERT INTO users(id,username,email,display_name,password_hash,role,status,sso_provider,recovery_codes_hash,created_at,updated_at,org_id) VALUES('usr_ann','ann','ann@local.test','Ann','','user','active','local','[]',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'` + org + `')`,
+	} {
+		if _, err := m.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v := &uploadVault{t: t, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
+	var err error
+	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), v.witnessKey, v.publisher.Public()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { v.witness.Close() })
+	m.cfg.Vault = config.VaultConfig{Publisher: v.publisher, Witness: v.witnessKey.Public()}
+	v.srv = api.NewServer(m.cfg, m.st)
+	t.Cleanup(v.srv.Close)
+	ann, err := m.st.Users().GetUserByUsername(t.Context(), "ann")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, err := api.IssueSessionForTest(v.srv, t.Context(), ann)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.mgrA = linkSigned(t, v.srv, cookie, api.DeviceOriginForTest(v.srv))
+	key := drive.VaultKey{Recipient: v.mgrAge.Recipient().String(), Signing: v.mgrKey.Public().Bytes()}
+	v.call(v.mgrA, "PUT", "/api/vault-keys", vaultJSON(key), 204)
+	v.commit(vault.Record{Org: org, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_ann",
+		State: vault.State{Generation: 1, Recipient: v.gen.Recipient().String(), NameIndex: v.wrap(v.gen, "index"),
+			Members: []vault.Member{{User: "usr_ann", Fingerprint: key.Fingerprint(), Role: vault.Manager, Wrap: v.wrap(v.mgrAge, v.gen.String())}}}})
+	rev, err := (vault.Revision{Document: vault.Document{Org: org, Vault: v.head.Vault, File: uuid.NewString(),
+		Generation: 1, Head: v.cp.Head, Signer: "usr_ann"}, Number: 1, Digest: strings.Repeat("a", 64), Size: 100}).Sign(v.mgrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(q string) {
+		t.Helper()
+		if _, err := m.db.Exec(`UPDATE drive_orgs SET ` + q + ` WHERE id='` + org + `'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := func(ctx context.Context) *httptest.ResponseRecorder {
+		r := v.mgrA.request("POST", "/api/vaults/"+rev.Vault+"/files/"+rev.File+"/uploads", nil, "KyDrive-Vault-Revision", header(rev), "KyDrive-Vault-Checkpoint", header(v.cp))
+		return serve(v.srv, r.WithContext(ctx))
+	}
+	set("grant_ceiling=0,grant_expires=0,report_inflight=0") // answered unknown_org
+	if w := start(t.Context()); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("no grant for this org: %d %s", w.Code, w.Body)
+	}
+	set("grant_ceiling=NULL,report_due=1") // as a new org is recorded
+	started := make(chan *httptest.ResponseRecorder, 1)
+	go func() { started <- start(t.Context()) }()
+	select {
+	case w := <-started:
+		t.Fatalf("it did not wait: %d %s", w.Code, w.Body)
+	case <-time.After(500 * time.Millisecond):
+	}
+	reports, _, err := m.st.Drive().BeginReports(t.Context(), false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range reports {
+		if r.OrgID == org {
+			if _, err := m.st.Drive().ApplyReports(t.Context(), []suitedir.StorageResult{{OrgID: r.OrgID, Result: "ok", Seq: r.Seq, CeilingBytes: r.UsedBytes + 1000, TTLSeconds: drive.GrantTTL}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if w := <-started; w.Code != http.StatusCreated {
+		t.Fatalf("after the first answer: %d %s", w.Code, w.Body)
+	}
 }

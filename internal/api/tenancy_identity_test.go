@@ -770,7 +770,6 @@ func TestHostedResumableUploadReservesQuota(t *testing.T) {
 		t.Fatalf("frozen report must include staged bytes: %+v %v", reports, err)
 	}
 	for _, tc := range []struct{ stale, ceiling, expires, want string }{
-		{"0", "NULL", "0", "storage_grant_missing"},
 		{"0", "0", "0", "storage_grant_missing"}, // answered unknown_org
 		{"9", "report_used", "unixepoch()-1", "storage_grant_expired"},
 	} {
