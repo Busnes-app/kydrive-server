@@ -180,6 +180,8 @@ const KEY_LOST = 'The server does not have the encryption key of someone in this
 const NOT_LISTED = 'This workspace does not open for you. If you should have access, ask a manager of the workspace to open it once.';
 const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
+// RESTORE_CLOSED: a hosted server gives out nothing of a restored vault before that (409).
+export const RESTORE_CLOSED = 'This workspace was restored from a backup. It stays closed until a manager of the workspace opens it. Then it opens here too.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
 // TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
@@ -1256,7 +1258,8 @@ export class VaultSession {
 
   // feedPage reads one page; next is where the following one starts, null after the last.
   private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null; pending: Pending }> {
-    const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop);
+    const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop)
+      .catch(e => { throw e instanceof HttpError && e.status === 409 ? new VaultRefused(RESTORE_CLOSED) : e; });
     if (!record(page) || !Array.isArray(page.entries)) throw invalid();
     const pending = { feed: page.restored === true, membership: page.membership_restored === true };
     if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null, pending };
@@ -1497,6 +1500,7 @@ export class VaultSession {
   // this browser's check passed: the membership mark by an empty replay at the witness's head
   // (refused if members changed since the backup), then the feed fence with the checkpoint that
   // check used. Only a manager may; anyone else sees that the workspace is read-only until one does.
+  // (A hosted server does not even give them the feed: feedPage.)
   private async finishRestore(feedCheckpoint: Checkpoint) {
     this.notice = '';
     if (!this.pending.feed && !this.pending.membership) return;

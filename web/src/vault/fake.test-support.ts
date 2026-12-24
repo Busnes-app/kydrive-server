@@ -78,6 +78,8 @@ export class FakeVault {
   given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
   feedFenced = new Set<string>();
+  // hosted: a restored vault is closed for reading too; only a manager gets its feed.
+  hosted = false;
   confirms: unknown[] = [];
   refuseReplay = false;
   // replayStaged answers a replay as staged (restored: true), as for records the server still lacks.
@@ -537,6 +539,8 @@ export class FakeVault {
         this.feedFenced.delete(vault);
         return json(null, 204);
       }
+      if (rest === 'feed' && this.hosted && (this.feedFenced.has(vault) || this.restored.has(vault)) && recs[recs.length - 1].state.members.find(x => x.user === this.user)?.role !== 'manager')
+        return json({ error: 'Vault files restored from a backup; open the workspace to check them' }, 409);
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault) }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }
