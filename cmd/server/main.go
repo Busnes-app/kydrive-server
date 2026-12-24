@@ -363,9 +363,10 @@ func runServer() {
 
 // writeInitialAdminPassword stores a generated bootstrap password in a new 0600 file, so it never
 // reaches a log. O_EXCL refuses to overwrite a file left by an earlier bootstrap.
-// bootstrapAdmin creates the administrator of an empty database. A multi-tenant server has no
-// local accounts (KyIdentity decides who is an administrator), so there it ends any it finds. Count and create are one locked transaction (CreateFirstUser), so of
-// replicas starting together exactly one creates it and the rest start without it.
+// bootstrapAdmin creates the administrator of an empty database. Count and create are one locked
+// transaction (CreateFirstUser), so of replicas starting together exactly one creates it. A
+// multi-tenant server has no local accounts (KyIdentity decides who is an administrator): there it
+// ends any it finds instead.
 func bootstrapAdmin(ctx context.Context, dataDir string, st store.Store) error {
 	if st.Drive() != nil && st.Drive().Multi() {
 		if err := st.Users().EndLocalAccounts(ctx); err != nil {

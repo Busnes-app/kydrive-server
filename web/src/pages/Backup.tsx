@@ -40,6 +40,8 @@ export interface BulkRetention {
 }
 
 export interface BackupStatus {
+  /** Why this server makes no capsules; then nothing else is set. */
+  off?: string;
   paired: boolean;
   key_pinned: boolean;
   app_name: string;
@@ -400,6 +402,7 @@ export const Backup: React.FC = () => {
       </header>
 
       {statusError && <Alert kind="error">{statusError}</Alert>}
+      {status?.off ? <div className="panel dr-section" role="status"><p>{status.off}</p></div> : <>
       {status?.recovery_key_error && <Alert kind="error">{status.recovery_key_error}</Alert>}
       {status && status.database_driver !== 'sqlite' && (
         <Alert kind="warn">
@@ -697,6 +700,7 @@ export const Backup: React.FC = () => {
           )}
         </div>
       </div>
+      </>}
     </div>
   );
 };

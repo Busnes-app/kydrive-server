@@ -12,7 +12,7 @@ Self-hosted installs with SSO read the email domains set in KyIdentity under **A
 
 With a usable list, users enter an email first. Matching ignores case, recognizes equivalent Unicode and Punycode domains, and does not match subdomains automatically. A match can continue to KyIdentity with the address as a sign-in hint or choose **Use a password instead**. A nonmatch opens the password form. When the list is empty or unavailable, the password form opens directly with **Continue with single sign-on** still available. The domain is only a routing hint: it neither looks up an account nor changes the OIDC subject binding. Installs without SSO keep their password-only form.
 
-The hosted web flow sends signed-out visitors straight to Krotri Account. A cancelled or failed sign-in, or a second automatic attempt within one minute, needs an explicit **Try again**. Hosted customers cannot sign in with a KyDrive password. If KyIdentity is unavailable, active local staff administrators can use `POST /api/auth/login` with the usual JSON `username`, `password` and, if enabled, `captcha_token`, plus `proof_token` once the account's shared guess window is spent ([below](#break-glass-sign-in-after-proof_required)). The web does not offer this route. The normal login limits and password replacement rules still apply, and KyDrive must write `auth.break_glass_login` before issuing the session. Hosted step-ups require KyIdentity with a second factor, so `POST /api/auth/step-up` refuses password step-ups in multi-tenant mode (`403 step_up_mfa_required`) and hosted break-glass accounts cannot approve devices or confirm remote wipes. This flow does not enable multi-tenant startup in release builds.
+The hosted web flow sends signed-out visitors straight to Krotri Account. A cancelled or failed sign-in, or a second automatic attempt within one minute, needs an explicit **Try again**. A multi-tenant server has no passwords and no local accounts: the password routes answer `404`, and a start disables local accounts that an older release or a restored database left (they aren't deleted). **If KyIdentity is down, there are no administrator pages; work on the server directly.** Someone who is signed in already stays signed in, but can't confirm anything afresh.
 
 Signing out in KyIdentity ends the KyDrive sessions of that sign-in and leaves linked computers and phones connected. "Sign out other sessions", an administrator's Revoke sessions and a password change or reset in KyIdentity also disconnect every computer and phone the account linked up to that second (a link counts from the sign-in or confirmation its approval rested on), without removing files; the user links each again. They also end the service tokens the account made or renewed up to that second, and every one it made on a KyDrive release from before this rule, whenever that was. This needs KyIdentity to hold KyDrive as client `kydrive` with the back-channel logout URI above, and a KyIdentity release that sends it. See [Linked computers](CLIENTS-AND-EDITOR.md#linked-computers).
 
@@ -54,33 +54,15 @@ To make an installation owner an application administrator, run the audited oper
 
 This preserves the directory account and revokes its existing sessions; sign in with KyIdentity again. Use `-role user` to remove the grant. SCIM roles do not assign application administration, and offboarding still disables administrators. The distinct local `recovery-admin` account is for recovery; deployment credentials belong in an operator-controlled secret location.
 
-### Break-glass sign-in after `proof_required`
+### Administrators of a multi-tenant server
 
-Hosted password guesses for one account share a window across every client and replica: 20 per 15 minutes. Each address also has its own window of 10 per account. Past either one, KyDrive slows guessing and never locks the account out, even for someone who shares a guesser's address. Each further attempt, the right password included, also needs `proof_token`, a single-use solution to a proof-of-work challenge at ten times `KY_CAPTCHA_POW_DIFFICULTY`. A password change's current-password check follows the same rule. Hosted step-up never takes a password. A request without the token gets:
+KyIdentity decides. A person of the staff organization (`KYDRIVE_STAFF_ORG`) with the role `kydrive.admin` on the KyDrive application becomes a platform administrator when they sign in, and an ordinary user again when they sign in without it. Nobody from another organization can become one, whatever their roles say. `set-directory-role`, `init-admin` and `rename-local-admin` don't apply there.
 
-```http
-HTTP/1.1 403 Forbidden
-Content-Type: application/json
+**When the role is taken away**, open sessions keep it until the person signs in again anywhere or confirms something with KyIdentity, whichever is first, and at the longest until the session ends: 8 hours without use, 24 hours in any case. To end it at once, end the person's sessions in KyIdentity as well.
 
-{"error":"Solve the security check to try this account's password again","code":"proof_required",
- "challenge":{"algorithm":"SHA-256","salt":"…","challenge":"…","maxnumber":1000000,"expires_at":1766160000,"signature":"…"}}
-```
+**Before you install the release that brings this**, create the role in KyIdentity and give it to the staff who need it. Until one of them has it, nobody can open the administrator pages. After going back to an older release the local administrator stays disabled; `init-admin` on that release enables it again.
 
-Solve `challenge` with the same solver used for `captcha_token`: find the `number` from 1 to `maxnumber` where the hex SHA-256 of `salt` followed by the decimal `number` equals `challenge`. Base64-encode this JSON as the token:
-
-```json
-{"algorithm":"SHA-256","salt":"…","challenge":"…","number":123456,"maxnumber":1000000,"expires_at":1766160000,"signature":"…"}
-```
-
-Then resend the request with it. A sign-in also needs a fresh `captcha_token` when the CAPTCHA is enabled, because each solution is spent once:
-
-```sh
-curl -sS -c kydrive.cookies -H 'Content-Type: application/json' \
-  -d '{"username":"recovery-admin","password":"…","captcha_token":"<base64 solution of GET /api/auth/pow-challenge>","proof_token":"<base64 solution of the proof_required challenge>"}' \
-  https://drive.example.com/api/auth/login
-```
-
-A challenge expires after five minutes and a token buys exactly one attempt, on any replica. A wrong password with a valid token gets the usual `401 Invalid credentials`, and the next attempt needs a new token. A correct password does not reset the shared window: it stays spent until 15 minutes after its first guess.
+A multi-tenant server makes no sealed backups either: a capsule would hold the data of every organization. Back up its database and object storage instead. The Recovery page says so, and a stored pairing, key pin or schedule is ignored and named in the log at the start.
 
 ## Sharing
 

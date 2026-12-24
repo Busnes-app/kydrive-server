@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
-	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
@@ -495,68 +494,9 @@ func TestQueuedWipeDeliverableAfterInterimPoll(t *testing.T) {
 	}
 }
 
-// TestHostedPasswordStepUpRefused verifies that in multi-tenant mode a password alone never
-// satisfies a step-up (including approve and wipe:<id>), so hosted local break-glass accounts
-// cannot approve devices or confirm wipes, while single-tenant password step-up keeps working.
-func TestHostedPasswordStepUpRefused(t *testing.T) {
-	m := setupMultiServer(t)
-	w := postLogin(m.srv, "192.0.2.55", map[string]string{"username": "staff", "password": "SuperSecretPass123!"})
-	staffCookie := sessionCookie(w)
-	if w.Code != http.StatusOK || staffCookie == nil {
-		t.Fatalf("break-glass login: %d %s", w.Code, w.Body.String())
-	}
-
-	// Give the break-glass account a revoked device with a queued wipe via the store so we can
-	// verify POST /api/devices/{id}/wipe stays refused even after a password step-up attempt.
-	login := drive.WithLogin(t.Context(), drive.Login{TokenHash: crypto.SHA256Hex([]byte(staffCookie.Value)), At: time.Now()})
-	code, err := m.st.Drive().ApproveLink(login, "staff", "Recovery laptop", "linux", linkChallenge(), "http://127.0.0.1:53682/cb")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out := redeem(m.srv, code, linkVerifier); out.Code != http.StatusOK {
-		t.Fatalf("redeem device: %d %s", out.Code, out.Body.String())
-	}
-	var devs []struct{ ID string }
-	if err := json.Unmarshal(send(t, m.srv, "GET", "/api/devices", "", staffCookie, "").Body.Bytes(), &devs); err != nil || len(devs) != 1 {
-		t.Fatalf("list devices: %v %v", devs, err)
-	}
-	if got := send(t, m.srv, "DELETE", "/api/devices/"+devs[0].ID+"?wipe=true", "", staffCookie, ""); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"wipe":false,"wipe_pending":true}` {
-		t.Fatalf("queue wipe: %d %s", got.Code, got.Body.String())
-	}
-
-	for _, action := range []string{"", "approve", "wipe:" + devs[0].ID} {
-		body, _ := json.Marshal(map[string]string{"password": "SuperSecretPass123!", "action": action})
-		got := send(t, m.srv, "POST", "/api/auth/step-up", string(body), staffCookie, "")
-		if got.Code != http.StatusForbidden {
-			t.Fatalf("hosted password step-up for %q: got %d %s, want 403", action, got.Code, got.Body.String())
-		}
-		var resp struct{ Code, Error string }
-		if json.Unmarshal(got.Body.Bytes(), &resp) != nil || resp.Code != "step_up_mfa_required" || resp.Error == "" {
-			t.Fatalf("hosted password step-up body for %q: %s", action, got.Body.String())
-		}
-	}
-	sess, err := m.st.Sessions().GetSession(t.Context(), crypto.SHA256Hex([]byte(staffCookie.Value)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sess.StepUpAction != "" || !sess.BoundStepUpAt.IsZero() {
-		t.Fatalf("refused password step-up wrote bound step-up state: %+v", sess)
-	}
-	if got := send(t, m.srv, "POST", "/api/devices/approve", approveBody("http://127.0.0.1:53682/cb"), staffCookie, ""); got.Code != http.StatusForbidden {
-		t.Fatalf("hosted break-glass approve: got %d %s, want 403", got.Code, got.Body.String())
-	}
-	if got := send(t, m.srv, "POST", "/api/devices/"+devs[0].ID+"/wipe", `{}`, staffCookie, ""); got.Code != http.StatusForbidden {
-		t.Fatalf("hosted break-glass wipe: got %d %s, want 403", got.Code, got.Body.String())
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/login?step_up=1&action=approve&return=/", nil)
-	req.AddCookie(staffCookie)
-	ssoStart := httptest.NewRecorder()
-	m.srv.ServeHTTP(ssoStart, req)
-	if ssoStart.Code != http.StatusForbidden {
-		t.Fatalf("hosted break-glass SSO step-up start: got %d %s, want 403", ssoStart.Code, ssoStart.Body.String())
-	}
-
-	// Single-tenant/self-hosted password step-up still works for general, approve and wipe:<id>.
+// A self-hosted password step-up confirms the general case, approve and wipe:<id>. A
+// multi-tenant server has none (TestHostedHasNoPasswords).
+func TestPasswordStepUpActions(t *testing.T) {
 	singleSrv, singleSt, _ := setupTestServer(t)
 	localUser := loginAs(t, singleSrv, singleSt, "selfhost", "admin")
 	stepUpFor(t, singleSrv, localUser, "")

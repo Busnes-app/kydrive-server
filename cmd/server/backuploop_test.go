@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -137,5 +141,47 @@ func TestPruneBulkAuditsAsSystem(t *testing.T) {
 	}
 	if r := records[0]; r.UserID != "system" || r.Action != "backup.bulk_prune" || !strings.HasPrefix(r.Details, `outcome="failure" forgotten="0" error=`) || !strings.Contains(r.Details, "KYDRIVE_BULK_BACKUP_REPOSITORY") {
 		t.Fatalf("audit row: %+v", r)
+	}
+}
+
+// A multi-tenant server starts no scheduler, whatever is stored: with a pairing, a pin and a
+// schedule long due it sends nothing, and it names what it ignores without a value.
+func TestMultiTenantServerHasNoBackupSchedule(t *testing.T) {
+	db := multiBootstrapConfig(t)
+	st := bootstrapStore(t, db)
+	var asked atomic.Int32
+	recovery := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
+	defer recovery.Close()
+	cfg := &config.Config{Database: db}
+	cfg.Security.EncryptionKey = testdb.Key
+	cfg.Backup.AllowPrivateRecovery, cfg.Backup.Dir, cfg.Backup.DepositInterval = true, filepath.Join(t.TempDir(), "secret-dir"), time.Minute
+	stored := map[string]string{"kyrecovery_url": recovery.URL, "kyrecovery_token_enc": "secret-token", "kyrecovery_key_id": "secret-key",
+		"backup_interval_sec": "60", "backup_last_attempt": "1", "bulk_retention": `{"secret":1}`}
+	for k, v := range stored {
+		if err := st.Settings().SetSetting(t.Context(), k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	done := make(chan struct{})
+	go func() { defer close(done); backupLoop(t.Context(), cfg, st) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the scheduler runs on a multi-tenant server")
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("KyRecovery was asked %d times", n)
+	}
+	want := "ignored: kyrecovery_url, kyrecovery_token_enc, kyrecovery_key_id, backup_interval_sec, bulk_retention, KY_BACKUP_DEPOSIT_INTERVAL, KY_BACKUP_DIR"
+	if got := logged.String(); !strings.Contains(got, want) || strings.Contains(got, "secret") || strings.Contains(got, recovery.URL) {
+		t.Errorf("logged %q, want %q and no value", got, want)
+	}
+	for k, v := range stored {
+		if got, err := st.Settings().GetSetting(t.Context(), k); err != nil || got != v {
+			t.Errorf("%s changed to %q, %v", k, got, err)
+		}
 	}
 }

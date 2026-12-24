@@ -111,7 +111,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
-	// The account's status and a hold of the cell in one read.
 	switch err := store.Standing(r.Context(), s.store, user, store.Member); {
 	case errors.Is(err, drive.ErrDenied):
 		s.writeError(w, http.StatusUnauthorized, "Invalid credentials")

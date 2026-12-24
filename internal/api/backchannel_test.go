@@ -27,6 +27,7 @@ type fakeKySignOn struct {
 	issuer     string
 	idToken    string
 	exportOnly bool             // export_only in the next ID token
+	roles      any              // roles in the next ID token, when set
 	org        string           // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
 	orgs       string           // the /api/suite/orgs answer
 	polls      int              // /api/suite/orgs calls
@@ -202,6 +203,9 @@ func ssoLoginAt(t *testing.T, srv *api.Server, f *fakeKySignOn, sub, sid string,
 	}
 	if f.exportOnly {
 		claims["export_only"] = true
+	}
+	if f.roles != nil {
+		claims["roles"] = f.roles
 	}
 	f.idToken = f.sign(t, "", claims)
 	req := httptest.NewRequest(http.MethodGet, "/api/sso/kysignon/callback?code=c&state="+q.Get("state"), nil)

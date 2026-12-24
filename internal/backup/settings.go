@@ -71,5 +71,8 @@ func Configured(cfg *config.Config, s recoveryclient.Settings) []string {
 	if cfg.Backup.DepositInterval > 0 {
 		out = append(out, "KY_BACKUP_DEPOSIT_INTERVAL")
 	}
+	if cfg.Backup.Dir != "" {
+		out = append(out, "KY_BACKUP_DIR")
+	}
 	return out
 }
