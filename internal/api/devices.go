@@ -60,6 +60,9 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		redirect = ""
 	}
+	if in.Platform != drive.VaultBrowserPlatform && !s.allowNewLink(w, user) {
+		return
+	}
 	code, err := s.store.Drive().ApproveLink(r.Context(), user, in.Name, in.Platform, in.Challenge, redirect)
 	if err != nil {
 		s.driveError(w, err)
@@ -69,11 +72,28 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]string{"redirect": in.Redirect + "?" + url.Values{"code": {code}, "state": {in.State}}.Encode()})
 }
 
+// linksPerDay bounds the approvals of computers and phones by one account, since a link that ended is
+// kept for up to a year. A vault browser's link isn't counted: it comes with every sign-in, and its row goes
+// after 30 days.
+const linksPerDay = 60
+
+// allowNewLink counts one approval, and answers when there were too many.
+func (s *Server) allowNewLink(w http.ResponseWriter, user string) bool {
+	if s.allowAttempt("device-link:"+user, linksPerDay, 24*time.Hour) {
+		return true
+	}
+	s.writeError(w, http.StatusTooManyRequests, "You can link at most "+strconv.Itoa(linksPerDay)+" computers and phones in 24 hours. Try again later.")
+	return false
+}
+
 // handlePhoneCode answers the link a phone scans as a QR code: this server's address and a
 // one-time code, valid 120 seconds.
 func (s *Server) handlePhoneCode(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.credentialActor(w, r)
 	if !ok {
+		return
+	}
+	if !s.allowNewLink(w, user) {
 		return
 	}
 	code, err := s.store.Drive().ApprovePhone(r.Context(), user)

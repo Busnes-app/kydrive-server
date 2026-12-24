@@ -1056,6 +1056,10 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_personal_workspaces SET owner_name = '' WHERE owner = ?`), id); err != nil {
 				return err
 			}
+			// The purge that removes these rows may have to wait; a device needs its row, not its name.
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_devices SET name = '' WHERE user_id = ? AND org_id = ?`), id, org); err != nil {
+				return err
+			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 				return err
 			}
@@ -1474,13 +1478,13 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (other int, err error) {
+func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, end drive.LinksEnd, token LogoutToken) (other int, err error) {
 	err = s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
 		var err error
-		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, expire)
+		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, end)
 		return err
 	})
 	return other, err

@@ -75,7 +75,7 @@ func TestVerifyLogoutToken(t *testing.T) {
 	}
 
 	// ky_reason: a known value is read, and anything else is no reason, never a refusal.
-	for raw, want := range map[any]string{"org_not_active": sso.ReasonOrgNotActive, "sign_in_again": sso.ReasonSignInAgain, "access_ended": "", "ORG_NOT_ACTIVE": "", "": "", 7: "", true: "", nil: ""} {
+	for raw, want := range map[any]string{"org_not_active": sso.ReasonOrgNotActive, "sign_in_again": sso.ReasonSignInAgain, "access_revoked": sso.ReasonAccessRevoked, "access_ended": "", "ORG_NOT_ACTIVE": "", "": "", 7: "", true: "", nil: ""} {
 		c := valid()
 		c["ky_reason"] = raw
 		if got, err := client.VerifyLogoutToken(ctx, signJWT(t, key, logoutHeader, c)); err != nil || got.Reason != want || got.SessionID != "sid-1" {
