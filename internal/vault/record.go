@@ -31,7 +31,7 @@ const (
 	People Kind = "people"
 )
 
-// domain is the signing domain of the kind's records; no signature verifies under "".
+// domain is the signing domain of the kind's records; hybridsig neither signs nor verifies under "".
 func (k Kind) domain() string {
 	switch k {
 	case Workspace:
@@ -121,9 +121,6 @@ func (r Record) message() []byte {
 
 // Sign signs r for a vault of the kind.
 func (k Kind) Sign(r Record, key *hybridsig.PrivateKey) (Record, error) {
-	if k.domain() == "" {
-		return r, ErrInvalid
-	}
 	var err error
 	r.Signature, err = key.Sign(k.domain(), r.message())
 	return r, err
@@ -131,7 +128,7 @@ func (k Kind) Sign(r Record, key *hybridsig.PrivateKey) (Record, error) {
 
 // Signed reports whether signer signed r for a vault of the kind.
 func (k Kind) Signed(r Record, signer *hybridsig.PublicKey) bool {
-	return k.domain() != "" && signer != nil && len(r.Signature) == hybridsig.SignatureBytes && signer.Verify(k.domain(), r.message(), r.Signature) == nil
+	return signer != nil && len(r.Signature) == hybridsig.SignatureBytes && signer.Verify(k.domain(), r.message(), r.Signature) == nil
 }
 
 func (r Record) Link() Link {
