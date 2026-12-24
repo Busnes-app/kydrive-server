@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"time"
@@ -19,7 +20,10 @@ var (
 	// ErrPauseSettling reports an update that says "active" too soon after PauseDirectoryUser.
 	ErrPauseSettling = errors.New("the account was just paused; the update must come again")
 	// ErrStale reports a directory event no newer than the last one applied to the account.
-	ErrStale           = errors.New("directory event is not newer than the applied state")
+	ErrStale = errors.New("directory event is not newer than the applied state")
+	// ErrOlder is ErrStale for an event with a lower revision than the applied one: it came late, or
+	// KyIdentity was restored from an older backup. An equal one is only sent again.
+	ErrOlder           = fmt.Errorf("%w: its revision is lower", ErrStale)
 	ErrInvalidUsername = errors.New("directory username must be 1-128 letters, digits or ._@+-")
 	// ErrErased refuses an account KyIdentity erased (Delete everything): never created or
 	// reactivated again.
@@ -97,7 +101,8 @@ type UserStore interface {
 	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
 	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
 	// RemoveBeforeCreate remembers that the access of a person without an account ended at revision, so
-	// that an older update or sign-in makes none (ErrStale). ErrAlreadyExists if there is one by now.
+	// that an older update or sign-in makes none (ErrStale). ErrAlreadyExists if there is one by now,
+	// ErrOlder if a newer end is remembered already.
 	RemoveBeforeCreate(ctx context.Context, subject string, revision int64) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.

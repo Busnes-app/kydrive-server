@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -428,6 +429,39 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 		}
 		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals`); n != 0 {
 			t.Fatalf("%d removals are kept for good", n)
+		}
+	}
+}
+
+// Ignored for its lower revision, an event leaves one line, with the opaque ID: after a restore of
+// KyIdentity every event can have one. An event that is only sent again leaves none.
+func TestLowerRevisionsAreLogged(t *testing.T) {
+	m, _ := multiSSO(t)
+	var logs syncBuffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	send := func(event, sub string, active bool, rev int) {
+		t.Helper()
+		if w := hook(t, m.srv, event, scimBody(sub, active, rev, "org-a")); w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", event, w.Code, w.Body)
+		}
+	}
+	send("user.created", "known", true, 5)
+	send("user.updated", "unknown", false, 5)
+	for _, sub := range []string{"known", "unknown"} {
+		send("user.updated", sub, sub == "known", 5)
+		if got := logs.String(); strings.Contains(got, "ignored") {
+			t.Fatalf("the same event again: %s", got)
+		}
+	}
+	for i, sub := range []string{"known", "unknown"} {
+		for j, active := range []bool{true, false} {
+			send("user.updated", sub, active, 3)
+			want := `ignored revision 3 of "` + sub + `", a higher one is applied`
+			if got := logs.String(); strings.Count(got, "ignored revision") != 2*i+j+1 || strings.Count(got, want) != j+1 {
+				t.Fatalf("active=%v: %s", active, got)
+			}
 		}
 	}
 }

@@ -623,9 +623,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			defer tx.Rollback()
 			if d.ID == "" && d.Provider == "kysignon" {
-				if removed, err := u.store.drive.Removed(ctx, tx, d.Subject, d.Revision, d.SignedIn); err != nil {
+				switch at, err := u.store.drive.Removed(ctx, tx, d.Subject, d.Revision, d.SignedIn); {
+				case err != nil:
 					return nil, err
-				} else if removed {
+				case d.Revision != 0 && at > d.Revision:
+					return nil, ErrOlder
+				case at != 0:
 					return nil, ErrStale
 				}
 			}
@@ -845,7 +848,7 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		if subject != "" && revision != 0 {
-			if err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+			if _, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
 				return err
 			}
 		}
@@ -867,8 +870,10 @@ func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revi
 		if exists {
 			return ErrAlreadyExists
 		}
-		if err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+		if kept, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
 			return err
+		} else if !kept {
+			return ErrOlder
 		}
 		return tx.Commit()
 	})
@@ -1001,14 +1006,17 @@ func (u *userStore) directoryRowMissing(ctx context.Context, tx *sql.Tx, res sql
 	if err != nil || n == 1 {
 		return err
 	}
-	var exists int
-	if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COUNT(1) FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`), id).Scan(&exists); err != nil {
+	var applied int64
+	err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT directory_rev FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`), id).Scan(&applied)
+	switch {
+	case errors.Is(err, sql.ErrNoRows), err == nil && revision == 0:
+		return ErrNotFound
+	case err != nil:
 		return err
+	case applied > revision:
+		return ErrOlder
 	}
-	if exists == 1 && revision != 0 {
-		return ErrStale
-	}
-	return ErrNotFound
+	return ErrStale
 }
 
 func (u *userStore) OpenInNewTab(ctx context.Context, userID string) (bool, error) {

@@ -154,7 +154,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	if errors.Is(err, store.ErrNotFound) && ends {
 		// Nobody to disable yet. What was sent before this can still come, and must create nobody.
 		if err = k.store.Users().RemoveBeforeCreate(ctx, user.ID, revision); !errors.Is(err, store.ErrAlreadyExists) {
-			return err
+			return ignoreStale(err, user.ID, revision)
 		}
 		if existing, err = store.DirectorySubject(ctx, k.store.Users(), user.ID); err != nil {
 			return err
@@ -220,11 +220,24 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	default:
 		return nil // acknowledge events this version does not consume
 	}
-	if errors.Is(err, store.ErrStale) || errors.Is(err, store.ErrErased) {
+	err = ignoreStale(err, user.ID, revision)
+	if errors.Is(err, store.ErrErased) {
 		return nil
 	}
 	if errors.Is(err, store.ErrInvalidUsername) {
 		return fmt.Errorf("%w: %v", ErrWebhookMalformed, err)
+	}
+	return err
+}
+
+// ignoreStale drops a store.ErrStale: the event is acknowledged without effect. A lower revision than
+// the applied one is logged, as after a restore of KyIdentity every event can have one.
+func ignoreStale(err error, subject string, revision int64) error {
+	if errors.Is(err, store.ErrOlder) {
+		log.Printf("sso: directory webhook: ignored revision %d of %q, a higher one is applied", revision, subject)
+	}
+	if errors.Is(err, store.ErrStale) {
+		return nil
 	}
 	return err
 }
