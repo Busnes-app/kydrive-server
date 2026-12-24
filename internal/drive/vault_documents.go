@@ -235,8 +235,13 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 // vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	stored, verified, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
-		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
+	var stored bool
+	var verified verifiedVaultRevision
+	err := RetryPool(ctx, func() (err error) {
+		stored, verified, err = s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
+			return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
+		})
+		return err
 	})
 	if err != nil {
 		return err
@@ -277,8 +282,12 @@ func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user 
 		return vault.ErrInvalid
 	}
 	manifest, _ := json.Marshal(r)
-	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+	// A refused attempt leaves nothing behind, and each one checks everything again: the version, the
+	// intent and its place in the feed, and the checkpoint's age.
+	err = RetryPool(ctx, func() error {
+		return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+			return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+		})
 	})
 	DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, err)
 	return err
