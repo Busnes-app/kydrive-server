@@ -101,3 +101,33 @@ test('nothing stays when everything is forgotten while something is being stored
   });
   expect(got).toBe(true);
 });
+
+test('a database left by an older release is neither needed nor touched', async ({ page }) => {
+  const got = await page.evaluate(async () => {
+    const make = (name, stores) => new Promise((resolve, reject) => {
+      const open = indexedDB.open(name, 1);
+      open.onupgradeneeded = () => { for (const st of stores) open.result.createObjectStore(st).put('kept', 'u:a'); };
+      open.onsuccess = () => { open.result.close(); resolve(); };
+      open.onerror = () => reject(open.error);
+    });
+    const read = (name, store) => new Promise((resolve, reject) => {
+      const open = indexedDB.open(name);
+      open.onsuccess = () => {
+        const get = open.result.transaction(store).objectStore(store).get('u:a');
+        get.onsuccess = () => { open.result.close(); resolve(get.result); };
+      };
+      open.onerror = () => reject(open.error);
+    });
+    await make('kydrive-vault-history', ['history']); // history.ts, which releases before this one have
+    await s.store('u', 'a', of(1), yes);
+    const beside = await first('u', 'a');
+    await s.forgetAll();
+    const out = [beside, await first('u', 'a'), await read('kydrive-vault-history', 'history')];
+    await new Promise(r => { indexedDB.deleteDatabase('kydrive-vault-sealed').onsuccess = r; });
+    await make('kydrive-vault-sealed', ['other']); // a layout this release doesn't know
+    const t = performance.now();
+    await s.store('u', 'a', of(1), yes);
+    return [...out, await first('u', 'a'), performance.now() - t < 1000];
+  });
+  expect(got).toEqual([[1, 4], null, 'kept', null, true]);
+});
