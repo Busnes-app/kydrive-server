@@ -492,7 +492,7 @@ export class FakeVault {
         if (this.refuseReplay) return json({ error: 'Vault state changed' }, 409);
         if (this.replayStaged) return json({ log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length, restored: true });
         const given = (text() as { records: Rec[] }).records;
-        if (given.length && (!this.restored.has(vault) || given[0].sequence !== recs.length + 1)) return json({ error: 'Vault state changed' }, 409);
+        if (!this.restored.has(vault) || given.length && given[0].sequence !== recs.length + 1) return json({ error: 'Vault state changed' }, 409);
         const all = [...recs, ...given];
         this.records.set(vault, all);
         this.restored.delete(vault);

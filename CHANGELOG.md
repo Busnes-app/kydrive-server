@@ -41,6 +41,9 @@ Interface and behaviour changes, newest first.
   its browser again with its passphrase and keeps its encryption key, also when the server lost
   it; the person then saves a new recovery key. Before, both stopped at "tell your administrator".
   Only changes seen by a browser with this version can be given back (`docs/RESTORE.md`).
+- **The page shows a new recovery key again until you confirm that you saved it.** A reload or a
+  closed tab before "I saved my recovery key" no longer loses it: the next unlock shows the same
+  key. Until then this browser keeps it, sealed to your encryption key.
 - **A suspended organization pauses its people instead of signing them out.** While an
   organization is suspended, its deletion is scheduled or KyDrive is turned off for it, every
   request of its people is refused with `403` and the code `org_not_active` (it was `401`, and

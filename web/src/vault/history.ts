@@ -7,28 +7,48 @@ export type History<R, K> = { records: R[]; keys: Record<string, K>; recovery: R
 export type Histories = {
   get(user: string, vault: string): Promise<unknown>;
   put(user: string, vault: string, history: History<unknown, unknown>): Promise<void>;
-  // forget drops every history of the account (a wipe).
+  // forget drops every history of the account (a wipe) and refuses new ones, from every tab, until
+  // allow, at the account's next link.
   forget(user: string): Promise<void>;
+  allow(user: string): Promise<void>;
 };
 
 const STORE = 'history';
 const name = (user: string, vault: string) => `${user}:${vault}`;
+// wiped is the entry that refuses an account's histories. No account's own entries start like it.
+const wiped = (user: string) => `:wiped:${user}`;
 
+// run gives the request's result once its transaction is through. work may add requests to it.
 function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     const open = indexedDB.open('kydrive-vault-history', 1);
     open.onupgradeneeded = () => { open.result.createObjectStore(STORE); };
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
-      const db = open.result, tx = db.transaction(STORE, mode), request = work(tx.objectStore(STORE));
-      tx.oncomplete = () => { db.close(); resolve(request.result); };
-      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+      const db = open.result;
+      const fail = (e: unknown) => { db.close(); reject(e instanceof Error ? e : new Error('The saved history is not available.')); };
+      // A database without the store, as another program or a cut-off set-up leaves, throws here.
+      try {
+        const tx = db.transaction(STORE, mode), request = work(tx.objectStore(STORE));
+        tx.oncomplete = () => { db.close(); resolve(request.result); };
+        tx.onerror = tx.onabort = () => fail(tx.error);
+      } catch (e) { fail(e); }
     };
   });
 }
 
 export const histories: Histories = {
   get: (user, vault) => run('readonly', s => s.get(name(user, vault)) as IDBRequest<unknown>),
-  put: async (user, vault, history) => { await run('readwrite', s => s.put(history, name(user, vault))); },
-  forget: async user => { await run('readwrite', s => s.delete(IDBKeyRange.bound(name(user, ''), name(user, '\uffff')))); },
+  // In one transaction with the look at the mark: a wipe in another tab comes before or after both.
+  put: async (user, vault, history) => {
+    await run('readwrite', s => {
+      const mark = s.get(wiped(user)) as IDBRequest<unknown>;
+      mark.onsuccess = () => { if (mark.result === undefined) s.put(history, name(user, vault)); };
+      return mark;
+    });
+  },
+  forget: async user => {
+    await run('readwrite', s => { s.put(true, wiped(user)); return s.delete(IDBKeyRange.bound(name(user, ''), name(user, '\uffff'))); });
+  },
+  allow: async user => { await run('readwrite', s => s.delete(wiped(user))); },
 };

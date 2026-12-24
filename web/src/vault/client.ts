@@ -86,6 +86,8 @@ const reducedName = (user: string, vault: string) => `kydrive-vault-reduced:${us
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
+// SENT marks a pending recovery key that the server has, and the person has not confirmed yet.
+const SENT = 'sent:';
 const verifiedName = (user: string) => `kydrive-vault-verified:${user}`;
 // Rollback protection state (spec §4.4, §5.2), written by the WebAssembly's device over this
 // storage: intents, the cancelled list and its count, acknowledgements and the record pin.
@@ -168,8 +170,8 @@ export class VaultChanged extends Error { constructor() { super('You switched wo
 const MEMBERS_CHANGED = 'This workspace\'s members changed after the backup this server was restored from, and this browser has not seen all of those changes. Someone who opened the workspace after the last change must open it once more, in the same browser. Then it opens here too.';
 // KEY_LOST: a member's key was made after the backup, so the restored server does not hold it.
 const KEY_LOST = 'The server does not have the encryption key of someone in this workspace. After a restore from a backup, that person must open Drive once. Then this workspace opens here too.';
-// NOT_LISTED: the vault's list of members does not hold this account (yet).
-const NOT_LISTED = 'This workspace does not open for you yet. A manager of the workspace must open it once. Then its files open here.';
+// NOT_LISTED: the vault's list of members does not hold this account: not yet, or not any more.
+const NOT_LISTED = 'This workspace does not open for you. If you should have access, ask a manager of the workspace to open it once.';
 const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
@@ -429,6 +431,7 @@ export class VaultSession {
     const publicKey = this.b.call<string>('device');
     const account = await response(await fetch('/api/vault-browser/token', { method: 'POST', body: new URLSearchParams({ code, verifier, publicKey }), credentials: 'omit', redirect: 'error' }));
     if (this.b.call<string>('link', account) !== this.user) throw new Error('This browser was linked to another account.');
+    await this.held.allow(this.user).catch(() => {});
     const existing = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
     if (existing.status === 404) return 'new';
     await response(existing);
@@ -437,11 +440,11 @@ export class VaultSession {
 
   // createKey makes the account's key, keeps it sealed under the passphrase in this browser,
   // enrolls its public half and registers a recovery key, which it returns to show once.
-  async createKey(passphrase: string): Promise<string> {
+  async createKey(passphrase: string): Promise<string | null> {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
     const sealed = this.b.call<string>('createKey', passphrase);
+    localStorage.setItem(pendingName(this.user), '1'); // first: a key without it would never get a recovery key
     localStorage.setItem(keyName(this.user), sealed);
-    localStorage.setItem(pendingName(this.user), '1');
     this.unlocked = true;
     await this.enroll();
     return this.registerRecovery();
@@ -459,25 +462,37 @@ export class VaultSession {
 
   // registerRecovery keeps the new recovery key and its exact registration, sealed to the
   // account's key, until the server acknowledges it: a reply lost after the commit resumes with
-  // the same key on the next unlock (the server takes the same registration again).
-  private async registerRecovery(): Promise<string> {
-    const pending = localStorage.getItem(pendingName(this.user));
-    const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: pending && pending !== '1' ? pending : null });
+  // the same key on the next unlock (the server takes the same registration again). Without a keyring,
+  // which holds it, it stays here until the person confirms that they saved it (recoverySaved), so a
+  // reload before that shows it again. null: another device has registered a newer one since.
+  private async registerRecovery(): Promise<string | null> {
+    const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
+    const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
+    const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: sealed });
     if (typeof made.sealed !== 'string' || !made.sealed) throw invalid();
-    localStorage.setItem(pendingName(this.user), made.sealed);
+    if (!sent) localStorage.setItem(pendingName(this.user), made.sealed);
     const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
-    await this.api('POST', '/api/vault-recovery', upload);
-    localStorage.removeItem(pendingName(this.user));
+    try { await this.api('POST', '/api/vault-recovery', upload); } catch (e) {
+      if (!sent || !(e instanceof HttpError)) throw e;
+      if (e.status === 429) return made.recovery; // too many reloads: the server has it already
+      if (e.status !== 409) throw e;
+      this.recoverySaved();
+      return null;
+    }
+    if (this.keys) this.recoverySaved();
+    else try { localStorage.setItem(pendingName(this.user), SENT + made.sealed); } catch { /* storage full: it stays as not sent */ }
     return made.recovery;
   }
+  // recoverySaved forgets the recovery key here once the person has it.
+  recoverySaved() { localStorage.removeItem(pendingName(this.user)); }
 
   private async checkEnrolled(key: Key) {
     const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
     if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new Error('The enrolled encryption key does not match this browser.');
   }
 
-  // unlock opens the sealed key for this page; it returns a recovery key when registering one
-  // failed earlier, to show once.
+  // unlock opens the sealed key for this page; it returns a recovery key to show when registering one
+  // failed earlier or the person has not confirmed it.
   async unlock(passphrase: string): Promise<string | null> {
     const sealed = localStorage.getItem(keyName(this.user));
     if (!sealed) throw new Error('This browser has no encryption key.');
@@ -487,7 +502,7 @@ export class VaultSession {
     return this.register();
   }
   // register enrols this browser's key, unless the server has it, and its recovery key.
-  private async register(): Promise<string> { await this.enroll(); return this.registerRecovery(); }
+  private async register(): Promise<string | null> { await this.enroll(); return this.registerRecovery(); }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
   async restore(recovery: string, passphrase: string): Promise<void> {
@@ -496,6 +511,7 @@ export class VaultSession {
 
   private async restoreFrom(copy: unknown, recovery: string, passphrase: string): Promise<void> {
     localStorage.setItem(keyName(this.user), await this.restoreSealed(copy, recovery, passphrase));
+    this.recoverySaved(); // they just used it
     this.unlocked = true;
   }
   // restoreSealed opens the recovery copy, checks the account and the enrolled key, and returns the
@@ -586,8 +602,9 @@ export class VaultSession {
   }
   private async keep(enrolled: 'new' | 'existing', kept: string): Promise<string | null> {
     if (enrolled === 'existing') await this.checkEnrolled(this.b.call<Key>('publicKey'));
-    localStorage.setItem(keyName(this.user), kept);
+    // The mark first: with full storage, a key saved without it would never reach the server.
     if (enrolled === 'new' && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
+    localStorage.setItem(keyName(this.user), kept);
     this.unlocked = true;
     return localStorage.getItem(pendingName(this.user)) ? this.register() : null;
   }
@@ -835,7 +852,7 @@ export class VaultSession {
     if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
     this.active = { vault, checkpoint, state, records, keys, recovery, owner };
     if (lost) {
-      if (await this.giveBack(vault, head)) return state;
+      if (await this.giveBack(vault, head)) { this.pending.membership = false; return state; }
       if (!retried) return this.openHistory(vault, true);
       this.close();
       throw new VaultRefused(MEMBERS_OLDER);
