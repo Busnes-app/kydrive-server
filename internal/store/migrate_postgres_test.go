@@ -177,6 +177,10 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_rates(org_id,vault_id,kind,since,n) VALUES('` + drive.DefaultOrg + `','vault-fixture','transition',1,2)`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('erased','org',1)`,
 		`INSERT INTO drive_ended_devices(hash,ended,wipe) VALUES('ended-device',1,1)`,
+		`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,kind) VALUES('` + drive.DefaultOrg + `','people-fixture','people-log',1,'head','people')`,
+		`INSERT INTO drive_people_folders(org_id,vault_id,name,created) VALUES('` + drive.DefaultOrg + `','people-fixture','Plans',1)`,
+		`INSERT INTO drive_people_members(org_id,vault_id,user_id,role) VALUES('` + drive.DefaultOrg + `','people-fixture','owner','manager')`,
+		`INSERT INTO drive_removals(subject,revision,ended,until) VALUES('removed',1,1,2)`,
 		`INSERT INTO drive_erasure_blobs(subject,blob) VALUES('erased','blob-1')`,
 		`INSERT INTO drive_erasure_staging(subject,session) VALUES('erased','session-1')`,
 		`INSERT INTO drive_unresolved_writes(key,org,at,hidden) VALUES('cells/e2e-1/orgs/org/blobs/x','org',1,0)`,
@@ -570,32 +574,38 @@ func TestMigrateToPostgresRefusesATargetInUse(t *testing.T) {
 	}
 }
 
-// migrationTables names every table either backend has, bar schema bookkeeping, each after
-// the tables its foreign keys point to.
+// listed fails unless migrationTables names exactly the tables of a database, bar schema bookkeeping.
+func listed(t *testing.T, tables []string) {
+	t.Helper()
+	tables = slices.DeleteFunc(tables, func(s string) bool {
+		return slices.Contains(store.SchemaTables, s) || slices.Contains(store.SharedTables, s)
+	})
+	slices.Sort(tables)
+	if want := slices.Sorted(slices.Values(store.MigrationTables)); !slices.Equal(tables, want) {
+		t.Errorf("tables %v, migrationTables %v", tables, want)
+	}
+}
+
+// Every table SQLite has is in migrationTables, and source has a row of it. It needs no PostgreSQL,
+// so a new table that is missing shows in every run of the tests.
+func TestMigrationTablesAreComplete(t *testing.T) {
+	t.Parallel()
+	path, _ := source(t)
+	listed(t, strs(t, testdb.Open(t, config.DatabaseConfig{Driver: "sqlite", DSN: path}), `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`))
+}
+
+// PostgreSQL has the same tables, and each is listed after those its foreign keys point to.
 func TestMigrationTablesAreCompleteAndInOrder(t *testing.T) {
 	t.Parallel()
 	needPostgres(t)
-	ctx := context.Background()
-	lite := config.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "x.db")}
 	pg := testdb.Config(t)
-	for _, cfg := range []config.DatabaseConfig{lite, pg} {
-		st, err := store.Open(ctx, cfg, testdb.Key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		st.Close()
+	st, err := store.Open(context.Background(), pg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
 	}
-	tables := strs(t, testdb.Open(t, lite), `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
+	st.Close()
 	db := testdb.Open(t, pg)
-	for _, side := range [][]string{tables, strs(t, db, `SELECT tablename FROM pg_tables WHERE schemaname=current_schema()`)} {
-		side = slices.DeleteFunc(side, func(s string) bool {
-			return slices.Contains(store.SchemaTables, s) || slices.Contains(store.SharedTables, s)
-		})
-		slices.Sort(side)
-		if want := slices.Sorted(slices.Values(store.MigrationTables)); !slices.Equal(side, want) {
-			t.Errorf("tables %v, migrationTables %v", side, want)
-		}
-	}
+	listed(t, strs(t, db, `SELECT tablename FROM pg_tables WHERE schemaname=current_schema()`))
 	for _, fk := range strs(t, db, `SELECT conrelid::regclass::text||' '||confrelid::regclass::text FROM pg_constraint WHERE contype='f' AND connamespace=current_schema()::regnamespace`) {
 		child, parent, _ := strings.Cut(fk, " ")
 		if slices.Index(store.MigrationTables, parent) > slices.Index(store.MigrationTables, child) {

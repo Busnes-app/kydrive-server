@@ -7,16 +7,10 @@ import (
 	"time"
 )
 
-// ownerLabel prefers the live account name, then the name kept for a deleted account.
-const ownerLabel = `COALESCE(NULLIF(u.display_name,''),NULLIF(u.username,''),NULLIF(p.owner_name,''),'a removed account')`
-
-// handoverFolder creates "Handover from <owner> <date>" at the target root, numbering it when taken.
-func (s *Store) handoverFolder(ctx context.Context, tx *sql.Tx, id, workspace, owner string) error {
-	date := time.Now().UTC().Format(time.DateOnly)
-	base := "Handover from " + owner + " " + date
-	if !ValidName(base + " (100)") {
-		base = "Handover from a removed account " + date
-	}
+// handoverFolder creates "Handover from a removed account <date>" at the target root, numbering it when
+// taken. It never names the member: they were erased.
+func (s *Store) handoverFolder(ctx context.Context, tx *sql.Tx, id, workspace string) error {
+	base := "Handover from a removed account " + time.Now().UTC().Format(time.DateOnly)
 	for n := 1; n <= 100; n++ {
 		name := base
 		if n > 1 {

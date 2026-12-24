@@ -100,12 +100,13 @@ type UserStore interface {
 	// PauseSettles an update that would lift the pause is ErrPauseSettling: it may have been sent
 	// before the stop. The stop's own update ends that wait.
 	PauseDirectoryUser(ctx context.Context, id string, revision int64) (bool, error)
-	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
-	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
-	// RemoveBeforeCreate remembers that the access of a person without an account ended at revision, so
-	// that an older update or sign-in makes none (ErrStale). ErrAlreadyExists if there is one by now,
-	// ErrOlder if a newer end is remembered already.
-	RemoveBeforeCreate(ctx context.Context, subject string, revision int64) error
+	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser. signed
+	// is when KyIdentity signed the event, unused without a revision.
+	DeleteDirectoryUser(ctx context.Context, id string, revision int64, signed time.Time) error
+	// RemoveBeforeCreate remembers that the access of a person without an account ended at revision, in
+	// an event that KyIdentity signed at signed, so that an older update or sign-in makes none
+	// (ErrStale). ErrAlreadyExists if there is one by now, ErrOlder if a newer end is remembered already.
+	RemoveBeforeCreate(ctx context.Context, subject string, revision int64, signed time.Time) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.
 	EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error

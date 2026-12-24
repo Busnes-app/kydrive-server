@@ -153,7 +153,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 	ends := event.Type == "user.deleted" || (event.Type == "user.created" || event.Type == "user.updated") && !user.Active
 	if errors.Is(err, store.ErrNotFound) && ends {
 		// Nobody to disable yet. What was sent before this can still come, and must create nobody.
-		if err = k.store.Users().RemoveBeforeCreate(ctx, user.ID, revision); !errors.Is(err, store.ErrAlreadyExists) {
+		if err = k.store.Users().RemoveBeforeCreate(ctx, user.ID, revision, event.At); !errors.Is(err, store.ErrAlreadyExists) {
 			return ignoreStale(err, user.ID, revision)
 		}
 		if existing, err = store.DirectorySubject(ctx, k.store.Users(), user.ID); err != nil {
@@ -199,7 +199,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Deleted: true, Revision: revision, OrgID: org})
 			break
 		}
-		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision)
+		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision, event.At)
 	case "user.erased":
 		// Delete everything, multi-tenant only. The record outlives the account, so the person
 		// can never sign in or be provisioned again.

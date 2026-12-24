@@ -362,7 +362,7 @@ var noChange = map[string]string{
 	"EraseUserAccess":            "credential",
 	"KeepRemoval":                "account bookkeeping",
 	"ForgetRemoval":              "account bookkeeping",
-	"Removed":                    "read",
+	"Removal":                    "read",
 	"KeepFinalWipes":             "credential",
 	"EndDeletedUser":             "credential",
 	"SealLegacyBlobs":            "same bytes under a new blob ID; digest and revision unchanged",
