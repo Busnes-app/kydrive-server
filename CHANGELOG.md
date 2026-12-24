@@ -16,6 +16,10 @@ Interface and behaviour changes, newest first.
   the name of a later file of the same upload, which then failed. An upload also ends, and says so,
   when its workspace is left. Hosted accounts are no longer shown a recovery key to save after they
   entered an old passphrase: their account key holds it.
+- **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
+  server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
+  the same one again. The workspace then stayed closed with "A change this device cancelled was saved
+  anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
   database ended; a changed local password ends a link as before. It gets

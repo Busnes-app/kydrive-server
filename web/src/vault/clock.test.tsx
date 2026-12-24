@@ -9,7 +9,7 @@ import type { Workspace } from '../pages/drive/client';
 // §4.3): a little off changes nothing, and further off is said as what it is, on open and on save.
 let fake: FakeVault;
 vi.mock('./bridge', async original => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
-const { AckRequired, CHECKING, FeedRolledBack, SeenRefused, SignInAgain, VaultRefused, VaultSession, fingerprint, resetVaultSession } = await import('./client');
+const { AckRequired, AGAIN, FeedRolledBack, SeenRefused, SignInAgain, VaultRefused, VaultSession, fingerprint, resetVaultSession } = await import('./client');
 const { EncryptedDrive } = await import('./EncryptedDrive');
 
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
@@ -499,7 +499,7 @@ it('opens no workspace that somebody left for an upload that still waits', async
     return fake.fetch(input, init);
   });
   choose('late.txt');
-  expect(await screen.findByText(CHECKING)).toBeTruthy();
+  expect(await screen.findByText(AGAIN)).toBeTruthy();
   const asks = Date.now() + 2_000;
   leave();
   expect(await screen.findByText('No files here yet')).toBeTruthy();

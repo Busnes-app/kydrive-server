@@ -474,3 +474,27 @@ test('a clock that is off: a little opens and saves, more says so, and nothing i
   expect((await (await fresh.request.get('/api/devices')).json()).map(d => d.id).sort()).toEqual(linked);
   await fresh.close();
 });
+
+// The check notes a save that did not happen as cancelled, for good: the same signed version sent once
+// more would close the workspace for its account. The page uploads the file anew instead.
+for (const [what, fail] of [['never arrives', route => route.abort('connectionfailed')], ['is answered 503', route => route.fulfill({ status: 503, json: { error: 'busy' } })]])
+  test(`a save that ${what} is made anew, and the workspace opens after it`, async ({ browser }, info) => {
+    test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
+    test.setTimeout(120000);
+    expect(keyed, 'the vault test above ran').toBeTruthy();
+    const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+    await withRecord(context);
+    const tab = await unlockedTab(context), sent = [];
+    await tab.route('**/api/vault-uploads/*/complete', route => sent.push(route.request().url()) === 1 ? fail(route) : route.fallback());
+    const name = `anew-${randomBytes(3).toString('hex')}.bin`, file = tab.getByRole('button', { name, exact: true });
+    await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+    await expect(file).toBeVisible({ timeout: 40000 });
+    expect(new Set(sent).size).toBe(2); // another session, with the file encrypted anew
+    expect(await tab.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-cancelled:')).length)).toBe(1);
+    await tab.getByRole('button', { name: 'Refresh' }).click();
+    await expect(file).toHaveCount(1);
+    await tab.close();
+    const later = await unlockedTab(context);
+    await expect(later.getByRole('button', { name, exact: true })).toHaveCount(1, { timeout: 20000 });
+    await context.close();
+  });
