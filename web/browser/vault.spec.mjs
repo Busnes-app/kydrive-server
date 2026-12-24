@@ -358,9 +358,8 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   expect(cancels).toEqual([`tab2 ${new URL(`http://x/api/vaults/${intent.vault}/intents/${intent.intent_id}/cancel`).pathname}`]);
   expect(items).toHaveLength(1);
   expect(await intents(tab2)).toEqual([]);
-  // The cancelled write is kept for the vault's lifetime.
-  const cancelled = JSON.parse(await tab2.evaluate(k => localStorage.getItem(k), key1.replace('kydrive-vault-intent:', 'kydrive-vault-cancelled:').replace(/:[0-9a-f]{32}$/, '')));
-  expect(cancelled.writes).toContainEqual(expect.objectContaining({ head: intent.head }));
+  // It fitted one place only, which tab2's folder took: nothing is noted about it.
+  expect(await tab2.evaluate(() => Object.keys(localStorage).filter(k => /^kydrive-vault-(cancelled|refused):/.test(k)))).toEqual([]);
   await context.close();
 });
 
@@ -569,22 +568,25 @@ test('a clock that is off: a little opens and saves, more says so, and nothing i
   await fresh.close();
 });
 
-// The check notes a save that did not happen as cancelled, for good: the same signed version sent once
-// more would close the workspace for its account. The page uploads the file anew instead.
+// A save that did not happen leaves nothing behind: the page signs the same encrypted file for the
+// place there is now and sends only that.
 for (const [what, fail] of [['never arrives', route => route.abort('connectionfailed')], ['is answered 503', route => route.fulfill({ status: 503, json: { error: 'busy' } })]])
-  test(`a save that ${what} is made anew, and the workspace opens after it`, async ({ browser }, info) => {
+  test(`a save that ${what} is sent again without a new upload, and the workspace opens after it`, async ({ browser }, info) => {
     test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
     test.setTimeout(120000);
     expect(keyed, 'the vault test above ran').toBeTruthy();
     const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
     await withRecord(context);
-    const tab = await unlockedTab(context), sent = [];
+    const tab = await unlockedTab(context), sent = [], parts = [];
+    tab.on('request', r => { if (r.method() === 'PUT' && r.url().includes('/api/vault-uploads/')) parts.push(r.url()); });
     await tab.route('**/api/vault-uploads/*/complete', route => sent.push(route.request().url()) === 1 ? fail(route) : route.fallback());
-    const name = `anew-${randomBytes(3).toString('hex')}.bin`, file = tab.getByRole('button', { name, exact: true });
+    const name = `again-${randomBytes(3).toString('hex')}.bin`, file = tab.getByRole('button', { name, exact: true });
     await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
     await expect(file).toBeVisible({ timeout: 40000 });
-    expect(new Set(sent).size).toBe(2); // another session, with the file encrypted anew
-    expect(await tab.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-cancelled:')).length)).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(new Set(sent).size).toBe(1); // the same session
+    expect(parts).toHaveLength(1);
+    expect(await tab.evaluate(() => Object.keys(localStorage).filter(k => /^kydrive-vault-(cancelled|intent|refused):/.test(k)))).toEqual([]);
     await tab.getByRole('button', { name: 'Refresh' }).click();
     await expect(file).toHaveCount(1);
     await tab.close();

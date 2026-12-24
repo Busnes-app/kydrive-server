@@ -507,3 +507,7 @@ func TestTreeFeedPurgeNeedsManager(t *testing.T) {
 		t.Fatal("an editor's purge verified")
 	}
 }
+
+func withEntry(entries []vault.FeedEntry, e vault.FeedEntry) []vault.FeedEntry {
+	return renumber(append(append([]vault.FeedEntry{}, entries...), e))
+}

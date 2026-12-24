@@ -97,8 +97,8 @@ func TestDeviceClock(t *testing.T) {
 }
 
 // With a server clock up to 2 minutes slow or just under 5 fast, the server takes a folder's
-// statement, the start of an upload and its completion, and past that it refuses the first two as
-// before (spec 2026-12-11 §4.3). Not covered here: a replay, a restart, its confirmation and notice, a
+// statement and the completion of an upload, and past that it refuses both as before (spec
+// 2026-12-11 §4.3). The start of an upload carries nothing signed by a clock and always works. Not covered here: a replay, a restart, its confirmation and notice, a
 // new vault's records, the self-check and the restore fence, which ask the same rule
 // (vault.Checkpoint.CheckAge).
 func TestServerClockAgainstTheWitness(t *testing.T) {
@@ -127,9 +127,10 @@ func TestServerClockAgainstTheWitness(t *testing.T) {
 		folder, file, body := uuid.NewString(), uuid.NewString(), v.seal([]byte("contents"))
 		v.create(vault.FolderItem, folder, "", folder, pick(204))
 		r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
-		if u := v.open(v.mgrA, r, pick(201)); c.ok {
-			v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
-			v.complete(v.mgrA, u.ID, 204)
+		u := v.open(v.mgrA, r, 201)
+		v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
+		v.complete(v.mgrA, u.ID, pick(204))
+		if c.ok {
 			saved++
 		}
 	}

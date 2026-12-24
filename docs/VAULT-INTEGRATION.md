@@ -68,7 +68,14 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   `Recreate`) for that release, then scale back. Hosted KyDrive renders two replicas with
   `RollingUpdate` (`maxSurge: 0`, `maxUnavailable: 1`), which overlaps versions, so this step is
   required there. Releases after it roll as usual. See [DEPLOYMENT.md](DEPLOYMENT.md).
-- Every write KyDrive refuses is cancelled and kept as cancellation evidence. The record's caps
+- **Every folder change and file version names its place** (format 2 of the feed, `after`: the hash of the feed
+  head it was signed for). KyDrive and every device take it directly after that head and nowhere else, so a save
+  that was refused or whose answer was lost can never come later, and nothing has to be remembered about
+  it. Stop all old replicas before the update. A page opened before it says "The server was updated after
+  this page was opened. Reload the page to open encrypted files." **There is no way back to an older server**
+  once somebody has saved in an encrypted workspace: it can't read the workspace any more. Changes from before
+  the update stay valid.
+- Writes KyDrive refused before that update are kept as cancellation evidence for good; new ones add none. The record's caps
   (the owner's option C, until KyIdentity's quota rises past 512 MiB) are 256 encrypted
   workspaces per account, 4096 evidence items per workspace (about 2048 refused or cancelled
   writes) and 5,632 per account for its lifetime. See "Record caps" under "Workspace vaults" for
@@ -390,7 +397,15 @@ own origin is the vault browser origin: the browser links with the PKCE approval
 Every seen-heads entry carries every vault's slot and the account's whole cancellation evidence,
 and nothing is ever removed from it (the floor rule). The caps keep the largest entry and the
 bytes KyIdentity retains in bounds. They are the owner's option C (18 Dec 2026), kept until
-KyIdentity's per-account retention quota rises past 512 MiB (KyIdentity #473):
+KyIdentity's per-account retention quota rises past 512 MiB (KyIdentity #473). Only refused writes from
+before changes named their place count (format 2, above), so no workspace or account gets nearer to
+the two evidence caps. To see before the update who is near them, count what KyDrive refused in the last
+30 days:
+
+```sql
+SELECT org_id, vault_id, user_id, count(*) FROM drive_vault_intents WHERE state = 'cancelled'
+GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 10;
+```
 
 | Cap | Value | Buckets |
 |---|---|---|
@@ -650,26 +665,27 @@ done
 
 A linked device uploads binary age ciphertext to
 `PUT /api/vaults/{id}/files/{file}/versions/{revision}`. Send URL-safe unpadded base64 JSON
-in `KyDrive-Vault-Revision` and `KyDrive-Vault-Checkpoint`. The signed revision commits
+in `KyDrive-Vault-Revision` and `KyDrive-Vault-Checkpoint`, and `KyDrive-Vault-Format: 2` with this and every
+other vault request. The signed revision commits
 to the ciphertext's size and SHA-256, organization, vault, file, revision, generation and
-head. Versions begin at 1 and advance by one. An existing revision only acknowledges a
+head, and in `after` to the hash of the feed head it is added after: with another head by then the answer is
+409, and the same ciphertext is signed again for the new one. Versions begin at 1 and advance by one. An existing revision only acknowledges a
 retry of the same signed contents. KyDrive seals the ciphertext again in the normal blob
 store and includes it in local bulk backup and orphan accounting. This single-request route
 takes up to 32 MiB of ciphertext. The staging browser reserves 16 KiB of that limit for age
 framing and verifies the ciphertext size before signing.
 
 Larger versions use a resumable session, up to `KYDRIVE_MAX_FILE_SIZE` (10 GiB by default).
-Send the same two headers to `POST /api/vaults/{id}/files/{file}/uploads`. The server checks
-the signed revision exactly as the single-request route does and returns a session ID. It
-returns `200` with `"committed": true` when that exact revision is already stored. Send
-chunks of up to 64 MiB to `PUT /api/vault-uploads/{sid}` with
+Send `{"number": ..., "size": ..., "digest": ...}` of the ciphertext to
+`POST /api/vaults/{id}/files/{file}/uploads`, which reserves the room and returns a session ID. Nothing is
+signed yet. Send chunks of up to 64 MiB to `PUT /api/vault-uploads/{sid}` with
 `Content-Range: bytes start-end/total`. A conflict returns the offset to resume from in
 `Upload-Offset`, and `GET /api/vault-uploads/{sid}` reports `received`. Finish with
-`POST /api/vault-uploads/{sid}/complete` and a fresh `KyDrive-Vault-Checkpoint` for the
-signed head. The server streams the staged bytes and commits only if their SHA-256 and size
+`POST /api/vault-uploads/{sid}/complete`, the revision signed for the feed's current head
+(`KyDrive-Vault-Revision`) and a fresh `KyDrive-Vault-Checkpoint` for the members' head it names. The server streams the staged bytes and commits only if their SHA-256 and size
 match the signed revision. The caller must still be an editor, and the head must be current
-under a fresh checkpoint. A mismatch, a quota refusal or a cancelled write intent discards the
-session. Any other refusal keeps it for a retry with a fresh checkpoint. `DELETE /api/vault-uploads/{sid}`
+under a fresh checkpoint. A mismatch or a quota refusal discards the
+session. Any other refusal keeps it: after a 409 read the feed, sign the revision again and complete again. `DELETE /api/vault-uploads/{sid}`
 cancels. A session answers only the account and linked device that opened it, and it
 expires after 24 hours.
 
@@ -721,8 +737,8 @@ linked device of an editor or manager changes it by posting `{"op": ..., "checkp
 to `POST /api/vaults/{id}/items/{item}`. The op is a member-signed tree statement
 (`vault.Deletion` with a `kind`): `create` or `move` with the new parent, the client-sealed
 name and its keyed tag, or `trash`, `restore` or `purge`. It names the current membership
-head and a single-use nonce, and chains to the tree head by `sequence` and `previous`. A
-statement built on a stale tree head gets 409; read the feed and rebuild it. Trash, restore and
+head and a single-use nonce, chains to the tree head by `sequence` and `previous`, and names the feed head it
+is added after (`after`). A statement built on a stale tree or feed head gets 409; read the feed and rebuild it. Trash, restore and
 purge can also be posted as `{"deletion": ...}` to `POST /api/vaults/{id}/files/{file}/deletions`.
 Revision 0 means the whole item, and a purge of revision n removes one older version. Editors
 trash and restore; only a manager purges.

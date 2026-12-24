@@ -211,8 +211,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   checkpoint route takes one `KyDrive-Checkpoint-Blob` header, reserves quota before reading,
   and requires edit access for publication.
 - `vault_uploads.go`: resumable vault versions up to `KYDRIVE_MAX_FILE_SIZE`, in 64 MiB
-  chunks under the upload-session body limit. Every route is a signed device route. Completion
-  takes a fresh `KyDrive-Vault-Checkpoint` and lifts the write deadline, as file completion does.
+  chunks under the upload-session body limit. Every route is a signed device route. The start takes
+  `{number, size, digest}` as JSON and nothing signed. Completion
+  takes the version signed for the feed's head (`KyDrive-Vault-Revision`), a fresh `KyDrive-Vault-Checkpoint` and lifts the write deadline, as file completion does.
   A completion that found no slot (`drive.ErrBusy`) answers 503 with `Retry-After: 5`, as
   file completion does; the session is kept. So is it, with its parts, when the org stops at
   any step (403 `org_not_active`), here and in file uploads: the client goes on after the
@@ -221,6 +222,10 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   The single-request `PUT .../versions/{revision}` stays at 32 MiB for the staging browser.
   The same file serves member-signed deletions and their listing. `RunRetention` also runs
   `ApplyVaultRetention` and `PurgeUnplaced`. `GET .../purged` names the purged items.
+- Every vault route of a signed device needs `KyDrive-Vault-Format: 2` (`vaultFormat`): a page from before the update
+  gets 400 `vaultPageTooOld` ("Reload the page…"), after the sign-in check, whose answers (a wipe among them) it must
+  still hear. Raise it with every change to the feed that older pages can't read or write
+  (`TestVaultRequestsNameTheirFormat`, `vault_place_test.go`).
 - `vault_tree.go`: `POST /api/vaults/{id}/items/{item}` applies one signed tree statement,
   `GET .../feed` pages the change feed and `GET .../tree` the snapshot. The path's vault and
   item must match the statement's. A feed page is written an entry at a time, never held a second

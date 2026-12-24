@@ -40,7 +40,9 @@ and the WebAssembly adapter.
 - `tree.go` keeps the encrypted tree. `VerifyFeed` applies feed entries to a `Tree` only when
   each statement chains to the verified tree head, is signed by an editor at a verified
   membership head that never goes back, and obeys the server's tree rules, and each file's
-  versions are contiguous. `CheckSnapshot` trusts a snapshot only against that tree.
+  versions are contiguous. An entry that names its place (`vault.FeedEntry.After`) is taken only
+  directly after that head, and after the first such entry none may lack it (`TestChangesHoldAtOnePlace`).
+  `CheckSnapshot` trusts a snapshot only against that tree.
   `SignTreeChange` seals names (AES-256-GCM under HKDF of the generation key) and tags them
   with the name-index key bound to the parent.
 - `stored.go`: the verified feed for a device to store across restarts (`SealFeed`, `OpenFeed`).
@@ -115,7 +117,13 @@ and the WebAssembly adapter.
   a restart only covers (the acknowledgement check, §5.2). `Tree.HoldsOp` tells whether the
   feed holds exactly one signed statement: a client reports a tree change as saved by that, never by
   the server's answer.
-- A write KyDrive refused before commit (a 409) is settled like any other intent: cancelled,
+- Changes signed today name their place, and `WriteIntent.Item` says so: such a write is never listed or
+  published. In the feed it publishes; it is `IntentDead` once the feed went on from its base without
+  it (every device computes that), and before that on the server's word. For that one case, a 409 or a lost
+  answer with the head unmoved, `Reference` keeps it aside (`State.Refused`, at most 16 for one head, damaged
+  means none): if it comes after all the feed stays open and `Result.Late` names the item. The list and the
+  evidence of older writes stay in force and gain nothing (`TestSettlePlacedIntent`, vaulttest `place/`).
+- A write from before that which KyDrive refused (a 409) is settled like any other intent: cancelled,
   listed and published as evidence. Neither the refusal nor a feed position another entry took
   proves it can never land, because a covering restart can free that position for a fresh
   device; the evidence refuses it at any position (vaulttest
@@ -172,8 +180,10 @@ and the WebAssembly adapter.
   change (`TestSeenResetOpVector`).
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
-  `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is
-  unchanged at `End`, and the opener's `End` refuses unless the whole ciphertext's size and
+  `revisionKey`). Sealing signs nothing: `SignRevision` signs the manifest for the feed's head when it is
+  sent, and again after a conflict, over the same ciphertext. It refuses with `ErrRekeyed` when the vault has
+  another key by then (or, for a version from an editor, other members: seal again), and with
+  `ErrRevisionTaken` when the file has that version already or takes none. The opener's `End` refuses unless the whole ciphertext's size and
   SHA-256 equal the manifest. The opener runs age in a goroutine fed over channels, so it never
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which

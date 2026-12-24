@@ -1,10 +1,13 @@
 package api_test
 
 import (
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
@@ -61,6 +64,53 @@ func TestChangesAreTakenAtTheirPlaceOnly(t *testing.T) {
 	page := v.feed(v.ed)
 	if len(page.Entries) != 3 || page.Entries[1].After() != again.After || slices.ContainsFunc(page.Entries, func(e vault.FeedEntry) bool { return e.After() == "" }) {
 		t.Fatalf("feed %+v", page.Entries)
+	}
+}
+
+// Changes signed for one place race on two servers over one database, a version's completion among them:
+// one takes it, the others are refused, and each is saved once it is signed for the next.
+func TestOneChangeTakesAPlaceAcrossReplicas(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	srvs := []*api.Server{v.srv, api.NewServer(v.cfg, v.st)}
+	body := v.seal([]byte("private"))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
+	left := []string{"", uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()} // "" is the version
+	for round := 0; len(left) > 0; round++ {
+		codes, ops, requests := make([]int, len(left)), make([]vault.Deletion, len(left)), make([]*http.Request, len(left))
+		for i, item := range left { // all signed before the first is sent, so for the same place
+			requests[i] = v.mgrA.request("POST", "/api/vault-uploads/"+u.ID+"/complete", nil, "KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(v.cp))
+			if item != "" {
+				ops[i] = v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, item)
+				requests[i] = v.mgrA.request("POST", "/api/vaults/"+v.head.Vault+"/items/"+item, vaultJSON(map[string]any{"op": ops[i], "checkpoint": v.cp}))
+			}
+		}
+		var wg sync.WaitGroup
+		for i, r := range requests {
+			wg.Go(func() { codes[i] = serve(srvs[i%2], r).Code })
+		}
+		wg.Wait()
+		var next []string
+		for i, code := range codes {
+			switch code {
+			case 204:
+				if left[i] != "" {
+					v.advance(ops[i], code)
+				}
+			case 409:
+				next = append(next, left[i])
+			default:
+				t.Fatalf("round %d: %v", round, codes)
+			}
+		}
+		if len(next) != len(left)-1 {
+			t.Fatalf("round %d: %v, want one saved", round, codes)
+		}
+		left = next
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_feed`); n != 5 {
+		t.Fatalf("%d entries", n)
 	}
 }
 

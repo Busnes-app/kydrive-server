@@ -31,6 +31,20 @@ This document does not redesign that work. It maps the launch item to the built 
 
 ## Changes since approval
 
+- **24 Dec, changes name their place:** every tree statement and file version now signs the hash of the feed
+  head it was made for (`after`), and is valid directly after that head and nowhere else. A write that didn't
+  get its place is therefore dead for every device without a record of it.
+  - It replaces, for these writes, §4.4's rule that a refused or lost write is put on the cancelled list and
+    published as evidence: once the verified feed went on from the intent's base without it, or KyDrive answered
+    `cancelled` or `expired`, the intent is deleted and nothing is recorded. The same content is signed again for
+    the next head.
+  - While the feed's head is still the intent's base, only KyDrive's word says that the write won't come. The
+    device keeps it aside (`kydrive-vault-refused:<user>:<vault>`); if it comes after all, the vault stays open and the
+    page says so. It holds nothing the user didn't ask for, at the place it was asked for.
+  - Cancelled lists, evidence, holds and their caps from before keep their rules and grow no more. After the first
+    entry with `after` a feed may hold none without it.
+  - Tests: `TestChangesHoldAtOnePlace`, `TestSettlePlacedIntent`, vaulttest `place/`,
+    `TestOneChangeTakesAPlaceAcrossReplicas`.
 - **17 Dec, Security review clarification, matching #310:** cancelled writes stay
   uncommittable permanently. Outcomes and the device's cancelled-heads list could otherwise
   expire after 30 days and let a delayed write with an unchanged base commit.
