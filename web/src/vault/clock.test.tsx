@@ -203,7 +203,7 @@ it('says what the clock shows, keeps the link and the keys, and opens with Try a
   await shown(vault);
   const [, time, more] = (await alert()).textContent!.match(/Your computer's clock is wrong\. It shows (.+)\. Set the time and the time zone to automatic and try again\. (If .+\.)Try again$/)!;
   expect(Math.abs(Date.parse(time.replace(' at ', ' ')) - Date.now())).toBeLessThan(2 * MIN);
-  expect(more).toBe(profile === 'krotri' ? 'If the time and the time zone shown are right, please contact Krotri support.' : 'If the time and the time zone shown are right, tell your administrator.');
+  expect(more).toBe(profile === 'krotri' ? 'If the time and the time zone shown are right, contact Krotri support.' : 'If the time and the time zone shown are right, tell your administrator.');
   expect(document.body.textContent).not.toMatch(/did not verify|could not be checked|no longer recognises|changed/);
   // It asks again only when told to, and once each time.
   const before = fake.requests.length;
