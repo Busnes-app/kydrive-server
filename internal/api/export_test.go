@@ -181,6 +181,9 @@ func ReportStorageTickForTest(s *Server, ctx context.Context, i int) error {
 // PollOrgsForTest runs one /api/suite/orgs poll.
 func PollOrgsForTest(s *Server, ctx context.Context) error { return s.pollOrgs(ctx) }
 
+// OrgsPassForTest runs the first pass of a server's worker that polls the orgs.
+func OrgsPassForTest(s *Server, ctx context.Context) { s.orgsPass(ctx, time.Now(), new(time.Time)) }
+
 // PurgeLifecycleForTest runs the org purge and erasures that follow each org poll.
 func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ctx) }
 

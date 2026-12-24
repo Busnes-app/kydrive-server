@@ -704,11 +704,13 @@ WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revisi
 			if err := s.createOrgKey(ctx, tx, o.ID); err != nil {
 				return err
 			}
-			// In this transaction: once the cursor is past o, it may never be listed again.
+			// In this transaction: once the cursor is past o, it may never be listed again. An answer
+			// without o's state, from an older KyIdentity, may hide a payment: all are read again.
 			for _, p := range paid {
-				if at := p[o.ID]; at > 0 {
-					// The payment has happened. A later second is only this server's slower clock.
-					if err := recordFirstPayment(ctx, tx, o.ID, min(at, time.Now().Unix())); err != nil {
+				if known, err := p.record(ctx, tx, o.ID); err != nil {
+					return err
+				} else if !known {
+					if _, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, firstPaymentsRead); err != nil {
 						return err
 					}
 				}

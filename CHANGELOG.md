@@ -6,8 +6,8 @@ Interface and behaviour changes, newest first.
 
 - **A hosted organization that has paid can make public links.** KyDrive now takes the time of the
   first payment from KyIdentity's list of organizations. As documented, links open seven days after
-  it, and without a payment there are none. KyIdentity must send the two fields to KyDrive first
-  (`docs/PUBLIC-LINKS.md`).
+  it, and without a payment there are none. Payments from before the update are read once, so
+  KyDrive and KyIdentity can be updated in either order (`docs/PUBLIC-LINKS.md`).
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history

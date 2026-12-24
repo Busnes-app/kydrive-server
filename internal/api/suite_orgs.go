@@ -52,25 +52,39 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 	tick := time.NewTicker(suiteOrgsPoll)
 	defer tick.Stop()
 	started := time.Now()
+	var payments time.Time
 	for {
-		if err := s.pollOrgs(ctx); err != nil && ctx.Err() == nil {
-			s.orgsTurn <- struct{}{}
-			last := s.orgsOK
-			<-s.orgsTurn
-			if last.IsZero() {
-				last = started
-			}
-			if failing := time.Since(last); failing > orgsAlertAfter {
-				log.Printf("ALERT suite orgs: no successful poll for %s; orgs stop being served %s after the last one: %s", failing.Round(time.Second), drive.OrgsMaxAge, qmark.LogText(err))
-			} else {
-				log.Printf("suite orgs: %s", qmark.LogText(err)) // suitedir errors carry no secret
-			}
-		}
+		s.orgsPass(ctx, started, &payments)
 		s.purgeLifecycle(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		}
+	}
+}
+
+// orgsPass is one poll by the worker, which runs since started, then the first payments: payments is
+// when it last asked for all of them.
+func (s *Server) orgsPass(ctx context.Context, started time.Time, payments *time.Time) {
+	if err := s.pollOrgs(ctx); err == nil {
+		if time.Since(*payments) > firstPaymentsRetry {
+			*payments = time.Now()
+			if err := s.readFirstPayments(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("suite orgs: first payments: %s", qmark.LogText(err))
+			}
+		}
+	} else if ctx.Err() == nil {
+		s.orgsTurn <- struct{}{}
+		last := s.orgsOK
+		<-s.orgsTurn
+		if last.IsZero() {
+			last = started
+		}
+		if failing := time.Since(last); failing > orgsAlertAfter {
+			log.Printf("ALERT suite orgs: no successful poll for %s; orgs stop being served %s after the last one: %s", failing.Round(time.Second), drive.OrgsMaxAge, qmark.LogText(err))
+		} else {
+			log.Printf("suite orgs: %s", qmark.LogText(err)) // suitedir errors carry no secret
 		}
 	}
 }
@@ -154,9 +168,8 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if len(orgs) == 0 || next <= since || !replaying && next >= orgs[len(orgs)-1].Revision {
-			// The feed's head: the mirror is fresh. A read that stopped at the client's page cap
-			// returns one less than its last revision, so it is not taken for the head.
+		if len(orgs) == 0 || next <= since || !replaying && atHead(orgs, since, next) {
+			// The feed's head: the mirror is fresh.
 			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since), drive.FirstPayments(paid))
 			if err != nil {
 				return err
@@ -186,9 +199,52 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	return nil
 }
 
-// paidOrgs collects, from the org lists passing through it, the first payment of each paid org:
-// external_send and external_send_since beside the org's status, never its quotas, which org
-// administrators can edit. suitedir.Org drops both fields; once it has them, this goes.
+// firstPaymentsRetry is how long readFirstPayments waits before it asks again.
+const firstPaymentsRetry = time.Hour
+
+// readFirstPayments reads the whole org list once per install, beside the poll, for payments made
+// before both servers knew the fields: the poll's position is past them. It changes nothing but the
+// payments, so nobody waits for it. It counts as done once KyIdentity told every org's state
+// (drive.RecordFirstPayments).
+func (s *Server) readFirstPayments(ctx context.Context) error {
+	client, ok := s.suiteClient()
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, suiteOrgsPoll) // the next poll must not wait for it
+	defer cancel()
+	d := s.store.Drive()
+	if done, err := d.FirstPaymentsRead(ctx); done || err != nil {
+		return err
+	}
+	paid := paidOrgs{}
+	client.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: paid}
+	var ids []string
+	for since := int64(0); ; {
+		orgs, next, err := client.Orgs(ctx, since)
+		if err != nil {
+			return err
+		}
+		for _, o := range orgs {
+			ids = append(ids, o.ID)
+		}
+		if atHead(orgs, since, next) {
+			return d.RecordFirstPayments(ctx, ids, drive.FirstPayments(paid))
+		}
+		since = next
+	}
+}
+
+// atHead reports whether a read of the org list after since reached its end. One that stopped at
+// the client's page cap returns one less than its last revision.
+func atHead(orgs []suitedir.Org, since, next int64) bool {
+	return len(orgs) == 0 || next <= since || next >= orgs[len(orgs)-1].Revision
+}
+
+// paidOrgs collects, from the org lists passing through it, the first payment of each org that
+// KyIdentity tells the state of, 0 for one that has not paid: external_send and external_send_since
+// beside the org's status, never its quotas, which org administrators can edit. suitedir.Org drops
+// both fields; once it has them, this goes.
 type paidOrgs drive.FirstPayments
 
 // maxOrgsBody is suitedir's bound for one page, which it checks on what this passes on.
@@ -218,8 +274,11 @@ func (p paidOrgs) RoundTrip(r *http.Request) (*http.Response, error) {
 		log.Printf("ALERT suite orgs: a first payment in the list can't be read: %s", qmark.LogText(err))
 	}
 	for _, o := range page.Orgs {
-		if (o.State == "ramp" || o.State == "plan") && o.Since > 0 {
+		switch {
+		case (o.State == "ramp" || o.State == "plan") && o.Since > 0:
 			p[o.ID] = o.Since
+		case o.State != "":
+			p[o.ID] = 0
 		}
 	}
 	return w, nil

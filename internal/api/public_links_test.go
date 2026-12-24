@@ -268,3 +268,86 @@ func TestFirstPaymentComesWithTheOrg(t *testing.T) { // not parallel: newFakeKyS
 	poll(fmt.Sprintf(`,"external_send":"plan","external_send_since":%d`, old), quotas)
 	create("paid eight days ago", 201, "")
 }
+
+// A payment from before both servers knew the fields is behind the poll's position. The list is
+// read from the start for it, once per install, whichever server is updated first; meanwhile every
+// org is served.
+func TestFirstPaymentsBehindThePositionAreRead(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	old := time.Now().Add(-8 * 24 * time.Hour).Unix()
+	told := map[string]string{} // what KyIdentity tells of an org's payment
+	var fail bool               // from the second page on
+	var full, refused int       // readings from the start, and requests refused during one
+	f.orgFeed = func(w http.ResponseWriter, r *http.Request) {
+		since, _ := strconv.Atoi(r.URL.Query().Get("since"))
+		page, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
+		if since == 0 && page == 0 {
+			full++
+		}
+		if since == 0 && m.callBody("a1", "", "GET", "/api/drive/workspaces", "").Code != 200 {
+			refused++
+		}
+		if fail && page > 0 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		ids := []string{"org-a", "org-b"} // revisions 101 and 102, a page each
+		page = max(page, since-100)
+		if page >= len(ids) {
+			_, _ = w.Write([]byte(`{"orgs":[]}`))
+			return
+		}
+		next := ""
+		if page+1 < len(ids) {
+			next = strconv.Itoa(page + 1)
+		}
+		fmt.Fprintf(w, `{"orgs":[{"id":%q,"status":"active","revision":%d,"enabled":true,"quotas":{"storage_bytes":1000000}%s}],"next":%q}`, ids[page], 101+page, told[ids[page]], next)
+	}
+	// run is the first pass of a server's worker. It returns the readings from the start.
+	run := func(srv *api.Server) int {
+		t.Helper()
+		full = 0
+		api.OrgsPassForTest(srv, t.Context())
+		return full
+	}
+	paid := func() int {
+		return m.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-b' AND first_payment_completed_at=?`, old)
+	}
+	m.exec(t, `UPDATE server_settings SET value='102' WHERE key='orgs_since'`)
+
+	if n := run(m.srv); n != 1 || paid() != 0 {
+		t.Fatalf("KyIdentity doesn't tell: %d readings, %d paid", n, paid())
+	}
+	told["org-b"] = fmt.Sprintf(`,"external_send":"plan","external_send_since":%d`, old)
+	fail = true
+	if n := run(m.srv); n != 1 || paid() != 0 {
+		t.Fatalf("the second page fails: %d readings, %d paid", n, paid())
+	}
+	fail = false
+	if n := run(m.srv); n != 1 || paid() != 1 {
+		t.Fatalf("after the update: %d readings, %d paid", n, paid())
+	}
+	// org-a may have paid too, so the list is read again, until each org is told.
+	told["org-a"] = `,"external_send":"none"`
+	if n := run(m.srv); n != 1 {
+		t.Fatalf("one org was not told: %d readings", n)
+	}
+	other := api.NewServer(m.cfg, m.st)
+	if n := run(other) + run(m.srv); n != 0 {
+		t.Fatalf("it was read before: %d readings", n)
+	}
+	// An answer without the state, from a KyIdentity that is still being updated.
+	m.exec(t, `UPDATE server_settings SET value='101' WHERE key='orgs_since'`)
+	kept := told["org-b"]
+	told["org-b"] = ""
+	if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	told["org-b"] = kept
+	if n := run(other) + run(m.srv); n != 1 {
+		t.Fatalf("an org was listed without its state: %d readings", n)
+	}
+	if refused != 0 {
+		t.Fatalf("%d requests refused during a reading", refused)
+	}
+}

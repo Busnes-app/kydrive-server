@@ -29,10 +29,14 @@ positive, not in the future, the first value kept). The org poll records it in t
 that applies the org: from `external_send_since` when `external_send` is `ramp` or `plan`, two
 top-level fields of an entry of `/api/suite/orgs`, never from `quotas`, which org administrators
 can edit. A second later than this server's clock counts as now. Without the fields nothing changes,
-and an org without a recorded payment is refused with `payment_required`. The feed lists an org again
-only when it changes, so every KyIdentity replica must publish the fields to KyDrive before the first
-payment, or list the paid orgs again afterwards. `suitedir.Org` has no such fields yet;
-`paidOrgs` (`internal/api/suite_orgs.go`) reads them from the same answer.
+and an org without a recorded payment is refused with `payment_required`.
+
+KyDrive and KyIdentity may be updated in either order. The feed lists an org again only when it changes,
+so KyDrive also reads the whole list from the start, beside the poll and without closing anything
+(`readFirstPayments`, `internal/api/suite_orgs.go`): at its start, then every hour until one reading
+told `external_send` for every org (`none` for one that has not paid). `first_payments_read` in
+`server_settings` then ends it for all replicas; a poll that lists an org without the field starts it
+again. `suitedir.Org` has no such fields yet; `paidOrgs` reads them from the same answer.
 
 A link ends when it expires, reaches its download limit, is revoked, or its owner stops being
 an active principal (deactivated, org suspended or disabled). A password change, reset or

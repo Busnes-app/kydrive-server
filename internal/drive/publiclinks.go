@@ -178,8 +178,50 @@ func (s *Store) sharingOff(ctx context.Context, q queryer, user, org string, now
 	return "", 0, nil
 }
 
-// FirstPayments is the Unix second of the first completed payment of each org that has one.
+// FirstPayments is the Unix second of each org's first completed payment, 0 for an org that has
+// none. An org KyIdentity told nothing about is missing.
 type FirstPayments map[string]int64
+
+// firstPaymentsRead is the server_settings key set once the payments of all orgs were read
+// (RecordFirstPayments). A poll that lists an org without its state clears it (applyOrgs).
+const firstPaymentsRead = "first_payments_read"
+
+// FirstPaymentsRead reports whether the payments of all orgs were read.
+func (s *Store) FirstPaymentsRead(ctx context.Context) (bool, error) {
+	var done bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM server_settings WHERE key=?)`, firstPaymentsRead).Scan(&done)
+	return done, err
+}
+
+// RecordFirstPayments records the payments of orgs, all that KyIdentity lists. Only an answer with
+// the state of each of them ends the reading; until then it is repeated.
+func (s *Store) RecordFirstPayments(ctx context.Context, orgs []string, paid FirstPayments) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		all := true
+		for _, org := range orgs {
+			known, err := paid.record(ctx, tx, org)
+			if err != nil {
+				return err
+			}
+			all = all && known
+		}
+		if !all || len(orgs) == 0 {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1',?) ON CONFLICT(key) DO NOTHING`, firstPaymentsRead, time.Now().UTC())
+		return err
+	})
+}
+
+// record stores org's payment, if it has one, and reports whether KyIdentity told its state. The
+// payment has happened: a second later than now is only this server's slower clock.
+func (p FirstPayments) record(ctx context.Context, tx *sql.Tx, org string) (known bool, err error) {
+	at, known := p[org]
+	if at > 0 {
+		err = recordFirstPayment(ctx, tx, org, min(at, time.Now().Unix()))
+	}
+	return known, err
+}
 
 // RecordFirstPayment mirrors KyIdentity's first_payment_completed_at for org: write-once, a
 // positive Unix second no later than now. Multi-tenant only. The org poll records what
