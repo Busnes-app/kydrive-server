@@ -420,11 +420,15 @@ export class VaultSession {
   // stops counts the answers of a stopped org (org_not_active): a paused upload tells by it that
   // its step failed for that reason, also where a check turned the answer into another refusal.
   private stops = 0;
+  // busy counts the answers of a KyDrive or KyIdentity with too much to do, whatever a check made of
+  // them: the download of all files (export.ts) waits and goes on after one.
+  busy = 0;
 
   // request signs method, path and body with the device key and sends them without cookies.
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
     const r = await this.requestOnce(method, path, body, extra, stop);
     if (await orgStopped(r)) this.stops++;
+    if (r.status === 429 || r.status === 503) this.busy++;
     return r;
   }
   // stop ends the request unless it has answered 401, which may be a wipe and is always read.
@@ -1910,8 +1914,6 @@ export class VaultSession {
     const { vault, records } = this.need(target);
     await this.api('GET', `/api/vaults/${vault}/records?after=${records.length}`);
   }
-  // gaveUp counts the requests given up because KyDrive or KyIdentity stayed too busy to take them.
-  get gaveUp(): number { return this.busy; }
   // kept is where this browser keeps what it saw of its vaults and saved of their files.
   get kept(): Histories { return this.held; }
 }

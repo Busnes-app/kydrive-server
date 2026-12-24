@@ -66,10 +66,10 @@ const slow = (e: unknown) => e instanceof TypeError || e instanceof HttpError &&
 async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, turns = { n: 0 }): Promise<boolean> {
   const wait = o.wait ?? (async seconds => { for (let n = seconds * 4; n > 0 && !o.stopped(); n--) await new Promise(r => setTimeout(r, 250)); });
   for (let waited = false; ; waited = true) {
-    const before = s.gaveUp;
+    const before = s.busy;
     try { await work(); if (waited) o.waiting(false); return waited; } catch (e) {
-      // gaveUp: KyIdentity was too busy, whatever the check that needed it made of that.
-      if (!slow(e) && s.gaveUp === before) throw e;
+      // busy: KyIdentity was too busy, whatever the check that needed it made of that.
+      if (!slow(e) && s.busy === before) throw e;
       if (turns.n === OUTAGE.length) throw new Stopped(OFFLINE);
     }
     o.waiting(true);

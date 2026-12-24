@@ -14,7 +14,7 @@ class Files {
   reads: string[] = [];
   current = '';
   reduced = false;
-  gaveUp = 0;
+  busy = 0;
   opens: () => void = () => {};
   refuse: Record<string, string> = {};
   content = new Map<string, () => Promise<Uint8Array[]>>();
@@ -174,7 +174,7 @@ describe('save into a folder', () => {
   it('waits to open a workspace too, whether KyDrive or KyIdentity is busy', async () => {
     const f = two(), waits: number[] = [], said: boolean[] = [], pause = { stopped: never, waiting: (now: boolean) => said.push(now), wait: async (s: number) => { waits.push(s); } };
     let turn = 0;
-    f.opens = () => { if (turn++ === 0) throw new HttpError('rate_limit_exceeded', 429); if (turn === 2) { f.gaveUp++; throw new Error('The record could not be read'); } };
+    f.opens = () => { if (turn++ === 0) throw new HttpError('rate_limit_exceeded', 429); if (turn === 2) { f.busy++; throw new Error('The record could not be read'); } };
     const p = await plan(f.session, MINE, Infinity, pause);
     expect(p).toMatchObject({ closed: [], files: [{}, {}] });
     expect([waits, said]).toEqual([[5, 15], [true, true, false]]);
@@ -280,11 +280,11 @@ describe('the list', () => {
     expect(t.split('\r\n').slice(1)).toEqual(['2 of 3 files saved.', '', 'NOT SAVED', 'My files/x: Its content is damaged.', '', 'WORKSPACES NOT OPENED', 'Team: no', '', 'SAVED UNDER ANOTHER NAME', 'a -> b', '']);
   });
   it('keeps the record per way of saving, and lives without storage', async () => {
-    const m = new Map<string, unknown>(), held = { get: async (u: string, v: string) => m.get(u + v), put: async (u: string, v: string, h: unknown) => { m.set(u + v, h); }, forget: async () => {} };
+    const m = new Map<string, unknown>(), held = { get: async (u: string, v: string) => m.get(u + v), put: async (u: string, v: string, h: unknown) => { m.set(u + v, h); }, forget: async () => {}, allow: async () => {} };
     await doneStore(held, 'u1', 'zip').put({ a: { latest: 1, path: [] } });
     expect(await doneStore(held, 'u1', 'folder').get()).toEqual({});
     expect(await doneStore(held, 'u1', 'zip').get()).toEqual({ a: { latest: 1, path: [] } });
-    const broken = { get: async () => { throw new Error(); }, put: async () => { throw new Error(); }, forget: async () => {} };
+    const broken = { get: async () => { throw new Error(); }, put: async () => { throw new Error(); }, forget: async () => {}, allow: async () => {} };
     await doneStore(broken, 'u1', 'zip').put({});
     expect(await doneStore(broken, 'u1', 'zip').get()).toEqual({});
   });

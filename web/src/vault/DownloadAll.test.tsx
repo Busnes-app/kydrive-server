@@ -180,7 +180,7 @@ describe('Download all my files', () => {
 
   it('goes on after the zip files that were saved, and starts afresh after a complete set', async () => {
     const kept = new Map<string, unknown>(), puts: Record<string, unknown>[] = [];
-    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(h as Record<string, unknown>); }, forget: async () => {} });
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(h as Record<string, unknown>); }, forget: async () => {}, allow: async () => {} });
     await drive();
     await click('Continue');
     expect(screen.queryByText(/^Go on where/)).toBeNull();
