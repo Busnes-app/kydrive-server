@@ -272,7 +272,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	if errors.Is(err, store.ErrNotFound) && (s.config.SSO.AutoProvision || multi) && !exportOnly {
 		user, err = s.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{
 			Provider: "kysignon", Subject: claims.Subject, Username: claims.PreferredUsername,
-			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org,
+			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org, SignedIn: claims.IssuedAt,
 		})
 		if errors.Is(err, store.ErrAlreadyExists) {
 			// Two first sign-ins at once make one account, and this one lost. Else the name is taken.
@@ -280,7 +280,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 				user, err = made, nil
 			}
 		}
-		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) {
+		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) || errors.Is(err, store.ErrStale) {
 			fail(http.StatusForbidden, "User account not provisioned")
 			return
 		}
@@ -515,10 +515,6 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, sso.ErrWebhookOrgUnknown):
 			w.Header().Set("Retry-After", strconv.Itoa(int(orgKnownAfter.Seconds())))
 			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
-		case errors.Is(err, drive.ErrUnclear):
-			// A new account that may still appear, after a removal that found nobody.
-			log.Printf("sso: directory webhook: a new account may have been created or not: %s", qmark.LogText(err))
-			s.writeError(w, http.StatusInternalServerError, "Directory sync failed")
 		default:
 			log.Printf("sso: directory webhook: %s", qmark.LogText(err))
 			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
