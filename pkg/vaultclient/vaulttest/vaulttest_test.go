@@ -122,7 +122,7 @@ func TestKeptFeedConformance(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			continued := 0
-			for _, name := range failures(exported(t), func(cfg Config) Device {
+			for _, name := range freshFailures(t, func(cfg Config) Device {
 				k := keeper{Reference: NewReference(cfg, NewMemoryStorage()), continued: &continued, read: c.read}
 				if c.name == "stored" {
 					k.stored = new([]byte)
@@ -174,7 +174,7 @@ func TestFeedInPartsConformance(t *testing.T) {
 	if runtime.GOOS == "js" {
 		t.Skip("the WebAssembly device reads its feed in parts in cmd/vault-browser's TestWebConformance")
 	}
-	for _, name := range failures(exported(t), func(cfg Config) Device { return partsDevice{NewReference(cfg, NewMemoryStorage())} }) {
+	for _, name := range freshFailures(t, func(cfg Config) Device { return partsDevice{NewReference(cfg, NewMemoryStorage())} }) {
 		t.Error(name)
 	}
 }
@@ -492,6 +492,22 @@ func failures(scenarios []Scenario, device func(Config) Device) []string {
 		if Play(sc, devices...) != nil {
 			failed = append(failed, sc.Name)
 		}
+	}
+	return failed
+}
+
+// freshFailures is failures over every scenario, on fixtures at most a minute old when a scenario
+// starts: under -race on a slow runner the whole suite can outlast a checkpoint's five minutes.
+func freshFailures(t *testing.T, device func(Config) Device) (failed []string) {
+	t.Helper()
+	scenarios := exported(t)
+	made := time.Now()
+	for i := range scenarios {
+		if time.Since(made) > time.Minute {
+			scenarios = exported(t)
+			made = time.Now()
+		}
+		failed = append(failed, failures(scenarios[i:i+1], device)...)
 	}
 	return failed
 }
