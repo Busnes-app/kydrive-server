@@ -39,6 +39,12 @@ Interface and behaviour changes, newest first.
   first payment from KyIdentity's list of organizations. As documented, links open seven days after
   it, and without a payment there are none. Payments from before the update are read once, so
   KyDrive and KyIdentity can be updated in either order (`docs/PUBLIC-LINKS.md`).
+- **Delete everything keeps what others still use.** A folder shared only with somebody who is gone
+  is deleted with its owner's My files, but no longer with a file or folder inside it that is
+  shared with an active colleague: that one is handed on to them.
+- **A recovery key is shown again only if the server has it.** While a new one wasn't confirmed yet
+  and the server refused another try for the moment, the page took it for saved. It now looks first,
+  and otherwise registers it at the next opening.
 - **Hosted servers have no folders for KyIdentity groups.** A group's folder has only editors, and
   only a manager can encrypt a folder, so on a hosted server, which stores only encrypted files, it
   never opened. The server no longer makes such folders and leaves out of the list those that
@@ -50,9 +56,11 @@ Interface and behaviour changes, newest first.
   history for exactly the change it signed, and only that decides.
 - **Phones of a deleted organization, or of a member who deleted their account, erase their KyDrive
   files.** Once KyIdentity lists an organization as deleted, which nothing can undo, every phone
-  linked in it is told to erase its files when it next asks, for 365 days from the purge, whatever
-  the removal policy says. The purge records this first and deletes nothing if that fails; if it has
-  to wait, a phone whose link runs out meanwhile is told the same. This also holds for an organization
+  linked in it is told to erase its files when it next asks, for 365 days from then, whatever
+  the removal policy says. A phone whose link has only run out, before the deletion or while the
+  purge waits, is told the same; only one whose expired link was already cleaned up by the time of
+  the deletion isn't, as nothing is left to know it by. The purge records this first and deletes
+  nothing if that fails. This also holds for an organization
   that an older release had read as deleted but not purged yet. While a
   deletion is only scheduled, or the organization is suspended, unpaid, missing from the list or
   can't be read, no phone is told that. The phones of a member who deletes only their own account are
@@ -63,7 +71,7 @@ Interface and behaviour changes, newest first.
 - **Computers and phones of a disabled or deleted account remove their synced files.** They used
   to be unlinked and keep them. The answer is decided when the device asks: if the account is
   active again by then, the files stay and the device is linked anew. A device that was offline
-  is told for 365 days from then (it was 30), also when the account's data is gone by then; for that KyDrive
+  is told for 365 days from then (it was 30), and anew when the access ends again, also when the account's data is gone by then; for that KyDrive
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
   person. This also holds for a removal the person asked for, from the day they confirmed it; on
   a phone, from the day they delete their account or their organization is deleted, if that is within
@@ -74,6 +82,10 @@ Interface and behaviour changes, newest first.
   then: a confirmed removal, and an account or organization deleted for good. An administrator's locked "keep files" policy goes on counting here, also for a device
   that an earlier disabling, lifted since, had told to remove its files. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
+- **KyIdentity's account updates are repeated after an outage.** The directory webhook answers `503`
+  instead of `500` when an update can't be applied now, and within four seconds, so that KyIdentity
+  sends it again by itself. On a multi-tenant server that includes a new account whose organization
+  KyDrive doesn't know yet: it reads the organizations at once, and usually needs no second update.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
@@ -110,6 +122,9 @@ Interface and behaviour changes, newest first.
   its browser again with its passphrase and keeps its encryption key, also when the server lost
   it; the person then saves a new recovery key. Before, both stopped at "tell your administrator".
   Only changes seen by a browser with this version can be given back (`docs/RESTORE.md`).
+  Whoever was removed or got a lower role after the backup keeps it that way, although the restored
+  groups say otherwise: the page names them to a manager, who corrects the group or lets them in
+  again. Drive schema 60 marks the changes that were given back.
 - **The page shows a new recovery key again until you confirm that you saved it.** A reload or a
   closed tab before "I saved my recovery key" no longer loses it: the next unlock shows the same
   key. Until then this browser keeps it, sealed to your encryption key.

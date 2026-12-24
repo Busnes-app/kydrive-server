@@ -306,7 +306,10 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := s.tokenRole(r.Context(), user, claims); err != nil {
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return
+	} else if err != nil {
 		fail(http.StatusInternalServerError, "Authentication error")
 		return
 	}
@@ -358,17 +361,21 @@ const adminRole = "kydrive.admin"
 
 // tokenRole makes a verified ID token of a multi-tenant KyIdentity decide the account's role: an
 // administrator only in the staff org and with adminRole, else an ordinary user. Every request reads
-// the role again, so taking it away ends it in open sessions too. The caller has checked the org.
-func (s *Server) tokenRole(ctx context.Context, u *store.User, claims *sso.IdentityClaims) error {
+// the role again, so taking it away ends it in open sessions too. The caller has checked the org, and
+// goes on with the account this returns, as it is stored now: u still has the role from before.
+func (s *Server) tokenRole(ctx context.Context, u *store.User, claims *sso.IdentityClaims) (*store.User, error) {
 	if !s.multi() {
-		return nil
+		return u, nil
 	}
 	role, staff := "user", s.store.Drive().LocalOrg()
 	if staff != "" && claims.OrgID == staff && !claims.ExportOnly &&
 		claims.Issuer == strings.TrimRight(s.config.SSO.KySignOnIssuer, "/") && slices.Contains(claims.Roles, adminRole) {
 		role = "admin"
 	}
-	return s.store.Users().SetTokenRole(ctx, u.ID, claims.Subject, role)
+	if err := s.store.Users().SetTokenRole(ctx, u.ID, claims.Subject, role); err != nil {
+		return nil, err
+	}
+	return s.store.Users().GetUserByID(ctx, u.ID)
 }
 
 // inOrg reports whether account u is in org, which a multi-tenant directory asserted at entry.
@@ -444,7 +451,10 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		s.writeError(w, http.StatusForbidden, "That KyIdentity account is not the one signed in here")
 		return
 	}
-	if err := s.tokenRole(r.Context(), user, claims); err != nil {
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
+		return
+	} else if err != nil {
 		s.writeUnavailable(w, err)
 		return
 	}
@@ -482,25 +492,64 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// 401 only for authentication, so the sender retries outages (500) but not bad input (400).
-	if err := s.kysignon.HandleSyncWebhook(r.Context(), syncauth.FromRequest(r), body); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), syncAnswerLimit)
+	defer cancel()
+	headers := syncauth.FromRequest(r)
+	err = s.kysignon.HandleSyncWebhook(ctx, headers, body)
+	if errors.Is(err, sso.ErrWebhookOrgUnknown) && s.askForOrgs(ctx) {
+		err = s.kysignon.HandleSyncWebhook(ctx, headers, body)
+	}
+	// 401 only for authentication, and 400 for bad input, which is not sent again. An outage is a
+	// 503: KyIdentity sends the event again, or the newer one that replaced it. That is safe if this
+	// one was applied after all: its revision is no longer newer then (a second MFA reset only ends
+	// more sessions). After a 500, or no answer, it holds the account's updates for an operator.
+	if err != nil {
 		switch {
 		case errors.Is(err, sso.ErrWebhookUnauthorized):
 			s.writeError(w, http.StatusUnauthorized, "Invalid webhook signature or timestamp")
 		case errors.Is(err, sso.ErrWebhookMalformed):
 			s.writeError(w, http.StatusBadRequest, "Malformed webhook payload")
 		case errors.Is(err, store.ErrPauseSettling):
-			// KyIdentity sends it again after a 503. After a 500 it could not know whether it applied.
 			w.Header().Set("Retry-After", strconv.Itoa(int(store.PauseSettles.Seconds())))
 			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
+		case errors.Is(err, sso.ErrWebhookOrgUnknown):
+			w.Header().Set("Retry-After", strconv.Itoa(int(orgKnownAfter.Seconds())))
+			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
+		case errors.Is(err, drive.ErrUnclear):
+			// A new account that may still appear, after a removal that found nobody.
+			log.Printf("sso: directory webhook: a new account may have been created or not: %s", qmark.LogText(err))
+			s.writeError(w, http.StatusInternalServerError, "Directory sync failed")
 		default:
 			log.Printf("sso: directory webhook: %s", qmark.LogText(err))
-			s.writeError(w, http.StatusInternalServerError, "Directory sync failed")
+			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
 		}
 		return
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]bool{"synced": true})
+}
+
+const (
+	// syncAnswerLimit is when the directory webhook answers at the latest, a removal excepted
+	// (sso.removalLimit): KyIdentity waits five seconds.
+	syncAnswerLimit = 4 * time.Second
+	// orgAskPause is how long askForOrgs reads nothing again: a new org comes with many people.
+	orgAskPause = 10 * time.Second
+	// orgKnownAfter is when RunSuiteOrgs has read a new org.
+	orgKnownAfter = suiteOrgsPoll + 10*time.Second
+)
+
+// askForOrgs reads the orgs for a webhook that names an unknown one, and reports whether it did.
+func (s *Server) askForOrgs(ctx context.Context) bool {
+	last, now := s.orgsAsked.Load(), s.now().UnixNano()
+	if now-last < int64(orgAskPause) || !s.orgsAsked.CompareAndSwap(last, now) {
+		return false
+	}
+	if err := s.pollOrgs(ctx); err != nil {
+		log.Printf("suite orgs: %s", qmark.LogText(err))
+		return false
+	}
+	return true
 }
 
 // handleKySignOnBackchannelLogout is the OpenID Connect Back-Channel Logout receiver: KySignOn

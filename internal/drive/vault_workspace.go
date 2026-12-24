@@ -131,11 +131,11 @@ type WorkspaceMember struct {
 // its workspace, groups expanded, with their workspace roles (rankSQL). An entitled account the
 // app is turned off for (UserPaused) is listed while it is in the vault, with its role there: a
 // manager's browser removes whoever this leaves out and rotates the key, and a pause must not.
-func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (string, []WorkspaceMember, error) {
-	var workspace string
-	var members []WorkspaceMember
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		workspace, members = "", []WorkspaceMember{}
+// replayed are the sequences of the vault's records that a restore lost and a device gave back:
+// whom those took out, the browser adds again only when the manager says so.
+func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (workspace string, members []WorkspaceMember, replayed []int64, err error) {
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		workspace, members, replayed = "", []WorkspaceMember{}, []int64{}
 		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		if err != nil {
 			return err
@@ -172,9 +172,24 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (str
 			}
 			members = append(members, m)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		given, err := tx.QueryContext(ctx, `SELECT sequence FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? AND replayed=1 ORDER BY sequence`, record.Org, id, record.Sequence)
+		if err != nil {
+			return err
+		}
+		defer given.Close()
+		for given.Next() {
+			var sequence int64
+			if err := given.Scan(&sequence); err != nil {
+				return err
+			}
+			replayed = append(replayed, sequence)
+		}
+		return given.Err()
 	})
-	return workspace, members, err
+	return workspace, members, replayed, err
 }
 
 // WorkspaceVault is the vault bound to workspace, or "".
