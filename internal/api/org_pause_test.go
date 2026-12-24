@@ -273,7 +273,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.updated", false, 2, `"org_not_active"`)
 		// The write fails: another account has the name for now.
 		m.exec(t, `UPDATE users SET username='sub-a1' WHERE id='a2'`)
-		if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 3, "org-a")); w.Code != http.StatusInternalServerError || status() != "paused at 2" {
+		if w := hook(t, m.srv, "user.updated", scimBody("sub-a1", true, 3, "org-a")); w.Code != http.StatusServiceUnavailable || status() != "paused at 2" {
 			t.Fatalf("a return that cannot be written: %d, %s", w.Code, status())
 		}
 		m.exec(t, `UPDATE users SET username='a2' WHERE id='a2'`)
