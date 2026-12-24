@@ -396,7 +396,7 @@ func TestErasedAccountPhones(t *testing.T) {
 		"told to wipe long ago": o.device(t, "a1", "wiped", "ios", ago(300), 1),
 	}
 	computer, before, other := o.device(t, "a1", "computer", "windows", 0, 0), o.device(t, "a1", "before", "ios", ago(31), 0), o.device(t, "a2", "other", "android", 0, 0)
-	if err := drive.EraseAccess(o.ctx, o.d, "a1"); err != nil {
+	if err := drive.EraseAccess(o.ctx, o.d, "a1", true); err != nil {
 		t.Fatal(err)
 	}
 	e := &ended{t: t, d: o.d}
@@ -622,7 +622,7 @@ func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 	t.Run("a member's own deletion", func(t *testing.T) {
 		o, _, _, _, _ := eraseFixture(t)
 		phone, computer := o.device(t, "a1", "phone", "ios", ago(29), 0), o.device(t, "a1", "computer", "linux", ago(29), 0)
-		if err := drive.EraseAccess(o.ctx, o.d, "a1"); err != nil {
+		if err := drive.EraseAccess(o.ctx, o.d, "a1", true); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := o.d.EraseMembers(o.ctx); err != nil {
@@ -646,7 +646,7 @@ func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 		for _, days := range []int{0, 20, 40} {
 			at := start.AddDate(0, 0, days)
 			o.d.SetClock(func() time.Time { return at })
-			if err := drive.EraseAccess(o.ctx, o.d, "a1"); err != nil {
+			if err := drive.EraseAccess(o.ctx, o.d, "a1", days == 0); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -655,6 +655,36 @@ func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 		e.told("340 days later", phone, true)
 		after(e, 366)
 		e.unknown("a year later", phone)
+	})
+	// A wipe confirmed long before starts its year anew with what ends the access.
+	t.Run("an older wipe, then a member's own deletion", func(t *testing.T) {
+		for _, held := range []bool{false, true} { // by a bulk restore's fence
+			o, _, _, _, _ := eraseFixture(t)
+			st, err := store.Open(o.ctx, o.cfg, testdb.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			o.exec(t, `DELETE FROM drive_erasures`) // not read yet
+			e := &ended{t: t, st: st, d: st.Drive()}
+			phone, computer := o.device(t, "a1", "phone", "ios", ago(0), 1), o.device(t, "a1", "computer", "linux", ago(0), 1)
+			for i, days := range []int{300, 340, 640} { // read again until the purge
+				after(e, days)
+				e.told(fmt.Sprint(days, " days later"), phone, true)
+				if held && i > 0 {
+					o.exec(t, `DELETE FROM drive_erasures`)
+					o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES('held_erasure:sub-a1','org-a',CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING`)
+				}
+				if err := st.Users().EraseDirectoryUser(o.ctx, "sub-a1", "org-a", 2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after(e, 664)
+			e.told("364 days after the deletion", phone, true)
+			e.unknown("a computer", computer)
+			after(e, 666)
+			e.unknown("a year after the deletion", phone)
+		}
 	})
 	t.Run("a wipe confirmed later", func(t *testing.T) {
 		e, ctx := endedAccount(t), context.Background()

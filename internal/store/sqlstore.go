@@ -624,12 +624,9 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			defer tx.Rollback()
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
-				var erased bool
-				// An erasure a bulk restore's fence holds back counts too (EraseDirectoryUser).
-				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM drive_erasures WHERE subject = ?) OR EXISTS(SELECT 1 FROM server_settings WHERE key = ?)`), d.Subject, heldErasureKey(d.Subject)).Scan(&erased); err != nil {
+				if erased, err := u.erased(ctx, tx, d.Subject); err != nil {
 					return nil, err
-				}
-				if erased {
+				} else if erased {
 					return nil, ErrErased
 				}
 			}
@@ -839,6 +836,13 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 // restore's fence holds back its erasure.
 func heldErasureKey(subject string) string { return "held_erasure:" + subject }
 
+// erased reports whether an erasure of subject was read before. One a bulk restore's fence holds
+// back counts too (EraseDirectoryUser).
+func (u *userStore) erased(ctx context.Context, tx *sql.Tx, subject string) (known bool, err error) {
+	err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM drive_erasures WHERE subject = ?) OR EXISTS(SELECT 1 FROM server_settings WHERE key = ?)`), subject, heldErasureKey(subject)).Scan(&known)
+	return known, err
+}
+
 func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
@@ -870,7 +874,11 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 				return err
 			}
-			if err := u.store.drive.EraseUserAccess(ctx, tx, id); err != nil {
+			known, err := u.erased(ctx, tx, subject)
+			if err != nil {
+				return err
+			}
+			if err := u.store.drive.EraseUserAccess(ctx, tx, id, !known); err != nil {
 				return err
 			}
 		}
