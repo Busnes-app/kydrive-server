@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
+  a link that ran out, or one that a password change in KyIdentity ended (`sign_in_again`). It gets the
+  same plain refusal as before, is not listed and takes no place. If the account is then signed out
+  everywhere, disabled or deleted, the device hears the same as one that was still linked.
+- **Phones erase KyDrive's files when somebody revokes the account's access on purpose** and KyIdentity
+  says so (`ky_reason: "access_revoked"` on the notice about linked devices). Computers are unlinked and
+  keep theirs. A password change erases nothing, nor does a notice without a reason. A policy
+  that keeps files on devices is respected.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
@@ -182,8 +190,8 @@ Interface and behaviour changes, newest first.
   KyIdentity repeats within 20 minutes ends nothing if KyIdentity can't be asked then. The reason
   counts only when the notice names the account's own organization. `access_ended`, no reason
   or an unknown one signs the person out of everything as before, also during a pause.
-  `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
-  expired, so no phone erases its copy. A signed KyPost request for a paused person gets
+  `sign_in_again` (a password change, or KyIdentity was restored from a backup) ends sessions and
+  linked devices as expired, so no phone erases its copy. A signed KyPost request for a paused person gets
   `403 org_not_active`, not `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
   access; a `PUT` without it used to enable the account. A paused person's vaults stay charged
   to their storage. A poll of KyIdentity's organizations reads the list to its end before it

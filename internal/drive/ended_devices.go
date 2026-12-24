@@ -32,6 +32,9 @@ func (s *Store) endGoneOrg(ctx context.Context, tx *sql.Tx, org string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.revokeExpired(ctx, tx, `org_id=?`, org); err != nil {
+		return err
+	}
 	return settleGoneOrgs(ctx, tx, `id=?`, org)
 }
 
@@ -43,6 +46,9 @@ func (s *Store) endOlderGoneOrgs(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE wipe<>? AND org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0) AND `+phoneOf("drive_devices")+` AND NOT `+revokedOut,
 		wipeNow, now.Unix(), wipeNow, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix())
 	if err != nil {
+		return err
+	}
+	if err := s.revokeExpired(ctx, tx, `org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0)`); err != nil {
 		return err
 	}
 	return settleGoneOrgs(ctx, tx, `status='deleted' AND seeded=0`)
@@ -77,6 +83,9 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, firs
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
+	if err := s.revokeExpired(ctx, tx, `user_id=?`, user); err != nil {
+		return err
+	}
 	said := ``
 	if !first {
 		said = ` AND wipe NOT IN (1,3,4)`
@@ -85,6 +94,14 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, firs
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=1 THEN 1 WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
 WHERE user_id=? AND platform<>? AND (revoked_at>? OR wipe IN (1,3,4,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
 		s.nowTime().Unix(), user, VaultBrowserPlatform, month, year)
+	return err
+}
+
+// revokeExpired makes the expired links matching where, which are still kept, revoked ones from now on.
+func (s *Store) revokeExpired(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	now := s.nowTime()
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE wipe=? AND revoked_at>? AND `+where,
+		append([]any{now.Unix(), wipeNone, linkExpired, now.Add(-deviceEndedKeep).Unix()}, args...)...)
 	return err
 }
 
@@ -139,6 +156,9 @@ func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string, fi
 		return nil
 	}
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
+		return err
+	}
+	if err := s.revokeExpired(ctx, tx, `user_id=?`, user); err != nil {
 		return err
 	}
 	repeated := -1 // no wipe state

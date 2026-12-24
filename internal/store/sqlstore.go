@@ -1474,13 +1474,13 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (other int, err error) {
+func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, end drive.LinksEnd, token LogoutToken) (other int, err error) {
 	err = s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
 		var err error
-		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, expire)
+		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, end)
 		return err
 	})
 	return other, err

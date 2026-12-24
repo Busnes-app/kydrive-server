@@ -86,9 +86,9 @@ func TestDisabledAccountWipes(t *testing.T) {
 	e.told("disabled again", laptop, true)
 }
 
-// A link past its idle or hard limit that has not been cleaned up yet counts like any other: the
+// A link past its idle or hard limit counts like any other, before and after the clean-up: the
 // synced copies of a disabled account go. Active again before the device asks, it only hears that
-// its link ended. One already cleaned up is unknown and keeps its files.
+// its link ended.
 func TestDisabledAccountWipesAnExpiredLink(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
@@ -104,9 +104,10 @@ func TestDisabledAccountWipesAnExpiredLink(t *testing.T) {
 		e.prune(now)
 		expire(laptop)
 		e.unknown("the account is active", laptop)
+		e.unknown("cleaned up, the account is active", cleaned)
 		e.directory(false)
 		e.told("disabled", laptop, true)
-		e.unknown("cleaned up before", cleaned)
+		e.told("cleaned up before", cleaned, true)
 		e.directory(true)
 		e.told("active again", laptop, false)
 	})
@@ -118,14 +119,75 @@ func TestDisabledAccountWipesAnExpiredLink(t *testing.T) {
 		e.prune(now)
 		o.exec(t, `UPDATE drive_devices SET hard_expires_at=? WHERE hash=?`, now.Add(-time.Hour).Unix(), drive.TokenHash(laptop))
 		e.unknown("the account is active", laptop)
+		e.unknown("cleaned up, the account is active", cleaned)
 		if err := drive.EndAccess(o.ctx, o.d, "a1"); err != nil {
 			t.Fatal(err)
 		}
 		e.told("disabled", laptop, true)
-		e.unknown("cleaned up before", cleaned)
+		e.told("cleaned up before", cleaned, true)
 		o.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
 		e.told("active again", laptop, false)
 	})
+}
+
+// A link that ended only to have its person sign in again is no device any more: it takes no slot, is
+// not listed, and can be neither unlinked nor removed. Linked again, the same phone is a new device,
+// which nothing said to the old one reaches, and what is said to the account reaches both.
+func TestExpiredLinkIsNoDevice(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e := endedAccount(t)
+	jti := 0
+	signOut := func(end drive.LinksEnd, cutoff time.Time) {
+		t.Helper()
+		jti++
+		if _, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", cutoff, end, store.LogoutToken{JTI: fmt.Sprint(jti), Expires: time.Now().Add(time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const full = 20 // an account can link no more
+	old := make([]string, full)
+	for i := range old {
+		old[i] = e.link("phone")
+	}
+	id := mustDevices(t, e.d, "ann")[0].ID
+	changed := time.Now().Add(time.Second)
+	signOut(drive.LinksExpired, changed)
+	if n, _ := drive.QueryInt(ctx, e.d, `SELECT COUNT(*) FROM drive_events WHERE action='device.expired'`); n != full {
+		t.Fatalf("%d events, want %d", n, full)
+	}
+	if list := mustDevices(t, e.d, "ann"); len(list) != 0 {
+		t.Fatalf("%d devices listed", len(list))
+	}
+	if err := e.d.UnlinkDevice(ctx, "ann", old[0]); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("unlinked itself: %v", err)
+	}
+	if err := e.d.RevokeDevice(ctx, "ann", id, true, false); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("removed: %v", err)
+	}
+	e.unknown("asked to sign in again", old[0])
+	// Its new sign-in is later than the password change.
+	e.d.SetClock(func() time.Time { return changed.Add(time.Minute) })
+	e.ann = signInAt(t, e.d, "ann", "sid-new", changed.Add(time.Second))
+	again := e.link("phone")
+	linked := func(when string) {
+		t.Helper()
+		if _, err := e.d.DeviceUser(ctx, again, anyKey); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+	}
+	e.prune(changed.Add(time.Minute))
+	linked("linked again")
+	signOut(drive.LinksExpired, changed)
+	linked("the old notice came late once more")
+	signOut(drive.LinksWiped, changed)
+	linked("access revoked as of the password change")
+	e.told("access revoked", old[0], true)
+	e.told("access revoked", old[full-1], true)
+	signOut(drive.LinksExpired, changed)
+	e.told("another password change", old[0], true)
+	signOut(drive.LinksWiped, changed.Add(time.Hour))
+	e.told("access revoked again", again, true)
 }
 
 // Nothing that ends an expired link tells it to wipe while the account is active, or when the
@@ -147,7 +209,7 @@ func TestExpiredLinkKeepsFilesOfAnActiveAccount(t *testing.T) {
 		"removed without a wipe": func(e *ended, id string) error { return e.d.RevokeDevice(ctx, "ann", id, false, false) },
 		"second factor reset":    func(e *ended, _ string) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") },
 		"signed out everywhere": func(e *ended, _ string) error {
-			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", now.Add(time.Second), false, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)})
+			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", now.Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)})
 			return err
 		},
 		"sign in again": func(e *ended, _ string) error { return signInAgain(e) },
@@ -203,7 +265,7 @@ func TestDisabledAfterItsLogoutWipes(t *testing.T) {
 	if err := drive.ExecSQL(context.Background(), e.d, `UPDATE drive_devices SET revoked_at=? WHERE hash=?`, now.AddDate(0, 0, -31).Unix(), drive.TokenHash(before)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.st.Sessions().EndLinkedDevices(context.Background(), "kysignon", "sub-ann", "", now.Add(time.Second), false, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)}); err != nil {
+	if _, err := e.st.Sessions().EndLinkedDevices(context.Background(), "kysignon", "sub-ann", "", now.Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
 	e.told("signed out everywhere", laptop, false)
@@ -219,7 +281,7 @@ func TestOtherRevocationsDoNotWipe(t *testing.T) {
 	for name, end := range map[string]func(e *ended) error{
 		"second factor reset": func(e *ended) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") },
 		"signed out everywhere": func(e *ended) error {
-			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Second), false, store.LogoutToken{JTI: "j", Expires: time.Now().Add(time.Minute)})
+			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: time.Now().Add(time.Minute)})
 			return err
 		},
 	} {
@@ -525,10 +587,10 @@ func TestPhonesOfAnOrgAnOlderReleaseReadAsDeleted(t *testing.T) {
 	e.unknown("a year later", live)
 }
 
-// While the purge of a deleted org waits, its phones' rows stay, as they are to be told for a year, and
-// its computers' rows can go in other ways, with a record. A link that had only run out counts like any
-// other. One that was unlinked before, and is past what it was told, tells no phone to erase its files,
-// however late the clean-up, nor does one in an org that goes on.
+// While the purge of a deleted org waits, the rows of its devices stay, as they are to be told for a
+// year. A link that had only run out counts like any other. One that was unlinked before, and is past
+// what it was told, tells no phone to erase its files, however late the clean-up, nor does one in an
+// org that goes on.
 func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 	t.Parallel()
 	start := time.Now()
@@ -540,7 +602,7 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := o.d.RevokeLinkedDevices(o.ctx, tx, "kysignon", "sub-b1", "org-b", start.Add(time.Second), true); err != nil {
+		if _, err := o.d.RevokeLinkedDevices(o.ctx, tx, "kysignon", "sub-b1", "org-b", start.Add(time.Second), drive.LinksExpired); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -586,11 +648,9 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 				if err := c.goes(o); (err != nil) != stays {
 					t.Fatal(err)
 				}
-				want := 0
-				if stays {
-					want = 2
-				} else if gone && !c.over {
-					want = 1 // the phone
+				want := 2
+				if c.over {
+					want = 0
 				}
 				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); n != want {
 					t.Fatalf("%d devices left, want %d", n, want)

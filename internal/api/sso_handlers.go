@@ -576,13 +576,20 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	if !claims.DevicesBefore.IsZero() {
 		rec.Resource = "device"
 		// A KyIdentity restored from a backup asks for a new sign-in (sso.ReasonSignInAgain): the
-		// devices end as expired, since a phone erases its copy when it is told it was revoked. So
-		// they do for a stopped org. Sessions and vault browsers end alike for every reason:
+		// devices end as expired and keep their files. So they do for a stopped org. Somebody who
+		// revoked their access themselves, or an administrator, may have lost a phone: phones erase
+		// their files (sso.ReasonAccessRevoked). Without a reason it can be either, so they are
+		// unlinked and keep them. Sessions and vault browsers end alike for every reason:
 		// neither is ever wiped.
-		expire := claims.Reason == sso.ReasonSignInAgain || served
+		end := drive.LinksRevoked
+		if claims.Reason == sso.ReasonSignInAgain || served {
+			end = drive.LinksExpired
+		} else if claims.Reason == sso.ReasonAccessRevoked {
+			end = drive.LinksWiped
+		}
 		// Whole seconds again: round up so a device or service token from that same second goes too.
 		var other int
-		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, s.logoutOrg(claims), claims.DevicesBefore.Add(time.Second), expire, token)
+		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, s.logoutOrg(claims), claims.DevicesBefore.Add(time.Second), end, token)
 		if other > 0 {
 			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) or service token(s) elsewhere; left them", claims.OrgID, other)
 		}
@@ -645,7 +652,7 @@ func (s *Server) logoutOrg(claims *sso.LogoutClaims) string {
 // service tokens from before the logout end first, as expired.
 func (s *Server) endSignIn(ctx context.Context, claims *sso.LogoutClaims, linked bool, token store.LogoutToken) error {
 	if linked {
-		if _, err := s.store.Sessions().EndLinkedDevices(ctx, "kysignon", claims.Subject, s.logoutOrg(claims), claims.IssuedAt.Add(time.Second), true, store.LogoutToken{}); err != nil {
+		if _, err := s.store.Sessions().EndLinkedDevices(ctx, "kysignon", claims.Subject, s.logoutOrg(claims), claims.IssuedAt.Add(time.Second), drive.LinksExpired, store.LogoutToken{}); err != nil {
 			return err
 		}
 	}

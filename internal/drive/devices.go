@@ -566,7 +566,7 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		if accountUnread && (atEnd || wipe == wipeNone) || bar == HeldByCell && atEnd || wipe == linkRestored && (accountUnread || bar != NotBarred) {
 			return DevicePrincipal{}, ErrHeld
 		}
-		if wipe == linkRestored {
+		if wipe == linkRestored || wipe == linkExpired {
 			return DevicePrincipal{}, ErrDenied
 		}
 		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
@@ -663,6 +663,11 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // depend on the account and wipeNone, which an end of access since the backup makes one of them, answer
 // "try again"; what was asked for can be confirmed meanwhile. linkRestored answers so during a pause too, as the
 // link would have been paused.
+//
+// linkExpired is a link that ran out, or that a sign-out everywhere ended only to have the person sign in again
+// (RevokeLinkedDevices). It gets the plain refusal of an unknown token, for 365 days, so that a later sign-out
+// everywhere, or the end of the account or org, still reaches the device: that makes it wipeNone first, as if
+// the link had been live. Nothing makes a revoked link an expired one.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
@@ -671,6 +676,7 @@ const (
 	wipeQueuedEnded = 4
 	wipeQueuedKept  = 5
 	linkRestored    = 6
+	linkExpired     = 7
 )
 
 // confirmable matches the rows whose wipe the user can still confirm; its arguments are the starts of
@@ -777,30 +783,24 @@ func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 // maxFenceBatches bounds the batches one prune reconciles; the next prune continues.
 const maxFenceBatches = 20
 
-// linkOver matches the links that are over at a time: past what a revoked one is told, or past the idle
-// or hard limit of a live one. Their rows wait only for PruneDevices.
-func (s *Store) linkOver(at time.Time) (string, []any) {
-	args := []any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix()}
-	if !s.Multi() {
-		return revokedOut + ` OR (revoked_at=0 AND last_used<?)`, append(args, at.Add(-deviceIdle).Unix())
+// ranOut matches the live links past their idle or hard limit at a time: of vault browsers, or of computers
+// and phones.
+func (s *Store) ranOut(at time.Time, browsers bool) (string, []any) {
+	of, idle, hard := `<>`, HostedNativeDeviceIdle, HostedNativeDeviceHard
+	if browsers {
+		of, idle, hard = `=`, HostedVaultBrowserIdle, HostedVaultBrowserHard
 	}
-	nowUnix := at.Unix()
-	vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()
-	vbCreated := at.Add(-HostedVaultBrowserHard).Format(time.RFC3339Nano)
-	natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
-	natCreated := at.Add(-HostedNativeDeviceHard).Format(time.RFC3339Nano)
-	return revokedOut + `
-		OR (revoked_at=0 AND platform=? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))
-		OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
-		append(args,
-			VaultBrowserPlatform, vbIdle, nowUnix, vbCreated,
-			VaultBrowserPlatform, natIdle, nowUnix, natCreated)
+	if !s.Multi() {
+		return `(revoked_at=0 AND platform` + of + `? AND last_used<?)`, []any{VaultBrowserPlatform, at.Add(-deviceIdle).Unix()}
+	}
+	return `(revoked_at=0 AND platform` + of + `? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
+		[]any{VaultBrowserPlatform, at.Add(-idle).Unix(), at.Unix(), at.Add(-hard).Format(time.RFC3339Nano)}
 }
 
-// PruneDevices deletes devices past revocation retention or idle/hard lifetime limits and
-// expired device codes. Before it removes an expired logout fence it ends what the fence still
-// covers, in bounded batches (ReconcileLogoutFences), so an interrupted logout never revives
-// a stranded device or code. What a device of a deleted org is told stays (recordGoneDevices).
+// PruneDevices deletes devices past revocation retention, vault browsers past their idle or hard limit
+// and expired device codes. A computer or phone past its limit becomes linkExpired. Before it removes
+// an expired logout fence it ends what the fence still covers, in bounded batches
+// (ReconcileLogoutFences), so an interrupted logout never revives a stranded device or code. What a device of a deleted org is told stays (recordGoneDevices).
 func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	at = at.UTC()
 	for more, i := true, 0; more && i < maxFenceBatches; i++ {
@@ -813,10 +813,15 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		}
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		ranOut, args := s.ranOut(at, false)
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE `+ranOut, append([]any{at.Unix(), linkExpired}, args...)...); err != nil {
+			return err
+		}
 		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
 			return err
 		}
-		out, args := s.linkOver(at)
+		out, args := s.ranOut(at, true)
+		out, args = revokedOut+` OR `+out, append([]any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix()}, args...)
 		// The purge that records what a deleted org's devices are told may still be waiting.
 		if err := s.recordGoneDevices(ctx, tx, out, args...); err != nil {
 			return err

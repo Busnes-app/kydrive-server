@@ -572,3 +572,11 @@ func SetSettleFor(s *Store, d time.Duration) { s.settleFor = d }
 
 // CommitErr is what a transaction on s returns when its COMMIT fails with err.
 func CommitErr(s *Store, err error) error { return s.commitErr(err) }
+
+// ExpireLink ends one linked device as a logout that only asks for a new sign-in does.
+func ExpireLink(ctx context.Context, s *Store, id string) error {
+	return ExecSQL(ctx, s, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=?`, s.nowTime().Unix(), linkExpired, id)
+}
+
+// Now is the store's time.
+func Now(s *Store) time.Time { return s.nowTime() }
