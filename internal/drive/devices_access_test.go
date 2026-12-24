@@ -49,7 +49,7 @@ var (
 		"ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
-		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "RecordFirstPayment", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
+		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "FirstPaymentsRead", "RecordFirstPayment", "RecordFirstPayments", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
 		// KyPost's signed routes and ticket uploads.
 		"ExpireTickets", "IssueTicket", "PeerFree", "PeerSetting", "Ticket", "TicketUpload",
 	}
