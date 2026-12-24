@@ -484,6 +484,47 @@ func TestDeletedOrgErasesPhones(t *testing.T) {
 	}
 }
 
+// A release before schema 59 can have read the deletion and told the phones nothing. They hear it all
+// the same, for a year from the purge, and a purge that has to be repeated starts no new year. A
+// confirmed wipe keeps its date.
+func TestPhonesOfAnOrgAnOlderReleaseReadAsDeleted(t *testing.T) {
+	t.Parallel()
+	o, start := poolOrgs(t), time.Now()
+	day := func(n int) time.Time { return start.AddDate(0, 0, n) }
+	live, unlinked, confirmed := o.device(t, "b1", "live", "android", 0, 0), o.device(t, "b1", "unlinked", "ios", day(-20).Unix(), 0), o.device(t, "b1", "confirmed", "ios", day(-100).Unix(), 1)
+	over, computer := o.device(t, "b1", "over", "android", day(-31).Unix(), 0), o.device(t, "b1", "computer", "darwin", 0, 0)
+	other := o.device(t, "a1", "other", "android", 0, 0)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	// The first purge fails after the records.
+	o.exec(t, `ALTER TABLE drive_org_keys RENAME TO unwritable`)
+	if _, err := o.d.PurgeOrgs(o.ctx); err == nil {
+		t.Fatal("purged without its key")
+	}
+	o.exec(t, `ALTER TABLE unwritable RENAME TO drive_org_keys`)
+	o.d.SetClock(func() time.Time { return day(5) })
+	if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := o.count(t, `SELECT COUNT(*) FROM drive_devices WHERE org_id='org-b'`); n != 0 {
+		t.Fatalf("%d devices left", n)
+	}
+	e := &ended{t: t, d: o.d}
+	e.told("purged, a computer", computer, false)
+	e.told("purged, over long before", over, false)
+	if _, err := o.d.DeviceUser(o.ctx, other, anyKey); err != nil {
+		t.Fatalf("another org's phone: %v", err)
+	}
+	o.d.SetClock(func() time.Time { return day(264) })
+	e.told("a wipe confirmed 100 days before", confirmed, true)
+	o.d.SetClock(func() time.Time { return day(266) })
+	e.unknown("a year after it was confirmed", confirmed)
+	o.d.SetClock(func() time.Time { return day(364) })
+	e.told("364 days later", live, true)
+	e.told("364 days later, unlinked before", unlinked, true)
+	o.d.SetClock(func() time.Time { return day(366) })
+	e.unknown("a year later", live)
+}
+
 // While the purge of a deleted org waits, its phones' rows stay, as they are to be told for a year, and
 // its computers' rows can go in other ways, with a record. A link that was over before the deletion
 // tells no phone to erase its files, however late the clean-up, nor does one in an org that goes on.
