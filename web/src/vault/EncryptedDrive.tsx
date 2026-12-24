@@ -86,8 +86,8 @@ const LOST = 'This folder was restored from a backup that is missing its newest 
 
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
 // are sealed and opened in this browser, and the tree is the verified feed's.
-export function EncryptedDrive({ workspace, user, config, settings, shared, onUnlocked, onBound, onPlaintext }: {
-  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; shared?: Shared; onUnlocked?: (session: VaultSession | null) => void; onBound: () => void; onPlaintext: () => void;
+export function EncryptedDrive({ workspace, user, config, settings, openSettings = false, shared, onUnlocked, onBound, onPlaintext }: {
+  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; shared?: Shared; onUnlocked?: (session: VaultSession | null) => void; onBound: () => void; onPlaintext: () => void;
 }) {
   // A shared folder is no workspace to the people in it, and most texts here are for both.
   const say = (text: string) => shared ? text.replaceAll('workspace', 'folder') : text;
@@ -282,7 +282,7 @@ export function EncryptedDrive({ workspace, user, config, settings, shared, onUn
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPeople([]); setView('files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
     setInside({ members: [] }); setInvited([]); setPeopleOpen(false); setRenaming(null); const joined = shared?.joined() ?? []; setNews(joined.length ? joinedNews(joined) : '');
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
