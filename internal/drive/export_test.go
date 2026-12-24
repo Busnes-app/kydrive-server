@@ -572,3 +572,6 @@ func SetSettleFor(s *Store, d time.Duration) { s.settleFor = d }
 
 // CommitErr is what a transaction on s returns when its COMMIT fails with err.
 func CommitErr(s *Store, err error) error { return s.commitErr(err) }
+
+// EraseBatch is how many files one transaction of an erasure deletes.
+const EraseBatch = eraseBatch

@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
+  the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
+  account or organization leaves. The number of questions to the database no longer grows with the files.
+- **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
+  owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
+  a line for each item and for each 1,000 deleted files.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from

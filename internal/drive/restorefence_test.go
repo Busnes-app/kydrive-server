@@ -44,6 +44,50 @@ func TestRestoreFenceHoldsLiveErasures(t *testing.T) {
 	}
 }
 
+// A bulk restore that begins while an erasure or an org purge is between two transactions stops it
+// there. Once the lease lapses, both go on.
+func TestRestoreFenceStopsARunningPurge(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, still, left string
+		run               func(*orgs) error
+	}{
+		{"erasure", `SELECT COUNT(*) FROM users WHERE id='a1'`, `SELECT COUNT(*) FROM drive_files f JOIN drive_personal_workspaces p ON p.workspace=f.workspace WHERE p.owner='a1'`,
+			func(o *orgs) error { _, err := o.d.EraseMembers(o.ctx); return err }},
+		{"org purge", `SELECT COUNT(*) FROM drive_orgs WHERE id='org-a' AND purged=0`, `SELECT COUNT(*) FROM drive_files f JOIN drive_workspaces w ON w.id=f.workspace WHERE w.org_id='org-a'`,
+			func(o *orgs) error { _, err := o.d.PurgeOrgs(o.ctx); return err }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o, _, _, _, _ := eraseFixture(t)
+			if c.name == "org purge" {
+				o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+			}
+			fence := func(expires time.Time) {
+				o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+					drive.RestoreFenceSetting, drive.RestoreFence{Holder: "restore-1", Expires: expires}.String())
+			}
+			var left int
+			o.d.SetPauseHook(func(string) {
+				if left == 0 {
+					fence(time.Now().Add(time.Hour))
+					left = o.count(t, c.left)
+				}
+			})
+			noErr(t, "begin", c.run(o))
+			if left == 0 || o.count(t, c.left) != left || o.count(t, c.still) != 1 {
+				t.Fatalf("%d files when the restore began, %d after", left, o.count(t, c.left))
+			}
+			o.d.SetPauseHook(nil)
+			fence(time.Now().Add(-time.Second))
+			noErr(t, "go on", c.run(o))
+			if o.count(t, c.left) != 0 || o.count(t, c.still) != 0 {
+				t.Fatal("it did not go on after the lease lapsed")
+			}
+		})
+	}
+}
+
 // An org deleted while a bulk restore holds the fence is recorded at once: none of its
 // accounts is served (an existing session's principal is refused), and only its purge waits.
 // A database a restore superseded serves no org at all, the staff org included, and is not
