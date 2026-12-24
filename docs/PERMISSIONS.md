@@ -58,7 +58,7 @@ This preserves the directory account and revokes its existing sessions; sign in 
 
 KyIdentity decides. A person of the staff organization (`KYDRIVE_STAFF_ORG`) with the role `kydrive.admin` on the KyDrive application becomes a platform administrator when they sign in, and an ordinary user again when they sign in without it. Nobody from another organization can become one, whatever their roles say. `set-directory-role`, `init-admin` and `rename-local-admin` don't apply there.
 
-Every change an administrator makes there, such as a server setting or restoring a deleted workspace, asks them to confirm it's them with KyIdentity, unless they did in the last five minutes.
+Every change an administrator makes there, such as a server setting or restoring a deleted workspace, asks them to confirm it's them with KyIdentity, unless they did in the last five minutes. That includes a workspace's group permissions, unless they manage that workspace through a group of their own: a manager isn't asked.
 
 **When the role is taken away**, an open session can still read the administrator pages until the person signs in again anywhere or confirms something with KyIdentity, whichever is first, and at the longest until the session ends: 8 hours without use, 24 hours in any case. A change is refused, because the confirmation it needs reads the role again.
 
