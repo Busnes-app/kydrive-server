@@ -54,8 +54,10 @@ func (b *Session) currentDocument(file string, edit bool) (vault.Document, error
 		return vault.Document{}, errors.New("Open a verified vault and choose a file")
 	}
 	active := b.active
-	age := time.Since(time.UnixMilli(active.checkpoint.IssuedMS))
-	if age < 0 || age >= vault.MaxCheckpointAge {
+	if now := time.Now(); active.checkpoint.CheckAge(now) != nil {
+		if now.UnixMilli() < active.checkpoint.IssuedMS {
+			return vault.Document{}, ErrClock // the clock was set back since it was accepted
+		}
 		return vault.Document{}, errors.New("Refresh the vault checkpoint")
 	}
 	last := active.records[len(active.records)-1]

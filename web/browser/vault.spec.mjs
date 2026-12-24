@@ -390,3 +390,87 @@ test('a connection lost while a file is being saved does not save it twice', asy
   await expect(tab.locator('.drive-table button.drive-file-name', { hasText: suffix })).toHaveCount(files.length);
   await context.close();
 });
+
+// The computer's clock against the server's and a real witness's: the whole page, the WebAssembly's
+// time included, reads the shifted Date.
+test('a clock that is off: a little opens and saves, more says so, and nothing is lost or linked again', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
+  test.setTimeout(240000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  await context.addInitScript(() => {
+    const Real = Date, off = () => Number(localStorage.getItem('test-clock') ?? 0);
+    globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + off()); } static now() { return Real.now() + off(); } };
+  });
+  const tab = await context.newPage();
+  const clock = ms => tab.evaluate(v => localStorage.setItem('test-clock', String(v)), ms);
+  const devices = async () => (await (await context.request.get('/api/devices')).json()).map(d => d.id).sort();
+  const wrong = tab.getByRole('alert', { name: "Check your computer's clock" }), again = tab.getByRole('button', { name: 'Try again' });
+  const unlock = async () => {
+    await tab.goto('/');
+    await tab.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+    await tab.getByRole('button', { name: 'Unlock' }).click();
+  };
+  const choose = name => tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+  const strict = /did not verify|could not be checked|no longer recognises|Invalid device credential/;
+  await tab.goto('/');
+  const linked = await devices(), suffix = randomBytes(3).toString('hex');
+
+  for (const [ms, name] of [[-2000, '2s-slow'], [-90000, '90s-slow'], [240000, '4m-fast']]) {
+    await clock(ms);
+    await unlock();
+    await expect(tab.getByRole('button', { name: 'Upload files' }).first()).toBeVisible({ timeout: 30000 });
+    await choose(`${name}-${suffix}.bin`);
+    await expect(tab.getByRole('button', { name: `${name}-${suffix}.bin`, exact: true })).toBeVisible({ timeout: 30000 });
+    await expect(tab.getByText('Still saving. Keep this page open until it finishes.')).toHaveCount(0);
+    await expect(wrong).toHaveCount(0);
+  }
+
+  for (const [ms, name] of [[-180000, '3m-slow'], [360000, '6m-fast'], [-360000, '6m-slow']]) {
+    // Wrong before the workspace opens.
+    await clock(ms);
+    await unlock();
+    await expect(wrong).toContainText(/Your computer's clock is wrong\. It shows .+\. Set it to automatic and try again\./, { timeout: 30000 });
+    await again.click();
+    await expect(wrong).toBeVisible({ timeout: 30000 });
+    expect(await tab.locator('body').innerText()).not.toMatch(strict);
+    await clock(0);
+    await again.click();
+    await expect(tab.getByRole('button', { name: `2s-slow-${suffix}.bin`, exact: true })).toBeVisible({ timeout: 30000 });
+    // And while it is open: the files stay, and so does what is being saved.
+    await clock(ms);
+    await choose(`${name}-${suffix}.bin`);
+    await expect(wrong).toBeVisible({ timeout: 30000 });
+    await expect(tab.getByRole('button', { name: `2s-slow-${suffix}.bin`, exact: true })).toBeVisible();
+    expect(await tab.locator('body').innerText()).not.toMatch(strict);
+    if (name === '3m-slow') await tab.screenshot({ path: info.outputPath('clock.png') });
+    await clock(0);
+    await again.click();
+    await expect(wrong).toHaveCount(0, { timeout: 30000 });
+    await tab.getByRole('button', { name: 'Retry' }).click();
+    await expect(tab.getByRole('button', { name: `${name}-${suffix}.bin`, exact: true })).toBeVisible({ timeout: 30000 });
+  }
+  expect(await devices()).toEqual(linked);
+  await context.close();
+
+  // A browser that has no link yet gets none, however often the page is loaded and tried.
+  const fresh = await browser.newContext({ baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(fresh);
+  await fresh.addInitScript(() => { const Real = Date; globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + 360000); } static now() { return Real.now() + 360000; } }; });
+  const first = await fresh.newPage();
+  await signIn(first);
+  for (let i = 0; i < 2; i++) {
+    await first.goto('/');
+    await first.getByRole('button', { name: 'Set up encryption' }).click();
+    const confirm = first.getByRole('dialog', { name: "Confirm it's you" }), says = first.getByRole('alert', { name: "Check your computer's clock" });
+    await expect(says.or(confirm)).toBeVisible({ timeout: 30000 });
+    if (await confirm.isVisible()) {
+      await confirm.getByLabel('Password').fill('BrowserUpdated456!');
+      await confirm.getByRole('button', { name: 'Confirm' }).click();
+    }
+    await expect(says).toBeVisible({ timeout: 30000 });
+  }
+  expect((await (await fresh.request.get('/api/devices')).json()).map(d => d.id).sort()).toEqual(linked);
+  await fresh.close();
+});

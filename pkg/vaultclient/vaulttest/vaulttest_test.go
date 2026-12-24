@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
@@ -757,7 +758,7 @@ func TestWebClientHandlesEveryOpenCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, code := range []string{OK, RolledBack, Forked, Behind, CancelledSaved, CancelledDamaged, TooManyCancelled,
-		AccountTooManyCancelled, TooManyVaults, RecordFull, IntentDamaged, SeenRefused, SeenBehind, Unrecorded, AckRequired, VaultHeld, PastHold} {
+		AccountTooManyCancelled, TooManyVaults, RecordFull, IntentDamaged, SeenRefused, SeenBehind, Clock, Unrecorded, AckRequired, VaultHeld, PastHold} {
 		if !strings.Contains(string(source), "'"+code+"'") && !strings.Contains(string(source), "  "+code+": ") {
 			t.Errorf("client.ts does not handle the %q outcome", code)
 		}
@@ -1026,6 +1027,74 @@ type otherLog struct {
 
 func (o otherLog) SeenCheckpoint(string) (vault.Checkpoint, bool, bool, error) {
 	return o.ServedTransport.SeenCheckpoint(o.log)
+}
+
+// datedSeen dates the seen-heads witness's checkpoints ahead of this device's clock.
+type datedSeen struct {
+	*ServedTransport
+	key   *hybridsig.PrivateKey
+	ahead time.Duration
+}
+
+func (d datedSeen) SeenCheckpoint(log string) (vault.Checkpoint, bool, bool, error) {
+	cp, known, available, err := d.ServedTransport.SeenCheckpoint(log)
+	if err == nil && known {
+		cp, err = vault.SignCheckpoint(d.key, cp.Head, time.Now().Add(d.ahead), cp.RestoredMS)
+	}
+	return cp, known, available, err
+}
+
+// The record's witness is dated by the same rule as the vault's (spec 2026-12-11 §4.3), with a
+// record and with its anchor alone: a little off opens, further off is the clock, and an answer
+// older than one the caller already accepted is refused. Nothing is shown or written then.
+func TestSeenWitnessDates(t *testing.T) {
+	t.Parallel()
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	log0 := vaultclient.SeenLog(g.org, editorUser, g.edID.PublicKey().Fingerprint(), 0)
+	anchor := g.noRecord()
+	anchor.Witness = []vault.Head{{Log: log0, Sequence: 1, Hash: log0}}
+	now := time.Now().UnixMilli()
+	for name, tc := range map[string]struct {
+		ahead     time.Duration
+		witnessed int64
+		want      string
+	}{
+		"2 s slow":                {ahead: 2 * time.Second, want: OK},
+		"90 s slow":               {ahead: 90 * time.Second, want: OK},
+		"3 minutes slow":          {ahead: 3 * time.Minute, want: Clock},
+		"3 minutes slow, later":   {ahead: 3 * time.Minute, witnessed: now, want: Clock},
+		"4 minutes fast":          {ahead: -4 * time.Minute, want: OK},
+		"6 minutes fast":          {ahead: -6 * time.Minute, want: Clock},
+		"an answer 6 minutes old": {ahead: -6 * time.Minute, witnessed: now, want: SeenRefused},
+	} {
+		tr, err := NewServedTransport(withSeen(g.honest(g.full), anchor))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev, served := NewReference(g.config(editorUser), NewMemoryStorage()), datedSeen{tr, g.seen, 0}
+		// With the anchor alone, then with the record that the first open wrote.
+		for _, step := range []string{"anchor", "record"} {
+			served.ahead, dev.Witnessed = tc.ahead, tc.witnessed
+			appended := tr.Appended
+			got, err := dev.Open(served, false)
+			if err != nil || got.Code != tc.want || tc.want != OK && (got.Shown != nil || tr.Appended != appended) {
+				t.Errorf("%s, %s: %+v, %v, %d appended", name, step, got, err, tr.Appended-appended)
+			}
+			if tc.want == OK {
+				continue
+			}
+			served.ahead, dev.Witnessed = 0, 0
+			if got, err := dev.Open(served, false); err != nil || got.Code != OK {
+				t.Errorf("%s, %s, once the clock is right: %+v, %v", name, step, got, err)
+			}
+		}
+		if tr.Appended == 0 {
+			t.Errorf("%s: no record was written", name)
+		}
+	}
 }
 
 // keptAt is a device that read entries whole and keeps them, and the transport it read them from.

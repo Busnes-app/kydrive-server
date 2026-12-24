@@ -98,6 +98,7 @@ type Session struct {
 	active    *openVault
 	floor     map[string]vault.Head // per vault, the newest head this Session opened
 	feedFloor map[string]vault.Head // per vault, the newest feed head CheckFeed accepted
+	witnessed int64                 // the newest IssuedMS verifyCheckpoint accepted
 }
 
 func NewSession(user, org string, identity *Identity) (*Session, error) {
@@ -117,9 +118,42 @@ func (b *Session) VerifyHistory(in HistoryInput) (Head, error) {
 	return checked.head, err
 }
 
+// ErrClock: a checkpoint's signature and head are right and only its date does not fit this
+// device's clock (vault.ErrClock). The user sets the clock and tries again.
+var ErrClock = vault.ErrClock
+
+var errCheckpoint = errors.New("The vault witness checkpoint did not verify")
+
+// OldAnswer: cp is over a minute older than the newest checkpoint date this device accepted since
+// it started (newest, 0 for none). A date refused then is an old answer handed out again: no clock
+// makes it so. All witnesses of a deployment are taken to agree within that minute.
+func OldAnswer(cp vault.Checkpoint, newest int64) bool {
+	return cp.IssuedMS < newest-time.Minute.Milliseconds()
+}
+
+// Witnessed is the newest checkpoint date this Session accepted, 0 for none.
+func (b *Session) Witnessed() int64 { return b.witnessed }
+
+// verifyCheckpoint is vault.VerifyCheckpoint now, with ErrClock only where the clock can be the
+// reason (OldAnswer).
+func (b *Session) verifyCheckpoint(witness *hybridsig.PublicKey, cp vault.Checkpoint, want vault.Head) error {
+	err := vault.VerifyCheckpoint(witness, cp, want, time.Now())
+	if err == nil {
+		b.witnessed = max(b.witnessed, cp.IssuedMS)
+		return nil
+	}
+	if errors.Is(err, ErrClock) && !OldAnswer(cp, b.witnessed) {
+		return ErrClock
+	}
+	return errCheckpoint
+}
+
 func (b *Session) RefreshCheckpoint(checkpoint Checkpoint) error {
-	if b.active == nil || vault.VerifyCheckpoint(b.active.witness, checkpoint, b.active.head, time.Now()) != nil {
-		return errors.New("The vault witness checkpoint did not verify")
+	if b.active == nil {
+		return errCheckpoint
+	}
+	if err := b.verifyCheckpoint(b.active.witness, checkpoint, b.active.head); err != nil {
+		return err
 	}
 	b.active.checkpoint = checkpoint
 	return nil

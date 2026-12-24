@@ -112,7 +112,7 @@ Revision 4 makes only the r3 fixes. It adds no new mechanism beyond what they re
 | 2 Rollover deletion broke old pins | A rollover entry now carries its log's full, padded link list. It is the signed bridge. KyIdentity keeps every rollover entry for the account's lifetime and deletes only the middle entries of older logs. A device with an old pin verifies the pin against that list, the chain of rollovers, and its own stored slots. *Superseded by r4 row 3.* |
 | 3 The notice did not enforce its loss and checkpoint | The notice adds a unique `restore_id`. Devices and KyDrive require exact equality of deployment, vault, `From`, `Lost` and `Epoch` with the restart. They verify the notice's embedded checkpoint (signature, head = `Lost`), and require its `restored_ms` to equal the fresh checkpoint's. Otherwise they refuse (§5.1). |
 | 4 Rotation for a device with only the new key (non-blocking) | The new log's first entry, signed by the new key, names the old public key, and the old key's successor entry is sealed to both recipients, so the binding is mutual (§4.1). |
-| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing 5-minute device-clock freshness check bounds the witness clock (§5.1). |
+| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing device-clock check (at most 5 minutes old, 2 minutes ahead) bounds the witness clock (§5.1). |
 | 6 Reseed (non-blocking) | Reseed is a new vault with an explicit loss disclosure, not a recovery. The 32-epoch alert stops further restores (§5.3). |
 | 7 The audit trail (non-blocking) | KyDrive reports each restart to the fleet monitor's append-only event log, as an advisory, not an authority. "Visible to every member" is narrowed to devices that read a verified feed (§5.2). |
 
@@ -653,7 +653,7 @@ witness) is unavailable, the vault stays closed (§4.4).
   - the notice's embedded checkpoint verifies with the feed witness key and names exactly
     `Lost`;
   - a fresh feed witness checkpoint (the one the restart already needs, `VerifyCheckpoint`'s
-    5-minute freshness against the device clock) names exactly `Lost`, has the **same
+    window against the device clock, at most 5 minutes old and 2 minutes ahead) names exactly `Lost`, has the **same
     `restored_ms`** as the embedded one, and an `issued_ms` no earlier than the embedded one
     and before `expires_ms`;
   - `Lost` is at least each of the device's own floors in that log. If not, it refuses, because

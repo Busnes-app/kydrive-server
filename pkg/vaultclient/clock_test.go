@@ -1,0 +1,187 @@
+//go:build !js
+
+package vaultclient
+
+import (
+	"encoding/base64"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/google/uuid"
+)
+
+// clockScene is a device that opens and saves with checkpoints dated off its clock.
+type clockScene struct {
+	*treeVault
+	t        *testing.T
+	key      *hybridsig.PrivateKey
+	in       HistoryInput
+	members  vault.Head
+	feed     vault.Head
+	seen     *seenServer
+	seenID   *Identity
+	restored int64
+}
+
+func newClockScene(t *testing.T) *clockScene {
+	t.Helper()
+	v := newTreeVault(t)
+	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "Reports"})
+	s := &clockScene{treeVault: v, t: t, key: must(hybridsig.Generate()), seenID: mustIdentity(t)}
+	for _, b := range []*Session{v.mgr, v.ed} {
+		b.active.witness = s.key.Public()
+	}
+	s.members, _ = v.mgr.Head()
+	s.feed = must(v.mgr.FeedHead(v.tree))
+	first := v.records[0]
+	s.in = HistoryInput{FirstOpen: true, Invite: Invitation{Vault: first.Vault, Owner: MemberPin{User: first.Signer, Fingerprint: first.State.Members[0].Fingerprint}},
+		Records: v.records, Keys: v.keys, WitnessKey: base64.StdEncoding.EncodeToString(s.key.Public().Bytes())}
+	s.seen = newSeenServer(t, s.seenID)
+	s.seen.put(must(StartSeen(s.seenID, s.seen.org, s.seen.user, s.seen.device, 0, []SeenSlot{{Vault: first.Vault, Membership: s.members, Feed: s.feed}}, nil, 0, false)))
+	return s
+}
+
+// dated is a genuine checkpoint of head, dated ahead of this clock by ahead.
+func (s *clockScene) dated(head vault.Head, ahead time.Duration) vault.Checkpoint {
+	return must(vault.SignCheckpoint(s.key, head, time.Now().Add(ahead), s.restored))
+}
+
+// steps are what a device does with a checkpoint whose head is wrong or right.
+func (s *clockScene) steps(ahead time.Duration, head func(vault.Head) vault.Head) map[string]func() error {
+	return map[string]func() error{
+		"open": func() error {
+			b := *s.mgr // a fresh start of the device
+			b.active, b.floor, b.feedFloor, b.witnessed = nil, nil, nil, 0
+			in := s.in
+			in.Checkpoint = s.dated(head(s.members), ahead)
+			_, err := b.OpenHistory(in)
+			return err
+		},
+		"refresh": func() error { return s.mgr.RefreshCheckpoint(s.dated(head(s.members), ahead)) },
+		"feed": func() error {
+			tree := NewTree(s.records[0].Vault)
+			if err := s.mgr.VerifyFeed(tree, s.entries); err != nil {
+				s.t.Fatal(err)
+			}
+			_, err := s.mgr.CheckFeed(tree, FeedCheck{FirstOpen: true, Checkpoints: []vault.Checkpoint{s.dated(head(s.feed), ahead)}, NextUnknown: true})
+			if tree.Confirmed() != (err == nil) {
+				s.t.Errorf("confirmed %v with %v", tree.Confirmed(), err)
+			}
+			return err
+		},
+		"record": func() error {
+			at := s.seen.head(s.seenID).Head
+			_, err := VerifySeen(SeenRead{Org: s.seen.org, User: s.seen.user, Identities: []*Identity{s.seenID}, Logs: s.seen.serve(nil), Witness: s.key.Public(), Checkpoint: s.dated(head(at), ahead)}, time.Now())
+			return err
+		},
+	}
+}
+
+func same(h vault.Head) vault.Head { return h }
+
+// A clock up to 2 minutes slow or just under 5 fast opens and saves. Further off, every step says
+// that it is the clock, and nothing is accepted or signed.
+func TestAClockThatIsOff(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		ahead time.Duration
+		ok    bool
+	}{
+		"right": {0, true}, "2 s slow": {2 * time.Second, true}, "90 s slow": {90 * time.Second, true}, "3 minutes slow": {3 * time.Minute, false},
+		"4 minutes fast": {-4 * time.Minute, true}, "6 minutes fast": {-6 * time.Minute, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newClockScene(t)
+			want := func(step string, err error) {
+				t.Helper()
+				if tc.ok && err != nil || !tc.ok && !errors.Is(err, ErrClock) {
+					t.Errorf("%s: %v", step, err)
+				}
+			}
+			for step, do := range s.steps(tc.ahead, same) {
+				want(step, do())
+			}
+			lost := vault.Head{Log: s.feed.Log, Sequence: s.feed.Sequence + 1, Hash: vault.Digest([]byte("lost"))}
+			_, err := s.mgr.SignFeedRestart(s.tree, RestartInput{Checkpoint: s.dated(lost, tc.ahead), FirstUnknown: 1})
+			want("restart", err)
+			s.restored = time.Now().UnixMilli()
+			replay := s.in
+			replay.Checkpoint = s.dated(s.members, tc.ahead)
+			genesis := s.records[0].Link()
+			_, err = s.mgr.ConfirmReplay(replay, vault.Head{Log: genesis.Hash(), Sequence: 1, Hash: genesis.Hash()})
+			want("replay", err)
+
+			// Saving signs on the checkpoint that was accepted.
+			save := func() map[string]error {
+				_, sealed := s.mgr.SealRevision(RevisionInput{File: uuid.NewString(), Number: 1, Body: []byte("contents")})
+				_, change := s.mgr.SignTreeChange(s.tree, TreeChange{Action: Create, Kind: FolderItem, Item: uuid.NewString(), Name: "Next"})
+				return map[string]error{"file": sealed, "folder": change}
+			}
+			s.mgr.active.checkpoint = s.dated(s.members, tc.ahead)
+			for step, err := range save() {
+				// One that got old while the workspace was open says to refresh it, as before.
+				if tc.ahead < 0 && !tc.ok {
+					if err == nil || errors.Is(err, ErrClock) {
+						t.Errorf("save a %s on an old checkpoint: %v", step, err)
+					}
+					continue
+				}
+				want("save a "+step, err)
+			}
+		})
+	}
+}
+
+// The clock is named only when it is all that is wrong: another head with a date that does not fit
+// stays the refusal it is.
+func TestTheClockHidesNoRefusal(t *testing.T) {
+	t.Parallel()
+	s := newClockScene(t)
+	other := func(sequence int64) func(vault.Head) vault.Head {
+		return func(h vault.Head) vault.Head {
+			return vault.Head{Log: h.Log, Sequence: h.Sequence + sequence, Hash: vault.Digest([]byte("other"))}
+		}
+	}
+	for what, head := range map[string]func(vault.Head) vault.Head{"a later head": other(1), "another head": other(0), "another log": func(h vault.Head) vault.Head {
+		h.Log = vault.Digest([]byte("log"))
+		return h
+	}} {
+		for _, ahead := range []time.Duration{3 * time.Minute, -6 * time.Minute} {
+			for step, do := range s.steps(ahead, head) {
+				if err := do(); err == nil || errors.Is(err, ErrClock) {
+					t.Errorf("%s of %s, dated %s: %v", step, what, ahead, err)
+				}
+			}
+		}
+	}
+}
+
+// Once a device accepted a checkpoint, one that is over a minute older and too old is an old answer
+// given again, which no clock explains. One dated ahead can still only be the clock.
+func TestAnOldAnswerIsNotTheClock(t *testing.T) {
+	t.Parallel()
+	s := newClockScene(t)
+	if err := s.mgr.RefreshCheckpoint(s.dated(s.members, 0)); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"refresh", "feed"} {
+		if err := s.steps(-6*time.Minute, same)[step](); err == nil || errors.Is(err, ErrClock) {
+			t.Errorf("%s with an old answer: %v", step, err)
+		}
+		if err := s.steps(3*time.Minute, same)[step](); !errors.Is(err, ErrClock) {
+			t.Errorf("%s with a clock set back: %v", step, err)
+		}
+	}
+	// Within that minute it may still be the clock.
+	s.mgr.witnessed = 0
+	if err := s.mgr.RefreshCheckpoint(s.dated(s.members, -4*time.Minute-30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.steps(-5*time.Minute, same)["refresh"](); !errors.Is(err, ErrClock) {
+		t.Errorf("a clock a little further off: %v", err)
+	}
+}

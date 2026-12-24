@@ -20,6 +20,10 @@ and the WebAssembly adapter.
   `ConfirmHead` into a staging batch followed by an empty confirming batch), and refuses early
   when the caller is not a manager for every batch (at the checkpoint record when absent from an
   earlier batch, or at the batch end).
+- `ErrClock`: a checkpoint is right in everything but its time. `OldAnswer` keeps an old answer out of
+  it: one dated over a minute before the newest this Session accepted from any witness
+  (`Session.Witnessed`) is an ordinary refusal. Check witnesses through `Session.verifyCheckpoint`,
+  which does both. The device's code for it is `vaulttest.Clock`; like every refusal it opens nothing.
 - Callers own transport, enrollment, session serialization and durable key storage. Native
   clients keep secrets in the OS keystore. The standalone staging adapter keeps its fixture
   key storage local.

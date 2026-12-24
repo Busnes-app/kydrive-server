@@ -427,6 +427,25 @@ describe('hosted EncryptedDrive', () => {
     expect(calls.approve).toBe(1);
   });
 
+  it.each([['at unlock', seedPending], ['on open', () => {}]])('neither links again nor drops a key for a wrong clock, however often it tries (%s)', async (_, setup) => {
+    const clock = () => Response.json({ error: 'device_clock' }, { status: 401 });
+    let wrong = true;
+    const { calls, bound, before } = await staleBrowser(() => wrong ? clock() : null, setup);
+    for (let i = 0; i < 3; i++) {
+      expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+      const asked = calls.refused;
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(calls.refused).toBeGreaterThan(asked));
+    }
+    expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0, signIn: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    wrong = false;
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls.approve).toBe(0);
+  });
+
   it('gives a server that holds no key the one saved in this browser', async () => {
     const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; });
     await waitFor(() => expect(bound).toHaveBeenCalled());

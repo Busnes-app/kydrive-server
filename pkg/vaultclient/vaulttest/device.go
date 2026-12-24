@@ -118,6 +118,10 @@ type Reference struct {
 	// Store: Kept can be sealed (vaultclient.Tree.Storable).
 	Store     bool
 	continued bool // the last open continued Kept
+	// Witnessed is the newest checkpoint date the caller accepted since it started
+	// (vaultclient.Session.Witnessed): an older one from the seen-heads witness is refused as an
+	// old answer, not told as a wrong clock.
+	Witnessed int64
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
@@ -272,6 +276,7 @@ var codes = []struct {
 	{vaultclient.ErrIntentDamaged, IntentDamaged},
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
+	{vaultclient.ErrClock, Clock},
 	{errRecordFull, RecordFull},
 	{errReserveMissing, ReserveMissing},
 	{errUnrecorded, Unrecorded},
@@ -509,10 +514,21 @@ func (r *Reference) anchorWitness(t Transport, witness *hybridsig.PublicKey, log
 		return false, false, err
 	}
 	anchor := vault.Head{Log: log, Sequence: 1, Hash: log}
-	if known && !r.anyAnchor && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
-		return false, true, vaultclient.ErrSeenRefused
+	if known && !r.anyAnchor {
+		if err := vault.VerifyCheckpoint(witness, cp, anchor, time.Now()); err != nil {
+			return false, true, r.clockOr(err, cp)
+		}
 	}
 	return known, true, nil
+}
+
+// clockOr is ErrClock when err says that only cp's date is wrong and the clock can be the reason,
+// else the refusal.
+func (r *Reference) clockOr(err error, cp vault.Checkpoint) error {
+	if errors.Is(err, vaultclient.ErrClock) && !vaultclient.OldAnswer(cp, r.Witnessed) {
+		return vaultclient.ErrClock
+	}
+	return vaultclient.ErrSeenRefused
 }
 
 // readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
@@ -637,6 +653,9 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int6
 		rec, err := vaultclient.VerifySeen(read, time.Now())
 		if errors.Is(err, vaultclient.ErrSeenBehind) && attempt < 2 {
 			continue
+		}
+		if errors.Is(err, vaultclient.ErrClock) {
+			err = r.clockOr(err, cp)
 		}
 		if err != nil {
 			return out, err

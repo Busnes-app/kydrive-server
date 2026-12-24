@@ -151,6 +151,9 @@ func TestRestoreNoticeChecks(t *testing.T) {
 		},
 		"fresh restored_ms": func(f *noticeFixture) { f.fresh = signCheckpoint(f.witness, f.notice.Lost, f.now, f.now.UnixMilli()) },
 		"fresh before":      func(f *noticeFixture) { f.now = time.UnixMilli(f.notice.Checkpoint.IssuedMS).Add(-time.Minute) },
+		"clock slow": func(f *noticeFixture) {
+			f.fresh = signCheckpoint(f.witness, f.notice.Lost, f.now.Add(3*time.Minute), 0)
+		},
 	} {
 		f := newNoticeFixture(t)
 		change(&f)

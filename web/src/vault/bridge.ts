@@ -1,4 +1,5 @@
 import { integrity, url } from 'virtual:vault-wasm';
+import { profile } from '../brand';
 
 // Bridge is the vault WebAssembly's surface (cmd/vault-browser): JSON actions through
 // kyDriveVault and byte streams through kyDriveVaultBytes. Tests pass a fake.
@@ -22,8 +23,29 @@ type Exports = {
   kyDriveVaultFeed(vault: string, device: string, sealed: Uint8Array | null): unknown;
 };
 
+// ClockWrong: this device's clock is the only reason that something was refused. It names the time the
+// clock shows, so the user can compare it. The server says it itself (device_clock); the
+// WebAssembly's word for it (pkg/vaultclient ErrClock) counts only with clockError.
+export class ClockWrong extends Error {
+  constructor() {
+    super(`Your computer's clock is wrong. It shows ${new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}. Set it to automatic and try again. If the time shown is right, ${profile === 'krotri' ? 'please contact Krotri support' : 'tell your administrator'}.`);
+  }
+}
+
+// off is how far this device's clock was from the server's Date header in its last answer, in ms.
+let off = 0;
+export function heardDate(date: string | null) {
+  const at = Date.parse(date ?? '');
+  off = Number.isNaN(at) ? 0 : Date.now() - at;
+}
+// clockError is what a checkpoint whose date alone does not fit this clock means: the clock is wrong
+// if the server's Date header is over a minute from it too, else it stays refused. The header chooses
+// the words and opens nothing.
+export const clockError = (refused: Error): Error => Math.abs(off) > 60_000 ? new ClockWrong() : refused;
+
 const unwrap = (raw: string): unknown => {
-  const result = JSON.parse(raw) as { value?: unknown; error?: string };
+  const result = JSON.parse(raw) as { value?: unknown; error?: string; clock?: boolean };
+  if (result.clock) throw clockError(new Error('The vault witness checkpoint did not verify'));
   if (result.error) throw new Error(result.error);
   return result.value;
 };

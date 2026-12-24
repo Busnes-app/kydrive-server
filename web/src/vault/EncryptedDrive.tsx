@@ -14,7 +14,7 @@ import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
-import { loadBridge } from './bridge';
+import { ClockWrong, loadBridge } from './bridge';
 import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, lockVaultSession, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
@@ -98,6 +98,11 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const [ack, setAck] = useState<AckRequired | null>(null);
   // signIn: the vault is held closed until the user signs in again (SignInAgain).
   const [signIn, setSignIn] = useState(false);
+  // clock: this device's clock is wrong. That says nothing about the files, so what is open stays,
+  // with uploads and dialogs. Try again checks once more and goes on with again, or opens the
+  // workspace anew (tries) if it did not open.
+  const [clock, setClock] = useState<{ message: string; again?: () => void } | null>(null);
+  const [tries, setTries] = useState(0);
   const [assurance, setAssurance] = useState<Assurance>(NONE);
   const [notice, setNotice] = useState('');
   // resetLink: KyIdentity's reset page with the record reset this browser signed (account cap).
@@ -161,6 +166,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   }, [canEdit]);
 
   const fail = useCallback((e: unknown) => {
+    if (e instanceof ClockWrong) { setClock({ message: e.message }); return; }
     // What closes the workspace (on open, or on a later refresh or write) takes it off the screen:
     // its files are no longer vouched for, so the view drops them, the folder's name with them, and
     // shows only why. A check that got no answer (a lost connection, NotRecorded, a workspace that
@@ -244,7 +250,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setClock(null); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
@@ -286,8 +292,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       await open(s);
     }).catch(e => { if (live) fail(e); });
     return () => { live = false; };
-    // Only a change of workspace or vault reopens; open reads the rest when it runs.
-  }, [user, config, workspace.id, workspace.vault, workspace.role]);
+    // Only a change of workspace or vault, or Try again, reopens; open reads the rest when it runs.
+  }, [user, config, workspace.id, workspace.vault, workspace.role, tries]);
 
   // signInAgain ends this sign-in and goes to sign-in, as signing out does (App handleLogout).
   // Ending it ends this browser's link to it too, so the browser is linked again to the new
@@ -302,7 +308,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const signInPrompt = <div className="button-row"><button onClick={() => void signInAgain()}>Sign in again</button></div>;
   const unlockWithAccount = () => startSignIn(location.pathname + location.search + location.hash, keyringScope()?.[0] ?? '', true).catch(e => setMessage(e instanceof Error ? e.message : 'Could not start sign-in'));
   async function run(action: () => Promise<unknown>) {
-    setBusy(true); setMessage('');
+    setBusy(true); setMessage(''); setClock(null);
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
   }
   // A manager facing older files sees Accept the restored copy only with an operator notice the
@@ -403,7 +409,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       const { dirs, files } = await tree;
       if (left()) return;
       const ids = new Map<string, string>([['', target]]);
-      await serial(async () => {
+      const made = await serial(async () => {
         for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
           const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
           let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
@@ -411,15 +417,26 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
           ids.set(dir.join('/'), found);
         }
         if (dirs.length) list();
+        return true;
+      }).catch(e => {
+        if (!(e instanceof ClockWrong)) throw e;
+        setClock({ message: e.message, again: () => upload(tree) });
+        return false;
       });
+      if (!made) return;
       const taken = files.map(e => ({ e, under: ids.get(e.dirs.join('/')) ?? target })).map(x => ({ ...x, existing: s.list(x.under).find(i => i.state === 'live' && i.name === x.e.file.name) }));
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
+      // clocked: this device's clock stopped one file, so the rest wait for Retry with it, and nothing
+      // is listed until a check passes. names are those a folder last had.
+      let clocked: ClockWrong | null = null;
+      const names = new Map(taken.map(x => [x.under, new Set(s.list(x.under).map(i => i.name))]));
       for (const { e, under, existing } of taken) {
         if (left()) return;
         if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
         const replace = existing && choice === 'replace' ? existing : undefined;
-        const name = existing && !replace ? freeName(e.file.name, new Set(s.list(under).map(i => i.name))) : e.file.name;
+        if (!clocked) names.set(under, new Set(s.list(under).map(i => i.name)));
+        const name = existing && !replace ? freeName(e.file.name, names.get(under)!) : e.file.name;
         const key = Math.random(), kept: Kept = {}; // what Retry goes on with
         const work = async () => {
           setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
@@ -434,15 +451,33 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
           } catch (err) {
             // A wipe or a refusal stops the whole batch: fail takes the vault off the screen.
             if (closes(err)) throw err;
+            if (err instanceof ClockWrong) clocked = err;
             setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u));
           }
         };
-        setUploads(us => [...us, { key, name, fraction: 0, done: false, error: '', run: work }]);
-        await work();
+        const waits: string = clocked ? (clocked as ClockWrong).message : '';
+        setUploads(us => [...us, { key, name, fraction: 0, done: false, error: waits, run: work }]);
+        if (!waits) await work();
       }
+      if (clocked) throw clocked as ClockWrong;
       await serial(async () => list());
     });
   }
+
+  // tryAgain checks the open workspace once more and goes on with what the clock stopped, or opens
+  // it anew if it did not open.
+  const tryAgain = async () => {
+    const again = clock?.again;
+    if (!session?.role() || phase !== 'ready') { setTries(n => n + 1); return; }
+    let checked = false;
+    await act(async s => { await s.refresh(); checked = true; });
+    if (checked) again?.();
+  };
+  const clockAlert = clock && <section className="panel" role="alert" aria-labelledby="vault-clock-heading" style={{ marginBottom: '1rem' }}>
+    <h2 id="vault-clock-heading">Check your computer&apos;s clock</h2>
+    <p>{clock.message}</p>
+    <div className="button-row"><button disabled={busy} onClick={() => void tryAgain()}>Try again</button></div>
+  </section>;
 
   const folderPath = (id: string): string => {
     const names: string[] = [];
@@ -495,7 +530,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   </>;
   const newOk = passphrase.length >= 12 && passphrase === again;
 
-  const stage: ReactNode = pin ? <section className="panel" role="alert" aria-labelledby="vault-pin-heading">
+  const stage: ReactNode = clockAlert ? clockAlert
+    : pin ? <section className="panel" role="alert" aria-labelledby="vault-pin-heading">
     <h2 id="vault-pin-heading">Warning: an encryption key changed</h2>
     <p className="alert alert-error">{pin.message}</p>
     {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.forgetPin('key', pin.id); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
@@ -613,6 +649,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   };
 
   const filesView = ready ? <>
+    {clockAlert}
     {people.length > 0 && <details className="panel" style={{ marginBottom: '1rem' }}>
       <summary>People in this workspace ({people.filter(p => p.verified).length} of {people.length} verified)</summary>
       <p>Compare a person's safety number with them in person or on a call you trust; they see the same number for you. It changes if either key changes.</p>
@@ -687,11 +724,13 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     {newFolder !== null && <Dialog title="New folder" description={`Create in ${parent ? folderPath(parent) : workspace.name}`} onClose={() => setNewFolder(null)}
       onSubmit={() => void act(async s => { await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: parent, Name: newFolder.trim() }); setNewFolder(null); })}
       footer={<><button type="button" className="btn-secondary" onClick={() => setNewFolder(null)}>Cancel</button><button disabled={busy || !newFolder.trim()}>Create</button></>}>
+      {clock && <Alert>{clock.message}</Alert>}
       <label className="field">Folder name<input autoFocus required value={newFolder} onChange={e => setNewFolder(e.target.value)} /></label>
     </Dialog>}
     {edit && <Dialog title={edit.mode === 'rename' ? `Rename ${edit.item.name}` : `Move ${edit.item.name}`} onClose={() => setEdit(null)}
       onSubmit={() => void act(async s => { await s.change({ Action: 'move', Kind: edit.item.kind, Item: edit.item.id, Parent: edit.parent, Name: edit.name.trim() }); setEdit(null); })}
       footer={<><button type="button" className="btn-secondary" onClick={() => setEdit(null)}>Cancel</button><button disabled={busy || !edit.name.trim()}>{edit.mode === 'rename' ? 'Rename' : 'Move'}</button></>}>
+      {clock && <Alert>{clock.message}</Alert>}
       {edit.mode === 'rename' ? <label className="field">Name<input autoFocus required value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></label>
         : <label className="field">Move to<select value={edit.parent} onChange={e => setEdit({ ...edit, parent: e.target.value })}>
           <option value="">{workspace.name}</option>

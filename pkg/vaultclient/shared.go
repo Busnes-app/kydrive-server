@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"filippo.io/age"
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -189,8 +188,11 @@ func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {
 		return vault.State{}, err
 	}
 	witness, err := vault.ParsePublicKey(in.WitnessKey)
-	if err != nil || vault.VerifyCheckpoint(witness, in.Checkpoint, verified.head, time.Now()) != nil {
-		return vault.State{}, errors.New("The vault witness checkpoint did not verify")
+	if err != nil {
+		return vault.State{}, errCheckpoint
+	}
+	if err := b.verifyCheckpoint(witness, in.Checkpoint, verified.head); err != nil {
+		return vault.State{}, err
 	}
 	state := verified.records[len(verified.records)-1].State
 	member, ok := state.Member(b.user)

@@ -4,6 +4,14 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
+  a fraction of a second behind the witness's was refused, and the page said that the workspace did not
+  verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
+  page says what is wrong: "Your computer's clock is wrong. It shows <time>. Set it to automatic and
+  try again.", with **Try again**. The files on the screen, an upload and what was typed stay, and
+  the browser is not linked again. A signed request more than 5 minutes off is now answered with
+  the code `device_clock` (still 401); apps treat it as before, as a pause.
+
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
   Nothing is shown from it alone: every opening still compares the whole of it with the witness's

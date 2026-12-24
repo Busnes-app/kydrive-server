@@ -210,6 +210,7 @@ func (b *browser) reference(input json.RawMessage) (*vaulttest.Reference, rollba
 	}
 	d := vaulttest.NewReference(*c, storage)
 	d.Store = true // stored_js.go
+	d.Witnessed = b.vault.Witnessed()
 	return d, in, nil
 }
 

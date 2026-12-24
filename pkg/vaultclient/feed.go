@@ -207,20 +207,37 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	if len(in.Checkpoints) != len(logs)-1 {
 		return vault.Head{}, errors.New("Ask the witness about every epoch of the feed")
 	}
+	clock := false
 	for i, cp := range in.Checkpoints {
-		if vault.VerifyCheckpoint(b.active.witness, cp, cp.Head, time.Now()) != nil || cp.Head.Log != logs[i] {
-			return vault.Head{}, errors.New("The vault witness checkpoint did not verify")
+		if cp.Head.Log != logs[i] {
+			return vault.Head{}, errCheckpoint
+		}
+		if err := b.verifyCheckpoint(b.active.witness, cp, cp.Head); errors.Is(err, ErrClock) {
+			clock = true
+		} else if err != nil {
+			return vault.Head{}, err
 		}
 		if i < len(in.Checkpoints)-1 && !t.holdsFeed(cp.Head) {
-			return vault.Head{}, ErrFeedRolledBack
+			refusal = ErrFeedRolledBack
+			break
 		}
 	}
 	cp := in.Checkpoints[len(in.Checkpoints)-1]
-	if cp.Head.Sequence > t.feed.Sequence {
-		return vault.Head{}, ErrFeedBehind
+	switch {
+	case refusal != nil:
+	case cp.Head.Sequence > t.feed.Sequence:
+		refusal = ErrFeedBehind
+	case cp.Head != t.feed || !in.NextUnknown:
+		refusal = ErrFeedRolledBack
 	}
-	if cp.Head != t.feed || !in.NextUnknown {
-		return vault.Head{}, ErrFeedRolledBack
+	// A date that does not fit proves nothing about the heads: it is the clock only if they all
+	// match, and no rollback either.
+	if clock && refusal != nil {
+		return vault.Head{}, errCheckpoint
+	} else if clock {
+		return vault.Head{}, ErrClock
+	} else if refusal != nil {
+		return vault.Head{}, refusal
 	}
 	if b.feedFloor == nil {
 		b.feedFloor = map[string]vault.Head{}
@@ -290,8 +307,11 @@ func (b *Session) SignFeedRestart(t *Tree, in RestartInput) (vault.FeedRestart, 
 		return vault.FeedRestart{}, errors.New("Only a vault manager can accept a restored copy")
 	}
 	checkpoint := in.Checkpoint
-	if vault.VerifyCheckpoint(b.active.witness, checkpoint, checkpoint.Head, time.Now()) != nil || checkpoint.Head.Log != head.Log {
-		return vault.FeedRestart{}, errors.New("The vault witness checkpoint did not verify")
+	if checkpoint.Head.Log != head.Log {
+		return vault.FeedRestart{}, errCheckpoint
+	}
+	if err := b.verifyCheckpoint(b.active.witness, checkpoint, checkpoint.Head); err != nil {
+		return vault.FeedRestart{}, err
 	}
 	if floorsDisagree(in.Floors) {
 		return vault.FeedRestart{}, ErrFeedForked
