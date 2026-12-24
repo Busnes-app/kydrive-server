@@ -659,7 +659,7 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 //
 // linkRestored is a link that restoring a multi-tenant database ended (FenceDevices). It is as unknown as if
 // its row were gone, which stays for 30 days only so that an account that turns out to be disabled or
-// deleted still wipes it. Until KyIdentity has sent the account anew (unread_accounts.go), it, the two that
+// deleted still wipes it. Until KyIdentity has sent the account anew, or for unreadKept (forgetUnread), it, the two that
 // depend on the account and wipeNone, which an end of access since the backup makes one of them, answer
 // "try again"; what was asked for can be confirmed meanwhile. linkRestored answers so during a pause too, as the
 // link would have been paused.
@@ -827,7 +827,7 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_unread_accounts WHERE since<?`, at.Add(-unreadKept).Unix()); err != nil {
+		if err := forgetUnread(ctx, tx, at.Add(-unreadKept)); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET resync_since=0 WHERE resync_since>0 AND restored_at<?`, at.Add(-unreadKept).Unix()); err != nil {

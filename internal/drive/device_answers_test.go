@@ -351,7 +351,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 	all := [4]string{wipe, wipe, wipe, wipe}
 	dropOld := inTx(func(o *orgs, tx *sql.Tx) error { return o.d.DropOldWipes(o.ctx, tx, "a1", drive.ForbiddenWipes) })
 	waits, back := [4]string{later, later, wipe, laterYet}, [4]string{keep, keep, wipe, confirm}
-	asked := [4]string{later, later, wipe, confirm}
+	asked, lapsed := [4]string{later, later, wipe, confirm}, [4]string{unknown, unknown, wipe, confirm}
 	for _, c := range []struct {
 		when             string
 		steps            []step
@@ -410,7 +410,12 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"database restored, deleted since", []step{restore, erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
 		{"disabled, database restored", []step{disable, restore}, waits, waits},
 		{"the same, still disabled", []step{disable, restore, sent}, all, all},
-		{"the same, never sent", []step{disable, restore, after(31)}, all, all},
+		// Only the backup says that it is disabled, and a wipe can't be undone.
+		{"the same, never sent", []step{disable, restore, after(31)}, lapsed, lapsed},
+		{"the same, not cleaned up", []step{disable, restore, noCleanUp(31)}, waits, waits},
+		{"the same, disabled after 29 days, 2 days", []step{disable, restore, after(29), disable, sent, after(31)}, all, all},
+		{"the same, sent after 29 days, 2 days", []step{disable, restore, after(29), sent, after(31)}, all, all},
+		{"the same, active after 29 days, 2 days", []step{disable, restore, after(29), enable, sent, after(31)}, back, back},
 		{"the same, sent after 20 days", []step{disable, restore, after(20), sent}, all, all},
 		{"the same, restored twice", []step{disable, restore, restore, sent}, all, all},
 		{"the same, active again", []step{disable, restore, enable, sent}, back, back},
@@ -419,7 +424,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, organization deleted", []step{disable, restore, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
 		{"disabled, back, database restored", []step{disable, enable, restore}, waits, waits},
 		{"the same, still active", []step{disable, enable, restore, sent}, back, back},
-		{"the same, never sent", []step{disable, enable, restore, after(31)}, back, back},
+		{"the same, never sent", []step{disable, enable, restore, after(31)}, lapsed, lapsed},
 		{"the same, disabled since", []step{disable, enable, restore, disable}, all, all},
 		{"the same, disabled since, no wipes", []step{disable, enable, noWipes, restore, dropOld, disable}, back, back},
 		{"the same, organization deleted", []step{disable, enable, restore, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},

@@ -69,6 +69,7 @@ func TestDevicesWaitForTheAccountAfterARestore(t *testing.T) { // not parallel: 
 	orgIs := func(status string) step { return func(g *goneOrg) { g.poll(status) } }
 	erased := func(g *goneOrg) { g.erased() }
 	never := func(g *goneOrg) { g.after(31) }
+	late := func(g *goneOrg) { g.after(29) }
 	disabled := says(false, 5, "")
 	for _, before := range []struct {
 		name  string
@@ -118,7 +119,12 @@ func TestDevicesWaitForTheAccountAfterARestore(t *testing.T) { // not parallel: 
 			"erased":                      {[]step{erased}, "wipe", "keep"},
 			"sent, then erased":           {[]step{disabled, erased}, "wipe", "wipe"},
 			"the organization is deleted": {[]step{orgIs("deleted")}, "wipe", "keep"},
-			"never sent":                  {[]step{never}, "wipe", "wipe"},
+			// Only the backup says that it is disabled, and an erase can't be undone.
+			"never sent":                   {[]step{never}, "refused", "refused"},
+			"the app is off, never sent":   {[]step{says(false, 6, "org_not_active"), never}, "refused", "refused"},
+			"sent as it was after 29 days": {[]step{late, disabled, never}, "wipe", "wipe"},
+			"disabled again after 29 days": {[]step{late, says(false, 7, ""), never}, "wipe", "wipe"},
+			"active after 29 days":         {[]step{late, says(true, 6, ""), never}, "keep", "keep"},
 		}},
 	} {
 		for name, c := range before.cases {

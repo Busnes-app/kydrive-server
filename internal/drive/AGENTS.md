@@ -128,7 +128,8 @@ Own drive schema and domain operations over the application's database and blob 
   - `drive_unread_accounts` (`unread_accounts.go`, schema 62) holds the accounts of a restored multi-tenant database that
     KyIdentity has not sent since; any event for the account lifts it, one at the revision it has already included
     (`AccessConfirmed`), and a pause, unless the backup has the account as disabled; not a sign-in. Whatever depends on such an
-    account waits, and has an end: a device up to 30 days (`DeviceAuth`), an erasure up to `heirWait` (a day) for the possible new
+    account waits, and has an end: a device up to 30 days (`DeviceAuth`), after which it keeps its files, as only the backup says that
+    the account is disabled (`forgetUnread`), an erasure up to `heirWait` (a day) for the possible new
     owners of the person's shared files (`waitsForHeir`), who are then passed over, and for a closed encrypted folder that names the
     person (`waitsForFolder`), which `leaveVaults` would delete. That day counts from `drive_orgs.resync_since`, since when KyIdentity can
     send the org's people: the restore, and anew at the first poll for over `OrgsPurgeAge` (`startResync`) or the org is served again
